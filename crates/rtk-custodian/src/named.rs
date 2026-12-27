@@ -396,7 +396,7 @@ impl Custodian {
                 return Err(missing());
             }
             let expected = if policy.carry_key.is_some() {
-                rtk_proto::secret_scope(space, policy.handle, policy.generation)?
+                rtk_proto::secret_scope(policy.handle, policy.generation)?
             } else {
                 space
             };

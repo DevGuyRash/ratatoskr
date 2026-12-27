@@ -198,7 +198,7 @@ pub enum IngestOrigin {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretAuthority {
     /// A second maker signature, over the authority with only a per-gift
-    /// source commitment. Only the source group sees both signatures.
+    /// delivery alias. Only the source group sees both signatures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_signature: Option<rtk_crypto::Signature>,
     /// Absent unless the creator permits onward delivery. Only the listed
@@ -224,14 +224,10 @@ pub struct SecretAuthority {
     pub root: [u8; 32],
 }
 
-/// A separate source commitment for every S1 gift and generation. The
-/// custodian checks it with the original space inside the HPKE seal.
-pub fn secret_scope(
-    space: SpaceId,
-    handle: SecretHandleId,
-    generation: Generation,
-) -> Result<SpaceId, ProtoError> {
-    let hash = tagged_digest("ratatoskr.secret.source", &(space, handle, generation))?;
+/// A routing alias for the one gift. It contains no source identifier
+/// or digest of one. The maker signs the ciphertext containing that ID.
+pub fn secret_scope(handle: SecretHandleId, generation: Generation) -> Result<SpaceId, ProtoError> {
+    let hash = tagged_digest("ratatoskr.secret.delivery-scope", &(handle, generation))?;
     let mut id = [0; 16];
     id.copy_from_slice(&hash[..16]);
     Ok(SpaceId::from_bytes(id))
@@ -241,7 +237,7 @@ impl SecretAuthority {
     /// What may leave the original space. Never export its log position.
     pub fn for_delivery(&self) -> Result<Self, ProtoError> {
         Ok(Self {
-            space: secret_scope(self.space, self.handle()?, self.generation)?,
+            space: secret_scope(self.handle()?, self.generation)?,
             after: Seq(0),
             forward_signature: None,
             ..self.clone()
@@ -452,7 +448,7 @@ pub struct SecretGift {
 impl SecretGift {
     pub fn for_delivery(self) -> Result<Self, ProtoError> {
         Ok(Self {
-            space: secret_scope(self.space, self.handle, self.generation)?,
+            space: secret_scope(self.handle, self.generation)?,
             after: Seq(0),
             ..self
         })
@@ -504,6 +500,10 @@ pub struct SecretProof {
     pub end: Option<SecretEnd>,
 }
 impl SecretProof {
+    pub fn subject(payload: &SecretPayload) -> Result<[u8; 32], ProtoError> {
+        tagged_digest("ratatoskr.secret.carried", payload)
+    }
+
     pub fn binding(policy: &[u8]) -> Result<[u8; 32], ProtoError> {
         tagged_digest(
             "ratatoskr.secret.carried-policy",
@@ -515,4 +515,46 @@ impl Statement for SecretProof {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.secret.standing", rtk_crypto::KeyClass::Device)
     }
+}
+
+/// Signed request to repair a delivery or acknowledge it (§4.5, §7.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretDeliveryRequest {
+    pub id: [u8; 32],
+    pub recipient: PrincipalId,
+    pub device: DeviceId,
+    pub previous: X25519Public,
+    /// None acknowledges durable acceptance.
+    pub next: Option<X25519Public>,
+    pub receipt: Option<crate::Signed<SecretReceipt>>,
+    pub gift: SecretGift,
+}
+impl Statement for SecretDeliveryRequest {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.secret.delivery-request",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SecretDeliveryReply {
+    pub request: SecretDeliveryRequest,
+    pub envelope: Option<crate::SecretEnvelope>,
+}
+impl Statement for SecretDeliveryReply {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.secret.delivery-reply",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
+
+/// Evidence for a repaired envelope. The ciphertext is already in the
+/// payload and must be erased with it. Reconstruct the signed reply there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRepair {
+    pub request: SecretDeliveryRequest,
+    pub signature: rtk_crypto::Signature,
 }

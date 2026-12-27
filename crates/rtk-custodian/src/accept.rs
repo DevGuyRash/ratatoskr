@@ -328,6 +328,7 @@ impl Custodian {
             .compute(move || crate::envelope::open_scoped(&keys, &sealed, &bound))
             .await??;
         let carried = if let Some(key) = policy.carry_key {
+            self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
             let signed = payload
                 .authority
                 .as_ref()
@@ -335,7 +336,7 @@ impl Custodian {
             let authority = signed.verify(&key).map_err(|_| Outcome::SignatureInvalid)?;
             let gift = rtk_proto::SecretGift::new(authority, policy.expires)?;
             let origin = space.ok_or(Outcome::DecryptFailed)?;
-            if gift.space != rtk_proto::secret_scope(origin, policy.handle, policy.generation)?
+            if gift.space != rtk_proto::secret_scope(policy.handle, policy.generation)?
                 || gift.after != rtk_types::Seq(0)
                 || authority.forward_signature.is_some()
                 || facts.space == origin
@@ -364,11 +365,35 @@ impl Custodian {
                 ended: false,
             };
             if !restored {
-                carried.observe(
-                    &policy,
-                    facts.standing.as_deref().ok_or(Outcome::PolicyInputStale)?,
-                    self.now(),
-                )?;
+                let proof = facts.standing.as_deref().ok_or(Outcome::PolicyInputStale)?;
+                carried.observe(&policy, proof, self.now())?;
+                // The signed original binds the source inside the HPKE seal.
+                // A transport key change requires the maker's signature on
+                // the new ciphertext for this exact delivery as well.
+                if proof.statement.subject != rtk_proto::SecretProof::subject(&payload)? {
+                    let repair = facts.repair.as_deref().ok_or(Outcome::SignatureInvalid)?;
+                    let [replacement] = payload.envelopes.as_slice() else {
+                        return Err(Outcome::SignatureInvalid.into());
+                    };
+                    let r = &repair.request;
+                    if r.gift != gift
+                        || r.recipient != recipient.principal
+                        || r.device != envelope.device
+                        || r.next != Some(replacement.custodian_key)
+                        || r.receipt.is_some()
+                    {
+                        return Err(Outcome::SignatureInvalid.into());
+                    }
+                    rtk_proto::Signed {
+                        statement: rtk_proto::SecretDeliveryReply {
+                            request: r.clone(),
+                            envelope: Some(replacement.clone()),
+                        },
+                        signature: repair.signature,
+                    }
+                    .verify(&key)
+                    .map_err(|_| Outcome::SignatureInvalid)?;
+                }
                 if carried.ended {
                     return Err(Outcome::SecretUseDenied { reason: None }.into());
                 }

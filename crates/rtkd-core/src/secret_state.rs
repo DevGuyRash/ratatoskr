@@ -785,6 +785,7 @@ impl Usable {
             space: record.space,
             gift: record.gift()?,
             facts: AcceptFacts {
+                repair: None,
                 standing: None,
                 creator_root: record.creator.root,
                 space: record.space,

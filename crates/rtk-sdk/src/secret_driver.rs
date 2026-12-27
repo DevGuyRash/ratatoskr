@@ -39,7 +39,8 @@ pub async fn verify(
             break;
         }
     }
-    let verified = found?;
+    let mut verified = found?;
+    let repair = verified.repair.take();
     let sender = verified.sender();
     let payload = verified.into_payload();
     let bundle = PolicyBundle::decode(&payload.policy).map_err(domain)?;
@@ -188,6 +189,7 @@ pub async fn verify(
         gift.space
     };
     let facts = AcceptFacts {
+        repair: if carried { repair } else { None },
         standing: if carried {
             Some(Box::new(sdk.carried_proof(gift).await?))
         } else {

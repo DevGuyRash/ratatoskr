@@ -1,6 +1,6 @@
 //! S1 carry (PRD §7.11 "Three ways to carry a secret" and its S1 sequence): a carrier forwards a
 //! `secret` message it holds, whose envelopes are sealed to the final user's custodian key,
-//! unchanged into a space with that user. The carrier opens nothing and calls no custodian: it
+//! into a space with that user. Only the authority changes to the maker’s signed disclosure for delivery. The carrier opens nothing and calls no custodian: it
 //! holds no key that opens the envelope, and the final custodian verifies the creator's policy
 //! signature and its own key when it accepts the message.
 use crate::endpoint::Ctx;
@@ -37,9 +37,9 @@ impl Endpoint {
         .await
     }
 
-    /// Forward the `secret` message `source` unchanged into `thread` of `space`: its handle, every
+    /// Forward from `source` into `thread` of `space`, keeping the handle, every
     /// envelope (each sealed to a recipient's custodian key, which this endpoint cannot open) and
-    /// the creator-signed policy. Handing a secret onward needs `secret:share` where it is
+    /// the creator-signed policy unchanged. Handing a secret onward needs `secret:share` where it is
     /// (§7.11), under the same fresh authority, restore and andon gates its uses pass
     /// (`policy-denied` otherwise). The policy deadline follows the ciphertext.
     /// Any additional burn restriction precludes forwarding. The target space's secret constraints are its recipients' to enforce,

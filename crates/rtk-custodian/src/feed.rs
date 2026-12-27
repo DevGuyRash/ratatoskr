@@ -165,7 +165,7 @@ impl Custodian {
             )?;
         }
         let Some(key) = self.feed_key()? else {
-            return if record.feed.is_none() {
+            return if record.feed.is_none() && record.carried.is_none() {
                 Ok(())
             } else {
                 Err(Outcome::PolicyInputStale.into())

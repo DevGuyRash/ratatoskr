@@ -628,14 +628,12 @@ async fn prepare_put(
                 "seal a carried gift to one final recipient",
             ));
         };
-        if !metadata
-            .policy
-            .relay_to
-            .contains(&rtk_proto::RelayTarget::Principal(*recipient))
+        if metadata.policy.max_relay_depth == 0
+            || metadata.policy.relay_to != [rtk_proto::RelayTarget::Principal(*recipient)]
         {
             return Err(Error::refused(
                 Outcome::NotAdmitted,
-                "a recipient outside this space needs explicit onward permission",
+                "allow onward delivery only to the named final recipient with at least one hop",
             ));
         }
         recipients::contact(&endpoint, metadata.space, *recipient, true).await?
@@ -2114,7 +2112,9 @@ pub fn render_activation(
     text.push_str("This deadline includes the space's retention ceiling measured from proposal creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
     if let Some(relay) = &policy.relay {
-        text.push_str("A carried copy shows the original space ID and log position, your identity and device, the recipient devices, this policy and deadline. Its recipient gets signed updates about this gift, including the last check time and whether it ended or was deleted. The updates contain no roster or records of other gifts.\n");
+        if policy.carry_key.is_some() {
+            text.push_str("You are sealing directly to the final recipient. The delivery group sees your identity and device, the recipient device, the policy, deadline and signed updates about this gift. The original space ID and log position stay behind. Uses stop when your signed checks or the delivery feed go stale.\n");
+        }
         let unit = if relay.maximum_depth == 1 {
             "hop"
         } else {

@@ -189,6 +189,7 @@ impl Creator {
 
     pub fn facts(&self, origin: IngestOrigin) -> AcceptFacts {
         AcceptFacts {
+            repair: None,
             standing: None,
             creator_root: self.root,
             space: space(),

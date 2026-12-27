@@ -475,6 +475,7 @@ async fn seed(
         .accept(
             payload,
             AcceptFacts {
+                repair: None,
                 standing: None,
                 creator_root: creator.root,
                 space,
@@ -2295,6 +2296,7 @@ async fn remote_secret(
         .accept(
             payload,
             AcceptFacts {
+                repair: None,
                 standing: None,
                 creator_root: creator.root,
                 space,

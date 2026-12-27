@@ -20,38 +20,8 @@ const GONE: &str = "secret-delivery-gone";
 const REFUSED: &str = "secret-relay-refused";
 const NOTICE: &str = "secret-delivery-notice";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretDeliveryRequest {
-    pub id: [u8; 32],
-    pub recipient: PrincipalId,
-    pub device: DeviceId,
-    pub previous: X25519Public,
-    /// None acknowledges durable acceptance.
-    pub next: Option<X25519Public>,
-    pub receipt: Option<Signed<rtk_proto::SecretReceipt>>,
-    pub gift: SecretGift,
-}
-impl rtk_proto::Statement for SecretDeliveryRequest {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.secret.delivery-request",
-            rtk_crypto::KeyClass::Device,
-        )
-    }
-}
-#[derive(Clone, Serialize, Deserialize)]
-struct Reply {
-    request: SecretDeliveryRequest,
-    envelope: Option<SecretEnvelope>,
-}
-impl rtk_proto::Statement for Reply {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.secret.delivery-reply",
-            rtk_crypto::KeyClass::Device,
-        )
-    }
-}
+use rtk_proto::SecretDeliveryReply as Reply;
+pub use rtk_proto::SecretDeliveryRequest;
 #[derive(Serialize, Deserialize)]
 enum Control {
     Ask(Signed<SecretDeliveryRequest>),
@@ -65,7 +35,7 @@ struct Waiting {
     sender: DeviceId,
     at: Timestamp,
     message: MessageRef,
-    reply: Option<Reply>,
+    reply: Option<Signed<Reply>>,
 }
 
 type Sent = (MessageRef, SecretGift, DeviceId, X25519Public);
@@ -285,7 +255,7 @@ pub(crate) fn receive(
                 ctx.tx
                     .put(NOTICE, r.gift.handle.as_bytes(), &Outcome::NotFound)?;
             }
-            waiting.reply = Some(reply.clone());
+            waiting.reply = Some(signed.clone());
             ctx.tx.put(WAITING, &r.id, &waiting)?;
         }
     }
@@ -319,7 +289,10 @@ pub(crate) fn finish(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
 }
 
 /// Applied after the original message passed dispatch and retention again.
-pub(crate) fn replace(ctx: &Ctx<'_>, envelope: &mut SecretEnvelope) -> Result<()> {
+pub(crate) fn replace(
+    ctx: &Ctx<'_>,
+    envelope: &mut SecretEnvelope,
+) -> Result<Option<Box<rtk_proto::SecretRepair>>> {
     let id = envelope.delivery_id()?;
     if ctx.tx.exists(GONE, &id)? {
         return Err(Outcome::NotFound.into());
@@ -327,9 +300,16 @@ pub(crate) fn replace(ctx: &Ctx<'_>, envelope: &mut SecretEnvelope) -> Result<()
     if let Some(waiting) = ctx.tx.get::<Waiting>(WAITING, &id)?
         && let Some(reply) = waiting.reply
     {
-        *envelope = reply.envelope.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        *envelope = reply
+            .statement
+            .envelope
+            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        return Ok(Some(Box::new(rtk_proto::SecretRepair {
+            request: reply.statement.request,
+            signature: reply.signature,
+        })));
     }
-    Ok(())
+    Ok(None)
 }
 
 impl Endpoint {

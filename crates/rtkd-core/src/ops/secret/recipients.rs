@@ -145,7 +145,7 @@ async fn consents(
     let offered = rtk_sdk::OfferedSecret {
         carried_from: policy
             .carry_key
-            .map(|_| rtk_proto::secret_scope(space, policy.handle, policy.generation))
+            .map(|_| rtk_proto::secret_scope(policy.handle, policy.generation))
             .transpose()
             .map_err(domain)?,
         transfer,

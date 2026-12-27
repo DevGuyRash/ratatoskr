@@ -47,7 +47,7 @@ type Uses = Vec<(String, UseClass)>;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferedSecret {
     /// A creator can ask in a direct conversation for consent to a gift
-    /// from this other space. Older readers cannot answer for that scope.
+    /// bound to this delivery alias. Older readers cannot answer for that scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried_from: Option<SpaceId>,
     /// A yes to one transfer is not consent to another from the same sender.
@@ -851,7 +851,7 @@ impl BrokerClient {
             let [(peer, _)] = recipients.as_slice() else {
                 return Err(Outcome::UnsupportedForRecipient.into());
             };
-            if origin != rtk_proto::secret_scope(space, secret.handle, secret.generation)? {
+            if origin != rtk_proto::secret_scope(secret.handle, secret.generation)? {
                 return Err(Outcome::PolicyDenied.into());
             }
             endpoint

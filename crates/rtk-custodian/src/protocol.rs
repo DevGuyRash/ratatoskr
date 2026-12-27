@@ -299,6 +299,9 @@ pub enum IngestAnswer {
 /// space's sequencer that signs spend-register winners.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptFacts {
+    /// Original maker signature over a repaired S1 envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<Box<rtk_proto::SecretRepair>>,
     /// Required with a creator-sealed S1 policy for another space.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing: Option<Box<Signed<rtk_proto::SecretProof>>>,

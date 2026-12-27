@@ -28,12 +28,6 @@ struct Route {
     sent: Option<[u8; 32]>,
 }
 
-fn subject(payload: &SecretPayload) -> Result<[u8; 32]> {
-    Ok(rtk_proto::tagged_digest(
-        "ratatoskr.secret.carried",
-        payload,
-    )?)
-}
 pub(crate) fn project(mut payload: SecretPayload) -> Result<SecretPayload> {
     let signed = payload.authority.as_mut().ok_or(Outcome::PolicyDenied)?;
     signed.signature = signed
@@ -67,7 +61,10 @@ pub(crate) fn root(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) 
     ctx.tx.put(
         ROOT,
         &crate::store::seq_key(message.space, message.seq),
-        &(subject(&projected)?, Proof::binding(&payload.policy)?),
+        &(
+            Proof::subject(&projected)?,
+            Proof::binding(&payload.policy)?,
+        ),
     )
 }
 pub(crate) fn portable(ctx: &Ctx<'_>, message: Option<MessageRef>) -> Result<bool> {
@@ -224,7 +221,7 @@ pub(crate) fn carry(
     space: SpaceId,
     recipients: BTreeSet<PrincipalId>,
 ) -> Result<()> {
-    let subject = subject(payload)?;
+    let subject = Proof::subject(payload)?;
     let proof = ctx
         .tx
         .get::<Signed<Proof>>(LAST, &subject)?
@@ -284,7 +281,7 @@ pub(crate) fn arrived(
     via: DeviceId,
     payload: &SecretPayload,
 ) -> Result<()> {
-    let digest = subject(payload)?;
+    let digest = Proof::subject(payload)?;
     let key = rtk_codec::to_vec(&(digest, message.space, via))?;
     if !ctx.tx.exists(CANDIDATE, &key)? {
         ctx.tx.put(CANDIDATE, &key, &(message, gift))?;
@@ -312,7 +309,7 @@ pub(crate) fn check_delivery(ctx: &Ctx<'_>, given: &GivenSecret) -> Result<()> {
     };
     if held.header.statement.sender_device != local.via
         || m.space != local.message.space
-        || subject(&payload)? != local.subject
+        || Proof::subject(&payload)? != local.subject
     {
         return Err(Outcome::SignatureInvalid.into());
     }

@@ -419,6 +419,7 @@ mod tests {
                 authority: None,
             }),
             facts: rtk_custodian::protocol::AcceptFacts {
+                repair: None,
                 standing: None,
                 creator_root: rtk_policy::CapabilityIssuer::from_bytes(&seed)
                     .root()
