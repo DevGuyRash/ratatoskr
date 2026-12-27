@@ -3524,6 +3524,15 @@ impl<S: ExternalSystem> Run<'_, S> {
             .call(&permit, &self.held.op, args.as_slice())
             .await;
         rtk_env::failpoint!("executor.pb3")?;
+        // A new invocation can resume PB1 without doing the earlier lookup
+        // again. A refusal settles only this send, not the open effect.
+        let result = match result {
+            CallResult::Refused(response) if log.extension.is_some() && log.duplicates > 0 =>
+                CallResult::Ambiguous(response),
+            CallResult::NotSent if log.extension.is_some() && log.duplicates > 0 =>
+                CallResult::Ambiguous(ExternalResponse::none()),
+            other => other,
+        };
         match result {
             // An extension cannot carry its invocation grant into a later run.
             // Only the first holder's sole attempt proves that nothing left.
