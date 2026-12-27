@@ -1860,13 +1860,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 && sender_signed(ctx, &header, sender, device, before)?
             {
                 crate::space_close::apply(ctx, &annotation, &header, sender)?;
-                crate::request_close::record(
-                    ctx,
-                    &annotation,
-                    &header,
-                    sender,
-                    retired_transition,
-                )?;
+                crate::request_close::record(ctx, &annotation, &header, sender)?;
             }
         }
         Sequenced::Accepted { id, annotation } => {
@@ -2464,7 +2458,6 @@ pub(crate) fn accept_entry(
         &annotation,
         &header,
         identity.certificate.statement.principal,
-        false,
     )?;
     let mut record = space::load(ctx.tx, entry.space)?;
     record.cursor = record.cursor.max(statement.seq);

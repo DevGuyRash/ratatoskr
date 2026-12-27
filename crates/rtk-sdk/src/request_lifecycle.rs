@@ -267,11 +267,12 @@ fn apply(
 pub(crate) fn follow(
     ctx: &Ctx<'_>,
     header: &PublicHeader,
+    request: RequestId,
     change: StateChange,
     sender: PrincipalId,
     at: Timestamp,
 ) -> Result<()> {
-    let Some(held) = crate::request::load(ctx.tx, header.space, header.subject_request())? else {
+    let Some(held) = crate::request::load(ctx.tx, header.space, request)? else {
         return Ok(());
     };
     if held.history_only {
@@ -285,14 +286,18 @@ pub(crate) fn follow(
         StateChange::DeadLetter => close(CloseReason::DeadLettered),
         // A claimed request closes only once its holder stopped (§14.4).
         StateChange::Cancel
-            if held
-                .claim
-                .is_none_or(|claim| claim.device == header.sender_device) =>
+            if held.claim.is_none_or(|claim| {
+                request == header.subject_request() && claim.device == header.sender_device
+            }) =>
         {
             close(CloseReason::Cancelled)
         }
         StateChange::Dispute if may_judge(ctx, &held, sender)? => LifecycleEvent::Dispute { at },
-        StateChange::ResolveDispute => LifecycleEvent::ResolveDispute { at },
+        // take_in verified the requester or the current appointment opening
+        // against this space, request and signer, even if the appointment burned.
+        StateChange::ResolveDispute | StateChange::AppointedResolve(_) => {
+            LifecycleEvent::ResolveDispute { at }
+        }
         _ => return Ok(()),
     };
     // A change that does not follow from the request's state changes nothing, as with a body.

@@ -2,7 +2,7 @@
 //! `on-dispute-close`, §8.6).
 //!
 //! What this endpoint still shows is decided by the request's own lifecycle, which it derives from
-//! the sealed statements. The sequencer sees only the state changes that signed headers claim, so
+//! sealed statements or authenticated transitions whose bodies are gone. The sequencer sees only the state changes that signed headers claim, so
 //! a tombstone is checked against those and signed force-close notices. Members with the
 //! full request also require the local lifecycle to agree on dispute closure.
 use rtk_proto::{HeaderBurnClass, PublicHeader, SignedAnnotation, SignedHeader, Tombstone};
@@ -142,7 +142,6 @@ pub(crate) fn record(
     annotation: &SignedAnnotation,
     header: &SignedHeader,
     sender: PrincipalId,
-    retired_transition: bool,
 ) -> Result<()> {
     let statement = &header.statement;
     let (space, request) = (statement.space, statement.subject_request());
@@ -197,6 +196,23 @@ pub(crate) fn record(
         tracing::warn!(target: "rtk_sdk", %space, position = annotated.seq.0, "a change of a request by somebody who may not make it counts for nothing");
         return Ok(());
     }
+    // Header-only replay never restores a note or evidence. All signers
+    // must have been members allowed to post at the transition's position.
+    let replay = crate::receive::message(ctx.tx, space, annotated.seq)?.is_some_and(|item| {
+        matches!(
+            item.status,
+            MessageStatus::Burned | MessageStatus::Withheld | MessageStatus::NotAddressed
+        )
+    }) && policy.posts(sender, &statement.kind, statement.thread, at)
+        && crate::space::shown_roster(ctx, space)?
+            .iter()
+            .any(|m| m.device == author.device && m.principal == sender);
+    if replay {
+        if statement.kind == Kind::Progress {
+            crate::request::apply_claim(ctx.tx, statement, sender, at)?;
+        }
+        crate::request_lifecycle::follow(ctx, statement, request, change, sender, at)?;
+    }
     if sender == parties.requester()
         && active(ctx.tx, space, request)?
         && matches!(
@@ -220,21 +236,18 @@ pub(crate) fn record(
                     && party.holder().is_none()
                 {
                     force(ctx.tx, space, id, annotated.header_digest, at)?;
+                    if replay {
+                        crate::request_lifecycle::follow(
+                            ctx,
+                            statement,
+                            id,
+                            rtk_proto::StateChange::Cancel,
+                            sender,
+                            at,
+                        )?;
+                    }
                 }
             }
-        }
-    }
-    // On catch-up the claim and renewals can already be tombstones (§6.9).
-    // Only project a transition that passed the same signer, authority, lease
-    // and generation checks as the closure evidence. Never recreate the note.
-    if retired_transition
-        && policy.posts(sender, &statement.kind, statement.thread, at)
-        && crate::space::roster(ctx, space)?
-            .iter()
-            .any(|member| member.device == author.device && member.principal == sender)
-    {
-        if statement.kind == Kind::Progress {
-            crate::request::apply_claim(ctx.tx, statement, sender, at)?;
         }
     }
     ctx.tx.put(PARTIES, &key, &parties)?;
@@ -275,14 +288,6 @@ pub(crate) fn record(
         crate::request::exhausted(ctx, statement, at)?;
     } else {
         timeline.record(change, annotated.header_digest, at);
-    }
-    if crate::receive::message(ctx.tx, space, annotated.seq)?.is_some_and(|item| {
-        matches!(
-            item.status,
-            MessageStatus::Burned | MessageStatus::Withheld | MessageStatus::NotAddressed
-        )
-    }) {
-        crate::request_lifecycle::follow(ctx, statement, change, sender, at)?;
     }
     if timeline == before {
         return Ok(());
