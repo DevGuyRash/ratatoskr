@@ -6,7 +6,7 @@
 use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_proto::{AuthorityEvent, EntryHash, FeedHead, Frame, KtTreeHead, Scope, Signed};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, Outcome, SpaceId};
+use rtk_types::{Outcome, SpaceId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
