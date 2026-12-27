@@ -1,0 +1,153 @@
+//! Organization sign-in (PRD §4.2, T-ENR-7) through the real broker and both devices.
+use super::*;
+use data_encoding::{BASE64, BASE64URL_NOPAD as URL};
+use rcgen::SigningKey;
+use std::{collections::HashMap, io::Read, net::TcpListener, sync::Arc};
+use url::Url;
+
+fn signed(key: &rcgen::KeyPair, claims: Value) -> String {
+    let encode = |v: Value| URL.encode(v.to_string().as_bytes());
+    let input = format!("{}.{}", encode(json!({"alg":"RS256","typ":"JWT"})), encode(claims));
+    let signature = key.sign(input.as_bytes()).unwrap();
+    format!("{input}.{}", URL.encode(&signature))
+}
+
+fn command(machine: &Machine) -> Command {
+    let mut cmd = machine.command(rtkd());
+    cmd.args(["device","enroll","--state-dir"]).arg(&machine.state).arg("--oidc").stderr(Stdio::piped());
+    cmd
+}
+
+// The browser and the provider agree on one code, and only its original client
+// can trade it for the answer over TLS.
+fn redirect(client: &mut Enrolling, issuer: &str) -> HashMap<String,String> {
+    let (_, link) = client.line_with("Sign in here: ");
+    let url = Url::parse(&link).unwrap();
+    assert_eq!(url.origin().ascii_serialization(),issuer);
+    assert_eq!(url.path(),"/authorize");
+    let params: HashMap<_,_> = url.query_pairs().into_owned().collect();
+    assert_eq!(params["client_id"], "members");
+    assert_eq!(params["scope"], "openid");
+    assert_eq!(params["response_type"], "code");
+    assert_eq!(params["code_challenge_method"], "S256");
+    let mut callback = Url::parse(&params["redirect_uri"]).unwrap();
+    assert_eq!(callback.host_str(),Some("127.0.0.1"));
+    assert_eq!(callback.path(),"/oidc");
+    callback.query_pairs_mut().append_pair("state","wrong").append_pair("code","invalid");
+    assert!(!reqwest::blocking::get(callback.clone()).unwrap().status().is_success());
+    callback.set_query(None);
+    callback.query_pairs_mut().append_pair("state",&params["state"]).append_pair("code","one + code");
+    assert!(reqwest::blocking::get(callback).unwrap().status().is_success());
+    params
+}
+
+fn exchange(listener: &TcpListener, tls: &Arc<rustls::ServerConfig>, params: &HashMap<String,String>, token: &str) {
+    let stream = listener.accept().unwrap().0;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let tls = rustls::ServerConnection::new(tls.clone()).unwrap();
+    let mut provider = rustls::StreamOwned::new(tls,stream);
+    let mut reader = BufReader::new(&mut provider);
+    let mut headers = reader.by_ref().lines().map(Result::unwrap);
+    assert_eq!(headers.next().unwrap(),"POST /token HTTP/1.1");
+    let length = headers.take_while(|line| !line.is_empty()).find_map(|line| {
+        line.to_ascii_lowercase().strip_prefix("content-length: ")?.parse::<usize>().ok()
+    }).unwrap();
+    // Read any remaining headers before the body.
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 2 { line.clear(); }
+    let mut body = vec![0;length];
+    reader.read_exact(&mut body).unwrap();
+    let form: HashMap<_,_> = url::form_urlencoded::parse(&body).into_owned().collect();
+    assert_eq!(form["grant_type"],"authorization_code");
+    assert_eq!(form["client_id"],"members");
+    assert_eq!(form["code"],"one + code");
+    assert_eq!(form["redirect_uri"],params["redirect_uri"]);
+    assert_eq!(URL.encode(&rtk_crypto::sha256(form["code_verifier"].as_bytes())),params["code_challenge"]);
+    let answer = json!({"id_token":token,"access_token":"unused-by-enrollment","token_type":"Bearer"}).to_string();
+    write!(provider,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",answer.len()).unwrap();
+    provider.flush().unwrap();
+}
+
+#[test]
+fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let issuer = format!("https://{}",listener.local_addr().unwrap());
+    let ca = rtk_testkit::TestCa::new();
+    let tls = Arc::new(ca.issue_localhost().server_config());
+    let key = rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256,rcgen::RsaKeySize::_2048).unwrap();
+    let config = json!({"issuer":issuer,"authorization_endpoint":format!("{issuer}/authorize"),
+        "token_endpoint":format!("{issuer}/token"),"client_id":"members","rs256":BASE64.encode(key.public_key_raw())});
+    std::fs::write(server.machine.state.join("oidc.json"),config.to_string()).unwrap();
+    let running = server.run();
+    let new_device = || {
+        let device = server.join();
+        let route = json!({"origin":issuer,"ca":BASE64.encode(ca.cert_der().as_ref()),"addresses":["127.0.0.1"]});
+        std::fs::write(device.state.join("oidc-route.json"),route.to_string()).unwrap();
+        device
+    };
+    let agent = new_device();
+    let request = json!({"new_device":false,"display_name":"","link":{"step":"org-sign-in"}}).to_string();
+    let start = agent.done(&["--start-daemon","enroll","--args",&request]);
+    assert!(start["credential"].is_null());
+    let person = new_device();
+    std::fs::write(person.disk.path().join("start"),start["handover"].as_str().unwrap()).unwrap();
+    let mut cmd = command(&person);
+    cmd.arg("--handover").arg("start");
+    let page = std::fs::File::create(Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock")).unwrap();
+    page.lock().unwrap();
+    let mut client = Enrolling::start(cmd);
+    let params = redirect(&mut client,&issuer);
+    let claims = |nonce: &str| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        json!({"iss":issuer,"sub":"opaque-member","aud":["members"],"nonce":nonce,"iat":now,"exp":now+300})
+    };
+    let good = signed(&key,claims(&params["nonce"]));
+    exchange(&listener,&tls,&params,&good);
+    client.confirm();
+    let recovery = client.finish();
+    drop(page);
+    assert_eq!(recovery.split('-').count(),7);
+    let (daemon,principal) = person.up();
+    assert!(principal.starts_with("principal:"));
+    daemon.stop();
+
+    let other = new_device();
+    for case in ["issuer","audience","nonce","expired","signature","repeated","slow","gone"] {
+        let mut attempt = Enrolling::start(command(&other));
+        let query = redirect(&mut attempt,&issuer);
+        let mut value = claims(&query["nonce"]);
+        let expected = match case {
+            "slow" | "gone" => {
+                let stream = listener.accept().unwrap().0;
+                if case == "slow" {
+                    std::thread::sleep(Duration::from_secs(12));
+                }
+                drop(stream);
+                "target-unavailable"
+            }
+            _ => {
+                match case {
+                    "issuer" => value["iss"] = json!("https://other.invalid"),
+                    "audience" => value["aud"] = json!("another-client"),
+                    "nonce" => value["nonce"] = json!("different"),
+                    "expired" => value["exp"] = json!(1),
+                    _ => {}
+                }
+                let token = match case {
+                    "signature" => format!("{}A",signed(&key,value)),
+                    "repeated" => good.clone(),
+                    _ => signed(&key,value),
+                };
+                exchange(&listener,&tls,&query,&token);
+                "not-admitted"
+            }
+        };
+        drop(attempt.client.stdin.take());
+        let output = attempt.client.wait_with_output().unwrap();
+        let reason = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && reason.contains(expected),"{case}: {reason}");
+        assert!(!reason.contains("opaque-member") && !reason.contains("unused-by-enrollment"));
+    }
+    running.stop();
+}

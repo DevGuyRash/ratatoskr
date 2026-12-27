@@ -5,6 +5,8 @@
 //! represent an earlier development database. Other state comes from the shipped programs.
 #[path = "support/first_device.rs"]
 mod first_device;
+#[path = "support/oidc.rs"]
+mod oidc;
 #[cfg(target_os = "linux")]
 #[path = "support/lost_server.rs"]
 mod lost_server;
