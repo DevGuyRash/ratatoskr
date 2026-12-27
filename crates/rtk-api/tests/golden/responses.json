@@ -9985,7 +9985,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.use/2"
+    "schema": "cli.json.secret.use/3"
   },
   "space.create": {
     "operation": "space.create",

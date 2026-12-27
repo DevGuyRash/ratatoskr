@@ -246,6 +246,23 @@ fn inapplicable_outcomes_are_rejected_by_constructor_and_decoder() {
 }
 
 #[test]
+fn secret_use_reports_budget_refusals_under_revision_three() {
+    let spec = ops::SecretUse::spec();
+    for outcome in [Outcome::BudgetDenied, Outcome::BudgetUnboundable] {
+        let response = ops::SecretUse::response(Reply::refused(outcome).unwrap()).unwrap();
+        let mut wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["schema"], "cli.json.secret.use/3");
+        spec.validate_response(&serde_json::to_vec(&wire).unwrap())
+            .unwrap();
+        wire["schema"] = json!("cli.json.secret.use/2");
+        assert!(
+            spec.validate_response(&serde_json::to_vec(&wire).unwrap())
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn revocation_report_lists_pending_and_irreversible_suspect_actions() {
     let value = json!({
         "stopped_immediately":["new grants"], "outstanding_tokens_until":5000,
