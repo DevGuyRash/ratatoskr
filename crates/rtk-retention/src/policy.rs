@@ -193,7 +193,7 @@ pub fn trigger_deadline(
     }
 }
 
-/// Ordered changes to the minimum lifetime of still-live timed files (§8.3).
+/// Ordered changes to the space envelope for still-live files (§8.3).
 /// A change is effective at its sequencing time, even if the first read or
 /// physical sweep happens much later. Replaying a publication is idempotent.
 #[derive(Default, Serialize, Deserialize)]
@@ -203,7 +203,13 @@ pub struct AttachmentFloors(
 
 impl AttachmentFloors {
     pub fn record(&mut self, at: Timestamp, floor: DurationMs) {
-        self.0.insert(at, (floor, None));
+        let ceiling = self
+            .0
+            .range(..=at)
+            .next_back()
+            .and_then(|(_, (_, cap))| *cap);
+        self.0
+            .insert(at, (floor, ceiling.map(|cap| cap.max(floor))));
     }
 
     /// The published space envelope, including any change to the absolute ceiling.
@@ -220,35 +226,28 @@ impl AttachmentFloors {
         class: RetentionClass,
         deadline: Option<Timestamp>,
     ) -> (Timestamp, Timestamp) {
-        let mut floor = sent.saturating_add(class.floor());
-        let mut ceiling = class
-            .ceiling()
-            .map_or(Timestamp::from_millis(u64::MAX), |c| sent.saturating_add(c));
-        let mut end = deadline.unwrap_or(ceiling).max(floor).min(ceiling);
+        let bounds = |minimum: DurationMs, limit: Option<DurationMs>| {
+            // A legal hold can raise the old signed ceiling (§8.3).
+            // A ceiling in the current space policy remains absolute.
+            let signed = class.ceiling().map(|c| c.max(minimum));
+            let ceiling = limit
+                .into_iter()
+                .chain(signed)
+                .min()
+                .map_or(Timestamp::from_millis(u64::MAX), |c| sent.saturating_add(c));
+            let floor = sent.saturating_add(class.floor().max(minimum)).min(ceiling);
+            (deadline.unwrap_or(ceiling).max(floor).min(ceiling), floor)
+        };
+        let mut lifetime = bounds(DurationMs::ZERO, None);
         let initial = self.0.range(..sent).next_back();
         for (&at, &(minimum, limit)) in initial.into_iter().chain(self.0.range(sent..)) {
-            if at >= end && at > sent {
+            if at >= lifetime.0 && at > sent {
                 break;
             }
-            let minimum = minimum.max(class.floor());
-            // A hold raises the ceiling with it (§8.3). An already elapsed
-            // ceiling was handled above, before the new hold took effect.
-            let limit = limit.into_iter().chain(class.ceiling()).min();
-            ceiling = limit.map_or(Timestamp::from_millis(u64::MAX), |c| {
-                sent.saturating_add(c.max(minimum))
-            });
-            floor = sent.saturating_add(minimum);
-            end = deadline.unwrap_or(ceiling).max(floor).min(ceiling).max(at);
+            lifetime = bounds(minimum, limit);
+            lifetime.0 = lifetime.0.max(at);
         }
-        (end, floor.min(end))
-    }
-
-    /// Space minimum at upload, before any accepted use is known.
-    pub fn upload_floor(&self, uploaded: Timestamp) -> Timestamp {
-        self.0
-            .range(..=uploaded)
-            .next_back()
-            .map_or(uploaded, |(_, (floor, _))| uploaded.saturating_add(*floor))
+        lifetime
     }
 
     /// Return the effective end and the earliest permitted explicit deletion.

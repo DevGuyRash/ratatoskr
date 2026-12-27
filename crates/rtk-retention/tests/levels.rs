@@ -97,3 +97,26 @@ fn attachment_holds_apply_in_time_order_and_never_restart_an_ended_file() {
     changes.record(at(2101), D::ZERO);
     assert_eq!(changes.lifetime(at(1000), at(2100), D::ZERO).0, at(2101));
 }
+
+#[test]
+fn ordinary_files_follow_live_holds_but_never_reopen_after_the_ceiling() {
+    use rtk_retention::policy::AttachmentFloors;
+    let at = Timestamp::from_millis;
+    let mut changes = AttachmentFloors::default();
+    let class = RetentionClass::new(D::from_millis(200), Some(D::from_millis(2000))).unwrap();
+    let lifetime = |changes: &AttachmentFloors| changes.ordinary_lifetime(at(1000), class, None);
+    changes.publish(
+        at(900),
+        RetentionClass::new(D::from_millis(300), Some(D::from_millis(1200))).unwrap(),
+    );
+    assert_eq!(lifetime(&changes), (at(2200), at(1300)));
+    changes.record(at(1400), D::from_millis(800));
+    assert_eq!(lifetime(&changes), (at(2200), at(1800)));
+    changes.record(at(1700), D::from_millis(1100));
+    assert_eq!(
+        changes.ordinary_lifetime(at(1000), class, Some(at(1500))),
+        (at(2100), at(2100))
+    );
+    changes.record(at(2200), D::from_millis(5000));
+    assert_eq!(lifetime(&changes), (at(2200), at(2100)));
+}

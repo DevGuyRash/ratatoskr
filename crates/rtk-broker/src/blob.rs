@@ -493,16 +493,10 @@ impl BlobStore {
             return Ok((Some(end), floor));
         }
         if uses.accepted.is_empty() {
-            // An unbound timed upload already has its own end. Later holds
-            // apply to it only once it appears in a sequenced message.
-            let floor = if original.is_some() {
-                changes.upload_floor(uses.uploaded)
-            } else {
-                changes
-                    .ordinary_lifetime(uses.uploaded, Default::default(), None)
-                    .1
-            };
-            return Ok((original.map(|at| at.max(floor)), floor));
+            // Before acceptance the upload age guards owner actions.
+            // A pre-existing timer on an unrelated upload still runs.
+            let (_, floor) = changes.ordinary_lifetime(uses.uploaded, Default::default(), None);
+            return Ok((original, floor));
         }
         let mut end = Timestamp::UNIX_EPOCH;
         let mut floor = Timestamp::UNIX_EPOCH;
@@ -561,6 +555,7 @@ impl BlobStore {
         primary: &impl PrimaryStore,
         device: DeviceId,
         expire: &BlobExpire,
+        now: Timestamp,
     ) -> BrokerResult<()> {
         // Concurrent retries may shorten a deadline, never extend one already acknowledged.
         let _guard = self.deadlines(expire.space).lock_owned().await;
@@ -584,7 +579,7 @@ impl BlobStore {
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        if expire.until < self.lifetime(primary, expire.space, &expire.blob).await?.1 {
+        if expire.until.max(now) < self.lifetime(primary, expire.space, &expire.blob).await?.1 {
             return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
         }
         write_atomic(&blob.join(UNTIL), &until).await

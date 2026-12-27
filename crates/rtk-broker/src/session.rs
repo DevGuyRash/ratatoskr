@@ -3221,7 +3221,12 @@ where
             member_of(shared, &caller, expire.space).await?;
             shared
                 .blobs
-                .expire(&shared.journals.primary, caller.device, &expire)
+                .expire(
+                    &shared.journals.primary,
+                    caller.device,
+                    &expire,
+                    shared.now(),
+                )
                 .await?;
             Ok(vec![Frame::wrap(
                 0,
