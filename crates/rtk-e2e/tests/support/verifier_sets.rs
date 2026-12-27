@@ -360,3 +360,110 @@ async fn gateway_child_reopens_the_pinned_custodian_and_refuses_missing_pins() {
     .unwrap();
     assert!(spawn().await.is_err());
 }
+
+/// §7.11. The installed verifiers authorize a write and PostgreSQL refuses
+/// its publication. A different member can relay the original signature but
+/// does not have the first member's private statement key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_finishes_an_authorized_write_on_postgres() {
+    use deadpool_postgres::{Manager, Pool, Runtime};
+    use rtk_crypto::{ComputePool, MemoryKeyStore, OsRng};
+    use rtk_custodian::{Custodian, CustodianConfig, StoreConfig, verifier::Installation};
+    use rtk_env::{Clock, SystemClock};
+    use std::{num::NonZeroUsize, sync::Arc};
+
+    let cluster = match rtk_testkit::PgCluster::start().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    let db = cluster.create_database().await;
+    let pool = Pool::builder(Manager::new(cluster.config(&db), tokio_postgres::NoTls))
+        .max_size(4)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .unwrap();
+    let deployment = Deployment::new().await;
+    let state = tempfile::tempdir().unwrap();
+    let (mut parties, plan) = deployment.plan("shared", 0);
+    run(&deployment.bin, state.path(), "verifier-init", &plan, "").unwrap();
+    let pins = Installation::read(&state.path().join("custodian"))
+        .unwrap()
+        .unwrap();
+    let shared = Arc::new(MemoryKeyStore::new());
+    let compute =
+        Arc::new(ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::new(16).unwrap()).unwrap());
+    let config = |key_store| CustodianConfig {
+        deployment_keys: Some(shared.clone()),
+        key_store,
+        verifier: Some(pins.client(compute.clone(), Arc::new(SystemClock)).unwrap()),
+        store: StoreConfig::Postgres(pool.clone()),
+        clock: Arc::new(SystemClock),
+        network: None,
+        compute: compute.clone(),
+        conformance: rtk_custodian::ConformanceInput {
+            issued_at: SystemClock.now(),
+            facts: rtk_secrets::custody::Conformance {
+                claimed: rtk_types::CustodianClass::Sc3,
+                signed_build_statement: false,
+                kt_digest_bound: false,
+                every_construction_listed: false,
+                reproducible_harness_pass: false,
+                pinned_vendor_attestation: false,
+                key_build_binding: false,
+                attested_until: None,
+            },
+            build_digest: [7; 32],
+            constructions: vec!["shared store".into()],
+        },
+        cells: rtk_custodian::CellBackend::Unavailable,
+        rng: Box::new(OsRng),
+        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        reviewed_adapters: Default::default(),
+    };
+    let owner = Arc::new(MemoryKeyStore::new());
+    let first = Custodian::open(config(owner.clone())).await.unwrap();
+    let key = first.identity().statement_key;
+    deployment.install(&mut parties, &plan, &Value::Null, &json!(key));
+    let db = pool.get().await.unwrap();
+    db.batch_execute(
+        "
+        CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'publication interrupted'; END $$;
+        CREATE TRIGGER interrupt BEFORE UPDATE ON custodian_verifier
+        FOR EACH ROW EXECUTE FUNCTION reject_write();
+    ",
+    )
+    .await
+    .unwrap();
+    let device = rtk_types::DeviceId::from_bytes([1; 16]);
+    let error = first.provision_device(device, key, &[]).await.unwrap_err();
+    assert_eq!(error.reason, "write verifier state");
+    drop(first);
+    let sequence = async || {
+        db.query_one("SELECT sequence FROM custodian_head WHERE id=1", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    assert_eq!(sequence().await, 0);
+    db.batch_execute("DROP TRIGGER interrupt ON custodian_verifier")
+        .await
+        .unwrap();
+    let peer = Custodian::open(config(Arc::new(MemoryKeyStore::new())))
+        .await
+        .unwrap();
+    assert_ne!(key, peer.identity().statement_key);
+    assert_eq!(sequence().await, 1);
+    let first = Custodian::open(config(owner)).await.unwrap();
+    let other = rtk_types::DeviceId::from_bytes([2; 16]);
+    assert_eq!(
+        first
+            .provision_device(other, key, &[])
+            .await
+            .unwrap_err()
+            .outcome,
+        rtk_types::Outcome::PolicyDenied
+    );
+    first.provision_device(device, key, &[]).await.unwrap();
+    assert_eq!(sequence().await, 1);
+}
