@@ -1192,10 +1192,6 @@ pub(crate) fn apply_thread(
             return Err(Outcome::PolicyDenied.into());
         }
         if let Some(retention) = retention {
-            // What the space itself lives by is sent there.
-            if announcement.thread == record.main_thread {
-                return Err(Outcome::PolicyDenied.into());
-            }
             check_thread_retention(&record.policy, retention)?;
             let key = space::thread_key(record.space, announcement.thread);
             if let Some(previous) = ctx.tx.get::<RetentionClass>(THREAD_RETENTION, &key)?
@@ -1246,7 +1242,6 @@ pub(crate) fn record_shared_thread(
     }
     if let Some(retention) = retention
         && !tx.exists(THREAD_RETENTION, &key)?
-        && announcement.thread != space::load(tx, space)?.main_thread
     {
         tx.put(THREAD_RETENTION, &key, retention)?;
     }

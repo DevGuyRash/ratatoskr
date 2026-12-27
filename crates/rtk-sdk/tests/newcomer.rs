@@ -7175,3 +7175,43 @@ async fn what_a_commit_or_a_right_rests_on_does_not_go_early() {
     }
     t.close(vec![m]).await;
 }
+
+/// Alice raised the space's ceiling, and the control in which she did never reached Bob. He knows that he
+/// lacks something. He stops everybody's agents, and names no ceiling, because the one he knows would
+/// make his stop void. It counts for everybody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_missed_that_the_ceiling_was_raised_can_still_stop_agents() {
+    let mut t = team(13_801).await;
+    let write = write("stopper", 0, &["andon"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, write, &[&t.alice, &t.bob])
+        .await;
+    let ceiling = async |t: &Team, hours: u64| {
+        let base = t.alice.endpoint.space_info(t.space).await.unwrap();
+        let change = rtk_sdk::space_management::PolicyChange {
+            retention: Some(at_most(DurationMs::from_hours(hours))),
+            ..Default::default()
+        };
+        let set = t
+            .alice
+            .endpoint
+            .change_space_policy(t.space, base.policy_generation, change);
+        let (id, _) = set.await.unwrap();
+        t.a.wait_accepted(id, WAIT).await.unwrap()
+    };
+    ceiling(&t, 2).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.away().await;
+    let raised = ceiling(&t, 4).await;
+    deliver_altered(&t, &t.bob, &[raised], withhold).await;
+    assert!(t.held(&t.bob).await);
+    t.back().await;
+    let stopped = stop(&t, &t.bob, t.b.as_ref().unwrap()).await;
+    let log = t.broker.log(t.space).await;
+    let mut sent = log.iter().map(|item| (item.annotation.statement.seq, item));
+    let (_, sent) = sent.find(|(seq, _)| *seq == stopped).unwrap();
+    assert_eq!(sent.header.statement.retention_class.ceiling(), None);
+    t.caught_up(&[&t.alice]).await;
+    let stops = t.alice.endpoint.andons(t.space).await.unwrap();
+    assert!(stops[0].1.stop_execution);
+    t.close(vec![]).await;
+}
