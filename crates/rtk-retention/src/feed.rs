@@ -264,17 +264,20 @@ impl BurnFeed {
             return Err(Error::Unverifiable("incomplete burn sync or clock skew"));
         }
         require(head.journal.hash == self.head.hash.0, "burn head fork")?;
-        if let Some(old) = &self.confirmed {
-            require(
-                head.through >= old.through && head.at >= old.at,
-                "burn head regression",
-            )?;
-        }
         require(
             self.burned.keys().all(|target| target.seq <= head.through)
                 && self.latest_burn.is_none_or(|at| at <= head.at),
             "head behind known burn",
         )?;
+        if let Some(old) = &self.confirmed {
+            require(head.at >= old.at, "burn head regression")?;
+            // A restore can shorten the message log even with the authority journal
+            // intact (§19). Keep the signed high-water mark and close the gate.
+            if head.through < old.through {
+                self.needs_sync = true;
+                return Err(Error::Refused(Outcome::BrokerRecordRegressed));
+            }
+        }
         self.confirmed = Some(head.clone());
         self.needs_sync = false;
         Ok(())
