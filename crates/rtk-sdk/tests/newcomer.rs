@@ -6229,3 +6229,310 @@ async fn another_device_of_the_same_principal_ends_the_doubt_it_raised() {
     t.works_it_out(&clock, &[&phone], settled).await;
     t.close(vec![p]).await;
 }
+
+/// The agent missed the issuer certificate. The grant and the stop depend on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_under_an_unread_key() {
+    stop_under_unread_key(12_100, false, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_under_an_unread_key_before_a_join() {
+    stop_under_unread_key(12_110, true, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_stop_under_an_unread_key() {
+    stop_under_unread_key(12_120, false, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_stop_under_an_unread_key_before_a_join() {
+    stop_under_unread_key(12_130, true, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_under_an_unread_key_certified_before_the_issuer_had_the_right() {
+    stop_under_unread_key(12_140, false, false, true).await;
+}
+
+async fn stop_under_unread_key(seed: u64, joins: bool, missing_stop: bool, key_first: bool) {
+    let clock = clock_at(-3 * 60 * 60 * 1000);
+    let t = team_on(Pki::new(clock.clone()), seed).await;
+    let space = t.space;
+    let agent = Member::enroll(&t.pki, seed + 2, PrincipalKind::Agent).await;
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &agent).await;
+    }
+    let c = t.connect(&agent).await;
+    t.admit(&agent).await;
+    t.confirmed(&agent).await;
+    let (dave, d) = person(&t, seed + 3, &[&t.alice, &t.bob, &agent]).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    let all = [&t.alice, &t.bob, &agent, &dave];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, space).await;
+    }
+    let lead = write("lead", 0, &["grant:issue", "andon"], &[t.bob.principal]);
+    if !key_first {
+        t.role(RoleMutation::Create, lead.clone(), &all).await;
+    }
+    let work = running_request(&t).await;
+    t.caught_up(&all).await;
+    agent.endpoint.dispatch(work).await.unwrap();
+    let tool = async || {
+        let asked = agent
+            .endpoint
+            .authorize_tool(work, "send".into(), Vec::new());
+        asked.await.map(drop).map_err(|error| error.outcome())
+    };
+    tool().await.unwrap();
+    c.close().await;
+
+    let others = [&t.alice, &t.bob, &dave];
+    let certificate = if key_first {
+        let key = harmless(&t, &t.bob).await;
+        t.role(RoleMutation::Create, lead, &others).await;
+        key
+    } else {
+        Seq(t.info_cursor(&t.bob).await.0 + 1)
+    };
+    let until = t
+        .bob
+        .endpoint
+        .now()
+        .saturating_add(DurationMs::from_mins(30));
+    let grant = t.bob.endpoint.issue_grant(
+        space,
+        dave.principal,
+        dave.endpoint.device_key(),
+        rights(&["andon"]),
+        until,
+        None,
+    );
+    grant.await.unwrap();
+    eventually(&dave.endpoint, || async {
+        let policy = dave.endpoint.managed_policy(space).await.unwrap();
+        policy.grants.len() == 1
+    })
+    .await;
+    let stopped = stop(&t, &dave, &d).await;
+    t.caught_up(&[&t.alice, &t.bob, &dave]).await;
+    for member in [&t.alice, &t.bob, &dave] {
+        let held = member.endpoint.andons(space).await.unwrap();
+        assert!(held[0].1.stop_execution, "everybody else holds the stop");
+    }
+    let mut missing = vec![certificate];
+    if missing_stop {
+        missing.push(stopped);
+    }
+    let mut others = Vec::new();
+    if joins {
+        let (erin, e) = person(&t, seed + 4, &[&t.alice, &t.bob, &agent, &dave]).await;
+        t.admit(&erin).await;
+        others.push((erin, e));
+    }
+    deliver_altered(&t, &agent, &missing, withhold).await;
+    assert!(
+        t.info_cursor(&agent).await >= stopped,
+        "it is past the stop"
+    );
+    if joins {
+        common::confirm_growth(&agent, space).await;
+    }
+    assert_eq!(tool().await, Err(Outcome::PolicyDenied));
+    let c = t.connect(&agent).await;
+    if joins {
+        t.asks_to_return(&agent, &t.alice).await;
+        let welcome = returning(&t, &agent, (&t.alice, &t.a)).await;
+        agent.endpoint.accept_welcome(welcome).await.unwrap();
+    }
+    t.works_it_out(&clock, &all, async || !t.held(&agent).await)
+        .await;
+    let stops = agent.endpoint.andons(space).await.unwrap();
+    assert!(stops[0].1.stop_execution);
+    assert_eq!(tool().await, Err(Outcome::PolicyDenied));
+    common::confirm_growth(&dave, space).await;
+    let lift = dave
+        .endpoint
+        .andon(space, AndonScope::Space, AndonControl::StopExecution, false);
+    d.wait_accepted(lift.await.unwrap(), WAIT).await.unwrap();
+    t.caught_up(&[&agent]).await;
+    common::confirm_growth(&agent, space).await;
+    tool().await.unwrap();
+    let mut clients = vec![c, d];
+    clients.extend(others.into_iter().map(|(_, client)| client));
+    t.close(clients).await;
+}
+
+async fn running_request(t: &Team) -> rtk_types::MessageRef {
+    let space = t.space;
+    let thread = t
+        .alice
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let op = "send".to_owned();
+    let valid = DurationMs::from_mins(30);
+    let capability = t
+        .alice
+        .endpoint
+        .request_capability(space, op.clone(), valid);
+    let capability = capability.await.unwrap();
+    let (id, _) = t
+        .alice
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread,
+            op,
+            args: Vec::new(),
+            capability,
+            deadline: t
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    t.alice.endpoint.sent_ref(id).await.unwrap()
+}
+
+/// A member without andon sends an invalid stop. Only the member missing a key waits,
+/// and only until it can judge the stop again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invalid_stop_under_an_unread_key_waits_only_for_the_copy() {
+    let clock = clock_at(-3 * 60 * 60 * 1000);
+    let t = team_on(Pki::new(clock.clone()), 12_151).await;
+    let (carol, c) = carol_of(&t, 12_153).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    let all = [&t.alice, &t.bob, &carol];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let work = running_request(&t).await;
+    t.caught_up(&all).await;
+    let tool = async |member: &Member| {
+        member
+            .endpoint
+            .authorize_tool(work, "send".into(), Vec::new())
+            .await
+    };
+    tool(&carol).await.unwrap();
+    c.close().await;
+    let missing = harmless(&t, &t.bob).await;
+    deliver_altered(&t, &carol, &[missing], withhold).await;
+    tool(&carol).await.unwrap();
+    let body = (AndonScope::Space, AndonControl::StopExecution, true);
+    let stop = t
+        .send_raw(&t.bob, "rtk-sdk.andon/2", rtk_codec::to_vec(&body).unwrap())
+        .await;
+    t.b.as_ref()
+        .unwrap()
+        .wait_accepted(stop, WAIT)
+        .await
+        .unwrap();
+    t.caught_up(&[&t.alice]).await;
+    deliver_altered(&t, &carol, &[], withhold).await;
+    tool(&t.alice).await.unwrap();
+    assert_eq!(
+        tool(&carol).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let c = t.connect(&carol).await;
+    t.works_it_out(&clock, &all, async || !t.held(&carol).await)
+        .await;
+    assert!(carol.endpoint.andons(t.space).await.unwrap().is_empty());
+    tool(&carol).await.unwrap();
+    t.close(vec![c]).await;
+}
+
+/// Carol missed that Bob granted Dave something. Bob has lost the right to grant since, which she
+/// read. Everybody is honest. Alice lets her in again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_after_a_grant_whose_issuer_lost_the_right() {
+    for ran_out in [false, true] {
+        let clock = clock_at(-3 * 60 * 60 * 1000);
+        let seed = if ran_out { 12_021 } else { 12_011 };
+        let t = team_on(Pki::new(clock.clone()), seed).await;
+        let (carol, c) = carol_of(&t, seed + 2).await;
+        t.admit(&carol).await;
+        t.confirmed(&carol).await;
+        let (dave, d) = person(&t, seed + 3, &[&t.alice, &t.bob, &carol]).await;
+        t.admit(&dave).await;
+        t.confirmed(&dave).await;
+        let all = [&t.alice, &t.bob, &carol, &dave];
+        t.caught_up(&all).await;
+        for member in all {
+            common::confirm_growth(member, t.space).await;
+        }
+        let mut lead = write(
+            "lead",
+            0,
+            &["grant:issue", "call:start"],
+            &[t.bob.principal],
+        );
+        let end = t
+            .alice
+            .endpoint
+            .now()
+            .saturating_add(DurationMs::from_mins(10));
+        lead.expires = ran_out.then_some(end);
+        t.role(RoleMutation::Create, lead, &all).await;
+        // Bob certifies his key now, so that only the grant is missing later.
+        harmless(&t, &t.bob).await;
+        t.caught_up(&all).await;
+        c.close().await;
+        let until = t.bob.endpoint.now();
+        let grant = t.bob.endpoint.issue_grant(
+            t.space,
+            dave.principal,
+            dave.endpoint.device_key(),
+            rights(&["call:start"]),
+            until.saturating_add(DurationMs::from_mins(30)),
+            None,
+        );
+        grant.await.unwrap();
+        eventually(&t.alice.endpoint, || async {
+            let policy = t.alice.endpoint.managed_policy(t.space).await.unwrap();
+            policy.grants.len() == 1
+        })
+        .await;
+        let missing = t.info_cursor(&t.alice).await;
+        deliver_altered(&t, &carol, &[missing], withhold).await;
+        // Somebody joins, which takes nothing from anybody.
+        let (erin, e) = person(&t, seed + 4, &[&t.alice, &t.bob, &carol, &dave]).await;
+        t.admit(&erin).await;
+        let c = t.connect(&carol).await;
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        assert_eq!(t.state(&carol).await, SpaceState::Active);
+        clock.advance(DurationMs::from_mins(11));
+        t.sees_what_is_current(&[&t.alice, &t.bob, &carol, &dave, &erin])
+            .await;
+        t.asks_to_return(&carol, &t.alice).await;
+        let welcome = returning(&t, &carol, (&t.alice, &t.a)).await;
+        carol.endpoint.accept_welcome(welcome).await.unwrap();
+        assert_eq!(t.state(&carol).await, SpaceState::Active);
+        let policy = carol.endpoint.managed_policy(t.space).await.unwrap();
+        assert_eq!(policy.grants.len(), 1);
+        let view = carol
+            .endpoint
+            .authority(t.space, dave.principal, None)
+            .await
+            .unwrap();
+        assert_eq!(view.grants.is_empty(), ran_out);
+        t.close(vec![c, d, e]).await;
+    }
+}

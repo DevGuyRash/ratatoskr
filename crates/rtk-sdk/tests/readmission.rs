@@ -1482,3 +1482,50 @@ async fn a_late_welcome_of_a_stay_in_the_middle_costs_no_other_space() {
     .await;
     t.close().await;
 }
+
+/// Bob is let in again `times` times and no Welcome reaches him. Then he is removed and invited anew, let in
+/// again once, and removed. The Welcome of the new invitation reaches him late, and his program starts
+/// again. His other space has nothing to do with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_invitation_after_many_returns_costs_no_other_space() {
+    for (seed, times) in [(7801, 5u8), (7811, 63)] {
+        let mut t = behind(seed).await;
+        for id in 1..=times {
+            t.lets_him_in_by_hand(id).await;
+        }
+        let removes = async || {
+            let removal = t.alice.endpoint.remove_device(t.group, t.bob.device).await;
+            t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+            judged(&t.alice, &t.a, t.group).await;
+        };
+        removes().await;
+        let invitation = t.alice.endpoint.invite(t.group, t.bob.principal).await;
+        let decided = t
+            .bob
+            .endpoint
+            .consider_invitation(invitation.unwrap())
+            .await;
+        let offer = match decided.unwrap() {
+            rtk_sdk::JoinDecision::Offer(offer) => *offer,
+            rtk_sdk::JoinDecision::Held { .. } => sdk::accept_from_airlock(&t.bob, t.group).await,
+            other => panic!("{other:?}"),
+        };
+        let pending = t.alice.endpoint.admit(offer).await.unwrap();
+        t.a.wait_accepted(pending.commit, WAIT).await.unwrap();
+        judged(&t.alice, &t.a, t.group).await;
+        let late = t.alice.endpoint.welcome(pending).await.unwrap();
+        t.lets_him_in_by_hand(times + 1).await;
+        removes().await;
+        close_broker_client(t.b.take().unwrap()).await;
+        t.bob.endpoint.accept_welcome(late).await.unwrap();
+        t.starts_again().await;
+        assert_eq!(
+            state(&t.bob, t.other).await,
+            SpaceState::Active,
+            "{times} returns"
+        );
+        t.back().await;
+        judged(&t.bob, t.b(), t.other).await;
+        t.close().await;
+    }
+}
