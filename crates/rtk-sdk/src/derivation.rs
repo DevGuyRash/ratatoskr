@@ -2012,6 +2012,9 @@ pub(crate) fn pending_deletion(ctx: &Ctx<'_>, message: MessageRef) -> Result<boo
         for (cursor, (source, copy)) in rows {
             if source == message
                 && copy.space != source.space
+                && !ctx
+                    .tx
+                    .exists("compact-tombstone", &seq_key(copy.space, copy.seq))?
                 && !crate::facts::proven(ctx.tx, copy)?
             {
                 return Ok(true);
@@ -2041,15 +2044,27 @@ fn retire_burn(ctx: &Ctx<'_>, key: &[u8]) -> Result<()> {
     ctx.tx.delete(BURNS, key)
 }
 
+fn copy_floor(ctx: &Ctx<'_>, copy: MessageRef) -> Result<Option<Timestamp>> {
+    let Some(held) = crate::receive::message(ctx.tx, copy.space, copy.seq)? else {
+        // Compaction removes the message and full tombstone before a
+        // later source burn can walk the retained derivative references.
+        return Ok(None);
+    };
+    if held.reference() != copy
+        || crate::facts::proven(ctx.tx, copy)?
+        || !participating(ctx.tx, copy.space)?
+    {
+        return Ok(None);
+    }
+    let record = crate::space::load(ctx.tx, copy.space)?;
+    crate::ops::burn_floor(ctx, &record, &held).map(Some)
+}
+
 // Reserve the retry before I/O so a timeout, restart or overlapping pass
 // cannot bypass backoff. A successful submission retires both rows.
 fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
     let mut ready = Vec::new();
     for (key, copy) in next_page::<MessageRef>(ctx.tx, BURNS)? {
-        if !participating(ctx.tx, copy.space)? || crate::facts::proven(ctx.tx, copy)? {
-            retire_burn(ctx, &key)?;
-            continue;
-        }
         let (due, attempts, waiting_for) = ctx
             .tx
             .get::<(Timestamp, u8, Option<Timestamp>)>(BURN_RETRY, &key)?
@@ -2057,35 +2072,35 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
         if waiting_for.is_none() && due > ctx.now {
             continue;
         }
-        let held = crate::receive::held(ctx.tx, copy)?;
-        let record = crate::space::load(ctx.tx, copy.space)?;
-        let floor = crate::ops::burn_floor(ctx, &record, &held)?;
-        // A space can lift a hold early. Only a wait for that floor
-        // can be shortened by policy, never a retry after a failure.
-        if waiting_for == Some(floor) && due > ctx.now {
-            continue;
-        }
         let spread = u64::from_be_bytes(ctx.random()) % 5_000;
-        // Lifting a hold wakes every member on the same policy notice.
-        let lifted = waiting_for.is_some_and(|old| old > floor);
-        let retry = if floor > ctx.now || lifted {
-            (
-                floor
-                    .max(ctx.now)
-                    .saturating_add(DurationMs::from_millis(spread)),
-                attempts,
-                Some(floor),
-            )
-        } else {
-            ready.push((key.clone(), copy));
-            let delay = (5_000_u64 << attempts.min(6)).min(295_000) + spread;
-            (
-                ctx.now.saturating_add(DurationMs::from_millis(delay)),
-                attempts.saturating_add(1),
-                None,
-            )
-        };
-        ctx.tx.put(BURN_RETRY, &key, &retry)?;
+        match copy_floor(ctx, copy) {
+            Ok(None) => {
+                retire_burn(ctx, &key)?;
+                continue;
+            }
+            Ok(Some(floor)) => {
+                if waiting_for == Some(floor) && due > ctx.now {
+                    continue;
+                }
+                if floor > ctx.now || waiting_for.is_some_and(|old| old > floor) {
+                    let next = floor
+                        .max(ctx.now)
+                        .saturating_add(DurationMs::from_millis(spread));
+                    ctx.tx
+                        .put(BURN_RETRY, &key, &(next, attempts, Some(floor)))?;
+                    continue;
+                }
+                ready.push((key.clone(), copy));
+            }
+            Err(error) => tracing::warn!(outcome=%error.outcome(),"projection floor unavailable"),
+        }
+        let delay = (5_000_u64 << attempts.min(6)).min(295_000) + spread;
+        let next = ctx.now.saturating_add(DurationMs::from_millis(delay));
+        ctx.tx.put(
+            BURN_RETRY,
+            &key,
+            &(next, attempts.saturating_add(1), None::<Timestamp>),
+        )?;
     }
     Ok(ready)
 }
@@ -2238,7 +2253,10 @@ impl BrokerClient {
                     unwatch(ctx.tx, &key)?;
                     return Ok(None);
                 }
-                let held = crate::receive::held(ctx.tx, target)?;
+                let Some(held) = crate::receive::message(ctx.tx, target.space, target.seq)? else {
+                    unwatch(ctx.tx, &key)?;
+                    return Ok(None);
+                };
                 schedule(ctx.tx, &key, next_check(ctx.now))?;
                 Ok(Some(held.header))
             })
@@ -2330,9 +2348,6 @@ impl BrokerClient {
             .buffer_unordered(8);
         while let Some(result) = checks.next().await {
             if let Err(error) = result {
-                if !crate::receive::item_error(&error) {
-                    return Err(error);
-                }
                 tracing::debug!(outcome=%error.outcome(),"projection check deferred");
             }
         }
@@ -2386,10 +2401,9 @@ impl BrokerClient {
                     burned += usize::from(new);
                     self.endpoint.run(move |ctx| retire_burn(ctx, &key)).await?;
                 }
-                Ok(Err(error)) if crate::receive::item_error(&error) => {
+                Ok(Err(error)) => {
                     tracing::debug!(outcome=%error.outcome(),"projection deletion deferred");
                 }
-                Ok(Err(error)) => return Err(error),
             }
         }
         let deadline = tokio::time::Instant::now() + ROUND;
@@ -2400,10 +2414,10 @@ impl BrokerClient {
                 for (key, files) in
                     next_page::<rtk_broker::wire::RemoveProjectionFiles>(ctx.tx, REMOVE)?
                 {
-                    if participating(ctx.tx, files.header.statement.space)? {
-                        active.push((key, files));
-                    } else {
-                        ctx.tx.delete(REMOVE, &key)?;
+                    match participating(ctx.tx, files.header.statement.space) {
+                        Ok(true) => active.push((key, files)),
+                        Ok(false) => ctx.tx.delete(REMOVE, &key)?,
+                        Err(error) => tracing::warn!(outcome=%error.outcome(),"projection file cleanup deferred"),
                     }
                 }
                 Ok(active)
@@ -2427,10 +2441,9 @@ impl BrokerClient {
                         .run(move |ctx| ctx.tx.delete(REMOVE, &key))
                         .await?
                 }
-                Err(error) if crate::receive::item_error(&error) => {
+                Err(error) => {
                     tracing::debug!(outcome=%error.outcome(),"projection file cleanup deferred");
                 }
-                Err(error) => return Err(error),
             }
         }
         Ok(burned)
