@@ -374,13 +374,44 @@ async fn a_lost_hook_declaration_is_unknown_and_the_registration_exists() {
     broker.stop().await;
 }
 
-/// The ceiling of a space is lowered to a minute after a message was sent that names none. It ends while
-/// a member's webhook is about to be handed the message, and the broker cannot say so yet. The webhook
-/// gets the burn instead.
+/// A sink that keeps its worker once it was handed something (`taken`) until `free` is closed.
+struct Occupied {
+    taken: tokio::sync::Semaphore,
+    free: tokio::sync::Semaphore,
+}
+
+impl rtk_broker::FrameSink for Occupied {
+    fn key(&self) -> Vec<u8> {
+        b"occupied".to_vec()
+    }
+
+    fn deliver(
+        &self,
+        _: rtk_types::DeviceId,
+        _: Vec<Frame>,
+        _: rtk_broker::Authority,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        self.taken.add_permits(1);
+        Box::pin(async {
+            let _ = self.free.acquire().await;
+            true
+        })
+    }
+}
+
+/// The ceiling of a space is lowered to a minute after a message was sent that names none, and ends when a
+/// member's webhook is about to be handed the message. The webhook gets the burn instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_webhook_gets_nothing_past_a_ceiling_that_was_lowered() {
-    use rtk_broker::wire::{MemberHook, MemberHookAction, MemberHookStatus, Notice};
     let _alone = ONE_AT_A_TIME.lock().await;
+    for while_queued in [false, true] {
+        lowered_before_a_webhook_gets_it(while_queued).await;
+    }
+}
+
+/// With `while_queued`, the ceiling is lowered when the delivery already waits for a worker.
+async fn lowered_before_a_webhook_gets_it(while_queued: bool) {
+    use rtk_broker::wire::{MemberHook, MemberHookAction, MemberHookStatus, Notice};
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let clock = Arc::new(rtk_env::ManualClock::new(now()));
     let sink = rtk_testkit::WebhookSink::start(&env.ca).await;
@@ -395,9 +426,14 @@ async fn a_webhook_gets_nothing_past_a_ceiling_that_was_lowered() {
     let options = |member_network| Start {
         clock: Some(clock.clone()),
         member_network,
+        limits: Limits {
+            pool_workers: 1,
+            ..Start::default().limits
+        },
         ..Start::default()
     };
     let (owner, member) = (env.org.identity(), env.org.identity());
+    let busy = env.org.identity();
 
     let broker = env.start(options(Some(network.clone()))).await;
     let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
@@ -423,21 +459,31 @@ async fn a_webhook_gets_nothing_past_a_ceiling_that_was_lowered() {
     let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
     let sent = send_text(&mut alice, space, 1, b"from before the ceiling").await;
     let sent = sent.annotation.statement;
+    let mut carol = Client::connect(broker.addr, &env.ca, &busy).await;
+    let elsewhere = create_space(&mut carol).await;
+    send_text(&mut carol, elsewhere, 0, b"keeps the worker").await;
     let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
     policy.generation = Generation(2);
     let change = rtk_broker::retention_policy::Change {
         policy: rtk_broker::wire::PolicyChange { space, policy },
         retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_mins(1))).unwrap(),
     };
-    let lower = alice.corr_frame(Frame {
+    let lower = Frame {
         cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
         op: "retention.policy".into(),
         corr: 0,
         body: rtk_codec::to_vec(&Signed::sign(change, &owner.key).unwrap()).unwrap(),
-    });
-    open_or_refusal::<AuthorityAck>(&alice.call_frame(lower).await).unwrap();
+    };
+    let lower = async |alice: &mut Client| {
+        let lower = alice.corr_frame(lower.clone());
+        open_or_refusal::<AuthorityAck>(&alice.call_frame(lower).await).unwrap();
+    };
+    if !while_queued {
+        lower(&mut alice).await;
+    }
     broker.stop().await;
     alice.abort();
+    carol.abort();
 
     // It writes down whom it hands a message before it asks whether the message is still there.
     let mut key = Vec::new();
@@ -452,8 +498,26 @@ async fn a_webhook_gets_nothing_past_a_ceiling_that_was_lowered() {
         env.query_count(Db::Primary, length, &history).await
     };
     let before = handed().await;
-    let gap = Held::at("broker.before_member_transport_reply", 3_000);
+    let found = "broker.before_member_transport_reply";
+    let gap = Held::at(found, 10_000);
     let broker = env.start(options(Some(network))).await;
+    let occupied = Arc::new(Occupied {
+        taken: tokio::sync::Semaphore::new(0),
+        free: tokio::sync::Semaphore::new(0),
+    });
+    let all = vec![rtk_proto::Cursor {
+        space: elsewhere,
+        after: rtk_types::Seq(0),
+    }];
+    let webhooks = rtk_broker::PoolClass::Webhooks;
+    let attached = broker
+        .running
+        .attach_sink(webhooks, &busy, all, occupied.clone())
+        .await;
+    let _attached = attached.unwrap();
+    let taken = tokio::time::timeout(WAIT, occupied.taken.acquire()).await;
+    taken.expect("the worker is busy").unwrap().forget();
+    drop(gap);
     let deadline = tokio::time::Instant::now() + WAIT;
     while handed().await == before {
         assert!(
@@ -462,13 +526,18 @@ async fn a_webhook_gets_nothing_past_a_ceiling_that_was_lowered() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    if while_queued {
+        lower(&mut alice).await;
+    }
+    let gap = Held::at(found, 3_000);
+    occupied.free.close();
     // By now the broker has found the message and holds its answer back.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     clock.advance(DurationMs::from_secs(61));
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     drop(gap);
 
-    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
     let read = rtk_proto::CursorRead {
         space,
         after: rtk_types::Seq(sent.seq.0 - 1),
