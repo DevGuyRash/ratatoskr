@@ -277,7 +277,9 @@ impl Custodian {
         {
             durable.halted = Some(Outcome::PolicyDenied);
         }
-        let halted = durable.halted.is_some();
+        // During handover only the command may resume. Settlement would
+        // require another write against the retiring set.
+        let halted = durable.halted.is_some() || durable.handover.is_some();
         let inner = Arc::new(Inner {
             #[cfg(feature = "adapter-platform")]
             platform_sessions: Default::default(),
@@ -976,7 +978,11 @@ impl Custodian {
         }
         // The pending write, full snapshot and quorum futures would otherwise
         // occupy space in every nested read, including local-only operations.
-        Box::pin(self.refresh_snapshot(durable)).await
+        Box::pin(self.refresh_snapshot(durable)).await?;
+        if durable.handover.is_some() {
+            return Err(Outcome::EpochStale.into());
+        }
+        Ok(())
     }
 
     async fn refresh_snapshot(&self, durable: &mut Durable) -> Result<()> {

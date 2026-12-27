@@ -546,7 +546,7 @@ To hide a listing on this broker, add a top-level `suppressed_cards = [{ princip
 
 ### Custodian commit recovery and verifier time (§7.11)
 
-With an installed verifier set, the custodian reserves the next write in its store before asking for votes. A restart or a second member sharing the store finishes that sealed write before making another decision or handing over to a successor. The reservation grants no use. Keep the store and key store together, including the next wrapping key during a rotation. A missing quorum blocks progress until it returns.
+With an installed verifier set, the custodian reserves the next write in its store before asking for votes. A restart or a second member sharing the store finishes that sealed write before making another decision or handing over to a successor. The reservation grants no use. Before asking the old set to freeze, verifier-change reserves the current head for that transition. If interrupted, repeat the same command with the same plan. Custody cannot write against that head until the change finishes. Keep the store and key store together, including the next wrapping key during a rotation. A missing quorum blocks progress until it returns.
 
 The custodian proposes an hourly epoch. Each installed verifier refuses to sign an advance beyond its own current hour and journals its signed step with the head. Keep the clocks of the custodian and verifiers synchronized. A fast custodian alone cannot move the quorum into the future. A fast quorum together with a fast custodian, or a fast local bootstrap clock, can still defer the next allowance until time catches up. Rolling back the counter would renew spent allowance.
 

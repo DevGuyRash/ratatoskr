@@ -21,6 +21,9 @@ pub(crate) struct HeadRecord {
     /// Last signed epoch step, for a member that missed the boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<rtk_proto::Signed<crate::verifier::AuthorizeRequest>>,
+    /// Reserve this exact head for a verifier barrier before any freeze vote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<[u8; 32]>,
     /// Authenticated intent only. The anchored head and live records are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<serde_bytes::ByteBuf>,

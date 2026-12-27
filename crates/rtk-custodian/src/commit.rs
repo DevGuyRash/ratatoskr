@@ -603,6 +603,7 @@ pub(crate) struct Durable {
     pub halted: Option<Outcome>,
     /// COMMIT may still be in flight. Serialize with it before trusting a snapshot.
     pub uncertain: bool,
+    pub handover: Option<[u8; 32]>,
 }
 
 pub(crate) fn verifier_set(keys: &CustodianKeys) -> Result<VerifierSet> {
@@ -707,6 +708,7 @@ impl Durable {
             certificate: self.certificate.clone(),
             counter: self.counter,
             step: self.step.clone(),
+            handover: self.handover,
             pending: None,
         }
     }
@@ -723,6 +725,7 @@ impl Durable {
         })?;
         let digests = BTreeMap::new();
         let head = HeadRecord {
+            handover: None,
             pending: None,
             certificate: Vec::new(),
             step: None,
@@ -744,6 +747,7 @@ impl Durable {
                 verifier,
                 counter,
                 halted: None,
+                handover: None,
                 uncertain: false,
             },
             head,
@@ -782,6 +786,7 @@ impl Durable {
             counter: head.counter,
             certificate: head.certificate,
             step: head.step,
+            handover: head.handover,
             halted,
             uncertain: false,
         })
@@ -996,6 +1001,7 @@ impl Durable {
         let write = Write {
             expected: Some(self.head_record()),
             head: HeadRecord {
+                handover: None,
                 pending: None,
                 step: changes.step.clone().or_else(|| self.step.clone()),
                 certificate: self.certificate.clone(),
