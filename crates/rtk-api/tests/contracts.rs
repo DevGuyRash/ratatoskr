@@ -430,10 +430,16 @@ fn decoder_locates_bad_arguments_without_printing_values() {
             .as_deref(),
         Some("/page/~0~1`, expected bad")
     );
+    assert_eq!(
+        spec.invalid_argument_path(br#"{"query":"q","page":{"old":1,"limit":2,"old":3}}"#)
+            .as_deref(),
+        Some("/page/old")
+    );
     for bytes in [
         br#"{"query":"q","page":{"limit":"private"}}"#.as_slice(),
         b"{\n  \"query\":\"q\",\n  \"page\":{}\n}",
         br#"{"query":"q","page":{"limit":257  }}"#,
+        br#"{"query":"q","page":{"limit":"bad"},"page":{"limit":2}}"#,
     ] {
         assert_eq!(
             spec.invalid_argument_path(bytes).as_deref(),

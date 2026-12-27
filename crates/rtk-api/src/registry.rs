@@ -434,11 +434,31 @@ impl OperationSpec {
         while bytes.get(at)?.is_ascii_whitespace() {
             at = at.checked_sub(1)?;
         }
-        // RawValue borrows the exact input span, even for escaped strings.
+        // Preserve source order and duplicate keys. A map would discard the
+        // first occurrence even when that is where decoding stopped.
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = Vec<(String, &'de RawValue)>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut fields = Vec::new();
+                while let Some(field) = map.next_entry()? {
+                    fields.push(field);
+                }
+                Ok(fields)
+            }
+        }
         let mut node: &RawValue = serde_json::from_slice(bytes).ok()?;
-        let contains = |child: &RawValue| {
+        // The first value ending past the error contains it or belongs to
+        // the rejected key. RawValue borrows its exact span from the input.
+        let past = |child: &RawValue| {
             let start = child.get().as_ptr() as usize - bytes.as_ptr() as usize;
-            (start..start + child.get().len()).contains(&at)
+            start + child.get().len() > at
         };
         let mut path = String::new();
         let mut push = |name: &str| {
@@ -447,42 +467,30 @@ impl OperationSpec {
         };
         loop {
             let next = match node.get().as_bytes().first()? {
-                b'{' => serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(
-                    node.get(),
+                b'{' => serde::Deserializer::deserialize_map(
+                    &mut serde_json::Deserializer::from_str(node.get()),
+                    Fields,
                 )
                 .ok()?
                 .into_iter()
-                .find(|(_, child)| contains(child)),
+                .find(|(_, child)| past(child)),
                 b'[' => serde_json::from_str::<Vec<&RawValue>>(node.get())
                     .ok()?
                     .into_iter()
                     .enumerate()
-                    .find(|(_, child)| contains(child))
+                    .find(|(_, child)| past(child))
                     .map(|(i, v)| (i.to_string(), v)),
                 _ => None,
             };
             let Some((name, child)) = next else { break };
             push(&name);
+            if child.get().as_ptr() as usize > bytes.as_ptr() as usize + at {
+                break;
+            }
             node = child;
         }
-        // The decoder reports unknown names verbatim, including embedded
-        // backticks. Take the complete name from the actual object's keys.
-        if message.starts_with("unknown field `") {
-            // At a rejected key the next value in source order is its value.
-            let fields =
-                serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(node.get())
-                    .ok()?;
-            let (name, _) = fields
-                .into_iter()
-                .filter_map(|(name, value)| {
-                    let start = value.get().as_ptr() as usize - bytes.as_ptr() as usize;
-                    (start > at).then_some((name, start))
-                })
-                .min_by_key(|(_, start)| *start)?;
-            push(&name);
-        } else if let Some((name, _)) = message
+        if let Some((name, _)) = message
             .strip_prefix("missing field `")
-            .or_else(|| message.strip_prefix("duplicate field `"))
             .and_then(|s| s.split_once('`'))
         {
             push(name);
