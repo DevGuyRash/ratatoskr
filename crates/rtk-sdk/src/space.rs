@@ -3855,7 +3855,21 @@ pub(crate) fn join_offer(
     let key_package = crate::endpoint::with_space_mls(ctx, invitation.statement.space, |p, v| {
         let kp = match &named {
             Some(bytes) => KeyPackage::decode(bytes, p, v)?,
-            None => KeyPackage::generate(p, signer, &cert, rtk_mls::KEY_PACKAGE_LIFETIME, v)?,
+            None => {
+                // OpenMLS checks a received KeyPackage against the OS clock.
+                // In elapsed-time process tests, issue its normal 84-day
+                // lifetime on that clock. Receivers still validate it on
+                // both clocks. The one-hour consent below uses elapsed time.
+                #[cfg(feature = "test-clock")]
+                let v = &rtk_mls::Validation {
+                    now: v
+                        .now
+                        .checked_sub(rtk_env::SystemClock::test_elapsed())
+                        .ok_or(rtk_mls::Error::Malformed)?,
+                    ..*v
+                };
+                KeyPackage::generate(p, signer, &cert, rtk_mls::KEY_PACKAGE_LIFETIME, v)?
+            }
         };
         Ok((kp.encode()?, kp.reference()))
     })?;
