@@ -380,18 +380,9 @@ pub async fn pair_invitations(
     let invited = last_invitations(endpoint, space, bridge).await?;
     Ok(invited
         .into_iter()
-        .filter(|(_, history)| !history.answered && history.latest.statement.expires > now)
-        .map(|(registration, history)| {
-            (registration, history.latest.statement.space, history.latest)
-        })
+        .filter(|(_, (_, invitation, answered))| !answered && invitation.statement.expires > now)
+        .map(|(registration, (pair, invitation, _))| (registration, pair, invitation))
         .collect())
-}
-
-struct PairHistory {
-    // Before renewals were supported, the first invitation decided the registration.
-    original: Option<Signed<rtk_sdk::Invitation>>,
-    latest: Signed<rtk_sdk::Invitation>,
-    answered: bool,
 }
 
 /// The last invitation into each bridged pair that `bridge` made for this principal, and whether this
@@ -400,7 +391,7 @@ async fn last_invitations(
     endpoint: &Endpoint,
     space: SpaceId,
     bridge: PrincipalId,
-) -> Result<BTreeMap<RegistrationId, PairHistory>> {
+) -> Result<BTreeMap<RegistrationId, (SpaceId, Signed<rtk_sdk::Invitation>, bool)>> {
     let me = principal(endpoint).await?;
     let records = read_all(endpoint, space, Seq(0)).await?;
     let answered: Vec<_> = records
@@ -412,39 +403,26 @@ async fn last_invitations(
             _ => None,
         })
         .collect();
-    let mut histories = BTreeMap::new();
-    for (record, dialogue) in records {
-        let Some(Dialogue::PairInvitation {
-            registration,
-            space: pair,
-            invitation,
-        }) = dialogue
-        else {
-            continue;
-        };
-        if only_bridge(record.sender, bridge).is_err()
-            || invitation.statement.invitee != me
-            || invitation.statement.space != pair
-            || !matches!(&invitation.statement.policy.kind, rtk_sdk::SpaceKind::BridgedPair {
-                bridge: through, counterpart, ..
-            } if (*through, *counterpart) == (bridge, me))
-        {
-            continue;
-        }
-        let original = histories
-            .remove(&registration)
-            .map(|prior: PairHistory| prior.original.unwrap_or(prior.latest));
-        let answered = answered.contains(&invitation);
-        histories.insert(
-            registration,
-            PairHistory {
-                original,
-                latest: invitation,
-                answered,
-            },
-        );
-    }
-    Ok(histories)
+    Ok(records
+        .into_iter()
+        .filter_map(|(record, dialogue)| match dialogue? {
+            Dialogue::PairInvitation {
+                registration,
+                space: pair,
+                invitation,
+            } if only_bridge(record.sender, bridge).is_ok()
+                && invitation.statement.invitee == me
+                && invitation.statement.space == pair
+                && matches!(&invitation.statement.policy.kind, rtk_sdk::SpaceKind::BridgedPair {
+                    bridge: through, counterpart, ..
+                } if (*through, *counterpart) == (bridge, me)) =>
+            {
+                let answered = answered.contains(&invitation);
+                Some((registration, (pair, invitation, answered)))
+            }
+            _ => None,
+        })
+        .collect())
 }
 
 /// What this endpoint's own contact consent made of a bridged pair invitation.
@@ -515,47 +493,6 @@ enum Considered {
     Closed,
 }
 
-impl PairHistory {
-    async fn decision(
-        &self,
-        endpoint: &Endpoint,
-        store: &BridgeStore,
-        key: &[u8],
-    ) -> Result<Option<(Considered, Signed<rtk_sdk::Invitation>)>> {
-        match store.get(key.to_vec()).await {
-            Err(Error(Outcome::Malformed)) => {}
-            result => return result,
-        }
-        // Older records contain only the enum. Require a complete canonical
-        // legacy value too, so a damaged decision never becomes a fresh ask.
-        let Some(mut state) = store.get::<Considered>(key.to_vec()).await? else {
-            return Ok(None);
-        };
-        let about = self.original.as_ref().unwrap_or(&self.latest);
-        let pair = about.statement.space;
-        // The old airlock deleted refusals without leaving a marker. Its reader
-        // closed a missing question unless a ceremony had accepted it.
-        if state == Considered::Held
-            && !endpoint
-                .airlock()
-                .await
-                .map_err(mapped)?
-                .iter()
-                .any(|item| item.space == pair)
-            && endpoint
-                .accepted_join_offer(pair)
-                .await
-                .map_err(mapped)?
-                .is_none_or(|offer| offer.invitation != *about)
-        {
-            state = Considered::Closed;
-        }
-        let decision = (state, about.clone());
-        store.put(key.to_vec(), decision.clone()).await?;
-        Ok(Some(decision))
-    }
-}
-
 /// What serving the bridged pairs a space's bridge offers this principal did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PairReport {
@@ -594,11 +531,12 @@ pub async fn serve_pairs(
     let (before, from): (Vec<_>, Vec<_>) = invited
         .iter()
         .partition(|(registration, _)| first.is_some_and(|first| **registration < first));
-    for (&registration, history) in from.into_iter().chain(before) {
-        let invitation = history.latest.clone();
-        let pair = invitation.statement.space;
+    for (registration, (pair, invitation, answered)) in from.into_iter().chain(before) {
+        let (registration, pair, answered) = (*registration, *pair, *answered);
+        let invitation = invitation.clone();
         let seen = key("pair-considered", &registration)?;
-        let mut before = history.decision(endpoint, store, &seen).await?;
+        let mut before: Option<(Considered, Signed<rtk_sdk::Invitation>)> =
+            store.get(seen.clone()).await?;
         // What they declined stays declined, however late this endpoint comes to read of it.
         if let Some((state @ Considered::Held, about)) = &mut before
             && endpoint.invitation_declined(about).await.map_err(mapped)?
@@ -609,7 +547,7 @@ pub async fn serve_pairs(
         let before = before.and_then(|(before, about)| {
             (before == Considered::Closed || about == invitation).then_some(before)
         });
-        if history.answered || invitation.statement.expires <= endpoint.now() {
+        if answered || invitation.statement.expires <= endpoint.now() {
             continue;
         }
         let considered = invitation.clone();
@@ -690,8 +628,7 @@ pub async fn serve_pairs(
         store.put(turn, next).await?;
     }
     report.joined = accept_pair_welcomes(endpoint, space, bridge).await?;
-    for (registration, history) in invited {
-        let pair = history.latest.statement.space;
+    for (registration, (pair, ..)) in invited {
         let said = key("pair-joined-said", &registration)?;
         let inside = endpoint.space_info(pair).await;
         if inside.is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active)
