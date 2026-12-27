@@ -519,7 +519,7 @@ While a partner is away, keep its pins and signed list in place if you expect it
 
 Renew the peer certificate with `rtkd server certificate` and restart the server. A renewal under the same authority leaves partner pins in place. Keep the same broker identity when moving the server. If a partner changes its root, witnesses or address, check its new fingerprint independently and repeat steps 3 to 6 with its new files. After a compromise obtain the replacement pin out of band before trusting new admissions.
 
-**A space holds people of at most two organizations.** Whoever runs a space's server sees who is in it, who writes and when, as in a space of your own organization. `rtk` does not say yet that this is another organization's server.
+**A space holds people of at most two organizations.** Whoever runs a space's server sees who is in it, who writes and when, as in a space of your own organization. `rtk`Before you accept,  tells you when a partner runs the space and what the servers see.
 
 ## When the organization's root key was stolen
 
