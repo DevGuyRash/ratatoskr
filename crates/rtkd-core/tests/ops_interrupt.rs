@@ -34,6 +34,8 @@ async fn only_the_running_target_can_report_its_safe_point_or_inability() {
         .unwrap()
         .rights;
     rights.insert(rtk_policy::Right::new("interrupt").unwrap());
+    // Quiet hours below permit an ordinary urgent wake, which needs its own right.
+    rights.insert(rtk_policy::Right::new("wake:urgent").unwrap());
     let id = sdk
         .publish_authority(
             space,

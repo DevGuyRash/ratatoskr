@@ -3376,6 +3376,12 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
     use rtk_types::WakeLevel;
     let f = Fixture::new().await;
     support::admit(&f.members[0], &f.members[2], &f.members[1], f.space).await;
+    // Bob dispatches Alice's first message after Carol joins (§20).
+    f.members[1]
+        .endpoint()
+        .acknowledge_membership(f.space, None)
+        .await
+        .unwrap();
     let carol = f.members[2].principal();
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
