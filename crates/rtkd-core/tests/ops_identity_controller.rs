@@ -582,9 +582,35 @@ impl Clocked {
 
 /// §4.2: expiry stops a new admission, but a lost reply to the exact confirmed
 /// presentation must still install the original principal and release its working code.
+fn confirm_enrollment(
+    device: &rtk_sdk::Endpoint,
+    keys: &rtk_crypto::MemoryKeyStore,
+    view: rtk_sdk::RenderedProposal,
+) -> (
+    Signed<rtk_proto::CeremonyConfirmation>,
+    rtk_identity::EnrollmentAuthentication,
+) {
+    use identity::{ORIGIN, PRESENT, Passkey, VERIFIED};
+    let confirmation = Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal: view.proposal.id,
+            class: view.proposal.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: view.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: device.device(),
+            confirmed_at: device.now(),
+        },
+        &keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
+    )
+    .unwrap();
+    let auth = Passkey::new().authenticate(&view.proposal, ORIGIN, PRESENT | VERIFIED);
+    (confirmation, auth)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_a_redeemed_first_device_can_finish_after_ticket_expiry() {
-    use identity::{ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED};
+    use identity::{ORIGIN, RP_ID};
     use rtk_sdk::TicketPresented;
     let daemon = Clocked::start().await;
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
@@ -634,20 +660,7 @@ async fn only_a_redeemed_first_device_can_finish_after_ticket_expiry() {
             panic!("expected ceremony")
         };
         let view = device.proposal(id).await.unwrap();
-        let confirmation = Signed::sign(
-            rtk_proto::CeremonyConfirmation {
-                proposal: id,
-                class: view.proposal.class,
-                decision: rtk_proto::CeremonyDecision::Confirm,
-                rendered: view.digest,
-                channel: rtk_proto::CeremonyChannel::SeparateDevice,
-                device: device.device(),
-                confirmed_at: device.now(),
-            },
-            &keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
-        )
-        .unwrap();
-        let auth = Passkey::new().authenticate(&view.proposal, ORIGIN, PRESENT | VERIFIED);
+        let (confirmation, auth) = confirm_enrollment(&device, &keys, view);
         let TicketPresented::Presentation(original) = present(Some(confirmation), Some(auth)).await
         else {
             panic!("expected presentation")
@@ -3638,6 +3651,11 @@ async fn reissue_requested_after_the_backup_can_finish_after_restore() {
     reissue(Reissue::AfterBackup).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reissue_started_and_redeemed_since_backup_cannot_be_repeated() {
+    reissue(Reissue::AfterBackupUsed).await;
+}
+
 async fn expel(daemon: &Clocked, a: &api::Api, principal: PrincipalId) {
     daemon.declare_separated().await;
     let proposal = proposed(
@@ -3673,7 +3691,7 @@ impl Clocked {
     }
 
     // Restore the authority from its older database, retaining the broker's complete log.
-    async fn restore(self, a: api::Api) -> (Self, api::Api) {
+    async fn restore(self, a: api::Api) -> (Self, api::Api, usize) {
         a.close().await;
         let daemon = self
             .restart_with(|dir| {
@@ -3689,7 +3707,7 @@ impl Clocked {
         let config =
             rtk_broker::BrokerConfig::load(&daemon.dir.path().join("broker/broker.toml")).unwrap();
         let logged = rtk_broker::logged_principals(&config).unwrap();
-        daemon
+        let unknown = daemon
             .runtime
             .endpoint()
             .resume_from_copy(logged)
@@ -3697,7 +3715,7 @@ impl Clocked {
             .unwrap();
         daemon.read_feeds().await;
         let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
-        (daemon, a)
+        (daemon, a, unknown)
     }
 }
 
@@ -3706,6 +3724,7 @@ enum Reissue {
     DuringCeremony,
     Ended,
     AfterBackup,
+    AfterBackupUsed,
     Open,
     LostReply,
     Restore,
@@ -3796,7 +3815,7 @@ async fn reissue(case: Reissue) {
     // The authority's re-identification procedure re-issues it: the new principal's ticket
     // redeems only once the re-issuance stood unvetoed through its window.
     let operator = X25519Secret::generate(&mut rand_core::OsRng);
-    if matches!(case, Reissue::AfterBackup) {
+    if matches!(case, Reissue::AfterBackup | Reissue::AfterBackupUsed) {
         daemon.backup();
     }
     let request = enroll(EnrollLink::Reissue {
@@ -3851,7 +3870,7 @@ async fn reissue(case: Reissue) {
     assert_eq!(repeated.proposal, Some(proposal));
     assert!(repeated.ticket.unwrap().decode().unwrap() == grant);
     if matches!(case, Reissue::DuringCeremony) {
-        use identity::{ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED};
+        use identity::{ORIGIN, RP_ID};
         let keys = Arc::new(rtk_crypto::MemoryKeyStore::new());
         let (_dir, device) = daemon.device_with_store(94, keys.clone()).await;
         for endpoint in [daemon.runtime.endpoint(), &device] {
@@ -3881,20 +3900,7 @@ async fn reissue(case: Reissue) {
         };
         let view = device.proposal(id).await.unwrap();
         expel(&daemon, &a, previous).await;
-        let confirmation = Signed::sign(
-            rtk_proto::CeremonyConfirmation {
-                proposal: id,
-                class: view.proposal.class,
-                decision: rtk_proto::CeremonyDecision::Confirm,
-                rendered: view.digest,
-                channel: rtk_proto::CeremonyChannel::SeparateDevice,
-                device: device.device(),
-                confirmed_at: device.now(),
-            },
-            &keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
-        )
-        .unwrap();
-        let auth = Passkey::new().authenticate(&view.proposal, ORIGIN, PRESENT | VERIFIED);
+        let (confirmation, auth) = confirm_enrollment(&device, &keys, view);
         let rtk_sdk::TicketPresented::Presentation(presentation) =
             present(Some(confirmation), Some(auth)).await
         else {
@@ -3928,8 +3934,10 @@ async fn reissue(case: Reissue) {
         daemon.broker.shutdown().await;
         return;
     }
-    if matches!(case, Reissue::Ended) {
-        daemon.backup();
+    if matches!(case, Reissue::Ended | Reissue::AfterBackupUsed) {
+        if matches!(case, Reissue::Ended) {
+            daemon.backup();
+        }
         daemon.clock.advance(DurationMs::from_hours(72));
         let approval = completes::<ops::Enroll>(&a, &old_claim)
             .await
@@ -3938,8 +3946,14 @@ async fn reissue(case: Reissue) {
             .decode()
             .unwrap();
         new.install_link(approval).await.unwrap();
-        expel(&daemon, &a, principal).await;
-        let (daemon, a) = daemon.restore(a).await;
+        if matches!(case, Reissue::Ended) {
+            expel(&daemon, &a, principal).await;
+        }
+        let (daemon, a, unknown) = daemon.restore(a).await;
+        assert_eq!(
+            unknown,
+            usize::from(matches!(case, Reissue::AfterBackupUsed))
+        );
         let result = a.call::<ops::Enroll>(&request).await;
         assert_eq!(result.reply.outcome(), Some(&Outcome::PolicyDenied));
         a.close().await;
@@ -3947,21 +3961,6 @@ async fn reissue(case: Reissue) {
         daemon.broker.shutdown().await;
         return;
     }
-    let (daemon, a) = if matches!(case, Reissue::AfterBackup) {
-        let (daemon, a) = daemon.restore(a).await;
-        let result = a.call::<ops::Enroll>(&old_claim).await;
-        assert!(matches!(result.reply, Reply::Reported {
-            outcome: Outcome::NotAdmitted, reason: Some(reason), ..
-        } if reason.contains("re-issue")));
-        let resumed = api::completed(a.call::<ops::Enroll>(&request).await);
-        assert_eq!(resumed.proposal, Some(proposal));
-        let replacement = resumed.ticket.unwrap().decode().unwrap();
-        assert_ne!(replacement.ticket.id, grant.ticket.id);
-        assert_eq!(replacement.ticket.principal, Some(principal));
-        (daemon, a)
-    } else {
-        (daemon, a)
-    };
     if matches!(case, Reissue::AlreadyLogged) {
         // The copy predates redemption but the complete transparency log does not.
         daemon.clock.advance(DurationMs::from_hours(73));
@@ -3982,83 +3981,112 @@ async fn reissue(case: Reissue) {
         daemon.broker.shutdown().await;
         return;
     }
-    if matches!(case, Reissue::Restore) {
-        daemon
-            .runtime
-            .endpoint()
-            .resume_from_copy([previous].into())
-            .await
-            .unwrap();
-        reported(
-            a.call::<ops::Enroll>(&old_claim).await,
-            Outcome::NotAdmitted,
-        );
-        let restored = api::completed(a.call::<ops::Enroll>(&request).await);
-        assert_eq!(restored.proposal, Some(proposal));
-        let restored = restored.ticket.unwrap().decode().unwrap();
-        assert_ne!(restored.ticket.id, grant.ticket.id);
-        assert_eq!(restored.ticket.principal, Some(principal));
+    let (daemon, a, redeem) = if matches!(case, Reissue::AfterBackup) {
+        let (daemon, a, unknown) = daemon.restore(a).await;
+        assert_eq!(unknown, 0);
+        let result = a.call::<ops::Enroll>(&old_claim).await;
+        let Reply::Reported {
+            outcome: Outcome::NotAdmitted,
+            reason,
+            ..
+        } = result.reply
+        else {
+            panic!("the old ticket must be refused");
+        };
+        let resumed = a.call::<ops::Enroll>(&request).await;
+        assert_eq!(resumed.reply.outcome(), None);
+        assert!(reason.is_some_and(|text| text.contains("re-issue")));
+        let resumed = api::completed(resumed);
+        assert_eq!(resumed.proposal, Some(proposal));
+        let replacement = resumed.ticket.unwrap().decode().unwrap();
+        assert_ne!(replacement.ticket.id, grant.ticket.id);
+        assert_eq!(replacement.ticket.principal, Some(principal));
+        let redeem = enroll_with(&new, &replacement, &operator, 103).await;
+        daemon.clock.advance(DurationMs::from_mins(72 * 60 - 2));
+        daemon.read_feeds().await;
+        reported(a.call::<ops::Enroll>(&redeem).await, Outcome::PolicyDenied);
+        daemon.clock.advance(DurationMs::from_mins(1));
+        (daemon, a, redeem)
     } else {
-        let corrected = api::completed(
-            a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
-                principal: previous,
-                recipient: operator.public_key().to_bytes(),
-                kind: TicketPrincipal::Human,
+        if matches!(case, Reissue::Restore) {
+            daemon
+                .runtime
+                .endpoint()
+                .resume_from_copy([previous].into())
+                .await
+                .unwrap();
+            reported(
+                a.call::<ops::Enroll>(&old_claim).await,
+                Outcome::NotAdmitted,
+            );
+            let restored = api::completed(a.call::<ops::Enroll>(&request).await);
+            assert_eq!(restored.proposal, Some(proposal));
+            let restored = restored.ticket.unwrap().decode().unwrap();
+            assert_ne!(restored.ticket.id, grant.ticket.id);
+            assert_eq!(restored.ticket.principal, Some(principal));
+        } else {
+            let corrected = api::completed(
+                a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+                    principal: previous,
+                    recipient: operator.public_key().to_bytes(),
+                    kind: TicketPrincipal::Human,
+                }))
+                .await,
+            );
+            assert_eq!(corrected.proposal, Some(proposal));
+            let corrected = corrected.ticket.unwrap().decode().unwrap();
+            assert_eq!(
+                corrected.ticket.mode,
+                rtk_identity::EnrollmentMode::HumanFirstDevice
+            );
+            assert_eq!(corrected.ticket.principal, Some(principal));
+            reported(
+                a.call::<ops::Enroll>(&old_claim).await,
+                Outcome::NotAdmitted,
+            );
+        }
+        let new_operator = X25519Secret::generate(&mut rand_core::OsRng);
+        let redirect = enroll(EnrollLink::Reissue {
+            principal: previous,
+            recipient: new_operator.public_key().to_bytes(),
+            kind: TicketPrincipal::Agent,
+        });
+        let redirected = api::completed(a.call::<ops::Enroll>(&redirect).await);
+        assert_eq!(redirected.proposal, Some(proposal));
+        let grant = redirected.ticket.unwrap().decode().unwrap();
+        assert_eq!(grant.ticket.principal, Some(principal));
+        let old_claim = enroll_with(&new, &grant, &new_operator, 103).await;
+        let cancellation = api::completed(
+            a.call::<ops::Enroll>(&enroll(EnrollLink::CancelTicket {
+                ticket: Rce::new(&grant.ticket).unwrap(),
             }))
             .await,
         );
-        assert_eq!(corrected.proposal, Some(proposal));
-        let corrected = corrected.ticket.unwrap().decode().unwrap();
-        assert_eq!(
-            corrected.ticket.mode,
-            rtk_identity::EnrollmentMode::HumanFirstDevice
-        );
-        assert_eq!(corrected.ticket.principal, Some(principal));
+        assert!(cancellation.note.unwrap().contains("re-issue"));
+        let replaced = api::completed(a.call::<ops::Enroll>(&redirect).await);
+        assert_eq!(replaced.proposal, Some(proposal));
+        let grant = replaced.ticket.unwrap().decode().unwrap();
+        assert_eq!(grant.ticket.principal, Some(principal));
         reported(
             a.call::<ops::Enroll>(&old_claim).await,
             Outcome::NotAdmitted,
         );
-    }
-    let new_operator = X25519Secret::generate(&mut rand_core::OsRng);
-    let redirect = enroll(EnrollLink::Reissue {
-        principal: previous,
-        recipient: new_operator.public_key().to_bytes(),
-        kind: TicketPrincipal::Agent,
-    });
-    let redirected = api::completed(a.call::<ops::Enroll>(&redirect).await);
-    assert_eq!(redirected.proposal, Some(proposal));
-    let grant = redirected.ticket.unwrap().decode().unwrap();
-    assert_eq!(grant.ticket.principal, Some(principal));
-    let old_claim = enroll_with(&new, &grant, &new_operator, 103).await;
-    let cancellation = api::completed(
-        a.call::<ops::Enroll>(&enroll(EnrollLink::CancelTicket {
-            ticket: Rce::new(&grant.ticket).unwrap(),
-        }))
-        .await,
-    );
-    assert!(cancellation.note.unwrap().contains("re-issue"));
-    let replaced = api::completed(a.call::<ops::Enroll>(&redirect).await);
-    assert_eq!(replaced.proposal, Some(proposal));
-    let grant = replaced.ticket.unwrap().decode().unwrap();
-    assert_eq!(grant.ticket.principal, Some(principal));
-    reported(
-        a.call::<ops::Enroll>(&old_claim).await,
-        Outcome::NotAdmitted,
-    );
-    let redeem = enroll_with(&new, &grant, &new_operator, 103).await;
-    let redeem = if interrupted {
-        daemon.clock.advance(DurationMs::from_hours(24));
-        let replacement = completes::<ops::Enroll>(&a, &redirect).await;
-        assert_eq!(replacement.proposal, Some(proposal));
-        let renewed = replacement.ticket.unwrap().decode().unwrap();
-        assert_ne!(renewed.ticket.id, grant.ticket.id);
-        assert_eq!(renewed.ticket.principal, Some(principal));
-        reported(a.call::<ops::Enroll>(&redeem).await, Outcome::NotAdmitted);
-        enroll_with(&new, &renewed, &new_operator, 103).await
-    } else {
-        reported(a.call::<ops::Enroll>(&redeem).await, Outcome::PolicyDenied);
-        daemon.clock.advance(DurationMs::from_hours(72));
-        redeem
+        let redeem = enroll_with(&new, &grant, &new_operator, 103).await;
+        let redeem = if interrupted {
+            daemon.clock.advance(DurationMs::from_hours(24));
+            let replacement = completes::<ops::Enroll>(&a, &redirect).await;
+            assert_eq!(replacement.proposal, Some(proposal));
+            let renewed = replacement.ticket.unwrap().decode().unwrap();
+            assert_ne!(renewed.ticket.id, grant.ticket.id);
+            assert_eq!(renewed.ticket.principal, Some(principal));
+            reported(a.call::<ops::Enroll>(&redeem).await, Outcome::NotAdmitted);
+            enroll_with(&new, &renewed, &new_operator, 103).await
+        } else {
+            reported(a.call::<ops::Enroll>(&redeem).await, Outcome::PolicyDenied);
+            daemon.clock.advance(DurationMs::from_hours(72));
+            redeem
+        };
+        (daemon, a, redeem)
     };
     let original = daemon
         .runtime
