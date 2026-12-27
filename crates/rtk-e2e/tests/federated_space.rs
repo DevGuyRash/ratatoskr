@@ -2153,3 +2153,58 @@ async fn complete_guest(
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
+
+/// Replacing a route after opening a ticket does not authorize forwarding that ticket to the new destination.
+#[test]
+fn a_pending_ticket_is_bound_to_its_original_partner_route() {
+    on_stack(replaced_route);
+}
+
+async fn replaced_route() {
+    let world = World::peered().await;
+    let (alice, bob) = seated(&world).await;
+    let (host, visitor) = (&alice.member.endpoint, &bob.member.endpoint);
+    let [a, b] = world.partners();
+    host.trust_partners(Some(a)).await.unwrap();
+    visitor.trust_partners(Some(b)).await.unwrap();
+    let space = opened(
+        &world,
+        &alice,
+        rtk_policy::SpaceTemplate::Team,
+        SpaceKind::Group,
+    )
+    .await;
+    alice.client.register_endpoint_state().await.unwrap();
+    let expiry = host
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(30));
+    let (link, url) = guest_link(&world, &alice, space, expiry).await;
+    let mut address = world.alices().addr;
+    let network =
+        sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[address.port()]);
+    let ticket = visitor
+        .open_join_ticket(&url, None, &network)
+        .await
+        .unwrap();
+    let (_, seen) = visitor.redeem_join_ticket(ticket).await.unwrap();
+    address.set_port(rtk_testkit::free_port());
+    let moved = world
+        .a_pki
+        .connection(address, world.env.ca.cert_der().to_vec());
+    visitor
+        .trust_partners(Some(world.b_pki.partners(vec![moved])))
+        .await
+        .unwrap();
+    assert_eq!(
+        settled(&bob, seen.request).await,
+        rtk_sdk::JoinStatus::NotAdmitted
+    );
+    assert!(host.link_redeemers(link).await.unwrap().is_empty());
+    let [_, restored] = world.partners();
+    visitor.trust_partners(Some(restored)).await.unwrap();
+    assert_eq!(
+        complete_guest(&world, &alice, &bob, space, link, &url, true).await,
+        rtk_sdk::JoinStatus::Admitted
+    );
+    world.close([alice, bob]).await;
+}
