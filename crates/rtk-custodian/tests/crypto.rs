@@ -1910,6 +1910,7 @@ fn rotation(
         .unwrap()
     };
     rtk_custodian::KeyRotation {
+        unopened: Vec::new(),
         old: certify(old),
         new: certify(new),
         device_key: device.verifying_key(),

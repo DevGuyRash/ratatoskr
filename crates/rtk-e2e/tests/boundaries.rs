@@ -2466,6 +2466,24 @@ async fn a_rotated_custodian_key_keeps_its_secrets_in_use_postgres() {
     rotated_custodian(common::Backend::Postgres).await;
 }
 
+/// §4.5, §7.11: a rotation of the custodian's key keeps every secret its creator holds, also one
+/// that was activated and not used yet, whose envelope only the endpoint has.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_custodian_key_keeps_a_secret_that_was_never_used() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let (_, rotated) = fixture.daemon.cli(&["custodian", "rotate"], None).await;
+    assert_eq!(rotated["reply"]["status"], "completed", "{rotated}");
+    fixture.restart(None).await;
+    let used = use_once(&fixture, handle).await;
+    assert!(ran(&used), "{used}");
+    fixture.stop().await;
+}
+
 /// §7.11 "exchange", §10.6: the authorization code goes from the CLI straight to the custodian,
 /// and nothing is redeemed until the creator's confirming device activates the secret. Then the
 /// endpoint journals the E3 creation and the custodian redeems the code once; the credential the
@@ -2575,6 +2593,9 @@ async fn an_exchange_whose_answer_was_lost_is_finished_from_custody_after_a_rest
     let open = unknown_effects(&fixture.daemon).await;
     assert_eq!(open.len(), 1);
     let (space, request) = (open[0].space, open[0].request);
+    // The only copy left is the exchange answer under its external key.
+    let (_, rotated) = fixture.daemon.cli(&["custodian", "rotate"], None).await;
+    assert_eq!(rotated["reply"]["status"], "completed", "{rotated}");
     fixture.restart(None).await;
     settled(&fixture.daemon).await;
     // Installing follows the settlement in the same pass.

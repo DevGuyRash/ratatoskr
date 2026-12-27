@@ -13,6 +13,14 @@ pub struct Epoch {
     pub counter: u64,
 }
 
+impl Epoch {
+    /// §7.11 E-INV. Bind the proposed counter to this exact source epoch.
+    pub fn command(self, counter: u64) -> Result<[u8; 32]> {
+        rtk_proto::tagged_digest("ratatoskr.secret.epoch", &(self, counter))
+            .map_err(|_| Error::malformed("epoch"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifierSet {
     pub id: ConfigId,
@@ -222,8 +230,7 @@ impl VerifierState {
     }
     /// The exact transition the current quorum must authorize before the next commit.
     pub fn epoch_command(&self, counter: u64) -> Result<[u8; 32]> {
-        rtk_proto::tagged_digest("ratatoskr.secret.epoch", &(self.epoch, counter))
-            .map_err(|_| Error::malformed("epoch"))
+        self.epoch.command(counter)
     }
     pub fn advance_epoch(&mut self, counter: u64, proof: Option<&QuorumEvidence>) -> Result<()> {
         self.check_quorum(proof, self.epoch_command(counter)?)?;

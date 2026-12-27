@@ -20,8 +20,18 @@ pub(super) async fn dispatch(
             let present = hex(&info.identity.custodian_key);
             let replace = input.replace.unwrap_or_else(|| present.clone());
             if replace == present {
+                let _exclusive = crate::secret_state::ROTATION.write().await;
+                let current = custodian.describe().await?;
+                if current.identity.custodian_key != info.identity.custodian_key {
+                    return Err(Error::refused(
+                        Outcome::CasConflict,
+                        "custodian key changed during rotation",
+                    ));
+                }
+                let unopened =
+                    crate::secret_state::unopened(&context.state_dir, info.identity.custodian_key)?;
                 custodian.provision(&runtime).await?;
-                info = custodian.rotate(&runtime).await?;
+                info = custodian.rotate(&runtime, unopened).await?;
             } else if !info.identity.earlier.iter().any(|key| hex(key) == replace) {
                 return Err(Error::refused(
                     Outcome::NotFound,
