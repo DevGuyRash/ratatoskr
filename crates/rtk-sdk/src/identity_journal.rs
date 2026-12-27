@@ -203,7 +203,13 @@ fn page_through(
     Ok(progress.through)
 }
 
-pub(crate) fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
+pub(crate) /// The authority journal also carries non-identity events. A filtered page can
+/// advance without returning any entries, with more identity events still ahead.
+fn at_head(page: &IdentityLog, after: u64) -> bool {
+    page.entries.is_empty() && page.through == after
+}
+
+fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
     [principal.as_bytes().as_slice(), &position.to_be_bytes()].concat()
 }
 
@@ -1972,7 +1978,7 @@ impl Endpoint {
             let done = self
                 .run_changed(move |ctx| {
                     let through = page_through(ctx, principal, after, &page)?;
-                    let done = page.entries.is_empty() && through == after;
+                    let done = at_head(&page, after);
                     ctx.tx.put(kind::SINGLETON, CURSOR, &through)?;
                     for entry in page.entries {
                         accept_own(
@@ -2070,11 +2076,11 @@ impl Endpoint {
                     SUBMIT_TIMEOUT,
                 )
                 .await?;
-            let empty = page.entries.is_empty();
+            let done = at_head(&page, after);
             let through = self
                 .run_changed(move |ctx| record_read(ctx, principal, after, page))
                 .await?;
-            if empty && through == Some(after) {
+            if done && through == Some(after) {
                 return Ok(after);
             }
         }
@@ -2354,15 +2360,43 @@ impl Endpoint {
             if !page.entries.is_empty() {
                 return Ok(false);
             }
+            let done = at_head(&page, after);
             let through = self
                 .run(move |ctx| page_through(ctx, principal, after, &page))
                 .await?;
-            if through == after {
+            if done {
                 return Ok(true);
             }
             after = through;
         }
         Ok(false)
+    }
+
+    /// A newly joined bridge may have the signed approval before it has the confirming
+    /// device's standing. Catch up before making a permanent separation decision (§17.6).
+    pub async fn sync_bridge_approvers(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        approval: &crate::StandingApproval,
+    ) -> Result<()> {
+        let members = self.space_info(space).await?.members;
+        let partner = self
+            .run(move |ctx| Ok(crate::sequencer::partner(ctx.tx, space)?.is_some()))
+            .await?;
+        for &principal in approval.approvers().intersection(&members) {
+            let mut pages = 0;
+            while self
+                .read_page_for_route(client, principal, (partner, space), !partner)
+                .await?
+            {
+                pages += 1;
+                if pages == MAX_LOG_PAGES {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Read one page of `principal`'s identity journal after where this endpoint read it
@@ -2380,50 +2414,60 @@ impl Endpoint {
             had_home,
             ..
         } = read;
-        let result = async {
-            let (after, org) = self
-                .run(move |ctx| {
-                    journal_key(ctx, principal)?;
-                    Ok((
-                        read_through_in(ctx.tx, principal, false)?,
-                        crate::facts::load(ctx.tx, principal)?
-                            .map(|facts| facts.credential.statement.org),
-                    ))
-                })
-                .await?;
-            let page: IdentityLog = client
-                .request(
-                    &IdentityLogRead {
-                        principal,
-                        after,
-                        authority: None,
-                        space: Some(route.1),
-                        org,
-                    },
-                    std::time::Duration::from_secs(40),
-                )
-                .await?;
-            self.run_changed(move |ctx| {
-                let Some(through) = record_read(ctx, principal, after, page)? else {
-                    // The authority reader advanced it. Revisit from its committed position.
-                    return Ok(true);
-                };
-                crate::declaration::catch_up(ctx, principal)?;
-                if through == after
-                    && entries_of(ctx.tx, principal, false)?
-                        .iter()
-                        .any(|n| n.receipt.statement.position > through)
-                {
-                    return Err(Outcome::PolicyInputStale.into());
-                }
-                ctx.tx
-                    .put(MEMBER_ROUTE, principal.as_bytes(), &(had_home, route))?;
-                Ok(through > after)
-            })
-            .await
-        }
-        .await;
+        let result = self
+            .read_page_for_route(client, principal, route, had_home)
+            .await;
         (read, result)
+    }
+
+    async fn read_page_for_route(
+        &self,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        route: Route,
+        had_home: bool,
+    ) -> Result<bool> {
+        let (after, org) = self
+            .run(move |ctx| {
+                journal_key(ctx, principal)?;
+                Ok((
+                    read_through_in(ctx.tx, principal, false)?,
+                    crate::facts::load(ctx.tx, principal)?
+                        .map(|facts| facts.credential.statement.org),
+                ))
+            })
+            .await?;
+        let page: IdentityLog = client
+            .request(
+                &IdentityLogRead {
+                    principal,
+                    after,
+                    authority: None,
+                    space: Some(route.1),
+                    org,
+                },
+                std::time::Duration::from_secs(40),
+            )
+            .await?;
+        let done = at_head(&page, after);
+        self.run_changed(move |ctx| {
+            let Some(through) = record_read(ctx, principal, after, page)? else {
+                // The authority reader advanced it. Revisit from its committed position.
+                return Ok(true);
+            };
+            crate::declaration::catch_up(ctx, principal)?;
+            if through == after
+                && entries_of(ctx.tx, principal, false)?
+                    .iter()
+                    .any(|n| n.receipt.statement.position > through)
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            ctx.tx
+                .put(MEMBER_ROUTE, principal.as_bytes(), &(had_home, route))?;
+            Ok(!done)
+        })
+        .await
     }
 
     /// As the org identity authority of `access`'s principal, journal its own `record` there:

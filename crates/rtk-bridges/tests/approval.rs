@@ -920,3 +920,95 @@ async fn a_withdrawn_opt_in_does_not_wait_for_a_growth() {
         "Bob still has the growth to confirm"
     );
 }
+
+/// The bridge joins after the approval. It must learn where the approving device holds
+/// its controller before judging separation, even before periodic maintenance (§17.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adoption_reads_the_approvers_standing_before_the_first_maintenance_round() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let who = s.bob.principal;
+    // Fill more than one authority page with events filtered out of identity reads.
+    let start = s.world.pki.now();
+    for i in 0..300 {
+        let submit = rtk_broker::wire::QuietHoursSubmit {
+            at: start.saturating_add(DurationMs::from_millis(i)),
+            hours: None,
+            tighten: false,
+        };
+        let _: rtk_broker::wire::AuthorityAck = s.b.request(&submit, sdk::WAIT).await.unwrap();
+    }
+    let standing = s
+        .bob
+        .endpoint
+        .standing_for(
+            who,
+            rtk_identity::HostMark::new(who, Some(b"phone"), None),
+            vec![sdk::controller_key(who)],
+        )
+        .await
+        .unwrap();
+    // Only the sequencer knows. Do not deliver it through another member.
+    let submit = rtk_broker::wire::IdentitySubmit {
+        event: rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::DeviceStanding(
+            standing,
+        ))
+        .to_authority()
+        .unwrap(),
+        authority: None,
+    };
+    let _: rtk_broker::wire::IdentityReceipt = s.b.request(&submit, sdk::WAIT).await.unwrap();
+    let knows = async || {
+        s.member
+            .endpoint
+            .controller_custody(who, s.bob.device)
+            .await
+            .unwrap()
+            .iter()
+            .any(|key| key.basis == rtk_identity::CustodyBasis::OwnDevice)
+    };
+    assert!(!knows().await);
+    let registration = s.adopted().await;
+    assert!(knows().await, "adoption skipped the approver's journal");
+
+    s.says(&s.carol, &s.c, "no consent").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!((report.posted, report.withheld), (0, 1), "{report:?}");
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "agreed").await;
+    s.bridge.mirror_pass(&registration).await.unwrap();
+    assert!(!s.texts().concat().contains("no consent"));
+    assert!(s.texts().iter().any(|text| text == "agreed"));
+}
+
+/// Approval is committed at announcement (§6.9). After the approver leaves, the
+/// broker no longer lets the bridge refresh their journal through this space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adoption_after_the_approver_left_uses_the_evidence_already_held() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let bridge = &s.member.endpoint;
+    sdk::eventually(bridge, || async {
+        !bridge.bridge_attachments(s.space).await.unwrap().is_empty()
+    })
+    .await;
+    bridge.sync_member_identities(&s.m).await.unwrap();
+    let removal = s
+        .alice
+        .endpoint
+        .remove_device(s.space, s.bob.device)
+        .await
+        .unwrap();
+    s.a.wait_accepted(removal, sdk::WAIT).await.unwrap();
+    sdk::eventually(bridge, || async {
+        !bridge
+            .space_info(s.space)
+            .await
+            .unwrap()
+            .members
+            .contains(&s.bob.principal)
+    })
+    .await;
+    assert_eq!(bridge.bridge_attachments(s.space).await.unwrap().len(), 1);
+    assert_eq!(s.bridge.adopt().await.unwrap(), [Adoption::Adopted(s.id)]);
+}
