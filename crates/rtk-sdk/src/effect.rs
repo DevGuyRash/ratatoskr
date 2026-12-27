@@ -3946,11 +3946,9 @@ pub(crate) fn execution_summary(
         }
     } else if let Some(log) = local
         && !reconciliations.iter().any(|r| {
-            r.attempt.is_none()
-                || log
-                    .record
-                    .as_ref()
-                    .is_none_or(|a| r.attempt == Some(a.statement.attempt_id))
+            log.record
+                .as_ref()
+                .is_none_or(|a| r.attempt == Some(a.statement.attempt_id))
         })
     {
         pending_reconciliation(ctx, &log)?.map(|gap| Outcome::OutcomeUnknown {

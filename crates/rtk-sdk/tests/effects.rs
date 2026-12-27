@@ -2300,6 +2300,12 @@ async fn team(seed: u64, carol_kind: PrincipalKind) -> Team {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_without_evidence_of_earlier_attempts_never_executes_until_reconciled() {
     let _serial = FAILPOINTS.lock().await;
+    for ambiguous in [false, true] {
+        after_unrecorded_attempt(ambiguous).await;
+    }
+}
+
+async fn after_unrecorded_attempt(ambiguous: bool) {
     let t = team(341, PrincipalKind::Agent).await;
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
@@ -2400,14 +2406,38 @@ async fn a_replacement_without_evidence_of_earlier_attempts_never_executes_until
     .await
     .unwrap();
     // Confirmed not done: one deliberate re-run under the next attempt epoch.
+    if ambiguous {
+        fake.queue(Disposition::FailAfter(503));
+    }
     eventually(&t.carol.endpoint, || async {
-        matches!(
-            replacement.run(&t.c, t.space, request, &system).await,
-            Ok(EffectOutcome::Done { .. })
-        )
+        let result = replacement.run(&t.c, t.space, request, &system).await;
+        if ambiguous {
+            matches!(result, Ok(EffectOutcome::OutcomeUnknown { reason: None }))
+        } else {
+            matches!(result, Ok(EffectOutcome::Done { .. }))
+        }
     })
     .await;
     assert_eq!(fake.counts().performed, 1);
+    let endpoint = &t.carol.endpoint;
+    let message = endpoint.request_trace_message(request).await.unwrap();
+    let explanation = endpoint
+        .explain_message(message, false, Some(request))
+        .await
+        .unwrap();
+    let Some(rtk_explain::explain::Item::Request(report)) = explanation.detail() else {
+        panic!("missing request report")
+    };
+    assert_eq!(report.reconciliations.len(), 1);
+    assert_eq!(report.reconciliations[0].attempt, None);
+    assert_eq!(
+        report.reconciliations[0].resolution,
+        Resolution::ConfirmedNotDone
+    );
+    assert_eq!(
+        report.final_outcome,
+        ambiguous.then_some(Outcome::OutcomeUnknown { reason: None })
+    );
     t.a.close().await;
     t.c.close().await;
 }
