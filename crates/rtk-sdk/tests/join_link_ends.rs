@@ -883,36 +883,50 @@ async fn link_order_older_collection_cannot_release_a_renewed_enrollment() {
     let clock = ManualClock::new(SystemClock.now());
     let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
     let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
-    let world = connect_world(pki, alice).await;
+    let mut world = connect_world(pki, alice).await;
     let Enrolling { device, link, .. } = uncollected_enrollment(&world, 3).await;
+    let request = device
+        .enrollment_link_redemption(link)
+        .await
+        .unwrap()
+        .unwrap()
+        .request;
     let network = world.holder();
-    assert!(
-        device
-            .enrollment_link_answer(link, &network)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let reserve = async || {
+        let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+        assert!(answer.is_none());
+    };
+    reserve().await;
     let alice = &world.alice.endpoint;
     let mut pause = Some(failpoints::pause("link.after_collection"));
+    let mut fresh = None;
     let newer = async {
+        // As in away_for, make the new collection on a session opened after the clock jump.
+        common::stopped(&world.client).await;
         clock.advance(MORE_THAN_A_DAY);
+        reserve().await;
+        let client = connect(&world, &world.alice);
+        client.connected(WAIT).await.unwrap();
+        alice.drive_pending_joins(&client).await.unwrap();
         assert!(
-            device
-                .enrollment_link_answer(link, &network)
-                .await
-                .unwrap()
-                .is_none()
+            alice.decide_redemption(request, true).await.unwrap(),
+            "the renewed reservation reached the creator"
         );
-        alice.drive_pending_joins(&world.client).await.unwrap();
+        fresh = Some(client);
     };
     assert!(held_pass(alice, &world.client, &mut pause, newer));
+    world.client = fresh.unwrap();
+    assert!(
+        alice.decide_redemption(request, true).await.unwrap(),
+        "the older collection left the approval in place"
+    );
     let taken = world
         .client
         .approved_enrollments(&world.pki.authority)
         .await
         .unwrap();
-    assert_eq!(taken.len(), 1);
+    let problem = alice.enrollment_link_problem(link).await.unwrap();
+    assert_eq!(taken.len(), 1, "renewed use: {problem:?}");
     shutdown(world).await;
 }
 
