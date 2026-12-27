@@ -488,6 +488,16 @@ async fn only_the_named_writers_write_a_restricted_register() {
             .await;
         }
     }
+    let mut query = page(p.space);
+    query.limit = 1;
+    for name in ["plan", "status"] {
+        let listed = completed(p.bob.call::<ops::StateList>(&query).await);
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].space, p.space);
+        assert_eq!(listed.items[0].register, name);
+        query.cursor = listed.next_cursor;
+    }
+    assert!(query.cursor.is_none());
     p.role(1, "planner", &[], vec![bob]).await;
     assert_eq!(
         outcome(

@@ -254,10 +254,10 @@ fn assembly_omissions_include_constraint_warning_and_routes() {
         .render_with_omissions(RUN_LIMIT, 2, 3, 4, 5, 6)
         .text;
     for expected in [
-        "2 more, not shown for length; check",
+        "2 more, not shown for length; page rtk inbox for content.request and message.space, then rtk request constraints-get before acting",
         "6 inherited restrictions on omitted requests",
         "3 more, not shown for length; rtk notice list",
-        "4 more, not shown for length; rtk state read",
+        "4 more, not shown for length; page rtk state list for space and register, then rtk state read",
         "5 more, not shown for length; rtk secret list",
     ] {
         assert!(text.contains(expected), "{text}");

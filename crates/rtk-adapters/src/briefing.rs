@@ -506,7 +506,7 @@ impl Briefing {
                 "Open requests:\n",
                 &self.open_requests,
                 requests,
-                "more, not shown for length; check SDK open_requests and rtk request constraints-get before acting",
+                "more, not shown for length; page rtk inbox for content.request and message.space, then rtk request constraints-get before acting",
             ),
             (
                 "Active notices:\n",
@@ -518,7 +518,7 @@ impl Briefing {
                 "Followed registers:\n",
                 &self.followed_registers,
                 registers,
-                "more, not shown for length; rtk state read or SDK followed_registers",
+                "more, not shown for length; page rtk state list for space and register, then rtk state read",
             ),
             (
                 "Secret handles:\n",

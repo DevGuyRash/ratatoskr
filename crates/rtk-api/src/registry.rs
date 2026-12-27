@@ -858,6 +858,7 @@ catalogue! {
     Locate: "locate", 2, LocateRequest => LocateResult, Read, false, "Create a non-authorizing locator for a visible object.";
     LocatorRotate: "locator.rotate", 1, SpaceRequest => Empty, Identity, false, "Rotate a space's locator key under space:admin; new locators use the new key and old ones keep resolving.";
     LocatorResolve: "locator.resolve", 5, LocatorResolveRequest => LocatorView, Read, false, "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.";
+    StateList: "state.list", 1, PageRequest => Page<FollowedRegisterRef>, Read, false, "List followed registers in briefing order. Pass each space and register to state.read.",
     StateRead: "state.read", 3, StateReadRequest => StateValue, Read, false, "Read a current register value.";
     StateWrite: "state.write", 3, StateWriteRequest => StateValue, State, false, "Write a register with compare-and-set semantics.";
     StateWriters: "state.writers", 1, SpaceRequest => std::collections::BTreeMap<String, RegisterWriters>, Read, false, "Read which registers only some members may write, and who.";

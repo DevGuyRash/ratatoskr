@@ -10371,6 +10371,7 @@
     },
     "schema": "cli.json.state.history/3"
   },
+  "state.list": {"operation":"state.list","schema":"cli.json.state.list/1","reply":{"status":"completed","result":{"items":[{"space":"space:aaaaaaaaaaaaaaaaaaaaaaaaaa","register":"plan"}],"next_cursor":null}}},
   "state.read": {
     "operation": "state.read",
     "reply": {

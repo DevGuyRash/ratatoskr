@@ -936,11 +936,24 @@ impl Endpoint {
         &self,
         limit: usize,
     ) -> Result<(Vec<FollowedRegister>, usize)> {
+        self.followed_register_slice(None, 0, limit).await
+    }
+
+    /// The same followed rows as the briefing, starting at a caller's page offset.
+    pub async fn followed_register_slice(
+        &self,
+        space: Option<SpaceId>,
+        mut offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<FollowedRegister>, usize)> {
         self.run_changed(move |ctx| {
             let me = ctx.principal()?;
             let mut omitted = 0;
             let mut followed = Vec::new();
             for record in briefed_spaces(ctx)? {
+                if space.is_some_and(|id| id != record.space) {
+                    continue;
+                }
                 for register in crate::ops::register_names(ctx.tx, record.space)? {
                     let Ok(Some(current)) =
                         crate::ops::current_register(ctx, record.space, &register)?
@@ -952,6 +965,10 @@ impl Endpoint {
                     };
                     let thread = held.header.statement.thread;
                     if crate::ops::subscribed(ctx.tx, record.space, thread, me)? {
+                        if offset > 0 {
+                            offset -= 1;
+                            continue;
+                        }
                         if followed.len() >= limit {
                             omitted += 1;
                             continue;

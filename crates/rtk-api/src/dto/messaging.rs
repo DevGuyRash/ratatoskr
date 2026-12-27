@@ -1122,6 +1122,14 @@ pub struct StateReadRequest {
     pub limit: u32,
 }
 
+/// A followed register to read with state.read (§6.13, §11.7).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FollowedRegisterRef {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub register: String,
+}
+
 /// Compare-and-set register write; the wire record owns the value and CAS token.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
