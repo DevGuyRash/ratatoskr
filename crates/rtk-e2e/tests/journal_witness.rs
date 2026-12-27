@@ -1273,6 +1273,15 @@ on_both! {
 /// §19, AT-JNL-9. A late partner receives both chains, resumes after losing the link
 /// and can verify the sealed entries without the owner's recovery key.
 async fn partner_journals(env: Env) {
+    journal_return(env, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_partner_return_continues_while_another_partner_is_silent() {
+    journal_return(Env::new(Backend::Sqlite).await.unwrap(), true).await;
+}
+
+async fn journal_return(env: Env, large: bool) {
     use common::peers::{PeerCa, Site, wait_peered};
     use rtk_types::{EffectClass, Generation};
     let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
@@ -1328,6 +1337,24 @@ async fn partner_journals(env: Env) {
     let mut alice = Client::connect(owner.addr, &env.ca, &laptop).await;
     let mut bob = Client::connect(owner.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    if large {
+        // Opaque payload in a separate evidence scope, larger than TCP buffers.
+        let db = rtk_store::SqliteJournalStore::open(env.path(&home.stores.evidence)).unwrap();
+        let scope = rtk_proto::Scope::Space(rtk_types::SpaceId::from_bytes(random16()));
+        db.advance_generation(scope, Generation(1), home.id())
+            .await
+            .unwrap();
+        db.append_cas(
+            scope,
+            1,
+            rtk_store::SequencerLease::new(Generation(1), home.id()),
+            rtk_proto::EntryHash::GENESIS,
+            rtk_proto::DedupKey([31; 32]),
+            vec![15; 12 * 1024 * 1024],
+        )
+        .await
+        .unwrap();
+    }
     let mut source_pin = home.as_peer(&ca);
     let mut previous = 0;
     for _ in 0..2 {
@@ -1386,13 +1413,16 @@ async fn partner_journals(env: Env) {
     use rtk_broker::mirror::Source;
     use rtk_store::JournalStore;
     home.stores = Stores::named(&env, "restored").await;
-    let config_path = home.config(
-        &env,
-        &ca,
-        &[remote.as_peer(&ca)],
-        &[&env.org.anchor, &other.anchor],
-        "",
-    );
+    let mut partners = vec![remote.as_peer(&ca)];
+    let silent = if large {
+        let third = Org::new(false);
+        let site = Site::other(&env, &ca, "silent.peers.test", third.id, "silent.example").await;
+        partners.push(site.as_peer(&ca));
+        Some(tokio::net::TcpListener::bind(site.address()).await.unwrap())
+    } else {
+        None
+    };
+    let config_path = home.config(&env, &ca, &partners, &[&env.org.anchor, &other.anchor], "");
     let config_text = std::fs::read_to_string(&config_path).unwrap().replace(
         "[journal.authority]",
         "[journal]\nwitnessing = \"witnessing.rce\"\n[journal.authority]",
@@ -1413,20 +1443,22 @@ async fn partner_journals(env: Env) {
     let holder = remote
         .start(&env, vec![source_pin.clone()], options())
         .await;
-    for step in ["prepared", "generation", "authority", "evidence", "filled"] {
-        let result = tokio::process::Command::new(&standalone)
-            .env("RTK_FAILPOINTS", format!("mirror.{step}=error"))
-            .arg("--recover-journals")
-            .arg(&remote.name)
-            .arg(&config_path)
-            .output()
-            .await
-            .unwrap();
-        assert!(!result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("interrupted partner restore"),
-            "{step}: {result:?}"
-        );
+    if !large {
+        for step in ["prepared", "generation", "authority", "evidence", "filled"] {
+            let result = tokio::process::Command::new(&standalone)
+                .env("RTK_FAILPOINTS", format!("mirror.{step}=error"))
+                .arg("--recover-journals")
+                .arg(&remote.name)
+                .arg(&config_path)
+                .output()
+                .await
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("interrupted partner restore"),
+                "{step}: {result:?}"
+            );
+        }
     }
     let result = tokio::process::Command::new(&standalone)
         .arg("--recover-journals")
@@ -1491,6 +1523,13 @@ async fn partner_journals(env: Env) {
         }
     }
     holder.stop().await;
+    if let Some(listener) = silent {
+        assert!(tokio::time::timeout(WAIT, listener.accept()).await.is_ok());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("silent.peers.test"));
+        s1.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
+        return;
+    }
     // If the lost broker has been down long enough for trust to go stale,
     // the partner can return the sealed records without a live connection.
     let package = independent.path().join("copy");
