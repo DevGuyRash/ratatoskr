@@ -90,14 +90,15 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
         )
         .await;
     let client = s.world.client(&outsider).await;
-    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (entered, mut waiting) = tokio::sync::watch::channel(false);
+    let started = waiting.clone();
     rtk_env::failpoints::pause_once("broker.bridge_get", async move {
-        entered.send(()).unwrap();
+        entered.send(true).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     });
     let hidden = async {
         use rtk_types::HasOutcome;
-        tokio::time::timeout(sdk::WAIT, waiting)
+        tokio::time::timeout(sdk::WAIT, waiting.changed())
             .await
             .unwrap()
             .unwrap();
@@ -118,7 +119,8 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     let adoption = until(&s.member.endpoint, || async {
         let round = service.round().await;
         let adopted = round.adopted.unwrap();
-        (!adopted.is_empty()).then_some(adopted)
+        // Wait for delivery only. The first lookup must settle adoption.
+        (*started.borrow()).then_some(adopted)
     });
     let (adopted, ()) = tokio::join!(adoption, hidden);
     assert_eq!(adopted, [Adoption::Adopted(s.id)]);
