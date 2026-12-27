@@ -3462,10 +3462,10 @@ where
             )
         {
             let mut pending = Vec::from_iter(record.first_child);
-            let mut visited = 0;
+            let mut visited = 1; // Include the root.
             while let Some(id) = pending.pop() {
                 visited += 1;
-                if visited > 65_536 {
+                if visited > rtk_delivery::CancellationTree::MAX_REQUESTS {
                     return Err(BrokerError::refused(Outcome::Overloaded));
                 }
                 let child: RequestRecord = decode(

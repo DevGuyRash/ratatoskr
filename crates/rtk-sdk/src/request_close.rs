@@ -35,18 +35,36 @@ const ACTIVE: &str = "request-handoff";
 /// Retire finished timelines at a common sequencer cut, never by a reader's clock.
 /// Keep the same bounded set at old and new holders across subsequent admissions.
 pub(crate) fn epoch(tx: &Tx<'_>, space: SpaceId, at: Timestamp) -> Result<()> {
-    let snapshot = snapshot(tx, space)?;
-    tx.delete_prefix(ACTIVE, space.as_bytes())?;
-    for (request, pending) in snapshot {
+    let mut kept = Snapshot::new();
+    for (id, pending) in snapshot(tx, space)? {
         if pending
             .timeline
             .closes_at(BurnTrigger::OnDisputeClose)?
             .is_none_or(|end| end > at)
         {
-            tx.put(ACTIVE, &crate::request::key(space, request), &())?;
+            kept.insert(id, pending);
+        }
+    }
+    rebuild(tx, space, &kept)
+}
+
+/// Only edges with both ends in the confirmed cut survive. Older private
+/// request records can still verify their own burns.
+fn rebuild(tx: &Tx<'_>, space: SpaceId, kept: &Snapshot) -> Result<()> {
+    for table in [ACTIVE, CHILD, PARENT] {
+        tx.delete_prefix(table, space.as_bytes())?;
+    }
+    for (id, pending) in kept {
+        tx.put(ACTIVE, &crate::request::key(space, *id), &())?;
+        if let Some(parent) = pending.parent.filter(|parent| kept.contains_key(parent)) {
+            child(tx, space, parent, *id)?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn active(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
+    tx.exists(ACTIVE, &crate::request::key(space, request))
 }
 
 pub(crate) fn snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<Snapshot> {
@@ -79,14 +97,9 @@ pub(crate) fn snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<Snapshot> {
 }
 
 pub(crate) fn install(tx: &Tx<'_>, space: SpaceId, snapshot: &Snapshot) -> Result<()> {
-    tx.delete_prefix(ACTIVE, space.as_bytes())?;
-    tx.delete_prefix(CHILD, space.as_bytes())?;
+    rebuild(tx, space, snapshot)?;
     for (request, pending) in snapshot {
         let key = crate::request::key(space, *request);
-        tx.put(ACTIVE, &key, &())?;
-        if let Some(parent) = pending.parent {
-            child(tx, space, parent, *request)?;
-        }
         tx.put(PARTIES, &key, &pending.parties)?;
         tx.put(REMAINING, &key, &pending.remaining)?;
         tx.put(TIMELINE, &key, &pending.timeline)?;
@@ -153,7 +166,9 @@ pub(crate) fn record(
     let parties = ctx.tx.get::<RequestParties>(PARTIES, &key)?;
     if statement.kind == Kind::Request && parties.is_none() {
         ctx.tx.put(ACTIVE, &key, &())?;
-        if let Some(parent) = statement.parent_request {
+        if let Some(parent) = statement.parent_request
+            && active(ctx.tx, space, parent)?
+        {
             child(ctx.tx, space, parent, request)?;
         }
         ctx.tx.put(PARTIES, &key, &RequestParties::new(author))?;
@@ -189,6 +204,7 @@ pub(crate) fn record(
         return Ok(());
     }
     if sender == parties.requester()
+        && active(ctx.tx, space, request)?
         && matches!(
             change,
             rtk_proto::StateChange::Cancel | rtk_proto::StateChange::CancelDescendants
@@ -197,7 +213,7 @@ pub(crate) fn record(
         let mut pending = vec![request];
         let mut seen = std::collections::BTreeSet::new();
         while let Some(parent) = pending.pop() {
-            if !seen.insert(parent) || seen.len() > 65_536 {
+            if !seen.insert(parent) || seen.len() > rtk_delivery::CancellationTree::MAX_REQUESTS {
                 return Err(rtk_types::Outcome::Malformed.into());
             }
             for (_, id) in ctx

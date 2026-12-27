@@ -111,18 +111,20 @@ fn tree(
     let mut rows = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     while let Some(id) = pending.pop() {
-        if rows.len() >= 65_536 || !seen.insert(id) {
+        if rows.len() >= CancellationTree::MAX_REQUESTS || !seen.insert(id) {
             return Err(Outcome::Malformed.into());
         }
         let (parent, cancellation) = node(ctx.tx, space, id)?;
         rows.push((id, if id == request { None } else { parent }, cancellation));
-        if descendants {
-            pending.extend(
-                ctx.tx
-                    .scan::<RequestId>(CHILD, &crate::request::key(space, id))?
-                    .into_iter()
-                    .map(|(_, child)| child),
-            );
+        if descendants && crate::request_close::active(ctx.tx, space, id)? {
+            for (_, child) in ctx
+                .tx
+                .scan::<RequestId>(CHILD, &crate::request::key(space, id))?
+            {
+                if crate::request_close::active(ctx.tx, space, child)? {
+                    pending.push(child);
+                }
+            }
         }
     }
     Ok(CancellationTree::from_rows(rows)?)
