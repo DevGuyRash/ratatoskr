@@ -107,7 +107,7 @@ In `rtk role create` or `rtk role edit`, include `{"WakeTargets":["principal:…
 
 All active roles, including parent roles, apply together. A recipient must be on every applicable list, and the lowest cap wins. An empty list or a zero budget permits no new wakes. Omitting a restriction removes it from that role on edit. Already granted wakes count until the window expires. The sender sees `wake-denied: no-right` for an excluded recipient and `wake-downgraded: rate-limit` for an exhausted budget. Both leave ordinary delivery intact.
 
-A wake right granted for the whole space keeps the issuer’s limits, including later tightenings. Issue a new grant after loosening a role. If Bob can wake anyone normally and Alice grants him urgent wakes only for Carol, Bob’s urgent request to Carol can wake her urgently. The same request to another member can still wake them normally under Bob’s own right.
+A wake right granted for the whole space keeps the issuer’s limits, including later tightenings. Every wake the holder uses in this space counts toward the borrowed right’s budget, including wakes under the holder’s own rights and wakes sent to other recipients. A coalesced wake reserves a token under a role budget because it can arrive after the recipient has taken the earlier briefing. After loosening a role, issue a new grant. An administrator must publish a looser limit to the broker. An editor can still publish grants, withdrawals and tighter limits while that update waits. If Bob can wake anyone normally and Alice grants him urgent wakes only for Carol, Bob’s urgent request to Carol can wake her urgently. The same request to another member can still wake them normally under Bob’s own right.
 
 ### Running the worker
 
