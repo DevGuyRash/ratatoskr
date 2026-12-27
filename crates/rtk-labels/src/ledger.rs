@@ -179,10 +179,14 @@ impl LedgerEntry {
             )
         );
         let confirmation = self.attempt.effect_class == rtk_types::EffectClass::E2
-            && self.state == DisclosureState::Acknowledged
-            && next == self.state
+            && matches!(
+                self.state,
+                DisclosureState::Acknowledged | DisclosureState::EndpointClaimed
+            )
+            && matches!(self.resolution, None | Some(Resolution::ConfirmedDone))
+            && next == DisclosureState::Acknowledged
             && r.status == OutcomeStatus::Done;
-        if !(allowed || confirmation) || self.resolution.is_some() {
+        if !confirmation && (!allowed || self.resolution.is_some()) {
             return Err(Error::new(
                 Outcome::PolicyDenied,
                 "invalid disclosure state transition",
@@ -196,8 +200,10 @@ impl LedgerEntry {
         history: &mut LabelHistory,
     ) -> Result<(), Error> {
         let next = self.outcome_state(r)?;
-        if next == DisclosureState::Acknowledged && next == self.state {
+        if next == DisclosureState::Acknowledged && self.final_at.is_some() {
             // A post-restore E2 lookup confirms the same delivery (§19).
+            // Keep its first exposure date and reconciliation history.
+            self.state = next;
             return Ok(());
         }
         self.state = next;

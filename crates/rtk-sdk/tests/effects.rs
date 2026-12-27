@@ -5120,8 +5120,13 @@ async fn an_unknown_effect_is_settled_by_its_own_key_and_never_called_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
     extension_handover(End::Interrupted).await;
-    extension_handover(End::Marked).await;
-    extension_handover(End::MarkedCompleted).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marked_extension_confirms_an_attempt_outcome_or_reconciliation_without_a_second_send() {
+    for end in [End::Interrupted, End::Completed, End::Settled] {
+        extension_case(end, true).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5183,8 +5188,6 @@ async fn second_holder_with_the_answer_finishes_after_the_third_disappears() {
 enum End {
     Resume,
     Interrupted,
-    Marked,
-    MarkedCompleted,
     Settled,
     Outage,
     Returning,
@@ -5198,22 +5201,20 @@ enum End {
 }
 
 async fn extension_handover(end: End) {
+    extension_case(end, false).await;
+}
+
+async fn extension_case(end: End, marked: bool) {
     let original_returns = matches!(end, End::Returning | End::ReturningAfterThird);
     let returning = original_returns || end == End::SecondReturns;
     let third_claims = matches!(end, End::ReturningAfterThird | End::SecondReturns);
     let lost_after_settlement = matches!(end, End::Settled | End::Outage) || returning;
-    let marked = matches!(end, End::Marked | End::MarkedCompleted);
-    let pb4 = matches!(
-        end,
-        End::Refused | End::NotSent | End::Completed | End::MarkedCompleted
-    );
+    let pb4 = matches!(end, End::Refused | End::NotSent | End::Completed);
     let expected = match end {
         End::Refused | End::NotSent | End::NotDone => ResultStatus::Failed(Outcome::Failed),
         End::Abandoned => ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None }),
         End::Resume
         | End::Interrupted
-        | End::Marked
-        | End::MarkedCompleted
         | End::Settled
         | End::Outage
         | End::Returning
@@ -5224,8 +5225,6 @@ async fn extension_handover(end: End) {
     let performed = u64::from(matches!(
         end,
         End::Interrupted
-            | End::Marked
-            | End::MarkedCompleted
             | End::Settled
             | End::Outage
             | End::Returning
@@ -5234,13 +5233,22 @@ async fn extension_handover(end: End) {
             | End::Completed
     ));
     use rtk_sdk::{ExternalSystem, RoleMutation, RoleWrite};
-    struct Extension(HttpSystem, String, End);
+    struct Extension(HttpSystem, String, End, Option<rtk_types::MessageRef>);
     impl ExternalSystem for Extension {
         fn declaration(&self) -> ExternalDeclaration {
             self.0.declaration()
         }
         fn target(&self) -> &str {
             self.0.target()
+        }
+        fn disclosure(&self) -> Option<rtk_sdk::Disclosure> {
+            Some(rtk_sdk::Disclosure {
+                object: rtk_proto::DisclosedObject::Message(self.3?),
+                path: rtk_proto::DisclosurePath::Projection,
+                recipient_class: rtk_proto::RecipientClass::NamedSink,
+                host_operated: false,
+                expiry: None,
+            })
         }
         fn extension_lookup(&self) -> Option<&str> {
             Some(&self.1)
@@ -5320,6 +5328,11 @@ async fn extension_handover(end: End) {
         } else {
             end
         },
+        if marked {
+            Some(t.bob.endpoint.request_trace_message(request).await.unwrap())
+        } else {
+            None
+        },
     );
     let bob = EffectRunner::new(t.bob.endpoint.clone());
     bob.claim(&t.b, space, request, Generation(1))
@@ -5379,7 +5392,7 @@ async fn extension_handover(end: End) {
         assert_eq!(records.len(), 1);
         assert_eq!(
             records[0].statement.status,
-            if !matches!(end, End::Completed | End::MarkedCompleted) {
+            if end != End::Completed {
                 rtk_proto::OutcomeStatus::FailedDefinite
             } else {
                 rtk_proto::OutcomeStatus::Done
@@ -5484,15 +5497,12 @@ async fn extension_handover(end: End) {
         // Carol disappears after acquiring generation two, before the GET.
         assert!(question.is_some());
     } else {
-        if matches!(
-            end,
-            End::Interrupted
-                | End::Marked
-                | End::MarkedCompleted
-                | End::Settled
-                | End::Outage
-                | End::SecondReturns
-        ) {
+        if marked
+            || matches!(
+                end,
+                End::Interrupted | End::Settled | End::Outage | End::SecondReturns
+            )
+        {
             let permit = question.unwrap();
             if marked {
                 assert!(
@@ -5541,7 +5551,7 @@ async fn extension_handover(end: End) {
                 panic!("the original key finds the charge")
             };
             assert_eq!(response.body, br#"{"outcome":1}"#);
-            if lost_after_settlement {
+            if lost_after_settlement && !marked {
                 assert!(
                     !replacement
                         .settle_shown(
@@ -5817,6 +5827,24 @@ async fn extension_handover(end: End) {
             .unwrap()
             .result
     );
+    if marked {
+        for (reader, client) in [(&finisher.endpoint, &c), (&t.alice.endpoint, &a)] {
+            client.synchronize_evidence(space).await.unwrap();
+            assert!(
+                reader
+                    .unknown_effects(Some(space))
+                    .await
+                    .unwrap()
+                    .effects
+                    .is_empty()
+            );
+            let ledger = reader.disclosures(space, None, 10).await.unwrap();
+            assert_eq!(ledger.len(), 1);
+            let done = ledger[0].outcome.as_ref().unwrap();
+            assert_eq!(done.statement.executor, finisher.device);
+            assert_eq!(done.statement.status, rtk_proto::OutcomeStatus::Done);
+        }
+    }
     let winner = finisher.device;
     if end == End::Settled {
         t.bob.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
@@ -5872,15 +5900,11 @@ async fn extension_handover(end: End) {
                 Some(rtk_proto::EvidenceEvent::Reconciliation(_))
             ))
             .count(),
-        usize::from(!pb4 && !marked),
+        usize::from(!pb4 && (!marked || lost_after_settlement)),
         "the replacement must not settle the same attempt again"
     );
     let lookups = match end {
-        End::Interrupted
-        | End::Marked
-        | End::MarkedCompleted
-        | End::Returning
-        | End::ReturningAfterThird => 1,
+        End::Interrupted | End::Returning | End::ReturningAfterThird => 1,
         End::Settled | End::Outage | End::SecondReturns => 2,
         _ => 0,
     };

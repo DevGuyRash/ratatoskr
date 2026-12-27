@@ -2295,6 +2295,48 @@ fn replay_accepts_only_a_later_holders_e2_lookup_for_another_devices_attempt() {
             )
             .unwrap();
             let allowed = class == EffectClass::E2 && generation > Generation(1);
+            if allowed && generation == Generation(2) {
+                for resolution in [
+                    Resolution::ConfirmedDone,
+                    Resolution::ConfirmedNotDone,
+                    Resolution::Abandoned,
+                ] {
+                    let mut prior_ledger = ledger.clone();
+                    let mut prior_history = history.clone();
+                    let time = Timestamp::from_millis(1500);
+                    let decision = Signed::sign(
+                        ReconciliationRecord {
+                            attempt_id: attempt.attempt_id,
+                            effect_id: attempt.effect_id,
+                            request_id: attempt.request_id,
+                            resolution,
+                            reconciler: attempt.executor,
+                            time,
+                            ceremony: None,
+                            next_attempt_epoch: (resolution == Resolution::ConfirmedNotDone)
+                                .then_some(1),
+                        },
+                        &first,
+                    )
+                    .unwrap();
+                    prior_ledger
+                        .replay(
+                            EvidenceEvent::Reconciliation(decision),
+                            Seq(2),
+                            &mut prior_history,
+                        )
+                        .unwrap();
+                    let before = prior_history.clone();
+                    let applied = prior_ledger.replay(
+                        EvidenceEvent::Outcome(outcome.clone()),
+                        Seq(3),
+                        &mut prior_history,
+                    );
+                    assert_eq!(applied.is_ok(), resolution == Resolution::ConfirmedDone);
+                    assert_eq!(prior_history, before);
+                    assert_eq!(prior_ledger.entry(id).unwrap().final_at(), Some(time));
+                }
+            }
             assert_eq!(
                 ledger
                     .check_outcome(&outcome, &second.verifying_key())
