@@ -968,15 +968,24 @@ async fn bootstrap_verifier_names_the_unavailable_guarantees() {
             bound.condition.split_once(" — ").unwrap().0
         })
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        ids,
-        [
-            "authority-journal",
-            "secrets-budgets",
-            "secrets-opacity-veiled"
-        ]
-        .into()
+    let answer = completed(
+        pair.alice
+            .call::<ops::SecurityAnswer>(&SecurityQuestion::Guarantee {
+                space: pair.space,
+                guarantee: None,
+            })
+            .await,
     );
+    let rtk_labels::TypedAnswer::Guarantee(answer) = answer.answer() else {
+        panic!("expected guarantee answer")
+    };
+    let expected = ["secrets-budgets", "secrets-opacity-veiled"];
+    assert_eq!(ids, expected.into());
+    for id in expected {
+        let line = answer.guarantees.iter().find(|line| line.id == id).unwrap();
+        assert_eq!(line.in_force, Some(false));
+        assert_eq!(line.conditions["bound:v-quorum"], Some(false));
+    }
 }
 
 /// What happened while a daemon was off reaches the person when it is on again: that a message of
