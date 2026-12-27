@@ -769,7 +769,7 @@ async fn monitoring_follows_one_consistent_append_but_never_retries_an_outage() 
             let stream = tls.accept(tcp).await.unwrap();
             hyper::server::conn::http1::Builder::new()
                 .keep_alive(false)
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), service.clone())
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                 .await
                 .unwrap();
         }
