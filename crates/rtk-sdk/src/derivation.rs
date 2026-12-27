@@ -2020,6 +2020,14 @@ pub(crate) fn pending_deletion(ctx: &Ctx<'_>, message: MessageRef) -> Result<boo
     }
 }
 
+// Membership of the destination authorizes the follow-up work. Losing
+// access to the source alone must not prevent a destination member acting.
+fn participating(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(crate::space::find(tx, space)?.is_some_and(|record| {
+        !matches!(record.state, crate::SpaceState::Removed | crate::SpaceState::Leaving)
+    }))
+}
+
 fn ask_burn(ctx: &Ctx<'_>, copy: MessageRef) -> Result<()> {
     ctx.tx.put(BURNS, &seq_key(copy.space, copy.seq), &copy)
 }
@@ -2168,7 +2176,7 @@ impl BrokerClient {
                 if !ctx.tx.exists(WATCH, &key)? {
                     return Ok(None);
                 }
-                if crate::facts::proven(ctx.tx, target)? {
+                if !participating(ctx.tx, target.space)? || crate::facts::proven(ctx.tx, target)? {
                     unwatch(ctx.tx, &key)?;
                     return Ok(None);
                 }
@@ -2202,6 +2210,9 @@ impl BrokerClient {
                 let key = seq_key(target.space, target.seq);
                 if !ctx.tx.exists(WATCH, &key)? {
                     return Ok(None);
+                }
+                if !participating(ctx.tx, target.space)? {
+                    return unwatch(ctx.tx, &key).map(|()| None);
                 }
                 match answer {
                     Ok(proof) if proof.answer.statement.burned => {
@@ -2277,7 +2288,7 @@ impl BrokerClient {
             .run(move |ctx| {
                 let key = seq_key(copy.space, copy.seq);
                 Ok((
-                    crate::facts::proven(ctx.tx, copy)?,
+                    !participating(ctx.tx, copy.space)? || crate::facts::proven(ctx.tx, copy)?,
                     ctx.tx.get::<rtk_proto::ProjectionProof>(VERIFIED, &key)?,
                 ))
             })
@@ -2331,7 +2342,17 @@ impl BrokerClient {
         let deadline = tokio::time::Instant::now() + ROUND;
         let files = self
             .endpoint
-            .run(|ctx| next_page::<rtk_broker::wire::RemoveProjectionFiles>(ctx.tx, REMOVE))
+            .run(|ctx| {
+                let mut active = Vec::new();
+                for (key, files) in next_page::<rtk_broker::wire::RemoveProjectionFiles>(ctx.tx, REMOVE)? {
+                    if participating(ctx.tx, files.header.statement.space)? {
+                        active.push((key, files));
+                    } else {
+                        ctx.tx.delete(REMOVE, &key)?;
+                    }
+                }
+                Ok(active)
+            })
             .await?;
         let removals = files.into_iter().map(|(key, request)| async move {
             let answer = tokio::time::timeout_at(
