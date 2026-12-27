@@ -1695,6 +1695,8 @@ fn partner_guest(
     assert_eq!(joined["status"], "completed", "{joined}");
     let view = &joined["result"];
     assert_eq!(view["guest_of"]["space_name"], "Visiting");
+    let notice = view["next_step"].as_str().unwrap();
+    assert!(notice.contains("network address") && notice.contains("identity card"), "{notice}");
     assert_eq!(redeem(guest)["result"]["request"], view["request"]);
     approve_ticket(
         host,
@@ -1770,6 +1772,7 @@ fn peer_operators(here: &Server, there: &Server) -> [Service; 2] {
         assert!(prompt.contains("home broker"), "{prompt}");
         assert!(prompt.contains("forwarding broker"), "{prompt}");
         assert!(prompt.contains("revocation identifiers"), "{prompt}");
+        assert!(prompt.contains("even outside shared spaces"), "{prompt}");
         let install = ["install", "--partner-orgs", files[0]];
         server.machine.done(&install);
     }

@@ -205,6 +205,8 @@ impl Org {
         );
         for detail in [
             "space and device",
+            "network address",
+            "identity card",
             "cursor positions",
             "revocation identifiers",
             "timing",

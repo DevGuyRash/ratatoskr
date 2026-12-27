@@ -5169,6 +5169,9 @@ where
         _ => 1,
     };
     let call_timeout = Duration::from_secs(cli.timeout_seconds.max(least));
+    if operation == OperationId::Join && serde_json::from_slice::<JoinRequest>(&invocation.arguments).is_ok_and(|join| join.link.is_some()) {
+        eprintln!("{}", rtk_sdk::GUEST_ROUTE);
+    }
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
     // command-line or JSON value, and is removed again once the call has been answered.
     for (index, upload) in invocation.uploads.iter().enumerate() {

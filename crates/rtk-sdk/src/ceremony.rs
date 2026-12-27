@@ -370,6 +370,8 @@ fn invitation_route(text: &mut String, inviter: &crate::Who, foreign: Option<rtk
         // sequences the space. Two organizations can also share one server.
         text.push_str("When sharing across servers, both operators handle traffic. ");
         text.push_str(crate::PARTNER_EXPOSURE);
+        text.push(' ');
+        text.push_str(crate::GUEST_ROUTE);
         text.push('\n');
     }
 }

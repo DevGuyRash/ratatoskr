@@ -7803,7 +7803,7 @@
   },
   {
     "name": "join",
-    "description": "Ask for admission or redeem a link. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
+    "description": "Ask for admission or redeem a link. For a partner link, the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {

@@ -147,9 +147,9 @@ fn rendered(list: &PartnerList) -> Result<String> {
         ));
     }
     let mut text = format!(
-        "The organization {} trusts these partner organizations, and no others. Compare each fingerprint with what its operator tells you in person or by phone. {}",
+        "The organization {} trusts these partner organizations, and no others. Compare each fingerprint with what its operator tells you in person or by phone. {} {}",
         list.org,
-        rtk_sdk::PARTNER_EXPOSURE
+        rtk_sdk::PARTNER_EXPOSURE, rtk_sdk::GUEST_ROUTE
     );
     for partner in &list.partners {
         text.push_str(&format!("\n{}", line(partner)?));

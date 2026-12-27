@@ -219,7 +219,7 @@ pub use newcomer::FalseState;
 pub use newcomer::StateConfirmation;
 mod operational;
 mod operator_labels;
-pub use operator_labels::PARTNER_EXPOSURE;
+pub use operator_labels::{GUEST_ROUTE, PARTNER_EXPOSURE};
 mod ops;
 mod org_reissue;
 mod quiet_hours;

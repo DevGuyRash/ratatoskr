@@ -230,9 +230,12 @@ pub(crate) fn observations(
     Ok(statements.into_values().collect())
 }
 
+/// Information visible during guest ticket redemption (§13.8, §18.7).
+pub const GUEST_ROUTE: &str = "For a partner link, the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext.";
+
 /// What the operators and the people they invite are told before
 /// sharing a space (§18.7), also shown on the space label.
-pub const PARTNER_EXPOSURE: &str = "The sequencer sees metadata for the entire space, including membership, who writes and when. Each member's home broker and any forwarding broker see the headers of traffic they handle, including sealed control messages. Both servers see the space and device named in a feed query, cursor positions, revocation identifiers and timing. The sequencer sees these for the whole space. Feed queries carry no secret values.";
+pub const PARTNER_EXPOSURE: &str = "The sequencer sees metadata for the entire space, including membership, who writes and when. Each member's home broker and any forwarding broker see the headers of traffic they handle, including sealed control messages. Both servers see the space and device named in a feed query, cursor positions, revocation identifiers and timing. The sequencer sees these for the whole space. Feed queries carry no secret values. Each partner keeps sealed copies of both journals and learns the identifiers of all your spaces, people and organizations, even outside shared spaces, the type, position, size and hash of each entry, who witnesses the logs and when activity and recovery occur.";
 
 pub(crate) fn exposure(foreign: bool, id: BrokerId) -> String {
     let who = if foreign {
@@ -240,7 +243,7 @@ pub(crate) fn exposure(foreign: bool, id: BrokerId) -> String {
     } else {
         "Your home broker"
     };
-    format!("{who} runs this space as sequencer {id:?}. {PARTNER_EXPOSURE}")
+    format!("{who} runs this space as sequencer {id:?}. {PARTNER_EXPOSURE} {GUEST_ROUTE}")
 }
 
 pub(crate) fn record(
