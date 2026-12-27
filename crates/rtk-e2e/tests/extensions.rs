@@ -2948,6 +2948,15 @@ impl Keyed {
             .await;
         self.e.invoke(request, grants).await
     }
+    async fn wait_for_unavailable_lookup(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while self.fake.counts().lookups == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the worker asked during the lookup outage");
+    }
     async fn remove_after_pb3(&mut self) -> RequestId {
         // While the old grant is live a normal miss permits the background
         // runner to use its last send. Only expose a miss after removal.
@@ -2966,13 +2975,7 @@ impl Keyed {
             self.e.invoke(request, grants).await,
             Reply::Reported { .. }
         ));
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            while self.fake.counts().lookups == 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .expect("the worker asked during the lookup outage");
+        self.wait_for_unavailable_lookup().await;
         assert_eq!(self.fake.counts().requests, 1);
         let args = serde_json::json!({"space": self.e.space, "namespace": "test.net"}).to_string();
         let (status, removed) = self
@@ -3319,7 +3322,8 @@ async fn interrupted_e2_resumes_the_original_post_under_the_same_key() {
     assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
     let fresh = k.e.install_namespace("test.net").await;
     assert!(fresh.generation > k.installation.generation);
-    k.fake.set_lookup_outage(false);
+    k.wait_for_unavailable_lookup().await;
+    let restored = k.fake.set_lookup_outage(false);
     k.result_with_duplicates(
         request,
         rtk_proto::ResultStatus::Completed,
@@ -3331,13 +3335,12 @@ async fn interrupted_e2_resumes_the_original_post_under_the_same_key() {
     use rtk_testkit::ExternalRequest::{Lookup, Send};
     let requests = k.fake.requests();
     let key = effect_key(&requests);
-    assert!(
-        matches!(requests.as_slice(), [Send(_), Lookup(first), rest @ ..]
-        if first == key && rest.iter().all(|event| match event {
-            Lookup(found) | Send(Some(found)) => found == key,
-            Send(None) => false,
-        }))
-    );
+    let same_lookup =
+        |event: &rtk_testkit::ExternalRequest| matches!(event, Lookup(found) if found == key);
+    assert!(restored > 1 && requests[1..restored].iter().all(same_lookup));
+    let after = &requests[restored..];
+    let polls = after.iter().take_while(|event| same_lookup(event)).count();
+    assert!(polls > 0 && matches!(after.get(polls),Some(Send(Some(again))) if again == key));
     assert_eq!(
         (k.fake.counts().requests, k.fake.counts().performed),
         (2, 1)

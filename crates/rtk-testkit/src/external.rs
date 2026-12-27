@@ -143,8 +143,11 @@ impl ExternalFake {
 
     /// Make GET return 503 during an outage, independently of the POST
     /// service and of any key retained there (§10.2).
-    pub fn set_lookup_outage(&self, unavailable: bool) {
-        lock(&self.state).lookup_outage = unavailable;
+    /// Return the history offset of the first request under the new setting.
+    pub fn set_lookup_outage(&self, unavailable: bool) -> usize {
+        let mut ledger = lock(&self.state);
+        ledger.lookup_outage = unavailable;
+        ledger.requests.len()
     }
 
     /// Fence a missing key, including any delayed POST, and attest final absence

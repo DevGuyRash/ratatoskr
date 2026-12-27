@@ -69,7 +69,7 @@ async fn a_lookup_outage_exposes_neither_success_nor_absence_and_preserves_keys(
     for key in ["done", "missing"] {
         assert_eq!(common::get(&ca, &fake.outcome_url(key)).await.status, 503);
     }
-    fake.set_lookup_outage(false);
+    assert_eq!(fake.set_lookup_outage(false), 3);
     assert_eq!(
         common::get(&ca, &fake.outcome_url("done")).await.status,
         200
