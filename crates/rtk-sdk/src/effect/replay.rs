@@ -111,14 +111,14 @@ impl Window {
         let key = self.key();
         if input.remaining == 0 || self.ended(ctx)? {
             if let Some(m) = message {
-                crate::receive::burn_copy(ctx, m.space, m.seq)?;
+                crate::receive::retire_retry(ctx, m.space, m.seq)?;
             }
             return Ok(());
         }
         let live = self.index(ctx, &key)?;
         if let Some((_, Some(prior))) = ctx.tx.get::<(Window, Option<MessageRef>)>(LIVE, &live)? {
             if let Some(m) = message.filter(|m| *m != prior) {
-                crate::receive::burn_copy(ctx, m.space, m.seq)?;
+                crate::receive::retire_retry(ctx, m.space, m.seq)?;
             }
             return Ok(());
         }
@@ -198,7 +198,7 @@ pub(crate) fn receive_extension_target(
                 )?;
             }
         }
-        crate::receive::burn_copy(ctx, message.space, message.seq)?;
+        crate::receive::retire_retry(ctx, message.space, message.seq)?;
     }
     Ok(())
 }
@@ -267,7 +267,7 @@ fn purge(ctx: &Ctx<'_>, request: &[u8]) -> Result<()> {
             ctx.tx.delete(LIVE, &key)?;
             ctx.tx.put(CLOSED, &window.key(), &())?;
             if let Some(m) = message {
-                crate::receive::burn_copy(ctx, m.space, m.seq)?;
+                crate::receive::retire_retry(ctx, m.space, m.seq)?;
             }
         }
     }
