@@ -217,6 +217,11 @@ pub(crate) fn record(
     if cancels_tree && replay {
         crate::safety::stop_known(ctx, space, request)?;
     }
+    if transition == rtk_proto::StateChange::Cancel
+        && (cancels_tree || change == rtk_proto::StateChange::Decline)
+    {
+        crate::safety::released(ctx, space, request, at)?;
+    }
     if cancels_tree && active(ctx.tx, space, request)? {
         let mut pending = vec![request];
         let mut seen = std::collections::BTreeSet::new();

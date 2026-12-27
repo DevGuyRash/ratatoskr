@@ -14,6 +14,7 @@ pub(crate) const CONTROL: &str = "rtk-sdk.safety";
 const TREE: &str = "cancellation-tree";
 const CONSTRAINTS: &str = "request-constraints";
 const INTERRUPT: &str = "cooperative-interrupt";
+const UNKNOWN_CLEANUP: &str = "cancellation-unknown-cleanup";
 const NODE: &str = "cancellation-request";
 const RETIRED: &str = "cancellation-request-retired";
 const CHILD: &str = "cancellation-child";
@@ -142,6 +143,54 @@ pub(crate) fn stop_known(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> R
     let mut known = tree(ctx, space, request, true)?;
     if known.cancellation(request).is_none() {
         known.cancel(request, Ok(()))?;
+        ctx.tx
+            .put(UNKNOWN_CLEANUP, &crate::request::key(space, request), &())?;
+        store_tree(ctx, space, &known)?;
+    }
+    Ok(())
+}
+
+/// A sequenced cancellation with no executor, or the later release of
+/// that executor, establishes a stop. Never invent completion of cleanup
+/// whose plan is unavailable or has steps still outstanding (§14.4).
+fn stop_unclaimed(
+    cancellation: &mut rtk_delivery::Cancellation,
+    at: Timestamp,
+    known: bool,
+) -> Result<()> {
+    use rtk_delivery::CancellationState;
+    if cancellation.state() == CancellationState::Requested {
+        cancellation.acknowledge()?;
+    }
+    if cancellation.state() == CancellationState::Acknowledged {
+        cancellation.stop()?;
+        if known
+            && let Err(error) = cancellation.cleanup(at)
+            && !matches!(error.outcome(), Outcome::PolicyDenied | Outcome::TimedOut)
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+/// The holder declined after the cancellation or its lease ended before
+/// another cancellation was sequenced. Preserve any declared cleanup.
+pub(crate) fn released(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    at: Timestamp,
+) -> Result<()> {
+    let key = crate::request::key(space, request);
+    if !ctx.tx.exists(NODE, &key)? && !ctx.tx.exists(RETIRED, &key)? {
+        return Ok(());
+    }
+    let mut known = tree(ctx, space, request, false)?;
+    if let Some(cancel) = known.cancellation_mut(request)
+        && crate::effect::unresolved_attempts(ctx, space, request)?.is_empty()
+    {
+        stop_unclaimed(cancel, at, !ctx.tx.exists(UNKNOWN_CLEANUP, &key)?)?;
         store_tree(ctx, space, &known)?;
     }
     Ok(())
@@ -388,7 +437,7 @@ fn holder(
     at: Timestamp,
 ) -> Result<()> {
     let held = crate::request::require(ctx.tx, space, request)?;
-    if held.claim.is_none() && generation == Generation(0) {
+    if held.claim.is_none_or(|claim| claim.expires() <= at) && generation == Generation(0) {
         return requester(ctx, space, request, sender).map(drop);
     }
     if held.claim.is_none_or(|claim| {
@@ -450,27 +499,13 @@ pub(crate) fn apply(
                 let Some(held) = crate::request::load(ctx.tx, space, id)? else {
                     continue;
                 };
-                if held.claim.is_some()
+                if held.claim.is_some_and(|claim| claim.expires() > at)
                     || !crate::effect::unresolved_attempts(ctx, space, id)?.is_empty()
                 {
                     continue;
                 }
                 let cancellation = tree.cancellation_mut(id).ok_or(Outcome::NotFound)?;
-                if cancellation.state() == rtk_delivery::CancellationState::Requested {
-                    cancellation.acknowledge()?;
-                    cancellation.stop()?;
-                    // With no executor and no cleanup, the four states can complete in
-                    // this same sequenced transaction. Real cleanup remains reportable.
-                    match cancellation.cleanup(at) {
-                        Ok(()) => {}
-                        Err(error)
-                            if matches!(
-                                error.outcome(),
-                                Outcome::PolicyDenied | Outcome::TimedOut
-                            ) => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
+                stop_unclaimed(cancellation, at, true)?;
                 // For a requester's cancellation, request_close follows only
                 // the child edges shared by all members. An administrator's
                 // cancellation is local to holders of this sealed control.
