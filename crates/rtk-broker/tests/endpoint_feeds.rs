@@ -14,6 +14,7 @@ use rtk_proto::{
 use rtk_types::{Generation, MessageRef, Outcome, SecretHandleId, SpaceId};
 
 on_both! {
+    both_feeds_require_the_roster_identity_and_allow_rotation => roster_identity;
     a_feed_checks_both_the_principal_and_its_device => same_number;
     burns_and_secret_revocations_are_read_incrementally_from_cursors => incremental;
     a_member_gets_a_slow_answer_and_a_stranger_the_uniform_refusal => slow;
@@ -163,6 +164,82 @@ async fn burn_page(client: &mut Client, space: SpaceId) -> Frame {
         body: rtk_codec::to_vec(&Signed::sign(query, &client.id.key).unwrap()).unwrap(),
     });
     client.call_frame(frame).await
+}
+
+async fn read_both(
+    client: &mut Client,
+    key: &rtk_crypto::VerifyingKey,
+    space: SpaceId,
+) -> (Result<(), Outcome>, Result<(), Outcome>) {
+    let snapshot = feeds(client, key, &[space], &[]).await.map(|snapshot| {
+        assert_eq!(snapshot.logs[0].0, space);
+    });
+    let reply = burn_page(client, space).await;
+    let page = rtk_codec::from_slice::<Signed<rtk_broker::burn_feed::Page>>(&reply.body)
+        .map_err(|_| refused(&reply))
+        .map(|page| assert_eq!(page.verify(key).unwrap().query.space, space));
+    (snapshot, page)
+}
+
+async fn roster_identity(env: Env) {
+    let _others = PAUSES.read().await;
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut member = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut member).await;
+    assert_eq!(
+        read_both(&mut member, &broker.key, space).await,
+        (Ok(()), Ok(()))
+    );
+
+    let next = env.org.identity().key;
+    let mut change = commit(&id, space, 0, Generation(1), &[], &[]);
+    change.rotation = Some(Box::new(rtk_broker::wire::KeyRotation {
+        rotation: rtk_identity::DeviceKeyRotation::sign(
+            id.device,
+            &id.key,
+            next.verifying_key(),
+            now(),
+        )
+        .unwrap(),
+        certificate: Signed::sign(
+            rtk_proto::DeviceCertificate {
+                device_key: next.verifying_key(),
+                admitted_by: rtk_proto::Admitter::Device(id.device),
+                ..id.certificate.statement.clone()
+            },
+            &next,
+        )
+        .unwrap(),
+    }));
+    open_or_refusal::<SendAccepted>(&member.call(&change).await).unwrap();
+    assert_eq!(
+        read_both(&mut member, &broker.key, space).await,
+        (Ok(()), Ok(()))
+    );
+    member.close().await;
+
+    // Neither the previous key under another principal nor an unadmitted key suffices.
+    let mut other = env.org.identity();
+    other.key = id.key.clone();
+    for mut stranger in [other, env.org.device_of(id.principal)] {
+        stranger.device = id.device;
+        stranger.certificate = env.org.enrolled(
+            stranger.principal,
+            id.device,
+            &stranger.key,
+            rtk_types::ClientClass::Native,
+        );
+        let mut client = Client::connect(broker.addr, &env.ca, &stranger).await;
+        for asked in [SpaceId::from_bytes(random16()), space] {
+            assert_eq!(
+                read_both(&mut client, &broker.key, asked).await,
+                (Err(Outcome::NotFound), Err(Outcome::NotFound))
+            );
+        }
+        client.close().await;
+    }
+    broker.stop().await;
 }
 
 async fn incremental(env: Env) {

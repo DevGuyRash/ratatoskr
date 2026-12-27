@@ -400,8 +400,7 @@ async fn reader_in(
     after: Seq,
 ) -> BrokerResult<Recipient> {
     let is_caller = |entry: &RosterEntry| {
-        entry.principal == caller.principal
-            && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
+        entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
     };
     let member = roster
         .members
@@ -2009,13 +2008,13 @@ where
         self.roster
             .members
             .get(&caller.device)
-            .filter(|entry| entry.principal == caller.principal && entry.key() == caller.key)
+            .filter(|entry| entry.matches_caller(caller, crate::wire::MemberKey::Current))
             .ok_or_else(BrokerError::not_found)
     }
 
     /// What the caller may read of the space, having read up to `after`: a member, or a device whose
     /// sequenced rotation moved it off the key its session still authenticates (§4.5), which learns
-    /// from the space that its rotation landed. Nothing else is open to the previous key. A device
+    /// from the space that its rotation landed. The previous key cannot write. A device
     /// that was removed since reads up to its removal and nothing later, also when it was added
     /// again meanwhile: it cannot follow its new stay before it knows that the old one ended. One
     /// that was readmitted by the very commit that ended its old stay (§4.6 step 4), and asks from

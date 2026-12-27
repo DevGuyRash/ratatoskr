@@ -26,25 +26,27 @@ pub use rtk_proto::endpoint_feeds::{
 pub(crate) async fn member_head<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
-    device: crate::DeviceAddress,
+    caller: &crate::Caller,
 ) -> BrokerResult<rtk_store::JournalHead>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let head = shared.journals.authority.head(Scope::Space(space)).await?;
-    if !is_member(shared, space, device).await? {
+    if !is_member(shared, space, caller).await? {
         return Err(BrokerError::not_found());
     }
     rtk_env::failpoints::rendezvous("broker.member_head").await;
     Ok(head)
 }
 
-/// Whether `device` is in the stored roster of `space`.
+/// While KT still lists the previous key, the device must sync burns and revocations
+/// before processing the space log that confirms its rotation. Give that reader the
+/// same time to finish a slow lookup as any other member.
 pub(crate) async fn is_member<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
-    device: crate::DeviceAddress,
+    caller: &crate::Caller,
 ) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -60,10 +62,9 @@ where
         return Ok(false);
     };
     let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
-    Ok(roster
-        .members
-        .get(&device.1)
-        .is_some_and(|member| member.principal == device.0))
+    Ok(roster.members.get(&caller.device).is_some_and(|entry| {
+        entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
+    }))
 }
 
 pub(crate) async fn handle<P, J>(
@@ -112,7 +113,7 @@ where
         at = state.time(at);
     }
     for space in &query.spaces {
-        let head = member_head(shared, *space, caller.address()).await?;
+        let head = member_head(shared, *space, caller).await?;
         let (through, _) = crate::space::observe(shared, *space, at).await?;
         logs.push((*space, through));
         scopes.insert(Scope::Space(*space), Some(head));

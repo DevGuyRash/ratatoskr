@@ -2582,7 +2582,20 @@ impl<'de> Deserialize<'de> for RosterEntry {
     }
 }
 
+pub(crate) enum MemberKey {
+    Current,
+    CurrentOrPrevious,
+}
+
 impl RosterEntry {
+    /// After lookup by device ID, match the principal and the key admitted here (§4.1, §4.5).
+    pub(crate) fn matches_caller(&self, caller: &crate::Caller, key: MemberKey) -> bool {
+        self.principal == caller.principal
+            && (self.key() == caller.key
+                || matches!(key, MemberKey::CurrentOrPrevious)
+                    && self.rotated_from == Some(caller.key))
+    }
+
     /// The device's key.
     pub fn key(&self) -> rtk_crypto::VerifyingKey {
         self.certificate.statement.device_key

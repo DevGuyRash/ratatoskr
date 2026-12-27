@@ -1239,7 +1239,7 @@ where
     let member = roster
         .members
         .get(&caller.device)
-        .is_some_and(|entry| entry.principal == caller.principal && entry.key() == caller.key);
+        .is_some_and(|entry| entry.matches_caller(caller, crate::wire::MemberKey::Current));
     if !member || roster.devices_of(principal).next().is_none() {
         return Err(BrokerError::not_found());
     }
