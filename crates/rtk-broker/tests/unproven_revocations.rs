@@ -486,6 +486,12 @@ fn place(label: &str, id: &[u8]) -> DedupKey {
     DedupKey(rtk_crypto::sha256(&input))
 }
 
+/// Wait until a store tells `point`, which it does where `what` is.
+async fn reached(point: tokio::sync::oneshot::Receiver<()>, what: &str) {
+    let told = tokio::time::timeout(WAIT, point).await;
+    told.expect(what).expect(what);
+}
+
 /// Wait until something is stored at `place` in the deployment, or nothing any more.
 async fn wait_kept(primary: &impl JournalApplier, place: DedupKey, kept: bool) {
     tokio::time::timeout(WAIT, async {
@@ -530,9 +536,7 @@ async fn a_revocation_kept_after_the_key_came_is_judged_by_the_node_with_the_lea
     let mut fake = partner.replay_to(&second, &other, &[]).await;
     let (about_to_keep, keep) = primary.hold_next_apply(Scope::Deployment);
     fake.send(&person.message).await;
-    about_to_keep
-        .await
-        .expect("it is judged and about to be kept");
+    reached(about_to_keep, "it is judged and about to be kept").await;
     let mut alice = Client::connect(first.addr, &env.ca, &env.org.identity()).await;
     partner.rotate(&mut alice).await;
     alice.close().await;
@@ -601,15 +605,14 @@ async fn a_proven_revocation_outlasts_the_node_with_the_lease() {
 
     let list = place("proven-revocations", &[]);
     let (about_to_read, read) = reads.hold_next_state(Scope::Deployment, list);
-    about_to_read.await.expect("it looks at the list");
+    reached(about_to_read, "it looks at the list").await;
     let mut fake = partner.replay_to(&second, &other, &[]).await;
     fake.send(&person.message).await;
     wait_kept(&writes, list, true).await;
+    assert!(!in_force(&other, person.principal).await);
     drop(to_first);
     // The first poll of the stop comes first, so what is read after it is not applied any more.
     tokio::join!(first.stop(), async { read.send(()).unwrap() });
-    assert!(!in_force(&other, person.principal).await);
-
     wait_in_force(&other, person.principal).await;
     assert!(has_lease(&env, &second, person.principal).await);
     let pg = env.pg.as_ref().unwrap();
@@ -758,9 +761,7 @@ async fn a_proof_outlasts_its_key() {
     // The first read of the person's journal by this node is the one for the lease.
     let (verified, go_on) = journal.hold_head(Scope::Principal(person.principal));
     fake.send(&person.message).await;
-    verified
-        .await
-        .expect("it is verified and about to be applied");
+    reached(verified, "it is verified and about to be applied").await;
     let mut alice = Client::connect(first.addr, &env.ca, &env.org.identity()).await;
     partner.rotate(&mut alice).await;
     alice.close().await;
@@ -1003,7 +1004,7 @@ async fn a_stop_between_two_writes_loses_no_unproven_revocation() {
     wait_peered(&broker, fake.id).await;
     let failed = primary.fail_next_apply(Scope::Deployment);
     fake.send(&entries[1].message).await;
-    failed.await.expect("putting it aside failed");
+    reached(failed, "putting it aside failed").await;
     drop(fake);
     let fake = partner.replay(&broker, &entries).await;
     assert_eq!(has(&fake, unproven), None, "it is asked for again");
@@ -1015,7 +1016,7 @@ async fn a_stop_between_two_writes_loses_no_unproven_revocation() {
     let failed = primary.fail_apply_after(scope, Scope::Deployment);
     partner.rotate(&mut alice).await;
     alice.close().await;
-    failed.await.expect("forgetting it failed");
+    reached(failed, "forgetting it failed").await;
     assert!(in_force(&broker, unproven).await, "applied before that");
     let kept = place(
         "unproven-revocations",
