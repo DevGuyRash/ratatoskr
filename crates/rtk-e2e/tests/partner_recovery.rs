@@ -35,23 +35,23 @@ fn total(heads: &[rtk_kt::WitnessedJournalHead]) -> u64 {
     heads.iter().map(|h| h.journal_head.position).sum()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lost_attempt_is_marked_and_cannot_repeat() {
-    Box::pin(journey(Return::Crash)).await;
+#[test]
+fn lost_attempt_is_marked_and_cannot_repeat() {
+    run_journey(Return::Crash);
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn object_journal_replication_reads_pages() {
-    Box::pin(journey(Return::Publish)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn incomplete_log_can_run_on_and_restart() {
-    Box::pin(journey(Return::Incomplete)).await;
+#[test]
+fn object_journal_replication_reads_pages() {
+    run_journey(Return::Publish);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn restoring_the_same_backup_again_keeps_the_lost_attempt_blocked() {
-    Box::pin(journey(Return::Again)).await;
+#[test]
+fn incomplete_log_can_run_on_and_restart() {
+    run_journey(Return::Incomplete);
+}
+
+#[test]
+fn restoring_the_same_backup_again_keeps_the_lost_attempt_blocked() {
+    run_journey(Return::Again);
 }
 
 enum Return {
@@ -59,6 +59,25 @@ enum Return {
     Incomplete,
     Publish,
     Again,
+}
+
+// These journeys start the object-store broker in the test process. Give
+// its unoptimized startup path the same stack as the standalone broker.
+fn run_journey(case: Return) {
+    std::thread::Builder::new()
+        .stack_size(rtk_env::STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(rtk_env::STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(journey(case)));
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
 async fn journey(case: Return) {
