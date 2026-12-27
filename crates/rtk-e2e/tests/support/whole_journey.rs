@@ -206,7 +206,7 @@ async fn journey(backend: Backend, pb: u8) {
         .await;
     a.daemon.restart_with_failpoints("executor.pb3=crash").await;
     attach(&a.daemon, &remote).await;
-    let grants = prepare(&a, &b, keyed_id, KEYED, &origins[0]).await;
+    let (grants, _) = prepare(&a, &b, keyed_id, KEYED, &origins[0]).await;
     let expiry = claim(&a, &b, keyed_id, 1).await;
     crash(&mut a, keyed_id, grants, 3).await;
     assert_eq!(keyed.counts().performed, 1, "A reached the keyed provider");
@@ -266,7 +266,7 @@ async fn journey(backend: Backend, pb: u8) {
     let request = b
         .submit_to(UNKEYED, 50, serde_json::json!({"order":ARGUMENT}))
         .await;
-    let grants = prepare(&a, &b, request, UNKEYED, &origins[1]).await;
+    let (grants, _) = prepare(&a, &b, request, UNKEYED, &origins[1]).await;
     let expires = claim(&a, &b, request, 1).await;
     drop(b.daemon.process.take());
     drop(broker);
@@ -620,7 +620,7 @@ async fn prepare(
     request: RequestId,
     operation: &str,
     origin: &str,
-) -> Vec<RequestId> {
+) -> (Vec<RequestId>, Generation) {
     let installed = a.install_namespace("test.net").await;
     let grants = b
         .grants_for(
@@ -651,7 +651,7 @@ async fn prepare(
         })
         .await;
     }
-    grants
+    (grants, installed.generation)
 }
 
 async fn claim(a: &Endpoint, b: &Endpoint, request: RequestId, generation: u64) -> Timestamp {
@@ -1117,13 +1117,12 @@ async fn continued_by_another_device(first: u32, replacement: u32) {
                 .await,
         );
     }
-    let mut held = Generation(0);
     for i in 0..replacement {
         if i > 0 {
             b.daemon.restart().await;
             attach(&b.daemon, &remote).await;
         }
-        held = b.install_namespace("test.net").await.generation;
+        let held = b.install_namespace("test.net").await.generation;
         assert_eq!(held.0, u64::from(i + 1));
     }
     let request = b
@@ -1137,9 +1136,10 @@ async fn continued_by_another_device(first: u32, replacement: u32) {
         a.daemon.restart_with_failpoints("executor.pb3=crash").await;
         attach(&a.daemon, &remote).await;
     }
-    let grants = prepare(&a, &b, request, KEYED, &origins[0]).await;
-    eprintln!("A installed {first} times, B {replacement} times, B's generation {held:?}");
+    let (grants, generation) = prepare(&a, &b, request, KEYED, &origins[0]).await;
+    assert_eq!(generation, Generation(u64::from(first)));
     claim(&a, &b, request, 1).await;
+    let before = journals.authority_entries(space);
     keyed.queue(rtk_testkit::Disposition::FailBefore(503));
     crash(&mut a, request, grants, 3).await;
     assert_eq!(
@@ -1161,4 +1161,9 @@ async fn continued_by_another_device(first: u32, replacement: u32) {
         "B asked and did not send: {history:?}"
     );
     check_result(&b, request, 1).await;
+    assert_eq!(
+        journals.authority_entries(space),
+        before,
+        "retirement wrote to the authority journal"
+    );
 }

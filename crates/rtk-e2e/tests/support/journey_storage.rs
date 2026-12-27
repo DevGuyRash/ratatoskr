@@ -75,6 +75,24 @@ impl Journals {
         .await;
     }
 
+    pub fn authority_entries(&self, space: SpaceId) -> usize {
+        let scope = rtk_codec::to_vec(&Scope::Space(space)).unwrap();
+        let prefix = format!(
+            "/bucket/journals/authority/{}/",
+            data_encoding::HEXLOWER.encode(&scope)
+        );
+        self.store
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|name| {
+                name.strip_prefix(&prefix)
+                    .is_some_and(|entry| entry.contains('-'))
+            })
+            .count()
+    }
+
     pub fn evidence(&self, space: SpaceId) -> Evidence {
         let scope = rtk_codec::to_vec(&Scope::Space(space)).unwrap();
         let prefix = format!(
