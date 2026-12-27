@@ -354,22 +354,18 @@ pub(crate) fn wake_limits(
     principal: PrincipalId,
     now: Timestamp,
 ) -> rtk_broker::policy::WakeLimits {
-    let mut limits = rtk_broker::policy::WakeLimits {
-        ceiling: constraints_on(record, principal, now)
-            .iter()
-            .filter_map(|constraint| match constraint {
-                Constraint::WakeCeiling(level) => Some(*level),
-                _ => None,
-            })
-            .min(),
-        ..Default::default()
-    };
-    for constraint in record
+    let mut limits = rtk_broker::policy::WakeLimits::default();
+    let rules = rules_of(record, principal);
+    let inherited = rules.iter().flat_map(|rules| rules.inherited.as_set());
+    let roles = record
         .policy
         .roles_of(principal, Some(now))
-        .flat_map(|role| &role.constraints)
-    {
+        .flat_map(|role| &role.constraints);
+    for constraint in inherited.chain(roles) {
         match constraint {
+            Constraint::WakeCeiling(level) => {
+                limits.ceiling = Some(limits.ceiling.map_or(*level, |old| old.min(*level)));
+            }
             Constraint::WakeTargets(allowed) => match &mut limits.targets {
                 None => limits.targets = Some(allowed.clone()),
                 Some(current) => current.retain(|p| allowed.contains(p)),
@@ -427,8 +423,16 @@ pub(crate) fn constraints_on(
                 .policy
                 .roles_of(principal, Some(now))
                 .flat_map(|role| &role.constraints)
-                // These govern grants above, not operations or delegated capabilities.
-                .filter(|c| !matches!(c, Constraint::WakeTargets(_) | Constraint::WakeBudget(_)))
+                // A role caps the grant (§11.2), never delivery. Independently
+                // inherited ceilings above still constrain operation authority.
+                .filter(|c| {
+                    !matches!(
+                        c,
+                        Constraint::WakeCeiling(_)
+                            | Constraint::WakeTargets(_)
+                            | Constraint::WakeBudget(_)
+                    )
+                })
                 .cloned(),
         )
         .collect()

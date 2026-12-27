@@ -2018,17 +2018,22 @@ async fn preflight_mention(
     mentioned: Option<rtk_types::PrincipalId>,
     cached_only: bool,
 ) -> PreflightResult {
-    preview_message(api, proposed_send(space, mentioned), cached_only).await
+    preview_action(
+        api,
+        PreflightAction::Send(proposed_send(space, mentioned)),
+        cached_only,
+    )
+    .await
 }
 
-async fn preview_message(
+async fn preview_action(
     api: &api::Api,
-    send: MessageSendRequest,
+    action: PreflightAction,
     cached_only: bool,
 ) -> PreflightResult {
     let reply = api
         .call::<ops::Preflight>(&PreflightRequest {
-            action: PreflightAction::Send(send),
+            action,
             cached_only,
         })
         .await;
@@ -2693,33 +2698,68 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     applied(2).await;
     let shown = api::completed(b.call::<ops::RoleGet>(&read).await);
     assert_eq!(shown.constraints, capped);
-    let preview = preview_message(
-        &b,
-        MessageSendRequest {
-            text: "alice?".into(),
-            wake: WakeLevel::Urgent,
-            wake_targets: vec![alice],
-            ..proposed_send(f.space, None)
-        },
-        false,
-    )
+    let check_preview = async |action| {
+        let preview = preview_action(&b, action, false).await;
+        assert!(
+            preview
+                .unavailable
+                .iter()
+                .all(|u| u.condition != "operation authority"),
+            "{:?}",
+            preview.unavailable
+        );
+        assert_eq!(
+            preview
+                .recipients
+                .iter()
+                .find(|r| r.principal == alice)
+                .unwrap()
+                .wake,
+            Some(WakeLevel::Normal)
+        );
+    };
+    check_preview(PreflightAction::Send(MessageSendRequest {
+        text: "alice?".into(),
+        wake: WakeLevel::Urgent,
+        wake_targets: vec![alice],
+        ..proposed_send(f.space, None)
+    }))
     .await;
-    assert!(
-        preview
-            .unavailable
-            .iter()
-            .all(|u| u.condition != "operation authority"),
-        "{:?}",
-        preview.unavailable
+    assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
+
+    // Check acceptance and validation at the recipient, beyond the broker receipt.
+    let request = RequestSubmitRequest {
+        independently_reproducible_evidence: false,
+        space: f.space,
+        thread,
+        request: rtk_types::RequestId::from_bytes([201; 16]),
+        operation: "send".into(),
+        args: serde_json::json!({"text": "for alice"}),
+        capability_ref: None,
+        parent_request: None,
+        deadline: bob.now().saturating_add(DurationMs::from_mins(5)),
+        wake: WakeLevel::Urgent,
+        targets: vec![alice],
+        idempotency_key: rtk_types::RequestId::from_bytes([202; 16]),
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+    check_preview(PreflightAction::Request(request.clone())).await;
+    let submitted = api::completed(b.call::<ops::RequestSubmit>(&request).await);
+    assert_eq!(submitted.wake.as_ref().unwrap().granted, WakeLevel::Normal);
+    let receiver = f.members[0].endpoint();
+    until(async || {
+        receiver
+            .request_snapshot(f.space, request.request)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+    assert_eq!(
+        api::completed(b.call::<ops::RequestSubmit>(&request).await),
+        submitted
     );
-    let predicted = preview
-        .recipients
-        .iter()
-        .find(|r| r.principal == alice)
-        .unwrap()
-        .wake;
-    assert_eq!(predicted, Some(WakeLevel::Normal));
-    assert_eq!(Some(wakes_alice().await.0), predicted);
     reported(
         a.call::<ops::RoleEdit>(&on_call(2, vec![], &["wake:urgent"]))
             .await,
@@ -3262,7 +3302,7 @@ async fn role_wake_expiry_releases_only_the_temporary_limit_without_republicatio
         ..proposed_send(f.space, None)
     };
     let predict = async |id| {
-        preview_message(&b, send(id, target), false)
+        preview_action(&b, PreflightAction::Send(send(id, target)), false)
             .await
             .recipients
             .into_iter()
