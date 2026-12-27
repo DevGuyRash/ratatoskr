@@ -163,6 +163,15 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
             .status,
         429
     );
+    for path in [
+        "/v1/kt/checkpoint",
+        "/v1/kt/consistency?size=0&root=0000000000000000000000000000000000000000000000000000000000000000",
+    ] {
+        assert_eq!(
+            https.request("GET", path, Vec::new(), &[]).await.status,
+            429
+        );
+    }
     let baseline = https.request("GET", "/missing", Vec::new(), &[]).await;
     let mut requests = 0;
     for (method, path, header, body) in [

@@ -69,6 +69,7 @@ struct DeviceCodeService {
     standing: tokio::sync::mpsc::Sender<Call>,
     /// Public listings must leave room for journal and enrollment requests.
     listings: tokio::sync::Semaphore,
+    transparency: tokio::sync::Semaphore,
 }
 const LISTINGS: usize = 2;
 
@@ -110,6 +111,7 @@ impl DeviceCodeService {
                 queue,
                 standing,
                 listings: tokio::sync::Semaphore::new(LISTINGS),
+                transparency: tokio::sync::Semaphore::new(2),
             },
             Calls {
                 queue: requests,
@@ -368,6 +370,12 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
         query: rtk_broker::TransparencyQuery,
     ) -> Pending<'_, BrokerResult<Option<Vec<u8>>>> {
         Box::pin(async move {
+            let _turn = self
+                .transparency
+                .try_acquire()
+                .map_err(|_| BrokerError::Overloaded {
+                    retry_after: rtk_types::DurationMs::from_secs(1),
+                })?;
             match self.ask(&JournalStep::Transparency(query)).await? {
                 AuthorityResponse::Lookup(result) => match *result {
                     rtk_kt::LookupResult::Found(lookup) => Ok(Some(rtk_codec::to_vec(&*lookup)?)),
@@ -426,6 +434,25 @@ mod tests {
         for listing in asked {
             assert!(!listing.await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn public_log_reads_leave_room_for_the_revocation_feed() {
+        let (service, mut queue) = DeviceCodeService::channel();
+        let mut reads: Vec<_> = (0..2)
+            .map(|_| service.transparency(rtk_broker::TransparencyQuery::Checkpoint))
+            .collect();
+        for read in &mut reads {
+            assert!(futures::poll!(read).is_pending());
+        }
+        let third = service.transparency(rtk_broker::TransparencyQuery::Checkpoint);
+        assert!(matches!(
+            futures::poll!(third),
+            std::task::Poll::Ready(Err(BrokerError::Overloaded { .. }))
+        ));
+        let mut revoked = service.revoked(0);
+        assert!(futures::poll!(&mut revoked).is_pending());
+        let _held: Vec<_> = (0..3).map(|_| queue.queue.try_recv().unwrap()).collect();
     }
 
     #[tokio::test]

@@ -1075,6 +1075,36 @@ where
             Bytes::from(server.shared.journals.restore_refusal().to_string()),
         ));
     }
+    // One address budget covers all public reads of the authority log.
+    if matches!(
+        (&method, path.as_str()),
+        (&Method::POST, "/v1/kt/lookup")
+            | (&Method::GET, "/v1/kt/checkpoint" | "/v1/kt/consistency")
+    ) {
+        let shared = &server.shared;
+        let rate = shared.rates.lookups;
+        let rate = crate::config::Rate {
+            count: rate
+                .count
+                .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+            ..rate
+        };
+        if !shared.limiter.allow(
+            if relayed {
+                "ohttp-kt-lookup"
+            } else {
+                "kt-lookup"
+            },
+            &[(Subject::Address(ip), rate)],
+            shared.now(),
+        ) {
+            return respond(
+                StatusCode::TOO_MANY_REQUESTS,
+                "text/plain",
+                Bytes::from_static(b"overloaded"),
+            );
+        }
+    }
     match (method, path.as_str()) {
         (Method::GET, "/v1/status") => {
             let (status, label, e1) =
@@ -1103,7 +1133,7 @@ where
             None => not_found(),
         },
         (Method::GET, "/v1/directory") => directory(server, request, ip, relayed).await,
-        (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
+        (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
         (Method::GET, path) if path.starts_with("/v1/feeds/") => {
@@ -1553,39 +1583,12 @@ where
     }
 }
 
-async fn kt_lookup<P, J>(
-    server: Arc<Server<P, J>>,
-    request: Request<Incoming>,
-    ip: IpAddr,
-    relayed: bool,
-) -> Response<Body>
+async fn kt_lookup<P, J>(server: Arc<Server<P, J>>, request: Request<Incoming>) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let shared = server.shared.clone();
-    let rate = shared.rates.lookups;
-    let rate = crate::config::Rate {
-        count: rate
-            .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
-        ..rate
-    };
-    if !shared.limiter.allow(
-        if relayed {
-            "ohttp-kt-lookup"
-        } else {
-            "kt-lookup"
-        },
-        &[(Subject::Address(ip), rate)],
-        shared.now(),
-    ) {
-        return respond(
-            StatusCode::TOO_MANY_REQUESTS,
-            "text/plain",
-            Bytes::from_static(b"overloaded"),
-        );
-    }
     let Ok(body) = read_body(&shared, request.into_body(), 4_096).await else {
         return closing(not_found());
     };
