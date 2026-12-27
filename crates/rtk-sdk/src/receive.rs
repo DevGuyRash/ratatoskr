@@ -1901,8 +1901,14 @@ fn process_delivery(
         own_delivery(ctx, &record, &annotation, &header)?;
         return Ok(Processed::Done(quiet));
     }
+    // An Add before our removal needs its admission control even while leaving.
+    let possible_admission = record.state == SpaceState::Leaving
+        && header.statement.kind == rtk_types::Kind::Control
+        && header.statement.op_class == OpClass::Inform
+        && !deliver.mls.is_empty();
     if matches!(record.state, SpaceState::Leaving | SpaceState::Removed)
         && header.statement.op_class != OpClass::Membership
+        && !possible_admission
     {
         return Ok(Processed::Done(quiet));
     }
@@ -2585,6 +2591,37 @@ fn foreign_delivery(
             )?));
         }
     };
+    let waiting_control = matches!(&opened.body().payload,
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+            if name == space::ADMISSION_CONTROL);
+    if record.state == SpaceState::Leaving {
+        // Keep only the checked evidence for the following commit. Leave
+        // the control out of history, dispatch and receipts.
+        if waiting_control {
+            match at_time(ctx, at, |ctx| validate_opened(ctx, record, opened, &sender))? {
+                Ok(validated) => {
+                    if let Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) =
+                        &validated.body().payload
+                    {
+                        space::record_admission_data(
+                            ctx,
+                            space_id,
+                            sender.device,
+                            (seq, at),
+                            body,
+                        )?;
+                    }
+                }
+                Err(Outcome::PolicyInputStale) => return Ok(Processed::Wait),
+                Err(_) => {}
+            }
+        }
+        return Ok(Processed::Done(DeliveryReport {
+            message,
+            receipts: Vec::new(),
+            denial: None,
+        }));
+    }
     let mut receipts = vec![device_receipt(
         ctx,
         ReceiptKind::DeliveredToEndpoint,
@@ -2632,9 +2669,6 @@ fn foreign_delivery(
         Payload::Request(request) => Some(request.deadline),
         _ => None,
     };
-    let waiting_control = matches!(&opened.body().payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == space::ADMISSION_CONTROL);
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
         let retention = header.statement.retention_class;

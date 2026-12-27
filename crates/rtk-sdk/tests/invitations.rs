@@ -1474,6 +1474,90 @@ async fn a_return_waits_even_when_another_device_is_already_outside() {
     team.close().await;
 }
 
+/// Bob asks to leave with the one device he has in the space. His other one comes in by an earlier
+/// invitation before anybody took the first out, and did not ask to leave. Alice invites him again:
+/// once the first is out nothing is left to wait for, and it returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_does_not_wait_for_a_device_that_never_asked_to_leave() {
+    let _serial = FAILPOINTS.lock().await;
+    let clock = earlier();
+    let mut team = Team::new_on(clock.clone(), 7531, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("Bob joins", async || team.is_in(BOB).await)
+        .await;
+    team.settled(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let phone = team.link(BOB, 7539).await;
+    team.consult_log().await;
+    let alice = &team.members[ALICE].endpoint;
+    let bob = team.members[BOB].principal;
+    // The phone answered, and Alice's device has not read that yet.
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(phone).await.unwrap();
+    let nobody = Held::failing();
+    team.members[BOB]
+        .endpoint
+        .request_space_leave(team.space)
+        .await
+        .unwrap();
+    team.clients[BOB].flush();
+    sdk::eventually(alice, || async {
+        alice.is_departing(team.space, bob).await.unwrap()
+    })
+    .await;
+    // Wait for the recorded refusal. Keep the retry clock still until the phone is in.
+    sdk::eventually(alice, || async {
+        rusqlite::Connection::open(&team.members[ALICE].db).unwrap()
+            .query_row("SELECT EXISTS(SELECT 1 FROM sdk_records WHERE kind='incoming-space-leave-refused')", [], |row| row.get::<_, bool>(0)).unwrap()
+    }).await;
+    team.say(ALICE, &[]).await;
+    drop(nobody);
+    team.until_alone(ALICE, async || team.size(ALICE).await == 3)
+        .await;
+    let nobody = Held::failing();
+    team.until("the phone joins", async || team.is_in(phone).await)
+        .await;
+    for _ in 0..10 {
+        let _ = team.pass(phone).await;
+        let _ = team.pass(ALICE).await;
+    }
+    assert_eq!(
+        team.size(ALICE).await,
+        3,
+        "arrangement: the first is in still"
+    );
+    assert!(alice.is_departing(team.space, bob).await.unwrap());
+    team.invite(ALICE, BOB).await;
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending),
+        "arrangement: the invitation is for after the leave"
+    );
+    drop(nobody);
+    clock.advance(DurationMs::from_secs(2));
+    team.clients[ALICE].flush();
+    sdk::eventually(alice, || async { team.size(ALICE).await == 2 }).await;
+    let laptop = &team.members[BOB].endpoint;
+    sdk::eventually(laptop, || async {
+        laptop.space_info(team.space).await.unwrap().state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    assert!(
+        !laptop
+            .history(team.space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == rtk_types::Kind::Text)
+    );
+    team.until("the first device's return", async || {
+        team.is_in(BOB).await && team.size(ALICE).await == 3
+    })
+    .await;
+    team.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg(feature = "test-support")]
 async fn a_leave_lands_between_reading_the_roster_and_finishing_the_invitation() {

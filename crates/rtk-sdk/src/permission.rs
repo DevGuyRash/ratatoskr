@@ -425,15 +425,12 @@ pub(crate) fn follow_roster(
         .collect();
     for person in gone {
         // The requests to leave are still those from before this commit.
-        let mut left = true;
-        for removed in removes.iter().filter(|removed| removed.principal == person) {
-            left &= crate::space_management::self_remove_requested(
-                ctx.tx,
-                space,
-                person,
-                removed.device,
-            )?;
-        }
+        let mut leaving = crate::space_management::leaving_devices(ctx.tx, space, person)?;
+        let left = removes
+            .iter()
+            .filter(|removed| removed.principal == person)
+            .all(|removed| leaving.remove(&removed.device));
+        let remaining = left && roster.iter().any(|member| leaving.contains(&member.device));
         let held = ctx
             .tx
             .scan::<Permission>(PERMISSION, &of_person(space, person))?;
@@ -441,10 +438,7 @@ pub(crate) fn follow_roster(
         for (key, held) in held {
             let ordered = match held.ordered() {
                 Some(Ordered::Commit(commit)) if own == Some(commit) => None,
-                Some(Ordered::Leave) if left => {
-                    let inside = roster.iter().any(|member| member.principal == person);
-                    inside.then_some(Ordered::Leave)
-                }
+                Some(Ordered::Leave) if left => remaining.then_some(Ordered::Leave),
                 _ => continue,
             };
             ctx.tx.put(PERMISSION, &key, &held.after(ordered))?;
