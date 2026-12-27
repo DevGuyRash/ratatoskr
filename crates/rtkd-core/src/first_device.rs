@@ -179,6 +179,8 @@ async fn show_code(
             .start_remote_broker(&runtime.enrollment()?.endpoint)
             .await?;
         crate::identity::require_recorded_code(runtime).await?;
+    } else {
+        crate::roles::enrollment::require_registration(runtime).await?;
     }
     let sealed = endpoint
         .first_device_recovery_code()

@@ -92,21 +92,25 @@ pub(crate) fn unconfirmed(code: &rtk_kt::MonitorAlert) -> String {
 }
 pub(crate) const DIFFERENT_CODE: &str = "Your organization's authority registered a different first code from the one in the identity journal. Neither code can recover this identity. Accepting an alert cannot change that registration. Keep this device and your backups. Ask your organization for a new invitation, enroll on a new device with `rtkd device enroll --invitation FILE`, and verify the new identity with your contacts before retiring this one.";
 
-/// Why this device has no recovery code to hand over.
-pub(crate) async fn no_handoff(endpoint: &rtk_sdk::Endpoint) -> Result<String> {
+pub(crate) const UNREGISTERED: &str = "This device cannot confirm that your organization's authority has registered the first recovery code. Do not rely on the code yet. Keep your first device, reconnect it to the server and run `rtk up`, then check again with `rtk enroll`.";
+
+/// What to tell the owner about a proposed or completed code handoff.
+pub(crate) async fn handoff_note(
+    runtime: &EndpointRuntime,
+    proposed: bool,
+) -> Result<Option<String>> {
+    let endpoint = runtime.endpoint();
     if let Some(code) = endpoint.foreign_first_code().await.map_err(domain)? {
-        return Ok(unconfirmed(&code));
-    }
-    if endpoint
-        .recovery_registration_matches()
-        .await
-        .map_err(domain)?
-        == Some(false)
-    {
-        return Ok(DIFFERENT_CODE.to_owned());
+        return Ok(Some(unconfirmed(&code)));
     }
     if !endpoint.is_recoverable().await.map_err(domain)? {
-        return Ok(NO_CODE.to_owned());
+        return Ok(Some(NO_CODE.to_owned()));
+    }
+    if let Err(error) = crate::roles::enrollment::require_registration(runtime).await {
+        return Ok(Some(error.reason().unwrap_or(UNREGISTERED).to_owned()));
+    }
+    if proposed {
+        return Ok(None);
     }
     let recorded = endpoint.recovery_code_recorded().await.map_err(domain)?;
     let which = recorded.map_or_else(String::new, |(key, at)| {
@@ -121,9 +125,9 @@ pub(crate) async fn no_handoff(endpoint: &rtk_sdk::Endpoint) -> Result<String> {
         .iter()
         .map(|code| format!(" {}", code.describe()))
         .collect();
-    Ok(format!(
+    Ok(Some(format!(
         "This identity already has a recovery code. It is not kept on this device, so it cannot be shown here.{which} If nobody has it on paper, losing every device means a new identity from your organization.{accepted}"
-    ))
+    )))
 }
 /// Whether the recovery code brings back a lost device that decides for a person (§12.9). Without
 /// it, a recovery brings a device and never a controller.

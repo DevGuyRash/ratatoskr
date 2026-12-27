@@ -583,14 +583,14 @@ pub async fn object_as_root(
 /// person needs one to decide about the code.
 pub(crate) async fn code_before_device(runtime: &EndpointRuntime) -> Result<()> {
     let journaled = async {
-        crate::recovery::prepare_handoff(runtime).await?;
-        crate::identity::register_recovery(runtime).await;
+        let pending = crate::recovery::prepare_handoff(runtime).await?.is_some();
         let client = runtime.sequencer().await?;
         let journaled = runtime.endpoint().journal_first_code(&client).await;
-        journaled.map_err(domain)
+        journaled.map(|ready| ready && pending).map_err(domain)
     };
     let outcome = match tokio::time::timeout(CODE_PATIENCE, journaled).await {
-        Ok(Ok(_)) => return Ok(()),
+        Ok(Ok(true)) => return crate::roles::enrollment::require_registration(runtime).await,
+        Ok(Ok(false)) => return Ok(()),
         Ok(Err(error)) => {
             if let Some(clocks) = crate::identity::about_clocks(error.reason()) {
                 return Err(Error::refused(error.outcome(), clocks));

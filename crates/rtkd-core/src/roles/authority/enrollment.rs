@@ -104,6 +104,9 @@ enum Step {
     ),
     /// The recovery signer an enrolled first device made, before it is needed (§4.6).
     RecoverySigner(Box<Signed<rtk_identity::RecoveryBinding>>),
+    /// Compare without registering. A linked or restored device must never
+    /// register a signer just because it learned it from the journal.
+    CheckRecoverySigner(Box<Signed<rtk_identity::RecoveryBinding>>),
     /// The admission a new device made with its principal's recovery code.
     Recover(Box<rtk_identity::RecoveryAdmission>),
     /// The credential of a principal as it stands (§4.1). Anybody may ask, because a member whose
@@ -200,6 +203,22 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
             return recover(service, *admission)
                 .await
                 .map(|response| (response, None));
+        }
+        Step::CheckRecoverySigner(binding) => {
+            let principal = binding.statement.principal;
+            let record = service.principal(principal).await?;
+            binding
+                .verify(&record.enrollment.certificate.statement.device_key)
+                .map_err(|_| AuthorityFailure::of(Outcome::SignatureInvalid))?;
+            let history = service.device_history(principal).await?;
+            let registered = history
+                .first_code
+                .or(record.first_recovery_key())
+                .ok_or_else(|| AuthorityFailure::of(Outcome::PolicyInputStale))?;
+            if registered != binding.statement.key {
+                return Err(AuthorityFailure::of(Outcome::PolicyDenied));
+            }
+            return Ok((AuthorityResponse::Done, None));
         }
         Step::RecoverySigner(binding) => {
             // A change of the code in the journal counts from the first code on.
@@ -483,6 +502,13 @@ pub(crate) async fn register_recovery(runtime: &EndpointRuntime) -> DaemonResult
     else {
         return Ok(());
     };
+    register(runtime, binding).await
+}
+
+async fn register(
+    runtime: &EndpointRuntime,
+    binding: Signed<rtk_identity::RecoveryBinding>,
+) -> DaemonResult<()> {
     let key = binding.statement.key;
     let answer = Client::new(runtime.enrollment()?)?
         .call(Step::RecoverySigner(Box::new(binding)), None)
@@ -491,10 +517,79 @@ pub(crate) async fn register_recovery(runtime: &EndpointRuntime) -> DaemonResult
     if !matches!(answer, (AuthorityResponse::Done, None)) {
         return Err(Error::malformed("the recovery signer's record"));
     }
-    endpoint
+    runtime
+        .endpoint()
         .recovery_binding_recorded(key)
         .await
         .map_err(super::domain)
+}
+
+/// Confirm the initial signer independently of the journal (§4.6). A
+/// founder's broker without the enrollment service answers HTTP 404.
+pub(crate) async fn require_registration(runtime: &EndpointRuntime) -> DaemonResult<()> {
+    let endpoint = runtime.endpoint();
+    match endpoint
+        .recovery_registration_matches()
+        .await
+        .map_err(super::domain)?
+    {
+        Some(true) => return Ok(()),
+        Some(false) => return Err(Error::denied(crate::recovery::DIFFERENT_CODE)),
+        None => {}
+    }
+    let Ok(provision) = runtime.enrollment() else {
+        return Ok(());
+    };
+    let principal = endpoint
+        .identity()
+        .await
+        .map_err(super::domain)?
+        .certificate
+        .statement
+        .principal;
+    let binding = endpoint
+        .identity_facts(principal)
+        .await
+        .map_err(super::domain)?
+        .recovery_binding
+        .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, crate::recovery::UNREGISTERED))?;
+    let key = binding.statement.key;
+    let owed = endpoint
+        .recovery_binding_owed()
+        .await
+        .map_err(super::domain)?;
+    if let Some(own) = owed.filter(|own| own.statement.key == key) {
+        match register(runtime, own).await {
+            Ok(()) => return Ok(()),
+            Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
+            // If the authority refused, distinguish a different registered code.
+            Err(error) if error.outcome() == Outcome::PolicyDenied => {}
+            Err(error) => {
+                return Err(Error::refused(
+                    error.outcome(),
+                    crate::recovery::UNREGISTERED,
+                ));
+            }
+        }
+    }
+    match Client::new(provision)?
+        .call(Step::CheckRecoverySigner(Box::new(binding)), None)
+        .await
+    {
+        Ok((AuthorityResponse::Done, None)) => endpoint
+            .recovery_binding_recorded(key)
+            .await
+            .map_err(super::domain),
+        Err(failure) if failure.outcome == Outcome::NotFound => Ok(()),
+        Err(failure) if failure.outcome == Outcome::PolicyDenied => {
+            Err(Error::denied(crate::recovery::DIFFERENT_CODE))
+        }
+        Err(failure) => Err(Error::refused(
+            failure.outcome,
+            crate::recovery::UNREGISTERED,
+        )),
+        Ok(_) => Err(Error::malformed(crate::recovery::UNREGISTERED)),
+    }
 }
 
 /// Have the org's own authority admit this recovered device, where the broker reaches one. `None`

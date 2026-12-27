@@ -1570,3 +1570,57 @@ async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitatio
     assert_eq!(returning.up(&provision)["result"]["principal"], id);
     running.stop().await;
 }
+
+/// §4.6. The journal receipt alone is insufficient after the device lost
+/// the reply from the authority. It can check again after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn separate_registration_is_confirmed_before_recommending_the_code() {
+    let mut org = Org::new();
+    let (_, provision, kt, _) = certified(&mut org).await;
+    let running = host(&org).await;
+    let home = Member::new(&provision, &kt);
+    let human = home.enroll(&mut org, &running, 2).await;
+    {
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(home.state.path())
+            .await
+            .unwrap();
+        let endpoint = runtime.endpoint();
+        let connection =
+            rtkd_core::connection::read(&home.state.path().join("connection.toml")).unwrap();
+        let client = rtk_sdk::BrokerClient::start(
+            endpoint.clone(),
+            connection
+                .connector(std::sync::Arc::new(SystemClock))
+                .unwrap(),
+        );
+        client
+            .connected(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(endpoint.journal_first_code(&client).await.unwrap());
+        assert_eq!(
+            endpoint.recovery_code_recorded().await.unwrap().unwrap().0,
+            rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
+                .unwrap()
+                .verifying_key()
+        );
+        client.stop().await.unwrap();
+    }
+    home.done(&["daemon", "status"]);
+    running.stop().await;
+    let note = home.done(&["enroll"])["note"].as_str().unwrap().to_owned();
+    assert!(
+        note.contains("authority") && !note.contains("check-code"),
+        "{note}"
+    );
+    let running = host(&org).await;
+    let ready = home.up(&provision);
+    assert!(
+        ready["result"]["recovery_note"]
+            .as_str()
+            .unwrap()
+            .contains("check-code"),
+        "{ready}"
+    );
+    running.stop().await;
+}

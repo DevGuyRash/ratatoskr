@@ -229,7 +229,7 @@ pub(crate) async fn require_recorded_code(runtime: &EndpointRuntime) -> Result<(
             .map_err(domain)?
             .is_some()
     {
-        return Ok(());
+        return crate::roles::enrollment::require_registration(runtime).await;
     }
     Err(Error::refused(
         Outcome::PolicyInputStale,
@@ -1876,6 +1876,7 @@ pub(crate) async fn enroll_link(
         EnrollLink::AskCodeChange => {
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
+            crate::roles::enrollment::require_registration(runtime).await?;
             let request = endpoint.code_change_request().await.map_err(domain)?;
             completed(
                 operation,
@@ -1893,6 +1894,7 @@ pub(crate) async fn enroll_link(
                 .map_err(|_| Error::malformed("change of the recovery code"))?;
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
+            crate::roles::enrollment::require_registration(runtime).await?;
             endpoint
                 .change_recovery_code(&client, rotation.clone())
                 .await
