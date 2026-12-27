@@ -364,6 +364,18 @@ async fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, Watched, P
         routes,
         _roles: roles,
     };
+    // The enrollment broker must ask the very witnesses the members pin
+    // about the authority's log, including after the broker restarts.
+    let public = rtk_sdk::provision::Connection {
+        broker: provision.clone(),
+        kt: kt.kt.clone(),
+        witness_routes: kt.routes.clone(),
+    };
+    std::fs::write(
+        org.directory().join("connection.toml"),
+        public.to_toml().unwrap(),
+    )
+    .unwrap();
     let offline = Offline { directory, trust };
     // The fixture signed a configuration for another root; the tool's replaces it whole.
     std::fs::remove_file(org.directory().join("configuration.rce")).unwrap();

@@ -70,6 +70,7 @@ struct DeviceCodeService {
     /// Public listings must leave room for journal and enrollment requests.
     listings: tokio::sync::Semaphore,
     transparency: tokio::sync::Semaphore,
+    witnesses: Option<(rtk_sdk::KtTrust, rtk_net::Network)>,
 }
 const LISTINGS: usize = 2;
 
@@ -112,6 +113,7 @@ impl DeviceCodeService {
                 standing,
                 listings: tokio::sync::Semaphore::new(LISTINGS),
                 transparency: tokio::sync::Semaphore::new(2),
+                witnesses: None,
             },
             Calls {
                 queue: requests,
@@ -143,6 +145,38 @@ impl DeviceCodeService {
 }
 
 impl DeviceCodeService {
+    // Run the witness requests here, outside the authority's serial IPC
+    // loop. Only the log itself can prove growth from a witness's last head.
+    async fn checkpoint(&self, note: rtk_kt::CheckpointNote) -> BrokerResult<Vec<u8>> {
+        let Some((trust, network)) = &self.witnesses else {
+            return Ok(note.as_bytes().to_vec());
+        };
+        if note.head().origin != trust.origin {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        note.verify_log_signature(&trust.log_key)?;
+        let signed = rtk_broker::witnessing::cosign(
+            network,
+            &trust.witnesses,
+            &trust.log_key,
+            note,
+            || rtk_env::Clock::now(&rtk_env::SystemClock),
+            || Ok(()),
+            |old| async move {
+                let query = rtk_broker::TransparencyQuery::Consistency {
+                    size: old.size,
+                    root: old.root,
+                };
+                match self.ask(&JournalStep::Transparency(query)).await? {
+                    AuthorityResponse::Consistency(proof) => Ok(proof),
+                    _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
+                }
+            },
+        )
+        .await?;
+        Ok(signed.as_bytes().to_vec())
+    }
+
     async fn ask(&self, step: &JournalStep) -> BrokerResult<AuthorityResponse> {
         let mut request = Zeroizing::new(vec![JOURNAL]);
         request.extend(rtk_codec::to_vec(step)?);
@@ -161,9 +195,21 @@ pub async fn enrollment_broker(mut context: crate::supervisor::RoleContext) -> D
         .state_directory
         .as_deref()
         .ok_or_else(|| Error::malformed("broker state"))?;
-    let config = rtk_broker::BrokerConfig::load(&state.join("authority/enrollment-broker.toml"))
-        .map_err(super::super::domain)?;
-    let (service, mut queue) = DeviceCodeService::channel();
+    let mut config =
+        rtk_broker::BrokerConfig::load(&state.join("authority/enrollment-broker.toml"))
+            .map_err(super::super::domain)?;
+    let (mut service, mut queue) = DeviceCodeService::channel();
+    let path = state.join("authority/connection.toml");
+    if path.try_exists()? {
+        let connection = crate::connection::read(&path)?;
+        if !connection.kt.witnesses.is_member_operated() {
+            let source = connection
+                .kt_source(std::sync::Arc::new(rtk_env::SystemClock))
+                .map_err(super::super::domain)?;
+            service.witnesses = Some((connection.kt, source.network));
+            config.state.member_operated_log = false;
+        }
+    }
     let broker =
         rtk_broker::launch_with_enrollment(&config, false, Some(std::sync::Arc::new(service)))
             .await
@@ -381,7 +427,7 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                     rtk_kt::LookupResult::Found(lookup) => Ok(Some(rtk_codec::to_vec(&*lookup)?)),
                     rtk_kt::LookupResult::NotFound => Ok(None),
                 },
-                AuthorityResponse::Checkpoint(Some(note)) => Ok(Some(note.as_bytes().to_vec())),
+                AuthorityResponse::Checkpoint(Some(note)) => self.checkpoint(*note).await.map(Some),
                 AuthorityResponse::Consistency(proof) => Ok(Some(proof)),
                 _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
             }
