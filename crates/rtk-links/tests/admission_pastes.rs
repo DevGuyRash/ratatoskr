@@ -501,6 +501,7 @@ fn tickets_require_identity_ceremony_and_exact_projection_target() {
             request.certificate.statement.principal,
             request.certificate.statement.device,
             Some(request.key_package_ref),
+            NOW,
             &fresh,
         )
         .unwrap();
@@ -932,6 +933,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             request.certificate.statement.principal,
             request.certificate.statement.device,
             (verb == LinkVerb::JoinGuest).then_some(request.key_package_ref),
+            NOW,
             &key,
         )
         .unwrap();
@@ -963,6 +965,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             PrincipalId::from_bytes([50; 16]),
             DeviceId::from_bytes([51; 16]),
             proof.statement.key_package.map(|_| KeyPackageRef([52; 32])),
+            NOW,
             &other_key,
         )
         .unwrap();
@@ -1302,6 +1305,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             PrincipalId::from_bytes([n; 16]),
             DeviceId::from_bytes([n; 16]),
             Some(KeyPackageRef([n; 32])),
+            NOW,
             &key,
         )
         .unwrap();

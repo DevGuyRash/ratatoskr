@@ -712,11 +712,13 @@ const HELD: Action = Action::Sleep(60_000);
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_holds_against_an_answer_that_is_under_way() {
     let _turn = turn().await;
-    let world = world().await;
+    let clock = common::OffClock::new(-60_000);
+    let world = clocked_world(&clock).await;
     let (space, thread, _bob, bob_client) = room(&world).await;
     let (mut carol, client) = stranger(&world, 430).await;
     let alice = &world.alice.endpoint;
     let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    clock.set(0);
     let first = redeem(&world, &carol, &url).await.unwrap();
 
     failpoints::set(RESERVED, HELD);
@@ -747,6 +749,8 @@ async fn a_cancel_holds_against_an_answer_that_is_under_way() {
     }
     assert_eq!(status(alice, &first).await, JoinStatus::Pending);
 
+    // Set back, so that this one would look like the earlier one.
+    clock.set(-30_000);
     let again = redeem(&world, &carol, &url).await.unwrap();
     assert_ne!(again.request, first.request);
     admit(&world, link, &url, &carol, &client).await;

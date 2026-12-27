@@ -394,11 +394,18 @@ impl Endpoint {
                 )?;
                 Ok((package.encode()?, package.reference()))
             })?;
+            // Later than the one before, also where this device's clock was set back since.
+            let made_at = held.map_or(ctx.now, |held| {
+                let earlier = held.redemption.statement.made_at;
+                ctx.now
+                    .max(earlier.saturating_add(DurationMs::from_millis(1)))
+            });
             let redemption = Redemption::sign(
                 link,
                 certificate.principal,
                 certificate.device,
                 Some(reference),
+                made_at,
                 ctx.inner.keys().signing(),
             )
             .map_err(mapped)?;

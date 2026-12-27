@@ -740,6 +740,7 @@ async fn a_made_up_redeemer_leaves_nothing_behind() {
             carol.principal,
             rtk_types::DeviceId::from_bytes([n; 16]),
             Some(rtk_proto::KeyPackageRef([n; 32])),
+            alice.now(),
             &key,
         )
         .unwrap();

@@ -24,12 +24,17 @@ impl Guest {
     }
     /// Its redemption, for a join with the KeyPackage `package`.
     fn redemption(&self, link: LinkId, package: Option<u8>) -> Signed<ticket::Redemption> {
+        self.nth(link, package, 0)
+    }
+    /// The one it makes as its `nth`, so many milliseconds later.
+    fn nth(&self, link: LinkId, package: Option<u8>, nth: u8) -> Signed<ticket::Redemption> {
+        let made_at = NOW.saturating_add(DurationMs::from_millis(nth.into()));
         let (principal, device) = (
             PrincipalId::from_bytes([self.1; 16]),
             DeviceId::from_bytes([self.1; 16]),
         );
         let package = package.map(|n| KeyPackageRef([n; 32]));
-        ticket::Redemption::sign(link, principal, device, package, &self.0).unwrap()
+        ticket::Redemption::sign(link, principal, device, package, made_at, &self.0).unwrap()
     }
 }
 /// The link of a test, whose box holds the first bytes of the stream of `seed`.
@@ -137,8 +142,12 @@ macro_rules! with_store {
     (|$store:ident, $clock:ident| $body:block) => {
         let primary = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
         let journal = SqliteJournalStore::in_memory().unwrap();
+        with_store!(primary, journal, 1, |$store, $clock| $body)
+    };
+    ($primary:expr, $journal:expr, $start:expr, |$store:ident, $clock:ident| $body:block) => {
+        let (primary, journal) = ($primary, $journal);
         let holder = rtk_proto::BrokerId::from_bytes([1; 32]);
-        let lease = rtk_store::SequencerLease::new(Generation(1), holder);
+        let lease = rtk_store::SequencerLease::new(Generation($start), holder);
         let $clock = rtk_env::ManualClock::new(NOW);
         let scope = rtk_proto::Scope::Space(space());
         let advanced = primary.advance_generation(space(), lease.generation, holder);
@@ -351,7 +360,7 @@ async fn a_late_copy_of_a_redemption_takes_nothing_from_the_next_one() {
         for (n, how) in [(77, "anew"), (78, "let go"), (79, "its day")] {
             let link = ticket(&store, n, LinkVerb::JoinGuest).await;
             let guest = Guest::new(n);
-            let [a, b] = [1, 2].map(|k| guest.redemption(id(n), Some((n - 70) * 10 + k)));
+            let [a, b] = [1, 2].map(|k| guest.nth(id(n), Some((n - 70) * 10 + k), k));
             link.reserve(&store, &a).await.unwrap();
             match how {
                 "let go" => {
@@ -382,21 +391,79 @@ async fn a_late_copy_of_a_redemption_takes_nothing_from_the_next_one() {
     });
 }
 
-/// The same for an enrollment, whose redemption may come again: only when its place is free.
+/// The same for an enrollment, whose redemption may come again: not after a later one of its device.
 #[tokio::test]
 async fn an_enrollments_earlier_redemption_displaces_no_later_one() {
     with_store!(|store, _clock| {
         let link = ticket(&store, 80, LinkVerb::Enroll).await;
         let guest = Guest::new(90);
-        let first = guest.redemption(id(80), None);
-        let mut other = first.statement.clone();
-        other.principal = PrincipalId::from_bytes([91; 16]);
-        let second = Signed::sign(other, &guest.0).unwrap();
+        let [first, second] = [1, 2].map(|k| guest.nth(id(80), None, k));
         link.reserve(&store, &first).await.unwrap();
         let held = link.reserve(&store, &second).await.unwrap();
         assert_eq!(link.reserve(&store, &first).await, Err(Outcome::NotFound));
         assert_eq!(link.reserve(&store, &second).await.unwrap(), held);
         link.use_turn(&store, &second, 0).await.unwrap();
+    });
+}
+
+/// The later redemption of a device arrives first. The earlier one is refused for good, whatever
+/// becomes of the later one, and moves nothing. The broker knows it after a restart too.
+#[tokio::test]
+async fn an_earlier_redemption_that_arrives_after_a_later_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let primary = rtk_store::SqlitePrimaryStore::open(dir.path().join("primary.db"));
+        let journal = SqliteJournalStore::open(dir.path().join("journal.db"));
+        (primary.unwrap(), journal.unwrap())
+    };
+    let made = |n: u8, k: u8| {
+        let package = (n != 82).then_some((n - 70) * 10 + k);
+        Guest::new(n).nth(id(n), package, k)
+    };
+    let mut links = Vec::new();
+    let (primary, journal) = open();
+    with_store!(primary, journal, 1, |store, _clock| {
+        for n in [81, 82, 83] {
+            let verb = [LinkVerb::JoinGuest, LinkVerb::Enroll][usize::from(n == 82)];
+            let link = ticket(&store, n, verb).await;
+            let [a, b] = [1, 2].map(|k| made(n, k));
+            // The link is full when the later one comes, and that one counts from then on.
+            let package = (n != 82).then_some(n);
+            let somebody = Guest::new(90).redemption(id(n), package);
+            link.reserve(&store, &somebody).await.unwrap();
+            assert_eq!(link.reserve(&store, &b).await, Err(Outcome::NotFound));
+            let let_go = refusal(&somebody, false);
+            store.refuse_ticket(&let_go, device()).await.unwrap();
+            assert_eq!(link.reserve(&store, &a).await, Err(Outcome::NotFound));
+            let held = link.reserve(&store, &b).await.unwrap();
+            links.push((n, link, held));
+        }
+    });
+    let (primary, journal) = open();
+    with_store!(primary, journal, 2, |store, clock| {
+        for (n, link, held) in &links {
+            let [a, b, c] = [1, 2, 3].map(|k| made(*n, k));
+            let a_stays_out = async || {
+                assert_eq!(link.reserve(&store, &a).await, Err(Outcome::NotFound));
+                let used = link.use_turn(&store, &a, 0).await;
+                assert_eq!(used, Err(Outcome::NotAdmitted));
+            };
+            a_stays_out().await;
+            if *n == 83 {
+                // The place of the later one is free again, but not for the earlier one.
+                clock.advance(tickets::PATIENCE);
+                a_stays_out().await;
+                link.reserve(&store, &c).await.unwrap();
+                link.use_turn(&store, &c, 0).await.unwrap();
+            } else {
+                assert_eq!(link.reserve(&store, &b).await.unwrap(), *held);
+                let tasks = store.waiting_tickets(device(), None).await.unwrap();
+                assert!(tasks.iter().any(|task| task.redemption == b));
+                assert!(tasks.iter().all(|task| task.redemption != a));
+                link.use_turn(&store, &b, 0).await.unwrap();
+            }
+            a_stays_out().await;
+        }
     });
 }
 
@@ -407,7 +474,7 @@ async fn a_device_holds_one_use_and_a_late_no_bars_it() {
     with_store!(|store, clock| {
         let link = ticket(&store, 75, LinkVerb::JoinGuest).await;
         let guest = Guest::new(90);
-        let [first, second, third] = [1, 2, 3].map(|n| guest.redemption(id(75), Some(n)));
+        let [first, second, third] = [1, 2, 3].map(|n| guest.nth(id(75), Some(n), n));
         let me = signer();
         link.reserve(&store, &first).await.unwrap();
         link.reserve(&store, &second).await.unwrap();

@@ -635,8 +635,10 @@ fn redeem(
 ) -> Result<LinkRedemption> {
     let claim = rtk_codec::to_vec(claim)?;
     let keys = ctx.inner.keys();
-    let redemption = Redemption::sign(link, principal, ctx.inner.device, None, keys.signing())
-        .map_err(mapped)?;
+    let (device, signer) = (ctx.inner.device, keys.signing());
+    // The device makes one redemption of a link, and sends the same one again.
+    let redemption =
+        Redemption::sign(link, principal, device, None, ctx.now, signer).map_err(mapped)?;
     let seen = view(ctx, &held.declaration, &redemption.statement, None)?;
     held.redemption = Some(Redeemed { redemption, claim });
     ctx.tx.put(OPENED, link.as_bytes(), &held)?;

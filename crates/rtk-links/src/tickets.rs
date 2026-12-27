@@ -274,6 +274,20 @@ fn holder_key(exchange: RequestId) -> DedupKey {
         .concat(),
     ))
 }
+/// The register of the latest redemption of `link` that came from a device key: [`Latest`]. It stays
+/// as long as the link's row.
+fn latest_key(link: LinkId, device: &[u8; 32]) -> DedupKey {
+    DedupKey(rtk_crypto::sha256(
+        &[
+            b"ratatoskr.link.ticket-latest/1".as_slice(),
+            link.as_bytes(),
+            device,
+        ]
+        .concat(),
+    ))
+}
+/// The exchange tells two redemptions of one time apart.
+type Latest = (Timestamp, RequestId);
 fn waiting_key(space: SpaceId) -> DedupKey {
     DedupKey(rtk_crypto::sha256(
         &[
@@ -466,11 +480,21 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         row.check(facts, now)?;
         let uses = usize::try_from(row.declaration.uses.unwrap_or(1)).unwrap_or(usize::MAX);
         let device = request.public_key.to_bytes();
-        // A device that redeems anew gives up what it held. A redemption known already is no new one,
-        // and may be a late copy: it takes nothing from the one that came after it.
-        let freed = state.free(|until, key| until <= now || known.is_none() && *key == device);
-        let holds_another = state.reserved.values().any(|(_, key)| *key == device);
-        if state.holders.len() >= uses || state.refused.contains(&device) || holds_another {
+        if state.refused.contains(&device) {
+            return Err(Error::hidden());
+        }
+        // A request can arrive after one that its device made later. Then it is over already.
+        let latest = (request.made_at, exchange);
+        let seen: Option<Latest> = read(&mut tx, latest_key(request.link, &device)).await?;
+        if seen.is_some_and(|seen| latest < seen) {
+            return Err(Error::hidden());
+        }
+        write(&mut tx, latest_key(request.link, &device), &latest).await?;
+        // A device that redeems anew gives up what it held.
+        let freed = state.free(|until, key| until <= now || *key == device);
+        if state.holders.len() >= uses {
+            // Nothing was freed, and what the device made before is over all the same.
+            tx.commit().await?;
             return Err(Error::hidden());
         }
         let mut waiting: Waiting = read(&mut tx, waiting_key(self.space))

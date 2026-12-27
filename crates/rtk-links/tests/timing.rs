@@ -67,7 +67,7 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
         assert_floor(start);
     }
     let redemption =
-        ticket::Redemption::sign(id(90), creator(), device(), None, &signer()).unwrap();
+        ticket::Redemption::sign(id(90), creator(), device(), None, NOW, &signer()).unwrap();
     let credential = ticket::TicketCredential::generate(&mut SeededRng::from_u64(90));
     let start = tokio::time::Instant::now();
     assert!(
