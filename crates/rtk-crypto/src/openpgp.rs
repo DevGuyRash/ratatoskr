@@ -19,13 +19,14 @@
 //! are not trust. Binding lifetime, KT liveness and external revocation evidence are checked by
 //! the caller.
 
+use std::io::BufRead;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
-use pgp::packet::{PublicKey, PublicSubkey, Signature, SignatureType};
+use pgp::composed::{Deserializable, DetachedSignature, PacketBodyReader, SignedPublicKey};
+use pgp::packet::{Marker, PacketParser, PublicKey, PublicSubkey, Signature, SignatureType};
 use pgp::types::{
     EcdhPublicParams, EcdhPublicParamsCurve, EcdsaPublicParams, EddsaLegacyPublicParams,
-    KeyDetails, PublicParams, Tag, Timestamp,
+    KeyDetails, KeyVersion, PublicParams, Tag, Timestamp,
 };
 use rsa::traits::PublicKeyParts;
 use serde::Serialize;
@@ -69,14 +70,46 @@ pub fn parse_openpgp_signature(text: &str) -> Result<DetachedSignature, CryptoEr
     one_signature(&bytes)
 }
 
-fn one_signature(bytes: &[u8]) -> Result<DetachedSignature, CryptoError> {
-    let mut packets = pgp::packet::PacketParser::new(bytes);
-    match packets.next() {
-        Some(Ok(pgp::packet::Packet::Signature(sig))) if packets.next().is_none() => {
-            Ok(DetachedSignature::new(sig))
+// RFC 9580 §§4.3, 5.8. Only skip complete packets. Starting a new header
+// with bytes left in the input must not look like a clean end of stream.
+fn next_packet(mut bytes: &[u8]) -> Result<Option<PacketBodyReader<&[u8]>>, CryptoError> {
+    while !bytes.is_empty() {
+        let mut body = PacketParser::new(bytes)
+            .next_owned()
+            .ok_or(CryptoError::Malformed)?
+            .map_err(|_| CryptoError::Malformed)?;
+        let header = body.packet_header();
+        bytes = match header.tag() {
+            Tag::Marker => {
+                Marker::try_from_reader(header, &mut body).map_err(|_| CryptoError::Malformed)?;
+                body.into_inner()
+            }
+            Tag::UnassignedNonCritical(_) | Tag::Experimental(_) => body.skip(),
+            _ => return Ok(Some(body)),
         }
-        _ => Err(CryptoError::Malformed),
+        .map_err(|_| CryptoError::Malformed)?;
     }
+    Ok(None)
+}
+
+fn read_signature(mut body: PacketBodyReader<&[u8]>) -> Result<(Signature, &[u8]), CryptoError> {
+    let sig = Signature::try_from_reader(body.packet_header(), &mut body)
+        .map_err(|_| CryptoError::Malformed)?;
+    // into_inner rejects leftover bytes that otherwise turn a revocation
+    // into an unknown signature during composition.
+    Ok((sig, body.into_inner().map_err(|_| CryptoError::Malformed)?))
+}
+
+fn one_signature(bytes: &[u8]) -> Result<DetachedSignature, CryptoError> {
+    let body = next_packet(bytes)?.ok_or(CryptoError::Malformed)?;
+    if body.packet_header().tag() != Tag::Signature {
+        return Err(CryptoError::Malformed);
+    }
+    let (sig, rest) = read_signature(body)?;
+    if next_packet(rest)?.is_some() {
+        return Err(CryptoError::Malformed);
+    }
+    Ok(DetachedSignature::new(sig))
 }
 
 /// A parsed OpenPGP certificate (transferable public key).
@@ -100,24 +133,49 @@ impl OpenPgpCert {
         }
         // rPGP 0.23 skips malformed public subkeys. Check each before composition
         // so a damaged binding cannot silently disappear from the certificate.
-        let mut packets = pgp::packet::PacketParser::new(bytes);
+        let mut rest = bytes;
+        let mut checked = Vec::with_capacity(bytes.len());
         let mut primary = false;
-        while let Some(body) = packets.next_ref() {
-            let mut body = body.map_err(|_| CryptoError::Malformed)?;
+        while let Some(mut body) = next_packet(rest)? {
+            let start = rest;
             let header = body.packet_header();
-            match header.tag() {
-                Tag::PublicKey if !primary => primary = true,
-                Tag::PublicSubkey if primary => {
-                    PublicSubkey::try_from_reader(header, &mut body)
-                        .map_err(|_| CryptoError::Malformed)?;
+            rest = match header.tag() {
+                Tag::PublicKey if !primary => {
+                    primary = true;
+                    body.skip()
                 }
-                Tag::Signature | Tag::UserId | Tag::UserAttribute | Tag::Trust if primary => (),
-                Tag::Marker | Tag::Padding => (),
+                Tag::PublicSubkey if primary => {
+                    let version = *body
+                        .fill_buf()
+                        .map_err(|_| CryptoError::Malformed)?
+                        .first()
+                        .ok_or(CryptoError::Malformed)?;
+                    if matches!(
+                        KeyVersion::from(version),
+                        KeyVersion::V5 | KeyVersion::Other(_)
+                    ) {
+                        // Remove only the unknown subkey. rPGP would also discard
+                        // every following signature, even a primary revocation.
+                        rest = body.skip().map_err(|_| CryptoError::Malformed)?;
+                        continue;
+                    } else {
+                        PublicSubkey::try_from_reader(header, &mut body)
+                            .map_err(|_| CryptoError::Malformed)?;
+                        body.into_inner()
+                    }
+                }
+                Tag::Signature if primary => {
+                    let (_, tail) = read_signature(body)?;
+                    Ok(tail)
+                }
+                Tag::UserId | Tag::UserAttribute | Tag::Trust if primary => body.skip(),
+                Tag::Padding => body.skip(),
                 _ => return Err(CryptoError::Malformed),
             }
-            std::io::copy(&mut body, &mut std::io::sink()).map_err(|_| CryptoError::Malformed)?;
+            .map_err(|_| CryptoError::Malformed)?;
+            checked.extend_from_slice(&start[..start.len() - rest.len()]);
         }
-        SignedPublicKey::from_bytes(bytes)
+        SignedPublicKey::from_bytes(checked.as_slice())
             .map(Self)
             .map_err(|_| CryptoError::Malformed)
     }

@@ -435,17 +435,20 @@ mod openpgp {
     #[test]
     fn unknown_subkey_version_leaves_known_subkeys_and_revocation_intact() {
         let bytes = dearmor(&fixture("openpgp-cert-revoked.asc"));
-        let (before, _, _) = split_packet(&bytes, pgp::types::Tag::PublicSubkey);
         let original = OpenPgpCert::from_binary(&bytes).unwrap();
-        for version in [5, 42] {
-            let extra = packet(14, &[version, 0x66, 0, 0, 0, 8, 0, 0, 0, 4, 1, 2, 3, 4]);
-            let cert = OpenPgpCert::from_binary(&[before, &extra, &bytes[before.len()..]].concat())
-                .unwrap();
-            assert_eq!(cert.subkey_fingerprints(), original.subkey_fingerprints());
-            assert_eq!(
-                cert.signing_key_expiry(&original.fingerprint()),
-                Err(CryptoError::VerificationFailed)
-            );
+        for tag in [pgp::types::Tag::PublicSubkey, pgp::types::Tag::Signature] {
+            let (before, _, _) = split_packet(&bytes, tag);
+            for version in [5, 42] {
+                let extra = packet(14, &[version, 0x66, 0, 0, 0, 8, 0, 0, 0, 4, 1, 2, 3, 4]);
+                let cert =
+                    OpenPgpCert::from_binary(&[before, &extra, &bytes[before.len()..]].concat())
+                        .unwrap();
+                assert_eq!(cert.subkey_fingerprints(), original.subkey_fingerprints());
+                assert_eq!(
+                    cert.signing_key_expiry(&original.fingerprint()),
+                    Err(CryptoError::VerificationFailed)
+                );
+            }
         }
     }
 
