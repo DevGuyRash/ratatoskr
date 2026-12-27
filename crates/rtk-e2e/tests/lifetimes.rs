@@ -725,8 +725,17 @@ impl Person {
         let invitation = home.done(None, &["enroll", "--add-device"]);
         let admit = phone.join(&rtkd, &invitation);
         let admit = admit.each_ref().map(String::as_str);
+        let mut linked = None;
         if matches!(case, Link::LostReply) {
             drop(home.done(None, &admit));
+            let devices = home.done(None, &["device", "list", &principal]);
+            let items = devices["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            let other = items
+                .iter()
+                .find(|item| item["this_device"] == false)
+                .unwrap();
+            linked = Some(text(other, "device").to_owned());
             home.stop();
             home.clock.pass_days(21);
             home.start(); // renew the 30-day credential and its authority certificate
@@ -737,6 +746,11 @@ impl Person {
         let admitted = home.eventually("the linked device is admitted", || {
             let (mut reply, _) = home.rtk(None, &admit);
             if reply["outcome"] == "target-unavailable" {
+                return None;
+            }
+            // The broker can also disconnect with the request already in flight.
+            if linked.is_some() && reply["outcome"] == "outcome-unknown" {
+                assert!(text(&reply, "reason").contains("same answer and code"));
                 return None;
             }
             assert_eq!(
@@ -773,6 +787,11 @@ impl Person {
         let written = shown["recovery"]["code"].as_str().unwrap().to_owned();
         assert!(finish(false)["recovery"].is_null());
         let phone_id = text(&shown, "device").to_owned();
+        if let Some(original) = linked {
+            assert_eq!(phone_id, original);
+            let devices = home.done(None, &["device", "list", &principal]);
+            assert_eq!(devices["items"].as_array().unwrap().len(), 2);
+        }
         home.done(None, &["up"]);
         Self {
             home,

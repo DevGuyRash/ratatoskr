@@ -1909,7 +1909,15 @@ pub(crate) async fn enroll_link(
             },
         ),
         EnrollLink::AdmitDevice { answer, code } => {
-            let admitted = crate::second_device::admit(runtime, &answer, &code).await?;
+            let admitted = crate::second_device::admit(runtime, &answer, &code)
+                .await
+                .map_err(|error| match error.outcome() {
+                    outcome @ (Outcome::OutcomeUnknown { .. } | Outcome::TimedOut) => Error::refused(
+                        outcome,
+                        "The device may already be admitted. Check `rtk daemon status` and repeat this admission with the same answer and code once the server is reachable.",
+                    ),
+                    _ => error,
+                })?;
             completed(
                 operation,
                 EnrollmentResult {
