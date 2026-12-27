@@ -138,7 +138,14 @@ fn serve() -> ExitCode {
             };
             return match result {
                 Ok([authority,evidence]) => {
-                    println!("Verified through witnessed positions, authority={authority} evidence={evidence}");
+                    if action=="--mirror-status" || action=="--export-mirror" {
+                        match mirror::describe(&config,input.to_str().unwrap_or_default(),[authority,evidence]) {
+                            Ok(status)=>println!("{status}"),
+                            Err(e)=>{eprintln!("{e}");return ExitCode::FAILURE;}
+                        }
+                    }else {
+                        println!("Verified through witnessed positions, authority={authority} evidence={evidence}");
+                    }
                     if action == "--recover-journals" || action == "--import-journals" {
                         if let Ok(summary) = std::fs::read_to_string(config.state.dir.join(mirror::RETURN_REPORT)) {println!("{summary}");}
                         println!("Later activity is unknown. Run the ordinary --restore checks before serving.");

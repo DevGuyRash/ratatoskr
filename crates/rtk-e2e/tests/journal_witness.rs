@@ -1356,6 +1356,7 @@ async fn journal_return(env: Env, large: bool) {
         .unwrap();
     }
     let mut source_pin = home.as_peer(&ca);
+    let mut first_complete = None;
     let mut previous = 0;
     for _ in 0..2 {
         for _ in 0..3 {
@@ -1364,6 +1365,7 @@ async fn journal_return(env: Env, large: bool) {
             open_or_refusal::<rtk_proto::AttemptAck>(&bob.call(&attempt).await).unwrap();
         }
         let snapshot = owner.running.checkpoint_journals().await.unwrap();
+        first_complete.get_or_insert_with(|| rtk_codec::to_vec(&snapshot).unwrap());
         let authority: u64 = snapshot
             .authority
             .iter()
@@ -1572,6 +1574,20 @@ async fn journal_return(env: Env, large: bool) {
             "{}.db",
             data_encoding::HEXLOWER.encode(home.id().as_bytes())
         ));
+    // Stop between accepting a newer checkpoint and completing its entries.
+    std::fs::write(file.with_extension("complete"), first_complete.unwrap()).unwrap();
+    let partial = independent.path().join("partial");
+    let prefix = rtk_broker::mirror::export(&holder_config, &home.name, &partial).unwrap();
+    assert!(prefix[1] < counts[1]);
+    let status = rtk_broker::mirror::describe(&holder_config, &home.name, prefix).unwrap();
+    assert!(
+        status.contains("behind") && status.contains(&format!("evidence={previous}")),
+        "{status}"
+    );
+    let error = rtk_broker::mirror::recover(&config, Source::File(&partial))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("behind"), "{error}");
     rusqlite::Connection::open(file)
         .unwrap()
         .execute("DELETE FROM entries WHERE pos=1", [])

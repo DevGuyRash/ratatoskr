@@ -318,21 +318,21 @@ pub async fn run(step: Step) -> Result<()> {
             use rtk_types::HasOutcome;
             let layout = Layout::new(&dir)?;
             layout.require()?;
-            let [authority, evidence] =
-                rtk_broker::BrokerConfig::load(&layout.broker_configuration())
-                    .and_then(|config| match to {
-                        Some(path) => rtk_broker::mirror::export(&config, &owner, &path),
-                        None => rtk_broker::mirror::status(&config, &owner),
-                    })
+            let status=rtk_broker::BrokerConfig::load(&layout.broker_configuration())
+                .and_then(|config| {
+                    let counts=match to {
+                        Some(path) => rtk_broker::mirror::export(&config,&owner,&path),
+                        None=>rtk_broker::mirror::status(&config,&owner),
+                    }?;
+                    rtk_broker::mirror::describe(&config,&owner,counts)
+                })
                     .map_err(|e| Error::Explained {
                         outcome: e.outcome(),
                         reason: format!(
                             "No complete partner copy verified for {owner}. Check the name, free space and mirror log. Do not send a partial file. {e}"
                         ),
                     })?;
-            println!(
-                "Verified {owner} through the heads held here, authority={authority} evidence={evidence}. Only the owner can compare with the latest independent heads."
-            );
+            println!("{status} Only the owner can compare with the latest independent heads.");
             Ok(())
         }
         Step::Resume {

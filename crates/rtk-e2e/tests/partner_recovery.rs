@@ -198,7 +198,13 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
     let earlier = independent.path().join("earlier");
     std::fs::write(
         &earlier,
-        [&(older.len() as u32).to_be_bytes()[..], &older].concat(),
+        [
+            &(older.len() as u32).to_be_bytes()[..],
+            &older,
+            &(older.len() as u32).to_be_bytes()[..],
+            &older,
+        ]
+        .concat(),
     )
     .unwrap();
     std::fs::write(&configuration.retained_heads, older).unwrap();
