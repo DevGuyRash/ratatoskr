@@ -912,7 +912,7 @@ catalogue! {
     ReactionSend: "reaction.send", 3, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 3, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
     Explain: "explain", 8, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
-    SecurityAnswer: "security.answer", 3, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
+    SecurityAnswer: "security.answer", 4, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
     Preflight: "preflight", 16, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic scenarios locally with rtk rehearse. The daemon returns target-unavailable.";
     RoleList: "role.list", 4, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";

@@ -6254,6 +6254,7 @@ where
             // However far it is, nobody comes in by a use that ended before it was consumed. Its
             // creator may have no way left to say so: until the redeemer answered an invitation,
             // the exchange takes nothing more from the creator.
+            #[cfg(feature = "gateway-links")]
             if value.asked_by(&caller)
                 && !matches!(value.phase, JoinPhase::Complete | JoinPhase::Declined)
                 && value.sealed.is_empty()

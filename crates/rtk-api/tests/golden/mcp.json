@@ -14804,7 +14804,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.security.answer/3:request",
+      "$id": "urn:ratatoskr:cli.json.security.answer/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "One question of the §20 table. The answer is `rtk_labels::SecurityAnswer`.",
       "oneOf": [

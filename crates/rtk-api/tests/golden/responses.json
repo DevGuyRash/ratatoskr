@@ -11128,7 +11128,7 @@
   },
   "security.answer": {
     "operation": "security.answer",
-    "schema": "cli.json.security.answer/3",
+    "schema": "cli.json.security.answer/4",
     "reply": {
       "status": "completed",
       "result": {

@@ -12,6 +12,9 @@ pub enum SdkError {
         "This installation comes from an incompatible development build. Set it up anew in a new state directory."
     )]
     IncompatibleInstallation,
+    /// Public KT reports the quota scope without identifying the reader.
+    #[error("overloaded: {0}")]
+    LookupLimited(&'static str),
     /// Key-transparency verification failed.
     #[error("key transparency: {0}")]
     Kt(#[from] rtk_kt::KtError),
@@ -272,6 +275,7 @@ impl HasOutcome for SdkError {
             SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::Consent(why) => why.outcome(),
+            SdkError::LookupLimited(_) => Outcome::Overloaded,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
             SdkError::Link(error) => error.outcome(),
             SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
@@ -294,6 +298,7 @@ impl HasOutcome for SdkError {
             SdkError::Store(error) => error.explanation(),
             SdkError::Codec(error) => error.explanation(),
             SdkError::Link(error) => error.explanation(),
+            SdkError::LookupLimited(reason) => Some((*reason).to_owned()),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             SdkError::DatedAhead => Some(DATED_AHEAD.to_owned()),
             SdkError::NotifyRefused(why) => Some(why.to_string()),

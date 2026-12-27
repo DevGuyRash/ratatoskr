@@ -151,6 +151,13 @@ fn a_guarantee_is_in_force_only_when_every_condition_was_checked() {
             &[view],
             &checked.iter().map(|name| (*name).to_owned()).collect(),
         );
+        if checked.is_empty() {
+            assert!(
+                answer
+                    .text()
+                    .contains("endpoints sync within the configured freshness bound")
+            );
+        }
         let TypedAnswer::Guarantee(answer) = answer.answer() else {
             panic!("UX-18")
         };
@@ -208,4 +215,66 @@ fn the_text_of_a_consent_answer_names_expiry_host_disclosure_and_bridges() {
          Your messages may cross: Slack bridges operated by Example"
     );
     assert!(answer(vec![rule(None, false, false)], vec![]).ends_with("no bridge."));
+}
+
+#[test]
+fn every_catalog_condition_distinguishes_missing_failure_and_success() {
+    use rtk_labels::guarantees::{Observations, catalog};
+    for entry in catalog() {
+        assert!(!entry.conditions.is_empty());
+        let mut facts = Observations::default();
+        let missing = facts.view(entry.id, None).unwrap();
+        let permanent = matches!(
+            entry.assurance,
+            rtk_labels::AssuranceLevel::Advisory | rtk_labels::AssuranceLevel::NotProvided
+        );
+        assert_eq!(missing.assurance, permanent.then_some(entry.assurance));
+        let answer = SecurityAnswer::guarantee(std::slice::from_ref(&missing), &Default::default());
+        let TypedAnswer::Guarantee(lines) = answer.answer() else {
+            panic!("UX-18")
+        };
+        assert_eq!(lines.guarantees[0].in_force, None);
+        assert_eq!(
+            lines.guarantees[0].assurance,
+            permanent.then(|| entry.assurance.to_string())
+        );
+        assert!(missing.record.conditions.iter().all(|c| c.holds.is_none()));
+        assert_eq!(
+            missing.record.conditions.len(),
+            entry.conditions.len() + entry.bounds.len()
+        );
+        for condition in missing.record.conditions {
+            assert_eq!(condition.holds, None, "{}", entry.id);
+            for holds in [false, true] {
+                if let rtk_labels::ConditionId::Parameter(p) = condition.id
+                    && condition.name.starts_with("bound:")
+                {
+                    facts.parameters.insert(p, holds);
+                } else {
+                    facts.conditions.insert(condition.name.clone(), holds);
+                }
+                let view = facts.view(entry.id, None).unwrap();
+                assert_eq!(
+                    view.unavailable
+                        .as_ref()
+                        .is_some_and(|r| r.reason.starts_with("condition unmet")
+                            || r.reason.starts_with("bound-violated")),
+                    !holds,
+                    "{} {}",
+                    entry.id,
+                    condition.name
+                );
+                assert_eq!(
+                    view.record
+                        .conditions
+                        .iter()
+                        .find(|c| c.name == condition.name)
+                        .unwrap()
+                        .holds,
+                    Some(holds)
+                );
+            }
+            facts = Observations::default();
+        }
+    }
 }

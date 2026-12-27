@@ -236,18 +236,24 @@ fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
 /// another org, whatever its manifest allows.
 async fn seated(world: &World) -> (Seat, Seat) {
     let alice = sdk::Member::enroll_org_managed(&world.a_pki, 9101).await;
-    // His device reads the heads of the log from his broker, which has a log of its own.
-    let kind = rtk_proto::PrincipalKind::Human;
-    let feeds = world.b_pki.feeds_without_kt(1);
-    let bob = sdk::Member::enroll_with_feeds(&world.b_pki, 9102, kind, feeds).await;
-    let identity = bob.endpoint.identity().await.unwrap();
-    world
-        .bobs()
+    seated_with(world, alice).await
+}
+
+/// A self-signed first device must be listed at its own broker before login.
+async fn listed_member(
+    pki: &sdk::Pki,
+    broker: &common::TestBroker,
+    seed: u64,
+    kind: rtk_proto::PrincipalKind,
+) -> sdk::Member {
+    let member = sdk::Member::enroll_with_feeds(pki, seed, kind, pki.feeds_without_kt(1)).await;
+    let identity = member.endpoint.identity().await.unwrap();
+    broker
         .running
         .kt_append(
-            rtk_kt::LookupIdentifier::Principal(bob.principal),
+            rtk_kt::LookupIdentifier::Principal(member.principal),
             rtk_kt::KtEntry {
-                principal: bob.principal,
+                principal: member.principal,
                 devices: vec![identity.certificate.statement.clone()],
                 custodian_keys: vec![],
                 credentials: vec![identity.credential.statement.clone()],
@@ -256,6 +262,17 @@ async fn seated(world: &World) -> (Seat, Seat) {
             },
         )
         .await;
+    member
+}
+
+async fn seated_with(world: &World, alice: sdk::Member) -> (Seat, Seat) {
+    let bob = listed_member(
+        &world.b_pki,
+        world.bobs(),
+        9102,
+        rtk_proto::PrincipalKind::Human,
+    )
+    .await;
     let alice_client = client(&world.env, &world.a_pki, &alice, world.alices().addr);
     let bob_client = client(&world.env, &world.b_pki, &bob, world.bobs().addr);
     alice_client.connected(sdk::WAIT).await.unwrap();
@@ -292,7 +309,14 @@ async fn opened(
 
 /// Alice and Bob in one space at A's broker: a direct one, or a group.
 async fn together(world: &World, group: bool) -> (Seat, Seat, SpaceId) {
-    let (alice, bob) = seated(world).await;
+    together_with(world, group, seated(world).await).await
+}
+
+async fn together_with(
+    world: &World,
+    group: bool,
+    (alice, bob): (Seat, Seat),
+) -> (Seat, Seat, SpaceId) {
     if world.b.is_some() {
         let [a, b] = world.partners();
         alice.member.endpoint.trust_partners(Some(a)).await.unwrap();
@@ -457,6 +481,42 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
     .unwrap();
     endpoint.withdraw_capability(withdrawal).await.unwrap();
     bob.client.retire_withdrawn_pings().await.unwrap();
+    world.close([alice, bob]).await;
+}
+
+/// §3.6. Only the server sequencing the space can speak for its admission path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_independent_admission_needs_the_sequencers_statement() {
+    let world = World::peered().await;
+    // Organization-managed enrollment itself opens the fraudulent-device path.
+    let creator = listed_member(
+        &world.a_pki,
+        world.alices(),
+        9101,
+        rtk_proto::PrincipalKind::Agent,
+    )
+    .await;
+    let seats = seated_with(&world, creator).await;
+    seats.0.client.refresh_authority().await.unwrap();
+    let (alice, bob, space) = together_with(&world, false, seats).await;
+    let endpoint = &bob.member.endpoint;
+    let home = rtk_kt::sign_operator_statement(operator(), &world.b_pki.broker).unwrap();
+    endpoint
+        .record_broker_operator_statement(home, None, None)
+        .await
+        .unwrap();
+    let name = "host-independent admission";
+    let before = endpoint.checked_conditions(space).await.unwrap();
+    let host = rtk_kt::sign_operator_statement(operator(), &world.a_pki.broker).unwrap();
+    endpoint
+        .record_operator_statement(space, host, None, None)
+        .await
+        .unwrap();
+    let after = endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(
+        (before.conditions.get(name), after.conditions.get(name)),
+        (None, Some(&true))
+    );
     world.close([alice, bob]).await;
 }
 
