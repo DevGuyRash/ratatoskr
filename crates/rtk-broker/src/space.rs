@@ -5878,21 +5878,31 @@ where
         Ok(())
     }
 
+    /// Whether a link's use that `caller` reserved with `request` is over. A broker without links
+    /// reserves none.
     async fn reservation_ended(
         &self,
         caller: &Caller,
         request: RequestId,
         now: Timestamp,
     ) -> BrokerResult<bool> {
-        rtk_links::tickets::reservation_ended(
-            &self.shared.journals.primary,
-            self.space,
-            request,
-            caller.device,
-            now,
-        )
-        .await
-        .map_err(|error| BrokerError::from_outcome(&error))
+        #[cfg(feature = "gateway-links")]
+        {
+            rtk_links::tickets::reservation_ended(
+                &self.shared.journals.primary,
+                self.space,
+                request,
+                caller.device,
+                now,
+            )
+            .await
+            .map_err(|error| BrokerError::from_outcome(&error))
+        }
+        #[cfg(not(feature = "gateway-links"))]
+        {
+            let _ = (caller, request, now);
+            Ok(false)
+        }
     }
 
     /// The answer about an exchange that is not open. The device whose redemption opened it hears
@@ -5968,8 +5978,11 @@ where
             if !value.asked_by(&caller) && !value.approved_by(&caller) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
+            // However far it is, nobody comes in by a use that ended before it was consumed. Its
+            // creator may have no way left to say so: until the redeemer answered an invitation,
+            // the exchange takes nothing more from the creator.
             if value.asked_by(&caller)
-                && value.phase == JoinPhase::AwaitApproval
+                && !matches!(value.phase, JoinPhase::Complete | JoinPhase::Declined)
                 && value.sealed.is_empty()
                 && !value.readmission
                 && self.reservation_ended(&caller, request, now).await?
