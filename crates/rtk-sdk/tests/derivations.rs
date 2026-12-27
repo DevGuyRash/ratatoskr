@@ -902,7 +902,8 @@ async fn projections_on_postgresql() {
 }
 
 async fn poll(case: Poll) {
-    let clock = common::OffClock::default();
+    // Stay behind MLS time when a returning reader generates a new KeyPackage.
+    let clock = common::OffClock::new(-120_000);
     let pki = Pki::new(std::sync::Arc::new(clock.clone()));
     derivatives(&pki, &pki.sqlite_broker(), None, clock, Some(case)).await;
 }
