@@ -65,7 +65,7 @@ pub async fn conformance<J: JournalStore + Clone + 'static>(journal: J) {
     assert!(journal.read_from(scope, 0, 0).await.unwrap().is_empty());
     assert_eq!(
         journal.read_page(scope, 0, 10, 0).await.unwrap(),
-        [first.clone()]
+        std::slice::from_ref(&first)
     );
     assert!(journal.read_page(scope, 0, 0, 0).await.unwrap().is_empty());
     journal

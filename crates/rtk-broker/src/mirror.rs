@@ -685,7 +685,7 @@ pub(crate) const PENDING: &str = "partner-recovery.rce";
 pub const RETURN_REPORT: &str = "partner-return.txt";
 pub const GAP_REPORT: &str = "partner-gaps.txt";
 
-fn boundary(step: &str) -> BrokerResult<()> {
+pub(crate) fn boundary(step: &str) -> BrokerResult<()> {
     rtk_env::failpoint!(&format!("mirror.{step}"))
         .map_err(|_| BrokerError::Failed("interrupted partner restore"))
 }

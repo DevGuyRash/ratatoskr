@@ -1417,12 +1417,16 @@ on_both! {
 /// §19, AT-JNL-9. A late partner receives both chains, resumes after losing the link
 /// and can verify the sealed entries without the owner's recovery key.
 async fn partner_journals(env: Env) {
-    journal_return(env, false).await;
+    Box::pin(journal_return(env, false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_partner_return_continues_while_another_partner_is_silent() {
-    journal_return(Env::new(Backend::Sqlite).await.unwrap(), true).await;
+    Box::pin(journal_return(
+        Env::new(Backend::Sqlite).await.unwrap(),
+        true,
+    ))
+    .await;
 }
 
 async fn journal_return(env: Env, large: bool) {

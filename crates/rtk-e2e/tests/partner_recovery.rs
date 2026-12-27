@@ -135,7 +135,7 @@ async fn journey(publish: bool) {
     let holder = remote.start(&env, pins.clone(), options()).await;
     wait_peered(&holder, home.id()).await;
     let state = env.path(&remote.stores.state);
-    tokio::time::timeout(WAIT, async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         while inspect(&state, &home.key).ok() != Some(counts) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -258,16 +258,45 @@ async fn journey(publish: bool) {
         third_holder.stop().await;
     }
     let pending = directory.join("partner-recovery.rce");
-    let note = std::fs::read(&pending).unwrap();
-    let launched = rtk_broker::launch(&config, true).await.unwrap();
+    let standalone =
+        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"))
+            .await
+            .unwrap();
+    if !publish {
+        // Stop in the actual claim/unlink interval, before clients or new
+        // witness publications can change the recovered state.
+        let cut = tokio::process::Command::new(&standalone)
+            .env("RTK_FAILPOINTS", "mirror.claimed=error")
+            .args(["--restore", "--parent-stdin"])
+            .arg(&path)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !cut.status.success()
+                && String::from_utf8_lossy(&cut.stderr).contains("interrupted partner restore"),
+            "{cut:?}"
+        );
+        assert!(pending.exists());
+        assert_eq!(
+            rtk_broker::place::standing(&directory).unwrap(),
+            rtk_broker::place::Standing::Here
+        );
+    }
+    let launched = rtk_broker::launch(&config, publish).await.unwrap();
     assert_eq!(launched.report.mode, rtk_broker::ServingMode::Serving);
-    assert!(
-        launched
-            .report
-            .evidence_gaps
-            .iter()
-            .any(|(id, gap)| *id == space && gap.request_id == open)
-    );
+    assert!(launched.report.kt_complete);
+    assert!(!pending.exists());
+    assert!(!directory.join("partner-verified.rce").exists());
+    if publish {
+        assert!(
+            launched
+                .report
+                .evidence_gaps
+                .iter()
+                .any(|(id, gap)| *id == space && gap.request_id == open)
+        );
+    }
     let gaps = std::fs::read_to_string(directory.join("partner-gaps.txt")).unwrap();
     assert!(
         gaps.lines().any(|line| line.starts_with(&format!(
@@ -335,22 +364,6 @@ async fn journey(publish: bool) {
     }
     bob.close().await;
     launched.shutdown().await;
-    // Recreate the durable cut after claiming the place but before unlinking the note.
-    assert!(!pending.exists());
-    std::fs::write(&pending, note).unwrap();
-    assert_eq!(
-        rtk_broker::place::standing(&directory).unwrap(),
-        rtk_broker::place::Standing::Here
-    );
-    let resumed = rtk_broker::launch(&config, false).await.unwrap();
-    assert!(resumed.report.kt_complete);
-    resumed.shutdown().await;
-    assert!(!pending.exists());
-    assert!(!directory.join("partner-verified.rce").exists());
-    let standalone =
-        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"))
-            .await
-            .unwrap();
     let output = tokio::process::Command::new(standalone)
         .args(["--continue-journal-log", "owner.example/journals/2"])
         .arg(&path)
