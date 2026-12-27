@@ -975,7 +975,7 @@ impl JournalStore for PostgresJournalStore {
                 FROM journal_entries WHERE scope=$1 AND position >= $2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=$1),0)
                 ORDER BY position LIMIT $3)
                 SELECT * FROM (SELECT *, sum(octet_length(body)) OVER (ORDER BY position) AS used FROM page) entries
-                WHERE position=$2 OR used <= $4 ORDER BY position",
+                WHERE position=GREATEST($2,1) OR used <= $4 ORDER BY position",
                 &[&scope_bytes(scope)?, &u64_i64(position,"storage integer")?, &limit, &bound]).await.map_err(journal_error)?
         } else {
             client.query("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND position >= $2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=$1),0) ORDER BY position LIMIT $3", &[&scope_bytes(scope)?, &u64_i64(position, "storage integer")?, &limit]).await.map_err(journal_error)?
