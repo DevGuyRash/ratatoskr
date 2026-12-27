@@ -272,7 +272,12 @@ async fn launch_with(
             )));
         }
         let keys = BrokerKeys::load_or_create(directory, KT_KEY_NAME)?;
-        Some(place::personal(directory, keys.broker_id(), restored)?)
+        Some(place::personal(
+            directory,
+            keys.broker_id(),
+            restored,
+            config.state.progress_dir.as_deref(),
+        )?)
     } else {
         None
     };

@@ -279,6 +279,7 @@ pub(crate) fn personal(
     directory: &Path,
     broker: rtk_proto::BrokerId,
     restored: bool,
+    progress_dir: Option<&Path>,
 ) -> crate::BrokerResult<Personal> {
     let directory = directory.canonicalize().map_err(|e| at(directory, e))?;
     let installation = if directory.ends_with("broker") {
@@ -352,10 +353,10 @@ pub(crate) fn personal(
         create(path)?;
         hold(path)
     };
-    let (records, held) = if let Some(root) = std::env::var_os("RTK_PROGRESS_DIR") {
-        let records = PathBuf::from(root).join(&name);
+    let (records, held) = if let Some(root) = progress_dir {
+        let records = root.join(&name);
         if !records.is_absolute() {
-            return Err(at(&records, "RTK_PROGRESS_DIR must be absolute"));
+            return Err(at(&records, "progress_dir must be absolute"));
         }
         let held = acquire(&records).map_err(|e| at(&records, e))?;
         (records, held)

@@ -2874,9 +2874,13 @@ async fn a_personal_counter_can_survive_a_home_restore_and_warns_if_missing() {
     let home = env.path("home");
     let config = personal(&env, &home.join("server"));
     let counters = env.path("separate");
+    let text = std::fs::read_to_string(&config).unwrap().replace(
+        "[state]",
+        &format!("[state]\nprogress_dir = {:?}", counters),
+    );
+    std::fs::write(&config, text).unwrap();
     let run = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_rtk-broker"))
-            .env("RTK_PROGRESS_DIR", &counters)
             .env("RUST_LOG", "warn")
             .arg("--parent-stdin")
             .arg(&config)
@@ -2903,6 +2907,27 @@ async fn a_personal_counter_can_survive_a_home_restore_and_warns_if_missing() {
         .unwrap()
         .path();
     assert!(record.join("primary").exists());
+    let backup = env.path("home-backup");
+    assert!(
+        std::process::Command::new("cp")
+            .arg("-a")
+            .args([&home, &backup])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let broker = Process::spawn(&config, None, false).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    space_with(&mut alice, &mut [&mut bob]).await;
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::rename(backup, &home).unwrap();
+    let broker = Process::spawn(&config, None, false).await;
+    assert_eq!(broker.mode, "EvidenceGap");
+    broker.stop().await;
     std::fs::remove_dir_all(record).unwrap();
     let again = run();
     assert!(

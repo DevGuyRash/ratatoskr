@@ -226,6 +226,8 @@ pub struct StateConfig {
     /// it still lets messages flow; a server for others leaves this out and does not.
     #[serde(default)]
     pub embedded: bool,
+    /// Optional root outside personal server backups (§19).
+    pub progress_dir: Option<PathBuf>,
 }
 
 /// How one hot space is stored apart from the others (§15.2).
