@@ -5619,11 +5619,9 @@ where
         if let Some(side) = computer
             && value["reply"]["status"] == "completed"
         {
-            if let Some(note) = value["reply"]["result"]["note"].as_str() {
-                eprintln!("{note}");
-            }
             match side {
                 Computer::Add => {
+                    eprintln!("Carry this approval to the new computer. Keep this daemon running.");
                     if let Some(approval) = value["reply"]["result"]["approval"].as_str() {
                         emit_line(approval);
                         shown = true;
@@ -5632,6 +5630,9 @@ where
                 Computer::Join => {
                     shown = true;
                     if let Some(initial) = lease.take() {
+                        eprintln!(
+                            "Linked. If interrupted, run `rtk daemon run` and `rtk up` here to continue."
+                        );
                         initial.shutdown().await;
                         let state = cli
                             .state_dir

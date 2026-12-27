@@ -2687,6 +2687,63 @@ async fn ones_own_invitation_waits_for_a_device_that_was_just_linked() {
     team.close().await;
 }
 
+/// A phone already has a card when the laptop links. Only the laptop should be asked,
+/// even across a restart while waiting for its card (§4.3, §6.11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_invites_only_the_new_computer_to_the_note_to_self() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7481, 1).await;
+    let phone = team.link(ALICE, 7482).await;
+    let laptop = team.link_unseen(ALICE, 7483).await;
+    team.consult_log().await;
+    let notes = team.note_to_self(ALICE).await;
+    for who in [phone, laptop] {
+        team.answer(who, ConsentAction::Admission, ConsentDecision::Ask)
+            .await;
+    }
+    team.members[ALICE]
+        .endpoint
+        .invite_linked_computer(notes, team.members[laptop].device)
+        .await
+        .unwrap();
+    team.pass(ALICE).await.unwrap();
+    team.pass(phone).await.unwrap();
+    team.restart(ALICE).await;
+    team.until("the laptop alone is asked", async || {
+        !team.members[laptop]
+            .endpoint
+            .airlock()
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    assert!(
+        team.members[phone]
+            .endpoint
+            .airlock()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sdk::accept_from_airlock(&team.members[laptop], notes).await;
+    assert_eq!(
+        team.settled(ALICE, ALICE).await,
+        IntroductionStatus::Accepted
+    );
+    assert!(team.is_in(laptop).await);
+    team.pass(phone).await.unwrap();
+    assert!(
+        team.members[phone]
+            .endpoint
+            .airlock()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    team.close().await;
+}
+
 /// A person's note-to-self is on every computer of theirs that they let into it (§6.11), also where
 /// that computer made one of its own before. The invitation counts as accepted once the computer is
 /// in, and as refused where it says no.

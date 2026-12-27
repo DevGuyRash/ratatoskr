@@ -710,6 +710,13 @@ pub(crate) async fn confirm(
 ) -> Result<Value> {
     let client = runtime.sequencer().await?;
     if confirmation.statement.class == rtk_proto::CeremonyClass::DeviceLinking {
+        // The labeled bootstrap exception belongs to second_device::link alone.
+        if confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell {
+            return Err(Error::refused(
+                Outcome::SeparationRequired,
+                "A computer link needs your separate device. Confirm there with `rtkd device confirm`. If you have none yet, start with `rtk enroll --add-device`.",
+            ));
+        }
         // A deciding device may have been removed since the last maintenance round.
         runtime
             .endpoint()
@@ -1727,6 +1734,18 @@ async fn take_on(
     artifact(&identity.credential, "credential")
 }
 
+fn link_error(error: rtk_sdk::SdkError) -> Error {
+    match error {
+        rtk_sdk::SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable) => {
+            Error::refused(
+                Outcome::NotAdmitted,
+                "The invitation is unusable or expired. Check both clocks and start a new invitation on the first computer.",
+            )
+        }
+        other => domain(other),
+    }
+}
+
 /// Publication after confirmation is best effort. Before handing over an approval,
 /// check what the broker actually lists. This is a readiness check only. Every
 /// admission still needs its own verified and sufficiently witnessed KT lookup.
@@ -1905,10 +1924,15 @@ pub(crate) async fn enroll_link(
             )
         }
         EnrollLink::Offer { invitation } => {
+            if !endpoint.spaces().await.map_err(domain)?.is_empty() {
+                return Err(Error::denied(
+                    "This installation already belongs to spaces. Use a fresh state directory on the new computer and run `rtk connect` there before linking.",
+                ));
+            }
             let invitation = invitation
                 .decode()
                 .map_err(|_| Error::malformed("link invitation"))?;
-            let (offer, code) = endpoint.link_offer(invitation).await.map_err(domain)?;
+            let (offer, code) = endpoint.link_offer(invitation).await.map_err(link_error)?;
             completed(
                 operation,
                 EnrollmentResult {
@@ -1934,7 +1958,7 @@ pub(crate) async fn enroll_link(
             match endpoint
                 .propose_link(invitation, offer)
                 .await
-                .map_err(domain)?
+                .map_err(link_error)?
             {
                 LinkProposal::Pending(proposal) => reported(
                     operation,

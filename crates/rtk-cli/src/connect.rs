@@ -81,7 +81,7 @@ pub(crate) fn run(args: &ConnectArgs, state: &Path, as_json: bool) -> (String, i
     }
     let value = json!({ "installed": true, "connection": facts });
     let text = format!(
-        "This machine now trusts:\n{described}\nStored in {}. Nobody is enrolled yet, and nothing was sent.\n\nNext: ask the operator for an invitation. For an agent, save it to a file and run\n  rtk --start-daemon enroll --ticket @INVITATION\nFor a person's own computer, where no agent runs, ask for one for a person and run\n  rtkd device enroll --state-dir {} --invitation INVITATION\nIf a daemon is running for this directory, restart it first.",
+        "This machine now trusts:\n{described}\nStored in {}. Nobody is enrolled yet, and nothing was sent.\n\nNext: ask the operator for an invitation. For an agent, save it to a file and run\n  rtk --start-daemon enroll --ticket @INVITATION\nFor another computer of the same person, run `rtk computer add` on the first and `rtk computer join` here.\nFor a person's first computer, where no agent runs, ask for one for a person and run\n  rtkd device enroll --state-dir {} --invitation INVITATION\nIf a daemon is running for this directory, restart it first.",
         state.display(),
         state.display()
     );

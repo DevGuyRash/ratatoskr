@@ -365,6 +365,8 @@ async fn guided_computer_link_reaches_the_same_notes_after_restart() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+    let clock = moved_clock::MovedClock::new();
+    desk.phone = desk.phone.under(clock.starter());
     let state = laptop_state(&desk);
     let config = rtkd_core::config::DaemonConfig::default()
         .with_broker_endpoint(&desk.remote)
@@ -413,6 +415,35 @@ async fn guided_computer_link_reaches_the_same_notes_after_restart() {
             .await
             .unwrap()
             .expect("link proposal");
+        for off in [-120_000, 3_700_000] {
+            use std::io::Write;
+            clock.set_off(off);
+            let mut phone = desk
+                .phone
+                .command(
+                    &desk.binary,
+                    &[
+                        "device",
+                        "confirm",
+                        "--state-dir",
+                        desk.phone.state.to_str().unwrap(),
+                    ],
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(phone.stdin.take().unwrap(), "{proposal}").unwrap();
+            let refused = phone.wait_with_output().unwrap();
+            assert!(
+                !refused.status.success() && refused.stdout.is_empty(),
+                "{refused:?}"
+            );
+            let why = String::from_utf8_lossy(&refused.stderr);
+            assert!(why.contains("clock"), "{why}");
+        }
+        clock.set_off(0);
         let (shown, answer) = desk.phone.confirm(&desk.binary, "confirm", &proposal);
         assert!(!code.is_empty() && shown["rendered"].as_str().unwrap().contains(&code));
         here.write_all(format!("{answer}\n").as_bytes())
