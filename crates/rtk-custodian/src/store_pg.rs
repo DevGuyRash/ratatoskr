@@ -201,12 +201,14 @@ async fn read_head(pool: &deadpool_postgres::Pool, lock: bool) -> Result<Option<
 }
 
 pub(crate) async fn load(pool: &deadpool_postgres::Pool) -> Result<Loaded> {
-    bounded(load_snapshot(pool)).await
-}
-
-async fn load_snapshot(pool: &deadpool_postgres::Pool) -> Result<Loaded> {
-    let session = Session::begin(pool, "REPEATABLE READ READ ONLY").await?;
+    let session = bounded(Session::begin(pool, "REPEATABLE READ READ ONLY")).await?;
     let client = session.client()?;
+    // A complete authenticated snapshot grows with the ledger. Limit lock
+    // waits and checkout as usual, but give the scan time to finish.
+    client
+        .batch_execute("SET LOCAL statement_timeout = 0")
+        .await
+        .map_err(pg("configure custodian snapshot"))?;
     let head = client
         .query_opt("SELECT head FROM custodian_head WHERE id = 1", &[])
         .await
