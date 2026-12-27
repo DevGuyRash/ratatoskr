@@ -7,9 +7,9 @@
   },
   "ack": {
     "outcomes": "494b9b4419351a85043522427ab4236c04e750a867e02c37b7af7b371dae1bf0",
-    "request": "b25cc37bf72df04d1cca25f10a1c5d68262fbddd172ca44a7c50117929ba60b1",
-    "response": "42e9639202cfeabcd5bd1aebeab18fbcbd1d7d143046a0bc1c1a90248cf4c255",
-    "schema": "cli.json.ack/4"
+    "request": "21a6d70b18298f5ac0bd5b19bdce114c177e8b8e621a9f9e2d0660b1bb28e61b",
+    "response": "b3a0a96a5725b28879a66936f59ae79e0315da85359021ddf8a790c2eeaafceb",
+    "schema": "cli.json.ack/5"
   },
   "adapter.hooks": {
     "outcomes": "7c66d0973630f03031613a5631a25787a28e46a390f8d33efb46ca0f4a3c54bc",

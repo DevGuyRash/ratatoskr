@@ -10209,7 +10209,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.ack/4:request",
+      "$id": "urn:ratatoskr:cli.json.ack/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Record an explicit member acknowledgment, or the claim that the member acted.",

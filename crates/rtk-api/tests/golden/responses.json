@@ -28,7 +28,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.ack/4"
+    "schema": "cli.json.ack/5"
   },
   "admission.reattest": {
     "operation": "admission.reattest",
