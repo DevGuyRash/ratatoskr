@@ -268,7 +268,17 @@ async fn repair_deliveries(
             continue;
         };
         let replacement = async {
-            let payload = sdk.outgoing_secret(&request).await.map_err(domain)?;
+            let payload = match sdk.outgoing_secret(&request).await {
+                Ok(payload) => payload,
+                Err(error) if error.outcome() == Outcome::NotFound => return Ok(None),
+                Err(error) => return Err(domain(error)),
+            };
+            if matches!(
+                sdk.secret_standing(request.gift).await.map_err(domain)?,
+                rtk_sdk::SecretStanding::Ended(_)
+            ) {
+                return Ok(None);
+            }
             sdk.require_secret_standing(request.gift)
                 .await
                 .map_err(domain)?;
@@ -307,7 +317,8 @@ async fn repair_deliveries(
                 None
             };
             match peer.gate(GateCall::Redeliver { id, next, proof }).await? {
-                GateAnswer::Redelivered(envelope) => Ok(envelope),
+                GateAnswer::Redelivered(envelope) => Ok(Some(envelope)),
+                GateAnswer::Refused(Outcome::NotFound) => Ok(None),
                 GateAnswer::Refused(outcome) => {
                     Err(Error::refused(outcome, "repairing a secret envelope"))
                 }
@@ -316,9 +327,13 @@ async fn repair_deliveries(
         }
         .await;
         let envelope = match replacement {
-            Ok(envelope) => Some(envelope),
-            Err(error) if waits(&error.outcome()) => continue,
-            Err(_) => None,
+            Ok(envelope) => envelope,
+            // Even NotFound during identity or evidence lookup says nothing
+            // about the saved copy. A negative reply is irreversible.
+            Err(error) => {
+                tracing::warn!(target:"rtk_service", handle=%request.gift.handle, device=%request.device, outcome=%error.outcome(), %error, "sealing a gift again waits");
+                continue;
+            }
         };
         if let Err(error) = sdk.answer_secret_delivery(request, envelope).await {
             tracing::warn!(target:"rtk_service",%error,"answer to a late delivery waits");

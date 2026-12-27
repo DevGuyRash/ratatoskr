@@ -172,9 +172,31 @@ async fn journey() {
     let plan = parties::put(&a, metadata).await.unwrap();
     parties::staged(&plan, value.value()).await;
     restart(&mut world, 0, [&a, &b, &c]).await;
+    // Keep the endpoint online for consent but hold the envelope back
+    // from custody until the recipient has replaced its key.
+    b.reception.abort();
+    let _ = (&mut b.reception).await;
     let (handle, accepted) = parties::confirm(&a, &phone, plan.proposal.unwrap()).await;
     assert!(matches!(accepted, Reply::Completed { .. }), "{accepted:?}");
     restart(&mut world, 1, [&a, &b, &c]).await;
+    rotate(&b, &holder).await;
+    publish(&world.b_pki, &mut b, &[&a, &c]).await;
+    parties::stated(&[&a, &b, &c]).await;
+    let faults = ["repair.posture", "repair.class", "repair.no_custodian"];
+    for fault in faults {
+        rtk_env::failpoints::set(fault, rtk_env::failpoints::Action::Error);
+    }
+    b.reception = tokio::spawn(b.daemon.context.clone().run_secret_reception());
+    for fault in faults {
+        parties::eventually(fault, || async {
+            assert_ne!(
+                b.endpoint().secret_delivery_notice(handle).await.unwrap(),
+                Some(Outcome::NotFound)
+            );
+            rtk_env::failpoint!(fault).is_ok()
+        })
+        .await;
+    }
     parties::eventually("acceptance on the other server", || async {
         b.remaining(handle).await == Some(8)
     })

@@ -421,13 +421,33 @@ impl Endpoint {
     ) -> Result<crate::SecretRecipient> {
         let id = request.id;
         let via = self.run(move |ctx| ctx.tx.exists(VIA, &id)).await?;
-        self.resolve_recipient(
-            (!via).then_some(request.gift.space),
-            request.recipient,
-            Some(request.device),
-            source,
-        )
-        .await
+        let recipient = self
+            .resolve_recipient(
+                (!via).then_some(request.gift.space),
+                request.recipient,
+                Some(request.device),
+                source,
+            )
+            .await?;
+        #[cfg(feature = "test-support")]
+        let recipient = {
+            // One stale observation per repair round. Keep the actual
+            // identity and keys so all other delivery checks still run.
+            let mut recipient = recipient;
+            for fault in ["repair.posture", "repair.class", "repair.no_custodian"] {
+                if rtk_env::failpoint!(fault).is_err() {
+                    rtk_env::failpoints::remove(fault);
+                    match fault {
+                        "repair.posture" => recipient.enforcement = rtk_types::EnforcementClass::X0,
+                        "repair.class" => recipient.class = rtk_types::CustodianClass::Sc3,
+                        _ => return Err(Outcome::UnsupportedForRecipient.into()),
+                    }
+                    break;
+                }
+            }
+            recipient
+        };
+        Ok(recipient)
     }
     /// Read the original signed policy to repeat the custody floor check.
     pub async fn outgoing_secret(&self, request: &SecretDeliveryRequest) -> Result<SecretPayload> {
