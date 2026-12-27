@@ -812,20 +812,27 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     crate::mention::prepare(ctx, &mut compose)?;
     let record = space::load(ctx.tx, compose.space)?;
     if let Payload::Secret(secret) = &compose.payload {
-        // A bridge activates its own platform credential in its solo space (§17.5).
-        // The exception covers only this device, never an offer to another holder.
-        let me = ctx.principal()?;
-        let local = matches!(record.group.membership, rtk_mls::MembershipLock::Solo(owner) if owner == me)
-            && secret.authority.as_ref().is_some_and(|authority| {
-                authority.statement.creator == me && authority.statement.device == ctx.inner.device
-            });
+        // An operated service cannot join a locked solo group. Its platform credential
+        // belongs in the team space it created for itself (§17.5), while it alone belongs.
         for envelope in &secret.envelopes {
-            if local && envelope.device == ctx.inner.device {
+            let Some(recipient) = crate::facts::principal_of(ctx.tx, envelope.device)? else {
+                continue;
+            };
+            if envelope.device == ctx.inner.device
+                && recipient == ctx.principal()?
+                && recipient == record.policy.creator
+                && secret.envelopes.len() == 1
+                && secret.authority.as_ref().is_some_and(|authority| {
+                    authority.statement.creator == recipient
+                        && authority.statement.device == envelope.device
+                })
+                && space::roster(ctx, compose.space)?
+                    .iter()
+                    .all(|member| member.principal == recipient)
+            {
                 continue;
             }
-            if let Some(recipient) = crate::facts::principal_of(ctx.tx, envelope.device)? {
-                crate::secret_consent::require_recipient(ctx, recipient)?;
-            }
+            crate::secret_consent::require_recipient(ctx, recipient)?;
         }
     }
     space::require_sendable(&record)?;

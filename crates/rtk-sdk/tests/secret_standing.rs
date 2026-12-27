@@ -472,8 +472,8 @@ async fn ending_a_secret_whose_message_may_be_out_does_not_break_the_space() {
     }
 }
 
-/// A service can activate its own platform credential in its solo space (§17.5).
-/// Even the same device is not a gift recipient in an ordinary space.
+/// A bridge records its platform credential in a team space of its own (§17.5).
+/// Once another principal joins it may no longer send a gift there to itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bridges_local_credential_is_not_a_shared_gift() {
     use rtk_policy::SpaceTemplate;
@@ -488,19 +488,42 @@ async fn a_bridges_local_credential_is_not_a_shared_gift() {
         .await;
     let client = world.client(&bridge).await;
     let endpoint = &bridge.endpoint;
-    let solo = endpoint
-        .create_space(world.pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
-        .await
-        .unwrap();
-    world.publish(&bridge, &client, solo).await;
-    let (payload, _) = sealed(&bridge, solo, 71, 1, &[&bridge]).await;
-    post((&bridge, &client), solo, payload).await;
-
     let team = endpoint
         .create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
     world.publish(&bridge, &client, team).await;
+    let mut rights = endpoint
+        .authority_view(team, bridge.principal)
+        .await
+        .unwrap()
+        .rights;
+    for right in ["secret:create", "secret:use"] {
+        rights.insert(rtk_policy::Right::new(right).unwrap());
+    }
+    let change = endpoint
+        .publish_authority(
+            team,
+            bridge.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(change, WAIT).await.unwrap();
+    endpoint
+        .publish_managed_policy(&client, team)
+        .await
+        .unwrap();
+    let (payload, _) = sealed(&bridge, team, 71, 1, &[&bridge]).await;
+    post((&bridge, &client), team, payload).await;
+
+    let other = member(&world, 8022, PrincipalKind::Human).await;
+    introduce(&bridge, &other).await;
+    let other_client = world.client(&other).await;
+    world.join(&bridge, &client, &other, team).await;
     let (payload, _) = sealed(&bridge, team, 72, 1, &[&bridge]).await;
     let thread = endpoint.space_info(team).await.unwrap().main_thread;
     let compose = rtk_sdk::Compose::new(team, thread, rtk_proto::Payload::Secret(payload));
@@ -508,5 +531,6 @@ async fn a_bridges_local_credential_is_not_a_shared_gift() {
         endpoint.send(compose).await.unwrap_err().outcome(),
         Outcome::UnsupportedForRecipient
     );
+    close_broker_client(other_client).await;
     close_broker_client(client).await;
 }
