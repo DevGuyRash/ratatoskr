@@ -126,7 +126,7 @@ pub const HOST_INVISIBLE: &[&str] = &[
     "Message bodies, operation arguments, attachment contents and filenames, thread titles, reply references, and mentions.",
     "Locator targets, register names and values, secret values, use policies, and budgets.",
     "Call media, consent manifests except for the broker-enforced subset, and member egress declarations.",
-    "Egress webhook and notify payloads, sealed outcome details, and every field inside an encrypted envelope.",
+    "Egress webhook and notify payloads, sealed outcome details, and the private fields inside encrypted envelopes. The host also sees the ciphertext hashes listed separately on submission.",
 ];
 
 pub const HOST_CAPABILITIES: &[&str] = &[
