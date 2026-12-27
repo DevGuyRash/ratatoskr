@@ -2672,6 +2672,18 @@ pub async fn space_with(owner: &mut Client, members: &mut [&mut Client]) -> (Spa
     (space, added)
 }
 
+/// Wait until somebody reached `pause`, which blocks a thread of the runtime there. That may be the
+/// thread that would have watched the timers and sockets next. So this waits without either, on the
+/// test's own thread, and then wakes another one to watch them.
+pub async fn paused(pause: &rtk_env::failpoints::Pause) {
+    let deadline = std::time::Instant::now() + WAIT;
+    while !pause.entered() {
+        assert!(std::time::Instant::now() < deadline, "nobody paused");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    tokio::spawn(async {}).await.unwrap();
+}
+
 // ---------------------------------------------------------------------------------------------
 // HTTPS client
 // ---------------------------------------------------------------------------------------------
