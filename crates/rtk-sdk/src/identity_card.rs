@@ -348,14 +348,29 @@ fn size(cards: &[IdentityCard]) -> Result<usize> {
     Ok(rtk_codec::to_vec(cards)?.len())
 }
 
-/// Who the Welcome of `newcomer` introduces, and how. `cas-conflict` when the cards do not fit it and
-/// those at the broker, if any, are out of date: they have to be left there first
-/// ([`Endpoint::prepare_introductions`]).
+/// Prefer a confirmed snapshot. Without one, carry every card inline
+/// if the actual Welcome can fit them (checked by require_carried).
 pub(crate) fn introductions(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     newcomer: PrincipalId,
 ) -> Result<Introductions> {
+    match prepared(ctx, space, newcomer) {
+        Err(error) if error.outcome() == Outcome::CasConflict => {
+            let cards = members(ctx, space, newcomer)?;
+            if size(&cards)? > MAX_WELCOME {
+                return Err(SdkError::CardsPending);
+            }
+            Ok(Introductions {
+                cards,
+                stored: None,
+            })
+        }
+        result => result,
+    }
+}
+
+fn prepared(ctx: &mut Ctx<'_>, space: SpaceId, newcomer: PrincipalId) -> Result<Introductions> {
     let cards = members(ctx, space, newcomer)?;
     if size(&cards)? <= MAX_INLINE {
         return Ok(Introductions {
@@ -452,6 +467,11 @@ pub(crate) fn require_carried(
         + rtk_codec::to_vec(introductions)?.len()
         + ENVELOPE;
     if size > MAX_WELCOME {
+        if introductions.stored.is_none()
+            && rtk_codec::to_vec(&introductions.cards)?.len() > MAX_INLINE
+        {
+            return Err(SdkError::CardsPending);
+        }
         return Err(TOO_LARGE.into());
     }
     Ok(())
@@ -675,7 +695,7 @@ impl Endpoint {
                 if crate::space::find(ctx.tx, space)?.is_none() {
                     return Ok(None);
                 }
-                match introductions(ctx, space, newcomer) {
+                match prepared(ctx, space, newcomer) {
                     Ok(_) => return Ok(None),
                     Err(error) if error.outcome() == Outcome::CasConflict => {}
                     Err(error) => return Err(error),
@@ -691,6 +711,9 @@ impl Endpoint {
         let Some((cards, members)) = large else {
             return Ok(());
         };
+        // Count from before the upload so the reusable interval never
+        // includes time spent transferring or confirming the snapshot.
+        let until = self.now().saturating_add(KEPT);
         let blob = self
             .prepare_attachment(
                 space,
@@ -707,17 +730,40 @@ impl Endpoint {
             hash: blob.sealed.ciphertext_hash,
             size: blob.size,
         };
-        let until = self.now().saturating_add(KEPT);
-        // The broker deletes them then, whatever became of this device. An older one keeps them until
-        // this device takes them back.
         let expiry = rtk_broker::blob::BlobExpire {
             space,
             blob: place.hash,
             until,
         };
-        let expiry: Result<rtk_broker::wire::Accepted> = client.request(&expiry, WAIT).await;
-        if let Err(error) = expiry {
-            tracing::debug!(outcome = %error.outcome(), "stored introductions have no expiry at the broker");
+        let mut confirmed = false;
+        for attempt in 0..2 {
+            if rtk_env::failpoint!(&format!("introductions.before_expiry.{space}.{attempt}"))
+                .is_ok()
+                && client
+                    .request::<_, rtk_broker::wire::Accepted>(&expiry, WAIT)
+                    .await
+                    .is_ok()
+            {
+                confirmed = true;
+                break;
+            }
+        }
+        if !confirmed || until < self.now().saturating_add(EXCHANGE) {
+            // Never put an unconfirmed reference in a Welcome.
+            let _ = client
+                .request::<_, rtk_broker::wire::Accepted>(
+                    &rtk_broker::blob::BlobDelete {
+                        space,
+                        blob: place.hash,
+                    },
+                    WAIT,
+                )
+                .await;
+            return if cards.len() <= MAX_WELCOME {
+                Ok(())
+            } else {
+                Err(SdkError::CardsPending)
+            };
         }
         self.run(move |ctx| {
             ctx.tx

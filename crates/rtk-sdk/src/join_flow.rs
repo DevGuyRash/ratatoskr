@@ -832,6 +832,7 @@ impl Endpoint {
             };
             let result = self.advance_join(client, kt, flow).await;
             let waiting = match &result {
+                Err(error @ crate::SdkError::CardsPending) => Some(error.to_string()),
                 Err(error) if waits_for_retry(error) => Some(match error.outcome() {
                     Outcome::PolicyInputStale => phase.to_owned(),
                     outcome => format!("the next try, after `{outcome}`"),

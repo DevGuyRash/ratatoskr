@@ -7,6 +7,11 @@ use rtk_types::{HasOutcome, Outcome, Timestamp};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SdkError {
+    /// A large Welcome needs a confirmed file lifetime before admission.
+    #[error(
+        "Waiting for the server to confirm how long it will keep the members’ cards. They do not fit in the Welcome. Admission will be tried again."
+    )]
+    CardsPending,
     /// The installation predates the current endpoint layout.
     #[error(
         "This installation comes from an incompatible development build. Set it up anew in a new state directory."
@@ -190,6 +195,7 @@ impl HasOutcome for SdkError {
     /// nothing after it ran.
     fn outcome(&self) -> Outcome {
         match self {
+            SdkError::CardsPending => Outcome::TargetUnavailable,
             SdkError::Kt(error) => error.outcome(),
             SdkError::Outcome(outcome) => outcome.clone(),
             SdkError::Store(error) => error.outcome(),
@@ -230,7 +236,7 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
-            SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::CardsPending | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check reply_review in rtk daemon status with your controller. Return a result without reply_to if only the work needs closing.".into()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::Store(error) => error.explanation(),

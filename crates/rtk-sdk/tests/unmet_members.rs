@@ -105,7 +105,7 @@ async fn members_and_a_newcomer_that_never_met_authenticate_each_other() {
     }
 }
 
-async fn large_space(world: &World) -> (SpaceId,Vec<Member>,Vec<BrokerClient>) {
+async fn large_space(world: &World) -> (SpaceId, Vec<Member>, Vec<BrokerClient>) {
     let space = bare_space_of(world, SpaceTemplate::Community).await;
     let mut members = Vec::new();
     for seed in 9711..9720 {
@@ -143,58 +143,94 @@ async fn large_space(world: &World) -> (SpaceId,Vec<Member>,Vec<BrokerClient>) {
         .map(|member| rtk_codec::to_vec(&member.facts).unwrap().len())
         .sum();
     assert!(size > 900 * 1024, "one frame does not carry {size}");
-    (space,members,clients)
+    (space, members, clients)
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stored_cards_need_a_confirmed_end_and_outlive_the_message_ceiling() {
     use rtk_types::{DurationMs, HasOutcome, Outcome, RetentionClass};
-    let pki = broker_pki();
-    let alice = Member::enroll(&pki,311,PrincipalKind::Human).await;
-    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(pki.now()));
-    let dir = tempfile::tempdir().unwrap();
-    let primary = rtk_store::SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
-    let world = with_primary(pki,alice,dir,primary,clock.clone()).await;
-    let (space,members,clients) = large_space(&world).await;
+    let clock = std::sync::Arc::new(common::OffClock::default());
+    let pki = broker_pki_at(clock.clone());
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
+    let (space, members, clients) = large_space(&world).await;
     let alice = &world.alice;
-    let generation = alice.endpoint.managed_policy(space).await.unwrap().generation;
-    let (id,_) = alice.endpoint.change_space_policy(space,generation,rtk_sdk::space_management::PolicyChange {
-        retention: RetentionClass::new(DurationMs::ZERO,Some(DurationMs::from_days(1))),
-        ..Default::default()
-    }).await.unwrap();
-    world.client.wait_accepted(id,WAIT).await.unwrap();
-    let carol = Member::enroll(&world.pki,9771,PrincipalKind::Human).await;
-    introduce(alice,&carol).await;
-    let invitation = alice.endpoint.invite(space,carol.principal).await.unwrap();
-    let offer = match carol.endpoint.consider_invitation(invitation).await.unwrap() {
+    let generation = alice
+        .endpoint
+        .managed_policy(space)
+        .await
+        .unwrap()
+        .generation;
+    let (id, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            generation,
+            rtk_sdk::space_management::PolicyChange {
+                retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(1))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    let carol = Member::enroll(&world.pki, 9771, PrincipalKind::Human).await;
+    introduce(alice, &carol).await;
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    let offer = match carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
         rtk_sdk::JoinDecision::Offer(offer) => *offer,
-        _ => common::accept_from_airlock(&carol,space).await,
+        _ => common::accept_from_airlock(&carol, space).await,
     };
     let first = format!("introductions.before_expiry.{space}.0");
     let retry = format!("introductions.before_expiry.{space}.1");
-    let prepare = || alice.endpoint.prepare_introductions(&world.client,None,space,carol.principal);
+    let prepare = || {
+        alice
+            .endpoint
+            .prepare_introductions(&world.client, None, space, carol.principal)
+    };
     for point in [&first, &retry] {
-        rtk_env::failpoints::set(point,rtk_env::failpoints::Action::Error);
+        rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
     }
     let result = prepare().await;
     rtk_env::failpoints::remove(&retry);
     let error = result.unwrap_err();
-    assert_eq!(error.outcome(),Outcome::TargetUnavailable);
+    assert_eq!(error.outcome(), Outcome::TargetUnavailable);
     assert!(error.to_string().contains("cards"));
     prepare().await.unwrap();
     rtk_env::failpoints::remove(&first);
     let pending = alice.endpoint.admit(offer).await.unwrap();
-    world.client.wait_accepted(pending.commit,WAIT).await.unwrap();
+    world
+        .client
+        .wait_accepted(pending.commit, WAIT)
+        .await
+        .unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
     assert!(welcome.stored.is_some());
     clock.advance(DurationMs::from_days(2));
-    let client = session(&world,&carol).await;
-    carol.endpoint.meet_members(&welcome,&client,None).await.unwrap();
+    let client = session(&world, &carol).await;
+    carol
+        .endpoint
+        .meet_members(&welcome, &client, None)
+        .await
+        .unwrap();
     carol.endpoint.accept_welcome(welcome).await.unwrap();
     for member in &members {
-        assert!(carol.endpoint.identity_facts(member.principal).await.is_ok());
+        assert!(
+            carol
+                .endpoint
+                .identity_facts(member.principal)
+                .await
+                .is_ok()
+        );
     }
-    for client in clients.into_iter().chain([client]) {client.stop().await.ok();}
+    for client in clients.into_iter().chain([client]) {
+        client.stop().await.ok();
+    }
     shutdown(world).await;
 }
 
@@ -204,7 +240,7 @@ async fn stored_cards_need_a_confirmed_end_and_outlive_the_message_ceiling() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
     let world = world().await;
-    let (space,members,clients) = large_space(&world).await;
+    let (space, members, clients) = large_space(&world).await;
     let alice = &world.alice;
     eventually(&alice.endpoint, || async {
         let upkeep = alice.endpoint.maintain_admission_keys(&world.client).await;
