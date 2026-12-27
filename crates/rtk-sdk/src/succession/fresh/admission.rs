@@ -777,6 +777,12 @@ impl Endpoint {
                         reason: "The invitation or join consent has expired. Ask the organizer to repeat invitations and the member to repeat consent. To renew approval after retirement, use the receipt from --open as the certificate for agree.",
                     });
                 }
+                if self
+                    .opening_home_due(dest, offer.certificate.statement.principal)
+                    .await?
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
                 client.refresh_authority().await.map_err(|e| at_step(e,
                     "The replacement could not confirm its revocation and burn records. Ask its operator to check the appointed group and authority journal, then repeat admit."))?;
                 let p = self.admit_native(offer).await.map_err(|e| at_step(e,

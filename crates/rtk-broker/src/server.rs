@@ -1580,6 +1580,18 @@ where
     let Ok(identifier) = decode_body::<LookupIdentifier>(&body) else {
         return not_found();
     };
+    // Process tests can withhold one public lookup without taking down
+    // the home service or changing its directory (§§4.3, 15.4).
+    #[cfg(feature = "test-clock")]
+    if let LookupIdentifier::Principal(id) = &identifier
+        && rtk_env::failpoint!(&format!(
+            "kt.unavailable.{}",
+            data_encoding::HEXLOWER.encode(id.as_bytes())
+        ))
+        .is_err()
+    {
+        return not_found();
+    }
     // A handle of a domain a peer hosts resolves through that peer's KT, by exact match
     // (§18.1); its answer passes through unchanged and the client verifies it.
     if let LookupIdentifier::Handle(handle) = &identifier

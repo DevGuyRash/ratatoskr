@@ -442,11 +442,11 @@ async fn recover(
             let mut admission = endpoint.admit_fresh(&client, offer.clone()).await;
             if matches!(&admission, Err(e) if e.outcome() == Outcome::PolicyInputStale)
                 && endpoint
-                    .opening_home_due(space)
+                    .opening_home_due(space, person)
                     .await
                     .map_err(fresh_error)?
             {
-                runtime.refresh_opening_home(space).await?;
+                runtime.refresh_opening_home(space, Some(person)).await?;
                 admission = endpoint.admit_fresh(&client, offer).await;
             }
             let welcome=admission.map_err(|e| match e.outcome(){
@@ -507,7 +507,7 @@ async fn recover(
             runtime.require_succession_route()?;
             let mut result = endpoint.fresh_opening(space).await;
             if matches!(&result, Err(e) if e.outcome() == Outcome::PolicyInputStale) {
-                runtime.refresh_opening_home(space).await?;
+                runtime.refresh_opening_home(space, None).await?;
                 result = endpoint.fresh_opening(space).await;
             }
             let opening = result.map_err(|e| match e.outcome() {

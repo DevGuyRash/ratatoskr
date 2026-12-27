@@ -614,10 +614,25 @@ pub async fn home_service(
     organizer: &Daemon,
     elapsed_ms: u64,
 ) -> crate::support::Process {
+    home_with_lookup(env, organizer, elapsed_ms, None).await
+}
+
+pub async fn home_with_lookup(
+    env: &Env,
+    organizer: &Daemon,
+    elapsed_ms: u64,
+    unavailable: Option<rtk_types::PrincipalId>,
+) -> crate::support::Process {
+    let fault = unavailable.map(|id| {
+        format!(
+            "kt.unavailable.{}=error",
+            data_encoding::HEXLOWER.encode(id.as_bytes())
+        )
+    });
     let (service, address, mode) = crate::support::Process::broker_at(
         &env.path("home/broker.toml"),
         &env.path("home/captures"),
-        None,
+        fault.as_deref(),
         false,
         elapsed_ms,
     )

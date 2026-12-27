@@ -1351,7 +1351,11 @@ impl EndpointRuntime {
     /// The home authority can be restored separately from the retired
     /// sequencer (§§5.1, 18.4). This one request never enables subscription
     /// or transmission for the old space, or adopts a new identity root.
-    pub(crate) async fn refresh_opening_home(&self, destination: rtk_types::SpaceId) -> Result<()> {
+    pub(crate) async fn refresh_opening_home(
+        &self,
+        destination: rtk_types::SpaceId,
+        candidate: Option<PrincipalId>,
+    ) -> Result<()> {
         let missing = || {
             Error::refused(
                 Outcome::PolicyInputStale,
@@ -1381,12 +1385,15 @@ impl EndpointRuntime {
         let client = rtk_sdk::BrokerClient::start_bootstrap(self.endpoint.clone(), connector);
         let check = async {
             client.connected(std::time::Duration::from_secs(5)).await?;
-            client.check_opening_home(destination, &directory).await
+            client
+                .check_opening_home(destination, &directory, candidate)
+                .await
         }
         .await;
         let _ = client.stop().await;
-        check.map_err(|e| match e.outcome() {
-            Outcome::PolicyDenied | Outcome::NotAdmitted | Outcome::SignatureInvalid => Error::refused(e.outcome(),
+        check.map_err(|e| match e {
+            rtk_sdk::SdkError::RecoveryStep { outcome, reason } => Error::refused(outcome, reason),
+            e if matches!(e.outcome(), Outcome::PolicyDenied | Outcome::NotAdmitted | Outcome::SignatureInvalid) => Error::refused(e.outcome(),
                 "Home could not confirm the organizer's authority. Ask the operator to verify the original directory, device and revocation journals."),
             _ => missing(),
         })

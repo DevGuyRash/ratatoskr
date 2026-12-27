@@ -5,18 +5,25 @@ use super::{Plan, admission::agreed_device, agreement_id, prepared};
 use crate::{BrokerClient, Result, endpoint::Ctx, facts};
 use rtk_broker::succession::fresh::HomeCheck;
 use rtk_proto::{KtTreeHead, Signed};
-use rtk_types::{Outcome, SpaceId};
+use rtk_types::{Outcome, PrincipalId, SpaceId};
 
 const HOME: &str = "succession-home";
 
 impl crate::Endpoint {
     /// A saved Welcome needs no home service. On a blocked new Add,
     /// distinguish a stale home check from a pending replacement session.
-    pub async fn opening_home_due(&self, destination: SpaceId) -> Result<bool> {
+    pub async fn opening_home_due(
+        &self,
+        destination: SpaceId,
+        candidate: PrincipalId,
+    ) -> Result<bool> {
         self.run(move |ctx| {
             let plan = prepared(ctx, destination)?.ok_or(Outcome::NotAdmitted)?;
             match require_home(ctx, &plan) {
-                Ok(_) => Ok(false),
+                Ok(_) => {
+                    let facts = facts::load(ctx.tx, candidate)?.ok_or(Outcome::NotAdmitted)?;
+                    Ok(!facts.log_recent(ctx.tx, ctx.now, &ctx.inner.trust)?)
+                }
                 Err(crate::SdkError::Outcome(Outcome::PolicyInputStale)) => Ok(true),
                 Err(e) => Err(e),
             }
@@ -31,6 +38,7 @@ impl BrokerClient {
         &self,
         destination: SpaceId,
         directory: &crate::KtSource,
+        candidate: Option<PrincipalId>,
     ) -> Result<()> {
         let (id, members) = self
             .endpoint
@@ -43,22 +51,27 @@ impl BrokerClient {
                 }
                 crate::identity_journal::require_high_risk(ctx)?;
                 let id = agreement_id(&plan)?;
-                let active = super::live(ctx.tx, destination)?.is_some();
-                let mut members = Vec::new();
-                for person in plan.members {
-                    if person != plan.organizer
-                        && (!active
-                            || super::agreed_add(
-                                ctx.tx,
-                                destination,
-                                ctx.inner.device,
-                                person,
-                                None,
-                            )?)
+                // Before the switch, check the whole agreed list. After
+                // retirement an unrelated pending lookup must not veto an Add.
+                let members = match (super::live(ctx.tx, destination)?, candidate) {
+                    (None, None) => plan
+                        .members
+                        .into_iter()
+                        .filter(|p| *p != plan.organizer)
+                        .collect(),
+                    (Some(_), Some(person))
+                        if super::agreed_add(
+                            ctx.tx,
+                            destination,
+                            ctx.inner.device,
+                            person,
+                            None,
+                        )? =>
                     {
-                        members.push(person);
+                        vec![person]
                     }
-                }
+                    _ => return Err(Outcome::NotAdmitted.into()),
+                };
                 Ok((id, members))
             })
             .await?;
@@ -70,7 +83,10 @@ impl BrokerClient {
             .await?
             != 0
         {
-            return Err(Outcome::PolicyInputStale.into());
+            return Err(crate::SdkError::RecoveryStep {
+                outcome: Outcome::PolicyInputStale,
+                reason: "A device lookup is out of date. Ask the home operator to restore current directory proofs. Retry this step for that device when its lookup is available.",
+            });
         }
         crate::secret_gate::read_organizer_home(self, destination, id).await
     }
