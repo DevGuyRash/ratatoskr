@@ -288,6 +288,35 @@ impl BrokerSession {
             remote,
         }
     }
+
+    async fn shutdown(mut self) {
+        use std::time::Duration;
+        let Some(child) = &mut self.child else {
+            // Remote and agent sessions, including socketless HTTPS.
+            let _ = self.client.stop().await;
+            return;
+        };
+        // Let the broker fence sessions and commit their ownership releases (§4.4).
+        // Sending session.close alone cannot tell us that the release finished.
+        // Keep Drop's kill and reap for cancellation or a stuck child, within the
+        // five seconds an owning CLI gives the whole daemon to stop.
+        let started = std::time::Instant::now();
+        let graceful = async {
+            let _ = self.client.stop().await;
+            drop(child.stdin.take());
+            while child.try_wait()?.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            std::io::Result::Ok(())
+        };
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(3), graceful).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(target: "rtk_service", "forcing the embedded broker to stop");
+        }
+        tracing::debug!(target: "rtk_startup", elapsed = ?started.elapsed(), "embedded broker shutdown");
+    }
 }
 
 /// Follow the servers of the partner orgs whose spaces this endpoint is in, as soon as something of
@@ -1060,20 +1089,12 @@ impl EndpointRuntime {
         }
     }
 
-    /// Stop background work and retire the remote session when the daemon exits.
+    /// Stop background work and retire the session when the daemon exits.
     pub async fn shutdown(&self) {
         self.stop_monitoring().await;
-        // The remote broker survives a daemon restart. Retire the live session
-        // before dropping the driver, including on the socketless HTTPS binding.
-        let client = self
-            .broker
-            .lock()
-            .await
-            .as_ref()
-            .filter(|session| session.child.is_none())
-            .map(|session| session.client.clone());
-        if let Some(client) = client {
-            let _ = client.stop().await;
+        let session = self.broker.lock().await.take();
+        if let Some(session) = session {
+            session.shutdown().await;
         }
     }
 
@@ -1345,8 +1366,7 @@ impl EndpointRuntime {
         if slot.as_ref().is_some_and(|session| session.child.is_some())
             && let Some(session) = slot.take()
         {
-            let _ = session.client.stop().await;
-            drop(session);
+            session.shutdown().await;
         }
         Ok(())
     }
@@ -1444,12 +1464,9 @@ impl EndpointRuntime {
         command
             .arg("--parent-pid")
             .arg(std::process::id().to_string());
-        #[cfg(not(target_os = "linux"))]
         command
             .arg("--parent-stdin")
             .stdin(std::process::Stdio::piped());
-        #[cfg(target_os = "linux")]
-        command.stdin(std::process::Stdio::null());
         command
             .env_clear()
             .envs(crate::process::child_environment());

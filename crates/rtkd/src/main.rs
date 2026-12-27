@@ -571,7 +571,6 @@ enum Command {
         #[arg(long, hide = true)]
         parent_pid: Option<u32>,
         /// Only managed brokers receive an otherwise unused lifetime pipe.
-        #[cfg(not(target_os = "linux"))]
         #[arg(long, hide = true, requires = "config")]
         parent_stdin: bool,
     },
@@ -1442,7 +1441,6 @@ fn execute(cli: Cli) -> Result<()> {
             config: Some(config),
             restored,
             announce_lan,
-            #[cfg(not(target_os = "linux"))]
             parent_stdin,
             ..
         } => {
@@ -1487,9 +1485,6 @@ fn execute(cli: Cli) -> Result<()> {
                         None
                     };
                     let stop = async {
-                        #[cfg(target_os = "linux")]
-                        { shutdown_signal().await }
-                        #[cfg(not(target_os = "linux"))]
                         tokio::select! {
                             signal = shutdown_signal() => signal,
                             closed = rtk_broker::parent_closed(), if parent_stdin => closed,
@@ -1511,9 +1506,7 @@ fn execute(cli: Cli) -> Result<()> {
             }
             #[cfg(not(feature = "broker"))]
             {
-                let _ = (config, restored, announce_lan);
-                #[cfg(not(target_os = "linux"))]
-                let _ = parent_stdin;
+                let _ = (config, restored, announce_lan, parent_stdin);
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
                     "broker feature is disabled",
@@ -2498,8 +2491,9 @@ async fn run(
             let _ = task.await;
         }
         context.gateway.shutdown().await;
-        operator_runtime.shutdown().await;
+        // Agents can still need the owner's broker while closing their sessions.
         context.agents.shutdown().await;
+        operator_runtime.shutdown().await;
         api_result?;
         signal_result.map_err(Error::from)
     }
