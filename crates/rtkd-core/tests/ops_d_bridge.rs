@@ -1434,7 +1434,11 @@ async fn attached_again(join_during_return: bool) {
         assert!(late.endpoint.heard_from(space, bridge).await.unwrap() > 0);
         let reader = Daemon::start_for(&base, &late, client).await;
         let list = completed(reader.call::<ops::BridgeList>(&page()).await);
-        let item = list.items.iter().find(|item| item.registration == view.registration).unwrap();
+        let item = list
+            .items
+            .iter()
+            .find(|item| item.registration == view.registration)
+            .unwrap();
         assert_eq!(item.state, Some(BridgeState::Admitting));
         reader.close().await;
         bobs.close().await;
@@ -2123,6 +2127,8 @@ async fn expired_attachment() {
         world::seals_as_bridge(&s.member, &s.m, s.space, s.platform, text).await;
     };
     says("in time").await;
+    world::vouched_as(&s.bob, s.space, "in time", world::MEMBERS_WORD).await;
+    daemon.worker_pass().await;
     let bridges = world::bridges_word(s.platform);
     world::vouched_as(&s.bob, s.space, "in time", &bridges).await;
     for _ in 0..2 {
