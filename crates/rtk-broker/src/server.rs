@@ -1477,6 +1477,22 @@ where
     }
 }
 
+/// Grow only with bytes received. Wipe each old allocation before releasing it.
+#[derive(Default)]
+struct EnrollmentBody(zeroize::Zeroizing<Vec<u8>>);
+impl EnrollmentBody {
+    fn append(&mut self, data: &[u8]) {
+        let need = self.0.len() + data.len();
+        if need > self.0.capacity() {
+            let mut next =
+                zeroize::Zeroizing::new(Vec::with_capacity(need.max(self.0.capacity() * 2)));
+            next.extend_from_slice(&self.0);
+            self.0 = next;
+        }
+        self.0.extend_from_slice(data);
+    }
+}
+
 async fn device_code<P, J>(
     server: &Server<P, J>,
     request: Request<Incoming>,
@@ -1512,7 +1528,7 @@ where
             rtk_types::DurationMs::from_millis(shared.rates.lookups.per_ms),
         ));
     }
-    // The proof carries a one-use bearer. Allocate once and wipe on every exit.
+    // The proof carries a one-use bearer. Wipe on every exit.
     // A backup upload shares the pinned authority transport (§4.11). Leave room for
     // the request kind and the broker-supplied quota identity in the 1 MiB IPC frame.
     let announced = request
@@ -1526,10 +1542,10 @@ where
         .max_body_bytes
         .min((1 << 20) - 33)
         .min(announced);
-    let mut body = zeroize::Zeroizing::new(Vec::with_capacity(limit));
+    let mut body = EnrollmentBody::default();
     if let Err(error) = read_parts(shared, request.into_body(), limit, |data| {
         use zeroize::Zeroize;
-        body.extend_from_slice(&data);
+        body.append(&data);
         if let Ok(mut exclusive) = data.try_into_mut() {
             exclusive.as_mut().zeroize();
         }
@@ -1540,7 +1556,7 @@ where
     }
     let reply = tokio::select! {
         () = shared.cancel.cancelled() => return closing(not_found()),
-        reply = exchanged(shared, service, ip, Bytes::from_owner(body)) => match reply {
+        reply = exchanged(shared, service, ip, Bytes::from_owner(body.0)) => match reply {
             Ok(reply) => reply,
             Err(error) => return enrollment_failure(error),
         },
@@ -2303,5 +2319,20 @@ where
             session.closer.close(Outcome::Failed);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn enrollment_storage_follows_received_bytes() {
+        let mut body = super::EnrollmentBody::default();
+        assert_eq!(body.0.capacity(), 0);
+        body.append(&[7; 16]);
+        assert!(body.0.capacity() <= 32);
+        body.append(&[8; 4096]);
+        assert_eq!(body.0.len(), 4112);
+        assert_eq!(&body.0[..16], &[7; 16]);
+        assert_eq!(&body.0[16..], &[8; 4096]);
     }
 }
