@@ -23,11 +23,7 @@ fn golden(name: &str, value: &impl serde::Serialize) {
 
 #[test]
 fn openapi_and_mcp_golden() {
-    let api = openapi();
-    for name in ["PreflightResult","GuaranteeLine"] {
-        eprintln!("new field {name} {}",api["components"]["schemas"][name]["properties"]["conditions"]);
-    }
-    golden("openapi.json", &api);
+    golden("openapi.json", &openapi());
     golden("mcp.json", &mcp_tools());
     golden("exit-codes.json", &rtk_api::outcomes::exit_code_table());
     assert_eq!(openapi(), openapi());
@@ -517,12 +513,6 @@ fn compact_per_operation_schema_digests() {
     let rows: std::collections::BTreeMap<_, _> = operations().iter().map(|spec| {
         (spec.id.as_str(), json!({"schema":spec.schema_id(),"request":digest(&spec.request_schema()),"response":digest(&spec.response_schema()),"outcomes":digest(&json!(spec.outcomes().iter().map(rtk_api::outcomes::family).collect::<Vec<_>>()))}))
     }).collect();
-    let previous: Value = serde_json::from_str(include_str!("golden/operation-digests.json")).unwrap();
-    for (id,row) in &rows {
-        if previous[*id] != *row {
-            eprintln!("changed schema {id} {row}");
-        }
-    }
     golden("operation-digests.json", &rows);
 }
 

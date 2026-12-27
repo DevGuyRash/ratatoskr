@@ -9508,6 +9508,16 @@
               "null"
             ]
           },
+          "conditions": {
+            "additionalProperties": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "default": {},
+            "type": "object"
+          },
           "evidence": {
             "type": "string"
           },
@@ -14919,6 +14929,19 @@
           },
           "ceremony_required": {
             "type": "boolean"
+          },
+          "conditions": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": "object"
+            },
+            "description": "In the proposed action's space, by guarantee and condition. Null means unobserved.",
+            "type": "object"
           },
           "destinations": {
             "items": {
@@ -52108,7 +52131,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.explain/6"
+                          "const": "cli.json.explain/7"
                         }
                       }
                     }
@@ -52133,7 +52156,7 @@
         },
         "summary": "Explain an authorized item and optionally render Mermaid locally.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.explain/6",
+        "x-rtk-json-capability": "cli.json.explain/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -62925,7 +62948,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/15"
+                          "const": "cli.json.preflight/16"
                         }
                       }
                     }
@@ -62950,11 +62973,12 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/15",
+        "x-rtk-json-capability": "cli.json.preflight/16",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
           "capability-withdrawn",
+          "cas-conflict",
           "failed",
           "malformed",
           "not-admitted",
@@ -71109,7 +71133,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.security.answer/3"
+                          "const": "cli.json.security.answer/4"
                         }
                       }
                     }
@@ -71134,7 +71158,7 @@
         },
         "summary": "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.security.answer/3",
+        "x-rtk-json-capability": "cli.json.security.answer/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

@@ -14396,7 +14396,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.explain/6:request",
+      "$id": "urn:ratatoskr:cli.json.explain/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read-only explanation of any of the seventeen PRD target kinds.",
@@ -14804,7 +14804,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.security.answer/3:request",
+      "$id": "urn:ratatoskr:cli.json.security.answer/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "One question of the §20 table. The answer is `rtk_labels::SecurityAnswer`.",
       "oneOf": [
@@ -18166,7 +18166,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/15:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/16:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",

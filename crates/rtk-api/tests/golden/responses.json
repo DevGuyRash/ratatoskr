@@ -7749,7 +7749,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.explain/6"
+    "schema": "cli.json.explain/7"
   },
   "gateway.start": {
     "operation": "gateway.start",
@@ -9158,7 +9158,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/15"
+    "schema": "cli.json.preflight/16"
   },
   "progress.send": {
     "operation": "progress.send",
@@ -11128,7 +11128,7 @@
   },
   "security.answer": {
     "operation": "security.answer",
-    "schema": "cli.json.security.answer/3",
+    "schema": "cli.json.security.answer/4",
     "reply": {
       "status": "completed",
       "result": {
