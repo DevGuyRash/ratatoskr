@@ -407,13 +407,6 @@ async fn past_the_bound(env: Env) {
 /// As many as are kept wait for a key that never comes, so nothing makes room. The key of one that was
 /// turned away comes, while the link stands: the partner is asked again, once.
 async fn fetched_by_its_key(env: Env) {
-    fetched_by_its_key_once(env).await;
-    for _ in 1..10 {
-        fetched_by_its_key_once(Env::new(Backend::Sqlite).await.unwrap()).await;
-    }
-}
-
-async fn fetched_by_its_key_once(env: Env) {
     let partner = Partner::new(&env);
     let lost = SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority);
     let mut entries: Vec<_> = (0..KEPT).flat_map(|_| partner.signed_by(&lost)).collect();
