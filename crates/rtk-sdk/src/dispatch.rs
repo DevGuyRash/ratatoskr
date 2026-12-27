@@ -310,8 +310,9 @@ pub(crate) fn enqueue(
     let mentioned = !history_only && mention_flag(ctx, record, sender, validated)?;
     let replied_to = match body.reply_to {
         Some(target) if target.space == record.space && !history_only => {
-            let mine = receive::message(ctx.tx, target.space, target.seq)?
-                .is_some_and(|held| held.reference() == target && held.sender == me);
+            let mine = receive::message(ctx.tx, target.space, target.seq)?.is_some_and(|held| {
+                held.reference() == target && held.sender == me && held.has_content()
+            });
             if mine && sender != me {
                 let key = seq_key(target.space, target.seq);
                 ctx.tx.put(kind::ANSWERED, &key, &message)?;

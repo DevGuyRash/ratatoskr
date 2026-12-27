@@ -362,6 +362,19 @@ where
                 !alice.endpoint.replied_to(source).await.unwrap(),
                 "a later reply cannot restore a notification on an erased target"
             );
+            assert_eq!(
+                alice.endpoint.erasure(source).await.unwrap(),
+                Erasure::Erased
+            );
+            assert!(
+                !alice
+                    .endpoint
+                    .inbox_entry(reply)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .replied_to
+            );
         }
         a.close().await;
         b.close().await;
