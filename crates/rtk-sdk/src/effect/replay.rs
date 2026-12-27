@@ -139,6 +139,42 @@ pub(super) fn reserve(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
     Ok(())
 }
 
+/// PB1 cannot have sent. Under the effect lock a fresh journal replay
+/// covering this claim can distinguish an unpublished reservation from
+/// a lost acknowledgment. Only the former can yield to the previous input.
+pub(super) fn reopen_reservation(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    let Some(mut log) = read_log(ctx,&log_key(space,request))? else { return Ok(()); };
+    let Some(pending) = log.record.as_ref().map(|r| &r.statement) else { return Ok(()); };
+    if log.record_acked || log.extension.is_none() || log.evidence_gap
+        || log.outcome.is_some() || log.call_started.is_some()
+        || pending.executor != ctx.inner.device || pending.effect_class != EffectClass::E2
+        || !covered(ctx,&log)? || crate::evidence::holds(ctx,space,pending.attempt_id)?
+        || crate::rejoin::resync_held(ctx.tx,space)? || !holds_reconcile(ctx,space)? {
+        return Ok(());
+    }
+    let records: Vec<Signed<AttemptRecord>> = ctx.tx.scan(crate::evidence::ATTEMPT,log.effect.as_bytes())?
+        .into_iter().map(|(_,record)| record).collect();
+    let Some(prior) = latest_of(ctx,space,request,&records)? else { return Ok(()); };
+    let a = &prior.statement;
+    if a.request_id != request || a.effect_id != log.effect || a.effect_class != EffectClass::E2
+        || a.args_commitment != pending.args_commitment
+        || !crate::evidence::holds(ctx,space,a.attempt_id)?
+        || !ctx.tx.exists(INPUT,&target_key(space,a.executor,a.attempt_id))? {
+        return Ok(());
+    }
+    verify_stored_attempt(ctx,prior)?;
+    let id = pending.attempt_id;
+    ctx.tx.put(CLOSED,&target_key(space,pending.executor,id),&())?;
+    log.attempts.retain(|attempt| *attempt != id);
+    log.disclosure = None;
+    log.approvals.clear();
+    inherit_attempt_history(ctx,&mut log,&records)?;
+    let contract = log.extension.take();
+    journaled_elsewhere(ctx,&mut log,prior.clone())?;
+    log.extension = contract;
+    persist_log(ctx,&mut log)
+}
+
 impl EffectRunner {
     pub(super) async fn saved_input(&self, log: &AttemptLog) -> Result<Option<Replay>> {
         let Some(record) = &log.record else {

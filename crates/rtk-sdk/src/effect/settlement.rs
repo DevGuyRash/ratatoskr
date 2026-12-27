@@ -484,11 +484,18 @@ impl EffectRunner {
         {
             return Ok(None);
         }
+        let Ok(guard) = self.effect_lock(space, request).try_lock_owned() else {
+            return Ok(None);
+        };
         let whole = client.evidence_is_whole(space, request).await;
         let marked = self.marked(space, request).await?;
         if !whole && !marked {
             return Ok(None);
         }
+        if !marked {
+            self.endpoint.run(move |ctx| replay::reopen_reservation(ctx,space,request)).await?;
+        }
+        drop(guard);
         let Some(attempt) = self.latest_attempt(space, request).await? else {
             return Ok(None);
         };
