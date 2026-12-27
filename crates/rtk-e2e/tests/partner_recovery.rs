@@ -37,13 +37,26 @@ fn total(heads: &[rtk_kt::WitnessedJournalHead]) -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_attempt_is_marked_and_cannot_repeat() {
-    Box::pin(journey(false)).await;
+    Box::pin(journey(Return::Crash)).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn object_journal_replication_reads_pages() {
-    Box::pin(journey(true)).await;
+    Box::pin(journey(Return::Publish)).await;
 }
-async fn journey(publish: bool) {
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incomplete_log_can_run_on_and_restart() {
+    Box::pin(journey(Return::Incomplete)).await;
+}
+
+enum Return {
+    Crash,
+    Incomplete,
+    Publish,
+}
+
+async fn journey(case: Return) {
+    let publish = matches!(case, Return::Publish);
     let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
         .await
         .unwrap();
@@ -263,25 +276,67 @@ async fn journey(publish: bool) {
             .await
             .unwrap();
     if !publish {
-        // Stop in the actual claim/unlink interval, before clients or new
-        // witness publications can change the recovered state.
-        let cut = tokio::process::Command::new(&standalone)
-            .env("RTK_FAILPOINTS", "mirror.claimed=error")
+        if matches!(case, Return::Crash) {
+            for step in ["marked", "reported"] {
+                let cut = tokio::process::Command::new(&standalone)
+                    .env("RTK_FAILPOINTS", format!("mirror.{step}=error"))
+                    .args(["--restore", "--parent-stdin"])
+                    .arg(&path)
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(
+                    !cut.status.success()
+                        && String::from_utf8_lossy(&cut.stderr)
+                            .contains("interrupted partner restore"),
+                    "{step}: {cut:?}"
+                );
+                assert!(pending.exists());
+            }
+        }
+        let before = std::fs::read(&configuration.retained_heads).unwrap();
+        let crash = matches!(case, Return::Crash);
+        let mut child = tokio::process::Command::new(&standalone)
+            .env(
+                "RTK_FAILPOINTS",
+                if crash {
+                    "mirror.claimed=sleep(120000)"
+                } else {
+                    "broker.initial_kt_recovery=error"
+                },
+            )
             .args(["--restore", "--parent-stdin"])
             .arg(&path)
-            .output()
-            .await
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
             .unwrap();
-        assert!(
-            !cut.status.success()
-                && String::from_utf8_lossy(&cut.stderr).contains("interrupted partner restore"),
-            "{cut:?}"
-        );
-        assert!(pending.exists());
-        assert_eq!(
-            rtk_broker::place::standing(&directory).unwrap(),
-            rtk_broker::place::Standing::Here
-        );
+        // Reproduce the old claim/unlink cut only once publication actually advanced.
+        tokio::time::timeout(Duration::from_secs(90), async {
+            while rtk_broker::place::standing(&directory).unwrap()
+                != rtk_broker::place::Standing::Here
+                || std::fs::read(&configuration.retained_heads).unwrap() == before
+            {
+                assert!(child.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if crash {
+            child.kill().await.unwrap();
+        } else {
+            drop(child.stdin.take());
+            let output = child.wait_with_output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                report.contains("mode Serving") && report.contains("key-transparency incomplete"),
+                "{report}"
+            );
+        }
+        assert!(!pending.exists());
     }
     let launched = rtk_broker::launch(&config, publish).await.unwrap();
     assert_eq!(launched.report.mode, rtk_broker::ServingMode::Serving);

@@ -373,12 +373,15 @@ where
             .try_exists()
             .map_err(|e| BrokerError::Config(e.to_string()))?;
         if partner_return {
-            let recovered = crate::mirror::read_heads(&pending)?;
-            let old = self
-                .witnessed
-                .as_ref()
-                .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
-            recovered.check_extension(Some(old), self.clock.now())?;
+            let recovered = crate::mirror::read_heads(&pending).map_err(|_| {
+                BrokerError::Config("cannot read partner-recovery.rce. Restore the intact recovery note or repeat the return on a fresh backup copy".into())
+            })?;
+            let old = self.witnessed.as_ref().ok_or_else(|| {
+                BrokerError::Config("restore the independent witnessed heads before continuing the partner return".into())
+            })?;
+            recovered.check_extension(Some(old), self.clock.now()).map_err(|_| {
+                BrokerError::Config("partner-recovery.rce conflicts with retained heads. Preserve both and retry from a fresh backup copy with journals covering both checkpoints".into())
+            })?;
             self.witnessed = Some(recovered);
         }
         let mut report = journals
@@ -391,6 +394,7 @@ where
             )
             .await?;
         if partner_return {
+            crate::mirror::boundary("marked")?;
             let mut list = String::new();
             for (space, gap) in &report.evidence_gaps {
                 list.push_str(&format!(
@@ -402,6 +406,17 @@ where
                 &self.state_dir.join(crate::mirror::GAP_REPORT),
                 list.as_bytes(),
             )?;
+            if report.mode == ServingMode::Serving {
+                // Replay has advanced the primary's applied heads and committed all gap
+                // marks. Retire the import before any publisher or client can advance
+                // the journals. Neither a place claim nor KT catch-up owns this state.
+                crate::mirror::boundary("reported")?;
+                std::fs::remove_file(&pending)
+                    .and_then(|()| rtk_crypto::private_fs::sync_directory(&self.state_dir))
+                    .map_err(|e| BrokerError::Config(format!(
+                        "cannot retire partner-recovery.rce: {e}. Repair the state directory and retry ordinary startup"
+                    )))?;
+            }
         }
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
@@ -607,7 +622,8 @@ where
             }
         };
         crate::tenure::watch(&shared, &sessions, self.restored, begun);
-        report.kt_complete = crate::kt::recover(&shared).await;
+        report.kt_complete = rtk_env::failpoint!("broker.initial_kt_recovery").is_ok()
+            && crate::kt::recover(&shared).await;
         crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;
         shared.tracker.spawn(crate::device_sessions::run(
