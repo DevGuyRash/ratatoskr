@@ -197,11 +197,58 @@ pub fn trigger_deadline(
 /// A change is effective at its sequencing time, even if the first read or
 /// physical sweep happens much later. Replaying a publication is idempotent.
 #[derive(Default, Serialize, Deserialize)]
-pub struct AttachmentFloors(std::collections::BTreeMap<Timestamp, DurationMs>);
+pub struct AttachmentFloors(
+    std::collections::BTreeMap<Timestamp, (DurationMs, Option<DurationMs>)>,
+);
 
 impl AttachmentFloors {
     pub fn record(&mut self, at: Timestamp, floor: DurationMs) {
-        self.0.insert(at, floor);
+        self.0.insert(at, (floor, None));
+    }
+
+    /// The published space envelope, including any change to the absolute ceiling.
+    pub fn publish(&mut self, at: Timestamp, policy: RetentionClass) {
+        self.0.insert(at, (policy.floor(), policy.ceiling()));
+    }
+
+    /// An ordinary file can acquire a deadline after acceptance. Apply every
+    /// intervening hold until that deadline or the message ceiling actually
+    /// ends the use. A later publication cannot revive it.
+    pub fn ordinary_lifetime(
+        &self,
+        sent: Timestamp,
+        class: RetentionClass,
+        deadline: Option<Timestamp>,
+    ) -> (Timestamp, Timestamp) {
+        let mut floor = sent.saturating_add(class.floor());
+        let mut ceiling = class
+            .ceiling()
+            .map_or(Timestamp::from_millis(u64::MAX), |c| sent.saturating_add(c));
+        let mut end = deadline.unwrap_or(ceiling).max(floor).min(ceiling);
+        let initial = self.0.range(..sent).next_back();
+        for (&at, &(minimum, limit)) in initial.into_iter().chain(self.0.range(sent..)) {
+            if at >= end && at > sent {
+                break;
+            }
+            let minimum = minimum.max(class.floor());
+            // A hold raises the ceiling with it (§8.3). An already elapsed
+            // ceiling was handled above, before the new hold took effect.
+            let limit = limit.into_iter().chain(class.ceiling()).min();
+            ceiling = limit.map_or(Timestamp::from_millis(u64::MAX), |c| {
+                sent.saturating_add(c.max(minimum))
+            });
+            floor = sent.saturating_add(minimum);
+            end = deadline.unwrap_or(ceiling).max(floor).min(ceiling).max(at);
+        }
+        (end, floor.min(end))
+    }
+
+    /// Space minimum at upload, before any accepted use is known.
+    pub fn upload_floor(&self, uploaded: Timestamp) -> Timestamp {
+        self.0
+            .range(..=uploaded)
+            .next_back()
+            .map_or(uploaded, |(_, (floor, _))| uploaded.saturating_add(*floor))
     }
 
     /// Return the effective end and the earliest permitted explicit deletion.
@@ -213,7 +260,7 @@ impl AttachmentFloors {
     ) -> (Timestamp, Timestamp) {
         let mut floor = sent.saturating_add(minimum);
         let mut end = original.max(floor);
-        for (&at, &raised) in self.0.range(sent..) {
+        for (&at, &(raised, _)) in self.0.range(sent..) {
             if at >= end {
                 break;
             }

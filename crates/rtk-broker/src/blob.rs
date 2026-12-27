@@ -100,6 +100,22 @@ pub struct BlobExpire {
     pub until: Timestamp,
 }
 
+/// One accepted use of an ordinary upload (§8.3). No message identifier,
+/// order, list of siblings or timed-file deadline crosses this interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobUse {
+    pub space: SpaceId,
+    pub blob: BlobName,
+    pub sent: Timestamp,
+    pub class: rtk_types::RetentionClass,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Uses {
+    uploaded: Timestamp,
+    accepted: Vec<(Timestamp, rtk_types::RetentionClass)>,
+}
+
 macro_rules! frame_body {
     ($ty:ty, $op:expr) => {
         impl FrameBody for $ty {
@@ -114,6 +130,7 @@ frame_body!(BlobSeal, ops::BLOB_SEAL);
 frame_body!(BlobGet, ops::BLOB_GET);
 frame_body!(BlobChunk, ops::BLOB_CHUNK);
 frame_body!(BlobDelete, ops::BLOB_DELETE);
+frame_body!(BlobUse, ops::BLOB_USE);
 frame_body!(BlobExpire, ops::BLOB_EXPIRE);
 
 /// Chunk files under a directory.
@@ -122,6 +139,7 @@ pub(crate) struct BlobStore {
     deadlines: Mutex<HashMap<SpaceId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
+const USES: &str = "uses";
 const OWNER: &str = "owner";
 const SEALED: &str = "sealed";
 const UNTIL: &str = "until";
@@ -277,15 +295,24 @@ impl BlobStore {
         &self,
         device: DeviceId,
         put: &BlobPut,
+        now: Timestamp,
         max_chunks: u32,
     ) -> BrokerResult<()> {
         if put.index >= max_chunks {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
+        let _guard = self.deadlines(put.space).lock_owned().await;
         let dir = self.path(put.space, &put.blob);
         tokio::fs::create_dir_all(&dir).await.map_err(io)?;
         match self.owner(put.space, &put.blob).await? {
-            None => write_atomic(&dir.join(OWNER), device.as_bytes()).await?,
+            None => {
+                let uses = Uses {
+                    uploaded: now,
+                    accepted: Vec::new(),
+                };
+                write_atomic(&dir.join(USES), &encode(&uses)?).await?;
+                write_atomic(&dir.join(OWNER), device.as_bytes()).await?;
+            }
             Some(owner) if owner == device => {}
             Some(_) => return Err(BrokerError::refused(Outcome::PolicyDenied)),
         }
@@ -307,6 +334,7 @@ impl BlobStore {
         seal: &BlobSeal,
         max_chunks: u32,
     ) -> BrokerResult<()> {
+        let _guard = self.deadlines(seal.space).lock_owned().await;
         if self.owner(seal.space, &seal.blob).await? != Some(device) {
             return Err(BrokerError::not_found());
         }
@@ -354,6 +382,14 @@ impl BlobStore {
             {
                 return Err(BrokerError::not_found());
             }
+            // A later timed send cannot replace an ordinary use's protections.
+            if !Self::uses(&self.path(message.space, blob))
+                .await?
+                .accepted
+                .is_empty()
+            {
+                return Err(BrokerError::refused(Outcome::CasConflict));
+            }
             let until = deadline(&self.path(message.space, blob))
                 .await?
                 .ok_or_else(BrokerError::not_found)?;
@@ -379,17 +415,69 @@ impl BlobStore {
         Ok(())
     }
 
+    async fn uses(dir: &Path) -> BrokerResult<Uses> {
+        read_optional(&dir.join(USES))
+            .await?
+            .as_deref()
+            .map(decode)
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Acknowledge only after replacing the durable record. A delayed retry
+    /// cannot displace a later use of the same class.
+    pub(crate) async fn note_use(
+        &self,
+        primary: &impl PrimaryStore,
+        device: DeviceId,
+        notice: BlobUse,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let BlobUse {
+            space,
+            blob,
+            sent,
+            class,
+        } = notice;
+        let _guard = self.deadlines(space).lock_owned().await;
+        if self.owner(space, &blob).await? != Some(device)
+            || self.sealed(space, &blob).await?.is_none()
+        {
+            return Err(BrokerError::not_found());
+        }
+        let dir = self.path(space, &blob);
+        if primary
+            .read_register(space, binding_key(&blob))
+            .await?
+            .is_some()
+        {
+            return Err(BrokerError::refused(Outcome::CasConflict));
+        }
+        let mut uses = Self::uses(&dir).await?;
+        if sent < uses.uploaded || sent > now || class.attachment_deadline().is_some() {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        if let Some((last, _)) = uses.accepted.iter_mut().find(|(_, old)| *old == class) {
+            if *last >= sent {
+                return Ok(());
+            }
+            *last = sent;
+        } else {
+            uses.accepted.push((sent, class));
+        }
+        write_atomic(&dir.join(USES), &encode(&uses)?).await
+    }
+
+    /// Effective read/sweep end and earliest permitted explicit deletion.
     async fn lifetime(
         &self,
         primary: &impl PrimaryStore,
         space: SpaceId,
         blob: &BlobName,
-        original: Timestamp,
-    ) -> BrokerResult<(Timestamp, Timestamp)> {
-        let Some(bytes) = primary.read_register(space, binding_key(blob)).await? else {
-            return Ok((original, Timestamp::UNIX_EPOCH));
-        };
-        let binding: Binding = decode(&bytes)?;
+    ) -> BrokerResult<(Option<Timestamp>, Timestamp)> {
+        let dir = self.path(space, blob);
+        let original = deadline(&dir).await?;
+        let uses = Self::uses(&dir).await?;
         let changes: AttachmentFloors = primary
             .read_register(space, floors_key())
             .await?
@@ -397,7 +485,33 @@ impl BlobStore {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        Ok(changes.lifetime(binding.sent, original, binding.minimum))
+        if let Some(until) = original
+            && let Some(bytes) = primary.read_register(space, binding_key(blob)).await?
+        {
+            let binding: Binding = decode(&bytes)?;
+            let (end, floor) = changes.lifetime(binding.sent, until, binding.minimum);
+            return Ok((Some(end), floor));
+        }
+        if uses.accepted.is_empty() {
+            // An unbound timed upload already has its own end. Later holds
+            // apply to it only once it appears in a sequenced message.
+            let floor = if original.is_some() {
+                changes.upload_floor(uses.uploaded)
+            } else {
+                changes
+                    .ordinary_lifetime(uses.uploaded, Default::default(), None)
+                    .1
+            };
+            return Ok((original.map(|at| at.max(floor)), floor));
+        }
+        let mut end = Timestamp::UNIX_EPOCH;
+        let mut floor = Timestamp::UNIX_EPOCH;
+        for (sent, class) in uses.accepted {
+            let (until, earliest) = changes.ordinary_lifetime(sent, class, original);
+            end = end.max(until);
+            floor = floor.max(earliest);
+        }
+        Ok((Some(end), floor))
     }
 
     async fn ended(
@@ -407,10 +521,11 @@ impl BlobStore {
         blob: &BlobName,
         now: Timestamp,
     ) -> BrokerResult<bool> {
-        let Some(until) = deadline(&self.path(space, blob)).await? else {
-            return Ok(false);
-        };
-        Ok(until <= now && self.lifetime(primary, space, blob, until).await?.0 <= now)
+        Ok(self
+            .lifetime(primary, space, blob)
+            .await?
+            .0
+            .is_some_and(|end| end <= now))
     }
 
     /// Chunk `index` of a sealed blob that has not ended, with the blob's chunk count.
@@ -438,15 +553,6 @@ impl BlobStore {
             chunks,
             chunk,
         })
-    }
-
-    /// The device that owns a blob, if it exists.
-    pub(crate) async fn owner_of(
-        &self,
-        space: SpaceId,
-        blob: &BlobName,
-    ) -> BrokerResult<Option<DeviceId>> {
-        self.owner(space, blob).await
     }
 
     /// Note when the blob of `device` ends.
@@ -477,6 +583,9 @@ impl BlobStore {
             .is_some()
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if expire.until < self.lifetime(primary, expire.space, &expire.blob).await?.1 {
+            return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
         }
         write_atomic(&blob.join(UNTIL), &until).await
     }
@@ -524,12 +633,19 @@ impl BlobStore {
         primary: &impl PrimaryStore,
         space: SpaceId,
         blob: &BlobName,
+        device: DeviceId,
+        burn: bool,
         now: Timestamp,
     ) -> BrokerResult<()> {
         let _guard = self.deadlines(space).lock_owned().await;
-        if let Some(until) = deadline(&self.path(space, blob)).await?
-            && self.lifetime(primary, space, blob, until).await?.1 > now
-        {
+        let owner = self
+            .owner(space, blob)
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        if owner != device && !burn {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if self.lifetime(primary, space, blob).await?.1 > now {
             return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
         }
         match tokio::fs::remove_dir_all(self.path(space, blob)).await {

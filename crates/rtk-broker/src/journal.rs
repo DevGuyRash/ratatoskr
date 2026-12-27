@@ -1737,7 +1737,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                     .transpose()
                     .map_err(store_invalid)?
                     .unwrap_or_default();
-                changes.record(at, retention.floor());
+                changes.publish(at, retention);
                 tx.put_sequenced(StateTable::Registers, key, store_encode(&changes)?)
                     .await?;
             }
