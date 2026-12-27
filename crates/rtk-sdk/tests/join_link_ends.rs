@@ -371,6 +371,47 @@ async fn a_use_that_was_taken_is_asked_for_however_long_ago() {
     shutdown(world).await;
 }
 
+/// The server took the use, its yes was lost, and long after the link's end the server has no record
+/// of the link. Nobody can tell what became of the use. The creator hears that, however often it
+/// asks, and nothing ends by it: once the record is back, as after a restore, the enrollment goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_use_the_server_has_no_record_of_stays_unknown() {
+    let _turn = turn().await;
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let mut world = connect_world(pki, alice).await;
+    let link = enrolling(&world).await.link;
+    let authority = world.pki.authority.clone();
+    failpoints::set(YES_LOST, Action::Error);
+    let taken = world.client.approved_enrollments(&authority).await.unwrap();
+    failpoints::remove(YES_LOST);
+    assert!(taken.is_empty(), "the broker's yes is lost");
+    clock.advance(rtk_links::tickets::SETTLED_FOR);
+    clock.advance(DurationMs::from_hours(1));
+    let store = rusqlite::Connection::open(world._dir.path().join("primary.db")).unwrap();
+    let record = rtk_links::serving::row_key(link).0;
+    let kept = "CREATE TEMP TABLE kept AS SELECT * FROM registers WHERE key=?1";
+    store.execute(kept, [&record]).unwrap();
+    let lost = store.execute("DELETE FROM registers WHERE key=?1", [&record]);
+    assert_eq!(lost.unwrap(), 1);
+    for _ in 0..3 {
+        clock.advance(DurationMs::from_hours(1));
+        restart(&mut world).await;
+        let taken = world.client.approved_enrollments(&authority).await.unwrap();
+        assert!(taken.is_empty());
+        let alice = &world.alice.endpoint;
+        let why = alice.enrollment_link_problem(link).await.unwrap();
+        assert_eq!(why, Some(Outcome::OutcomeUnknown { reason: None }));
+    }
+    let back = store.execute("INSERT INTO registers SELECT * FROM kept", []);
+    assert_eq!(back.unwrap(), 1);
+    clock.advance(DurationMs::from_mins(1));
+    let taken = world.client.approved_enrollments(&authority).await.unwrap();
+    assert_eq!(taken.len(), 1, "the broker took the use");
+    shutdown(world).await;
+}
+
 /// The creator said no and its program stopped before the server heard it. The server hears it after
 /// the reservation was over too, so that the device stays out for as long as the link stands. So it
 /// does when the no comes while the server is told that the reservation ran out.
