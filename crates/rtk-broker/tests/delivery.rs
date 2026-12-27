@@ -5192,3 +5192,108 @@ async fn restored_upload(env: Env) {
     wait_for_sweep(&path).await;
     broker.stop().await;
 }
+
+// §19: the local actor on the file server has no in-process repair
+// marker for an append left behind by the space's sequencer.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_repair_shared_journal_fences_delete_and_sweep() {
+    use std::io::Write;
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let pg = env.pg.as_ref().unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        lease_pool: Some((pg.pool(&pg.leases, 4), DurationMs::from_secs(60))),
+        ..Default::default()
+    };
+    let (primary, _, journal) = counting::start_pg(&env, start(), 16).await;
+    let owner = env.org.identity();
+    let uploader = env.org.identity();
+    let mut a = Client::connect(primary.addr, &env.ca, &owner).await;
+    let mut member = Client::connect(primary.addr, &env.ca, &uploader).await;
+    let (space, _) = space_with(&mut a, &mut [&mut member]).await;
+    member.close().await;
+    let mut stores = Stores::main(&env);
+    stores.state = "file-server".into();
+    let second = || env.start_with(&stores, [43; 32], start(), None);
+    let files = second().await;
+    let mut b = Client::connect(files.addr, &env.ca, &uploader).await;
+    let draft = upload_file(&mut b, space).await;
+    let timer = clock.now().saturating_add(DurationMs::from_secs(5));
+    let timed = upload_timed(&mut b, space, timer).await;
+    b.close().await;
+    files.stop().await;
+
+    let path = |hash: [u8; 32]| {
+        env.path(&stores.state)
+            .join("blobs")
+            .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+            .join(data_encoding::HEXLOWER.encode(&hash))
+    };
+    // Stall the file server's first sweep on a timer read. Only the
+    // sequencer sees the hold arrive, just before that timer expires.
+    let until = path(timed).join("until");
+    std::fs::remove_file(&until).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&until)
+            .status()
+            .unwrap()
+            .success()
+    );
+    clock.set(timer);
+    let files = second().await;
+    let mut writer = pipe_writer(until.clone()).await;
+    let mut b = Client::connect(files.addr, &env.ca, &uploader).await;
+    let get = |blob| BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    open_or_refusal::<BlobChunk>(&b.call(&get(draft)).await).unwrap();
+    clock.set(rtk_types::Timestamp::from_millis(timer.as_millis() - 1));
+    let scope = rtk_proto::Scope::Space(space);
+    let before = env.journal_head(Db::Authority, scope).await;
+    journal.interrupt_after_append(scope);
+    let reply = a
+        .call_frame(floor_frame(&owner, space, DurationMs::from_hours(1)))
+        .await;
+    assert!(open_or_refusal::<AuthorityAck>(&reply).is_err());
+    assert_eq!(
+        env.journal_head(Db::Authority, scope).await.position,
+        before.position + 1
+    );
+    clock.set(timer);
+    let delete = BlobDelete { space, blob: draft };
+    let answer = b.call(&delete).await;
+    std::fs::remove_file(&until).unwrap();
+    let bytes = timer.as_millis().to_be_bytes();
+    std::fs::write(until, bytes).unwrap();
+    writer.write_all(&bytes).unwrap();
+    drop(writer);
+    assert_eq!(refused(&answer), Outcome::JournalUnavailable);
+    b.close().await;
+    files.stop().await;
+    for hash in [timed, draft] {
+        assert!(path(hash).join("0").exists());
+    }
+    a.close().await;
+    primary.stop().await;
+    clock.advance(DurationMs::from_secs(61));
+    let files = second().await;
+    let mut b = Client::connect(files.addr, &env.ca, &uploader).await;
+    assert_eq!(
+        refused(&b.call(&delete).await),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    open_or_refusal::<BlobChunk>(&b.call(&get(timed)).await).unwrap();
+    b.close().await;
+    clock.advance(DurationMs::from_hours(1));
+    let mut b = Client::connect(files.addr, &env.ca, &uploader).await;
+    open_or_refusal::<Accepted>(&b.call(&delete).await).unwrap();
+    b.close().await;
+    files.stop().await;
+}
