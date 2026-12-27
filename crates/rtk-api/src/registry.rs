@@ -232,6 +232,7 @@ impl OperationSpec {
         use OperationId::*;
         match self.id {
             Join => result.push(F::TargetMismatch),
+            Confirm => result.push(F::UnsupportedForRecipient),
             ThreadCreate => result.push(F::BurnConflictsRetentionFloor),
             MessageRead | AttachmentRead | Inbox | InboxWatch | MessageSearch | LocatorResolve
             | LinkOpen | LinkRedeem | NoticeList | MessageLineage | MentionResults => {

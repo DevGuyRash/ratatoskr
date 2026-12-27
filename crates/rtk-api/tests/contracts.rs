@@ -425,3 +425,12 @@ fn join_preserves_an_unlisted_ticket_origin_refusal() {
             .allows(&rtk_types::Outcome::TargetMismatch)
     );
 }
+
+#[test]
+fn confirm_reports_an_unsupported_secret_recipient() {
+    assert!(
+        rtk_api::OperationId::Confirm
+            .spec()
+            .allows(&rtk_types::Outcome::UnsupportedForRecipient)
+    );
+}

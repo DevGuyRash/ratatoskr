@@ -44926,6 +44926,7 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
+          "unsupported-for-recipient",
           "unsupported-requirement",
           "verification-stale"
         ],

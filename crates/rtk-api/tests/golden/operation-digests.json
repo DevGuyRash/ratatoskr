@@ -366,7 +366,7 @@
     "schema": "cli.json.config.set/1"
   },
   "confirm": {
-    "outcomes": "309ab223be4cc778092a5ec42272f1741fd93873f1ca41c45dc7c616957c8876",
+    "outcomes": "b2c508f491669edb42be88dcb65b5989bd835d502be9c9d3f5edeb039e203389",
     "request": "98e16a95a8b8478cfefa07048d1319f3d5cb522eb0d5733ba4cbb9e73b881fa4",
     "response": "da2cd17447aff06693c8cacb23214b6c84ec7332c60627071f8c53634f7a8331",
     "schema": "cli.json.confirm/4"
