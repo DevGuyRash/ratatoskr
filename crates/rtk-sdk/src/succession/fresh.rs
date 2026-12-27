@@ -457,6 +457,7 @@ impl Endpoint {
 
 // The participant's agreement is distinct from a quorum ballot. Keep the
 // old space as the owner of every message, retention decision and role.
+const RENEWAL: &str = "fresh-membership-decision";
 const JOIN_REVIEW: &str = "fresh-membership-review";
 const AGREED: &str = "fresh-membership-agreement";
 pub(crate) const ARCHIVE: &str = "fresh-membership-archive";
@@ -491,6 +492,12 @@ pub(super) fn live(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Active>> {
     tx.get(ACTIVE, space.as_bytes())
 }
 
+type Receipt = Signed<rtk_broker::succession::fresh::Receipt>;
+
+fn renewal(tx: &Tx<'_>, destination: SpaceId) -> Result<Option<Receipt>> {
+    tx.get(RENEWAL, destination.as_bytes())
+}
+
 fn prepared(ctx: &mut Ctx<'_>, destination: SpaceId) -> Result<Option<Plan>> {
     if let Some(active) = live(ctx.tx, destination)? {
         if !space::load(ctx.tx, active.plan.statement.space)?
@@ -504,7 +511,10 @@ fn prepared(ctx: &mut Ctx<'_>, destination: SpaceId) -> Result<Option<Plan>> {
     let Some(saved) = ctx.tx.get::<Archive>(ARCHIVE, destination.as_bytes())? else {
         return Ok(None);
     };
-    let plan = participant(ctx, &saved.certificate, None)?;
+    let plan = match renewal(ctx.tx, destination)? {
+        Some(receipt) => admission::decision(ctx, &receipt)?.0,
+        None => participant(ctx, &saved.certificate, None)?,
+    };
     if plan.destination != destination {
         return Err(Outcome::Fenced.into());
     }
@@ -641,6 +651,29 @@ fn verify_agreements(ctx: &mut Ctx<'_>, plan: &Plan, agreements: &[Agreement]) -
     Ok(())
 }
 
+fn request_agreement(
+    ctx: &mut Ctx<'_>,
+    certificate: &Certificate,
+    plan: Plan,
+    retired: bool,
+) -> Result<(Plan, std::result::Result<Agreement, ProposalId>)> {
+    if let Some(prior) = current_agreement(ctx, &plan)? {
+        return Ok((plan, Ok(prior)));
+    }
+    if retired {
+        ballot_ready(ctx, &certificate.offer.statement)?;
+    } else {
+        fresh(ctx, &certificate.offer.statement)?;
+    }
+    let (id, _) = ceremony::require_once(
+        ctx,
+        TypedDecision::FreshMembership(plan.clone()),
+        INSPECTION_LIFETIME,
+    )?;
+    ctx.tx.put(JOIN_REVIEW, id.as_bytes(), certificate)?;
+    Ok((plan, Err(id)))
+}
+
 impl Endpoint {
     /// Every person confirms separately, including every voter.
     pub async fn agree_fresh(
@@ -649,17 +682,22 @@ impl Endpoint {
     ) -> Result<(Plan, std::result::Result<Agreement, ProposalId>)> {
         self.run(move |ctx| {
             let plan = participant(ctx, &certificate, None)?;
-            if let Some(prior) = current_agreement(ctx, &plan)? {
-                return Ok((plan, Ok(prior)));
-            }
-            fresh(ctx, &certificate.offer.statement)?;
-            let (id, _) = ceremony::require_once(
-                ctx,
-                TypedDecision::FreshMembership(plan.clone()),
-                INSPECTION_LIFETIME,
-            )?;
-            ctx.tx.put(JOIN_REVIEW, id.as_bytes(), &certificate)?;
-            Ok((plan, Err(id)))
+            request_agreement(ctx, &certificate, plan, false)
+        })
+        .await
+    }
+
+    /// After retirement the old holder cannot supply a new inspection.
+    /// Use the final decision for this device's previously agreed roster.
+    /// Only a new separated confirmation can extend an expired approval.
+    pub async fn renew_fresh(
+        &self,
+        receipt: Receipt,
+    ) -> Result<(Plan, std::result::Result<Agreement, ProposalId>)> {
+        self.run(move |ctx| {
+            let (plan, saved) = admission::decision(ctx, &receipt)?;
+            ctx.tx.put(RENEWAL, plan.destination.as_bytes(), &receipt)?;
+            request_agreement(ctx, &saved.certificate, plan, true)
         })
         .await
     }
@@ -670,14 +708,24 @@ impl Endpoint {
         confirmation: Signed<CeremonyConfirmation>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            let certificate: Certificate = ctx
-                .tx
-                .get(JOIN_REVIEW, id.as_bytes())?
-                .ok_or(Outcome::PolicyStaleSyncRequired)?;
-            let plan = participant(ctx, &certificate, None)?;
-            fresh(ctx, &certificate.offer.statement)?;
             let pending = ceremony::pending(ctx.tx, id)?.ok_or(Outcome::CeremonyRequired)?;
-            if ceremony::decision(&pending)? != TypedDecision::FreshMembership(plan.clone()) {
+            let TypedDecision::FreshMembership(wanted) = ceremony::decision(&pending)? else {
+                return Err(Outcome::HeaderMismatch.into());
+            };
+            let (plan, certificate) = if let Some(receipt) = renewal(ctx.tx, wanted.destination)? {
+                let (plan, saved) = admission::decision(ctx, &receipt)?;
+                ballot_ready(ctx, &saved.certificate.offer.statement)?;
+                (plan, saved.certificate)
+            } else {
+                let certificate: Certificate = ctx
+                    .tx
+                    .get(JOIN_REVIEW, id.as_bytes())?
+                    .ok_or(Outcome::PolicyStaleSyncRequired)?;
+                let plan = participant(ctx, &certificate, None)?;
+                fresh(ctx, &certificate.offer.statement)?;
+                (plan, certificate)
+            };
+            if plan != wanted {
                 return Err(Outcome::HeaderMismatch.into());
             }
             ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;

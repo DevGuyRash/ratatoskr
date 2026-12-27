@@ -308,14 +308,12 @@ async fn recover(
             )
         }
         SpaceRecoverRequest::Agree { certificate } => {
-            let certificate = parse(
-                &certificate,
-                "Give the quorum's certificate from the certify step.",
-            )?;
-            let (plan, decision) = endpoint
-                .agree_fresh(certificate)
-                .await
-                .map_err(fresh_error)?;
+            let what = "Give the quorum certificate from certify or, to renew your own approval after retirement, the receipt from --open.";
+            let (plan, decision) = match parse(&certificate, what) {
+                Ok(vote) => endpoint.agree_fresh(vote).await,
+                Err(_) => endpoint.renew_fresh(parse(&certificate, what)?).await,
+            }
+            .map_err(fresh_error)?;
             let (proposal, handovers) = match decision {
                 Ok(agreement) => (None, handovers(vec![(runtime.principal(), agreement)])?),
                 Err(id) => (Some(id), vec![]),
@@ -536,7 +534,7 @@ async fn recover(
             let offer=endpoint.consent_fresh(letter).await.map_err(|e|match e.outcome(){
                 Outcome::NotAdmitted=>Error::refused(e.outcome(),"Assemble this appointment on the device that agreed. Ask the organizer for a current invitation addressed to you."),
                 Outcome::DeclinedByRecipientPolicy=>Error::refused(e.outcome(),"Your current consent rules decline this invitation. No join consent was issued."),
-                Outcome::CeremonyRequired=>Error::refused(e.outcome(),"Your approval has expired. Ask the appointed server for a fresh inspection of this same plan. Repeat agree with the renewed certificate on this device, then repeat consent. The other members need not agree again."),
+                Outcome::CeremonyRequired=>Error::refused(e.outcome(),"Your approval has expired. Repeat agree on this device and confirm separately. Use a renewed certificate before retirement or the receipt from --open afterwards. Then repeat consent. The other members need not agree again."),
                 _=>fresh_error(e)
             })?;
             crate::api::completed(

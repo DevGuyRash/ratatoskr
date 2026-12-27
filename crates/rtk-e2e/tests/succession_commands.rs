@@ -1708,9 +1708,8 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
     let _returned = if delayed {
         organizer.restart_at(elapsed).await;
         let args = json!({"step":"admit","offer":answers[0].1});
-        let mut blocked = Value::Null;
         until("expired home check stops admission", async || {
-            blocked = recovery_step(organizer, args.clone()).await;
+            let blocked = recovery_step(organizer, args.clone()).await;
             assert_ne!(blocked["status"], "completed", "{blocked}");
             blocked["outcome"] == "policy-input-stale"
                 && blocked["reason"]
@@ -1722,21 +1721,21 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
     } else {
         None
     };
+    // Hold the agent's consent until well after its one-hour approval.
+    let late = delayed.then(|| answers.pop().unwrap());
     let mut welcomes = Vec::new();
     for (principal, answer) in answers {
-        let point = delayed.then_some(if principal == alice.principal {
-            "succession.admission_saved"
-        } else {
-            "succession.admission_applied"
-        });
+        let point = delayed.then_some("succession.admission_saved");
         let welcome = succession::admit_after_stop(organizer, principal, answer, point).await;
         welcomes.push((principal, welcome));
     }
     let dest = next.as_str().unwrap();
     // The replacement and all three participants advance together.
     // A subsequent daemon restart must not renew an expired deputy role.
-    let _serving = if delayed {
+    let _serving = if let Some((agent, prior)) = late {
+        assert_eq!(agent, bob.principal);
         drop(_new);
+        drop(_returned);
         let (next_server, _, _) = Process::broker_at(
             std::path::Path::new(config),
             &env.path("captures"),
@@ -1746,8 +1745,40 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         )
         .await;
         organizer.restart_at(succession::THREE_DAYS).await;
-        a.restart_at(succession::THREE_DAYS).await;
         b.restart_at(succession::THREE_DAYS).await;
+        let _home = succession::home_service(&env, organizer, succession::THREE_DAYS).await;
+        let renew = json!({"step":"agree","certificate":ready["receipt"]});
+        let asked = recovery_step(&b, renew.clone()).await;
+        assert_eq!(asked["result"]["space"], next, "{asked}");
+        assert!(asked["result"]["proposal"].is_string(), "{asked}");
+        assert_eq!(asked["result"]["handovers"], json!([]));
+        b.restart().await;
+        separated(&b, &kb, bob.device, &asked["result"]["proposal"]).await;
+        let renewed = recovery_step(&b, renew.clone()).await;
+        assert!(
+            renewed["result"]["handovers"][0]["text"].is_string(),
+            "{renewed}"
+        );
+        b.restart().await;
+        assert_eq!(renewed, recovery_step(&b, renew).await);
+        let list = recovery_step(organizer, invitations).await;
+        let remaining = list["result"]["handovers"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["to"], json!(agent));
+        let letter = json!({"step":"consent","invitation":remaining[0]["text"]});
+        let answer = recovery_step(&b, letter).await;
+        assert_eq!(answer["result"]["space"], next, "{answer}");
+        let answer = answer["result"]["handovers"][0]["text"].clone();
+        assert_ne!(answer, prior);
+        let welcome = succession::admit_after_stop(
+            organizer,
+            agent,
+            answer,
+            Some("succession.admission_applied"),
+        )
+        .await;
+        welcomes.push((agent, welcome));
+        a.restart_at(succession::THREE_DAYS).await;
         next_server
     } else {
         _new

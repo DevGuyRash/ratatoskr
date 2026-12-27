@@ -324,6 +324,12 @@ impl Endpoint {
             let destination = letter.space;
             let plan = prepared(ctx, destination)?.ok_or(Outcome::NotAdmitted)?;
             check_letter(ctx, &plan, letter)?;
+            if let Some(receipt) = super::renewal(ctx.tx, destination)?
+                && receipt.statement.opening.statement.binding
+                    != binding(&letter.policy, &letter.group, letter.main_thread)?
+            {
+                return Err(Outcome::HeaderMismatch.into());
+            }
             if let Some(prior) = ctx.tx.get::<Invitation>(ANSWERED, destination.as_bytes())?
                 && (prior.main_thread != letter.main_thread
                     || prior.policy != letter.policy
@@ -417,6 +423,44 @@ impl Endpoint {
 use super::{ACTIVE, Active, RETIRED, live};
 use rtk_broker::succession::fresh::Receipt;
 
+/// A member can check the final decision before receiving the Welcome.
+/// Renewal and activation must agree about who decided, and when.
+pub(super) fn decision(ctx: &mut Ctx<'_>, receipt: &Signed<Receipt>) -> Result<(Plan, Archive)> {
+    let dest = receipt.statement.destination;
+    let saved: Archive = ctx
+        .tx
+        .get(ARCHIVE, dest.as_bytes())?
+        .ok_or(Outcome::NotAdmitted)?;
+    let key = saved.certificate.offer.statement.proposal.successor;
+    let ready = receipt.verify(&key)?;
+    // The transfer already happened. Only quorum eligibility is historical.
+    // Today's membership, consent and effective rights still apply.
+    let plan = super::participant(ctx, &saved.certificate, Some(ready.at))?;
+    let source = plan.statement.space;
+    let device = agreed_device(ctx, dest, plan.organizer)?;
+    let issuer =
+        crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, plan.organizer, device)?;
+    let opening = ready.opening.verify(&issuer)?;
+    opening
+        .check_home(&ctx.inner.trust.broker, ready.at)
+        .map_err(super::refused)?;
+    if super::renewal(ctx.tx, dest)?.is_some_and(|prior| &prior != receipt)
+        || plan.destination != dest
+        || ready.generation != plan.statement.generation
+        || ready.at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+        || opening.source != source
+        || opening.device != device
+        || opening.agreement != super::agreement_id(&plan)?
+        || ctx.tx.exists(RETIRED, source.as_bytes())?
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    if agreed_device(ctx, dest, ctx.principal()?)? != ctx.inner.device {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok((plan, saved))
+}
+
 /// The previous source and destination are changed together in a single
 /// endpoint transaction, including the routing decision. A saved receipt
 /// is the retry result even if roles have expired in the meantime.
@@ -436,33 +480,12 @@ fn activate(
         }
         return Ok(dest);
     }
-    let saved: Archive = ctx
-        .tx
-        .get(ARCHIVE, dest.as_bytes())?
-        .ok_or(Outcome::NotAdmitted)?;
+    let (plan, saved) = decision(ctx, &receipt)?;
     let key = saved.certificate.offer.statement.proposal.successor;
-    let ready = receipt.verify(&key)?;
-    // The transfer already happened. Only quorum eligibility is historical.
-    // Today's membership, consent and effective rights still apply.
-    let plan = super::participant(ctx, &saved.certificate, Some(ready.at))?;
     let source = plan.statement.space;
-    let device = agreed_device(ctx, dest, plan.organizer)?;
-    let issuer =
-        crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, plan.organizer, device)?;
-    let opening = ready.opening.verify(&issuer)?;
-    opening
-        .check_home(&ctx.inner.trust.broker, ready.at)
-        .map_err(super::refused)?;
-    if plan.destination != dest
-        || ready.generation != plan.statement.generation
-        || ready.at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
-        || opening.source != source
-        || opening.device != device
-        || opening.agreement != super::agreement_id(&plan)?
-        || ctx.tx.exists(RETIRED, source.as_bytes())?
-    {
-        return Err(Outcome::Fenced.into());
-    }
+    let ready = &receipt.statement;
+    let opening = &ready.opening.statement;
+    let device = opening.device;
     let group = if let Some(w) = &welcome {
         let letter = &w.invitation.statement;
         if letter.space != dest
@@ -470,7 +493,6 @@ fn activate(
             || letter.invitee != ctx.principal()?
             || letter.inviter_device != device
             || letter.inviter != plan.organizer
-            || agreed_device(ctx, dest, letter.invitee)? != ctx.inner.device
             || binding(&letter.policy, &letter.group, letter.main_thread)? != opening.binding
         {
             return Err(Outcome::NotAdmitted.into());
