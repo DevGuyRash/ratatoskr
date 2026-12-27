@@ -440,10 +440,9 @@ impl Endpoint {
                 }
                 checkpoint.verify_log_signature(&trust.log_key)?;
                 rtk_kt::verify_lookup(&lookup, trust.vrf)?;
-                if let Some(known) = &old {
-                    rtk_kt::verify_consistency(known.head(), checkpoint.head(), &consistency)
-                        .map_err(|_| SdkError::Outcome(Outcome::PolicyInputStale))?;
-                }
+                // The first proof may already end at the lookup head. Verify the
+                // checkpoint against that head here and the stored head against
+                // it in monitor_transparency_with_prefixes below.
                 let extension = fetch_consistency(network, broker, checkpoint.head()).await?;
                 rtk_kt::verify_consistency(checkpoint.head(), &lookup.head, &extension)
                     .map_err(|_| SdkError::Outcome(Outcome::PolicyInputStale))?;
