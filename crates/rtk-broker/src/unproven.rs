@@ -8,12 +8,13 @@
 //! again when this broker starts, when an org's authority keys change, at whichever node of the
 //! deployment, when others are kept than were judged last, and when a link comes up.
 //!
-//! What is kept for a peer is bounded, and nothing kept gives way: that could drop a genuine one.
-//! Past the bound an entry is turned away, and from then on the link moves no checkpoint, so the
-//! peer, whose journal has it for good, sends it again with every new link. The link is reset to
-//! fetch it once other keys count or others are kept than when it was turned away: it may be proven or
-//! find room now. That is remembered with the link, and every new link has it sent again, also after a
-//! restart. The price of the bound is a longer replay.
+//! What nobody has proven yet is bounded for each peer, and nothing kept gives way: that could drop a
+//! genuine one. Past the bound an entry is turned away, and from then on the link moves no checkpoint,
+//! so the peer, whose journal has it for good, sends it again with every new link. The link is reset to
+//! fetch it once other keys count or others are kept than when it was turned away, and every
+//! [`LOOK_AGAIN`]. That is remembered with the link, and a new one, also after a restart, has it sent
+//! again anyway. The price of the bound is a longer replay. A proven entry is always kept: there are no
+//! more of them than real revocations.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -21,16 +22,16 @@ use std::time::Duration;
 
 use rtk_proto::{AuthorityEvent, BrokerId, DedupKey, PrincipalCredential, Scope, Signed};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::Outcome;
+use rtk_types::{DurationMs, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::authority::Foreign;
 use crate::context::Shared;
-use crate::error::{BrokerError, BrokerResult};
+use crate::error::BrokerResult;
 use crate::federation::{Federation, Route};
 use crate::wire::{decode, encode};
 
-/// The most revocations kept for one peer.
+/// The most unproven revocations kept for one peer.
 const KEPT: usize = 256;
 /// The most bytes they take together.
 const KEPT_BYTES: usize = 512 * 1024;
@@ -38,16 +39,32 @@ const KEPT_BYTES: usize = 512 * 1024;
 /// waits.
 const RETRY: Duration = Duration::from_secs(10);
 
+/// When to judge what is kept, and ask for what was turned away, though nothing seems to have changed.
+/// A missed change then costs minutes and not a restart, and a full store has its peer replay so seldom
+/// that the link stays useful.
+const LOOK_AGAIN: DurationMs = DurationMs::from_mins(5);
+
 /// The certificates of the authority keys that count here for the orgs a peer speaks for.
 type Keys = BTreeSet<Vec<u8>>;
 
-/// The keys that count and what is kept, as a digest. A judgement holds for as long as neither changes,
-/// whichever node changes it.
-pub(crate) type Standing = DedupKey;
+/// The keys that counted and what was kept at some time, as a digest. What was found then holds while
+/// neither changes, whichever node changes it, and no longer than [`LOOK_AGAIN`].
+#[derive(Clone, Copy)]
+pub(crate) struct Look {
+    seen: DedupKey,
+    at: Timestamp,
+}
 
-fn standing(keys: &Keys, kept: &[ForeignRevocation]) -> BrokerResult<Standing> {
-    let both = encode(&(keys, kept))?;
-    Ok(crate::wire::state_key("unproven-standing", &both))
+impl Look {
+    fn new(keys: &Keys, kept: &[Kept], at: Timestamp) -> BrokerResult<Self> {
+        let seen = crate::wire::state_key("unproven-look", &encode(&(keys, kept))?);
+        Ok(Self { seen, at })
+    }
+
+    fn holds(&self, now: &Self) -> bool {
+        let passed = now.at.checked_since(self.at);
+        self.seen == now.seen && passed.is_some_and(|passed| passed < LOOK_AGAIN)
+    }
 }
 
 /// A revocation as a peer sent it.
@@ -65,6 +82,14 @@ impl ForeignRevocation {
     }
 }
 
+/// One that waits here.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    entry: ForeignRevocation,
+    /// A node of this deployment has proven it, and the one with the person's lease has to apply it.
+    proven: bool,
+}
+
 fn key(peer: BrokerId) -> DedupKey {
     crate::wire::state_key("unproven-revocations", peer.as_bytes())
 }
@@ -76,14 +101,15 @@ pub(crate) async fn take<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
-    turned_away: &OnceLock<Standing>,
+    turned_away: &OnceLock<Look>,
     entry: ForeignRevocation,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    if settles(shared, federation, peer, &entry).await? {
+    let judged = crate::federation::judge(shared, federation, peer, &entry, false).await?;
+    if !judged.waits() {
         return Ok(());
     }
     // Again under the lock: keys that changed in between are seen here, and those that change from
@@ -91,51 +117,41 @@ where
     let _serial = federation.unproven.lock().await;
     // Read before the judgement, so that keys which change during it differ from these.
     let known = keys(shared, federation, peer).await?;
-    if settles(shared, federation, peer, &entry).await? {
+    let judged = crate::federation::judge(shared, federation, peer, &entry, false).await?;
+    if !judged.waits() {
         return Ok(());
     }
+    let proven = judged == Foreign::Elsewhere;
+    let claimed = entry.credential.statement.clone();
+    let mut added = false;
     let mut full = None;
     change(shared, peer, |kept| {
-        if kept.iter().any(|held| held.repeats(&entry)) {
+        if let Some(held) = kept.iter_mut().find(|held| held.entry.repeats(&entry)) {
+            let news = proven && !held.proven;
+            held.proven |= proven;
+            return Ok(news);
+        }
+        let unproven: Vec<_> = kept.iter().filter(|held| !held.proven).collect();
+        let bytes = encode(&unproven)?.len() + encode(&entry)?.len();
+        if !proven && (unproven.len() >= KEPT || bytes > KEPT_BYTES) {
+            full = Some(Look::new(&known, kept, shared.now())?);
             return Ok(false);
         }
-        let bytes = encode(kept)?.len() + encode(&entry)?.len();
-        if kept.len() >= KEPT || bytes > KEPT_BYTES {
-            full = Some(standing(&known, kept)?);
-            return Ok(false);
-        }
-        let claimed = &entry.credential.statement;
-        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, waiting = kept.len() + 1, "a peer's revocation is not in force: no authority key this server holds for the organization proves it, or another node has to apply it; kept until then");
-        kept.push(entry.clone());
+        kept.push(Kept { entry, proven });
+        added = true;
         Ok(true)
     })
     .await?;
-    if let Some(standing) = full
-        && turned_away.set(standing).is_ok()
-    {
-        let claimed = &entry.credential.statement;
-        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation is not in force: no authority key this server holds for the organization proves it, or another node has to apply it, and too many wait already; it is asked for again with every link and when that may have changed");
+    if added && proven {
+        tracing::info!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation is kept for the node of this deployment that has to apply it");
+    } else if let Some(look) = full {
+        if turned_away.set(look).is_ok() {
+            tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation is not in force: no authority key this server holds for the organization proves it, and too many wait already; it is asked for again with every link, when those keys change and every few minutes");
+        }
+    } else if added {
+        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation is not in force: no authority key this server holds for the organization proves it; kept until those keys change");
     }
     Ok(())
-}
-
-/// Whether `entry` needs no further judgement. One that only another node may apply does: that node
-/// finds it among those kept.
-async fn settles<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    federation: &Arc<Federation>,
-    peer: BrokerId,
-    entry: &ForeignRevocation,
-) -> BrokerResult<bool>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    match crate::federation::judge(shared, federation, peer, entry).await {
-        Ok(judged) => Ok(judged != Foreign::Unproven),
-        Err(BrokerError::Refused(Outcome::Fenced)) => Ok(false),
-        Err(error) => Err(error),
-    }
 }
 
 async fn keys<P, J>(
@@ -160,10 +176,7 @@ where
 }
 
 /// What is kept for `peer`.
-async fn waiting<P, J>(
-    shared: &Shared<P, J>,
-    peer: BrokerId,
-) -> BrokerResult<Vec<ForeignRevocation>>
+async fn waiting<P, J>(shared: &Shared<P, J>, peer: BrokerId) -> BrokerResult<Vec<Kept>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -181,7 +194,7 @@ where
 async fn change<P, J>(
     shared: &Shared<P, J>,
     peer: BrokerId,
-    edit: impl FnOnce(&mut Vec<ForeignRevocation>) -> BrokerResult<bool> + Send,
+    edit: impl FnOnce(&mut Vec<Kept>) -> BrokerResult<bool> + Send,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -209,61 +222,70 @@ where
 }
 
 /// Judge what is kept for `peer` again, and forget what is settled. An entry is applied before it is
-/// forgotten, and applying it twice changes nothing.
+/// forgotten, and applying it twice changes nothing. Whether nothing is left for another node to apply.
 async fn retry<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
-) -> BrokerResult<()>
+) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let _serial = federation.unproven.lock().await;
     let mut settled = Vec::new();
-    let mut failed = Ok(());
-    for entry in waiting(shared, peer).await? {
+    let mut elsewhere = Vec::new();
+    let mut failed = None;
+    for Kept { entry, proven } in waiting(shared, peer).await? {
         if shared.cancel.is_cancelled() {
             break;
         }
-        match crate::federation::judge(shared, federation, peer, &entry).await {
+        match crate::federation::judge(shared, federation, peer, &entry, proven).await {
             Ok(Foreign::Unproven) => {}
+            Ok(Foreign::Elsewhere) => elsewhere.push(entry),
             Ok(Foreign::Applied | Foreign::Ignored) => settled.push(entry),
-            // Another node holds the lease and judges it too. Those behind it wait for nobody. Tried
-            // again, because that node may stop first.
-            Err(error @ BrokerError::Refused(Outcome::Fenced)) => failed = Err(error),
             Err(error) => {
-                failed = Err(error);
+                failed = Some(error);
                 break;
             }
         }
     }
-    if settled.is_empty() {
-        return failed;
+    let among =
+        |some: &[ForeignRevocation], held: &Kept| some.iter().any(|one| one.repeats(&held.entry));
+    if !settled.is_empty() || !elsewhere.is_empty() {
+        change(shared, peer, |kept| {
+            let before = kept.len();
+            kept.retain(|held| !among(&settled, held));
+            let mut changed = kept.len() != before;
+            for held in kept.iter_mut() {
+                if !held.proven && among(&elsewhere, held) {
+                    held.proven = true;
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        })
+        .await?;
     }
-    let count = settled.len();
-    change(shared, peer, |kept| {
-        kept.retain(|held| !settled.contains(held));
-        Ok(true)
-    })
-    .await?;
-    tracing::info!(
-        ?peer,
-        settled = count,
-        "revocations of a peer that waited for an authority key are settled"
-    );
-    federation.fetch_turned_away(peer);
-    failed
+    if !settled.is_empty() {
+        tracing::info!(
+            ?peer,
+            settled = settled.len(),
+            "revocations of a peer that waited here are settled"
+        );
+        federation.fetch_turned_away(peer);
+    }
+    failed.map_or(Ok(elsewhere.is_empty()), Err)
 }
 
-/// Judge what is kept for `peer` unless that was done as things stand (`judged`), and have what was
-/// turned away sent again if they stand otherwise than then. Every node looks for itself, because any
-/// of them may take new keys or keep another entry, and only the one with the lease may apply it.
+/// Judge what is kept for `peer` unless the last look (`judged`) still holds, and have what was turned
+/// away sent again unless the look at that time does. Every node looks for itself, because any of them
+/// may take new keys or keep another entry, and only the one with the lease may apply it.
 async fn follow<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
-    judged: &mut Option<Standing>,
+    judged: &mut Option<Look>,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -275,27 +297,30 @@ where
         return Ok(());
     }
     // Both are read before the judgement, so that a change during it leads to another.
-    let present = standing(&keys(shared, federation, peer).await?, &kept)?;
-    let mut done = Ok(());
-    if *judged != Some(present) {
+    let keys = keys(shared, federation, peer).await?;
+    let now = Look::new(&keys, &kept, shared.now())?;
+    let mut done = Ok(true);
+    if !judged.is_some_and(|judged| judged.holds(&now)) {
         done = retry(shared, federation, peer).await;
-        *judged = done.is_ok().then_some(present);
+        // What another node has to apply is tried again soon, because that node may stop first.
+        *judged = matches!(done, Ok(true)).then_some(now);
     }
-    if turned_away.is_some_and(|before| before != present) {
+    if turned_away.is_some_and(|before| !before.holds(&now)) {
         federation.fetch_turned_away(peer);
     }
-    done
+    done?;
+    Ok(())
 }
 
 /// Judge what is kept at the start, whenever [`Federation::judge_unproven`] asks for it and when the
-/// keys that count or the entries kept are others than before.
+/// keys that count or the entries kept are others than before, and every [`LOOK_AGAIN`].
 pub(crate) async fn run<P, J>(shared: Arc<Shared<P, J>>, federation: Arc<Federation>)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    // How things stood when each peer's were last judged, all of them.
-    let mut judged: BTreeMap<BrokerId, Option<Standing>> = BTreeMap::new();
+    // The last look at each peer's, if that judged all of them.
+    let mut judged: BTreeMap<BrokerId, Option<Look>> = BTreeMap::new();
     loop {
         for peer in federation.pinned() {
             let judged = judged.entry(peer).or_default();

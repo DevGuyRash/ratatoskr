@@ -584,6 +584,67 @@ async fn what_is_kept_is_not_judged_over_and_over() {
     broker.stop().await;
 }
 
+/// The store holds as many unprovable revocations as it takes. A proven one comes only to the node that
+/// may not apply it, and finds its way all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proven_revocation_needs_no_room_among_the_unproven() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let (first, other, _) = nodes(&env, &partner, &second).await;
+    let known = partner.org.identity().credential;
+    let [device, person] = partner.device_and_person(&known, &known);
+    let mut entries: Vec<_> = (0..KEPT).flat_map(|_| partner.unproven()).collect();
+    let full = entries[0].principal;
+    entries.push(device);
+    let to_first = partner.replay(&first, &entries).await;
+    wait_revoked(&first, &entries[2 * KEPT]).await;
+
+    let mut fake = partner.replay_to(&second, &other, &[]).await;
+    fake.send(&person.message).await;
+    wait_in_force(&other, person.principal).await;
+    assert!(!in_force(&other, full).await, "nothing proves it");
+    assert!(other.running.peered(fake.id), "on the link it came over");
+    drop((to_first, fake));
+    first.stop().await;
+    other.stop().await;
+}
+
+/// Nothing changes for minutes. What is kept is judged again all the same, and what was turned away is
+/// asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waits_is_looked_at_again_without_a_change() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let settings = FederationSettings {
+        listen: partner.site.address(),
+        identity: partner.site.cert.identity(),
+        peers: vec![partner.pin.clone()],
+    };
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let options = Start {
+        clock: Some(clock.clone()),
+        ..partner.options(&env, partner.org.anchor.clone())
+    };
+    let (broker, _, authority) = counting::start_with(&env, options, Some(settings)).await;
+    let entries: Vec<_> = (0..=KEPT).flat_map(|_| partner.unproven()).collect();
+    let fake = partner.replay(&broker, &entries).await;
+    // Two times as long as it takes to see a change.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(broker.running.peered(fake.id), "nothing has changed");
+    let judged = (Scope::Principal(entries[0].principal), 1);
+    authority.take_reads();
+
+    clock.advance(rtk_types::DurationMs::from_mins(5));
+    wait_unpeered(&broker, fake.id).await;
+    assert!(authority.take_reads().contains(&judged));
+    drop(fake);
+    broker.stop().await;
+}
+
 /// Two nodes of one deployment each take an entry when there is room for one, and both have come as
 /// far as the transaction before either writes. One is kept. The other is asked for again, also when
 /// the key comes in at the node that did not turn it away.

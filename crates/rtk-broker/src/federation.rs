@@ -457,7 +457,7 @@ struct LinkReady {
     outgoing: std::sync::atomic::AtomicBool,
     /// One of the peer's revocations could neither be applied nor kept as things stood here. For the
     /// rest of this link no checkpoint moves, so the next one brings it again.
-    turned_away: OnceLock<crate::unproven::Standing>,
+    turned_away: OnceLock<crate::unproven::Look>,
 }
 
 impl LinkReady {
@@ -1268,7 +1268,7 @@ impl Federation {
     }
 
     /// How things stood when the link to `peer` turned revocations away, if it did.
-    pub(crate) fn turned_away(&self, peer: BrokerId) -> Option<crate::unproven::Standing> {
+    pub(crate) fn turned_away(&self, peer: BrokerId) -> Option<crate::unproven::Look> {
         // Also of a link that still takes the replay, which `link` leaves out.
         let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
         links.get(&peer)?.ready.turned_away.get().copied()
@@ -1932,12 +1932,13 @@ enum ForeignEvent {
 }
 
 /// Judge a peer's revocation: apply it and pass it on, or say why it takes no effect. An error is a
-/// passing one.
+/// passing one. `proven` is for [`crate::authority::apply_foreign`].
 pub(crate) async fn judge<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
     entry: &ForeignRevocation,
+    proven: bool,
 ) -> BrokerResult<Foreign>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1946,7 +1947,7 @@ where
     let claimed = &entry.credential.statement;
     // One that was kept outlasts a change of the peer's pinned orgs. The peer may get this org back,
     // and with it a checkpoint that lies behind the entry.
-    if !federation.speaks_for(peer, claimed.org) {
+    if !proven && !federation.speaks_for(peer, claimed.org) {
         return Ok(Foreign::Unproven);
     }
     if crate::identity::of_another_org(shared, claimed.principal_id, claimed.org).await? {
@@ -1974,6 +1975,7 @@ where
         &federation.sessions,
         &entry.credential,
         (*entry.event).clone(),
+        proven,
     )
     .await?;
     if judged == Foreign::Applied {
