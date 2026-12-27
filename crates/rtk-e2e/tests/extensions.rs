@@ -3309,6 +3309,14 @@ async fn interrupted_extension(
             reply = &mut call => panic!("the call was still open: {reply:?}"),
             () = async {
                 tokio::time::timeout(Duration::from_secs(30), k.fake.wait_for_performed(1)).await.unwrap();
+                // Fix the common point *after* the sealed attempt copies
+                // and before this invocation has received any result. All
+                // remaining work after this marker is on the other side of
+                // the cut. Do not guess what a withheld control did.
+                if let Some((signer, device)) = &last_writer {
+                    succession::send_after_growth(&people[0], signer, *device, &name, "call in progress").await;
+                    succession::receives(&k.e.daemon, "call in progress").await;
+                }
                 k.e.daemon.process.as_ref().unwrap().signal(nix::sys::signal::Signal::SIGKILL);
             } => {}
         }
@@ -3343,11 +3351,14 @@ async fn interrupted_extension(
         use serde_json::json;
         use succession::recovery_step;
         let daemon = &mut k.e.daemon;
+        assert!(offer["offer"].is_string(), "inspection: {offer}");
         let report = recovery_step(daemon, json!({"step":"history","offer":offer["offer"]})).await;
+        assert_eq!(report["status"], "completed", "{report}");
         let mut members = vec![owner.principal];
         members.extend(returning.iter().map(|(person, _, _)| *person));
         let appoint = json!({"step":"appoint","offer":offer["offer"],"reports":[report["result"]["handovers"][0]["text"]],"members":members});
         let pending = recovery_step(daemon, appoint.clone()).await;
+        assert_eq!(pending["status"], "completed", "{pending}");
         succession::separated(daemon, &key, owner.device, &pending["result"]["proposal"]).await;
         let ballot = recovery_step(daemon, appoint).await;
         let cert = recovery_step(daemon,json!({"step":"certify","offer":offer["offer"],"ballots":[ballot["result"]["handovers"][0]["text"]]})).await;
@@ -3496,11 +3507,7 @@ async fn interrupted_extension(
             )
             .await;
             succession::receives(&people[2], "work continues").await;
-            done(
-                &people[2],
-                &["send", "--space", name, "--text", "the agent is back"],
-            )
-            .await;
+            succession::send_once(&people[2], name, "the agent is back").await;
             succession::receives(daemon, "the agent is back").await;
             // Neither activation nor the first exchange in the new space
             // may do the lookup on behalf of the retired executor.

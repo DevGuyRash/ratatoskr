@@ -153,12 +153,12 @@ impl Seat {
 
     async fn vote(&self, proposal: &Proposal) -> rtk_delivery::SuccessionVote {
         let e = &self.member.endpoint;
-        let SdkError::CeremonyRequired(id) = e
+        let refused = e
             .approve_succession(proposal.clone(), None)
             .await
-            .unwrap_err()
-        else {
-            panic!("the principal must confirm the appointment")
+            .unwrap_err();
+        let SdkError::CeremonyRequired(id) = refused else {
+            panic!("the principal must confirm the appointment: {refused:?}")
         };
         let rendered = e.proposal(id).await.unwrap();
         assert!(rendered.text.contains("Appoint broker"));
@@ -818,6 +818,8 @@ async fn interrupted_posts() {
     };
     let original = external(e.history(space).await.unwrap());
     assert_eq!(original.len(), 1);
+    a.client.read_through(space, sdk::WAIT).await.unwrap();
+    a.client.synchronize_evidence(space).await.unwrap();
     a.client.stop().await.unwrap();
     // Complete the signed audit pass before stopping the original service.
     assert!(
@@ -2188,10 +2190,18 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         .await;
     a.client.stop().await.unwrap();
     b.client.stop().await.unwrap();
+    // The signed link invalidation after appointment is itself a
+    // journaled decision. A restart cannot append either event again.
+    let before_restart = authority.head(scope).await.unwrap();
+    assert_eq!(before_restart.position, head.position + 1);
     second.shutdown().await;
     assert!(world.start(env.seed, None).await.is_err());
     let second = world.start(SECOND, Some(appointment)).await.unwrap();
-    assert_eq!(authority.head(scope).await.unwrap().position, head.position);
+    let resumed = authority.head(scope).await.unwrap();
+    assert_eq!(
+        (resumed.position, resumed.hash),
+        (before_restart.position, before_restart.hash)
+    );
     assert_eq!(second.installed(space).await.unwrap(), installed);
     a.connect(&world, space, second.local_addr()).await;
     let again = a.say(space, "five").await;

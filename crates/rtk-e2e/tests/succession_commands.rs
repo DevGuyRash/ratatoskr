@@ -316,7 +316,7 @@ async fn journey(env: Env) {
         a.cli(&list, None).await.1["reply"]["result"]["current"] == id
     })
     .await;
-    done(&a, &["send", "--space", space, "--text", "while closed"]).await;
+    succession::send_once(&a, space, "while closed").await;
     b.restart().await;
     receives(&b, "while closed").await;
     assert_eq!(done(&b, &list).await["current"], id);
@@ -324,12 +324,12 @@ async fn journey(env: Env) {
     let fetched = done(&b, &["attachment", "read", "--args", &read.to_string()]).await;
     assert_eq!(fetched["data"], data);
     assert_eq!(fetched["complete"], true);
-    done(&b, &["send", "--space", space, "--text", "back"]).await;
+    succession::send_once(&b, space, "back").await;
     receives(&a, "back").await;
     drop(new);
     let (new, _, mode) = Process::broker(&replacement, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
-    done(&a, &["send", "--space", space, "--text", "after restart"]).await;
+    succession::send_once(&a, space, "after restart").await;
     receives(&b, "after restart").await;
     // Even the daemon that restarted without a home session can fetch
     // the successor's own statement, verified against its installed key.
@@ -650,6 +650,10 @@ async fn group_journey(env: Env) {
                 .await,
         );
     }
+    // Read the authority feeds through both floor changes before
+    // exporting a bundle. A stale bundle can carry no policy notices.
+    a.restart().await;
+    assert_eq!(up(&a, &remote).await.device, owner.device);
     wait_for_audit(&state, group).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
@@ -780,10 +784,14 @@ async fn group_journey(env: Env) {
         done(&d, &["space", "successors", space]).await["current"],
         id
     );
+    // Acknowledgments may follow the message too. The broker's signed
+    // tip and the last message this member read bound the missing range.
+    let missing = offer["through"].as_u64().unwrap() - after.parse::<u64>().unwrap();
+    assert!(missing >= 2);
     for _ in 0..2 {
         let imported = done(&d, &import).await;
         assert_eq!(imported["rejected"], 0, "{imported}");
-        assert_eq!(imported["accepted"], 2, "{imported}");
+        assert_eq!(imported["accepted"], missing, "{imported}");
     }
     d.restart().await;
     let checked = done(&d, &["space", "successors", space]).await;
@@ -798,7 +806,7 @@ async fn group_journey(env: Env) {
         d.cli(&["space", "successors", space], None).await.1["reply"]["result"]["current"] == id
     })
     .await;
-    done(&d, &["send", "--space", space, "--text", "moved together"]).await;
+    succession::send_once(&d, space, "moved together").await;
     receives(&a, "moved together").await;
     receives(&b, "moved together").await;
     assert!(!still_inside(&a).await && !still_inside(&b).await);
@@ -871,7 +879,7 @@ async fn group_journey(env: Env) {
         async || readers().await == (epoch + 1, false),
     )
     .await;
-    done(&a, &["send", "--space", space, "--text", "after removal"]).await;
+    succession::send_once(&a, space, "after removal").await;
     receives(&b, "after removal").await;
     assert_eq!(readers().await, (epoch + 1, false));
 }
@@ -927,11 +935,7 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
     let returning = state.join("returning.toml");
     fs::write(&returning, succession::returning_config(&state, address)).unwrap();
     let (mut old, _, _) = Process::broker(&returning, &env.path("captures"), None, false).await;
-    done(
-        &other,
-        &["send", "--space", space, "--text", "after the vote"],
-    )
-    .await;
+    succession::send_once(&other, space, "after the vote").await;
     receives(&a, "after the vote").await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
@@ -1008,16 +1012,17 @@ async fn members_compare_the_two_saved_endings_and_keep_only_the_common_history(
     fresh_journey(Env::new(Backend::Sqlite).await.unwrap(), true, true).await;
 }
 
-/// The extra member kept the last item before a restore. Use the shipped
-/// programs to send and to hand over that copy. Neither voter was connected
-/// to this instance. All files are in the disposable SQLite fixture.
+/// The extra member wrote the first ending. One voter read it on the
+/// first copy. Only the other voter connects to the restored instance.
+/// All files are in the disposable SQLite fixture.
 async fn earlier_ending(
     env: &Env,
     remote: &str,
     member: &mut Daemon,
+    voter: &mut Daemon,
     space: rtk_types::SpaceId,
     last: rtk_types::Seq,
-) -> (Process, Vec<std::path::PathBuf>) {
+) -> Process {
     let (state, _, address) = replacement_config(env, remote);
     let original = succession::returning_config(&state, address);
     let restored = state.join("restored.toml");
@@ -1036,43 +1041,19 @@ async fn earlier_ending(
     let (broker, _, mode) = Process::broker(&prior, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
     member.restart().await;
-    let name = space.to_string();
-    done(
-        member,
-        &["send", "--space", &name, "--text", "other ending"],
-    )
-    .await;
-    let end = dropbox::search(member, space, "other ending").await[0]
+    voter.restart().await;
+    succession::send_once(member, &space.to_string(), "other ending").await;
+    receives(voter, "other ending").await;
+    let end = dropbox::search(voter, space, "other ending").await[0]
         .message
         .seq;
     assert_eq!(end.0, last.0 + 1);
-    let dir = env.path("saved-end");
-    done(
-        member,
-        &[
-            "bundle",
-            "export",
-            "--space",
-            &name,
-            "--after",
-            &last.0.to_string(),
-            "--output-dir",
-            dir.to_str().unwrap(),
-        ],
-    )
-    .await;
-    let mut paths = fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "rtk"))
-        .collect::<Vec<_>>();
-    paths.sort();
-    assert!(!paths.is_empty());
+    drop(voter.process.take());
     drop(member.process.take());
     drop(broker);
     let (broker, _, mode) = Process::broker(&restored, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
-    (broker, paths)
+    broker
 }
 
 async fn fresh_journey(env: Env, team: bool, different: bool) {
@@ -1218,12 +1199,10 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         drop(founder.take());
     }
     drop(b.process.take());
-    let mut saved_end = Vec::new();
     if different {
         drop(a.process.take());
         drop(old);
-        (old, saved_end) =
-            earlier_ending(&env, &remote, absent.as_mut().unwrap(), space, last).await;
+        old = earlier_ending(&env, &remote, absent.as_mut().unwrap(), &mut b, space, last).await;
         a.restart().await;
     }
     if !team {
@@ -1242,7 +1221,7 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         })
         .await;
     }
-    done(&a, &["send", "--space", name, "--text", "missing end"]).await;
+    succession::send_once(&a, name, "missing end").await;
     let omitted = dropbox::search(&a, space, "missing end").await[0]
         .message
         .seq;
@@ -1254,14 +1233,6 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
     fs::remove_file(state.join("broker.seed")).unwrap();
     b.restart().await;
     if different {
-        let mut import = vec!["bundle", "import", "--file"];
-        import.extend(saved_end.iter().map(|p| p.to_str().unwrap()));
-        for _ in 0..2 {
-            let received = done(&b, &import).await;
-            assert_eq!(received["rejected"], 0, "{received}");
-            assert_eq!(received["accepted"], 1, "{received}");
-            b.restart().await;
-        }
         assert_eq!(
             dropbox::search(&b, space, "other ending").await[0]
                 .message

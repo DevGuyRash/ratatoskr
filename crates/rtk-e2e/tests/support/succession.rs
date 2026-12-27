@@ -231,6 +231,22 @@ pub async fn separated(
     rendered
 }
 
+// A reconnecting daemon may accept a plain send durably before the
+// broker replies. Never resubmit it. The caller checks actual delivery.
+fn accepted_send(reply: &Value) {
+    assert!(
+        reply["status"] == "completed" || reply["outcome"] == "durably-queued",
+        "{reply}"
+    );
+}
+
+pub async fn send_once(person: &Daemon, space: &str, text: &str) {
+    let (_, answer) = person
+        .cli(&["send", "--space", space, "--text", text], None)
+        .await;
+    accepted_send(&answer["reply"]);
+}
+
 /// The first message after another member joined may require a
 /// separate approval of the larger audience before it can be queued.
 pub async fn send_after_growth(
@@ -245,9 +261,9 @@ pub async fn send_after_growth(
     if reply["reply"]["outcome"] == "ceremony-required" {
         let proposal = &reply["reply"]["proposal_id"];
         separated(person, key, device, proposal).await;
-        done(person, &args).await;
+        send_once(person, space, text).await;
     } else {
-        assert_eq!(reply["reply"]["status"], "completed", "{reply}");
+        accepted_send(&reply["reply"]);
     }
 }
 
