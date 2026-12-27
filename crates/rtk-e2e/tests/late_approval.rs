@@ -196,13 +196,13 @@ r#"curl --fail --silent --show-error -H "Authorization: Bearer $CREDENTIAL" "$1/
     );
     assert_eq!(api.authorized(), 0);
     let reviewer = signer.endpoint();
-    let message = tokio::time::timeout(PATIENCE, async {
+    let (message, request) = tokio::time::timeout(PATIENCE, async {
         loop {
             for row in reviewer.history(space).await.unwrap() {
                 if let Ok(body) = reviewer.body(row.message).await
-                    && matches!(body.payload, Payload::ApprovalRequest(_))
+                    && let Payload::ApprovalRequest(question) = body.payload
                 {
-                    return row.message;
+                    return (row.message, question.request_id);
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -217,14 +217,27 @@ r#"curl --fail --silent --show-error -H "Authorization: Bearer $CREDENTIAL" "$1/
         })
         .await
         .unwrap();
-    signer
+    let seq = signer
         .client
         .wait_accepted(signed, sdk::WAIT)
         .await
         .unwrap();
+    let endpoint = owner.endpoint();
+    let arrived = endpoint.space_info(space).await.unwrap().cursor >= seq;
     let second = owner.daemon.call::<ops::Run>(&input).await.reply;
     let Reply::Completed { result } = second else {
-        panic!("{second:?}")
+        let caught_up = endpoint.space_info(space).await.unwrap().cursor >= seq;
+        let status = endpoint.approval_status(RequestRef { space, request }).await.unwrap();
+        let mut other = 0;
+        for row in reviewer.history(space).await.unwrap() {
+            if let Ok(body) = reviewer.body(row.message).await
+                && let Payload::ApprovalRequest(question) = body.payload
+                && question.request_id != request
+            {
+                other += 1;
+            }
+        }
+        panic!("{second:?}, reached decision before retry={arrived}, after={caught_up}, matching answers={}, other requests={other}", status.answers.len())
     };
     assert_eq!(result.exit, Some(0), "{result:?}");
     assert!(result.output.contains(r#""authorized":true"#));
