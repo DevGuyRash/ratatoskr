@@ -5,7 +5,7 @@
 use rtk_crypto::StatementClass;
 use rtk_types::{
     AttemptId, DeviceId, EffectId, LinkId, MessageRef, Outcome, PrincipalId, SecretHandleId,
-    Timestamp, WakeTier,
+    Timestamp, WakeLevel, WakeTier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -170,6 +170,8 @@ pub struct Receipt {
     /// name one: a signed or sealed receipt of that time is read and verified as it was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     tier: Option<WakeTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reduced_wake: Option<WakeLevel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     expiry: Vec<(PrincipalId, Outcome)>,
 }
@@ -202,6 +204,7 @@ impl Receipt {
             issuer,
             observed_at,
             tier: None,
+            reduced_wake: None,
             expiry: Vec::new(),
         })
     }
@@ -228,6 +231,23 @@ impl Receipt {
     /// Unmet delivery or acknowledgment at the ceiling, by recipient principal.
     pub fn expiry(&self) -> &[(PrincipalId, Outcome)] {
         &self.expiry
+    }
+
+    /// Supplement a validation receipt with the effective wake after a device
+    /// reduction (§11.2). Its only public reason is recipient-policy.
+    pub fn with_reduced_wake(mut self, level: WakeLevel) -> Result<Self, ProtoError> {
+        if self.kind != ReceiptKind::Validated
+            || !matches!(self.subject, ReceiptSubject::Message(_))
+        {
+            return Err(ProtoError::WrongIssuer);
+        }
+        self.reduced_wake = Some(level);
+        Ok(self)
+    }
+
+    /// The lower level observed by this device, without the private rule.
+    pub fn reduced_wake(&self) -> Option<WakeLevel> {
+        self.reduced_wake
     }
 
     /// Name the wake tier that delivered the message (§17.1: "Receipts report which tier
@@ -295,6 +315,8 @@ impl<'de> Deserialize<'de> for Receipt {
             #[serde(default)]
             tier: crate::compat::Newer<Option<WakeTier>>,
             #[serde(default)]
+            reduced_wake: crate::compat::Newer<Option<WakeLevel>>,
+            #[serde(default)]
             expiry: crate::compat::Newer<Vec<(PrincipalId, Outcome)>>,
         }
         let fields: Fields = crate::compat::fields(deserializer)?;
@@ -304,6 +326,10 @@ impl<'de> Deserialize<'de> for Receipt {
             fields.issuer,
             fields.observed_at,
         )
+        .and_then(|receipt| match fields.reduced_wake.0 {
+            Some(level) => receipt.with_reduced_wake(level),
+            None => Ok(receipt),
+        })
         .and_then(|receipt| match fields.tier.0 {
             Some(tier) => receipt.delivered_by(tier),
             None => Ok(receipt),

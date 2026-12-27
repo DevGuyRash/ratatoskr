@@ -896,6 +896,35 @@ enum Gate {
     Settled(InboxState),
 }
 
+const ROLE_CHARGES: &str = "wake-role-charges";
+
+/// A single indexed lookup handles late dispatch and restart without putting
+/// the history of earlier windows in the operator's in-memory ledger.
+fn role_window(
+    ctx: &Ctx<'_>,
+    entry: &InboxEntry,
+    at: rtk_types::Timestamp,
+    interval: Option<(rtk_types::Timestamp, rtk_types::DurationMs)>,
+) -> Result<Option<(Vec<u8>, rtk_wake::DispatchWindow)>> {
+    let Some((start, duration)) = interval else {
+        return Ok(None);
+    };
+    let mut prefix = entry.message.space.as_bytes().to_vec();
+    prefix.extend_from_slice(entry.sender.as_bytes());
+    let key = |time: rtk_types::Timestamp| {
+        let mut key = prefix.clone();
+        key.extend_from_slice(&time.as_millis().to_be_bytes());
+        key
+    };
+    let next = ctx
+        .tx
+        .scan_after(ROLE_CHARGES, &prefix, Some(&key(start)), 1)?
+        .pop()
+        .map(|(_, window)| window);
+    Ok(rtk_wake::DispatchWindow::select(at, start, duration, next)
+        .map(|window| (key(window.end()), window)))
+}
+
 /// Steps 6 and 7 for one pending entry. `explicit` is a read of this one message; otherwise
 /// only a wakeful level dispatches, and an inbox-only message consumes nothing.
 /// `tier` is the wake tier of an agent outside this process. It is given the wake alone: whether
@@ -1092,14 +1121,21 @@ fn gate(
     let paid = runtime.endpoint.paid_level(validated.digest());
     let reuse = handling_retry && paid != WakeLevel::None;
     let local_ceiling = local_ceiling.min(runtime.ceiling);
-    let local_ceiling = if reuse {
+    let mut local_ceiling = if reuse {
         local_ceiling.min(paid)
     } else {
         local_ceiling
     };
-    runtime
-        .budgets
-        .limit_dispatch(ctx.now, message.space, entry.sender, &mut rights, reuse);
+    let interval = joined
+        .as_ref()
+        .map_or(annotation.wake_window, |join| join.statement.wake_window);
+    let window = role_window(ctx, entry, annotation.delivered_at, interval)?;
+    if window.is_none()
+        && (annotation.wake_granted != WakeLevel::None || (joined.is_some() && rights.budgeted()))
+    {
+        local_ceiling = WakeLevel::None;
+    }
+    rtk_wake::DispatchWindow::limit_dispatch(window.as_ref().map(|(_, w)| *w), &mut rights, reuse);
     let asked = if request.wake_targets().contains(&me) {
         request.wake_requested()
     } else {
@@ -1175,13 +1211,10 @@ fn gate(
         // Retrying the same logical message is not a new wake or a new cycle edge (§10.1).
         // Each sender and this recipient have a wake budget (§11.5): past it the message is
         // delivered without a wake (`wake-downgraded: rate-limit`).
-        if !runtime.budgets.try_dispatch(
-            ctx.now,
-            message.space,
-            entry.sender,
-            me,
-            rights.sender_limit,
-        ) {
+        if !runtime
+            .budgets
+            .try_consume(ctx.now, entry.sender, me, Some(message.space), None)
+        {
             level = WakeLevel::None;
         } else if let Ok(rtk_wake::CycleDecision::Quarantine(_)) =
             cycles.record_edge(ctx.now, entry.sender, me)
@@ -1191,9 +1224,25 @@ fn gate(
             looped = true;
         } else {
             runtime.endpoint.record_charge(validated.digest(), level);
+            if let Some((key, window)) = window {
+                ctx.tx.put(ROLE_CHARGES, &key, &window.charged())?;
+            }
         }
     }
     drop(wake);
+    if asked != WakeLevel::None
+        && level < granted
+        && !matches!(entry.state, InboxState::Dispatched(_))
+    {
+        let receipt = rtk_proto::Receipt::new(
+            ReceiptKind::Validated,
+            rtk_proto::ReceiptSubject::Message(message),
+            rtk_proto::Issuer::Device(ctx.inner.device),
+            ctx.now,
+        )?
+        .with_reduced_wake(level)?;
+        queue_receipt(ctx, Signed::sign(receipt, ctx.inner.keys().signing())?)?;
+    }
     if looped {
         crate::reputation::quarantined(ctx, message)?;
     }

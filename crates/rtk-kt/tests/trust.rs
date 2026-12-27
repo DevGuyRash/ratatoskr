@@ -1632,6 +1632,7 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     use rtk_types::{Generation, HeaderDigest, ProposalId, Seq, SpaceId, WakeLevel};
     let broker = signer(60, KeyClass::Broker);
     let annotation = DeliveryAnnotation {
+        wake_window: None,
         space: SpaceId::from_bytes([1; 16]),
         seq: Seq(5),
         generation: Generation(3),

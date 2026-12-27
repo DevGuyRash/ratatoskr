@@ -302,7 +302,27 @@ pub(crate) fn note_wake(tx: &Tx<'_>, id: OutboxId, outcome: Option<Outcome>) -> 
 
 /// Why the wake an accepted entry asked for was not granted as asked (§11.2), or `None`.
 pub(crate) fn wake_outcome(tx: &Tx<'_>, id: OutboxId) -> Result<Option<Outcome>> {
+    if let Some(entry) = load(tx, id)?
+        && let EntryState::Accepted { annotation, .. } = entry.state
+        && effective_wake(tx, &annotation.statement)? < annotation.statement.wake_granted
+    {
+        return Ok(Some(Outcome::WakeDowngraded {
+            reason: Some(rtk_types::WakeReason::RecipientPolicy),
+        }));
+    }
     tx.get(WAKE_OUTCOME, &id.0)
+}
+
+pub(crate) fn effective_wake(
+    tx: &Tx<'_>,
+    annotation: &rtk_proto::DeliveryAnnotation,
+) -> Result<WakeLevel> {
+    Ok(
+        crate::activation::reduced_wake(tx, annotation.message_ref())?
+            .map_or(annotation.wake_granted, |level| {
+                level.min(annotation.wake_granted)
+            }),
+    )
 }
 
 pub(crate) fn entry_key(space: SpaceId, order: u64) -> Vec<u8> {
@@ -2495,7 +2515,9 @@ impl Endpoint {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             Ok(match entry.state {
-                EntryState::Accepted { annotation, .. } => annotation.statement.wake_granted,
+                EntryState::Accepted { annotation, .. } => {
+                    effective_wake(ctx.tx, &annotation.statement)?
+                }
                 _ => WakeLevel::None,
             })
         })

@@ -175,6 +175,7 @@ pub fn annotation(
 ) -> SignedAnnotation {
     Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             space: h.statement.space,
             seq,
             generation: Generation(1),

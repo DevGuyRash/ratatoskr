@@ -294,6 +294,16 @@ pub struct WakeRights {
 }
 
 impl WakeRights {
+    /// Whether a join capable of starting a later briefing needs a role charge.
+    pub fn budgeted(&self) -> bool {
+        self.sender_limit.is_some()
+            || self
+                .borrowed
+                .values()
+                .flatten()
+                .any(|bound| bound.maximum.is_some())
+    }
+
     /// No wake rights.
     pub fn none() -> Self {
         Self {
@@ -479,10 +489,70 @@ impl RoleId {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 enum BudgetKey {
     Sender(PrincipalId),
-    LocalSender(SpaceId, PrincipalId),
     Recipient(PrincipalId),
     Group(SpaceId),
     Role(RoleId),
+}
+
+/// One recipient's charges against a sequencer sender window (§11.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchWindow {
+    start: Timestamp,
+    end: Timestamp,
+    used: u32,
+}
+
+impl DispatchWindow {
+    /// The driver supplies the first saved interval ending after this start.
+    /// Since saved intervals are disjoint, only that one can overlap.
+    pub fn select(
+        at: Timestamp,
+        start: Timestamp,
+        duration: DurationMs,
+        next: Option<Self>,
+    ) -> Option<Self> {
+        let end = start.saturating_add(duration);
+        if at < start || at >= end {
+            return None;
+        }
+        match next {
+            Some(prior) if prior.start < end => {
+                (prior.start == start && prior.end == end).then_some(prior)
+            }
+            _ => Some(Self {
+                start,
+                end,
+                used: 0,
+            }),
+        }
+    }
+
+    /// The exclusive upper bound used to index the interval.
+    pub fn end(self) -> Timestamp {
+        self.end
+    }
+
+    /// Persist only after the operator's independent dispatch budget admits the wake.
+    pub fn charged(mut self) -> Self {
+        self.used = self.used.saturating_add(1);
+        self
+    }
+
+    /// A retry can reuse payment but must still obey a new zero cap.
+    pub fn limit_dispatch(window: Option<Self>, rights: &mut WakeRights, reuse: bool) {
+        let used = if reuse {
+            0
+        } else {
+            window.map_or(0, |w| w.used)
+        };
+        if rights.sender_limit.is_some_and(|limit| used >= limit) {
+            rights.ceiling = WakeLevel::None;
+            rights.interrupt = false;
+        }
+        for sources in rights.borrowed.values_mut() {
+            sources.retain(|source| source.maximum.is_none_or(|max| used < max));
+        }
+    }
 }
 
 /// Hierarchical wake budgets. Sender and recipient buckets are mandatory: unseen principals get
@@ -552,55 +622,10 @@ impl WakeBudgetLedger {
         })
     }
 
-    /// Apply the same grant-specific caps at dispatch using this space's own charges.
-    pub fn limit_dispatch(
-        &mut self,
-        now: Timestamp,
-        space: SpaceId,
-        sender: PrincipalId,
-        rights: &mut WakeRights,
-        handling_retry: bool,
-    ) {
-        // Retries reuse a paid wake, but a newly imposed zero cap still stops them.
-        let used = if handling_retry {
-            0
-        } else {
-            self.used(now, BudgetKey::LocalSender(space, sender))
-        };
-        if rights.sender_limit == Some(0) {
-            rights.ceiling = WakeLevel::None;
-            rights.interrupt = false;
-        }
-        for sources in rights.borrowed.values_mut() {
-            sources.retain(|source| source.maximum.is_none_or(|max| used < max));
-        }
-    }
-
-    /// One endpoint shares its operator budgets across spaces. A role in one
-    /// space must not count grants from another space against its holder.
-    pub fn try_dispatch(
-        &mut self,
-        now: Timestamp,
-        space: SpaceId,
-        sender: PrincipalId,
-        recipient: PrincipalId,
-        sender_limit: Option<u32>,
-    ) -> bool {
-        let key = BudgetKey::LocalSender(space, sender);
-        let local = self
-            .buckets
-            .entry(key.clone())
-            .or_insert_with(|| WakeBudget::new(u32::MAX, self.default_sender.window));
-        local.reset_if_expired(now);
-        if sender_limit.is_some_and(|limit| local.used >= limit)
-            || !self.try_consume(now, sender, recipient, Some(space), None)
-        {
-            return false;
-        }
-        if let Some(local) = self.buckets.get_mut(&key) {
-            local.try_take(now, 1);
-        }
-        true
+    /// The sender window charged by the sequencer, including grants to other recipients.
+    pub fn sender_window(&self, sender: PrincipalId) -> Option<(Timestamp, DurationMs)> {
+        let budget = self.buckets.get(&BudgetKey::Sender(sender))?;
+        Some((budget.window_started?, budget.window))
     }
 
     /// Check the current role cap against actual sender usage, including charges before
@@ -813,24 +838,31 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
 
     // Each safe-point request has its own deadline and report. It cannot borrow a
     // previous grant, even when two requests arrive within one briefing window.
-    if requested != WakeLevel::Interrupt
-        && let Some(covering_level) = coalescer.covering_level(now, recipient, granted)
+    let covering = if requested == WakeLevel::Interrupt {
+        None
+    } else {
+        coalescer.covering_level(now, recipient, granted)
+    };
+    // A join arriving after the covering briefing can start another run.
+    // Reserve that possibility under the same role cap, across recipients.
+    if (covering.is_none() || rights.budgeted())
+        && !budgets.try_consume_limited(now, sender, recipient, group, role, rights.sender_limit)
     {
-        return Ok(WakeGrant {
-            requested,
-            granted: WakeLevel::None,
-            reason: reason.or(Some(WakeReason::RateLimit)),
-            coalesced: true,
-            coalesced_level: Some(covering_level.min(granted)),
-        });
-    }
-    if !budgets.try_consume_limited(now, sender, recipient, group, role, rights.sender_limit) {
         return Ok(WakeGrant {
             requested,
             granted: WakeLevel::None,
             reason: Some(WakeReason::RateLimit),
             coalesced: false,
             coalesced_level: None,
+        });
+    }
+    if let Some(covering_level) = covering {
+        return Ok(WakeGrant {
+            requested,
+            granted: WakeLevel::None,
+            reason: reason.or(Some(WakeReason::RateLimit)),
+            coalesced: true,
+            coalesced_level: Some(covering_level.min(granted)),
         });
     }
     coalescer.entries.insert(recipient, (now, granted));

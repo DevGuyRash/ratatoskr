@@ -284,3 +284,224 @@ async fn editor_tightens_and_only_admin_releases_the_limit() {
     );
     p.close().await;
 }
+/// Alice wakes Carol, and Bob 57, 61 and 64 seconds later. Answers for each wake of Bob what the
+/// broker granted and what his endpoint dispatched at default limits, then what one more got.
+async fn across_a_window(cap: Option<u32>) -> (Vec<(WakeLevel, WakeLevel)>, WakeLevel) {
+    let p = probe().await;
+    if let Some(cap) = cap {
+        let limit = Some(Constraint::WakeBudget(cap));
+        p.role("capped", &["send"], limit, &p.world.alice).await;
+    }
+    assert_eq!(
+        p.wake(&p.carol, WakeLevel::Normal).await.0,
+        WakeLevel::Normal
+    );
+    let mut wakes = Vec::new();
+    for wait in [57, 4, 3] {
+        p.clock.advance(DurationMs::from_secs(wait));
+        let (granted, message) = p.wake(&p.bob, WakeLevel::Normal).await;
+        let bob = &p.bob.endpoint;
+        eventually(bob, || async {
+            bob.inbox_entry(message).await.unwrap().is_some()
+        })
+        .await;
+        wakes.push((granted, bob.dispatch(message).await.unwrap().level));
+    }
+    p.clock.advance(DurationMs::from_secs(3));
+    let beyond = p.wake(&p.carol, WakeLevel::Normal).await.0;
+    p.close().await;
+    (wakes, beyond)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wakes_across_a_window_without_a_cap() {
+    let (wakes, beyond) = across_a_window(None).await;
+    assert_eq!(wakes, [(WakeLevel::Normal, WakeLevel::Normal); 3]);
+    assert_eq!(beyond, WakeLevel::Normal);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wakes_across_a_window_under_a_cap() {
+    let (wakes, beyond) = across_a_window(Some(2)).await;
+    assert_eq!(beyond, WakeLevel::None, "the broker has the cap");
+    assert_eq!(wakes, [(WakeLevel::Normal, WakeLevel::Normal); 3]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn returning_device_dispatches_grants_from_separate_windows() {
+    let mut p = probe().await;
+    p.role(
+        "limited",
+        &["send"],
+        Some(Constraint::WakeBudget(1)),
+        &p.world.alice,
+    )
+    .await;
+    p.b.stop().await.unwrap();
+    let mut messages = Vec::new();
+    for _ in 0..3 {
+        let (grant, message) = p.wake(&p.bob, WakeLevel::Normal).await;
+        assert_eq!(grant, WakeLevel::Normal);
+        messages.push(message);
+        p.clock.advance(DurationMs::from_secs(61));
+    }
+    p.b = world::connect(&p.world, &p.bob);
+    p.b.connected(WAIT).await.unwrap();
+    let bob = &p.bob.endpoint;
+    for message in messages {
+        eventually(bob, || async {
+            bob.inbox_entry(message).await.unwrap().is_some()
+        })
+        .await;
+        assert_eq!(
+            bob.dispatch(message).await.unwrap().level,
+            WakeLevel::Normal
+        );
+    }
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sender_learns_of_device_budget_without_its_details() {
+    let mut p = probe().await;
+    p.b.close().await;
+    p.bob
+        .reopen_with_wake(
+            &p.world.pki,
+            rtk_sdk::WakeLimits {
+                per_sender: 0,
+                ..Default::default()
+            },
+        )
+        .await;
+    p.b = world::connect(&p.world, &p.bob);
+    p.b.connected(WAIT).await.unwrap();
+    let alice = &p.world.alice.endpoint;
+    let thread = alice.space_info(p.space).await.unwrap().main_thread;
+    let mut compose = Compose::new(
+        p.space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "wake".into(),
+            supersedes: None,
+        }),
+    );
+    compose.wake = WakeLevel::Normal;
+    compose.wake_targets = [p.bob.principal].into();
+    let id = alice.send(compose).await.unwrap();
+    p.world.client.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.sent_ref(id).await.unwrap();
+    assert_eq!(alice.wake_granted(id).await.unwrap(), WakeLevel::Normal);
+    let bob = &p.bob.endpoint;
+    eventually(bob, || async {
+        bob.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    assert_eq!(bob.dispatch(message).await.unwrap().level, WakeLevel::None);
+    eventually(alice, || async {
+        alice.wake_outcome(id).await.unwrap()
+            == Some(Outcome::WakeDowngraded {
+                reason: Some(rtk_types::WakeReason::RecipientPolicy),
+            })
+    })
+    .await;
+    assert_eq!(alice.wake_granted(id).await.unwrap(), WakeLevel::None);
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_enforces_a_cap_the_broker_has_not_seen() {
+    enforce_unpublished(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_preserves_the_signed_window_count() {
+    enforce_unpublished(true).await;
+}
+
+async fn enforce_unpublished(restart: bool) {
+    let mut p = probe().await;
+    let alice = &p.world.alice;
+    let bob = &p.bob.endpoint;
+    let role = RoleWrite {
+        role: "local".into(),
+        expected: Generation(0),
+        rights: [Right::new("send").unwrap()].into(),
+        constraints: [Constraint::WakeBudget(1)].into(),
+        holders: [alice.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "enforce at dispatch before publication".into(),
+        stop: Default::default(),
+    };
+    let id = alice
+        .endpoint
+        .write_role(p.space, role, RoleMutation::Create)
+        .await
+        .unwrap();
+    let seq = p.world.client.wait_accepted(id, WAIT).await.unwrap();
+    eventually(bob, || async {
+        bob.space_info(p.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    for expected in [WakeLevel::Normal, WakeLevel::None] {
+        if restart && expected == WakeLevel::None {
+            p.b.close().await;
+            p.bob.reopen(&p.world.pki).await;
+            p.b = world::connect(&p.world, &p.bob);
+            p.b.connected(WAIT).await.unwrap();
+        }
+        let bob = &p.bob.endpoint;
+        p.clock.advance(DurationMs::from_secs(3));
+        let (grant, message) = p.wake(&p.bob, WakeLevel::Normal).await;
+        assert_eq!(grant, WakeLevel::Normal);
+        eventually(bob, || async {
+            bob.inbox_entry(message).await.unwrap().is_some()
+        })
+        .await;
+        assert_eq!(bob.dispatch(message).await.unwrap().level, expected);
+        if expected == WakeLevel::None {
+            eventually(&alice.endpoint, || async {
+                alice
+                    .endpoint
+                    .receipts(message)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|receipt| receipt.reduced_wake() == Some(WakeLevel::None))
+            })
+            .await;
+        }
+    }
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_join_needs_room_in_the_same_role_window() {
+    for cap in [1, 2] {
+        let p = probe().await;
+        p.role(
+            "brief",
+            &["send"],
+            Some(Constraint::WakeBudget(cap)),
+            &p.world.alice,
+        )
+        .await;
+        let bob = &p.bob.endpoint;
+        for expected in [true, cap == 2] {
+            let (_, message) = p.wake(&p.bob, WakeLevel::Normal).await;
+            eventually(bob, || async {
+                bob.inbox_entry(message).await.unwrap().is_some()
+            })
+            .await;
+            assert_eq!(
+                !bob.take_wakes(1).await.unwrap().is_empty(),
+                expected,
+                "cap {cap}"
+            );
+        }
+        p.clock.advance(DurationMs::from_secs(3));
+        assert_eq!(p.wake(&p.carol, WakeLevel::Normal).await.0, WakeLevel::None);
+        p.close().await;
+    }
+}

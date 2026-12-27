@@ -2183,6 +2183,9 @@ pub struct MessageRecord {
     pub epoch: u64,
     /// The wake level granted to each woken principal (absent: `none`).
     pub grants: BTreeMap<PrincipalId, WakeLevel>,
+    /// Keep the original interval through replay and offline delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_window: Option<(Timestamp, rtk_types::DurationMs)>,
     /// Broker-confirmed joins and their dispatch ceilings. Old log entries prove no join.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub joins: BTreeMap<PrincipalId, WakeLevel>,
@@ -2365,9 +2368,11 @@ impl Signer<'_> {
         message: MessageRef,
         recipient: PrincipalId,
         level: WakeLevel,
+        wake_window: Option<(Timestamp, rtk_types::DurationMs)>,
     ) -> BrokerResult<Signed<rtk_proto::WakeJoin>> {
         Ok(Signed::sign(
             rtk_proto::WakeJoin {
+                wake_window,
                 message,
                 recipient,
                 level,
@@ -2424,6 +2429,10 @@ impl Signer<'_> {
             generation,
             delivered_at: record.accepted_at(),
             wake_granted: wake,
+            wake_window: match record {
+                LogRecord::Message(m) if wake != WakeLevel::None => m.wake_window,
+                _ => None,
+            },
             header_digest,
             epoch,
             franking_tag,
@@ -2737,7 +2746,12 @@ pub(crate) fn frame(
                 .joins
                 .get(&recipient)
                 .ok_or(BrokerError::Failed("missing joined wake"))?;
-            let join = signer.join(annotation.statement.message_ref(), recipient, level)?;
+            let join = signer.join(
+                annotation.statement.message_ref(),
+                recipient,
+                level,
+                m.wake_window,
+            )?;
             rtk_proto::Frame::wrap(
                 0,
                 &rtk_proto::JoinedDelivery {

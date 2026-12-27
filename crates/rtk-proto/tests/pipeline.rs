@@ -149,6 +149,7 @@ fn only_a_signed_join_stands_in_for_a_missing_grant() {
         .level()
     };
     let mut decision = WakeJoin {
+        wake_window: None,
         message: own.message_ref(),
         recipient: other_principal(),
         level: WakeLevel::Interrupt,

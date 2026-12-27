@@ -337,6 +337,10 @@ fn newer_receipt_key(
         rtk_proto::Issuer::Device(device) => key.extend_from_slice(device.as_bytes()),
         rtk_proto::Issuer::Broker(broker) => key.extend_from_slice(broker.as_bytes()),
     }
+    // A delayed validation must not overwrite its dispatch update, even at equal times.
+    if receipt.reduced_wake().is_some() {
+        key.push(0xff);
+    }
     key.push(
         ReceiptKind::ALL
             .iter()
@@ -348,6 +352,17 @@ fn newer_receipt_key(
     Ok(held
         .is_none_or(|held| held.statement.observed_at() < receipt.observed_at())
         .then_some(key))
+}
+
+/// Only a named target can report a device reduction. Keep the broker's
+/// original signed grant intact and combine observations for the sender (§11.2).
+pub(crate) fn reduced_wake(tx: &Tx<'_>, message: MessageRef) -> Result<Option<WakeLevel>> {
+    Ok(tx
+        .scan::<Signed<Receipt>>(RECEIPT_SEEN, &seq_key(message.space, message.seq))?
+        .into_iter()
+        .filter(|(_, receipt)| *receipt.statement.subject() == ReceiptSubject::Message(message))
+        .filter_map(|(_, receipt)| receipt.statement.reduced_wake())
+        .min())
 }
 
 /// Keep a locally issued receipt for `explain`.
@@ -401,6 +416,19 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
             Entry::Vacant(open) => open.insert(space::roster(ctx, message.space)?),
         };
         let member = roster.iter().find(|member| member.device == device);
+        if receipt.statement.reduced_wake().is_some() {
+            let Some(target) = member
+                .map(|m| m.principal)
+                .or(crate::facts::principal_of(ctx.tx, device)?)
+            else {
+                continue;
+            };
+            if !receive::message(ctx.tx, message.space, message.seq)?
+                .is_some_and(|held| held.header.statement.wake_targets.contains(&target))
+            {
+                continue;
+            }
+        }
         if issued_by_member(ctx, *message, device, member, &receipt)? {
             ctx.tx.put(RECEIPT_SEEN, &row, &receipt)?;
             crate::contact::heard(ctx, message.space, device, message.seq)?;

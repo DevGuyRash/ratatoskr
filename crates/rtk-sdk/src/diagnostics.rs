@@ -451,7 +451,7 @@ impl Endpoint {
                 generation: held.annotation.statement.generation,
                 policy_generation: held.header.statement.policy_generation,
                 requested: held.header.statement.wake_requested,
-                granted: held.annotation.statement.wake_granted,
+                granted: crate::outbox::effective_wake(ctx.tx, &held.annotation.statement)?,
                 entry: crate::receive::HistoryEntry::of(
                     held,
                     crate::space::find(ctx.tx, reference.space)?.as_ref(),

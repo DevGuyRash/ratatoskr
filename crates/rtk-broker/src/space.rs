@@ -2655,6 +2655,9 @@ where
             mls: message.mls,
             accepted_at,
             epoch,
+            wake_window: pending_wakes
+                .as_ref()
+                .and_then(|pending| pending.budgets.sender_window(caller.principal)),
             grants,
             joins,
             wake,
@@ -6832,7 +6835,10 @@ where
                 header_digest: m.header.digest()?,
             };
             for (&recipient, &level) in &m.joins {
-                joins.insert(recipient, signer.join(message, recipient, level)?);
+                joins.insert(
+                    recipient,
+                    signer.join(message, recipient, level, m.wake_window)?,
+                );
             }
         }
         Ok((frames, joins))

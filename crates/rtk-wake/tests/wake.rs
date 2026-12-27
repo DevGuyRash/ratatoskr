@@ -829,14 +829,25 @@ fn a_role_cap_counts_prior_grants_across_edits_and_checkpoint_restore() {
 #[test]
 fn role_limits_at_dispatch_are_local_to_a_space_and_cannot_raise_operator_limits() {
     let mut ledger = WakeBudgetLedger::new(budget(2), budget(4));
+    let mut windows = std::collections::BTreeMap::new();
     let mut dispatch = |space, limit| {
-        ledger.try_dispatch(
+        let window = DispatchWindow::select(
             time(10),
-            rtk_types::SpaceId::from_bytes([space; 16]),
-            principal(1),
-            principal(2),
-            limit,
+            time(0),
+            DurationMs::from_secs(30),
+            windows.get(&space).copied(),
         )
+        .unwrap();
+        let mut role = rights(WakeLevel::Normal);
+        role.sender_limit = limit;
+        DispatchWindow::limit_dispatch(Some(window), &mut role, false);
+        if role.ceiling == WakeLevel::None
+            || !ledger.try_consume(time(10), principal(1), principal(2), None, None)
+        {
+            return false;
+        }
+        windows.insert(space, window.charged());
+        true
     };
     assert!(dispatch(1, None));
     assert!(!dispatch(1, Some(1)));
@@ -862,14 +873,13 @@ fn independent_interrupt_does_not_raise_a_budget_limited_urgent_join() {
     );
     let joined = grant_wake(grant_input(&urgent, &role, &mut budgets, &mut coalescer)).unwrap();
     assert_eq!(joined.coalesced_level, Some(WakeLevel::Normal));
-    let space = rtk_types::SpaceId::from_bytes([4; 16]);
     let interrupt = WakeRequest::new(WakeLevel::Interrupt, [principal(2)]).unwrap();
     let mut input = grant_input(&interrupt, &role, &mut budgets, &mut coalescer);
     input.consent_ceiling = WakeLevel::Urgent;
     let grant = grant_wake(input).unwrap();
     assert_eq!(grant.granted, WakeLevel::Normal);
     assert_eq!(grant.reason, Some(WakeReason::RecipientPolicy));
-    budgets.limit_dispatch(time(1), space, principal(1), &mut role, false);
+    DispatchWindow::limit_dispatch(None, &mut role, false);
     for (request, consent) in [
         (&urgent, WakeLevel::Interrupt),
         (&interrupt, WakeLevel::Urgent),
@@ -890,4 +900,17 @@ fn independent_interrupt_does_not_raise_a_budget_limited_urgent_join() {
         dispatch_wake(&mut endpoint, dispatch_input(&interrupt, &role)),
         Ok(DispatchDecision::Interrupt { .. })
     ));
+}
+
+#[test]
+fn role_charges_follow_nonoverlapping_grant_windows_even_out_of_order() {
+    let interval = |at, start, next| {
+        DispatchWindow::select(time(at), time(start), DurationMs::from_secs(30), next)
+    };
+    let later = interval(30_001, 30_000, None).unwrap().charged();
+    let earlier = interval(1, 0, Some(later)).unwrap();
+    assert_eq!(earlier.end(), time(30_000));
+    assert_eq!(interval(34_000, 30_000, Some(later)), Some(later));
+    assert!(interval(34_000, 31_000, Some(later)).is_none());
+    assert!(interval(34_000, 0, None).is_none());
 }
