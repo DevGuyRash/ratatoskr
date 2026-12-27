@@ -839,6 +839,7 @@
   },
   "quorum.arrange": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "private": true,
     "quorum": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "target": {
       "kind": "message",

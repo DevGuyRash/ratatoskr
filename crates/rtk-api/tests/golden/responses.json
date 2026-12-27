@@ -145,6 +145,7 @@
       "result": {
         "items": [
           {
+            "reply_review": false,
             "message": {
               "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "seq": 0,
@@ -1331,6 +1332,7 @@
     "operation": "space.auto_admit",
     "reply": {
       "result": {
+        "member_classes": [],
         "confidentiality": "sealed",
         "discoverability": "private",
         "label": "sealed",
@@ -1448,6 +1450,7 @@
     "operation": "dm",
     "reply": {
       "result": {
+        "member_classes": [],
         "confidentiality": "sealed",
         "discoverability": "private",
         "label": "sealed",
@@ -9192,6 +9195,7 @@
     "reply": {
       "result": {
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "private": true,
         "quorum": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "target": {
           "kind": "message",
@@ -9224,6 +9228,7 @@
         "items": [
           {
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "private": true,
             "quorum": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "target": {
               "kind": "message",
@@ -9995,6 +10000,7 @@
     "operation": "space.create",
     "reply": {
       "result": {
+        "member_classes": [],
         "confidentiality": "sealed",
         "discoverability": "private",
         "label": "sealed",
@@ -10033,6 +10039,7 @@
     "operation": "space.fork",
     "reply": {
       "result": {
+        "member_classes": [],
         "confidentiality": "sealed",
         "discoverability": "private",
         "label": "sealed",
@@ -10071,6 +10078,7 @@
     "operation": "space.get",
     "reply": {
       "result": {
+        "member_classes": [],
         "confidentiality": "sealed",
         "discoverability": "private",
         "label": "sealed",
@@ -10179,6 +10187,7 @@
       "result": {
         "items": [
           {
+            "member_classes": [],
             "confidentiality": "sealed",
             "discoverability": "private",
             "label": "sealed",
@@ -10313,6 +10322,7 @@
     "operation": "space.update",
     "reply": {
       "result": {
+        "member_classes": [],
         "confidentiality": "sealed",
         "discoverability": "private",
         "label": "sealed",
@@ -10499,6 +10509,7 @@
     "operation": "template.apply",
     "reply": {
       "result": {
+        "member_classes": [],
         "confidentiality": "sealed",
         "discoverability": "private",
         "label": "sealed",
@@ -10635,6 +10646,7 @@
         "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "recovery_proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "solo": {
+          "member_classes": [],
           "confidentiality": "sealed",
           "discoverability": "private",
           "label": "sealed",
