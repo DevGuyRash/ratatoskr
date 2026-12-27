@@ -3915,6 +3915,7 @@ mod shortener {
         key: &'static str,
         /// Answer a create with another alias, as a hostile or broken shortener would.
         wrong_alias: bool,
+        shared: bool,
         /// Lose every create's answer after the shortener acted.
         lose_answer: bool,
         creates: Mutex<u32>,
@@ -3951,7 +3952,21 @@ mod shortener {
             expires: Timestamp,
             permit: &EffectPermit,
         ) -> Result<Finish, CallResult> {
-            let clause = self.clause(name);
+            let mut clause = self.clause(name);
+            let mut params = params;
+            if self.shared {
+                let origin = rtk_net::Origin::parse(&self.origin).unwrap();
+                if !rtk_links::shortener::listed(&self.network, &origin).await {
+                    return Err(CallResult::NotSent);
+                }
+                clause.parameters.insert(
+                    "hosting".into(),
+                    rtk_secrets::policy::ParameterRule::Enumeration(
+                        ["shared-operator".into()].into(),
+                    ),
+                );
+                params.insert("hosting".into(), Parameter::Text("shared-operator".into()));
+            }
             let input = PlanInput {
                 model_reservation: None,
                 operation: Adapter.manifest().operation(name).unwrap(),
@@ -4186,6 +4201,7 @@ mod shortener {
                 caller: self.world.alice.principal,
                 now: self.world.pki.now(),
                 key: "author-one",
+                shared: false,
                 wrong_alias,
                 lose_answer,
                 creates: Mutex::new(0),
@@ -4326,7 +4342,12 @@ mod shortener {
         assert_eq!(alice.link_short_url(link).await.unwrap(), None);
 
         // The endpoint shortens the live link through its custodian, once.
-        let custody = shop.custody(false, false);
+        let mut custody = shop.custody(false, false);
+        let version = rtk_links::shortener::SHARED_VERSIONS.first();
+        if let Some(version) = version {
+            shop.fake.set_version(version);
+            custody.shared = true;
+        }
         let short = shop
             .world
             .client
@@ -4382,6 +4403,7 @@ mod shortener {
             Outcome::PolicyDenied
         );
         assert!(alice.links_to_unshorten().await.unwrap().is_empty());
+        shop.fake.set_version("unlisted");
         shop.world
             .client
             .revoke_link(shop.space, link)
@@ -4395,6 +4417,24 @@ mod shortener {
             404
         );
         assert_eq!(alice.links_to_unshorten().await.unwrap(), vec![link]);
+        if let Some(version) = version {
+            let before = shop.fake.authenticated_requests();
+            assert_eq!(
+                shop.world
+                    .client
+                    .unshorten_link(link, &custody)
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::TargetUnavailable
+            );
+            assert_eq!(shop.fake.authenticated_requests(), before);
+            assert_eq!(
+                shop.row(&custody, short.as_str()).await["longUrl"],
+                created.summary.public_url.as_str()
+            );
+            shop.fake.set_version(version);
+        }
         shop.world
             .client
             .unshorten_link(link, &custody)
