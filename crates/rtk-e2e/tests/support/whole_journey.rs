@@ -29,8 +29,10 @@ macro_rules! cases {
             for (package, name) in [("rtk-cli","rtk"), ("rtkd","rtkd"), ("rtk-broker","rtk-broker")] {
                 support::binary(package, name).await;
             }
-            tokio::time::timeout(Duration::from_secs(240), journey(Backend::$backend, $pb))
-                .await.expect(concat!(stringify!($name), " exceeded 240 seconds; see last step"));
+            let start = std::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(240), journey(Backend::$backend, $pb)).await;
+            eprintln!("{} after binary setup: {:?}", stringify!($name), start.elapsed());
+            result.expect(concat!(stringify!($name), " exceeded 240 seconds; see last step"));
         }
     )+};
 }
@@ -359,7 +361,7 @@ async fn journey(backend: Backend, pb: u8) {
         assert!(other.may_reconcile && other.evidence_gap, "{other:?}");
         eprintln!("PB4: request confirmation on the separate device");
         let proposal = reconcile(&b, request, true, true).await.unwrap();
-        Box::pin(settle_gap(
+        let approved_attempt = Box::pin(settle_gap(
             &b,
             request,
             proposal,
@@ -387,6 +389,19 @@ async fn journey(backend: Backend, pb: u8) {
             "gap reopened on restart"
         );
         let settled = explain(&b, ExplainTarget::Request(request)).await;
+        let detail = settled.detail.as_ref().expect("restored request details");
+        let decisions = detail["request"]["reconciliations"]
+            .as_array()
+            .expect("the decision survives restart");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(
+            decisions[0].get("attempt"),
+            Some(&serde_json::json!(approved_attempt))
+        );
+        assert_eq!(
+            decisions[0]["resolution"],
+            serde_json::json!(rtk_proto::Resolution::ConfirmedDone)
+        );
         assert!(
             !settled
                 .denials
@@ -828,7 +843,7 @@ async fn settle_gap(
     request: RequestId,
     proposal: rtk_types::ProposalId,
     controller: &second_device::SecondDevice,
-) {
+) -> Option<rtk_types::AttemptId> {
     let daemon = &b.daemon;
     let id = proposal.to_string();
     let local = org_daemons::reply(daemon, &["confirm", &id]).await;
@@ -902,6 +917,7 @@ async fn settle_gap(
         pending(b, request).await.is_none()
     })
     .await;
+    gap.attempt
 }
 
 async fn denied(env: &Env, address: SocketAddr, phone: &common::Identity) {

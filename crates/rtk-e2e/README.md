@@ -63,14 +63,14 @@ Run `cargo test --locked -p rtk-e2e --test postgres_scale acknowledged_work_surv
 
 ## Native crash, takeover and restore cases
 
-Run `cargo test --locked -p rtk-e2e --test extensions whole_journey::sqlite_pb3 -- --exact --nocapture` on Linux x86-64. Substitute one of the exact suffixes below. Build time is separate from the 90 second journey deadline. Each case uses two daemons with distinct principals and devices and their CLI, a standalone broker, external witnesses and the testkit HTTPS and S3 services. The object store is independent of the disposable primary but runs on the same machine. The explicit claim expires after 12 seconds. Each row adds the named E3 cut to an E2 cut at PB3 and broker cuts before and after the revocation append. Five cases per store are the minimum for five different E3 cuts with one E3 request apiece.
+Run `cargo test --locked -p rtk-e2e --test extensions whole_journey::sqlite_pb3 -- --exact --nocapture` on Linux x86-64. Substitute one of the exact suffixes below. Each case reports elapsed time after binary setup. The target is well under two minutes. A four-minute test timeout leaves room to diagnose slow restarts on shared runners. Each case uses two daemons with distinct principals and devices and their CLI, a standalone broker, external witnesses and the testkit HTTPS and S3 services. The object store is independent of the disposable primary but runs on the same machine. The explicit claim expires after 12 seconds. Each row adds the named E3 cut to an E2 cut at PB3 and broker cuts before and after the revocation append. Five cases per store are the minimum for five different E3 cuts with one E3 request apiece.
 
 | SQLite | PostgreSQL | E3 and restore |
 |---|---|---|
 | `sqlite_pb1` | `postgres_pb1` | No attempt. B makes the first call. |
 | `sqlite_pb2` | `postgres_pb2` | Attempt without a call. Reconcile as not done. E2 provider ignores keys. |
 | `sqlite_pb3` | `postgres_pb3` | Call without outcome. Restore intact and reconcile as done. |
-| `sqlite_pb4` | `postgres_pb4` | Recorded outcome. Restore with the later evidence missing. Require fail-closed and the named gap before recovering the missing objects and seeking a confirmed decision. B’s own shell must leave the proposal pending. A separately enrolled device of B confirms it. Restart B and require both the proposal and the gap to be gone. |
+| `sqlite_pb4` | `postgres_pb4` | Recorded outcome. Restore with the later evidence missing. Require fail-closed and the named gap before recovering the missing objects and seeking a confirmed decision. B’s own shell must leave the proposal pending. A separately enrolled device of B confirms it. Restart B and require both the proposal and the gap to be gone. The explanation must still name the approved attempt and the confirmed decision. |
 | `sqlite_pb5` | `postgres_pb5` | At least once, first response lost. Count duplicate and restore intact after result queueing. |
 
 | PRD lines | Native observation or gap |
