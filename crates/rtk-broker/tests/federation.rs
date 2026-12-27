@@ -4953,11 +4953,25 @@ async fn revocation_propagation(env: Env) {
     let mut phone = Client::connect(pair.b.addr, &env.ca, &phone_id).await;
     let (_space, _) = space_with(&mut alice, &mut [&mut laptop, &mut phone]).await;
 
+    let started = tokio::time::Instant::now();
     let ack: AuthorityAck =
         open_or_refusal(&laptop.call(&revoke_device(&laptop_id, &phone_id)).await).unwrap();
     assert!(!ack.deduplicated);
     assert_eq!(phone.ended(WAIT).await, Some(Some(Outcome::PolicyDenied)));
-    let took = await_events(&env, &pair.a_site.stores, &laptop_id, 1).await;
+    await_events(&env, &pair.a_site.stores, &laptop_id, 1).await;
+    let remote = pair.a.running.authority();
+    let target = RevocationTarget::Device {
+        principal: laptop_id.principal,
+        device: phone_id.device,
+    };
+    while !remote.revoked(target.clone()).await.unwrap() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "peer did not apply the removal"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let took = started.elapsed();
     assert!(
         took < Duration::from_secs(5)
             && took.as_millis()

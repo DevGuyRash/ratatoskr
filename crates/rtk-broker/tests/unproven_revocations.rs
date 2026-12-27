@@ -1250,18 +1250,23 @@ async fn local_revocation(stop: bool) {
         tokio::time::timeout(Duration::from_secs(25), owner.stop())
             .await
             .expect("writer stopped");
-        assert_eq!(
-            env.journal_head(Db::Authority, scope).await.position,
-            before + 1
-        );
-        // One 10 s lease plus polling and scheduling margin. No retry, restart or new write.
-        let (told, ended) = tokio::join!(
-            async {
-                let mut peer = partner.replay_to(&second, &other, &[]).await;
-                received(&mut peer, target, Duration::from_secs(18)).await
-            },
-            idle.ended(Duration::from_secs(18))
-        );
+        // One 10 s lease plus polling and scheduling margin. Include the
+        // handshake. No retry, restart or new write.
+        let (told, ended) = tokio::time::timeout(Duration::from_secs(18), async {
+            assert_eq!(
+                env.journal_head(Db::Authority, scope).await.position,
+                before + 1
+            );
+            tokio::join!(
+                async {
+                    let mut peer = partner.replay_to(&second, &other, &[]).await;
+                    received(&mut peer, target, WAIT).await
+                },
+                idle.ended(WAIT)
+            )
+        })
+        .await
+        .expect("the partner and idle device both learn within 18 seconds");
         assert!(
             told,
             "survivor did not tell the partner, session ended with {ended:?}"
@@ -1289,11 +1294,13 @@ async fn local_revocation(stop: bool) {
         peer
     });
     open_or_refusal::<AuthorityAck>(&response).unwrap();
-    assert!(received(&mut neighbor, target, WAIT).await);
-    assert_eq!(
-        idle.ended(Duration::from_secs(7)).await,
-        Some(Some(rtk_types::Outcome::PolicyDenied))
+    let ordinary = Duration::from_secs(5);
+    let (told, ended) = tokio::join!(
+        received(&mut neighbor, target, ordinary),
+        idle.ended(ordinary)
     );
+    assert!(told);
+    assert_eq!(ended, Some(Some(rtk_types::Outcome::PolicyDenied)));
     client.close().await;
     drop((neighbor, idle));
     owner.stop().await;
