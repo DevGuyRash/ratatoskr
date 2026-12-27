@@ -34,6 +34,7 @@ on_both! {
     each_recovery_takes_the_code_the_last_one_brought => recovery_codes;
     only_changes_that_count_for_readers_spend_codes_or_add_objectors => recorded_codes;
     a_rotated_key_cannot_admit_another_device => rotated_key_owner;
+    a_listed_key_stays_taken_without_a_journal_admission => listed_without_admission;
     a_linked_device_keeps_its_original_key_when_first_listed_after_rotation => linked_before_listing;
     order_review_recovery_after_reversed_changes => reversed_changes;
     a_settled_code_stays_in_force_without_the_device_that_settled => recovery_settled;
@@ -2977,4 +2978,56 @@ async fn recorded_codes(env: Env) {
     let (_, at) = journaled(&env, &mut session, record).await;
     assert_ne!(objects(&env, broker.addr, &child, &last, at).await, 200);
     assert_eq!(objects(&env, broker.addr, &founder, &last, at).await, 200);
+}
+
+/// §4.6. A device listed by the authority before this journal has a key
+/// even when the journal has no usable proof for its admission.
+async fn listed_without_admission(env: Env) {
+    use rtk_identity::{DeviceProof, DeviceSetChange, IdentityRecord};
+    let broker = env.start(Start::default()).await;
+    let first = env.org.identity();
+    let principal = first.principal;
+    let mut session = Client::connect(broker.addr, &env.ca, &first).await;
+    let mut linked = env.org.device_of(principal);
+    linked.certificate = certificate(
+        principal,
+        linked.device,
+        &linked.key,
+        rtk_proto::Admitter::Device(first.device),
+        &first.key,
+    );
+    let previous = listed(&env, &mut session, &[&first, &linked], None, 0)
+        .await
+        .unwrap();
+    // Same device and issue time as the listing, but no proof from
+    // the linked device. It cannot be replayed as an admission.
+    let change = DeviceSetChange::Admitted {
+        certificate: linked.certificate.clone(),
+        signer: first.key.verifying_key(),
+        proof: DeviceProof::Enrollment,
+    };
+    let receipt = offered(&env, &mut session, IdentityRecord::DeviceSet(change), false)
+        .await
+        .unwrap();
+    let end = receipt.statement.position;
+    let code = recovery_code();
+    let mut candidate = env.org.device_of(principal);
+    std::mem::swap(&mut candidate.key, &mut linked.key);
+    let (record, _) = recovery(&mut candidate, &first, &code);
+    assert_eq!(
+        offered(&env, &mut session, record.clone(), true)
+            .await
+            .err(),
+        Some(Outcome::DeviceDuplicate)
+    );
+    listed(&env, &mut session, &[&first], Some(previous), end)
+        .await
+        .unwrap();
+    assert_eq!(
+        offered(&env, &mut session, record, true).await.err(),
+        Some(Outcome::DeviceDuplicate)
+    );
+    assert_eq!(journal_end(&mut session).await, end);
+    let (fresh, _) = recovery(&mut env.org.device_of(principal), &first, &code);
+    offered(&env, &mut session, fresh, true).await.unwrap();
 }
