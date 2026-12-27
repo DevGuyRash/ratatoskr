@@ -671,7 +671,7 @@ async fn explain(
         if result["unknown"].is_null() && (!missing.is_empty() || entries.is_err()) {
             result["unknown"] = serde_json::json!([]);
         }
-        if let Some(unknown) = result["unknown"].as_array_mut() {
+        if let Some(unknown) = result.get_mut("unknown").and_then(Value::as_array_mut) {
             unknown.extend(missing.into_iter().map(Value::String));
         }
         match entries {
@@ -690,7 +690,7 @@ async fn explain(
                     serde_json::to_value(heads).map_err(|_| Error::malformed("authority heads"))?;
             }
             Err(error) if offline(&error) => {
-                if let Some(unknown) = result["unknown"].as_array_mut() {
+                if let Some(unknown) = result.get_mut("unknown").and_then(Value::as_array_mut) {
                     unknown.push(Value::String("authority journal positions".into()));
                 }
             }
