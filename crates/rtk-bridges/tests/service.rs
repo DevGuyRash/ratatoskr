@@ -79,13 +79,48 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     attach::publish(&s.alice.endpoint, &s.a, &s.attacher)
         .await
         .unwrap();
-    // Once the announcement is sequenced the round adopts it.
-    let adopted = until(&s.member.endpoint, || async {
+    // Delay the first registration lookup after membership is established.
+    // A definite refusal here would permanently skip this attachment.
+    let outsider = s
+        .world
+        .member(
+            9220,
+            rtk_proto::PrincipalKind::Human,
+            rtk_types::KeyCustody::PrincipalHeld,
+        )
+        .await;
+    let client = s.world.client(&outsider).await;
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    rtk_env::failpoints::pause_once("broker.bridge_get", async move {
+        entered.send(()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    });
+    let hidden = async {
+        use rtk_types::HasOutcome;
+        tokio::time::timeout(sdk::WAIT, waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        for space in [s.space, rtk_types::SpaceId::from_bytes([94; 16])] {
+            let query = rtk_broker::wire::BridgeGet {
+                space,
+                registration: s.id,
+                device: s.alice.device,
+            };
+            let start = tokio::time::Instant::now();
+            let answer = client
+                .request::<_, rtk_broker::wire::BridgeStatus>(&query, sdk::WAIT)
+                .await;
+            assert_eq!(answer.unwrap_err().outcome(), Outcome::NotFound);
+            assert!(start.elapsed() >= std::time::Duration::from_millis(250));
+        }
+    };
+    let adoption = until(&s.member.endpoint, || async {
         let round = service.round().await;
         let adopted = round.adopted.unwrap();
         (!adopted.is_empty()).then_some(adopted)
-    })
-    .await;
+    });
+    let (adopted, ()) = tokio::join!(adoption, hidden);
     assert_eq!(adopted, [Adoption::Adopted(s.id)]);
     // Bob opts in and speaks; a platform user speaks; the platform connection then fails.
     s.opts_in(&s.bob, &s.b).await;

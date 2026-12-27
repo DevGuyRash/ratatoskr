@@ -3733,6 +3733,7 @@ where
             // learn of its removal without holding any administrative right.
             member_of(shared, &caller, input.space).await?;
             visibility.established();
+            rtk_env::failpoints::rendezvous("broker.bridge_get").await;
             let authority = crate::context::authority(shared);
             let Some((registrant, rtk_proto::RegistrationKind::Bridge)) = authority
                 .registration_owner(input.space, input.registration)
