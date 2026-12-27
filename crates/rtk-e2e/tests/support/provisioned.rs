@@ -314,7 +314,7 @@ pub async fn confirmed(
             rendered: rendered.digest,
             channel: rtk_proto::CeremonyChannel::SeparateDevice,
             device,
-            confirmed_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+            confirmed_at: daemon.now(),
         },
         key,
     )

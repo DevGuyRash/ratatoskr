@@ -43,6 +43,14 @@ pub async fn binary(package: &'static str, name: &'static str) -> PathBuf {
         .unwrap()
 }
 
+async fn timed_binary(name: &'static str) -> PathBuf {
+    tokio::task::spawn_blocking(move || {
+        rtk_testkit::bin_path_with_features(name, name, &["test-clock"])
+    })
+    .await
+    .unwrap()
+}
+
 pub struct Process {
     pub child: Child,
     pub stdout: PathBuf,
@@ -100,12 +108,28 @@ impl Process {
         failpoints: Option<&str>,
         restore: bool,
     ) -> (Self, std::net::SocketAddr, String) {
-        let executable = binary("rtk-broker", "rtk-broker").await;
+        Self::broker_at(config, captures, failpoints, restore, 0).await
+    }
+    pub async fn broker_at(
+        config: &Path,
+        captures: &Path,
+        failpoints: Option<&str>,
+        restore: bool,
+        elapsed_ms: u64,
+    ) -> (Self, std::net::SocketAddr, String) {
+        let executable = if elapsed_ms == 0 {
+            binary("rtk-broker", "rtk-broker").await
+        } else {
+            timed_binary("rtk-broker").await
+        };
         let mut command = rtk_testkit::crash_command(executable);
         if restore {
             command.arg("--restore");
         }
-        command.arg(config).env_clear();
+        command
+            .arg(config)
+            .env_clear()
+            .env("RTK_TEST_ELAPSED_MS", elapsed_ms.to_string());
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
         }
@@ -151,6 +175,7 @@ pub struct Daemon {
     pub client: rtk_api::LocalClient,
     pub authorization: zeroize::Zeroizing<String>,
     executable: PathBuf,
+    elapsed_ms: u64,
     failpoints: Option<String>,
 }
 impl Daemon {
@@ -162,13 +187,14 @@ impl Daemon {
         let state = tempfile::tempdir().unwrap();
         let executable = binary("rtkd", "rtkd").await;
         let (process, client, authorization) =
-            Self::launch(state.path(), &executable, None, true).await;
+            Self::launch(state.path(), &executable, None, true, 0).await;
         Self {
             state,
             process: Some(process),
             client,
             authorization,
             executable,
+            elapsed_ms: 0,
             failpoints: None,
         }
     }
@@ -206,13 +232,14 @@ impl Daemon {
         failpoints: Option<String>,
     ) -> Self {
         let (process, client, authorization) =
-            Self::launch(state.path(), &executable, failpoints.as_deref(), false).await;
+            Self::launch(state.path(), &executable, failpoints.as_deref(), false, 0).await;
         Self {
             state,
             process: Some(process),
             client,
             authorization,
             executable,
+            elapsed_ms: 0,
             failpoints,
         }
     }
@@ -221,6 +248,7 @@ impl Daemon {
         executable: &Path,
         failpoints: Option<&str>,
         person: bool,
+        elapsed_ms: u64,
     ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
@@ -235,7 +263,8 @@ impl Daemon {
             // As an installed one: a command that names its agent finds the daemon by its state.
             .arg("--share-token")
             .args(person.then_some("--person"))
-            .env_clear();
+            .env_clear()
+            .env("RTK_TEST_ELAPSED_MS", elapsed_ms.to_string());
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
         }
@@ -294,6 +323,16 @@ impl Daemon {
         .expect("daemon readiness");
         (process, client, authorization)
     }
+    pub fn now(&self) -> rtk_types::Timestamp {
+        rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(rtk_types::DurationMs::from_millis(self.elapsed_ms))
+    }
+    pub async fn restart_at(&mut self, elapsed_ms: u64) {
+        assert!(elapsed_ms >= self.elapsed_ms);
+        self.elapsed_ms = elapsed_ms;
+        self.executable = timed_binary("rtkd").await;
+        self.restart().await;
+    }
     pub async fn restart(&mut self) {
         let failpoints = self.failpoints.clone();
         self.relaunch(failpoints.as_deref()).await;
@@ -304,8 +343,14 @@ impl Daemon {
     }
     async fn relaunch(&mut self, failpoints: Option<&str>) {
         drop(self.process.take());
-        let (process, client, authorization) =
-            Self::launch(self.state.path(), &self.executable, failpoints, false).await;
+        let (process, client, authorization) = Self::launch(
+            self.state.path(),
+            &self.executable,
+            failpoints,
+            false,
+            self.elapsed_ms,
+        )
+        .await;
         self.process = Some(process);
         self.client = client;
         self.authorization = authorization;

@@ -10,8 +10,6 @@ use rtk_api::{
 };
 use rtk_types::{Confidentiality, Discoverability};
 use serde_json::{Value, json};
-#[path = "../../../rtkd-core/tests/support/ops_l_api.rs"]
-mod timed_api;
 use std::{fs, time::Duration};
 
 pub async fn up(person: &Daemon, remote: &str) -> UpResult {
@@ -441,50 +439,17 @@ pub async fn admit_after_stop(
     welcome["text"].clone()
 }
 
-/// Drive the real command and daemon API against the stopped agent's
-/// durable store. Only its endpoint clock advances. No server or operator
-/// option can select a different time for a membership decision.
-pub async fn enter_three_days_later(who: &Daemon, enter: &Value) -> Value {
-    use rtk_env::{Clock, ManualClock, SystemClock};
-    use rtkd_core::endpoint::{EndpointRuntime, EnrollAs};
-    use std::sync::Arc;
-    assert!(who.process.is_none());
-    let state = who.state.path();
-    let clock = Arc::new(ManualClock::new(SystemClock.now()));
-    clock.advance(rtk_types::DurationMs::from_days(3));
-    let runtime = Arc::new(
-        EndpointRuntime::open_at(state, &EnrollAs::Agent, clock)
-            .await
-            .unwrap(),
-    );
-    let api = timed_api::Api::start(state, runtime.clone()).await;
-    let token = api.context().tokens.mint(&mut rand_core::OsRng).unwrap();
-    let output = tokio::process::Command::new(crate::support::binary("rtk-cli", "rtk").await)
-        .env_clear()
-        .current_dir(state)
-        .env("RTK_API_SOCKET", state.join("api.sock"))
-        .env("RTK_API_TOKEN", token.authorization_header().as_str())
-        .args(["--json", "space", "recover", "--args", &enter.to_string()])
-        .output()
-        .await
-        .unwrap();
-    let reply: Value = serde_json::from_slice(&output.stdout).expect("late entry reply");
-    let dest = reply["reply"]["result"]["space"]
-        .as_str()
-        .unwrap_or_else(|| panic!("delayed admission: {reply}"))
-        .parse()
-        .unwrap();
+pub const THREE_DAYS: u64 = 3 * 24 * 60 * 60 * 1000;
+
+pub async fn no_admin(who: &Daemon, space: &str, principal: rtk_types::PrincipalId) {
     let authority = completed(
-        api.call::<ops::AuthorityGet>(&rtk_api::dto::AuthorityRequest {
-            space: dest,
-            principal: runtime.principal(),
+        who.call::<ops::AuthorityGet>(&rtk_api::dto::AuthorityRequest {
+            space: space.parse().unwrap(),
+            principal,
             operation: None,
             thread: None,
         })
         .await,
     );
     assert!(!authority.rights.iter().any(|r| r.as_str() == "space:admin"));
-    api.close().await;
-    runtime.shutdown().await;
-    reply["reply"].clone()
 }

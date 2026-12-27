@@ -1688,6 +1688,25 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         welcomes.push((principal, welcome));
     }
     let dest = next.as_str().unwrap();
+    // The replacement and all three participants advance together.
+    // A subsequent daemon restart must not renew an expired deputy role.
+    let _serving = if delayed {
+        drop(_new);
+        let (next_server, _, _) = Process::broker_at(
+            std::path::Path::new(config),
+            &env.path("captures"),
+            None,
+            false,
+            succession::THREE_DAYS,
+        )
+        .await;
+        organizer.restart_at(succession::THREE_DAYS).await;
+        a.restart_at(succession::THREE_DAYS).await;
+        b.restart_at(succession::THREE_DAYS).await;
+        next_server
+    } else {
+        _new
+    };
     for (principal, welcome) in welcomes {
         let who = if principal == alice.principal {
             &mut a
@@ -1695,14 +1714,16 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
             &mut b
         };
         let enter = json!({"step":"enter","welcome":welcome,"receipt":ready["receipt"]});
-        let joined = if delayed && principal == bob.principal {
-            succession::enter_three_days_later(who, &enter).await
-        } else {
-            recovery_step(who, enter.clone()).await
-        };
+        let joined = recovery_step(who, enter.clone()).await;
         assert_eq!(joined["result"]["space"], next, "{joined}");
+        if delayed {
+            succession::no_admin(who, dest, principal).await;
+        }
         who.restart().await;
         assert_eq!(joined, recovery_step(who, enter).await);
+        if delayed {
+            succession::no_admin(who, dest, principal).await;
+        }
     }
     succession::send_after_growth(&a, &ka, alice.device, dest, "on the new writer").await;
     receives(&b, "on the new writer").await;

@@ -3471,13 +3471,9 @@ async fn interrupted_extension(
             }
             drop(people[2].process.take());
             let opened = succession::open_after_stops(daemon, &name, dest, &file, path).await;
-            let (mut replacement, _, _) = support::Process::broker(
-                &config,
-                &env.path("captures"),
-                Some("succession.settlement_applied=crash"),
-                false,
-            )
-            .await;
+            let (initial, _, _) =
+                support::Process::broker(&config, &env.path("captures"), None, false).await;
+            let mut welcomes = Vec::new();
             for (index, (principal, answer)) in answers.into_iter().enumerate() {
                 let point = if index == 0 {
                     "succession.admission_saved"
@@ -3486,17 +3482,34 @@ async fn interrupted_extension(
                 };
                 let welcome =
                     succession::admit_after_stop(daemon, principal, answer, Some(point)).await;
-                let member = &mut people[1 + index];
-                let enter = json!({"step":"enter","welcome":welcome,"receipt":opened["receipt"]});
-                let joined = if index == 0 {
-                    recovery_step(member, enter.clone()).await
-                } else {
-                    succession::enter_three_days_later(member, &enter).await
-                };
-                assert_eq!(&joined["result"]["space"], dest, "{joined}");
-                member.restart().await;
-                assert_eq!(joined, recovery_step(member, enter).await);
+                welcomes.push((principal, welcome));
             }
+            let [(peer, early), (agent, late)] = welcomes.as_slice() else {
+                panic!("expected two Welcomes");
+            };
+            let enter = json!({"step":"enter","welcome":early,"receipt":opened["receipt"]});
+            let joined = recovery_step(&people[1], enter.clone()).await;
+            assert_eq!(&joined["result"]["space"], dest, "{joined}");
+            drop(initial);
+            let (mut replacement, _, _) = support::Process::broker_at(
+                &config,
+                &env.path("captures"),
+                Some("succession.settlement_applied=crash"),
+                false,
+                succession::THREE_DAYS,
+            )
+            .await;
+            daemon.restart_at(succession::THREE_DAYS).await;
+            people[1].restart_at(succession::THREE_DAYS).await;
+            assert_eq!(joined, recovery_step(&people[1], enter).await);
+            succession::no_admin(&people[1], dest.as_str().unwrap(), *peer).await;
+            people[2].restart_at(succession::THREE_DAYS).await;
+            let enter = json!({"step":"enter","welcome":late,"receipt":opened["receipt"]});
+            let joined = recovery_step(&people[2], enter.clone()).await;
+            assert_eq!(&joined["result"]["space"], dest, "{joined}");
+            people[2].restart().await;
+            assert_eq!(joined, recovery_step(&people[2], enter).await);
+            succession::no_admin(&people[2], dest.as_str().unwrap(), *agent).await;
             let name = dest.as_str().unwrap();
             succession::send_after_growth(
                 &people[1],
@@ -3525,8 +3538,14 @@ async fn interrupted_extension(
                     .contains("succession.settlement_applied: crash")
             );
             drop(replacement);
-            let (_replacement, _, _) =
-                support::Process::broker(&config, &env.path("captures"), None, false).await;
+            let (_replacement, _, _) = support::Process::broker_at(
+                &config,
+                &env.path("captures"),
+                None,
+                false,
+                succession::THREE_DAYS,
+            )
+            .await;
             let mut first = serde_json::Value::Null;
             for _ in 0..2 {
                 daemon.restart().await;

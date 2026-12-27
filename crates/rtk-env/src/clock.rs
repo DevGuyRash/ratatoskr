@@ -22,6 +22,18 @@ impl Clock for SystemClock {
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        // Process journeys (§15.4) must keep elapsed time across exec,
+        // including replacement of every peer and the ordering service.
+        #[cfg(feature = "test-clock")]
+        let ms = {
+            static OFFSET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            ms.saturating_add(*OFFSET.get_or_init(|| {
+                std::env::var("RTK_TEST_ELAPSED_MS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_default()
+            }))
+        };
         Timestamp::from_millis(ms)
     }
 }

@@ -15,6 +15,7 @@ path = "src/bin/rtk-broker.rs"
 test = false
 
 [features]
+test-clock = ["rtk-env/test-clock"]
 default = ["postgres", "raft", "gateway-links", "acme", "ohttp"]
 acme = ["rtk-net/acme"]
 ohttp = ["rtk-net/ohttp"]
