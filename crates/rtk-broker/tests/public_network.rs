@@ -70,7 +70,12 @@ fn missing_handle() -> Vec<u8> {
 
 #[cfg(feature = "ohttp")]
 async fn relayed_lookup(https: &Https, config: &[u8]) -> (u16, Vec<u8>) {
-    let (encrypted, context) = encapsulate(config, "POST", "/v1/kt/lookup", false, false);
+    relayed_read(https, config, "POST", "/v1/kt/lookup").await
+}
+
+#[cfg(feature = "ohttp")]
+async fn relayed_read(https: &Https, config: &[u8], method: &str, path: &str) -> (u16, Vec<u8>) {
+    let (encrypted, context) = encapsulate(config, method, path, false, false);
     let response = https
         .request(
             "POST",
@@ -345,6 +350,55 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
     assert_eq!(refusal.status, 429);
     assert_eq!(refusal.body.as_slice(), b"kt-lookup-address-limit");
     broker.shutdown().await;
+
+    // Leave envelope headroom so an inner 429 can only come from that read's limit.
+    config.rate.oblivious_requests.count = 6;
+    config.rate.link_fetches.count = 1;
+    config.rate.feeds.count = 1;
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    let mut ordinary = Https::new(broker.local_addr, &env.ca);
+    ordinary.local_address = Some([127, 0, 0, 3].into());
+    let mut statuses = Vec::new();
+    for path in ["/v1/directory", "/l/missing"] {
+        for _ in 0..2 {
+            statuses.push(relayed_read(&ordinary, keys, "GET", path).await.0);
+        }
+    }
+    // Feeds are outside the gateway allowlist, even with a well-formed space ID.
+    let feed = "/v1/feeds/00000000000000000000000000000001.json";
+    for _ in 0..2 {
+        let (encrypted, _) = encapsulate(keys, "GET", feed, false, false);
+        statuses.push(
+            ordinary
+                .request(
+                    "POST",
+                    "/v1/ohttp",
+                    encrypted,
+                    &[("content-type", "message/ohttp-req".into())],
+                )
+                .await
+                .status,
+        );
+        statuses.push(ordinary.request("GET", feed, vec![], &[]).await.status);
+    }
+    broker.shutdown().await;
+
+    // An IPv4 client on a dual-stack listener arrives as an IPv4-mapped IPv6 peer.
+    #[cfg(target_os = "linux")]
+    {
+        config.server.listen = "[::ffff:127.0.0.1]:0".parse().unwrap();
+        let broker = rtk_broker::launch(&config, false).await.unwrap();
+        let client = Https::new(([127, 0, 0, 1], broker.local_addr.port()).into(), &env.ca);
+        for _ in 0..2 {
+            statuses.push(relayed_lookup(&client, keys).await.0);
+        }
+        broker.shutdown().await;
+    }
+    let mut expected = vec![200, 429, 404, 429, 404, 404, 404, 429];
+    if cfg!(target_os = "linux") {
+        expected.extend([404, 404]);
+    }
+    assert_eq!(statuses, expected);
 }
 
 #[tokio::test]
