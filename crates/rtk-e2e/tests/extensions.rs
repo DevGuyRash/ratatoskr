@@ -3255,12 +3255,16 @@ async fn interrupted_extension(
     daemon.restart().await;
     let owner = succession::up(&daemon, &remote).await;
     let space = group(&daemon).await;
-    if fresh {
-        succession::up(&people[0], &remote).await;
+    let last_writer = if fresh {
+        let key = provisioned::device_key(&mut people[0]).await;
+        let who = succession::up(&people[0], &remote).await;
         for member in &people {
             succession::join_group(&daemon, member, space).await;
         }
-    }
+        Some((key, who.device))
+    } else {
+        None
+    };
     let name = space.to_string();
     let e = Endpoint {
         thread: main_thread(&daemon, space).await,
@@ -3275,6 +3279,17 @@ async fn interrupted_extension(
         "ext:grant:output",
     ])
     .await;
+    let (state, config, _) = replacement_config(&env, &remote);
+    let path = config.to_str().unwrap();
+    let (_, candidate) = e
+        .daemon
+        .cli(&["operator", "succession", "--config", path], None)
+        .await;
+    let broker = candidate["broker"].as_str().unwrap();
+    // The group has one administrator. Naming the operator does not give
+    // the operator that administrator's vote.
+    done(&e.daemon, &["space", "successors", &name, "--name", broker]).await;
+    // The declaration belongs to the generation that names the replacement.
     let installation = e.install_namespace("test.net").await;
     let mut k = Keyed {
         e,
@@ -3282,20 +3297,6 @@ async fn interrupted_extension(
         fake,
         origin,
     };
-    let (state, config, _) = replacement_config(&env, &remote);
-    let path = config.to_str().unwrap();
-    let (_, candidate) =
-        k.e.daemon
-            .cli(&["operator", "succession", "--config", path], None)
-            .await;
-    let broker = candidate["broker"].as_str().unwrap();
-    // The group has one administrator. Naming the operator does not give
-    // the operator that administrator's vote.
-    done(
-        &k.e.daemon,
-        &["space", "successors", &name, "--name", broker],
-    )
-    .await;
     k.fake
         .queue(rtk_testkit::Disposition::DelayAfter(Duration::from_secs(
             25,
@@ -3313,16 +3314,13 @@ async fn interrupted_extension(
         }
     }
     assert!(!k.e.daemon.process.as_mut().unwrap().wait().await.success());
-    if fresh {
-        done(
+    if let Some((key, device)) = last_writer {
+        succession::send_after_growth(
             &people[0],
-            &[
-                "send",
-                "--space",
-                &name,
-                "--text",
-                "after the executor stopped",
-            ],
+            &key,
+            device,
+            &name,
+            "after the executor stopped",
         )
         .await;
         for member in people.iter().skip(1) {
@@ -3484,9 +3482,12 @@ async fn interrupted_extension(
                 assert_eq!(joined, recovery_step(member, enter).await);
             }
             let name = dest.as_str().unwrap();
-            done(
+            succession::send_after_growth(
                 &people[1],
-                &["send", "--space", name, "--text", "work continues"],
+                &returning[0].2,
+                returning[0].1,
+                name,
+                "work continues",
             )
             .await;
             succession::receives(&people[2], "work continues").await;

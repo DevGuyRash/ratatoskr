@@ -105,6 +105,68 @@ async fn wait_for_audit(state: &std::path::Path, space: rtk_types::SpaceId) {
     .await;
 }
 
+// Let the recipient publish its introduction card, then answer in its
+// own airlock. An invitation still waiting is never sent a second time.
+async fn direct(
+    a: &Daemon,
+    b: &Daemon,
+    owner: &rtk_api::dto::UpResult,
+    other: &rtk_api::dto::UpResult,
+    key: &rtk_crypto::SigningKey,
+) -> Value {
+    let peer = other.principal.to_string();
+    let mut retry = false;
+    let mut accepted = false;
+    tokio::time::timeout(Duration::from_secs(220), async {
+        loop {
+            let mut args = vec!["dm", peer.as_str()];
+            if retry {
+                args.push("--new");
+            }
+            let (_, asked) = a.cli(&args, None).await;
+            if asked["reply"]["status"] == "completed" {
+                return asked["reply"]["result"].clone();
+            }
+            retry = asked["reply"]["outcome"] == "not-found";
+            if !retry {
+                assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+                let airlock = done(b, &["airlock", "list"]).await;
+                let held = &airlock["held"][0];
+                if !held.is_null() && !accepted {
+                    assert_eq!(held["sender"], json!(owner.principal));
+                    assert_eq!(held["direct"], true);
+                    let proposal = serde_json::from_value(held["proposal"].clone()).unwrap();
+                    let (_, _, yes) = provisioned::confirmed(b, key, other.device, proposal).await;
+                    let confirm = rtk_api::dto::ConfirmRequest {
+                        proposal,
+                        confirmation: Some(yes),
+                        secret_grants: vec![],
+                    };
+                    let (_, answer) = b
+                        .cli(
+                            &[
+                                "confirm",
+                                "--args",
+                                &serde_json::to_string(&confirm).unwrap(),
+                            ],
+                            None,
+                        )
+                        .await;
+                    assert!(
+                        answer["reply"]["status"] == "completed"
+                            || answer["reply"]["outcome"] == "durably-queued",
+                        "{answer}"
+                    );
+                    accepted = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .expect("direct introduction after publication and acceptance")
+}
+
 async fn journey(env: Env) {
     let (mut people, mut old, remote) = provisioned::direct_pair(&env).await;
     let mut b = people.pop().unwrap();
@@ -126,7 +188,7 @@ async fn journey(env: Env) {
             .unwrap()
             .contains("private notebook")
     );
-    let chat = done(&a, &["dm", &other.principal.to_string()]).await;
+    let chat = direct(&a, &b, &owner, &other, &kb).await;
     let space = chat["space"].as_str().unwrap();
     let list = ["space", "successors", space];
     until("the peer joined the direct conversation", async || {
@@ -578,6 +640,7 @@ async fn group_journey(env: Env) {
                 .await,
         );
     }
+    wait_for_audit(&state, group).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
@@ -595,6 +658,7 @@ async fn group_journey(env: Env) {
             None,
         )
         .await;
+    assert_eq!(offer["broker"], id, "{offer}");
     let path = env.path("group-offer.json");
     fs::write(&path, serde_json::to_vec(&offer).unwrap()).unwrap();
     let file = path.to_str().unwrap();
@@ -807,7 +871,7 @@ async fn group_journey(env: Env) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_saved_quorum_cannot_cut_off_later_work() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (people, mut old, remote) = provisioned::direct_pair(&env).await;
+    let (people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
     let [mut a, other]: [Daemon; 2] = people.try_into().unwrap_or_else(|_| panic!("two members"));
     let key = provisioned::device_key(&mut a).await;
     let owner = up(&a, &remote).await;
@@ -1087,7 +1151,7 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         }
         space
     } else {
-        let chat = done(&a, &["dm", &bob.principal.to_string()]).await;
+        let chat = direct(&a, &b, &alice, &bob, &kb).await;
         chat["space"].as_str().unwrap().parse().unwrap()
     };
     let space_name = space.to_string();
@@ -1134,7 +1198,7 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         .await;
         prior = done(&b, &["state", "read", "--args", &read(name)]).await["seq"].clone();
     }
-    done(&a, &["send", "--space", name, "--text", "agreed stretch"]).await;
+    succession::send_after_growth(&a, &ka, alice.device, name, "agreed stretch").await;
     receives(&b, "agreed stretch").await;
     let last = dropbox::search(&b, space, "agreed stretch").await[0]
         .message
@@ -1667,17 +1731,9 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         who.restart().await;
         assert_eq!(joined, recovery_step(who, enter).await);
     }
-    done(
-        &a,
-        &["send", "--space", dest, "--text", "on the new writer"],
-    )
-    .await;
+    succession::send_after_growth(&a, &ka, alice.device, dest, "on the new writer").await;
     receives(&b, "on the new writer").await;
-    done(
-        &b,
-        &["send", "--space", dest, "--text", "answer in the new group"],
-    )
-    .await;
+    succession::send_after_growth(&b, &kb, bob.device, dest, "answer in the new group").await;
     receives(&a, "answer in the new group").await;
     if different {
         let query = rtk_api::dto::AuthorityRequest {

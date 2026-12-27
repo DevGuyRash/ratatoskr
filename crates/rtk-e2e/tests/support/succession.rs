@@ -228,6 +228,26 @@ pub async fn separated(
     rendered
 }
 
+/// The first message after another member joined may require a
+/// separate approval of the larger audience before it can be queued.
+pub async fn send_after_growth(
+    person: &Daemon,
+    key: &rtk_crypto::SigningKey,
+    device: rtk_types::DeviceId,
+    space: &str,
+    text: &str,
+) {
+    let args = ["send", "--space", space, "--text", text];
+    let (_, reply) = person.cli(&args, None).await;
+    if reply["reply"]["outcome"] == "ceremony-required" {
+        let proposal = &reply["reply"]["proposal_id"];
+        separated(person, key, device, proposal).await;
+        done(person, &args).await;
+    } else {
+        assert_eq!(reply["reply"]["status"], "completed", "{reply}");
+    }
+}
+
 pub async fn receives(person: &Daemon, text: &str) {
     until(text, async || {
         let (_, reply) = person.cli(&["inbox"], None).await;
