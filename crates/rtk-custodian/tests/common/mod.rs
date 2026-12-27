@@ -194,7 +194,6 @@ impl Creator {
             creator_root: self.root,
             space: space(),
             sequencer: None,
-            twin_of: None,
             origin,
             relay_signers: vec![],
             activation: None,

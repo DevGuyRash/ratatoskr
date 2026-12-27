@@ -441,7 +441,6 @@ mod tests {
                     .unwrap(),
                 space,
                 sequencer: None,
-                twin_of: None,
                 origin: rtk_proto::IngestOrigin::Import,
                 relay_signers: Vec::new(),
                 activation: None,

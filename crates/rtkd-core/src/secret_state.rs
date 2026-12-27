@@ -792,7 +792,6 @@ impl Usable {
                 creator_root: record.creator.root,
                 space: record.space,
                 sequencer: Some(sequencer),
-                twin_of: None,
                 origin: crate::ops::secret::creation_origin(&record)?,
                 relay_signers: record.signers.clone(),
                 activation: None,

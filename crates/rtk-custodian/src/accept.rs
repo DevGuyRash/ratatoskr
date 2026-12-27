@@ -185,9 +185,6 @@ impl Custodian {
         } else {
             None
         };
-        if facts.twin_of.is_some() {
-            return Err(Outcome::TwinNotIndependent.into());
-        }
         if let Some(read) = crate::pair::clause(&bundle.policy)? {
             let issuer = bundle
                 .pair

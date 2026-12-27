@@ -198,7 +198,6 @@ pub async fn verify(
         creator_root: rtk_policy::CapabilityRoot::from_bytes(stated.root),
         space: local,
         sequencer: Some(sdk.sequencer_key(local).await.map_err(domain)?),
-        twin_of: None,
         origin: stated.origin,
         relay_signers,
         activation,

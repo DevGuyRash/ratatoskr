@@ -311,8 +311,6 @@ pub struct AcceptFacts {
     pub space: rtk_types::SpaceId,
     /// The space sequencer's key, for sequenced budgets.
     pub sequencer: Option<VerifyingKey>,
-    /// For a twin: the primary secret whose MRA-2 reads it gates.
-    pub twin_of: Option<SecretHandleId>,
     /// How the value was created (the handle's creation-path label).
     pub origin: rtk_proto::IngestOrigin,
     /// KT-authenticated statement keys of the custodians that relayed it, by custodian key.
