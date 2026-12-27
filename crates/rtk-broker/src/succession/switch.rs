@@ -201,10 +201,10 @@ where
             .decided_at
             .ok_or_else(fenced)?,
     };
-    let keys = keys.clone();
+    let signing = keys.signing().clone();
     Ok(journals
         .compute()
-        .submit(move || Signed::sign(receipt, keys.signing()))?
+        .submit(move || Signed::sign(receipt, &signing))?
         .await??)
 }
 
