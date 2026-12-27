@@ -116,6 +116,7 @@ impl Database {
                 owner.threads.push(
                     std::thread::Builder::new()
                         .name("rtk-sqlite-reader".into())
+                        .stack_size(rtk_env::STACK)
                         .spawn(move || {
                             loop {
                                 // Only dequeue under the lock. WAL reads run concurrently.
@@ -134,6 +135,7 @@ impl Database {
         let (sender, receiver) = mpsc::channel(CAPACITY);
         let thread = std::thread::Builder::new()
             .name("rtk-sqlite-writer".into())
+            .stack_size(rtk_env::STACK)
             .spawn(move || writer(connection, receiver))
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         owner.sender = Some(sender);
