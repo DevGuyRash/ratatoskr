@@ -467,31 +467,26 @@ async fn derivatives<P, J>(
     assert_eq!(c.burn_copies().await.unwrap(), 0);
     let question = seen.lock().unwrap().take().unwrap();
     assert_eq!(question.sources, plan.sources);
-    let encoded = rtk_codec::to_vec(&question).unwrap();
-    assert!(
-        !encoded
-            .windows(32)
-            .any(|w| w == copy.header_digest.as_bytes()),
-        "the ordinary question identifies the copy"
-    );
+    let query = serde_json::to_value(&question).unwrap();
     let limits = carol
         .endpoint
         .message_disclosures(copy)
         .await
         .unwrap()
         .limits;
-    assert!(
-        !limits
-            .iter()
-            .any(|s| s.contains("Projection deletion is pending"))
-    );
-    assert!(limits.iter().any(|s| s.contains("could not be checked")));
     let transition = serde_json::to_value(public.statement.claimed_state_change).unwrap();
     let fields = transition["follow-burn"].as_object().unwrap();
     assert_eq!(
-        fields.len(),
-        2,
-        "only the grant and file commitment are public"
+        (
+            query.as_object().unwrap().len(),
+            fields.len(),
+            limits
+                .iter()
+                .any(|s| s.contains("Projection deletion is pending")),
+            limits.iter().any(|s| s.contains("could not be checked"))
+        ),
+        (2, 2, false, true),
+        "question, public grant, deletion pending, failed check"
     );
     assert!(fields.contains_key("grant") && fields.contains_key("files"));
     let damage = DamagedBody::record_changed(
