@@ -122,13 +122,17 @@ impl<'s> Txn<'s> {
     }
     single!(meta, meta_mut, meta, Meta);
     single!(registry, registry_mut, registry, LineageRegistry);
+    /// A missing registration is a refusal with no register change.
+    pub(crate) fn terminate_slot(&mut self, handle: SecretHandleId) -> Result<()> {
+        let mut registry = self.registry().clone();
+        registry.terminate_slot(handle)?;
+        self.registry = Some(registry);
+        Ok(())
+    }
     single!(passports, passports_mut, passports, PassportBook);
     single!(releases, releases_mut, releases, ReleaseBook);
     single!(reflection, reflection_mut, reflection, ReflectionBook);
-    pub(crate) fn issuance_mut(&mut self) -> &mut IssuanceState {
-        self.issuance
-            .get_or_insert_with(|| self.base.issuance.clone())
-    }
+    single!(issuance, issuance_mut, issuance, IssuanceState);
     keyed!(
         deferred,
         deferred_mut,

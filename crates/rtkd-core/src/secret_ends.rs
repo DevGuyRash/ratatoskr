@@ -400,9 +400,13 @@ pub(crate) async fn deliver(
 
 /// What this process told its custodian and its endpoint already.
 pub(crate) type Told = BTreeSet<(SecretHandleId, Word)>;
-/// A new round: everything is said again, except to the endpoint, which keeps what it was told.
-pub(crate) fn next_round(told: &mut Told) {
-    told.retain(|(_, word)| *word == Word::Withdrawn);
+/// Only a supervised child has an observable incarnation. An independent
+/// service may have restored its backup even if its identity is unchanged.
+pub(crate) fn next_round(told: &mut Told, same_child: bool) {
+    told.retain(|(_, word)| {
+        *word == Word::Withdrawn
+            || (same_child && matches!(word, Word::Closed { .. } | Word::Retired(_)))
+    });
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Word {

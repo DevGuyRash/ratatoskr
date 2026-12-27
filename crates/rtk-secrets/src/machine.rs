@@ -357,6 +357,9 @@ impl UseState {
     pub fn revoke(&mut self) {
         self.revoked = true;
     }
+    pub fn burned(&self) -> bool {
+        self.burned
+    }
     pub fn burn(&mut self) {
         self.burned = true;
     }
