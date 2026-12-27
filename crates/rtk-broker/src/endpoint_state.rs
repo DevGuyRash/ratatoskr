@@ -8,6 +8,10 @@ use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Record a rollback floor with the sequencer of just one space (§4.6, §18.4).
+/// This does not replace the signed device registration held at home.
+pub const OBSERVE_SPACE: &str = "endpoint.space-generation";
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceState {
     pub device: rtk_types::DeviceId,
@@ -85,6 +89,22 @@ where
     shared.journals.require_not_fail_closed()?;
     if shared.is_revoked(caller.principal, caller.device).await? {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    if frame.op == OBSERVE_SPACE {
+        let signed: Signed<DeviceState> = crate::wire::decode(&frame.body)?;
+        let state = signed.verify(&caller.key)?;
+        let [(space, _)] = state.epochs.as_slice() else {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        };
+        if state.device != caller.device {
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
+        }
+        crate::session::member_of(shared, caller, *space).await?;
+        observe(shared, caller, state.generation).await?;
+        return Ok(Frame {
+            body: rtk_codec::to_vec(&())?,
+            ..frame.clone()
+        });
     }
     let state_key = crate::wire::state_key("sdk-device-state", caller.device.as_bytes());
     let scope = Scope::Principal(caller.principal);

@@ -633,16 +633,28 @@ impl BrokerClient {
 
     /// Publish a device's current monotonic state after initial space publication.
     pub async fn register_endpoint_state(&self) -> Result<()> {
+        let cap = caps::SIGNATURE_BINDING
+            .parse()
+            .map_err(|_| SdkError::Invalid("capability"))?;
+        if let Some(space) = self.successor_space {
+            // A scoped burn advances the device counter too. Acknowledge
+            // only this space and never mark the home registration done.
+            let state = self
+                .endpoint
+                .run(move |ctx| {
+                    crate::succession::require_ready(ctx, space)?;
+                    crate::recovery_evidence::one_space(ctx, space)
+                })
+                .await?;
+            let frame = self
+                .domain_request(cap, rtk_broker::endpoint_state::OBSERVE_SPACE.into(), state)
+                .await?;
+            return Ok(rtk_codec::from_slice(&frame.body)?);
+        }
         let state = self.endpoint.device_state().await?;
         let generation = state.statement.generation;
         let frame = self
-            .domain_request(
-                caps::SIGNATURE_BINDING
-                    .parse()
-                    .map_err(|_| SdkError::Invalid("capability"))?,
-                "endpoint.register".into(),
-                state.statement,
-            )
+            .domain_request(cap, "endpoint.register".into(), state.statement)
             .await?;
         let () = rtk_codec::from_slice(&frame.body)?;
         self.endpoint
