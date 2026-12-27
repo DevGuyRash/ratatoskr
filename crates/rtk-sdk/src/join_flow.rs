@@ -1017,17 +1017,18 @@ impl Endpoint {
         Ok(())
     }
     /// What the next step of `flow` goes on from. A yes that goes out is stored as sent first, and
-    /// one that ended is told to whoever has to know. `None` if there is nothing to go on with.
+    /// one that ended is told to whoever has to know. `None` if there is nothing to go on with, or the
+    /// exchange changed since this pass began.
     async fn begin_step(&self, flow: Flow) -> Result<Option<Flow>> {
-        if !flow.invites() || flow.until() <= self.now() {
-            return Ok(Some(flow));
-        }
         let request = flow.progress.request;
         let (flow, told) = self
             .run(move |ctx| {
                 let mut flow = flow;
                 if !untouched(ctx, &flow)? {
                     return Ok((None, true));
+                }
+                if !flow.invites() || flow.until() <= ctx.now {
+                    return Ok((Some(flow), true));
                 }
                 if yes_ended(ctx, &flow)? {
                     let told = flow.sent && (flow.told || flow.link.is_some());
