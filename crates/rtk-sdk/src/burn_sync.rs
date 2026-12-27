@@ -269,6 +269,13 @@ impl BrokerClient {
     pub(crate) async fn synchronize_burns_in(&self, spaces: Vec<SpaceId>) -> Result<()> {
         for space in spaces {
             let result = self.synchronize_space_burns(space).await;
+            // Persist the failure on either route. A scoped caller has no
+            // unrelated work and needs the cause before trying again.
+            let failure = result
+                .as_ref()
+                .err()
+                .filter(|_| self.successor_space == Some(space))
+                .map(HasOutcome::outcome);
             self.endpoint
                 .run_changed(move |ctx| {
                     match result {
@@ -291,6 +298,12 @@ impl BrokerClient {
                     Ok(())
                 })
                 .await?;
+            if let Some(outcome) = failure {
+                return Err(SdkError::RecoveryStep {
+                    outcome,
+                    reason: "The sequencer could not verify this space’s burn history. Ask its operator to check continuity of the authority journal and member feed, then refresh again.",
+                });
+            }
         }
         Ok(())
     }
