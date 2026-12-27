@@ -1227,30 +1227,52 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
             .await
             .unwrap();
         let client = runtime.sequencer().await.unwrap();
-        let frame = client
-            .domain_request(
-                rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
-                "endpoint.feeds".into(),
-                FeedQuery {
-                    nonce: [42; 32],
-                    device: runtime.device(),
-                    spaces: Vec::new(),
-                    cursors: Vec::new(),
-                },
-            )
-            .await
-            .unwrap();
-        let snapshot: rtk_proto::Signed<FeedSnapshot> = rtk_codec::from_slice(&frame.body).unwrap();
-        let snapshot = snapshot.verify(&provision.broker).unwrap();
-        assert_eq!(snapshot.nonce, [42; 32]);
-        let heads = snapshot
-            .feeds
-            .as_ref()
-            .unwrap()
-            .verify(&provision.broker)
-            .unwrap();
-        assert!(heads.revocation_head.is_some() && heads.burn_head.is_some());
-        assert!(heads.kt_head.is_none() && heads.kt_at.is_none());
+        let checkpoint = async || {
+            let rtkd_core::roles::AuthorityResponse::Checkpoint(Some(note)) =
+                host.call(AuthorityRequest::Checkpoint).await.unwrap().0
+            else {
+                panic!("missing authority checkpoint")
+            };
+            note.verify_log_signature(&trust.log_key).unwrap();
+            (note.head().size, note.head().root)
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let before = checkpoint().await;
+                let frame = client
+                    .domain_request(
+                        rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                        "endpoint.feeds".into(),
+                        FeedQuery {
+                            nonce: [42; 32],
+                            device: runtime.device(),
+                            spaces: Vec::new(),
+                            cursors: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let snapshot: rtk_proto::Signed<FeedSnapshot> =
+                    rtk_codec::from_slice(&frame.body).unwrap();
+                let snapshot = snapshot.verify(&provision.broker).unwrap();
+                assert_eq!(snapshot.nonce, [42; 32]);
+                let heads = snapshot
+                    .feeds
+                    .as_ref()
+                    .unwrap()
+                    .verify(&provision.broker)
+                    .unwrap();
+                assert!(heads.revocation_head.is_some() && heads.burn_head.is_some());
+                if before == checkpoint().await {
+                    let head = heads.kt_head.as_ref().expect("the log is available");
+                    assert_eq!((head.tree_size, head.root_hash), before);
+                    assert!(heads.kt_at.is_some());
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("a stable authority checkpoint");
         runtime.shutdown().await;
     }
     operator(

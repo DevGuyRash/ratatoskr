@@ -70,6 +70,7 @@ struct DeviceCodeService {
     /// Public listings must leave room for journal and enrollment requests.
     listings: tokio::sync::Semaphore,
     transparency: tokio::sync::Semaphore,
+    feed_reads: tokio::sync::Mutex<()>,
     witnesses: Option<(rtk_sdk::KtTrust, rtk_net::Network)>,
 }
 const LISTINGS: usize = 2;
@@ -113,6 +114,7 @@ impl DeviceCodeService {
                 standing,
                 listings: tokio::sync::Semaphore::new(LISTINGS),
                 transparency: tokio::sync::Semaphore::new(2),
+                feed_reads: tokio::sync::Mutex::new(()),
                 witnesses: None,
             },
             Calls {
@@ -145,16 +147,23 @@ impl DeviceCodeService {
 }
 
 impl DeviceCodeService {
+    fn check_log(&self, note: &rtk_kt::CheckpointNote) -> BrokerResult<()> {
+        if let Some((trust, _)) = &self.witnesses {
+            if note.head().origin != trust.origin {
+                return Err(BrokerError::refused(Outcome::PolicyInputStale));
+            }
+            note.verify_log_signature(&trust.log_key)?;
+        }
+        Ok(())
+    }
+
     // Run the witness requests here, outside the authority's serial IPC
     // loop. Only the log itself can prove growth from a witness's last head.
     async fn checkpoint(&self, note: rtk_kt::CheckpointNote) -> BrokerResult<Vec<u8>> {
         let Some((trust, network)) = &self.witnesses else {
             return Ok(note.as_bytes().to_vec());
         };
-        if note.head().origin != trust.origin {
-            return Err(BrokerError::refused(Outcome::PolicyInputStale));
-        }
-        note.verify_log_signature(&trust.log_key)?;
+        self.check_log(&note)?;
         let signed = rtk_broker::witnessing::cosign(
             network,
             &trust.witnesses,
@@ -433,6 +442,19 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
             }
         })
     }
+    fn feed_head(&self) -> Pending<'_, Option<rtk_kt::LogHead>> {
+        Box::pin(async {
+            // One relay slot at most. No witness calls on the feed path. A
+            // broker-signed head cannot replace direct witness observations.
+            let _turn = self.feed_reads.lock().await;
+            let step = JournalStep::Transparency(rtk_broker::TransparencyQuery::Checkpoint);
+            let AuthorityResponse::Checkpoint(Some(note)) = self.ask(&step).await.ok()? else {
+                return None;
+            };
+            self.check_log(&note).ok()?;
+            Some(note.head().clone())
+        })
+    }
     fn revoked(&self, from: u64) -> Pending<'_, BrokerResult<(u64, Vec<PrincipalId>)>> {
         Box::pin(async move {
             match self.ask(&JournalStep::Revoked(from)).await? {
@@ -496,9 +518,12 @@ mod tests {
             futures::poll!(third),
             std::task::Poll::Ready(Err(BrokerError::Overloaded { .. }))
         ));
+        // A feed may still ask the private relay for the existing checkpoint.
+        let mut head = service.feed_head();
+        assert!(futures::poll!(&mut head).is_pending());
         let mut revoked = service.revoked(0);
         assert!(futures::poll!(&mut revoked).is_pending());
-        let _held: Vec<_> = (0..3).map(|_| queue.queue.try_recv().unwrap()).collect();
+        let _held: Vec<_> = (0..4).map(|_| queue.queue.try_recv().unwrap()).collect();
     }
 
     #[tokio::test]

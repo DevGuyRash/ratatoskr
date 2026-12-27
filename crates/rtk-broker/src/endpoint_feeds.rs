@@ -328,8 +328,18 @@ where
         // The local listing need not have the same entries or order. Its head
         // would contradict an independently witnessed lookup and make the SDK
         // reject even the revocation and burn heads in this same transaction.
-        let kt = (shared.enrollment.is_none() && shared.kt.require_complete().is_ok())
-            .then(|| shared.kt.head());
+        let kt = if let Some(service) = &shared.enrollment {
+            tokio::time::timeout(std::time::Duration::from_secs(5), service.feed_head())
+                .await
+                .ok()
+                .flatten()
+        } else {
+            shared
+                .kt
+                .require_complete()
+                .is_ok()
+                .then(|| shared.kt.head())
+        };
         Some(Signed::sign(
             AuthorityFeeds {
                 revocation_head: Some((head, at)),
