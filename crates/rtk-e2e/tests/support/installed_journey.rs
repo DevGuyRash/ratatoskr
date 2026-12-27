@@ -635,7 +635,7 @@ pub async fn journey(report: &mut Report) {
                             })
                             .count()
                     });
-                details.push_str(&format!("\n{name} outbox and delivery status {status}, matching inbox messages {received:?}"));
+                details.push_str(&format!("\n{name} daemon status (including reported outbox or delivery holds) {status}, matching inbox messages {received:?}"));
             }
             let (_, journal, error) =
                 run(Command::new("/usr/bin/journalctl").args(["-o", "cat", "-u", &slack.unit()]));
