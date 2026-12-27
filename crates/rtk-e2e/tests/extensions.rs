@@ -2934,6 +2934,43 @@ impl Keyed {
             .await;
         self.e.invoke(request, grants).await
     }
+    async fn remove_after_pb3(&mut self) -> RequestId {
+        // While the old grant is live a normal miss permits the background
+        // runner to use its last send. Only expose a miss after removal.
+        self.fake.set_lookup_outage(true);
+        self.e
+            .daemon
+            .restart_with_failpoints("executor.pb3=error")
+            .await;
+        assert_eq!(up(&self.e.daemon).await.solo.space, self.e.space);
+        self.installation = self.e.install_namespace("test.net").await;
+        let (request, grants) = self
+            .e
+            .network_call(&self.installation, &self.origin, 10)
+            .await;
+        assert!(matches!(
+            self.e.invoke(request, grants).await,
+            Reply::Reported { .. }
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while self.fake.counts().lookups == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the worker asked during the lookup outage");
+        assert_eq!(self.fake.counts().requests, 1);
+        let args = serde_json::json!({"space": self.e.space, "namespace": "test.net"}).to_string();
+        let (status, removed) = self
+            .e
+            .daemon
+            .cli(&["ext", "remove", "--args", &args], None)
+            .await;
+        assert!(status.success(), "{removed}");
+        assert_eq!(self.fake.counts().requests, 1, "{:?}", self.fake.requests());
+        self.fake.set_lookup_outage(false);
+        request
+    }
     async fn interrupt(&mut self, failpoint: &str) -> RequestId {
         self.e.daemon.restart_with_failpoints(failpoint).await;
         assert_eq!(up(&self.e.daemon).await.solo.space, self.e.space);
@@ -3288,30 +3325,32 @@ async fn a_fresh_invocation_can_look_up_the_same_call_and_reports_a_forgotten_ke
         Budgets::default(),
     )
     .await;
-    k.e.daemon
-        .restart_with_failpoints("executor.pb3=error")
-        .await;
-    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
-    let first = k.e.install_namespace("test.net").await;
-    let (request, grants) = k.e.network_call(&first, &k.origin, 10).await;
-    assert!(matches!(
-        k.e.invoke(request, grants).await,
-        Reply::Reported { .. }
-    ));
+    let request = k.remove_after_pb3().await;
     assert_eq!(k.fake.counts().performed, 1);
-    let args = serde_json::json!({"space": k.e.space, "namespace": "test.net"}).to_string();
-    let (status, removed) =
-        k.e.daemon
-            .cli(&["ext", "remove", "--args", &args], None)
-            .await;
-    assert!(status.success(), "{removed}");
     k.e.daemon.restart().await;
     assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
     let next = k.e.install_namespace("test.net").await;
-    assert!(next.generation > first.generation);
+    assert!(next.generation > k.installation.generation);
     let grants = k.e.network_grants(&next, &k.origin, 20, request).await;
+    let before = k.fake.requests();
+    assert_eq!(k.fake.counts().requests, 1, "{before:?}");
     completed_invocation(k.e.invoke(request, grants).await);
-    assert_eq!(k.fake.counts().duplicates, 1);
+    let history = k.fake.requests();
+    let key = effect_key(&before);
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    assert!(
+        matches!(history.get(before.len()), Some(Lookup(found)) if found == key),
+        "{history:?}"
+    );
+    assert!(
+        history.iter().all(|request| match request {
+            Lookup(found) | Send(Some(found)) => found == key,
+            Send(None) => false,
+        }),
+        "{history:?}"
+    );
+    assert_eq!(k.fake.counts().requests, 2, "{history:?}");
+    assert_eq!(k.fake.counts().duplicates, 1, "{history:?}");
     k.result_with_duplicates(
         request,
         rtk_proto::ResultStatus::Completed,
@@ -3327,20 +3366,8 @@ async fn a_fresh_invocation_can_look_up_the_same_call_and_reports_a_forgotten_ke
 async fn removing_an_interrupted_e2_extension_allows_lookup_only() {
     use std::time::Duration;
     let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
-    k.e.daemon
-        .restart_with_failpoints("executor.pb3=error")
-        .await;
-    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
-    k.installation = k.e.install_namespace("test.net").await;
     k.fake.queue(rtk_testkit::Disposition::FailBefore(503));
-    assert!(matches!(k.call(10).await, Reply::Reported { .. }));
-    assert_eq!(k.fake.counts().requests, 1);
-    let args = serde_json::json!({"space": k.e.space, "namespace": "test.net"}).to_string();
-    let (status, removed) =
-        k.e.daemon
-            .cli(&["ext", "remove", "--args", &args], None)
-            .await;
-    assert!(status.success(), "{removed}");
+    k.remove_after_pb3().await;
     let before = k.fake.counts().lookups;
     k.e.daemon.restart().await;
     assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
