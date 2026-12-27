@@ -10,10 +10,10 @@
 //!   People go on in either case. The header does not say whether a control belongs to the space's
 //!   state, so the device asks for a copy of everything it lacks.
 //! * **A control it read and cannot judge counts as one it lacks.** That is a grant under a key it
-//!   knows nothing of, where it lacks anything from before it: the certificate of the key takes nothing away and is no
-//!   hole. Everything else that rights follow from is one. So as long as there is no hole, this device
-//!   knows everybody's rights as the members do, and what somebody without a right sends is void
-//!   whatever is missing, and holds up nobody.
+//!   knows nothing of, where it lacks anything from before it: the certificate of the key takes
+//!   nothing away and is no hole. Everything else that rights follow from is one. So as long as there
+//!   is no hole, this device knows everybody's rights as the members do, and what somebody without a
+//!   right sends is void whatever is missing, and holds up nobody.
 //! * **Only the content ends it.** The signed header commits to it, so a copy proves itself, whoever
 //!   hands it over. Nobody's word does, nor silence, nor time, nor that all say they lack it too.
 //! * **A copy takes effect in its place.** The state from before the first gap is kept, and what was
