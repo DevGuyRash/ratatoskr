@@ -355,6 +355,7 @@ impl Custodian {
             }
             let mut carried = crate::feed::Carried {
                 gift,
+                via: None,
                 binding: rtk_proto::SecretProof::binding(&payload.policy)?,
                 read: None,
                 ended: false,

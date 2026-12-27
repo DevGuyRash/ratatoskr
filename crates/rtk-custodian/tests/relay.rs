@@ -1210,6 +1210,7 @@ async fn a_carried_gift_requires_the_makers_fresh_observation_even_with_a_live_l
     let mut payload = seal(&creator, &policy, &[&b]).await;
     payload.authority = Some(Signed::sign(authority, &maker).unwrap());
     let proof = SecretProof {
+        via: DeviceId::from_bytes(random16()),
         gift,
         subject: rtk_proto::tagged_digest("ratatoskr.secret.carried", &payload).unwrap(),
         binding: SecretProof::binding(&payload.policy).unwrap(),

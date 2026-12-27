@@ -460,6 +460,8 @@ pub enum SecretEnd {
 /// transport key replacement and is checked again inside custody.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretProof {
+    /// The only forwarder this observation authorizes.
+    pub via: DeviceId,
     pub gift: SecretGift,
     pub subject: [u8; 32],
     pub binding: [u8; 32],

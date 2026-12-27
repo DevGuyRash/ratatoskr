@@ -56,7 +56,10 @@ async fn opened(
         rtk_crypto::FileKeyStore::create(&file, unlock, Default::default(), &machine)
     }
     .unwrap();
-    let clock = Arc::new(rtk_env::SystemClock);
+    let clock = network.as_ref().map_or_else(
+        || Arc::new(rtk_env::SystemClock) as Arc<dyn rtk_env::Clock>,
+        |net| net.clock.clone(),
+    );
     let custodian = Custodian::open(CustodianConfig {
         deployment_keys: None,
         verifier: None,

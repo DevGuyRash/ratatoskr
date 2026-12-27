@@ -181,6 +181,22 @@ pub(crate) struct Received {
     pub issuer: HpkeEnvelope,
 }
 
+impl Received {
+    /// A repeated handover carries the latest signed source observation,
+    /// even when the custodian restarted after the first one expired.
+    pub(crate) async fn refresh_standing(&mut self, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
+        if self.policy.carry_key.is_some() {
+            self.facts.standing = Some(Box::new(
+                endpoint
+                    .carried_proof(self.gift)
+                    .await
+                    .map_err(crate::ops::domain)?,
+            ));
+        }
+        Ok(())
+    }
+}
+
 const RECORDS: &str = "secret-policies";
 const RECEIVED: &str = "secret-received";
 /// The ends of this principal's own secrets, by handle ([`End`]).
@@ -732,14 +748,7 @@ impl Usable {
     ) -> Result<Self> {
         require_not_ended(state, handle)?;
         if let Some(mut received) = load_received(state, handle)?.filter(|held| held.accepted) {
-            if received.policy.carry_key.is_some() {
-                received.facts.standing = Some(Box::new(
-                    endpoint
-                        .carried_proof(received.gift)
-                        .await
-                        .map_err(crate::ops::domain)?,
-                ));
-            }
+            received.refresh_standing(endpoint).await?;
             let payload = received.payload.ok_or_else(over)?;
             return Ok(Self {
                 space: received.facts.space,

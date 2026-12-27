@@ -806,9 +806,11 @@ async fn settle_received(
             if holds {
                 return Ok(());
             }
+            let payload = payload.clone();
+            received.refresh_standing(endpoint.endpoint()).await?;
             match custodian
                 .gate(GateCall::Accept {
-                    payload: payload.clone(),
+                    payload,
                     facts: received.facts.clone(),
                 })
                 .await?

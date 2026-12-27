@@ -4,7 +4,7 @@ use crate::endpoint::Ctx;
 use crate::secret_standing::{self, GivenSecret, SecretEnd, SecretGift, SecretStanding};
 use crate::{Compose, OutboxId, Result, SdkError};
 use rtk_proto::{Audience, ControlPayload, Payload, SecretPayload, Signed};
-use rtk_types::{MessageRef, Outcome, PrincipalId, SpaceId, Timestamp, defaults};
+use rtk_types::{DeviceId, MessageRef, Outcome, PrincipalId, SpaceId, Timestamp, defaults};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -53,8 +53,9 @@ fn original(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<Subject>> {
 }
 
 /// Derive the end from precisely the records that govern the maker's own copy.
-pub(crate) fn make(ctx: &Ctx<'_>, space: SpaceId, live: bool) -> Result<Vec<Signed<Proof>>> {
+pub(crate) fn make(ctx: &mut Ctx<'_>, space: SpaceId, live: bool) -> Result<Vec<Signed<Proof>>> {
     let mut proofs = Vec::new();
+    let mut carriers = None;
     let read = secret_standing::read_at(ctx, space)?;
     for gifts in secret_standing::given_by(ctx, space, ctx.principal()?)?.into_values() {
         for row in gifts.iter().filter(|row| {
@@ -80,18 +81,38 @@ pub(crate) fn make(ctx: &Ctx<'_>, space: SpaceId, live: bool) -> Result<Vec<Sign
                 }
                 at.min(ctx.clock)
             };
-            let proof = Signed::sign(
-                Proof {
-                    gift,
-                    subject,
-                    binding,
-                    as_of,
-                    end,
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            remember(ctx, &proof, ctx.clock)?;
-            proofs.push(proof);
+            // Only the source knows who can still share. Send each
+            // carrier its own word so none needs to export that roster.
+            if carriers.is_none() {
+                let record = crate::space::load(ctx.tx, space)?;
+                carriers = Some(
+                    crate::space::roster(ctx, space)?
+                        .into_iter()
+                        .filter(|d| record.policy.holds_at(d.principal, "secret:share", ctx.now))
+                        .map(|d| d.device)
+                        .collect::<Vec<_>>(),
+                );
+            }
+            for &via in carriers.iter().flatten() {
+                if !secret_standing::stayed(ctx, space, via, gift.after)? {
+                    continue;
+                }
+                let proof = Signed::sign(
+                    Proof {
+                        via,
+                        gift,
+                        subject,
+                        binding,
+                        as_of,
+                        end,
+                    },
+                    ctx.inner.keys().signing(),
+                )?;
+                if via == ctx.inner.device {
+                    remember(ctx, &proof, ctx.clock)?;
+                }
+                proofs.push(proof);
+            }
         }
     }
     Ok(proofs)
@@ -122,7 +143,10 @@ pub(crate) fn heard(
     at: Timestamp,
 ) -> Result<()> {
     let p = &proof.statement;
-    if p.gift == row.gift && original(ctx, row.message)? == Some((p.subject, p.binding)) {
+    if p.via == ctx.inner.device
+        && p.gift == row.gift
+        && original(ctx, row.message)? == Some((p.subject, p.binding))
+    {
         remember(ctx, proof, at)?;
     }
     Ok(())
@@ -217,6 +241,7 @@ pub(crate) fn renew(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
 
 #[derive(Serialize, Deserialize)]
 struct Delivery {
+    via: DeviceId,
     message: MessageRef,
     subject: [u8; 32],
 }
@@ -225,10 +250,11 @@ pub(crate) fn arrived(
     ctx: &Ctx<'_>,
     gift: SecretGift,
     message: MessageRef,
+    via: DeviceId,
     payload: &SecretPayload,
 ) -> Result<()> {
     let digest = subject(payload)?;
-    let key = rtk_codec::to_vec(&(digest, message.space))?;
+    let key = rtk_codec::to_vec(&(digest, message.space, via))?;
     if !ctx.tx.exists(CANDIDATE, &key)? {
         ctx.tx.put(CANDIDATE, &key, &(message, gift))?;
     }
@@ -253,7 +279,10 @@ pub(crate) fn check_delivery(ctx: &Ctx<'_>, given: &GivenSecret) -> Result<()> {
     let Payload::Secret(payload) = crate::receive::held_body(ctx.tx, &held)?.payload else {
         return Err(Outcome::NotVisible.into());
     };
-    if m.space != local.message.space || subject(&payload)? != local.subject {
+    if held.header.statement.sender_device != local.via
+        || m.space != local.message.space
+        || subject(&payload)? != local.subject
+    {
         return Err(Outcome::SignatureInvalid.into());
     }
     Ok(())
@@ -281,10 +310,19 @@ pub(crate) fn local_space(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SpaceId> {
     Ok(delivery(ctx, gift)?.map_or(gift.space, |d| d.message.space))
 }
 
-pub(crate) fn receive(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, bytes: &[u8]) -> Result<()> {
+pub(crate) fn receive(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    via: DeviceId,
+    at: Timestamp,
+    bytes: &[u8],
+) -> Result<()> {
     let Ok(proof) = rtk_codec::from_slice::<Signed<Proof>>(bytes) else {
         return Ok(());
     };
+    if proof.statement.via != via {
+        return Ok(());
+    }
     apply(ctx, space, at, proof)
 }
 pub(crate) fn maker_key(
@@ -303,9 +341,10 @@ pub(crate) fn maker_key(
 fn apply(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, proof: Signed<Proof>) -> Result<()> {
     let p = &proof.statement;
     let gift = p.gift;
-    let Some((message, candidate)) = ctx
-        .tx
-        .get::<(MessageRef, SecretGift)>(CANDIDATE, &rtk_codec::to_vec(&(p.subject, space))?)?
+    let Some((message, candidate)) = ctx.tx.get::<(MessageRef, SecretGift)>(
+        CANDIDATE,
+        &rtk_codec::to_vec(&(p.subject, space, p.via))?,
+    )?
     else {
         return Ok(());
     };
@@ -316,6 +355,11 @@ fn apply(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, proof: Signed<Proof>) -> 
         let index = [gift.device.as_bytes().as_slice(), p.subject.as_slice()].concat();
         return ctx.tx.put(PENDING, &index, &(space, at, proof));
     };
+    if delivery(ctx, &gift)?
+        .is_some_and(|d| d.via != p.via || d.message.space != space || d.subject != p.subject)
+    {
+        return Ok(());
+    }
     if proof.verify(&key).is_ok() {
         remember(ctx, &proof, at)?;
         let index = rtk_codec::to_vec(&gift)?;
@@ -324,6 +368,7 @@ fn apply(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, proof: Signed<Proof>) -> 
                 HERE,
                 &index,
                 &Delivery {
+                    via: p.via,
                     message,
                     subject: p.subject,
                 },
@@ -345,7 +390,9 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<Option<Secret
     if ctx.now >= gift.expires {
         return Ok(Some(SecretStanding::Ended(SecretEnd::Expired)));
     }
-    if !secret_standing::stayed(ctx, space, ctx.inner.device, local.message.seq)? {
+    if !secret_standing::stayed(ctx, space, ctx.inner.device, local.message.seq)?
+        || !secret_standing::stayed(ctx, space, local.via, local.message.seq)?
+    {
         return Ok(Some(SecretStanding::Ended(SecretEnd::Outside)));
     }
     if let Some(given) = secret_standing::delivery_in(ctx, local.message)?

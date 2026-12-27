@@ -166,7 +166,7 @@ pub(crate) fn given(
                 && stayed(ctx, gift.space, ctx.inner.device, gift.after)?
         {
             if foreign {
-                crate::secret_proof::arrived(ctx, gift, message, payload)?;
+                crate::secret_proof::arrived(ctx, gift, message, device, payload)?;
             }
             ctx.tx.put(
                 DELIVERED,

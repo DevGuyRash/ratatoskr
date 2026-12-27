@@ -56,6 +56,10 @@ async fn journey(carry: bool) {
     .await
     .unwrap();
     let mut world = World::peered().await;
+    let clock = sdk::OffClock::default();
+    if carry {
+        world.b_pki.clock = Arc::new(clock.clone());
+    }
     let (maker, phone) = member(&world, false, 9201).await;
     let (receiver, decider) = member(&world, true, 9203).await;
     let (last, _) = member(&world, false, 9205).await;
@@ -151,7 +155,10 @@ async fn journey(carry: bool) {
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
     role.wait_running().await.unwrap();
     let value = Canary::generate(&mut OsRng);
-    let (network, provision, server) = destination(&value).await;
+    let (mut network, provision, server) = destination(&value).await;
+    if carry {
+        network.clock = Arc::new(clock.clone());
+    }
     let (holder, remote, mut serving) =
         parties::networked_custodian(dirs[1].path(), true, Some(network)).await;
     let (final_holder, other, mut other_serving) =
@@ -274,8 +281,59 @@ async fn journey(carry: bool) {
             .unwrap()
             .unwrap();
         assert_eq!(b.remaining(handle).await, Some(7));
+        // Keep the carrier online but stop passing on the maker's words.
+        // A forged update and an authentic replay both cross the real gate.
+        use rtk_custodian::protocol::{GateAnswer, GateCall};
+        c.reception.abort();
+        let _ = (&mut c.reception).await;
+        let gift = a
+            .endpoint()
+            .secret_given(handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .gift;
+        let original = b.endpoint().carried_proof(gift).await.unwrap();
+        let gate = b.daemon.context.custodian.as_ref().unwrap();
+        let mut changed = original.clone();
+        changed.statement.via = b.member.device;
+        assert_eq!(
+            gate.gate(GateCall::Standing(Box::new(changed)))
+                .await
+                .unwrap(),
+            GateAnswer::Refused(Outcome::SignatureInvalid)
+        );
         let revoked = parties::revoke(&a, handle).await;
         assert!(matches!(revoked, Reply::Completed { .. }), "{revoked:?}");
+        assert_eq!(b.endpoint().carried_proof(gift).await.unwrap(), original);
+        clock.advance(rtk_types::defaults::REVOCATION_FEED_FRESHNESS);
+        clock.advance(DurationMs::from_secs(1));
+        assert_eq!(
+            b.endpoint()
+                .require_secret_standing(gift)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyInputStale
+        );
+        assert_eq!(
+            rtk_custodian::serve::answer_gate(&holder, GateCall::Standing(Box::new(original)))
+                .await,
+            GateAnswer::Refused(Outcome::PolicyInputStale)
+        );
+        let refused = b.daemon.call::<ops::SecretUse>(&request(2)).await.reply;
+        assert!(matches!(refused, Reply::Reported { .. }), "{refused:?}");
+        assert_eq!(
+            holder
+                .explain(handle)
+                .await
+                .unwrap()
+                .handle
+                .budget_remaining(),
+            Some(7)
+        );
+        clock.set(0);
+        c.reception = tokio::spawn(c.daemon.context.clone().run_secret_reception());
         parties::eventually("carried withdrawal", || async {
             holder
                 .explain(handle)
@@ -284,7 +342,7 @@ async fn journey(carry: bool) {
         })
         .await;
         assert!(matches!(
-            b.daemon.call::<ops::SecretUse>(&request(2)).await.reply,
+            b.daemon.call::<ops::SecretUse>(&request(3)).await.reply,
             Reply::Reported {
                 outcome: Outcome::SecretUseDenied { .. },
                 ..

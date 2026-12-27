@@ -28,10 +28,11 @@ pub(crate) struct Progress {
 
 /// Only the maker can advance this clock. The exact policy names the
 /// recipient, device and original custodian even across key replacement.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Carried {
     pub gift: rtk_proto::SecretGift,
     pub binding: [u8; 32],
+    pub via: Option<rtk_types::DeviceId>,
     pub read: Option<Timestamp>,
     pub ended: bool,
 }
@@ -45,9 +46,13 @@ impl Carried {
     ) -> Result<()> {
         let key = policy.carry_key.ok_or(Outcome::SignatureInvalid)?;
         let proof = signed.verify(&key).map_err(|_| Outcome::SignatureInvalid)?;
-        if proof.gift != self.gift || proof.binding != self.binding {
+        if proof.gift != self.gift
+            || proof.binding != self.binding
+            || self.via.is_some_and(|v| v != proof.via)
+        {
             return Err(Outcome::SignatureInvalid.into());
         }
+        self.via = Some(proof.via);
         if proof.end.is_some() {
             self.ended = true;
             return Ok(());
@@ -134,11 +139,14 @@ impl Custodian {
         proof: &Signed<rtk_proto::SecretProof>,
     ) -> Result<GateAnswer> {
         self.transact(|txn, _| {
-            let record = txn
-                .handle_mut(&proof.statement.gift.handle)
-                .ok_or(Outcome::NotFound)?;
-            let carried = record.carried.as_mut().ok_or(Outcome::SignatureInvalid)?;
+            let handle = proof.statement.gift.handle;
+            let record = txn.handle(&handle).ok_or(Outcome::NotFound)?;
+            let prior = record.carried.as_ref().ok_or(Outcome::SignatureInvalid)?;
+            let mut carried = prior.clone();
             carried.observe(&record.bundle.policy, proof, self.now())?;
+            if &carried != prior {
+                txn.handle_mut(&handle).ok_or(Outcome::NotFound)?.carried = Some(carried);
+            }
             Ok(GateAnswer::Done)
         })
         .await
