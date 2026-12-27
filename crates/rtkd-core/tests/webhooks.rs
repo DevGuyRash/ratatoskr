@@ -3550,7 +3550,7 @@ async fn delivery_loses_authority(end_secret: bool) {
             "bound:webhook-v1:deliver_event",
             serde_json::json!({
                 "parameters":{"path":"/hook","msg_id":"event-3","repeat":false},
-                "content_base64":data_encoding::BASE64.encode(written("event-3"))
+                "content_base64":data_encoding::BASE64.encode(&written("event-3"))
             }),
         )
         .await
