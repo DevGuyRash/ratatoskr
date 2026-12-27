@@ -929,6 +929,16 @@ async fn adoption_reads_the_approvers_standing_before_the_first_maintenance_roun
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
     let who = s.bob.principal;
+    // Fill more than one authority page with events filtered out of identity reads.
+    let start = s.world.pki.now();
+    for i in 0..300 {
+        let submit = rtk_broker::wire::QuietHoursSubmit {
+            at: start.saturating_add(DurationMs::from_millis(i)),
+            hours: None,
+            tighten: false,
+        };
+        let _: rtk_broker::wire::AuthorityAck = s.b.request(&submit, sdk::WAIT).await.unwrap();
+    }
     let standing = s
         .bob
         .endpoint
