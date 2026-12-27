@@ -7134,3 +7134,44 @@ async fn a_grant_under_a_key_that_only_the_handoff_called_missing() {
     assert_eq!(policy.grants.len(), 1);
     t.close(vec![c]).await;
 }
+
+/// The same holds for what is not of the state, where a commit or a right rests on it: the data that an
+/// Add is checked against, and what ends an approval. Whoever came too late would otherwise judge the
+/// commit, or the right, by something else than those who read it in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_commit_or_a_right_rests_on_does_not_go_early() {
+    let (_clock, t, _mallory, m) = with_mallory(13_701, &[]).await;
+    let admission = "rtk-sdk.admission";
+    let mut data = None;
+    for item in t.broker.log(t.space).await {
+        let message = item.annotation.statement.message_ref();
+        if let Ok(body) = t.bob.endpoint.body(message).await
+            && let Payload::Control(ControlPayload::Domain { name, body }) = body.payload
+            && name == admission
+        {
+            data = Some(body);
+        }
+    }
+    let data = data.expect("Alice let Mallory in by it");
+    for (name, body) in [(admission, data), ("rtk-sdk.approval-revoke", vec![0])] {
+        let mut asked = domain(&t, &t.alice, name, body.clone()).await;
+        asked.retention = Some(at_most(MINUTE));
+        let refused = t.alice.endpoint.send(asked).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+        let brief = domain(&t, &t.alice, name, body).await;
+        let under = (at_most(MINUTE), rtk_proto::HeaderBurnClass::default());
+        let sent = t.alice.endpoint.send_under(brief, under, None).await;
+        let void = t.a.wait_accepted(sent.unwrap(), WAIT).await.unwrap_err();
+        assert_eq!(void.outcome(), Outcome::HeaderMismatch, "{name}");
+        let seq = t.info_cursor(&t.alice).await;
+        t.caught_up(&[&t.bob]).await;
+        let item = t.broker.log(t.space).await;
+        let item = item
+            .iter()
+            .find(|item| item.annotation.statement.seq == seq);
+        let message = item.unwrap().annotation.statement.message_ref();
+        let refusal = t.bob.endpoint.refusal(message).await.unwrap().unwrap();
+        assert_eq!(refusal.outcome, Outcome::HeaderMismatch, "{name}");
+    }
+    t.close(vec![m]).await;
+}
