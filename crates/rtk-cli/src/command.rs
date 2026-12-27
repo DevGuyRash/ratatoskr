@@ -1,3 +1,4 @@
+mod entry;
 use crate::{
     DaemonLease, DriverTask, Invocation, NativeOpen, SurfaceClient, SurfaceError,
     daemon_state_for_socket, expected_uid_from_environment, json_arguments,
@@ -1054,6 +1055,15 @@ pub struct RunArgs {
 
 #[derive(Args, Debug)]
 pub struct SecretPutArgs {
+    /// Prepare only the policy for entry on the remote custodian. Reads no value.
+    #[arg(long, conflicts_with_all = ["value_file", "webhook_secret", "entry"])]
+    pub at_custodian: bool,
+    /// Supply the value on the custodian machine for a prepared entry. Give its --state-dir.
+    #[arg(long, conflicts_with_all = ["metadata", "webhook_secret"])]
+    pub entry: Option<RequestId>,
+    /// Show the policy before supplying a value, leaving the entry available.
+    #[arg(long, requires = "entry", conflicts_with = "value_file")]
+    pub preview: bool,
     #[arg(long = "metadata", alias = "args")]
     pub metadata: Option<String>,
     #[arg(long = "value-file")]
@@ -3347,6 +3357,16 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
         serde_json::from_value(serde_json::json!({ "metadata": raw }))
             .map_err(|_| SurfaceError::Malformed)?
     };
+    if args.at_custodian || request.source == SecretInputSource::Custodian {
+        if args.webhook_secret || args.value_file.is_some() {
+            return Err(SurfaceError::Malformed);
+        }
+        request.source = SecretInputSource::Custodian;
+        return Ok(Invocation::new(
+            OperationId::SecretPut,
+            serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+        ));
+    }
     if args.webhook_secret {
         return webhook_secret_invocation(request);
     }
@@ -4710,6 +4730,13 @@ where
         let _ = write!(stdout, "{}", completion(args.shell));
         return 0;
     }
+    if let Command::Secret { command: SecretCommand::Put(args) } = &cli.command
+        && let Some(id) = args.entry
+    {
+        let value = entry::run(&cli, args, id).await;
+        emit_line(render(&value, cli.json));
+        return if value.get("reply").is_some() { response_exit_code(&value) } else { 0 };
+    }
     let local = match &cli.command {
         Command::Ext {
             command: ExtCommand::Provision(args),
@@ -4781,6 +4808,7 @@ where
             Command::Secret {
                 command: SecretCommand::Put(SecretPutArgs {
                     value_file: None,
+                    at_custodian: false,
                     webhook_secret: false,
                     ..
                 })

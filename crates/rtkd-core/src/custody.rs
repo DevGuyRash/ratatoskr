@@ -1263,8 +1263,17 @@ impl CustodianPeer {
 pub const REMOTE: &str = "remote-use-api";
 
 /// The separate creator channel, only on the machine running remote-custodian serve.
-pub fn entry_socket(state: &Path) -> PathBuf {
+fn entry_socket(state: &Path) -> PathBuf {
     state.join("remote-custodian/entry.sock")
+}
+
+/// Open the local entry channel as the OS user running the remote custodian.
+/// Neither the credential nor the socket name comes from the daemon.
+pub async fn connect_entry(state: &Path) -> Result<rtk_ipc::AuthenticatedStream> {
+    let socket = entry_socket(state);
+    let seed = crate::user_service::read_token(&socket.with_extension("token"))?;
+    let (_, token) = token_from_entropy(seed)?;
+    Ok(rtk_ipc::connect_local(socket, &token).await?)
 }
 
 /// A custodian that a stronger class than SC-3 is claimed for. The class is in force only once

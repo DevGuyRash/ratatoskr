@@ -9158,7 +9158,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/16"
+    "schema": "cli.json.preflight/17"
   },
   "progress.send": {
     "operation": "progress.send",
@@ -9930,7 +9930,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.put/9"
+    "schema": "cli.json.secret.put/11"
   },
   "secret.relay": {
     "operation": "secret.relay",

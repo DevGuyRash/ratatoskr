@@ -454,13 +454,15 @@ async fn serve_on(
     custodian.establish_conformance(false);
     let listener = tokio::net::TcpListener::bind(host.listen).await?;
     tracing::info!(target: "rtk_service", listen = %host.listen, "serving the custodian's use API");
-    let tokens = rtk_ipc::TokenRegistry::new();
-    let token = tokens.mint(&mut rtk_crypto::OsRng)?;
+    let mut seed = Zeroizing::new([0;32]);
+    rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut *seed)
+        .map_err(|_| Error::refused(Outcome::Failed, "entry credential"))?;
+    let (tokens, _) = super::token_from_entropy(seed.clone())?;
     let local = rtk_ipc::IpcListener::bind(
         super::entry_socket(state),
         rtk_ipc::PeerAuthorization::for_current_user(tokens),
     ).await?;
-    write(&super::entry_socket(state).with_extension("token"), token.authorization_header().as_str().as_bytes())?;
+    write(&super::entry_socket(state).with_extension("token"), &*seed)?;
     let ingest = rtk_custodian::remote::serve_entries(custodian.clone(), local);
     let monitor = custodian.run_authority_monitor(cancellation.cancelled());
     let served = rtk_custodian::remote::serve_remote(
