@@ -26993,6 +26993,17 @@
               "string",
               "null"
             ]
+          },
+          "wake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WakeTrace"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Broker receipt on submission when a wake was requested (§11.2)."
           }
         },
         "required": [
@@ -67807,7 +67818,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. Empty targets selects thread subscribers. Follow with request_get.",
+        "summary": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. A wake requires distinct named targets and asks to wake each. Empty targets with wake none selects thread subscribers. Follow with request_get.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.request.submit/3",
         "x-rtk-outcome-families": [
