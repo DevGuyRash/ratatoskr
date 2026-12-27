@@ -393,7 +393,7 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
         })
         .await;
         let records =
-            rtk_env::read_json_lines(&w.daemon().state.path().join("endpoint-decisions.jsonl"))
+            rtk_env::read_json_lines(w.daemon().state.path().join("endpoint-decisions.jsonl"))
                 .unwrap();
         let recovery = records
             .iter()
