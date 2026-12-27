@@ -570,7 +570,7 @@ where
             shared.tracker.wait().await;
             return Err(error);
         }
-        let begun = match crate::tenure::begin(&shared, self.restored).await {
+        let (begun, fenced_head) = match crate::tenure::begin(&shared, self.restored).await {
             Ok(begun) => begun,
             Err(error) => {
                 shared.cancel.cancel();
@@ -580,7 +580,21 @@ where
             }
         };
         crate::tenure::watch(&shared, &sessions, self.restored, begun);
-        report.kt_complete = crate::kt::recover(&shared).await;
+        report.kt_complete = crate::kt::recover(&shared, fenced_head).await;
+        // A missing suffix needs another read even if the audit sweep is
+        // blocked. Finish each recovery under the scope lock before stopping.
+        if shared.kt.incomplete() {
+            let owner = shared.clone();
+            shared.tracker.spawn(async move {
+                while owner.kt.incomplete() {
+                    tokio::select! {
+                        () = owner.cancel.cancelled() => break,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                    }
+                    crate::kt::recover(&owner, None).await;
+                }
+            });
+        }
         crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;
         shared.tracker.spawn(crate::device_sessions::run(

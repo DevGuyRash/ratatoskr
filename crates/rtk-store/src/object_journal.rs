@@ -855,6 +855,16 @@ where
         generation: Generation,
         holder: BrokerId,
     ) -> StoreResult<()> {
+        self.advance_with_head(scope, generation, holder)
+            .await
+            .map(drop)
+    }
+    async fn advance_with_head(
+        &self,
+        scope: Scope,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> StoreResult<Option<JournalHead>> {
         self.register_scope(scope).await?;
         let (mut document, tag) = self.load_head(scope).await?;
         if generation < document.head.generation
@@ -865,11 +875,12 @@ where
             return Err(StoreError::Fenced);
         }
         if generation == document.head.generation && holder == document.holder && tag.is_some() {
-            return Ok(());
+            return Ok(Some(document.head));
         }
         document.head.generation = generation;
         document.holder = holder;
-        self.save_head(&document, tag).await.map(|_| ())
+        self.save_head(&document, tag).await?;
+        Ok(Some(document.head))
     }
     async fn append_cas(
         &self,

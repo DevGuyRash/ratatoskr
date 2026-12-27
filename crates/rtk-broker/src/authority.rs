@@ -38,7 +38,7 @@ where
     if scope == crate::kt::scope(&shared.keys)? {
         crate::tenure::require_last(&shared.state_directory, fenced)?;
     }
-    take(shared, scope, fenced).await
+    take(shared, scope, fenced).await.map(|(lease, _)| lease)
 }
 
 /// Acquire `scope` above `fenced` and fence the authority journal.
@@ -46,7 +46,7 @@ pub(crate) async fn take<P, J>(
     shared: &Shared<P, J>,
     scope: Scope,
     fenced: Generation,
-) -> BrokerResult<SequencerLease>
+) -> BrokerResult<(SequencerLease, Option<rtk_proto::JournalHead>)>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -58,17 +58,19 @@ where
         shared.leases.release(scope);
         return Err(error);
     }
-    if let Err(error) = shared
+    match shared
         .journals
         .authority
-        .advance_generation(scope, lease.generation, lease.holder)
+        .advance_with_head(scope, lease.generation, lease.holder)
         .await
     {
-        // A lease the journal does not know would be fenced at every later append.
-        shared.leases.release(scope);
-        return Err(error.into());
+        Ok(head) => Ok((lease, head)),
+        Err(error) => {
+            // A lease the journal does not know would be fenced at every later append.
+            shared.leases.release(scope);
+            Err(error.into())
+        }
     }
-    Ok(lease)
 }
 
 pub(crate) fn ack(outcome: &rtk_store::AppendOutcome) -> AuthorityAck {

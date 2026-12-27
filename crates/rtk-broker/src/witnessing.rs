@@ -646,9 +646,6 @@ where
                     continue;
                 }
             }
-            if owner.kt.incomplete() {
-                crate::kt::recover(&owner).await;
-            }
             // The collector checks shutdown between pages. Never detach an in-flight write.
             let result = match &publisher {
                 Some(publisher) => publisher.publish(&owner).await.map(|_| ()),
