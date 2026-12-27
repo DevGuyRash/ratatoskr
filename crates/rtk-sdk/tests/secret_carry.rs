@@ -236,10 +236,15 @@ async fn carry(revoke: bool) {
             .iter()
             .any(|row| row.gift == gift && row.message == forwarded)
     );
-    assert!(matches!(
-        gifts::standing(&user, gift).await,
-        rtk_sdk::SecretStanding::Stands { .. }
-    ));
+    // The carrier queues the signed standing after the envelope. Its
+    // acceptance can still be pending when the recipient first reads.
+    eventually(&user.endpoint, || async {
+        matches!(
+            gifts::standing(&user, gift).await,
+            rtk_sdk::SecretStanding::Stands { .. }
+        )
+    })
+    .await;
     // Even a current, signed word from the creator cannot replace a feed
     // checked independently by the custodian. Refuse before opening the policy.
     #[cfg(feature = "secret-driver")]
