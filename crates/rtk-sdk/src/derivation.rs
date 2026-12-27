@@ -2559,3 +2559,36 @@ fn eight_deferred_projection_deletions_do_not_starve_the_ninth() {
     assert_eq!(next(), vec![9]);
     assert_eq!(next(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
 }
+
+#[test]
+fn only_overdue_copies_are_polled_oldest_first() {
+    let db =
+        crate::store::Db::new(rtk_store::EndpointStore::in_memory().unwrap(), [32; 32]).unwrap();
+    db.txn(|tx| {
+        let now = Timestamp::from_millis(1_000_000);
+        tx.put(POLL, &[], &now)?;
+        for (copy, age) in [(1_u64, 300_000), (2, 300_001), (3, 600_000)] {
+            let key = copy.to_be_bytes();
+            tx.put(WATCH, &key, &copy)?;
+            tx.put(CHECKED, &key, &Timestamp::from_millis(1_000_000 - age))?;
+        }
+        let page = next_page::<u64>(tx, WATCH)?;
+        assert_eq!(page.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), [3, 2]);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_failed_question_does_not_revoke_a_fresh_answer() {
+    let db =
+        crate::store::Db::new(rtk_store::EndpointStore::in_memory().unwrap(), [33; 32]).unwrap();
+    db.txn(|tx| {
+        let key = b"copy";
+        tx.put(CHECKED, key, &Timestamp::from_millis(600_000))?;
+        tx.put(UNCONFIRMED, key, &())?;
+        assert!(fresh_check(tx, key, Timestamp::from_millis(1_000_000))?);
+        Ok(())
+    })
+    .unwrap();
+}

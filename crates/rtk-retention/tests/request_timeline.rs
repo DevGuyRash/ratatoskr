@@ -208,3 +208,51 @@ fn a_sealed_appointment_only_opens_for_the_current_party_and_request() {
     take(request, REQUESTER, Appoint([0; 32]));
     assert!(!take(request, WORKER, AppointedResolve(opening)));
 }
+
+#[test]
+fn a_sequenced_replacement_claim_converges_even_before_revocation_news() {
+    let target = (
+        rtk_types::SpaceId::from_bytes([8; 16]),
+        rtk_types::RequestId::from_bytes([9; 16]),
+    );
+    let mut current = RequestParties::new(author(REQUESTER));
+    let lease = ClaimFor(rtk_types::DurationMs::from_millis(LEASE));
+    assert!(
+        current
+            .take_in(
+                target,
+                lease,
+                author(WORKER),
+                Generation(1),
+                Timestamp::from_millis(10)
+            )
+            .unwrap()
+    );
+    let mut behind = current;
+    current.release();
+    for state in [&mut current, &mut behind] {
+        assert!(
+            state
+                .take_in(
+                    target,
+                    lease,
+                    author(REQUESTER),
+                    Generation(2),
+                    Timestamp::from_millis(20)
+                )
+                .unwrap()
+        );
+        assert!(
+            !state
+                .take_in(
+                    target,
+                    Complete,
+                    author(WORKER),
+                    Generation(1),
+                    Timestamp::from_millis(30)
+                )
+                .unwrap()
+        );
+    }
+    assert_eq!(current, behind);
+}

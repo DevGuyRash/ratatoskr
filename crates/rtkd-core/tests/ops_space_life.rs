@@ -1795,13 +1795,18 @@ async fn both_members_apply_the_same_dispute_resolution() {
 
 /// §6.5, §8.4. What closes a request burns with it, so a member that was away gets the statements
 /// without their bodies. It still learns that the request closed, and deletes what burns then.
-async fn a_member_that_was_away_learns_the_closure(cancelled: bool) {
+async fn a_member_that_was_away_learns_the_closure(cancelled: bool, appointed: bool, child: bool) {
     let mut life = Life::new().await;
     life.envelope(DurationMs::ZERO, Some(BurnTrigger::OnDisputeClose))
         .await;
     life.admit_newcomer().await;
     let space = life.space();
-    let request = life.ask(230, None).await;
+    let root = life.ask(230, None).await;
+    let request = if child {
+        life.ask_under(231, None, Some(root)).await
+    } else {
+        root
+    };
     let mut held = None;
     until(async || {
         held = life.f.members[2]
@@ -1825,15 +1830,49 @@ async fn a_member_that_was_away_learns_the_closure(cancelled: bool) {
     if cancelled {
         let cancel = CancelRequest {
             space,
-            request,
+            request: root,
             reason: "work stopped".into(),
         };
         completed(life.api[0].call::<ops::RequestCancel>(&cancel).await);
+        if child {
+            let parent = DisputeRequest {
+                space,
+                request: root,
+                reason: "check parent".into(),
+                evidence: vec![],
+            };
+            completed(life.api[0].call::<ops::RequestDispute>(&parent).await);
+            completed(life.api[0].call::<ops::RequestResolve>(&parent).await);
+        }
     } else {
         life.answer(request, b"finished").await;
     }
+    if appointed {
+        let id = life.f.members[0]
+            .endpoint()
+            .coordinate(
+                space,
+                rtk_delivery::CoordinationCommand::AcceptanceAuthority {
+                    request,
+                    authority: life.f.members[1].principal(),
+                },
+            )
+            .await
+            .unwrap();
+        life.accepted(0, id).await;
+    }
     completed(life.api[0].call::<ops::RequestDispute>(&reference).await);
-    completed(life.api[0].call::<ops::RequestResolve>(&reference).await);
+    if appointed {
+        let id = life.f.members[1]
+            .endpoint()
+            .dispute_request(space, request, "checked".into(), true)
+            .await
+            .unwrap();
+        let resolution = life.accepted(1, id).await;
+        until(async || life.host(resolution).await.is_none()).await;
+    } else {
+        completed(life.api[0].call::<ops::RequestResolve>(&reference).await);
+    }
     until(async || life.host(target).await.is_none()).await;
 
     let runtime = support::open_runtime(life.f.dirs[2].path()).await;
@@ -1863,10 +1902,20 @@ async fn a_member_that_was_away_learns_the_closure(cancelled: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_that_was_away_learns_that_a_request_was_cancelled() {
-    a_member_that_was_away_learns_the_closure(true).await;
+    a_member_that_was_away_learns_the_closure(true, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_that_was_away_learns_that_a_request_was_answered() {
-    a_member_that_was_away_learns_the_closure(false).await;
+    a_member_that_was_away_learns_the_closure(false, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_was_away_learns_an_appointed_resolution() {
+    a_member_that_was_away_learns_the_closure(false, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_was_away_learns_a_child_was_cancelled() {
+    a_member_that_was_away_learns_the_closure(true, false, true).await;
 }

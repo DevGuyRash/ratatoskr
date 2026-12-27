@@ -447,6 +447,21 @@ async fn derivatives<P, J>(
     let content = carol.endpoint.derived_content(copy).await.unwrap();
     assert_eq!(broker.ends(copy).await, Some(end));
     assert_eq!(content.manifest.statement.selection, plan);
+    let public = broker
+        .log(destination)
+        .await
+        .into_iter()
+        .find(|d| d.annotation.statement.message_ref() == copy)
+        .unwrap()
+        .header;
+    let transition = serde_json::to_value(public.statement.claimed_state_change).unwrap();
+    let fields = transition["follow-burn"].as_object().unwrap();
+    assert_eq!(
+        fields.len(),
+        2,
+        "only the grant and file commitment are public"
+    );
+    assert!(fields.contains_key("grant") && fields.contains_key("files"));
     let damage = DamagedBody::record_changed(
         &carol,
         "projection-manifest",

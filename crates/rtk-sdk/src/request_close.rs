@@ -575,3 +575,56 @@ pub(crate) fn closure(
     }
     Ok(None)
 }
+
+/// Members compare the digest of this state after an admission, and a difference stops the space.
+/// So a cancellation must reach the same children at whoever handed the state over and at whoever
+/// got it, also when the parent fell out of the bounded handoff.
+#[test]
+fn a_cut_handoff_leaves_both_sides_the_same_cancellation_tree() {
+    let db = |seed| {
+        crate::store::Db::new(rtk_store::EndpointStore::in_memory().unwrap(), [seed; 32]).unwrap()
+    };
+    let (old, new) = (db(31), db(32));
+    let space = SpaceId::from_bytes([1; 16]);
+    let at = Timestamp::from_millis(1_000_000);
+    let id = |n: u16| {
+        let mut bytes = [0; 16];
+        bytes[..2].copy_from_slice(&n.to_be_bytes());
+        RequestId::from_bytes(bytes)
+    };
+    // The child sorts first and the parent last, behind the 1024 the handoff takes.
+    let (kid, parent) = (id(0), id(u16::MAX));
+    let author = Author {
+        device: DeviceId::from_bytes([2; 16]),
+        principal: PrincipalId::from_bytes([3; 16]),
+        may_claim: true,
+    };
+    let reaches = |tx: &Tx<'_>| -> Result<bool> {
+        let key = crate::request::key(space, parent);
+        Ok(tx.exists(PARTIES, &key)? && !tx.scan::<RequestId>(CHILD, &key)?.is_empty())
+    };
+    let handed = old
+        .txn(|tx| {
+            for request in (0..1100).map(id).chain([parent]) {
+                let key = crate::request::key(space, request);
+                tx.put(ACTIVE, &key, &())?;
+                tx.put(PARTIES, &key, &RequestParties::new(author))?;
+            }
+            child(tx, space, parent, kid)?;
+            epoch(tx, space, at)?;
+            snapshot(tx, space)
+        })
+        .unwrap();
+    assert!(handed.contains_key(&kid) && !handed.contains_key(&parent));
+    let before = old.txn(|tx| reaches(tx)).unwrap();
+    let after = new
+        .txn(|tx| {
+            install(tx, space, &handed)?;
+            reaches(tx)
+        })
+        .unwrap();
+    assert_eq!(
+        before, after,
+        "a cancellation of the parent closes the child at one side only"
+    );
+}
