@@ -24,7 +24,7 @@ use deployment::Deployment;
 use rtk_proto::{Payload, PrincipalKind, SecretEnvelope, SecretPayload};
 use rtk_sdk::{AuthorityRules, Compose};
 use rtk_types::{DurationMs, HasOutcome, KeyCustody, Outcome};
-use sdk::{WAIT, close_broker_client, eventually, introduce};
+use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
 
 async fn carry(revoke: bool) {
     let world = Deployment::start().await;
