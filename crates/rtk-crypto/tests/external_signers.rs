@@ -510,13 +510,9 @@ mod openpgp {
     }
 
     #[test]
-    fn pgp_021_requires_a_valid_binding_and_understood_critical_subpackets() {
-        for name in ["missing", "wrong", "critical"] {
+    fn pgp_021_requires_a_valid_binding() {
+        for name in ["missing", "wrong"] {
             let mut key = dearmor(&fixture(&format!("pgp-021/{name}-cert.asc")));
-            if name == "critical" {
-                let flags = key.windows(3).position(|p| p == [2, 27, 2]).unwrap();
-                key[flags + 1] = 0x80 | 99;
-            }
             if name == "wrong" {
                 // Damage only the direct-key signature, leaving the detached signature intact.
                 *key.last_mut().unwrap() ^= 1;
@@ -537,8 +533,111 @@ mod openpgp {
         }
     }
 
-    // Generated once with pgp 0.21.0 and rsa 0.9.10. Each primary signed a direct-key
-    // self-signature and a detached binary signature over the existing statement.bin.
+    fn historical(name: &str) -> Vec<u8> {
+        std::fs::read(format!(
+            "{}/tests/fixtures/pgp-021/{name}.pgp",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    fn with_direct_signature(cert: &[u8], signature: &[u8]) -> Vec<u8> {
+        let (primary, _, _) = split_packet(cert, pgp::types::Tag::UserId);
+        [primary, signature, &cert[primary.len()..]].concat()
+    }
+
+    #[test]
+    fn pgp_021_user_id_binds_signing_and_encryption_subkeys_until_revocation() {
+        use pgp::types::KeyDetails;
+        let bytes = historical("full");
+        let cert = OpenPgpCert::from_binary(&bytes).unwrap();
+        let [signing, encryption] = cert.subkey_fingerprints().try_into().unwrap();
+        let signature = armor("PGP SIGNATURE", &historical("subkey-sig"));
+        verify_openpgp_detached(&cert, &signing, CONTROLLER_TEST, &statement(), &signature)
+            .unwrap();
+        assert_eq!(cert.encryption_subkey(UNIX_EPOCH), Ok((encryption, None)));
+        let revocation = historical("revocation");
+        let compromised = cert
+            .verify_revocation(&signing, &armor("PGP SIGNATURE", &revocation))
+            .unwrap();
+        let key = cert.into_public_key();
+        assert_eq!(key.details.users.len(), 1);
+        let created = u64::from(key.primary_key.created_at().as_secs());
+        assert_eq!(
+            compromised,
+            Some(UNIX_EPOCH + Duration::from_secs(created + 1))
+        );
+        let revoked =
+            OpenPgpCert::from_binary(&with_direct_signature(&bytes, &revocation)).unwrap();
+        assert_eq!(
+            verify_openpgp_detached(
+                &revoked,
+                &signing,
+                CONTROLLER_TEST,
+                &statement(),
+                &signature
+            ),
+            Err(CryptoError::VerificationFailed)
+        );
+        assert_eq!(
+            revoked.encryption_subkey(UNIX_EPOCH),
+            Err(CryptoError::VerificationFailed)
+        );
+    }
+
+    #[test]
+    fn pgp_021_signed_unknown_subpacket_only_invalidates_a_critical_signature() {
+        use pgp::types::KeyDetails;
+        let full = historical("full");
+        // Isolate the primary so no user ID can provide a fallback self-signature.
+        let (primary, _, _) = split_packet(&full, pgp::types::Tag::UserId);
+        let parse =
+            |name| OpenPgpCert::from_binary(&[primary, &historical(name)].concat()).unwrap();
+        let regular = parse("regular");
+        let fingerprint = regular.fingerprint();
+        let expiry = regular.signing_key_expiry(&fingerprint);
+        let key = regular.into_public_key();
+        let created = u64::from(key.primary_key.created_at().as_secs());
+        // Signed one second after creation, with signature lifetimes 0, 60 and 120.
+        assert_eq!(
+            expiry,
+            Ok(Some(UNIX_EPOCH + Duration::from_secs(created + 61)))
+        );
+        assert_eq!(
+            parse("critical").signing_key_expiry(&fingerprint),
+            Err(CryptoError::VerificationFailed)
+        );
+    }
+
+    const SHORT_DIGEST: &str =
+        "The OpenPGP signature digest is too short for the primary key's ECDSA curve.";
+
+    #[test]
+    fn short_digest_self_signatures_and_revocations_are_refused_before_verification() {
+        use pgp::types::Tag;
+        // Exercise the parser's digest policy, not signature validity. Changing the
+        // signed header invalidates the signature. The specific error matters.
+        for (curve, expected, short) in [("p384", 9, 8), ("p521", 10, 9)] {
+            let bytes = dearmor(&fixture(&format!("pgp-021/{curve}-cert.asc")));
+            let cert = OpenPgpCert::from_binary(&bytes).unwrap();
+            let (primary, mut body, _) = split_packet(&bytes, Tag::Signature);
+            assert_eq!(&body[..4], &[4, 0x1f, 19, expected]);
+            body[3] = short;
+            for typ in [0x1f, 0x20] {
+                body[1] = typ;
+                let sig = packet(2, &body);
+                let combined = [primary, &sig, &bytes[primary.len()..]].concat();
+                let error = OpenPgpCert::from_binary(&combined).err().unwrap();
+                assert_eq!(error.to_string(), SHORT_DIGEST, "{curve} {typ}");
+            }
+            let doc = armor("PGP SIGNATURE", &packet(2, &body));
+            let error = cert
+                .verify_revocation(&cert.fingerprint(), &doc)
+                .unwrap_err();
+            assert_eq!(error.to_string(), SHORT_DIGEST, "{curve}");
+        }
+    }
+
     #[test]
     fn pgp_021_signatures_keep_their_statement_and_expiry() {
         for name in [
