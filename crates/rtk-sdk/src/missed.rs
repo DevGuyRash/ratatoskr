@@ -5,15 +5,19 @@
 //! one, is in `docs/notes/newcomer-state.md`:
 //!
 //! * **A hole** is such a control that may have taken something away: its signed header says so
-//!   (`op_class: control`), and its sender could. While there is one, this device's own agents start
+//!   (`op_class: control`), and its sender could, or may have got the right by an earlier hole. Once
+//!   that one is closed, this is asked again. While there is a hole, this device's own agents start
 //!   nothing and it vouches for its state to nobody. What it lacks beside that holds nothing up.
 //!   People go on in either case. The header does not say whether a control belongs to the space's
 //!   state, so the device asks for a copy of everything it lacks.
-//! * **A control it read and cannot judge counts as one it lacks.** That is a grant under a key it
-//!   knows nothing of, where it lacks anything from before it: the certificate of the key takes
-//!   nothing away and is no hole. Everything else that rights follow from is one. So as long as there
-//!   is no hole, this device knows everybody's rights as the members do, and what somebody without a
-//!   right sends is void whatever is missing, and holds up nobody.
+//! * **What its header lets go early is no gap.** It is void for everybody
+//!   ([`state_control::is_short_lived`]), so nobody can make a control that only some can read.
+//! * **A control it read and cannot judge counts as one it lacks.** That is a grant where it may lack
+//!   an earlier certificate of the issuing device ([`lacks_key_of`]): one from before that member could
+//!   restrict anybody is no hole. Everything else that rights follow from is one. So as long as there
+//!   is no hole, this device knows everybody's rights as the members do, but for the two cases that the
+//!   notes name under *Limits*. What somebody without a right sends is void whatever is missing, and
+//!   holds up nobody.
 //! * **Only the content ends it.** The signed header commits to it, so a copy proves itself, whoever
 //!   hands it over. Nobody's word does, nor silence, nor time, nor that all say they lack it too.
 //! * **A copy takes effect in its place.** The state from before the first gap is kept, and what was
@@ -362,11 +366,12 @@ fn took_back(
 /// Refuse a commit of this device that rests on a right while it may have lost that right without
 /// hearing of it: the members would reject the commit, and the space would stop (§4.3).
 ///
-/// Only what never reached it holds one up, the hole or what the hole cannot be judged without. What
-/// reached it and did not open took nobody's right where the host is honest, because it opened for no
-/// other member either, and any member could hold up its own removal with it. Nor does it hold one up
-/// for good: whoever read the change had [`UNTIL`] to hand it over, and a host could otherwise leave a
-/// space without anybody who can admit or remove somebody.
+/// Only what its sender cannot have kept from everybody holds one up, the hole or what the hole cannot
+/// be judged without. What reached it and did not open took nobody's right where the host is honest,
+/// because it opened for no other member either, and what its header lets go early is void for all. Any
+/// member who may restrict others could hold up its own removal with either. Each holds one up for
+/// [`UNTIL`] at most: whoever read the change had that long to hand it over, and a host could otherwise
+/// leave a space without anybody who can admit or remove somebody.
 pub(crate) fn require_rights_known(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     if hole(ctx.tx, space)?.is_some()
         && gaps(ctx.tx, space)?
