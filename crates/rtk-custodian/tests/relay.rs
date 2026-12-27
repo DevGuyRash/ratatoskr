@@ -1201,7 +1201,7 @@ async fn a_carried_gift_requires_the_makers_fresh_observation_even_with_a_live_l
     let c = &b.custodian;
     c.pin_feed(broker.verifying_key()).unwrap();
     let mut policy = policy_for(&creator, &[(&b, 5)], &[&b], 1);
-    policy.carry_key = Some(maker.verifying_key());
+    policy.carry_key = Some(Box::new(maker.verifying_key()));
     policy.recipients[0].device = Some(b.target().device);
     let mut authority = authority(&creator, &policy).statement;
     authority.onward = Some(vec![b.target().device]);

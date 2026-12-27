@@ -85,10 +85,11 @@ pub(crate) fn make(ctx: &mut Ctx<'_>, space: SpaceId, live: bool) -> Result<Vec<
     let mut carriers = None;
     let read = secret_standing::read_at(ctx, space)?;
     for gifts in secret_standing::given_by(ctx, space, ctx.principal()?)?.into_values() {
-        for row in gifts.iter().filter(|row| {
-            row.onward && row.gift.device == ctx.inner.device && row.gift.expires > ctx.now
-        }) {
+        for row in &gifts {
             let gift = row.gift;
+            if !row.onward || gift.device != ctx.inner.device || gift.expires <= ctx.now {
+                continue;
+            }
             let Some((subject, binding)) = original(ctx, row.message)? else {
                 continue;
             };

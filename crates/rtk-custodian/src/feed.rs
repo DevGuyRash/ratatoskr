@@ -44,8 +44,11 @@ impl Carried {
         signed: &Signed<rtk_proto::SecretProof>,
         now: Timestamp,
     ) -> Result<()> {
-        let key = policy.carry_key.ok_or(Outcome::SignatureInvalid)?;
-        let proof = signed.verify(&key).map_err(|_| Outcome::SignatureInvalid)?;
+        let key = policy
+            .carry_key
+            .as_deref()
+            .ok_or(Outcome::SignatureInvalid)?;
+        let proof = signed.verify(key).map_err(|_| Outcome::SignatureInvalid)?;
         if proof.gift != self.gift
             || proof.binding != self.binding
             || self.via.is_some_and(|v| v != proof.via)

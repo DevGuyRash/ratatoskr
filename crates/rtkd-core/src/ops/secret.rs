@@ -1036,7 +1036,7 @@ async fn plan_record(
                 "a carried gift cannot spend the original space's register",
             ));
         }
-        policy.carry_key = Some(endpoint.endpoint().device_key());
+        policy.carry_key = Some(Box::new(endpoint.endpoint().device_key()));
     }
     if let Some(read) = policy.uses.iter().find(|c| c.twin.is_some()) {
         let absent = || {
@@ -3190,7 +3190,7 @@ async fn confirm_reveal(
             &endpoint,
             peer,
             record.policy.handle,
-            record.policy.carry_key.map(|_| record.gift),
+            record.policy.carry_key.as_ref().map(|_| record.gift),
         )
         .await?;
         answer = peer.gate(reveal).await?;

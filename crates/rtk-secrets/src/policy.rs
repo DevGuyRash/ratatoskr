@@ -243,7 +243,7 @@ pub struct UsePolicy {
     /// S1 outside the creation space. The seal authenticates this verifier
     /// through the policy digest, even when the carrier supplies the facts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub carry_key: Option<VerifyingKey>,
+    pub carry_key: Option<Box<VerifyingKey>>,
     pub handle: SecretHandleId,
     pub lineage: rtk_types::LineageId,
     pub creator: PrincipalId,

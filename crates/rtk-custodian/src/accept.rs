@@ -327,13 +327,13 @@ impl Custodian {
         let (space, value) = self
             .compute(move || crate::envelope::open_scoped(&keys, &sealed, &bound))
             .await??;
-        let carried = if let Some(key) = policy.carry_key {
+        let carried = if let Some(key) = policy.carry_key.as_deref() {
             self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
             let signed = payload
                 .authority
                 .as_ref()
                 .ok_or(Outcome::SignatureInvalid)?;
-            let authority = signed.verify(&key).map_err(|_| Outcome::SignatureInvalid)?;
+            let authority = signed.verify(key).map_err(|_| Outcome::SignatureInvalid)?;
             let gift = rtk_proto::SecretGift::new(authority, policy.expires)?;
             let origin = space.ok_or(Outcome::DecryptFailed)?;
             if gift.space != rtk_proto::secret_scope(policy.handle, policy.generation)?
@@ -391,7 +391,7 @@ impl Custodian {
                         },
                         signature: repair.signature,
                     }
-                    .verify(&key)
+                    .verify(key)
                     .map_err(|_| Outcome::SignatureInvalid)?;
                 }
                 if carried.ended {

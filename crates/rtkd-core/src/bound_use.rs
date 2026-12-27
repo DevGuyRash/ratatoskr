@@ -240,7 +240,7 @@ impl BoundUses {
             &runtime,
             gate,
             handle,
-            record.policy.carry_key.map(|_| record.gift),
+            record.policy.carry_key.as_ref().map(|_| record.gift),
         )
         .await
         {

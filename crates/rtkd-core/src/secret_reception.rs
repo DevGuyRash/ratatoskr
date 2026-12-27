@@ -632,8 +632,12 @@ async fn refresh_held(context: &DispatchContext, endpoint: &EndpointRuntime, pee
     });
     let received = secret_state::received(dir).map(|id| {
         let handle = id?;
-        Ok(secret_state::load_received(dir, handle)?
-            .map(|r| (r.facts.space, (handle, r.policy.carry_key.map(|_| r.gift)))))
+        Ok(secret_state::load_received(dir, handle)?.map(|r| {
+            (
+                r.facts.space,
+                (handle, r.policy.carry_key.as_ref().map(|_| r.gift)),
+            )
+        }))
     });
     let mut held = Vec::new();
     for item in created.chain(received) {
