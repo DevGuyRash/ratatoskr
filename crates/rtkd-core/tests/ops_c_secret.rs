@@ -1110,14 +1110,13 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
         action: PreflightAction::SecretUse(call.clone()),
         cached_only: true,
     };
-    let Reply::Completed { result } = bridge
+    let response = bridge
         .client
         .call::<ops::Preflight>(&preview, DEADLINE)
         .await
-        .unwrap()
-        .reply
-    else {
-        panic!("bridge secret use preview");
+        .unwrap();
+    let Reply::Completed { result } = response.reply else {
+        panic!("bridge secret use preview: {:?}", response.reply);
     };
     assert_eq!(result.secrets.len(), 1);
     assert_eq!(result.secrets[0].mode, SecretMode::Contained);
