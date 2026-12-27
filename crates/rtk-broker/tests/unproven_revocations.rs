@@ -560,7 +560,7 @@ async fn a_revocation_at_the_node_without_the_lease_takes_effect() {
         return;
     };
     let (partner, second) = beside(&env).await;
-    let (first, other, ..) = nodes(&env, &partner, &second).await;
+    let (first, other, primary, journal) = nodes(&env, &partner, &second).await;
     let known = partner.org.identity().credential;
     let [device, person] = partner.device_and_person(&known, &known);
     let mut to_first = partner.replay(&first, &[]).await;
@@ -570,10 +570,28 @@ async fn a_revocation_at_the_node_without_the_lease_takes_effect() {
     let mut fake = partner.replay_to(&second, &other, &[]).await;
     fake.send(&person.message).await;
     wait_in_force(&other, person.principal).await;
+    let list = place("proven-revocations", &[]);
+    wait_kept(&primary, list, false).await;
+    let scope = Scope::Principal(person.principal);
+    journal.take_lookups();
+    journal.take_reads();
     fake.send(&person.message).await;
     let behind = partner.proven();
     fake.send(&behind.message).await;
     wait_in_force(&other, behind.principal).await;
+    assert!(journal.take_lookups().contains(&scope));
+    assert!(
+        !journal.take_reads().contains(&(scope, 1)),
+        "repeat scanned from genesis"
+    );
+    assert_eq!(env.journal_head(Db::Authority, scope).await.position, 2);
+    assert!(
+        primary
+            .state(JournalKind::Authority, Scope::Deployment, list)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(other.running.peered(fake.id), "on the link it came over");
     drop((to_first, fake));
     first.stop().await;
@@ -1206,6 +1224,95 @@ async fn a_local_revocation_reaches_an_idle_device_and_a_live_peer_at_another_no
     );
     client.close().await;
     drop((neighbor, idle));
+    owner.stop().await;
+    other.stop().await;
+}
+
+/// The owner cannot drain requests. The 257th proof waits at the receiver,
+/// with a checkpoint and an unrelated marker behind it on the same link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_handoff_backpressures_the_peer_without_losing_the_tail() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let options = Start {
+        node: true,
+        ..partner.options(&env, partner.org.anchor.clone())
+    };
+    let (owner, reads, _) = counting::start_site(
+        &env,
+        &partner.site,
+        vec![partner.pin.clone()],
+        options.clone(),
+    )
+    .await;
+    let (other, writes, journal) =
+        counting::start_site(&env, &second, vec![partner.pin.clone()], options).await;
+    let known = partner.org.identity().credential;
+    let scope = Scope::Principal(known.statement.principal_id);
+    let device = || partner.device_and_person(&known, &known)[0].message.clone();
+    let [first, _] = partner.device_and_person(&known, &known);
+    let mut to_owner = partner.replay(&owner, &[]).await;
+    to_owner.send(&first.message).await;
+    wait_revoked(&owner, &first).await;
+    let index = place("proven-revocations", &[]);
+    let (paused, resume) = reads.hold_next_state(Scope::Deployment, index);
+    reached(paused, "owner paused").await;
+    let mut sender = partner.replay_to(&second, &other, &[]).await;
+    journal.take_lookups();
+    for _ in 0..257 {
+        sender.send(&device()).await;
+    }
+    let tail = partner.proven();
+    sender
+        .send(&PeerMessage::AuthorityPosition {
+            positions: [(scope, (258, EntryHash([2; 32])))].into(),
+        })
+        .await;
+    sender.send(&tail.message).await;
+    let mut attempts = 0;
+    tokio::time::timeout(WAIT, async {
+        while attempts < 257 {
+            attempts += journal
+                .take_lookups()
+                .iter()
+                .filter(|&&seen| seen == scope)
+                .count();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("all proofs reached the fenced writer");
+    let bytes = writes
+        .state(JournalKind::Authority, Scope::Deployment, index)
+        .await
+        .unwrap()
+        .unwrap();
+    let pending: BTreeMap<DedupKey, Scope> = rtk_codec::from_slice(&bytes).unwrap();
+    assert_eq!(pending.len(), 256);
+    for key in pending.keys().take(2) {
+        assert!(
+            writes
+                .state(JournalKind::Authority, Scope::Deployment, *key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(attempts, 257);
+    assert!(
+        !journal.take_lookups().contains(&scope),
+        "non-owner retried queued requests"
+    );
+    assert!(!in_force(&other, tail.principal).await);
+    resume.send(()).unwrap();
+    wait_in_force(&other, tail.principal).await;
+    wait_kept(&writes, index, false).await;
+    assert_eq!(env.journal_head(Db::Authority, scope).await.position, 258);
+    assert!(other.running.peered(sender.id));
+    drop((to_owner, sender));
     owner.stop().await;
     other.stop().await;
 }

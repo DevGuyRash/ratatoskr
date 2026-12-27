@@ -14,11 +14,10 @@
 //! That is remembered with the link, and a new one, also after a restart, has it sent again anyway. The
 //! price of the bound is a longer replay.
 //!
-//! A proven revocation is never among them. Where another node of this deployment holds the lease of
-//! the person, it goes into one list of the whole deployment, whichever peer it came from, and the node
-//! that has or gets the lease applies it. That may be a node without peers, so every node looks at the
-//! list. The proof is not asked for again, because the key may be gone. There are no more of these than
-//! real revocations.
+//! A proven revocation waiting for its writer is an individual request indexed by event key.
+//! The bounded deployment index identifies scopes so that only an eligible writer needs the
+//! payload. A full index backpressures the sender before its checkpoint. Only application of
+//! the journal entry makes the decision visible to sessions and downstream peers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -31,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::authority::Foreign;
 use crate::context::Shared;
-use crate::error::BrokerResult;
+use crate::error::{BrokerError, BrokerResult};
 use crate::federation::{Federation, Route};
 use crate::session::Sessions;
 use crate::wire::{decode, encode};
@@ -97,6 +96,34 @@ fn proven() -> DedupKey {
     crate::wire::state_key("proven-revocations", &[])
 }
 
+const MAX_PENDING: usize = 256;
+const BATCH: usize = 16;
+type Pending = BTreeMap<DedupKey, Scope>;
+
+async fn enqueue<P: JournalApplier>(primary: &P, entry: &ForeignRevocation) -> BrokerResult<bool> {
+    let key = crate::wire::state_key("proven-revocation", &entry.event.dedup_key()?.0);
+    let mut tx = primary
+        .begin_apply(JournalKind::Authority, Scope::Deployment, None)
+        .await?;
+    let mut pending: Pending = tx
+        .get(proven())
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    if pending.contains_key(&key) {
+        return Ok(true);
+    }
+    if pending.len() >= MAX_PENDING {
+        return Ok(false);
+    }
+    pending.insert(key, entry.event.scope());
+    tx.put(key, encode(entry)?).await?;
+    tx.put(proven(), encode(&pending)?).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Apply `entry` if it is proven, or hand it to the node that may. Whether nothing is left to do about
 /// it here: `false` says that it is unproven.
 async fn settle<P, J>(
@@ -123,14 +150,14 @@ where
     .await;
     if !matches!(applied, Ok(true)) {
         // Also after a failure: when it is tried again, the key that proved it may be gone.
-        change(shared, proven(), |waiting| {
-            let news = !waiting.iter().any(|held| held.repeats(entry));
-            if news {
-                waiting.push(entry.clone());
+        while !enqueue(&shared.journals.primary, entry).await? {
+            // Keep this proof while waiting. The peer cannot advance past it if the
+            // link or broker stops; a previously unproven entry also stays on disk.
+            tokio::select! {
+                () = shared.cancel.cancelled() => return Err(BrokerError::refused(rtk_types::Outcome::TargetUnavailable)),
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
-            Ok(news)
-        })
-        .await?;
+        }
     }
     applied?;
     Ok(true)
@@ -313,31 +340,84 @@ where
     failed
 }
 
-/// Apply the proven ones whose lease this node has or gets. Tried in every round, because the node that
-/// has it may stop first. Whether none is left.
-async fn apply_proven<P, J>(shared: &Arc<Shared<P, J>>, sessions: &Sessions) -> BrokerResult<bool>
+/// Visit a fair page of eligible requests. On failure, leave the request intact and
+/// resume after it so that another scope can still make progress.
+async fn apply_proven<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    after: &mut Option<DedupKey>,
+) -> BrokerResult<usize>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let primary = &shared.journals.primary;
+    let Some(bytes) = primary
+        .state(JournalKind::Authority, Scope::Deployment, proven())
+        .await?
+    else {
+        return Ok(0);
+    };
+    let pending: Pending = decode(&bytes)?;
+    let eligible = shared
+        .leases
+        .available(pending.values().copied().collect())
+        .await?;
+    let offset = pending
+        .keys()
+        .take_while(|key| after.is_some_and(|last| **key <= last))
+        .count();
     let mut settled = Vec::new();
-    let mut failed = Ok(());
-    let entries = waiting(shared, proven()).await?;
-    let count = entries.len();
-    for entry in entries {
+    for (&key, _) in pending
+        .iter()
+        .cycle()
+        .skip(offset)
+        .take(pending.len())
+        .filter(|(_, scope)| eligible.contains(*scope))
+        .take(BATCH)
+    {
         if shared.cancel.is_cancelled() {
-            break;
+            return Ok(pending.len());
         }
+        *after = Some(key);
+        let Some(bytes) = primary
+            .state(JournalKind::Authority, Scope::Deployment, key)
+            .await?
+        else {
+            continue;
+        };
+        let entry: ForeignRevocation = decode(&bytes)?;
         match crate::authority::apply_foreign(shared, sessions, &entry.credential, &entry.event)
             .await
         {
-            Ok(true) => settled.push(entry),
+            Ok(true) => settled.push(key),
             Ok(false) => {}
-            Err(error) => failed = Err(error),
+            Err(error) => {
+                tracing::warn!(%error, "could not apply a pending revocation; will retry")
+            }
         }
     }
-    forget(shared, proven(), &settled).await?;
-    failed.map(|()| settled.len() == count)
+    if !settled.is_empty() {
+        let mut tx = primary
+            .begin_apply(JournalKind::Authority, Scope::Deployment, None)
+            .await?;
+        let Some(bytes) = tx.get(proven()).await? else {
+            return Ok(0);
+        };
+        let mut current: Pending = decode(&bytes)?;
+        for key in settled {
+            current.remove(&key);
+            tx.delete(key).await?;
+        }
+        if current.is_empty() {
+            tx.delete(proven()).await?;
+        } else {
+            tx.put(proven(), encode(&current)?).await?;
+        }
+        tx.commit().await?;
+        return Ok(current.len());
+    }
+    Ok(pending.len())
 }
 
 /// Judge what is kept for `peer` unless the last look (`judged`) still holds, and have what was turned
@@ -404,9 +484,10 @@ where
     J: JournalStore + Clone + 'static,
 {
     let grows = shared.federation.is_some() || shared.leases.renew_interval().is_some();
+    let mut after = None;
     loop {
-        match apply_proven(&shared, &sessions).await {
-            Ok(true) if !grows => return,
+        match apply_proven(&shared, &sessions, &mut after).await {
+            Ok(0) if !grows => return,
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(%error, "proven revocations of peers could not all be applied; tried again soon");
@@ -414,7 +495,7 @@ where
         }
         tokio::select! {
             () = shared.cancel.cancelled() => return,
-            () = tokio::time::sleep(RETRY) => {}
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
 }
