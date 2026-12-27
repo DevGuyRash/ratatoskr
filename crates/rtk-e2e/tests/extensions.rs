@@ -536,7 +536,21 @@ impl Endpoint {
         }
     }
     async fn grant(&self, input: ExtensionGrantRequest) -> RequestId {
-        completed(self.daemon.call::<ops::ExtGrant>(&input).await).request
+        let answer = completed(self.daemon.call::<ops::ExtGrant>(&input).await);
+        if matches!(input.capability, ExtensionCapability::Network { .. }) {
+            let json = serde_json::to_value(&answer).unwrap();
+            let disclosure = json["disclosure"].as_str().unwrap();
+            for phrase in [
+                "members of the request",
+                "address",
+                "content",
+                "outcome is open",
+                "more than",
+            ] {
+                assert!(disclosure.contains(phrase), "{disclosure}");
+            }
+        }
+        answer.request
     }
     async fn invoke(
         &self,

@@ -5262,6 +5262,49 @@ async fn extension_handover(end: End) {
 }
 
 async fn extension_case(end: End, marked: bool) {
+    exercise_extension(end, marked, None).await;
+}
+
+#[derive(Clone, Copy)]
+enum Retirement {
+    Settlement,
+    Expiry,
+    Erasure,
+    Late,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_settlement() {
+    exercise_extension(End::Interrupted, false, Some(Retirement::Settlement)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_expiry() {
+    exercise_extension(End::Interrupted, false, Some(Retirement::Expiry)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_erasure() {
+    exercise_extension(End::Interrupted, false, Some(Retirement::Erasure)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_late_copy() {
+    exercise_extension(End::Interrupted, false, Some(Retirement::Late)).await;
+}
+
+fn replay_rows(member: &Member) -> usize {
+    rusqlite::Connection::open(&member.db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sdk_records WHERE kind='extension-replay'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) {
     let original_returns = matches!(end, End::Returning | End::ReturningAfterThird);
     let returning = original_returns || end == End::SecondReturns;
     let third_claims = matches!(end, End::ReturningAfterThird | End::SecondReturns);
@@ -5407,6 +5450,67 @@ async fn extension_case(end: End, marked: bool) {
     assert!(interrupted.is_err());
     assert_eq!(fake.counts().performed, performed);
     t.broker.serve_evidence();
+    if let Some(reason) = retire {
+        eventually(&t.carol.endpoint, || async { replay_rows(&t.carol) == 1 }).await;
+        assert_eq!(replay_rows(&t.bob), 1);
+        let mut saved = None;
+        for entry in t.bob.endpoint.history(space).await.unwrap() {
+            if let Ok(m) = t.bob.endpoint.visible_message(entry.message).await
+                && matches!(&m.payload, rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {name, ..}) if name == "rtk-sdk.extension-target")
+            {
+                saved = Some(m);
+            }
+        }
+        let copy = saved.unwrap();
+        match reason {
+            Retirement::Settlement | Retirement::Late => {
+                bob.reconcile(
+                    &t.b,
+                    space,
+                    request,
+                    Resolution::ConfirmedDone,
+                    String::new(),
+                )
+                .await
+                .unwrap();
+                t.c.synchronize_evidence(space).await.unwrap();
+                if matches!(reason, Retirement::Late) {
+                    let id = t
+                        .bob
+                        .endpoint
+                        .send(rtk_sdk::Compose::new(space, copy.thread, copy.payload))
+                        .await
+                        .unwrap();
+                    let seq = t.b.wait_accepted(id, WAIT).await.unwrap();
+                    eventually(&t.carol.endpoint, || async {
+                        t.carol.endpoint.space_info(space).await.unwrap().cursor >= seq
+                    })
+                    .await;
+                }
+            }
+            Retirement::Expiry => t.clock.advance(DurationMs::from_days(30)),
+            Retirement::Erasure => {
+                let message = t.bob.endpoint.request_trace_message(request).await.unwrap();
+                for member in [&t.bob, &t.carol] {
+                    member.endpoint.burn_local(message).await.unwrap();
+                }
+            }
+        }
+        for member in [&t.bob, &t.carol] {
+            member.endpoint.space_info(space).await.unwrap();
+            assert_eq!(replay_rows(member), 0);
+            assert!(member.endpoint.visible_message(copy.message).await.is_err());
+            assert_eq!(
+                EffectRunner::new(member.endpoint.clone())
+                    .known_attempts(space, request)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        return;
+    }
     if lost_after_settlement {
         let permit = bob
             .open_extension_question(&t.b, space, request, &prefix, DurationMs::from_days(30))
