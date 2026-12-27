@@ -882,6 +882,11 @@ impl Endpoint {
         self.inner.trace.set(sink).is_ok()
     }
 
+    /// Share the ordinary decision stream with service drivers of this endpoint.
+    pub fn decision_trace(&self) -> Option<&Arc<dyn rtk_env::TraceSink>> {
+        self.inner.trace.get()
+    }
+
     /// Capture private rules and evaluation facts only for a disposable in-memory rehearsal.
     /// Never send this stream to the ordinary daemon trace file.
     pub fn trace_private_consent(&self, sink: Arc<rtk_env::MemorySink>) -> bool {

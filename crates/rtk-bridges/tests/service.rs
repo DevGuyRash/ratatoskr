@@ -56,6 +56,8 @@ impl InboundSource for Connection {
 async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faults() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let trace = Arc::new(rtk_env::MemorySink::new());
+    assert!(s.member.endpoint.trace_decisions(trace.clone()));
     let platform = Arc::new(Platform_::default());
     let service = Service {
         bridge: s.bridge.clone(),
@@ -99,6 +101,13 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     assert_eq!(attachment.mirror.as_ref().unwrap().posted, 1);
     assert_eq!(attachment.inbound.as_ref().unwrap().accepted, 1);
     assert_eq!(s.texts(), ["out to the platform"]);
+    assert!(
+        trace
+            .take()
+            .iter()
+            .any(|row| row.machine == "runtime.bridge.live"
+                && row.decision == rtk_codec::to_vec(&true).unwrap())
+    );
     // With the platform connection down, mirroring still runs.
     platform.down.store(true, Ordering::SeqCst);
     s.says(&s.bob, &s.b, "still going out").await;

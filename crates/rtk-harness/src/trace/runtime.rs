@@ -75,9 +75,9 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
         "runtime.bridge.live" => {
             let (removed, persisted, same, expires): (bool, bool, bool, rtk_types::Timestamp) =
                 rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
-            return Ok(rtk_codec::to_vec(
-                &(!removed && !persisted && same && at < expires),
-            )?);
+            return Ok(rtk_codec::to_vec(&rtk_bridges::registration::live(
+                removed, persisted, same, expires, at,
+            ))?);
         }
         "runtime.activation" => {
             let input: rtk_adapters::activation::RecoveryInput =

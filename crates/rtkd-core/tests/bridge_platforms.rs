@@ -2877,6 +2877,14 @@ async fn notices(terms: &'static Terms) {
         add: request,
         _state,
     } = notice_setup(terms).await;
+    let admission = Arc::new(rtk_env::MemorySink::new());
+    assert!(
+        bob.context
+            .endpoint()
+            .unwrap()
+            .endpoint()
+            .trace_decisions(admission.clone())
+    );
     let worker = rtkd_core::notify_worker::NotifyWorker::start(bob.context.clone(), custody.gate());
     let add = |sender_alias| rtk_api::dto::NotifyAddRequest {
         sender_alias,
@@ -2956,6 +2964,13 @@ async fn notices(terms: &'static Terms) {
         trace.notices.len() == 1 && trace.notices == trace.deliveries
     })
     .await;
+    assert!(
+        admission
+            .take()
+            .iter()
+            .any(|row| row.machine == "runtime.bridge.live"
+                && row.decision == rtk_codec::to_vec(&true).unwrap())
+    );
     let first = &notices()[0];
     assert_eq!(first["event"], "new-message");
     assert_eq!(first["space_alias"], "work");

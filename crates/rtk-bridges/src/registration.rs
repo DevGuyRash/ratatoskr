@@ -148,7 +148,26 @@ pub struct Registration {
     lock: Arc<RwLock<bool>>,
     ingest: Arc<tokio::sync::Mutex<()>>,
 }
+/// Whether a stored registration still authorizes this worker (§17.6).
+pub fn live(
+    removed: bool,
+    persisted_removal: bool,
+    same_config: bool,
+    expires: Timestamp,
+    now: Timestamp,
+) -> bool {
+    !removed && !persisted_removal && same_config && now < expires
+}
+
 impl Registration {
+    /// Attach the ordinary decision stream when opened on behalf of a running endpoint.
+    pub fn for_endpoint(self, endpoint: &rtk_sdk::Endpoint) -> Self {
+        match endpoint.decision_trace() {
+            Some(sink) => self.with_trace(sink.clone()),
+            None => self,
+        }
+    }
+
     pub async fn create(
         config: Config,
         checks: RegistrationChecks,
@@ -648,7 +667,7 @@ impl Registration {
             .await?
             .ok_or(Error(Outcome::NotFound))?;
         let same = stored.config == self.config;
-        let live = !removed && !stored.removed && same && now < self.config.expires;
+        let live = live(removed, stored.removed, same, self.config.expires, now);
         if let Some(sink) = &self.trace {
             sink.record(rtk_env::TraceRecord::new(
                 "runtime.bridge.live",

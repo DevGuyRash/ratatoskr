@@ -366,7 +366,8 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
         w.start(&config, Some(&format!("{boundary}=crash"))).await;
         let message = w.send("work", WakeLevel::Normal).await;
         w.daemon.as_mut().unwrap().expect_crash(boundary).await;
-        w.restart().await;
+        w.daemon.as_mut().unwrap().restart_with_trace(true).await;
+        w.attach().await;
         until(async || w.last_run().await.is_some()).await;
         // A run that may have begun is shown too, whether its keeper stopped it or it finished first:
         // a dying daemon whose memory is dumped takes seconds to let go of it.
@@ -391,6 +392,22 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
                 .contains(&(ReceiptKind::InjectedIntoContext, WakeTier::D))
         })
         .await;
+        let records =
+            rtk_env::read_json_lines(&w.daemon().state.path().join("endpoint-decisions.jsonl"))
+                .unwrap();
+        let recovery = records
+            .iter()
+            .filter(|row| row.machine == "runtime.activation")
+            .collect::<Vec<_>>();
+        assert!(!recovery.is_empty(), "{boundary}");
+        for row in recovery {
+            let observation: rtk_adapters::activation::RecoveryInput =
+                rtk_codec::from_slice(&row.input).unwrap();
+            assert_eq!(
+                row.decision,
+                rtk_codec::to_vec(&observation.decide()).unwrap()
+            );
+        }
         // Nothing is left to run again.
         tokio::time::sleep(std::time::Duration::from_secs(7)).await;
         assert_eq!(w.read("log"), log, "{boundary}");
