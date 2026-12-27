@@ -457,47 +457,6 @@ pub async fn admit_after_stop(
     welcome["text"].clone()
 }
 
-pub const SIX_MINUTES: u64 = 6 * 60 * 1000;
-
-pub async fn expired_before_retirement(
-    organizer: &Daemon,
-    next: &Value,
-    config: &str,
-    file: &std::path::Path,
-) {
-    let binary = tokio::task::spawn_blocking(|| {
-        rtk_testkit::bin_path_with_features("rtk-cli", "rtk", &["test-clock"])
-    })
-    .await
-    .unwrap();
-    let signed = recovery_step(organizer, json!({"step":"opening","space":next})).await;
-    assert_eq!(signed["result"]["space"], *next, "{signed}");
-    fs::write(file, json!({"reply":signed}).to_string()).unwrap();
-    let output = tokio::process::Command::new(binary)
-        .env_clear()
-        .env("RTK_TEST_ELAPSED_MS", SIX_MINUTES.to_string())
-        .args([
-            "--json",
-            "operator",
-            "succession",
-            "--config",
-            config,
-            "--open",
-        ])
-        .arg(file)
-        .output()
-        .await
-        .unwrap();
-    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(reply["reply"]["outcome"], "policy-input-stale", "{reply}");
-    assert!(
-        reply["reply"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("before retirement")
-    );
-}
-
 pub const THREE_DAYS: u64 = 3 * 24 * 60 * 60 * 1000;
 
 pub async fn no_admin(who: &Daemon, space: &str, principal: rtk_types::PrincipalId) {

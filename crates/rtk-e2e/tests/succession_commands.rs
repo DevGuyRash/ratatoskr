@@ -22,6 +22,48 @@ use succession::{
 use support::{Daemon, Process, completed};
 
 use succession::receives;
+
+const SIX_MINUTES: u64 = 6 * 60 * 1000;
+
+async fn expired_before_retirement(
+    organizer: &Daemon,
+    next: &Value,
+    config: &str,
+    file: &std::path::Path,
+) {
+    let binary = tokio::task::spawn_blocking(|| {
+        rtk_testkit::bin_path_with_features("rtk-cli", "rtk", &["test-clock"])
+    })
+    .await
+    .unwrap();
+    let signed = recovery_step(organizer, json!({"step":"opening","space":next})).await;
+    assert_eq!(signed["result"]["space"], *next, "{signed}");
+    fs::write(file, json!({"reply":signed}).to_string()).unwrap();
+    let output = tokio::process::Command::new(binary)
+        .env_clear()
+        .env("RTK_TEST_ELAPSED_MS", SIX_MINUTES.to_string())
+        .args([
+            "--json",
+            "operator",
+            "succession",
+            "--config",
+            config,
+            "--open",
+        ])
+        .arg(file)
+        .output()
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["reply"]["outcome"], "policy-input-stale", "{reply}");
+    assert!(
+        reply["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("before retirement")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_people_replace_a_dead_server_and_a_closed_daemon_catches_up() {
     journey(Env::new(Backend::Sqlite).await.unwrap()).await;
@@ -1720,7 +1762,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
     assert_eq!(still["agreed_destination"], next, "{still}");
     let home = succession::home_service(&env, organizer, 0).await;
     if delayed {
-        succession::expired_before_retirement(organizer, &next, config, &file).await;
+        expired_before_retirement(organizer, &next, config, &file).await;
         let (_, intact) = organizer.cli(&check_old, None).await;
         assert_eq!(intact["through"], offer["through"]);
         assert_eq!(intact["agreed_destination"], next, "{intact}");
@@ -1737,7 +1779,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
         .await;
     assert_eq!(blocked["reply"]["status"], "reported", "{blocked}");
     drop(home);
-    let elapsed = if delayed { succession::SIX_MINUTES } else { 0 };
+    let elapsed = if delayed { SIX_MINUTES } else { 0 };
     let (_new, _, mode) = Process::broker_at(
         std::path::Path::new(config),
         &env.path("captures"),
