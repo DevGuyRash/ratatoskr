@@ -2106,7 +2106,10 @@ where
             }
         }
     });
-    let (mirror_tx, mirror_rx) = mpsc::channel(2);
+    // Two control messages, plus one slot each for the permit-limited page
+    // request and assembled bundle. The wire reader is the only producer.
+    const RESERVED: usize = 2;
+    let (mirror_tx, mirror_rx) = mpsc::channel(2 + RESERVED);
     let mut parts = crate::mirror::Parts::default();
     let mut assembling = None;
     let Some(room) = federation.rooms.get(&peer) else {
@@ -2179,11 +2182,14 @@ where
                     continue;
                 }
                 if matches!(message, PeerMessage::MirrorStatus {..} | PeerMessage::JournalHeads(_) | PeerMessage::JournalStored(_) | PeerMessage::JournalNext{..}) {
-                    // Saturation loses only an offer or a pull. Both are retried until durable.
+                    // Feedback and offers can be repeated. Leave room for the
+                    // JournalNext that follows MirrorStatus and JournalStored.
                     let permit=if matches!(message,PeerMessage::JournalNext{..}) {
                         let Ok(slot)=room.page.clone().try_acquire_owned() else {continue;};
                         Some(slot)
-                    } else {None};
+                    } else if mirror_tx.capacity()>RESERVED {
+                        None
+                    } else {continue;};
                     let _ = mirror_tx.try_send((message,permit));
                     continue;
                 }
@@ -3160,7 +3166,7 @@ where
     let mut offer_delay = MirrorDelay::default();
     let mut pull_delay = MirrorDelay::default();
     loop {
-        let (message, _budget) = tokio::select! {
+        let (message, budget) = tokio::select! {
             () = gate.offer.notified(), if waiting.is_none() || offer_delay.ready() => (None,None),
             _ = retry.tick() => {
                 if waiting.is_some() && offer_delay.ready() {
@@ -3422,6 +3428,8 @@ where
             }
             _ => {}
         }
+        // Release the prior bundle before a fast peer can answer our next pull.
+        drop(budget);
         if gate.outgoing.load(Ordering::Acquire)
             && let Some((evidence, after)) = replica.want()
             && pull_delay.ready()

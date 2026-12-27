@@ -493,6 +493,15 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
                 .iter()
                 .find(|h| h.journal_head.position > 0)
                 .unwrap();
+            // A burst of feedback must not displace the first page request.
+            for _ in 0..4 {
+                peer.send(&PeerMessage::MirrorStatus {
+                    stored: 0,
+                    target: 1,
+                    problem: None,
+                })
+                .await;
+            }
             peer.send(&PeerMessage::JournalNext {
                 request_id: 71,
                 evidence: false,
