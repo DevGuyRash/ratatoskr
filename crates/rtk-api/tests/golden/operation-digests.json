@@ -1375,9 +1375,9 @@
   },
   "secret.use": {
     "outcomes": "3b56888c5ad4ca5007824f48dd4d75e1c874341940a7eef640eb679f6d99fc3d",
-    "request": "dbbd60af61fba4a82fb84ff04e326a45b0144150ffa13fb43d339ff7b37f8a67",
-    "response": "db9c0b22e0511b6de3b516e595a6e8d2fd73c4162ca093567f2aacf050c0a0f7",
-    "schema": "cli.json.secret.use/2"
+    "request": "3dbd678399dbb9065ca01393435155411d670cf0d4076715dad4b056e1c5edf9",
+    "response": "4cb65a5a238c3f5f2541f172f046e1aa78335ba943b80c607f940377c930f4f9",
+    "schema": "cli.json.secret.use/3"
   },
   "security.answer": {
     "outcomes": "6a5b5c6899e6da5d5c9c280fa997db38cce02c9318fa1936ac65a68ac8fa26b3",

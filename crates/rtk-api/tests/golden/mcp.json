@@ -25360,7 +25360,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.use/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.use/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Invoke one named adapter operation by handle; policy refuses raw cryptographic oracles.",

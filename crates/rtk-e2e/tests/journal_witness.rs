@@ -1109,6 +1109,69 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
         .await
         .expect("a monitored daemon reads KT through its provisioned source");
     let endpoint = runtime.endpoint();
+    // A quiet log gets a new date every minute. The log and each witness
+    // sign once, even if the previous checkpoint still counts.
+    let signed_at = |note: &rtk_kt::CheckpointNote| {
+        let times: Vec<_> = note
+            .signatures()
+            .iter()
+            .filter_map(|signature| rtk_kt::Cosignature::from_note_signature(signature).ok())
+            .map(|signature| signature.timestamp)
+            .collect();
+        assert_eq!(times.len(), 2);
+        times
+    };
+    let mut previous = signed_at(&checkpoint);
+    for _ in 0..12 {
+        // Witness clocks sign whole seconds. An unchanged cached note can still
+        // pass the freshness check even if this round failed to publish.
+        let last = previous.into_iter().max().unwrap();
+        let wait = ((last + 1) * 1000).saturating_sub(now().as_millis());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        broker.running.checkpoint_journals().await.unwrap();
+        let renewed = signed_as_it_stands(&https, &policy, &keys).await;
+        assert_eq!(renewed.head(), checkpoint.head());
+        assert_eq!(renewed.signatures().len(), 3);
+        assert_eq!(renewed.as_bytes().len(), checkpoint.as_bytes().len());
+        previous = signed_at(&renewed);
+        assert!(
+            previous.iter().all(|time| *time > last),
+            "cached checkpoint"
+        );
+    }
+    // Older publishers kept appending the same observations until even one
+    // more signature no longer fit. Renew that last readable note in place.
+    let mut full = checkpoint.clone();
+    let signature = checkpoint.signatures()[1].clone();
+    for _ in 0..100 {
+        let Ok(larger) = full.with_signature(signature.clone()) else {
+            break;
+        };
+        full = larger;
+    }
+    assert!(full.signatures().len() > 3);
+    assert!(full.with_signature(signature).is_err());
+    // Asking the same witness twice still gives one observation.
+    let mut repeated = policy.clone();
+    repeated.witnesses.push(policy.witnesses[0].clone());
+    let recovered = rtk_broker::witnessing::cosign(
+        &source.network,
+        &repeated,
+        &keys,
+        full,
+        now,
+        || Ok(()),
+        |previous| {
+            assert_eq!(&previous, checkpoint.head());
+            std::future::ready(Ok(Vec::new()))
+        },
+    )
+    .await;
+    let recovered = recovered.unwrap();
+    assert_eq!(recovered.head(), checkpoint.head());
+    assert_eq!(recovered.signatures().len(), 3);
+    assert_eq!(recovered.as_bytes().len(), checkpoint.as_bytes().len());
+
     // What the daemon holds cannot decide, and KT shows no binding yet.
     assert!(
         endpoint
