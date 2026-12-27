@@ -1950,27 +1950,67 @@ fn veiled(api: &CredentialApi, value: &str) {
         }]);
     });
     let before = api.authorized();
-    let ran = rtk(
-        OPERATOR,
-        &[
-            "--service",
-            "endpoint",
-            "run",
-            "--secret",
-            &format!("V={handle}@veiled"),
-            "--",
-            "/usr/bin/sh",
-            "-c",
-            "curl --fail --silent --show-error --data '{\"use\":\"veiled-0\",\"parameters\":{}}' \"$V\"",
-        ],
-        b"",
-    );
-    let ran = result(ran);
+    let mounted = || {
+        rtk(
+            OPERATOR,
+            &[
+                "--service",
+                "endpoint",
+                "run",
+                "--secret",
+                &format!("V={handle}@veiled"),
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                "curl --fail --silent --show-error --data '{\"use\":\"veiled-0\",\"parameters\":{}}' \"$V\"",
+            ],
+            b"",
+        )
+    };
+    let spent = || {
+        let panel = result(rtk(
+            OPERATOR,
+            &[
+                "--service",
+                "endpoint",
+                "security",
+                "secret",
+                &handle.to_string(),
+            ],
+            b"",
+        ));
+        panel["answer"]["secret"]["bits_spent"]
+            .as_f64()
+            .expect("observation charge")
+    };
+    let began = Instant::now();
+    let ran = result(mounted());
+    assert!(began.elapsed() >= Duration::from_secs(15));
     assert_eq!(ran["exit"], 0, "{ran}");
     assert_eq!(
         serde_json::from_str::<Value>(ran["output"].as_str().unwrap().trim()).unwrap(),
         json!({"symbol": 2})
     );
+    assert_eq!(spent(), 2.0);
+    // Block image preparation until the startup deadline. The mounted tool, HTTP
+    // session and control channel must all wait past their old 30-second limits.
+    let program = directory.join("program");
+    fs::remove_file(&program).unwrap();
+    nix::unistd::mkfifo(&program, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o644)).unwrap();
+    let stalled = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&program)
+        .unwrap();
+    let began = Instant::now();
+    let failed = mounted();
+    drop(stalled);
+    fs::remove_file(&program).unwrap();
+    fs::write(&program, &bash).unwrap();
+    refused(&failed, "capability-absent");
+    assert!(began.elapsed() >= Duration::from_secs(40));
+    assert_eq!(spent(), 2.0);
     // Two concurrent uses by the same principal must both receive their
     // own charged symbol. Neither may take the other's release slot.
     let start = std::sync::Barrier::new(2);
@@ -1984,6 +2024,7 @@ fn veiled(api: &CredentialApi, value: &str) {
         ask();
         concurrent.join().unwrap();
     });
+    assert_eq!(spent(), 6.0);
     assert_eq!(api.authorized(), before);
 }
 fn custody_root() -> PathBuf {
