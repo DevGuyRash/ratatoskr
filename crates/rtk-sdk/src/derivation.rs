@@ -44,6 +44,7 @@ const CHECKED: &str = "projection-source-checked";
 type Watch = (ProjectionCopy, rtk_proto::ProjectionBinding);
 const WATCH: &str = "projection-burn-watch";
 const POLL: &str = "projection-burn-cursor";
+const BURN_RETRY: &str = "derived-copy-burn-retry";
 const BURNS: &str = "derived-copy-burns";
 /// A copy or its provenance arriving after a verified source burn, until the end of this item.
 const LATE: &str = "late-copy-burn";
@@ -2024,12 +2025,58 @@ pub(crate) fn pending_deletion(ctx: &Ctx<'_>, message: MessageRef) -> Result<boo
 // access to the source alone must not prevent a destination member acting.
 fn participating(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(crate::space::find(tx, space)?.is_some_and(|record| {
-        !matches!(record.state, crate::SpaceState::Removed | crate::SpaceState::Leaving)
+        !matches!(
+            record.state,
+            crate::SpaceState::Removed | crate::SpaceState::Leaving
+        )
     }))
 }
 
 fn ask_burn(ctx: &Ctx<'_>, copy: MessageRef) -> Result<()> {
     ctx.tx.put(BURNS, &seq_key(copy.space, copy.seq), &copy)
+}
+
+fn retire_burn(ctx: &Ctx<'_>, key: &[u8]) -> Result<()> {
+    ctx.tx.delete(BURN_RETRY, key)?;
+    ctx.tx.delete(BURNS, key)
+}
+
+// Reserve the retry before I/O so a timeout, restart or overlapping pass
+// cannot bypass backoff. A successful submission retires both rows.
+fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
+    let mut ready = Vec::new();
+    for (key, copy) in next_page::<MessageRef>(ctx.tx, BURNS)? {
+        if !participating(ctx.tx, copy.space)? || crate::facts::proven(ctx.tx, copy)? {
+            retire_burn(ctx, &key)?;
+            continue;
+        }
+        let (due, attempts) = ctx
+            .tx
+            .get::<(Timestamp, u8)>(BURN_RETRY, &key)?
+            .unwrap_or((ctx.now, 0));
+        if due > ctx.now {
+            continue;
+        }
+        let held = crate::receive::held(ctx.tx, copy)?;
+        let envelope = crate::space::load(ctx.tx, copy.space)?.policy.envelope()?;
+        let floor = crate::ops::burn_floor(envelope, &held)?;
+        let spread = u64::from_be_bytes(ctx.random()) % 5_000;
+        let (next, count) = if floor > ctx.now {
+            (
+                floor.saturating_add(DurationMs::from_millis(spread)),
+                attempts,
+            )
+        } else {
+            ready.push((key.clone(), copy));
+            let delay = (5_000_u64 << attempts.min(6)).min(295_000) + spread;
+            (
+                ctx.now.saturating_add(DurationMs::from_millis(delay)),
+                attempts.saturating_add(1),
+            )
+        };
+        ctx.tx.put(BURN_RETRY, &key, &(next, count))?;
+    }
+    Ok(ready)
 }
 
 /// A member of both spaces can carry a verified global burn to the copy (§8.5).
@@ -2043,7 +2090,7 @@ pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
     ctx.tx.delete(CHECKED, &prefix)?;
     ctx.tx.delete(UNCONFIRMED, &prefix)?;
     ctx.tx.delete(VERIFIED, &prefix)?;
-    ctx.tx.delete(BURNS, &prefix)?;
+    retire_burn(ctx, &prefix)?;
     unwatch(ctx.tx, &prefix)?;
     if let Some((opening, hashes)) = ctx.tx.get::<([u8; 16], Vec<[u8; 32]>)>(FILES, &prefix)? {
         let held = crate::receive::held(ctx.tx, source)?;
@@ -2312,10 +2359,7 @@ impl BrokerClient {
     /// the next pass and a confirmed burn removes it in the feed transaction.
     pub async fn burn_copies(&self) -> Result<usize> {
         self.poll_copies().await?;
-        let waiting = self
-            .endpoint
-            .run(|ctx| next_page::<MessageRef>(ctx.tx, BURNS))
-            .await?;
+        let waiting = self.endpoint.run(ready_burns).await?;
         let mut burned = 0;
         let deadline = tokio::time::Instant::now() + ROUND;
         let attempts = waiting.into_iter().map(|(key, copy)| async move {
@@ -2329,9 +2373,7 @@ impl BrokerClient {
                 Err(_) => continue,
                 Ok(Ok(new)) => {
                     burned += usize::from(new);
-                    self.endpoint
-                        .run(move |ctx| ctx.tx.delete(BURNS, &key))
-                        .await?;
+                    self.endpoint.run(move |ctx| retire_burn(ctx, &key)).await?;
                 }
                 Ok(Err(error)) if crate::receive::item_error(&error) => {
                     tracing::debug!(outcome=%error.outcome(),"projection deletion deferred");
@@ -2344,7 +2386,9 @@ impl BrokerClient {
             .endpoint
             .run(|ctx| {
                 let mut active = Vec::new();
-                for (key, files) in next_page::<rtk_broker::wire::RemoveProjectionFiles>(ctx.tx, REMOVE)? {
+                for (key, files) in
+                    next_page::<rtk_broker::wire::RemoveProjectionFiles>(ctx.tx, REMOVE)?
+                {
                     if participating(ctx.tx, files.header.statement.space)? {
                         active.push((key, files));
                     } else {

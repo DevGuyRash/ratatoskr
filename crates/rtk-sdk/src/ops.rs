@@ -3096,16 +3096,21 @@ pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<Timestamp
     }
     // The notice of a burn takes a position, too.
     crate::contradiction::require_whole(ctx.tx, message.space)?;
-    let mut envelope = record.policy.envelope()?;
     let sequenced_at = held.annotation.statement.delivered_at;
-    let now = ctx.now.max(sequenced_at);
-    let current_floor = envelope.floor_at(sequenced_at)?;
-    envelope.retention = held.header.statement.retention_class;
-    let message_floor = envelope.floor_at(sequenced_at)?;
-    if now < current_floor.max(message_floor) {
+    if ctx.now.max(sequenced_at) < burn_floor(record.policy.envelope()?, &held)? {
         return Err(Outcome::BurnConflictsRetentionFloor.into());
     }
     Ok(sequenced_at)
+}
+
+pub(crate) fn burn_floor(
+    mut envelope: rtk_retention::policy::Envelope,
+    held: &receive::MessageRecord,
+) -> Result<Timestamp> {
+    let sequenced_at = held.annotation.statement.delivered_at;
+    let current_floor = envelope.floor_at(sequenced_at)?;
+    envelope.retention = held.header.statement.retention_class;
+    Ok(current_floor.max(envelope.floor_at(sequenced_at)?))
 }
 
 /// A notice as members hold it.
