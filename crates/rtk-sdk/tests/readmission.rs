@@ -1446,3 +1446,39 @@ async fn a_device_let_in_more_often_than_a_server_remembers_learns_where_it_stan
         t.close().await;
     }
 }
+
+/// Alice lets Bob in whenever he asks, more often than the server keeps his stays apart, and no Welcome
+/// reaches him. Then one comes that began a stay in the middle. His program starts again before he read
+/// any of it. That is no old copy of him: his other space goes on, and he reads what was said in that stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_welcome_of_a_stay_in_the_middle_costs_no_other_space() {
+    let mut t = behind(7421).await;
+    for id in 1..64 {
+        t.lets_him_in_by_hand(id).await;
+    }
+    let pending = t.lets_him_in_by_hand(64).await;
+    let middle = t.alice.endpoint.welcome(pending).await.unwrap();
+    let thread = t.alice.endpoint.space_info(t.group).await.unwrap();
+    let text = t
+        .alice
+        .endpoint
+        .send_text(t.group, thread.main_thread, "for that stay".into());
+    let text = text.await.unwrap();
+    t.a.wait_accepted(text, WAIT).await.unwrap();
+    let said = t.alice.endpoint.sent_ref(text).await.unwrap();
+    for id in 65..=66 {
+        t.lets_him_in_by_hand(id).await;
+    }
+    close_broker_client(t.b.take().unwrap()).await;
+    t.bob.endpoint.accept_welcome(middle).await.unwrap();
+    assert_eq!(state(&t.bob, t.group).await, SpaceState::Active);
+    t.starts_again().await;
+    assert_eq!(state(&t.bob, t.other).await, SpaceState::Active);
+    t.back().await;
+    judged(&t.bob, t.b(), t.other).await;
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.body(said).await.is_ok()
+    })
+    .await;
+    t.close().await;
+}

@@ -4373,7 +4373,7 @@ where
         return Err(BrokerError::refused(Outcome::TargetUnavailable));
     }
     let recipient = current;
-    let end = recipient.until.map_or(end, |until| until.min(end));
+    let mut end = recipient.until.map_or(end, |until| until.min(end));
     // Fewer than it asked for: there is nothing more to read.
     let mut whole = items.len() < max;
     let recovery_burns = if shared.journals.mode() == crate::journal::ServingMode::FailClosed
@@ -4410,14 +4410,16 @@ where
         last_read = Some(item.seq);
         let record = LogRecord::decode(&item.ciphertext)?;
         let class = classify(&record, item.seq, recipient).negotiated(joins);
-        if class != ViewClass::Skip {
-            if recovery_burns
-                .as_ref()
-                .is_some_and(|burns| burns.contains(&item.seq))
-            {
-                continue;
-            }
+        let last = ends_stay(&record, item.seq, recipient);
+        let burned = recovery_burns
+            .as_ref()
+            .is_some_and(|burns| burns.contains(&item.seq));
+        if class != ViewClass::Skip && !burned {
             wanted.push((item.seq, item.generation, record, class));
+        }
+        if last {
+            (whole, end) = (true, item.seq);
+            break;
         }
     }
     let through = if whole {

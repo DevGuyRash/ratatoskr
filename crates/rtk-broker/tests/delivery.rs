@@ -615,10 +615,11 @@ async fn removed_before_many(env: Env) {
     broker.stop().await;
 }
 
-/// Bob asks twice to be readmitted and reads nothing meanwhile. Alice lets him in both times, removes
-/// him, adds him, and removes him again after the broker started anew. He reads each stay up to the
-/// commit that ended it, and nothing from between two of them. In whichever he is, the broker counts
-/// the commits that wait for him there, so he takes none for a sign that his state is an old copy.
+/// Bob asks to be readmitted, more often than the broker keeps stays apart, and reads nothing meanwhile.
+/// Alice lets him in each time, removes him, adds him, and removes him again after the broker started
+/// anew. He reads each stay up to the commit that ended it, and nothing from between two of them. In
+/// whichever he is, the broker counts the commits that wait for him there, so he takes none for a sign
+/// that his state is an old copy.
 async fn stays_while_away(env: Env) {
     use rtk_broker::endpoint_state::{DeviceState, StartupEvidence, StartupQuery};
     let broker = env.start(Start::default()).await;
@@ -648,7 +649,8 @@ async fn stays_while_away(env: Env) {
     let mut stays: Vec<(u64, u64, Vec<u64>)> = Vec::new();
     let mut from = added;
     let mut first = None;
-    for epoch in [1, 2] {
+    let returns = 67;
+    for epoch in 1..=returns {
         let said = position(send_text(&mut alice, space, epoch, b"for bob").await);
         let ask = rtk_broker::wire::JoinRequestSubmit {
             space,
@@ -683,16 +685,16 @@ async fn stays_while_away(env: Env) {
         stays.push((epoch, from, vec![first, said, gone]));
         gone
     };
-    let gone = removed(&mut alice, 3, from, first.unwrap()).await;
-    send_text(&mut alice, space, 4, b"not for bob").await;
-    let again = add_members(&mut alice, space, 4, &[&bob_id]).await;
+    let gone = removed(&mut alice, returns + 1, from, first.unwrap()).await;
+    send_text(&mut alice, space, returns + 2, b"not for bob").await;
+    let again = add_members(&mut alice, space, returns + 2, &[&bob_id]).await;
     alice.close().await;
     broker.stop().await;
     env.before_first_audit();
     let broker = env.start(Start::default()).await;
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
-    let end = removed(&mut alice, 5, gone, again).await;
-    send_text(&mut alice, space, 6, b"not for bob").await;
+    let end = removed(&mut alice, returns + 3, gone, again).await;
+    send_text(&mut alice, space, returns + 4, b"not for bob").await;
 
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     for (epoch, from, expected) in stays {
@@ -705,8 +707,23 @@ async fn stays_while_away(env: Env) {
         let evidence: Signed<StartupEvidence> = rtk_codec::from_slice(&reply.body).unwrap();
         let told = &evidence.verify(&broker.key).unwrap().epochs[0];
         assert_eq!((told.epoch, told.queued_handshakes), (epoch + 1, 1));
+        let last = *expected.last().unwrap();
+        let page = rtk_proto::CursorRead {
+            space,
+            after: Seq(from),
+            max: 256,
+        };
+        let page = bob.frame(&page);
+        let page = bob.send_frames(vec![page]).await[0];
+        let mut read = Vec::new();
+        for _ in &expected {
+            read.push(Item::from_frame(&bob.response(page).await.unwrap()).unwrap());
+        }
+        assert_seqs(&read, &broker.key, &expected);
+        let end: rtk_proto::CursorEnd = bob.response(page).await.unwrap().open().unwrap();
+        assert_eq!(end.through, Seq(last));
         resume(&mut bob, space, from).await;
-        let read = items_through(&mut bob, *expected.last().unwrap(), WAIT).await;
+        let read = items_through(&mut bob, last, WAIT).await;
         assert_seqs(&read, &broker.key, &expected);
     }
     let past = SessionResume {

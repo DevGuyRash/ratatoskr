@@ -2584,7 +2584,8 @@ pub struct Departure {
     pub entry: RosterEntry,
     /// The position of the commit that removed it, the last item it may read.
     pub until: Seq,
-    /// Its unread stays before that, oldest first, at most [`MAX_UNREAD`].
+    /// Its unread stays before that, oldest first, at most [`MAX_UNREAD`]. The last may stand for
+    /// several, each of which began with the commit that ended the one before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<Stay>,
 }
@@ -2611,7 +2612,9 @@ impl Departure {
 
 /// How many unread stays before the latest a space remembers of one device. Each of them took a request
 /// of that device's own, and a device that is away makes none. So more take one that asks and never gets
-/// a Welcome. Then the oldest are kept, and the ones between them and the latest are left out.
+/// a Welcome. Further ones are kept as one with the last of these, as long as each began with the commit
+/// that ended the one before: whoever reads them tells them apart by those commits. A Welcome that comes
+/// late may begin any of them. One after a time in which the device was no member is left out.
 const MAX_UNREAD: usize = 64;
 
 /// How many departures a roster names, latest first. The others stand in registers of their own.
@@ -2637,6 +2640,12 @@ impl Roster {
         let before = self.departed.remove(&device).or(before);
         let mut earlier: Vec<Stay> = before.iter().flat_map(Departure::stays).collect();
         earlier.retain(|stay| stay.until > read);
+        if earlier.len() > MAX_UNREAD
+            && let [.., last, next] = earlier.as_mut_slice()
+            && last.until == next.joined_at
+        {
+            last.until = next.until;
+        }
         earlier.truncate(MAX_UNREAD);
         let left = Departure {
             entry,

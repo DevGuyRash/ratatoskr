@@ -1884,11 +1884,20 @@ where
             after < stay.until
                 && (after.0.saturating_add(1) != stay.until.0 || *next != Some(stay.until))
         });
-        let (joined_at, until) = match (unread, member) {
+        let (mut joined_at, until) = match (unread, member) {
             (Some((stay, _)), _) => (stay.joined_at, Some(stay.until)),
             (None, Some(entry)) => (entry.joined_at, None),
             (None, None) => return Err(BrokerError::not_found()),
         };
+        // The same between two that are kept as one.
+        let next = Seq(after.0.saturating_add(1));
+        if joined_at < next && until.is_some_and(|until| next < until) {
+            let primary = &self.shared.journals.primary;
+            let commit = crate::endpoint_state::commit_at(primary, self.space, next).await?;
+            if commit.is_some_and(|commit| commit.removes.contains(&caller.device)) {
+                joined_at = next;
+            }
+        }
         Ok(Recipient {
             device: caller.device,
             principal: caller.principal,

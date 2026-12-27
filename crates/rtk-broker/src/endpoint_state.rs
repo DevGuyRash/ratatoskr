@@ -1,5 +1,5 @@
 //! Native device startup comparison, shared with gateway endpoints.
-use crate::wire::LogRecord;
+use crate::wire::{CommitRecord, LogRecord};
 use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Frame, Scope, Signed, Statement};
@@ -288,8 +288,9 @@ where
                 && commit.epoch >= local
             {
                 observed.queued_handshakes += 1;
-                if until == Some(item.seq) {
+                if commit.removes.contains(&device) {
                     observed.epoch = commit.epoch.saturating_add(1);
+                    break 'log;
                 }
             }
         }
@@ -304,10 +305,23 @@ async fn past<P: PrimaryStore>(
     seq: Seq,
     local: u64,
 ) -> BrokerResult<bool> {
+    let commit = commit_at(primary, space, seq).await?;
+    Ok(commit.is_some_and(|commit| commit.epoch < local))
+}
+
+/// The commit at `seq`, if one is there.
+pub(crate) async fn commit_at<P: PrimaryStore>(
+    primary: &P,
+    space: SpaceId,
+    seq: Seq,
+) -> BrokerResult<Option<CommitRecord>> {
     let item = primary.read_space_from(space, seq, 1).await?;
     let item = item.first().filter(|item| item.seq == seq);
     let record = item.map(|item| LogRecord::decode(&item.ciphertext));
-    Ok(matches!(record.transpose()?, Some(LogRecord::Commit(commit)) if commit.epoch < local))
+    Ok(match record.transpose()? {
+        Some(LogRecord::Commit(commit)) => Some(commit),
+        _ => None,
+    })
 }
 
 /// How much of a space's log one step of the comparison reads.
