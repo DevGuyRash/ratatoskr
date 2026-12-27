@@ -88,13 +88,18 @@ impl Member {
     }
     fn run(&self, args: &[&str]) -> Value {
         let output = self.command(args).output().unwrap();
-        let value: Value = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&output.stderr)));
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{:?}: {}",
+                args.first(),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
         value["reply"].clone()
     }
     fn done(&self, args: &[&str]) -> Value {
         let reply = self.run(args);
-        assert_eq!(reply["status"], "completed", "{args:?}: {reply}");
+        assert_eq!(reply["status"], "completed", "{:?}: {reply}", args.first());
         reply["result"].clone()
     }
     /// Stop the daemon and wait until it let go of its keys, which it does after it answered.
@@ -618,20 +623,46 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
     let running = host(&org).await;
     let lost = Member::new(&provision, &kt);
     let human = lost.enroll(&mut org, &running, 2).await;
-    let code = rtk_identity::RecoveryCode::from_bytes(&human.recovery_code).unwrap();
-    let binding = rtk_proto::Signed::sign(
-        rtk_identity::RecoveryBinding {
-            principal: human.principal,
-            key: code.verifying_key(),
-            bound_at: SystemClock.now(),
-        },
-        &human.device_key,
-    )
-    .unwrap();
-    running
-        .call(AuthorityRequest::BindRecoverySigner(binding))
-        .await
-        .unwrap();
+    // Direct enrollment must complete the same handoff as the commands.
+    // Private registration alone gives other devices no journal evidence.
+    {
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(lost.state.path())
+            .await
+            .unwrap();
+        let endpoint = runtime.endpoint();
+        let binding = endpoint
+            .identity_facts(human.principal)
+            .await
+            .unwrap()
+            .recovery_binding
+            .unwrap();
+        let key = rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
+            .unwrap()
+            .verifying_key();
+        assert_eq!(binding.statement.key, key);
+        running
+            .call(AuthorityRequest::BindRecoverySigner(binding))
+            .await
+            .unwrap();
+        let connection =
+            rtkd_core::connection::read(&lost.state.path().join("connection.toml")).unwrap();
+        let client = rtk_sdk::BrokerClient::start(
+            endpoint.clone(),
+            connection
+                .connector(std::sync::Arc::new(SystemClock))
+                .unwrap(),
+        );
+        client
+            .connected(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(endpoint.journal_first_code(&client).await.unwrap());
+        assert_eq!(
+            endpoint.recovery_code_recorded().await.unwrap().unwrap().0,
+            key
+        );
+        client.stop().await.unwrap();
+    }
     drop(lost);
 
     let principal = human.principal.to_string();
