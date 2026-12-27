@@ -53,9 +53,11 @@ pub mod up;
 mod webhook;
 pub mod withdrawal;
 
-/// The background owners of one endpoint: its join exchanges, its link duties and its reconciler.
+/// One owner per endpoint for join exchanges, appointed sessions, link duties and reconciliation.
 pub struct Drivers {
     joins: rtk_sdk::JoinDriver,
+    stop: tokio_util::sync::CancellationToken,
+    successors: tokio_util::task::AbortOnDropHandle<()>,
     _links: tokio_util::task::AbortOnDropHandle<()>,
     _reconciler: tokio_util::task::AbortOnDropHandle<()>,
 }
@@ -121,7 +123,9 @@ impl DispatchContext {
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
         for (_, driver) in drivers {
+            driver.stop.cancel();
             driver.joins.close().await;
+            let _ = driver.successors.await;
         }
     }
     /// This context as a background task of its own may hold it: a request's context is gone
@@ -141,6 +145,21 @@ impl DispatchContext {
             endpoint: Some(endpoint),
             state_dir,
             ..self.clone()
+        }
+    }
+    /// Start the installation and any agents with durable appointments.
+    /// Each may have to come back without a session at home (§§4.9, 18.4).
+    pub async fn resume_endpoints(&self) {
+        self.resume_joins().await;
+        for agent in self.agents.endpoints().await {
+            if agent
+                .endpoint()
+                .succession_routes()
+                .await
+                .is_ok_and(|spaces| !spaces.is_empty())
+            {
+                self.resume_joins_of(agent).await;
+            }
         }
     }
     pub async fn resume_joins(&self) {
@@ -172,6 +191,12 @@ impl DispatchContext {
             Some((agent, state_dir)) => self.for_owned_task().acting_as(agent, state_dir),
             None => self.for_owned_task(),
         });
+        let stop = self.lifecycle.shutdown.child_token();
+        let successors = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+            let runtime = endpoint.clone();
+            let stop = stop.clone();
+            async move { runtime.follow_successors(stop).await }
+        }));
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
             async move {
@@ -190,6 +215,8 @@ impl DispatchContext {
             device,
             Drivers {
                 joins: driver,
+                stop,
+                successors,
                 _links: links,
                 _reconciler: reconciler,
             },

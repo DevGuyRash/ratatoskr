@@ -249,7 +249,7 @@ pub async fn separated(
 
 // A reconnecting daemon may accept a plain send durably before the
 // broker replies. Never resubmit it. The caller checks actual delivery.
-fn accepted_send(reply: &Value) {
+pub fn accepted_send(reply: &Value) {
     assert!(
         reply["status"] == "completed" || reply["outcome"] == "durably-queued",
         "{reply}"

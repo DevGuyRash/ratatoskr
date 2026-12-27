@@ -56,6 +56,9 @@ pub struct EndpointRuntime {
     enrolls_as: EnrollAs,
     device: DeviceId,
     release: SigningKey,
+    /// The installation provisions addresses and pins for all its agents.
+    /// Every endpoint still chooses its own spaces and authenticates itself.
+    route_dir: PathBuf,
     state_dir: PathBuf,
     root: rtk_crypto::VerifyingKey,
     /// What this endpoint pins, which the agents of its installation pin too.
@@ -777,6 +780,7 @@ impl EndpointRuntime {
             device: endpoint.device(),
             endpoint,
             release,
+            route_dir: state_dir.clone(),
             state_dir,
             root,
             trust: None,
@@ -1340,7 +1344,7 @@ impl EndpointRuntime {
     /// A ballot is useful only where this daemon can reach the new server
     /// after losing the old one. The address and TLS roots stay provisioned.
     pub(crate) fn require_succession_route(&self) -> Result<()> {
-        if load_remote_provision(&self.state_dir)?.is_none() {
+        if load_remote_provision(&self.route_dir)?.is_none() {
             return Err(Error::absent(
                 "An embedded broker cannot be replaced here. Ask the operator to provision a standalone server and its TLS route before naming a successor.",
             ));
@@ -1362,9 +1366,9 @@ impl EndpointRuntime {
                 "The organizer needs current home authority. Ask the operator to restore the original home service and supply succession-home.rce, then repeat this step with the same agreements.",
             )
         };
-        let original = load_remote_provision(&self.state_dir)?.ok_or_else(missing)?;
+        let original = load_remote_provision(&self.route_dir)?.ok_or_else(missing)?;
         let bytes =
-            std::fs::read(self.state_dir.join("succession-home.rce")).map_err(|_| missing())?;
+            std::fs::read(self.route_dir.join("succession-home.rce")).map_err(|_| missing())?;
         let home = decode_remote_provision(&bytes)?;
         if home.broker != original.broker || home.anchor != original.anchor {
             return Err(Error::denied(
@@ -1402,11 +1406,11 @@ impl EndpointRuntime {
     async fn successor_route(&self, space: rtk_types::SpaceId) -> Result<RemoteRoute> {
         let provision = match self.endpoint.pair_service(space).await.map_err(domain)? {
             Some(pin) => pin.service,
-            None => load_remote_provision(&self.state_dir)?.ok_or_else(|| {
+            None => load_remote_provision(&self.route_dir)?.ok_or_else(|| {
                 Error::absent("The operator must supply the original remote server provision.")
             })?,
         };
-        let lan = crate::lan::Lan::load(&self.state_dir)?;
+        let lan = crate::lan::Lan::load(&self.route_dir)?;
         provisioned_route(provision, lan.as_ref()).await
     }
 
@@ -1908,6 +1912,7 @@ impl EndpointRuntime {
             Self::from_endpoint(endpoint, release, self.root, directory, None).await?;
         runtime.keystore = Some(keystore);
         runtime.installed = self.installed;
+        runtime.route_dir.clone_from(&self.route_dir);
         runtime.trust = Some(self.agent_trust()?);
         runtime.partners = self.partners.clone();
         runtime.save_bootstrap(runtime.endpoint.identity().await.map_err(domain)?)?;

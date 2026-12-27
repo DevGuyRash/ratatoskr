@@ -364,9 +364,30 @@ pub async fn recovery_team(env: &Env) -> (Vec<Daemon>, Process, String) {
         Some(0),
         &(EnrollAs::Person, true),
         None,
-        Some(3),
+        Some(AgentDevice::Standalone(3)),
     )
     .await
+}
+
+/// The second installation belongs to somebody outside the group.
+/// Only their named agent joins, with its own device and endpoint.
+pub async fn named_team(env: &Env) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        &["", ""],
+        true,
+        Some(0),
+        &(EnrollAs::Person, true),
+        None,
+        Some(AgentDevice::Named),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum AgentDevice {
+    Standalone(usize),
+    Named,
 }
 
 async fn deployment_with_faults(
@@ -376,7 +397,7 @@ async fn deployment_with_faults(
     moderator: Option<usize>,
     (who, separated): &(EnrollAs, bool),
     faults: Option<&str>,
-    agent: Option<usize>,
+    agent: Option<AgentDevice>,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -397,7 +418,7 @@ async fn deployment_with_faults(
             )
             .unwrap();
         }
-        let enroll = if agent == Some(states.len()) {
+        let enroll = if matches!(agent,Some(AgentDevice::Standalone(i)) if i == states.len()) {
             &EnrollAs::Agent
         } else {
             who
@@ -413,6 +434,28 @@ async fn deployment_with_faults(
         drop(runtime);
         states.push(state);
     }
+    // Provision the named agent through the installation's ordinary
+    // enrollment. The daemon finishes its first setup on launch (§4.9).
+    let named = if matches!(agent, Some(AgentDevice::Named)) {
+        let host = states.last().unwrap().path();
+        drop(keys(host).await);
+        let owner = EndpointRuntime::open(host).await.unwrap();
+        let dir = host
+            .join("agents")
+            .join(rtk_types::PrincipalId::from_bytes(crate::common::random16()).to_string());
+        rtk_ipc::ensure_secure_socket_dir(&host.join("agents")).unwrap();
+        rtk_ipc::ensure_secure_socket_dir(&dir).unwrap();
+        std::fs::write(dir.join("name"), "courier").unwrap();
+        std::fs::write(dir.join("unfinished"), b"").unwrap();
+        let member = EndpointRuntime::open_agent(&dir, &owner, None)
+            .await
+            .unwrap();
+        now = member.endpoint().now();
+        identities.push(member.endpoint().identity().await.unwrap());
+        Some(dir)
+    } else {
+        None
+    };
     let anchor = anchor.unwrap();
     let root = keys(states[0].path())
         .await
@@ -509,22 +552,41 @@ async fn deployment_with_faults(
                 let network = crate::support::local_https(remote.ca.clone(), &broker);
                 rtk_sdk::KtSource { broker, network }
             });
-            for (facts, identity) in known.iter().zip(&identities) {
-                let mut facts = facts.clone();
-                if live.is_some() {
-                    facts.kt.clear();
+            let introduce = async |runtime: &EndpointRuntime| {
+                let endpoint = runtime.endpoint();
+                for (facts, identity) in known.iter().zip(&identities) {
+                    let mut facts = facts.clone();
+                    if live.is_some() {
+                        facts.kt.clear();
+                    }
+                    endpoint.record_principal(facts).await.unwrap();
+                    if let Some(log) = &live {
+                        endpoint
+                            .refresh_principal_kt(log, identity.credential.statement.principal_id)
+                            .await
+                            .unwrap();
+                    }
+                    let posture = declared(identity, &root, now, lifetime);
+                    endpoint.record_posture(posture).await.unwrap();
                 }
-                endpoint.record_principal(facts).await.unwrap();
-                if let Some(log) = &live {
-                    endpoint
-                        .refresh_principal_kt(log, identity.credential.statement.principal_id)
-                        .await
-                        .unwrap();
-                }
-                let posture = declared(identity, &root, now, lifetime);
-                endpoint.record_posture(posture).await.unwrap();
+                trusts_its_org(runtime, remote.anchor.org, now, lifetime).await;
+            };
+            introduce(&runtime).await;
+            if let Some(dir) = &named
+                && dir.starts_with(state.path())
+            {
+                let member = EndpointRuntime::reopen_agent(dir, &runtime).await.unwrap();
+                member.attach_with(&runtime).await.unwrap();
+                introduce(&member).await;
+                member
+                    .sequencer()
+                    .await
+                    .unwrap()
+                    .register_endpoint_state()
+                    .await
+                    .unwrap();
+                member.shutdown().await;
             }
-            trusts_its_org(&runtime, remote.anchor.org, now, lifetime).await;
         }
         let client = runtime.sequencer().await.unwrap();
         client.register_endpoint_state().await.unwrap();

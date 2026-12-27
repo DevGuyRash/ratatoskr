@@ -24,6 +24,8 @@ Use one vote file for each required administrator. Other members, including an a
 
 Members outside the electorate may have several devices. The appointment covers every current device and key. Each device follows separately. If a removal is interrupted after the move, the administrator's daemon resumes through the appointed server. It finishes only the admissions covered by the original order. It checks the current roster and authority again before preparing another removal.
 
+For a named agent use `rtk --agent NAME space successors SPACE --follow --offer offer.json --vote first.json` with the required votes. Its installation supplies the server address and trust settings. The agent checks the decision and resumes on its own device, even if the installation owner is outside this group. It also uses its own inbox and sends as itself after a restart.
+
 ### Catch up before following
 
 A member who missed the end can ask another member who applied it for a signed bundle. If the first missing position is 43, the other member runs `rtk bundle export --space SPACE --after 42 --output-dir DIR`. For a space with a succession plan the export includes the original signed server notices among the messages. Use updated software at both ends. Keep these files private between current members because notices can include policy, principal and request information. Give the files to the member in number order. Run `rtk bundle import --file FILES` with those paths. Inspect any rejections or missing positions, then repeat the original `--follow` command.

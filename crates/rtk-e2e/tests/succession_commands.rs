@@ -923,6 +923,157 @@ async fn group_journey(env: Env) {
     assert_eq!(readers().await, (epoch + 1, false));
 }
 
+/// PRD §§4.9, 18.4. The installation supplies the network route. It
+/// never joins, signs or takes the agent's place on that connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_agent_follows_after_its_installation_loses_home() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (mut people, mut old, remote) = provisioned::named_team(&env).await;
+    let mut host = people.pop().unwrap();
+    let mut a = people.pop().unwrap();
+    let key = provisioned::device_key(&mut a).await;
+    let owner = up(&a, &remote).await;
+    let installation = up(&host, &remote).await;
+    let agent = done(&host, &["--agent", "courier", "up"]).await;
+    assert_ne!(agent["principal"], json!(installation.principal));
+    let space = group(&a).await;
+    let name = space.to_string();
+    let ask = json!({"space": space,"note":"joining as courier","introduction":null}).to_string();
+    let mut asked = Value::Null;
+    until("the group is published for the agent", async || {
+        asked = host
+            .cli(&["--agent", "courier", "join", "--args", &ask], None)
+            .await
+            .1;
+        asked["reply"]["result"]["request"].is_string()
+    })
+    .await;
+    let approval =
+        json!({"request":asked["reply"]["result"]["request"],"approve":true,"proposal":null})
+            .to_string();
+    until("the owner admits the named agent", async || {
+        a.cli(&["join", "approve", "--args", &approval], None)
+            .await
+            .1["reply"]["outcome"]
+            == "durably-queued"
+    })
+    .await;
+    let list = ["--agent", "courier", "space", "successors", &name];
+    until("the agent receives its Welcome", async || {
+        host.cli(&list, None).await.1["reply"]["result"]["space"] == name
+    })
+    .await;
+    let (state, replacement, _) = replacement_config(&env, &remote);
+    let config = replacement.to_str().unwrap();
+    let (_, candidate) = a
+        .cli(&["operator", "succession", "--config", config], None)
+        .await;
+    let id = candidate["broker"].as_str().unwrap();
+    done(&a, &["space", "successors", &name, "--name", id]).await;
+    let hears = async |host: &Daemon, text: &str| {
+        until(text, async || {
+            host.cli(&["--agent", "courier", "inbox"], None).await.1["reply"]["result"]["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|msg| msg["text"] == text))
+        })
+        .await;
+    };
+    succession::send_after_growth(&a, &key, owner.device, &name, "before the move").await;
+    hears(&host, "before the move").await;
+    succession::wait_for_audit(&state, space).await;
+    old.signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(!old.wait().await.success());
+    drop(old);
+    fs::remove_file(state.join("broker.seed")).unwrap();
+    let (_, offer) = a
+        .cli(
+            &[
+                "operator",
+                "succession",
+                "--config",
+                config,
+                "--space",
+                &name,
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(offer["broker"], id, "{offer}");
+    let file = env.path("offer.json");
+    fs::write(&file, serde_json::to_vec(&offer).unwrap()).unwrap();
+    let file = file.to_str().unwrap();
+    let vote = approve(&a, &key, owner.device, &name, file, &offer).await;
+    let ballot = env.path("ballot.json");
+    fs::write(&ballot, serde_json::to_vec(&vote).unwrap()).unwrap();
+    let ballot = ballot.to_str().unwrap();
+    let host_view = host.cli(&["space", "successors", &name], None).await.1;
+    assert_ne!(host_view["reply"]["status"], "completed", "{host_view}");
+    let held = done(
+        &host,
+        &[
+            "--agent",
+            "courier",
+            "space",
+            "successors",
+            &name,
+            "--follow",
+            "--offer",
+            file,
+            "--vote",
+            ballot,
+        ],
+    )
+    .await;
+    assert!(held["vote"].is_null());
+    drop(host.process.take());
+    let (_, installed) = a
+        .cli(
+            &[
+                "operator",
+                "succession",
+                "--config",
+                config,
+                "--vote",
+                ballot,
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(installed["installed"], true, "{installed}");
+    let (_new, _, _) = Process::broker(&replacement, &env.path("captures"), None, false).await;
+    until("the creator adopted the new server", async || {
+        a.cli(&["space", "successors", &name], None).await.1["reply"]["result"]["current"] == id
+    })
+    .await;
+    succession::send_once(&a, &name, "saved for courier").await;
+    host.restart().await;
+    hears(&host, "saved for courier").await;
+    assert_eq!(done(&host, &list).await["current"], id);
+    let sent = host
+        .cli(
+            &[
+                "--agent",
+                "courier",
+                "send",
+                "--space",
+                &name,
+                "--text",
+                "from courier",
+            ],
+            None,
+        )
+        .await
+        .1;
+    succession::accepted_send(&sent["reply"]);
+    receives(&a, "from courier").await;
+    let outside = host
+        .cli(&["send", "--space", &name, "--text", "outside"], None)
+        .await
+        .1;
+    assert_ne!(outside["reply"]["status"], "completed", "{outside}");
+    assert_ne!(outside["reply"]["outcome"], "durably-queued", "{outside}");
+}
+
 /// A real administrator approved an intact tip. Before the operator installs
 /// it the previous writer returns, orders more and then dies for good (§18.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
