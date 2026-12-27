@@ -11504,7 +11504,7 @@
             "description": "For a join link: how it admits, who waits for its creator, and who came by it."
           },
           "leaked": {
-            "description": "For a ticket link of this endpoint's: this endpoint ended it by itself, because more devices\nhad to be turned away than a link can keep out. Its URL is with people it was not meant for.",
+            "description": "This endpoint recorded an automatic revocation because the link could not bar another\ndevice. Reaching the limit does not prove that the URL leaked.",
             "type": "boolean"
           },
           "level": {
