@@ -4477,3 +4477,22 @@ async fn a_server_clock_that_was_set_back_stops_no_removal() {
         assert_eq!(held, (with_lost.clone(), Some(next.verifying_key())));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn order_review_first_of_two_waiters_for_the_same_code_wins() {
+    let mut j = Journal::new(31_100, |_| vec![]).await;
+    let a = other_code(31_101);
+    let b = other_code(31_102);
+    // Both changes of B first become usable in the same drain.
+    let changes = vec![
+        j.recoded(&b, 31_103, &j.key, 30),
+        j.recoded(&a, 31_102, &j.key, 20),
+        j.recoded(&b, 31_104, &j.phone.key, 40),
+        j.recoded(&j.code, 31_101, &j.key, 10),
+    ];
+    let held = j.agreed_on(changes).await;
+    assert_eq!(
+        held,
+        (j.own().into(), Some(other_code(31_103).verifying_key()))
+    );
+}

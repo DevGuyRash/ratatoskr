@@ -324,13 +324,6 @@ impl Waiting {
             self.ready.extend(waited.map(|index| (index, came)));
         }
     }
-
-    /// Take the next entry to try again behind the one at `last`, with what came for it.
-    fn next(&mut self, last: Option<usize>) -> Option<(usize, Awaits)> {
-        let behind = last.map_or(0, |last| last + 1);
-        let next = *self.ready.range(behind..).next()?.0;
-        self.ready.remove_entry(&next)
-    }
 }
 
 /// What was told and does not count yet, in its order.
@@ -536,12 +529,9 @@ impl<'a> History<'a> {
     ) -> bool {
         self.position = journal[index].position;
         let changed = self.tries((index, None), journal, waiting, contested);
-        while !waiting.ready.is_empty() {
-            let mut last = None;
-            while let Some(next) = waiting.next(last) {
-                self.tries((next.0, Some(next.1)), journal, waiting, contested);
-                last = Some(next.0);
-            }
+        // Each change can wake an earlier entry. Always take the first ready one.
+        while let Some((next, came)) = waiting.ready.pop_first() {
+            self.tries((next, Some(came)), journal, waiting, contested);
         }
         changed
     }
@@ -613,15 +603,13 @@ impl<'a> History<'a> {
             loop {
                 let mut changed = history.take_told(&mut left, contested);
                 waiting.wake(history.came.drain(..));
-                let mut last = None;
-                while let Some((next, came)) = waiting.next(last) {
+                while let Some((next, came)) = waiting.ready.pop_first() {
                     if history.tries((next, Some(came)), journal, &mut waiting, contested) {
                         changed = true;
                         if history.met(next, true, contested) {
                             continue 'again;
                         }
                     }
-                    last = Some(next);
                 }
                 if changed
                     && let Some(objection) = last_objection
@@ -629,7 +617,7 @@ impl<'a> History<'a> {
                 {
                     continue 'again;
                 }
-                if !changed && waiting.ready.is_empty() {
+                if !changed {
                     let left = left.told.iter().flatten().count();
                     return Ok((history, left));
                 }
