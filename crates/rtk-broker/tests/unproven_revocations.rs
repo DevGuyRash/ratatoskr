@@ -1471,6 +1471,18 @@ async fn idle_sessions_share_one_applied_cursor() {
         let identity = env.org.identity();
         clients.push(Client::connect(other.addr, &env.ca, &identity).await);
     }
+    // SESSION_READY precedes next_page's first delivery standing check.
+    // Start the idle interval only after all sockets have entered delivery.
+    tokio::time::timeout(WAIT, async {
+        while clients
+            .iter()
+            .any(|client| primary.standing_reads(Scope::Principal(client.id.principal)) < 2)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("every client entered its initial delivery check");
     let before = primary.revocation_reads();
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let after = primary.revocation_reads();
