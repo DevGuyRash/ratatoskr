@@ -2166,7 +2166,8 @@ where
             && self.policy == create.policy
             && holds(&self.rights_of(caller.principal), rights::ADMIN);
         if self.exists() && !interrupted {
-            if self.roster.members.contains_key(&caller.device) {
+            // Retrying creation claims write authority, so only the current key counts.
+            if self.member(&caller).is_ok() {
                 let lease = self.writable().await?;
                 return Ok(SpaceCreated {
                     space: self.space,
@@ -2270,7 +2271,11 @@ where
                 },
             );
             state.roster_version = state.roster_version.saturating_add(1);
-        } else if !roster.members.contains_key(&caller.device) {
+        } else if !roster
+            .members
+            .get(&caller.device)
+            .is_some_and(|entry| entry.matches_caller(&caller, crate::wire::MemberKey::Current))
+        {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         state.policy_generation = policy.generation;
