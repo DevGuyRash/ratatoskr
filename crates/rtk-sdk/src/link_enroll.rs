@@ -24,7 +24,9 @@ use rtk_links::machine::Declaration;
 use rtk_links::ticket::{
     EnrollmentApproval, EnrollmentAuthorization, Redemption, TicketCredential,
 };
-use rtk_links::tickets::{TicketAnswer, TicketReply, TicketSubmission, TicketTask};
+use rtk_links::tickets::{
+    PATIENCE, SETTLED_FOR, TicketAnswer, TicketReply, TicketSubmission, TicketTask,
+};
 use rtk_links::{LinkVerb, urls::OpenUrl, urls::PublicLinkUrl};
 use rtk_proto::{CeremonyConfirmation, Signed};
 use rtk_types::*;
@@ -52,8 +54,6 @@ const PROBLEM: &str = "enroll-link-problem";
 /// How far ahead a new machine's clock may be: what it signed is waited for that long. The same as
 /// for other signed times (`rtk-delivery`, the broker's authority journal).
 const CLOCK_AHEAD: DurationMs = DurationMs::from_mins(5);
-/// How long its creator has to compare codes.
-const PATIENCE: DurationMs = DurationMs::from_days(1);
 
 /// Whom an enrollment link enrolls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,9 +450,9 @@ impl Endpoint {
     }
 
     /// Where the redemption of an enrollment link stands: the approval to install, or `None`
-    /// while its creator has not decided. A creator that refuses answers `not-found`, as a link
-    /// that ended does. The broker says so three times before it counts, and `target-unavailable`
-    /// until then.
+    /// while its creator has not decided. The broker does not say that a creator refused or that a
+    /// link ended apart from a look-up that took too long. All of it is `target-unavailable` until
+    /// the link's expiry, and asking again is safe. Afterwards it is `not-found`.
     pub async fn enrollment_link_answer(
         &self,
         link: LinkId,
@@ -470,24 +470,33 @@ impl Endpoint {
         if kept.is_some() {
             return Ok(kept);
         }
-        let (url, body, exchange) = self
+        let (url, body, expiry) = self
             .run(move |ctx| {
                 let held = opened(ctx, link)?;
                 let redeemed = held.redemption.ok_or(Outcome::NotAdmitted)?;
-                let exchange = redeemed.redemption.statement.exchange().map_err(mapped)?;
                 let credential = private_get(ctx, CREDENTIAL, link)?.ok_or(Outcome::NotAdmitted)?;
                 let credential = std::str::from_utf8(&credential)
                     .map_err(|_| crate::store::corrupt("ticket credential"))?;
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
                 let submission =
                     TicketSubmission::new(&credential, redeemed.redemption, redeemed.claim);
-                Ok((held.url, submission.encode().map_err(mapped)?, exchange))
+                Ok((
+                    held.url,
+                    submission.encode().map_err(mapped)?,
+                    held.declaration.expiry,
+                ))
             })
             .await?;
         let answer = rtk_links::client::redeem_ticket(network, &url, body)
             .await
             .map_err(SdkError::from);
-        match self.believed(exchange, answer).await? {
+        let answer = match answer {
+            Err(error) if error.outcome() == Outcome::NotFound && self.now() < expiry => {
+                Err(crate::link_refusal::unsettled())
+            }
+            answer => answer,
+        };
+        match answer? {
             TicketAnswer::Reserved => Ok(None),
             // The link is used up for this device, and its identity is being made.
             TicketAnswer::Consumed { reply: None } => Ok(None),
@@ -572,6 +581,16 @@ pub(crate) fn ended(ctx: &Ctx<'_>, link: LinkId) -> Result<()> {
         None => Ok(()),
     }
 }
+/// The broker did not take the use of `link` this device asked for, or nobody can tell any more.
+/// While the link stands, its place is free for whoever comes next, the same device too.
+fn not_used(ctx: &Ctx<'_>, link: LinkId, problem: &Outcome) -> Result<()> {
+    ctx.tx.put(PROBLEM, link.as_bytes(), problem)?;
+    let mut held = waiting(ctx, link)?;
+    held.use_asked = None;
+    let over = ctx.now >= held.declaration.expiry || crate::links::has_ended(ctx, link)?;
+    settle(ctx, held, Decision::Lapsed)?;
+    if over { ended(ctx, link) } else { Ok(()) }
+}
 /// Whether this device's `ticket` is behind a link. Whoever has the link's URL can read the ticket's
 /// token, so only the link's own way redeems it: there its creator compares the code, and a link
 /// that ended ends it (§13.5, §13.8).
@@ -634,10 +653,15 @@ pub(crate) fn receive(
         .clone();
     let link = declaration.link;
     if let Some(held) = ctx.tx.get::<Waiting>(WAITING, link.as_bytes())? {
-        return Ok(held.redemption == task.redemption
-            && held
-                .decision
-                .is_none_or(|decision| decision == Decision::Admit));
+        let settled = held
+            .decision
+            .is_some_and(|decision| decision != Decision::Admit);
+        if held.redemption != task.redemption && held.use_asked.is_none() && !settled {
+            // The broker reserves the link for somebody else once the earlier one's day is over.
+            settle(ctx, held, Decision::Lapsed)?;
+        }
+        // Whoever comes next is taken up after the earlier one was let go.
+        return Ok(true);
     }
     if crate::links::has_ended(ctx, link)? {
         return Ok(false);
@@ -946,34 +970,42 @@ impl BrokerClient {
     }
 
     /// Take the use of `link` this endpoint asked for. The same request again gets the same
-    /// answer. `None` when the link had ended first: nobody was enrolled, and its redeemer is let
-    /// go.
+    /// answer. `None` when the broker did not take it: nobody was enrolled, and its redeemer is let
+    /// go, for good if the link had ended. When what became of it cannot be known any more, that is
+    /// the problem its creator is shown.
     async fn take_use(&self, link: LinkId) -> Result<Option<LinkEnrollment>> {
-        let (consume, reply, taken) = self
+        let (consume, reply, taken, end) = self
             .endpoint
             .run(move |ctx| {
-                let asked = waiting(ctx, link)?.use_asked.ok_or(Outcome::NotAdmitted)?;
+                let held = waiting(ctx, link)?;
+                let end = held.declaration.expiry.saturating_add(SETTLED_FOR);
+                let asked = held.use_asked.ok_or(Outcome::NotAdmitted)?;
                 let consume = Signed::sign(asked.consume, ctx.inner.keys().signing())?;
-                Ok((consume, asked.reply, asked.taken))
+                Ok((consume, asked.reply, asked.taken, end))
             })
             .await?;
         if !taken {
-            let used = consume.statement.clone();
-            let ask = self.consume_ticket(consume, reply);
-            match self.endpoint.use_ticket(&used, ask).await {
-                Ok(()) => {}
-                Err(error) if error.outcome() == Outcome::NotFound => {
-                    self.endpoint
-                        .run_changed(move |ctx| {
-                            let mut held = waiting(ctx, link)?;
-                            held.use_asked = None;
-                            ctx.tx.put(WAITING, link.as_bytes(), &held)?;
-                            ended(ctx, link)
-                        })
-                        .await?;
-                    return Ok(None);
+            let exchange = consume.statement.redemption.exchange().map_err(mapped)?;
+            let ask = async {
+                let answer = self.consume_ticket(consume, reply).await;
+                if answer.is_ok() {
+                    rtk_env::failpoint!("link.after_use")?;
                 }
-                Err(error) => return Err(error),
+                answer
+            };
+            let problem = match self.endpoint.ask_ticket(exchange, end, ask).await {
+                Ok(()) => None,
+                Err(error) => match error.outcome() {
+                    Outcome::NotAdmitted => Some(Outcome::NotAdmitted),
+                    Outcome::NotFound => Some(Outcome::OutcomeUnknown { reason: None }),
+                    _ => return Err(error),
+                },
+            };
+            if let Some(problem) = problem {
+                self.endpoint
+                    .run_changed(move |ctx| not_used(ctx, link, &problem))
+                    .await?;
+                return Ok(None);
             }
         }
         self.endpoint

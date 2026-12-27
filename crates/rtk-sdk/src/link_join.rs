@@ -14,7 +14,9 @@ use crate::{BrokerClient, Endpoint, Result, SdkError};
 use rtk_links::admission::{AdmissionContext, comparison_code};
 use rtk_links::machine::Declaration;
 use rtk_links::ticket::{OpenedTicket, Redemption, TicketCredential};
-use rtk_links::tickets::{self, TicketAnswer, TicketRefuse, TicketSubmission, TicketTask};
+use rtk_links::tickets::{
+    self, PATIENCE, TicketAnswer, TicketRefuse, TicketSubmission, TicketTask,
+};
 use rtk_links::{LinkVerb, linkbox, urls::OpenUrl, urls::PublicLinkUrl};
 use rtk_mls::KeyPackage;
 use rtk_proto::{CeremonyConfirmation, Signed};
@@ -29,8 +31,6 @@ const REDEEMED: &str = "join-link-redeemed";
 const CREDENTIAL: &str = "join-link-credential";
 /// Who redeemed a link this device created, by link and exchange.
 const WAITING: &str = "join-link-waiting";
-/// How long a redemption waits for its creator.
-const PATIENCE: DurationMs = DurationMs::from_days(1);
 
 /// What a ticket box carries beside its credential: who made it, for a redeemer that never met
 /// them, and what it is a ticket to. Whoever finds the URL can read it, so it names no member but
@@ -336,8 +336,7 @@ impl Endpoint {
 
     /// Redeem an opened ticket: sign the redemption with a fresh KeyPackage and store it with the
     /// exchange that carries it, which the join driver submits. Redeeming a link again resumes
-    /// the redemption this device already made of it, also one that ended without the broker's
-    /// clear answer.
+    /// the redemption this device already made of it, and tries it at once.
     pub async fn redeem_join_ticket(
         &self,
         ticket: OpenedJoinTicket,
@@ -349,7 +348,6 @@ impl Endpoint {
             let inside = space::find(ctx.tx, target)?
                 .is_some_and(|held| !matches!(held.state, crate::SpaceState::Removed));
             let held = ctx.tx.get::<Redeemed>(REDEEMED, link.as_bytes())?;
-            let mut earlier = None;
             if let Some(held) = &held {
                 let redemption = &held.redemption.statement;
                 let name = Some(held.space_name.clone());
@@ -361,9 +359,9 @@ impl Endpoint {
                 if progress.status == crate::JoinStatus::Pending
                     || inside && progress.status == crate::JoinStatus::Admitted
                 {
+                    crate::link_refusal::forget(ctx, view.request)?;
                     return Ok((progress, view));
                 }
-                earlier = Some(view);
             }
             if inside {
                 // A member does not become a guest.
@@ -373,12 +371,6 @@ impl Endpoint {
                 return Err(Outcome::NotAdmitted.into());
             }
             let credential = ticket.credential.expose_for_redemption();
-            if let Some(view) = earlier
-                && let Some(progress) = join_flow::resume_redemption(ctx, view.request)?
-            {
-                private_put(ctx, CREDENTIAL, link, credential.as_bytes())?;
-                return Ok((progress, view));
-            }
             let certificate = ctx.identity()?.certificate.statement;
             let (package, reference) = with_mls(ctx, |provider, validation| {
                 let package = KeyPackage::generate(
@@ -630,14 +622,24 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     let mut admitted = false;
     for (_, earlier) in ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())? {
         let redeemed = &earlier.redemption.statement;
-        if redeemed.principal == redemption.principal && earlier.decision == Some(Decision::Admit) {
-            let exchange = redeemed.exchange().map_err(mapped)?;
-            admitted |= join_flow::progress(ctx, exchange)?.is_some_and(|progress| {
-                matches!(
-                    progress.status,
-                    crate::JoinStatus::Pending | crate::JoinStatus::Admitted
-                )
-            });
+        if redeemed.principal != redemption.principal {
+            continue;
+        }
+        let exchange = redeemed.exchange().map_err(mapped)?;
+        // A device redeems a link anew once its earlier exchange is over for it.
+        let anew = redeemed.device == redemption.device;
+        match earlier.decision {
+            None if anew => drop(decide(ctx, earlier, Decision::Lapsed)?),
+            Some(Decision::Admit) if anew && join_flow::let_go(ctx, exchange)? => {}
+            Some(Decision::Admit) => {
+                admitted |= join_flow::progress(ctx, exchange)?.is_some_and(|progress| {
+                    matches!(
+                        progress.status,
+                        crate::JoinStatus::Pending | crate::JoinStatus::Admitted
+                    )
+                });
+            }
+            _ => {}
         }
     }
     let mut waiting = Waiting {

@@ -220,15 +220,16 @@ pub fn refused<T>(result: Result<T, SdkError>) -> Outcome {
     result.err().expect("refused").outcome()
 }
 
-/// Whether `device` hears for good that the ticket of `link` is gone. The first two answers could be a
-/// slow server's (§13.4).
+/// Whether `device` hears nothing of the ticket of `link`, however often it asks: a link that ended,
+/// a no and a slow server are one answer to it (§13.4). Whoever holds the ticket hears that it does.
 pub async fn ticket_gone(device: &Endpoint, link: LinkId, network: &rtk_net::Network) -> bool {
-    for _ in 0..2 {
+    for _ in 0..4 {
         let answer = device.enrollment_link_answer(link, network).await;
-        assert_eq!(refused(answer.map(drop)), Outcome::TargetUnavailable);
+        if answer.map(drop).err().map(|e| e.outcome()) != Some(Outcome::TargetUnavailable) {
+            return false;
+        }
     }
-    let answer = device.enrollment_link_answer(link, network).await;
-    refused(answer.map(drop)) == Outcome::NotFound
+    true
 }
 
 /// The space's owner gives `who` the rights `names` on top of its own, at the broker too.

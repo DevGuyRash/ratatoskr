@@ -202,6 +202,10 @@ enum Invited {
 }
 /// How often a link is asked whether its creator decided.
 const ASK_LINK: std::time::Duration = std::time::Duration::from_secs(3);
+/// While it gives no answer: less and less often, and at least this often.
+const ASK_LINK_AT_LEAST: std::time::Duration = std::time::Duration::from_mins(1);
+/// After so many tries without an answer the person hears that the link may be gone.
+const TOLD_AFTER: u32 = 3;
 
 impl Invited {
     async fn read(runtime: &EndpointRuntime, invitation: &str) -> Result<(Self, EnrollmentTicket)> {
@@ -279,11 +283,16 @@ async fn answered(
         "Compare this code with whoever sent you the link, in person or on a call:\n\n  Code   {}\n\nThis goes on once they said yes. You can stop it and run the same command again.",
         redeemed.code
     );
+    let mut missed = 0_u32;
     loop {
-        match endpoint
+        let answer = endpoint
             .enrollment_link_answer(redeemed.link, network)
-            .await
-        {
+            .await;
+        missed = match &answer {
+            Ok(_) => 0,
+            Err(_) => missed.saturating_add(1),
+        };
+        match answer {
             Ok(Some(rtk_sdk::LinkAnswer::Approval(approval))) => return Ok(*approval),
             Ok(Some(rtk_sdk::LinkAnswer::OrgTicket(..))) => {
                 return Err(Error::denied("an organization's ticket is for an agent"));
@@ -293,10 +302,11 @@ async fn answered(
                 Outcome::NotFound => {
                     return Err(Error::refused(
                         Outcome::NotAdmitted,
-                        "whoever sent you the link said no, or it ended, or somebody else used it first. If its server may only have been too slow, run the same command again, which is safe. Otherwise tell them, and ask for a new one",
+                        "the link's time is over. If its server may only have been too slow, run the same command again, which is safe. Otherwise tell whoever sent it, and ask for a new one",
                     ));
                 }
-                // The server or the network is away for a moment. A link that ended says so.
+                // The server or the network is away for a moment, or the server does not find the
+                // link, which it says of one that ended as well as of a slow look-up (§13.4).
                 Outcome::TargetUnavailable
                 | Outcome::OutcomeUnknown { .. }
                 | Outcome::Overloaded
@@ -304,7 +314,13 @@ async fn answered(
                 _ => return Err(domain(error)),
             },
         }
-        tokio::time::sleep(ASK_LINK).await;
+        if missed == TOLD_AFTER {
+            println!(
+                "\nThe link was not found, or its server is too slow or away. This goes on trying until the link's time is over. If whoever sent it said no, or somebody else used it, stop this and ask for a new one."
+            );
+        }
+        let longer = 1 << missed.saturating_sub(1).min(5);
+        tokio::time::sleep((ASK_LINK * longer).min(ASK_LINK_AT_LEAST)).await;
     }
 }
 

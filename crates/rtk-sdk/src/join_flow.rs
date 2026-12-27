@@ -111,6 +111,10 @@ impl Flow {
             _ => deadline,
         }
     }
+    /// Whether this side said yes to a guest and did not use the link's ticket up for it yet.
+    fn awaits_guest(&self) -> bool {
+        self.invites() || matches!(self.phase, Phase::Consume { .. })
+    }
     /// Whether this side said yes and waits for the other side's answer.
     fn invites(&self) -> bool {
         matches!(
@@ -325,9 +329,7 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
         space::burn_invitation(ctx, space, &space::invitation_digest(invitation)?)?;
     }
     flow.progress.status = status;
-    flow.progress
-        .waiting
-        .take_if(|what| what != DEVICE_GONE && what != TICKET_GONE);
+    flow.progress.waiting.take_if(|what| what != DEVICE_GONE);
     flow.phase = Phase::Done;
     if let Some(link) = flow.link {
         crate::link_join::forget_credential(ctx, link)?;
@@ -389,16 +391,7 @@ fn follow_ending(ctx: &mut Ctx<'_>, request: RequestId) -> Result<()> {
 /// a redemption of this device's own link whose ticket is not used up yet, that is freed first, and
 /// the same device may come again.
 fn give_up(ctx: &Ctx<'_>, flow: &mut Flow) -> Result<()> {
-    let unused = matches!(
-        &flow.phase,
-        Phase::Offer { .. }
-            | Phase::Consume { .. }
-            | Phase::Send {
-                next: AfterSend::Offer,
-                ..
-            }
-    );
-    let Some(link) = flow.link.filter(|_| unused) else {
+    let Some(link) = flow.link.filter(|_| flow.awaits_guest()) else {
         return terminal(ctx, flow, JoinStatus::NotAdmitted);
     };
     let given = permission::Which::Exchange(flow.progress.request);
@@ -421,25 +414,32 @@ pub(crate) fn redeem(
     let exchange = (link, space, request, expires);
     start(ctx, exchange, ctx.principal()?, Phase::Redeem)
 }
-/// Go on with the redemption `request` that ended without the broker's yes. Its first try may have
-/// reserved the ticket with only the answer lost, and then the broker lets no other exchange of this
-/// device in. `None` if the exchange ended in another way or its time is over.
-pub(crate) fn resume_redemption(ctx: &Ctx<'_>, request: RequestId) -> Result<Option<JoinProgress>> {
-    let unsettled = ctx
-        .tx
-        .get::<Flow>(FLOW, request.as_bytes())?
-        .filter(|flow| {
-            matches!(flow.phase, Phase::Redeem)
-                && flow.progress.status == JoinStatus::NotAdmitted
-                && ctx.now < flow.progress.expires
-        });
-    let Some(mut flow) = unsettled else {
+/// This device's person no longer wants what it asked for by a link. Once it answered the invitation,
+/// the creator may be admitting it, and only leaving the space helps: `cas-conflict`. `None` if
+/// `request` is no redemption of this device's.
+fn cancel(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<JoinProgress>> {
+    let held = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?;
+    let Some(mut flow) = held.filter(|flow| flow.link.is_some() && flow.progress.space == space)
+    else {
         return Ok(None);
     };
-    flow.progress.status = JoinStatus::Pending;
-    flow.progress.waiting = None;
-    store(ctx, &flow)?;
+    if !matches!(flow.phase, Phase::Redeem | Phase::Invitation) {
+        return Err(Outcome::CasConflict.into());
+    }
+    terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
     Ok(Some(flow.progress))
+}
+/// The guest of the exchange `request` came by the same link anew, so that one is over for it, unless
+/// its Add may have been made. Whether it is over.
+pub(crate) fn let_go(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
+    let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? else {
+        return Ok(true);
+    };
+    if !flow.awaits_guest() {
+        return Ok(false);
+    }
+    give_up(ctx, &mut flow)?;
+    Ok(true)
 }
 /// Start it on the creator's side, once the creator approved the redeemer.
 pub(crate) fn invite(
@@ -818,6 +818,16 @@ impl Endpoint {
     pub async fn drive_pending_joins(&self, client: &BrokerClient) -> Result<()> {
         self.drive_joins(client, None).await
     }
+    /// End a redemption of this device's own that its person no longer wants. `cas-conflict` once the
+    /// device accepted the invitation, and `None` when `request` is no such redemption.
+    pub async fn cancel_redemption(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<JoinProgress>> {
+        self.run_changed(move |ctx| cancel(ctx, space, request))
+            .await
+    }
     /// [`drive_pending_joins`](Self::drive_pending_joins), reading from `kt` what the log has to
     /// show of whoever joins and of whom it joins (§4.3).
     pub async fn drive_joins(
@@ -853,7 +863,8 @@ impl Endpoint {
                 _ => None,
             };
             let (waited, phase) = (flow.progress.waiting.clone(), waits_for(&flow.phase));
-            let asks_ticket = matches!(flow.phase, Phase::Redeem | Phase::Consume { .. });
+            let redeems = matches!(flow.phase, Phase::Redeem);
+            let asks_ticket = redeems || matches!(flow.phase, Phase::Consume { .. });
             let awaits_use = flow.link.is_some() && matches!(flow.phase, Phase::Welcome);
             // The broker takes a step of an exchange once, and `cas-conflict` says that the exchange
             // is over: somebody else decided, or the other side ended it.
@@ -871,11 +882,18 @@ impl Endpoint {
                 }
             );
             let result = self.advance_join(client, kt, flow).await;
+            let may_be_gone = redeems
+                && self
+                    .run(move |ctx| crate::link_refusal::often(ctx, request))
+                    .await?;
             let waiting = match &result {
                 Err(error) if waits_for_retry(error) => Some(match error.outcome() {
                     Outcome::PolicyInputStale => phase.to_owned(),
                     Outcome::TargetUnavailable if asks_ticket && error.retry_after().is_some() => {
-                        TICKET_UNSETTLED.to_owned()
+                        match may_be_gone {
+                            true => TICKET_MAY_BE_GONE.to_owned(),
+                            false => TICKET_UNSETTLED.to_owned(),
+                        }
                     }
                     outcome => format!("the next try, after `{outcome}`"),
                 }),
@@ -901,7 +919,6 @@ impl Endpoint {
                 if waits_for_retry(&error) && !over {
                     tracing::debug!(%request, %outcome, "join waits for retry");
                 } else {
-                    let ticket_gone = asks_ticket && outcome == Outcome::NotFound;
                     let ended = self.run_changed(move |ctx| {
                         if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? {
                             let status = if outcome == Outcome::NotFound
@@ -939,15 +956,7 @@ impl Endpoint {
                                 };
                                 store(ctx, &flow)?;
                             } else {
-                                if ticket_gone {
-                                    flow.progress.waiting = Some(TICKET_GONE.into());
-                                }
                                 terminal(ctx, &mut flow, status)?;
-                                if ticket_gone {
-                                    // The broker may hold the ticket for this very exchange.
-                                    flow.phase = Phase::Redeem;
-                                    store(ctx, &flow)?;
-                                }
                             }
                         }
                         Ok(())
@@ -1010,11 +1019,26 @@ impl Endpoint {
         match &flow.phase {
             Phase::Redeem => {
                 let link = flow.link.ok_or(Outcome::Malformed)?;
-                let answer = client.submit_redemption(link).await;
-                if answer.is_ok() {
-                    rtk_env::failpoint!("link.after_redeem")?;
-                }
-                self.believed(request, answer).await?;
+                let ask = async {
+                    let answer = match client.submit_redemption(link).await {
+                        // The broker may have opened the exchange at an earlier try. It says there,
+                        // to this device alone, what its creator decided since.
+                        Err(error) if error.outcome() == Outcome::NotFound => {
+                            let wait = Duration::from_secs(5);
+                            let (sealed, response) = (Vec::new(), None);
+                            let opened = client
+                                .join_request(space, request, sealed, response, None, wait)
+                                .await;
+                            opened.map(drop)
+                        }
+                        answer => answer.map(drop),
+                    };
+                    if answer.is_ok() {
+                        rtk_env::failpoint!("link.after_redeem")?;
+                    }
+                    answer
+                };
+                self.ask_ticket(request, flow.progress.expires, ask).await?;
                 flow.phase = Phase::Invitation;
             }
             Phase::Refuse { redemption, next } => {
@@ -1053,11 +1077,19 @@ impl Endpoint {
                 offer,
                 consume,
             } => {
-                self.use_ticket(
-                    &consume.statement,
-                    client.consume_ticket((**consume).clone(), None),
-                )
-                .await?;
+                let ask = async {
+                    let answer = client.consume_ticket((**consume).clone(), None).await;
+                    if answer.is_ok() {
+                        rtk_env::failpoint!("link.after_use")?;
+                    }
+                    answer
+                };
+                let used = self.ask_ticket(request, flow.progress.expires, ask).await;
+                if matches!(&used, Err(error) if error.outcome() == Outcome::NotAdmitted) {
+                    // The reservation ended before its use. Nobody decided against the guest.
+                    return self.run_changed(move |ctx| give_up(ctx, &mut flow)).await;
+                }
+                used?;
                 let (requester, offer) = (*requester, (**offer).clone());
                 // Somebody may have joined since the offer was checked.
                 self.prepare_introductions(client, kt, space, requester)
@@ -1118,7 +1150,7 @@ impl Endpoint {
                 };
             }
             Phase::Invitation | Phase::Offer { .. } | Phase::Welcome => {
-                let Some(bytes) = client
+                let answer = client
                     .join_request(
                         space,
                         request,
@@ -1127,8 +1159,15 @@ impl Endpoint {
                         None,
                         Duration::from_secs(5),
                     )
-                    .await?
-                else {
+                    .await;
+                if flow.link.is_some()
+                    && flow.awaits_guest()
+                    && matches!(&answer, Err(error) if error.outcome() == Outcome::NotFound)
+                {
+                    // The guest's day is over at the broker, though not the time of this yes.
+                    return self.run_changed(move |ctx| give_up(ctx, &mut flow)).await;
+                }
+                let Some(bytes) = answer? else {
                     return Ok(());
                 };
                 if bytes == DECLINED {
@@ -1321,8 +1360,8 @@ const TICKET_UNSETTLED: &str =
 /// What a guest reads that did its part. Its creator may be waiting for the server.
 const USE_PENDING: &str =
     "the link's creator, who lets this device in once the server has confirmed the use of the link";
-/// What stays of [`TICKET_UNSETTLED`] once the join ended.
-const TICKET_GONE: &str = "the link's server, if it was only too slow to look the link up: redeeming the same link again is safe; if the link ended or was used up, ask for a new one";
+/// The same after a few tries. Only the exchange's deadline ends it then, or the person.
+const TICKET_MAY_BE_GONE: &str = "the link's server, which again and again did not find the link or was too slow to look it up; this device goes on trying until the deadline, and `rtk request cancel` stops it; if the link ended or was used up, ask for a new one";
 /// What somebody reads whose join waits because the space holds a device the log no longer lists.
 const DEVICE_GONE: &str = "the space to remove a device that one of its members no longer has; if this request ends before that, ask to join again afterwards";
 

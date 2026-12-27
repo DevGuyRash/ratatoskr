@@ -184,7 +184,10 @@ async fn a_guest_that_was_away_comes_in_after_the_links_end() {
 /// not-found, and is let in once the creator refused the first, who stays out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_single_use_link_is_held_by_one_redeemer_until_its_creator_decides() {
-    let world = world().await;
+    let clock = common::OffClock::default();
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
     let (space, thread, _bob, bob_client) = room(&world).await;
     let (carol, carol_client) = stranger(&world, 323).await;
     let (dave, dave_client) = stranger(&world, 324).await;
@@ -227,26 +230,55 @@ async fn a_single_use_link_is_held_by_one_redeemer_until_its_creator_decides() {
             .contains(&carol.principal)
     );
 
-    // The use is free again, for anybody but the refused device.
+    // The use is free again, for anybody but the refused device. That one asks in vain.
     let again = redeem(&world, &carol, &url).await.unwrap();
     assert_ne!(again.request, first.request);
-    for _ in 0..3 {
-        let driven = carol.endpoint.drive_pending_joins(&carol_client).await;
-        driven.unwrap();
-        alice.drive_pending_joins(&world.client).await.unwrap();
-    }
-    let now = status(&carol.endpoint, &again).await;
-    assert_eq!(now, JoinStatus::NotAdmitted);
-    assert!(alice.link_redeemers(link).await.unwrap().is_empty());
+    asks_in_vain(&world, link, (&carol, &carol_client), &again, &clock).await;
     admit(&world, link, &url, &dave, &dave_client).await;
     let guests = alice.link_guests(space, link).await.unwrap();
     assert_eq!(guests, [dave.principal]);
     let members = alice.space_info(space).await.unwrap().members;
     assert!(!members.contains(&carol.principal));
+    gives_up_at_the_deadline(&carol, &carol_client, &again, &clock).await;
     for client in [bob_client, carol_client, dave_client] {
         client.stop().await.ok();
     }
     shutdown(world).await;
+}
+
+/// The server does not say that `guest` is barred from the link, or that it ended (§13.4). The guest
+/// goes on asking, and the link's creator gets no request from it.
+async fn asks_in_vain(
+    world: &World,
+    link: LinkId,
+    (guest, client): (&Member, &rtk_sdk::BrokerClient),
+    seen: &rtk_sdk::LinkRedemption,
+    clock: &common::OffClock,
+) {
+    let alice = &world.alice.endpoint;
+    for _ in 0..4 {
+        guest.endpoint.drive_pending_joins(client).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        assert!(alice.link_redeemers(link).await.unwrap().is_empty());
+        clock.advance(DurationMs::from_mins(1));
+    }
+    let progress = guest.endpoint.join_progress(seen.request).await.unwrap();
+    let progress = progress.unwrap();
+    assert_eq!(progress.status, JoinStatus::Pending);
+    let why = progress.waiting.expect("why");
+    assert!(why.contains("ask for a new one"), "{why}");
+}
+/// The exchange of `seen` ends with the link, or after a day.
+async fn gives_up_at_the_deadline(
+    guest: &Member,
+    client: &rtk_sdk::BrokerClient,
+    seen: &rtk_sdk::LinkRedemption,
+    clock: &common::OffClock,
+) {
+    clock.advance(DurationMs::from_mins(31));
+    guest.endpoint.drive_pending_joins(client).await.unwrap();
+    let now = status(&guest.endpoint, seen).await;
+    assert_eq!(now, JoinStatus::NotAdmitted);
 }
 
 /// Both sides are restarted after every step of an approved join, and it still ends with one
@@ -426,10 +458,13 @@ async fn a_link_for_several_without_approval_opens_the_label_until_it_and_its_gu
 /// opened ticket, and it cannot be declared again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_link_admits_nobody_not_even_who_redeemed_it_before() {
-    let world = world().await;
+    let clock = common::OffClock::default();
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
     let (space, thread, _bob, bob_client) = room(&world).await;
     let (carol, carol_client) = stranger(&world, 353).await;
-    let (dave, _dave_client) = stranger(&world, 354).await;
+    let (dave, dave_client) = stranger(&world, 354).await;
     let alice = &world.alice.endpoint;
     let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
     let ticket = dave
@@ -449,14 +484,10 @@ async fn a_revoked_link_admits_nobody_not_even_who_redeemed_it_before() {
     })
     .await;
     let (_, late) = dave.endpoint.redeem_join_ticket(ticket).await.unwrap();
-    drive(
-        &[(&dave.endpoint, &_dave_client)],
-        "the late redeemer is not admitted",
-        || async { status(&dave.endpoint, &late).await == JoinStatus::NotAdmitted },
-    )
-    .await;
+    asks_in_vain(&world, link, (&dave, &dave_client), &late, &clock).await;
+    gives_up_at_the_deadline(&dave, &dave_client, &late, &clock).await;
     assert_eq!(alice.space_info(space).await.unwrap().members.len(), 2);
-    for client in [bob_client, carol_client] {
+    for client in [bob_client, carol_client, dave_client] {
         client.stop().await.ok();
     }
     shutdown(world).await;
@@ -1209,7 +1240,7 @@ async fn an_orgs_tickets_are_handed_over_one_link_each() {
     alice.drive_pending_joins(&world.client).await.unwrap();
     let network = world.holder();
     let (first, link, ..) = &made[0];
-    assert!(ticket_gone(&first, *link, &network).await);
+    assert!(ticket_gone(first, *link, &network).await);
     let (second, link, agent, n, _) = &made[1];
     let answer = second.enrollment_link_answer(*link, &network).await;
     let Some(rtk_sdk::LinkAnswer::OrgTicket(ticket, bearer)) = answer.unwrap() else {
@@ -1378,10 +1409,15 @@ async fn a_link_does_not_return_with_its_creators_right() {
 /// gives by itself. Once it is in, only removing it helps, and the answer says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_yes_is_taken_back_until_the_guest_is_in() {
-    let world = world().await;
+    // The MLS library asks the machine's own clock whether a KeyPackage is valid yet, so the minutes
+    // that the test lets pass lie before now.
+    let clock = common::OffClock::new(-5 * 60 * 1000);
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
     let (space, thread, _bob, bob_client) = open_room(&world).await;
     let alice = &world.alice.endpoint;
-    for (seed, taken_back) in [(393, true), (394, false)] {
+    for (seed, taken_back) in [(394, false), (393, true)] {
         let (guest, client) = stranger(&world, seed).await;
         let (link, url) = create(&world, request(&world, space, &[thread], false)).await;
         let seen = redeem(&world, &guest, &url).await.unwrap();
@@ -1403,10 +1439,11 @@ async fn a_yes_is_taken_back_until_the_guest_is_in() {
             // Who was taken back does not come in by asking again.
             let again = redeem(&world, &guest, &url).await.unwrap();
             assert_ne!(again.request, seen.request);
-            drive(&parties, "the guest is turned away again", || async {
-                status(&guest.endpoint, &again).await == JoinStatus::NotAdmitted
-            })
-            .await;
+            asks_in_vain(&world, link, (&guest, &client), &again, &clock).await;
+            let (other, other_client) = stranger(&world, 497).await;
+            admit(&world, link, &url, &other, &other_client).await;
+            gives_up_at_the_deadline(&guest, &client, &again, &clock).await;
+            other_client.stop().await.ok();
         } else {
             admit(&world, link, &url, &guest, &client).await;
             let late = alice.decide_redemption(seen.request, false).await;
