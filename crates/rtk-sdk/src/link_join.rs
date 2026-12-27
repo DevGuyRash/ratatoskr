@@ -138,7 +138,7 @@ struct Waiting {
 pub(crate) enum Decision {
     Admit,
     Refuse,
-    /// Nobody answered in time. The device may ask again.
+    /// Nobody answered in time, or the guest did not want to come. The device may ask again.
     Lapsed,
 }
 
@@ -829,6 +829,31 @@ impl BrokerClient {
 /// The exchange ended for the redeemer: its credential is worthless now.
 pub(crate) fn forget_credential(ctx: &Ctx<'_>, link: LinkId) -> Result<()> {
     ctx.tx.delete(CREDENTIAL, link.as_bytes())
+}
+/// Whether the link behind an exchange of this device's ended, so that its ticket needs no freeing.
+/// The exchange itself can be over long before.
+pub(crate) fn link_over(ctx: &Ctx<'_>, link: LinkId, request: RequestId) -> Result<bool> {
+    let expiry = load_waiting(ctx, link, request)?.declaration.expiry;
+    Ok(ctx.now >= expiry || crate::links::has_ended(ctx, link)?)
+}
+/// The yes to the redeemer in the exchange `request` led nowhere. It ended by a decision against
+/// that device if `refused`, and otherwise nobody answered in time or the guest said no itself.
+/// Only the first bars it from the link.
+pub(crate) fn end_yes(
+    ctx: &Ctx<'_>,
+    link: LinkId,
+    request: RequestId,
+    refused: bool,
+) -> Result<()> {
+    let mut held = load_waiting(ctx, link, request)?;
+    if held.decision == Some(Decision::Admit) {
+        held.decision = Some(match refused {
+            true => Decision::Refuse,
+            false => Decision::Lapsed,
+        });
+        ctx.tx.put(WAITING, &waiting_key(link, request), &held)?;
+    }
+    Ok(())
 }
 /// The exchange ended without a guest: what this device kept about the redeemer goes.
 pub(crate) fn forget_redeemer(ctx: &Ctx<'_>, link: LinkId, request: RequestId) -> Result<()> {

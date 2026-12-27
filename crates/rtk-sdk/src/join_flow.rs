@@ -370,7 +370,11 @@ fn follow_ending(ctx: &mut Ctx<'_>, request: RequestId) -> Result<()> {
     if flow.sent {
         return Ok(());
     }
-    if flow.link.is_some() {
+    if let Some(link) = flow.link {
+        // Before its time a yes ends because somebody or a rule took it back.
+        let lapsed = flow.progress.expires <= ctx.now
+            || permission::exchange_lapsed(ctx, flow.progress.space, request)?;
+        crate::link_join::end_yes(ctx, link, request, !lapsed)?;
         return give_up(ctx, &mut flow);
     }
     if let Phase::Send { payload, next, .. } = &mut flow.phase {
@@ -381,8 +385,9 @@ fn follow_ending(ctx: &mut Ctx<'_>, request: RequestId) -> Result<()> {
     Ok(())
 }
 
-/// The exchange ends without an admission. If it is a redemption of this device's own link whose
-/// ticket is not used up yet, that is freed first.
+/// The exchange ends without an admission, by its time or because the other side ended it. If it is
+/// a redemption of this device's own link whose ticket is not used up yet, that is freed first, and
+/// the same device may come again.
 fn give_up(ctx: &Ctx<'_>, flow: &mut Flow) -> Result<()> {
     let unused = matches!(
         &flow.phase,
@@ -398,6 +403,7 @@ fn give_up(ctx: &Ctx<'_>, flow: &mut Flow) -> Result<()> {
     };
     let given = permission::Which::Exchange(flow.progress.request);
     permission::end(ctx, flow.progress.space, given)?;
+    crate::link_join::end_yes(ctx, link, flow.progress.request, false)?;
     flow.phase = Phase::Refuse {
         redemption: Box::new(crate::link_join::waiting(ctx, link, flow.progress.request)?.0),
         next: AfterSend::Declined,
@@ -855,6 +861,15 @@ impl Endpoint {
                 Phase::Send { next, .. } => (true, matches!(next, AfterSend::Welcome)),
                 _ => (false, false),
             };
+            // The broker carries no decline while it waits for the guest's answer. The guest is not
+            // admitted all the same.
+            let declines = matches!(
+                &flow.phase,
+                Phase::Send {
+                    next: AfterSend::Declined,
+                    ..
+                }
+            );
             let result = self.advance_join(client, kt, flow).await;
             let waiting = match &result {
                 Err(error) if waits_for_retry(error) => Some(match error.outcome() {
@@ -892,6 +907,7 @@ impl Endpoint {
                             let status = if outcome == Outcome::NotFound
                                 || outcome == Outcome::NotAdmitted
                                 || (over && answers)
+                                || declines
                             {
                                 JoinStatus::NotAdmitted
                             } else {
@@ -1003,10 +1019,9 @@ impl Endpoint {
             }
             Phase::Refuse { redemption, next } => {
                 let link = redemption.link;
-                let until = flow.progress.expires;
                 let ((_, source, level, lapsed), ended) = self
                     .run(move |ctx| {
-                        let ended = ctx.now >= until || crate::links::has_ended(ctx, link)?;
+                        let ended = crate::link_join::link_over(ctx, link, request)?;
                         Ok((crate::link_join::waiting(ctx, link, request)?, ended))
                     })
                     .await?;
@@ -1180,6 +1195,14 @@ impl Endpoint {
                             {
                                 let requester = *requester;
                                 crate::link_join::expects(&offer.invitation.statement, flow.link)?;
+                                // This device was away until the guest's consent, or its own yes,
+                                // ran out.
+                                if flow.link.is_some()
+                                    && (offer.consent.statement.expiry <= ctx.now
+                                        || permission::exchange_lapsed(ctx, space, request)?)
+                                {
+                                    return give_up(ctx, &mut flow);
+                                }
                                 flow.phase = if flow.link.is_some() {
                                     let grant = space::link_grant(ctx, &offer)?;
                                     let consume = grant

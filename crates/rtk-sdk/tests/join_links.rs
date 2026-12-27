@@ -228,6 +228,16 @@ async fn a_single_use_link_is_held_by_one_redeemer_until_its_creator_decides() {
     );
 
     // The use is free again, for anybody but the refused device.
+    let again = redeem(&world, &carol, &url).await.unwrap();
+    assert_ne!(again.request, first.request);
+    for _ in 0..3 {
+        let driven = carol.endpoint.drive_pending_joins(&carol_client).await;
+        driven.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+    }
+    let now = status(&carol.endpoint, &again).await;
+    assert_eq!(now, JoinStatus::NotAdmitted);
+    assert!(alice.link_redeemers(link).await.unwrap().is_empty());
     admit(&world, link, &url, &dave, &dave_client).await;
     let guests = alice.link_guests(space, link).await.unwrap();
     assert_eq!(guests, [dave.principal]);
@@ -1390,6 +1400,13 @@ async fn a_yes_is_taken_back_until_the_guest_is_in() {
             .await;
             let again = alice.decide_redemption(seen.request, true).await;
             assert!(again.is_err() || !again.unwrap());
+            // Who was taken back does not come in by asking again.
+            let again = redeem(&world, &guest, &url).await.unwrap();
+            assert_ne!(again.request, seen.request);
+            drive(&parties, "the guest is turned away again", || async {
+                status(&guest.endpoint, &again).await == JoinStatus::NotAdmitted
+            })
+            .await;
         } else {
             admit(&world, link, &url, &guest, &client).await;
             let late = alice.decide_redemption(seen.request, false).await;

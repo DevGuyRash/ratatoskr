@@ -509,3 +509,101 @@ async fn an_unsettled_redemption_whose_time_is_over_begins_anew() {
     bob_client.stop().await.ok();
     shutdown(world).await;
 }
+
+/// The creator said yes, and then a side was away until the exchange was over. Nobody decided against
+/// the guest, so the link that still stands admits it by a new exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yes_that_ran_out_bars_nobody() {
+    let _turn = turn().await;
+    // The guest never hears the broker's answer and is away for a day. Or it answers, and its creator
+    // is away until the guest's consent of an hour ran out, or until the invitation did.
+    for (seed, answered, away, window) in [
+        (427, false, DurationMs::from_hours(25), None),
+        (428, true, DurationMs::from_hours(2), None),
+        (
+            429,
+            true,
+            DurationMs::from_mins(45),
+            Some(DurationMs::from_mins(30)),
+        ),
+    ] {
+        // The MLS library asks the machine's own clock whether a KeyPackage is valid yet, so the time
+        // away lies before now.
+        let clock = common::OffClock::new(-i64::try_from(away.as_millis()).unwrap());
+        let mut world = clocked_world(&clock).await;
+        let (space, thread, bob, bob_client) = room(&world).await;
+        let (carol, mut client) = stranger(&world, seed).await;
+        if let Some(window) = window {
+            let alice = &world.alice.endpoint;
+            let mut settings = alice.operational_defaults().await.unwrap();
+            settings.airlock_window = window;
+            alice
+                .configure_operational_defaults(settings)
+                .await
+                .unwrap();
+        }
+        let mut asked = request(&world, space, &[thread], true);
+        asked.expiry = asked.expiry.saturating_add(DurationMs::from_days(3));
+        let (link, url) = create(&world, asked).await;
+        let first = redeem(&world, &carol, &url).await.unwrap();
+
+        if !answered {
+            failpoints::set(RESERVED, Action::Error);
+        }
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        failpoints::remove(RESERVED);
+        let alice = &world.alice.endpoint;
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        decide(&world, link, &first, CeremonyDecision::Confirm).await;
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        if answered {
+            drive(
+                &[(&carol.endpoint, &client)],
+                "the guest answers",
+                || async {
+                    for held in carol.endpoint.airlock().await.unwrap() {
+                        common::accept_from_airlock(&carol, held.space).await;
+                    }
+                    let waits = waits_for(&carol.endpoint, &first).await;
+                    waits.is_some_and(|why| why.contains("once the server has confirmed"))
+                },
+            )
+            .await;
+        }
+
+        common::stopped(&client).await;
+        common::stopped(&world.client).await;
+        clock.advance(away);
+        world.client = connect(&world, &world.alice);
+        client = connect(&world, &carol);
+        for client in [&world.client, &client] {
+            client.connected(WAIT).await.unwrap();
+        }
+        // A daemon asks the log anew by itself; these passes have none to ask.
+        for subject in [&world.alice, &bob, &carol] {
+            let mut facts = subject.facts.clone();
+            facts.kt.push(world.pki.kt_current(subject.principal));
+            for reader in [&world.alice, &carol] {
+                let endpoint = &reader.endpoint;
+                endpoint.record_principal(facts.clone()).await.unwrap();
+            }
+        }
+        let alice = &world.alice.endpoint;
+        let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+        drive(&parties, "the first exchange ends", || async {
+            status(alice, &first).await == JoinStatus::NotAdmitted
+                && status(&carol.endpoint, &first).await == JoinStatus::NotAdmitted
+        })
+        .await;
+        let again = redeem(&world, &carol, &url).await.unwrap();
+        assert_ne!(again.request, first.request);
+        admit(&world, link, &url, &carol, &client).await;
+        let now = status(&carol.endpoint, &again).await;
+        assert_eq!(now, JoinStatus::Admitted);
+        let guests = alice.link_guests(space, link).await.unwrap();
+        assert_eq!(guests, [carol.principal]);
+        client.stop().await.ok();
+        bob_client.stop().await.ok();
+        shutdown(world).await;
+    }
+}
