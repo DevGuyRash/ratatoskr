@@ -3508,3 +3508,58 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
     b.close().await;
     f.close().await;
 }
+
+/// A journal-first revocation stops local use even before the space hears of it (§12.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_grant_revoked_offline_is_local_until_publication() {
+    let mut f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let grant = api::completed(
+        a.call::<ops::GrantIssue>(&GrantRequest {
+            space: f.space,
+            principal: f.members[1].principal(),
+            rights: vec![rtk_policy::Right::new("wake:normal").unwrap()],
+            expiry: f.members[0]
+                .endpoint()
+                .now()
+                .saturating_add(DurationMs::from_mins(10)),
+            delegable: false,
+            thread: None,
+        })
+        .await,
+    );
+    let space = f.space;
+    let listed = async |api: &api::Api| {
+        !api::completed(api.call::<ops::GrantList>(&page(space)).await)
+            .items
+            .is_empty()
+    };
+    until(async || listed(&a).await && listed(&b).await).await;
+    f.members[0].shutdown().await;
+    let reply = a
+        .another_client()
+        .call::<ops::GrantRevoke>(
+            &GrantRevokeRequest {
+                space,
+                capability_ref: grant.capability_ref,
+            },
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(reply.reply, Reply::Reported { outcome: Outcome::DurablyQueued, reason: Some(ref reason), .. } if reason.contains("Revoked on this device") && reason.contains("Publication")),
+        "{reply:?}"
+    );
+    assert!(!listed(&a).await);
+    assert!(listed(&b).await);
+    a.close().await;
+    drop(f.members.remove(0));
+    let runtime = support::open_runtime(f.dirs[0].path()).await;
+    support::connect(&runtime, &f.address).await;
+    f.members.insert(0, std::sync::Arc::new(runtime));
+    until(async || !listed(&b).await).await;
+    b.close().await;
+    f.close().await;
+}

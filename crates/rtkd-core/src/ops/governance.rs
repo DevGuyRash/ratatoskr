@@ -874,7 +874,14 @@ pub(super) async fn change_answer(
     space: rtk_types::SpaceId,
     queued: rtk_sdk::OutboxId,
 ) -> Result<Value> {
+    // Unlike a role edit, a revocation takes effect here in the transaction
+    // that queues publication, even when the broker never accepts it.
+    let revoked = operation == OperationId::GrantRevoke;
+    const LOCAL: &str = "Revoked on this device. Publication to the space is unconfirmed.";
     let Ok(client) = endpoint.sequencer().await else {
+        if revoked {
+            return waiting(operation, LOCAL);
+        }
         return waiting(
             operation,
             "Not sent yet: there is no connection to the broker. It goes out when there is one, and nothing has changed until then.",
@@ -894,6 +901,19 @@ pub(super) async fn change_answer(
                 &format!("In effect since position {} of the space.", seq.0),
             )
         }
+        (_, rtk_sdk::OutboxStatus::Failed(outcome)) if revoked => {
+            let reason = if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+                LOCAL
+            } else {
+                "Revoked on this device. The broker refused publication to the space."
+            };
+            crate::api::reported(operation, outcome, None, Some(reason))
+        }
+        (_, rtk_sdk::OutboxStatus::Held(outcome)) if revoked => waiting(
+            operation,
+            &format!("Revoked on this device. Publication to the space is waiting for {outcome}."),
+        ),
+        (_, rtk_sdk::OutboxStatus::Queued) if revoked => waiting(operation, LOCAL),
         (_, rtk_sdk::OutboxStatus::Failed(outcome @ Outcome::OutcomeUnknown { .. })) => {
             crate::api::reported(operation, outcome, None, Some(UNCONFIRMED))
         }
