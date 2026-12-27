@@ -291,7 +291,7 @@ impl OutboxEntry {
 }
 
 /// What the broker reported of an entry's wake, by outbox ID.
-const WAKE_OUTCOME: &str = "outbox-wake-outcome";
+pub(crate) const WAKE_OUTCOME: &str = "outbox-wake-outcome";
 /// Keep the broker's word on the wake of an entry it accepted (§11.2: nothing is reduced silently).
 pub(crate) fn note_wake(tx: &Tx<'_>, id: OutboxId, outcome: Option<Outcome>) -> Result<()> {
     match outcome {

@@ -1282,6 +1282,11 @@ async fn explain_endpoint(
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
+                if let Some(reason) = &trace.broker_wake_outcome
+                    && trace.broker_wake_outcome != trace.wake_outcome
+                {
+                    detail["broker_wake_outcome"] = serde_json::json!(reason);
+                }
                 detail
             }),
             lifecycle,

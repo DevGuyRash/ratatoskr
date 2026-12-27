@@ -16,8 +16,10 @@ pub struct MessageTrace {
     pub policy_generation: Generation,
     pub requested: WakeLevel,
     pub granted: WakeLevel,
-    /// For this principal's own message, why the broker granted less than was asked (§11.2).
+    /// Why the broker or a recipient reduced this principal's wake (§11.2).
     pub wake_outcome: Option<Outcome>,
+    /// The broker's original reason, even when a recipient also reduced a grant.
+    pub broker_wake_outcome: Option<Outcome>,
     pub received_at: rtk_types::Timestamp,
     pub burn: rtk_proto::HeaderBurnClass,
 }
@@ -438,6 +440,14 @@ impl Endpoint {
                 .transpose()?;
             let trace = MessageTrace {
                 roles,
+                broker_wake_outcome: if own {
+                    ctx.tx.get(
+                        crate::outbox::WAKE_OUTCOME,
+                        &held.header.statement.idempotency_key.0,
+                    )?
+                } else {
+                    None
+                },
                 wake_outcome: if own {
                     crate::outbox::wake_outcome(
                         ctx.tx,

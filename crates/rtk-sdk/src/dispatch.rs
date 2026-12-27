@@ -990,11 +990,12 @@ pub(crate) fn register_window(
     let tx = ctx.tx;
     let prior = tx.last::<Charges>(ROLE_CHARGES, &sender_key(entry.message.space, entry.sender))?;
     let signed = crate::authority::wake_limits(&record.policy, entry.sender, at);
-    // A stale projection can still have a longer interval. Never let a
-    // shorter broker interval reset the counter before the signed role allows.
-    if duration < signed.window() {
+    // Check the broker's statement, then hold it to at least the signed
+    // role duration, including before the new policy reaches the sequencer.
+    if at < start || at >= start.saturating_add(duration) {
         return Ok(());
     }
+    let duration = duration.max(signed.window());
     let mut previous = prior.as_ref().map(|(_, c)| c.window);
     if let Some(window) = &mut previous {
         window.realign(at, duration);
@@ -1144,7 +1145,7 @@ fn gate(
     }
     // A fault of this endpoint's own storage ends the pass with that error: the entry stays
     // pending and is dispatched again, instead of being held and its sender told `failed`.
-    receive::held(ctx.tx, entry.message)?;
+    let received_at = receive::held(ctx.tx, entry.message)?.received_at;
     let validated = match revalidated(ctx, &record, entry.message)? {
         Ok(validated) => validated,
         Err(Outcome::TargetBurned | Outcome::NotVisible) => {
@@ -1392,7 +1393,7 @@ fn gate(
             ReceiptKind::Validated,
             rtk_proto::ReceiptSubject::Message(message),
             rtk_proto::Issuer::Device(ctx.inner.device),
-            annotation.delivered_at,
+            received_at,
         )?
         .with_wake_decision(me, granted, level)?;
         queue_receipt(ctx, Signed::sign(receipt, ctx.inner.keys().signing())?)?;
