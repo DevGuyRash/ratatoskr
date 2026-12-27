@@ -569,8 +569,16 @@ async fn joins(alice: &Seat, bob: &Seat, space: SpaceId) {
 
 /// A ticket goes to the partner named by its origin over the guest's
 /// existing session. Exercise this below operator provisioning (§13.8, §18.7).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_guest_ticket_reaches_the_partner_that_issued_it() {
+#[test]
+fn a_guest_ticket_reaches_the_partner_that_issued_it() {
+    std::thread::Builder::new().stack_size(rtk_env::STACK).spawn(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4).thread_stack_size(rtk_env::STACK)
+            .enable_all().build().unwrap().block_on(guest_ticket());
+    }).unwrap().join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn guest_ticket() {
     use rtk_sdk::links::{JoinSpec, LinkCreate, LinkCredential};
     let world = World::peered().await;
     let (alice, bob) = seated(&world).await;
