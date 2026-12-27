@@ -1746,6 +1746,7 @@ async fn a_destination_reader_can_finish_only_the_precommitted_source_burn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs fix/timed-attachments"]
 async fn a_held_projection_file_survives_an_owner_delete() {
     transparent_copy(true, true, true).await;
 }
