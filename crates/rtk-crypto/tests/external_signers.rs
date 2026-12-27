@@ -339,6 +339,41 @@ mod openpgp {
     }
 
     #[test]
+    fn one_openpgp_object_must_not_hide_more_data() {
+        let key = fixture("pgp-021/ed25519-cert.asc");
+        let sig = fixture("pgp-021/ed25519-sig.asc");
+        let cert = OpenPgpCert::from_armored(&key).unwrap();
+        let signature = dearmor(&sig);
+        for text in [
+            format!("{sig}extra"),
+            armor("PGP SIGNATURE", &signature.repeat(2)),
+        ] {
+            assert_eq!(
+                verify_openpgp_detached(
+                    &cert,
+                    &cert.fingerprint(),
+                    CONTROLLER_TEST,
+                    &statement(),
+                    &text
+                ),
+                Err(CryptoError::Malformed)
+            );
+        }
+        let mut packets = dearmor(&key);
+        // Public subkey packet with an empty body.
+        packets.extend_from_slice(&[0xce, 0]);
+        for text in [
+            format!("{key}extra"),
+            armor("PGP PUBLIC KEY BLOCK", &packets),
+        ] {
+            assert!(matches!(
+                OpenPgpCert::from_armored(&text),
+                Err(CryptoError::Malformed)
+            ));
+        }
+    }
+
+    #[test]
     fn pgp_021_requires_a_valid_binding_and_understood_critical_subpackets() {
         for name in ["missing", "wrong", "critical"] {
             let mut key = dearmor(&fixture(&format!("pgp-021/{name}-cert.asc")));

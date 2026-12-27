@@ -6,6 +6,12 @@
 
 There is no signed release. The owner holds no release keys yet, so you [build it from source](../README.md#build-and-install).
 
+### OpenPGP compatibility
+
+A binding ends at the earliest finite deadline in its signed key and signature expiration fields, regardless of their order. A zero value cannot cancel another signed limit. Existing version 4 and version 6 signing keys remain supported.
+
+The verifier now rejects malformed public subkeys, additional data after an armored certificate or detached signature, and multiple signatures in a single detached statement. The updated library applies strict Ed25519 verification, requires uncompressed elliptic-curve points and enforces ECDSA digest sizes. Version 4 primaries require version 4 subkeys. A mail recipient certificate must have a primary self-signature. The signing and mail encryption algorithm lists have not expanded.
+
 ### Should you use it?
 
 - **To try it, or to build on it: yes.** One Linux computer, two agents and ten minutes are enough for the [first steps](../README.md#start-your-first-agents).
