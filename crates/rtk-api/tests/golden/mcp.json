@@ -26969,7 +26969,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.register/5:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.register/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register a specific webhook kind with its declared policy and effect scope.",
@@ -27115,7 +27115,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.get/5:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.get/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -27174,7 +27174,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.list/5:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.list/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -27272,7 +27272,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.verify/5:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.verify/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -27359,7 +27359,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.rotate/6:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.rotate/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Rotate by existing secret handle or public key reference, never by secret value.",

@@ -875,12 +875,12 @@ catalogue! {
     SecretBackup: "secret.backup", 1, SecretBackupRequest => SecretBackupView, Secret, false, "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.";
     SecretRestore: "secret.restore", 1, SecretRestoreRequest => SecretIngestPlan, Secret, false, "Restore a custody backup into a custodian that holds no secret; the backup's key goes straight to the custodian.";
     SecretReveal: "secret.reveal", 3, SecretRevealRequest => SecretRevealView, Secret, false, "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.";
-    WebhookRegister: "webhook.register", 5, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
-    WebhookGet: "webhook.get", 5, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";
-    WebhookList: "webhook.list", 5, PageRequest => Page<WebhookView>, Read, false, "List visible webhook registrations.";
+    WebhookRegister: "webhook.register", 6, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
+    WebhookGet: "webhook.get", 6, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";
+    WebhookList: "webhook.list", 6, PageRequest => Page<WebhookView>, Read, false, "List visible webhook registrations.";
     WebhookRemove: "webhook.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a webhook registration journal-first.";
-    WebhookVerify: "webhook.verify", 5, RegistrationRequest => WebhookView, Registration, false, "Reverify sink control at its origin under network policy.";
-    WebhookRotate: "webhook.rotate", 6, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
+    WebhookVerify: "webhook.verify", 6, RegistrationRequest => WebhookView, Registration, false, "Reverify sink control at its origin under network policy.";
+    WebhookRotate: "webhook.rotate", 7, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
     WebhookRedrive: "webhook.redrive", 2, WebhookRedriveRequest => Committed, Registration, false, "Deliberately redrive a dead-lettered event after all gates are rechecked.";
     BridgeAttach: "bridge.attach", 3, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
     BridgeDetach: "bridge.detach", 3, RegistrationRequest => BridgeDetached, Registration, false, "Detach a bridge journal-first: one of your own, or any as a space administrator. The bridge is also taken out of the space, and the reply says if it is still in it.";

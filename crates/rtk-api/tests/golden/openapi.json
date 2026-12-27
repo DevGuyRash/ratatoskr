@@ -77202,7 +77202,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.get/5"
+                          "const": "cli.json.webhook.get/6"
                         }
                       }
                     }
@@ -77227,7 +77227,7 @@
         },
         "summary": "Read a webhook declaration and verification state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.get/5",
+        "x-rtk-json-capability": "cli.json.webhook.get/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -77346,7 +77346,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.list/5"
+                          "const": "cli.json.webhook.list/6"
                         }
                       }
                     }
@@ -77371,7 +77371,7 @@
         },
         "summary": "List visible webhook registrations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.list/5",
+        "x-rtk-json-capability": "cli.json.webhook.list/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -77642,7 +77642,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.register/5"
+                          "const": "cli.json.webhook.register/6"
                         }
                       }
                     }
@@ -77667,7 +77667,7 @@
         },
         "summary": "Register a webhook with its origin, effect stance and approval.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.register/5",
+        "x-rtk-json-capability": "cli.json.webhook.register/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -77943,7 +77943,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.rotate/6"
+                          "const": "cli.json.webhook.rotate/7"
                         }
                       }
                     }
@@ -77968,7 +77968,7 @@
         },
         "summary": "Rotate signing material with queued-event overlap and origin revalidation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.rotate/6",
+        "x-rtk-json-capability": "cli.json.webhook.rotate/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -78094,7 +78094,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.verify/5"
+                          "const": "cli.json.webhook.verify/6"
                         }
                       }
                     }
@@ -78119,7 +78119,7 @@
         },
         "summary": "Reverify sink control at its origin under network policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.verify/5",
+        "x-rtk-json-capability": "cli.json.webhook.verify/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",

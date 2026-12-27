@@ -10731,7 +10731,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.get/5"
+    "schema": "cli.json.webhook.get/6"
   },
   "webhook.list": {
     "operation": "webhook.list",
@@ -10755,7 +10755,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.list/5"
+    "schema": "cli.json.webhook.list/6"
   },
   "webhook.redrive": {
     "operation": "webhook.redrive",
@@ -10785,7 +10785,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.register/5"
+    "schema": "cli.json.webhook.register/6"
   },
   "webhook.remove": {
     "operation": "webhook.remove",
@@ -10816,7 +10816,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.rotate/6"
+    "schema": "cli.json.webhook.rotate/7"
   },
   "webhook.verify": {
     "operation": "webhook.verify",
@@ -10835,7 +10835,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.verify/5"
+    "schema": "cli.json.webhook.verify/6"
   },
   "airlock.list": {
     "operation": "airlock.list",
