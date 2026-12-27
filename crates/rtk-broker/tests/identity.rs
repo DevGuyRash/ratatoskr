@@ -602,6 +602,7 @@ async fn authority_journal(env: Env) {
         device: None,
         approving_device: None,
         removed_device: None,
+        replacement: None,
         org: Some(env.org.id),
         controller_set: None,
         proposed_at: now(),

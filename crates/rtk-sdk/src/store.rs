@@ -144,6 +144,8 @@ pub(crate) mod kind {
     pub const REISSUE_TICKET: &str = "reissue-ticket";
     /// Sealed grant awaiting redemption, indexed by the principal being replaced.
     pub const PENDING_REISSUE: &str = "pending-reissue";
+    /// Principals already used in the complete key log when this authority resumed.
+    pub const LOGGED_AT_RESTORE: &str = "logged-at-restore";
     /// Ticket presentations this device made and has not installed, by presentation digest.
     pub const TICKET_PRESENTED: &str = "ticket-presented";
     /// Certificates a recovery signer issued for this device, by principal, not yet installed.

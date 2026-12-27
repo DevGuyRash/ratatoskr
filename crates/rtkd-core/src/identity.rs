@@ -542,6 +542,13 @@ async fn authority_announcement(
     controller_set: Option<rtk_proto::ControllerSet>,
 ) -> Result<rtk_identity::IdentityRecord> {
     let identity = endpoint.identity().await.map_err(domain)?;
+    let replacement = (kind == rtk_identity::RecoveryEventKind::IdentityReissued
+        && device.is_none())
+    .then(|| {
+        let mut id = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
+        rtk_types::PrincipalId::from_bytes(id)
+    });
     Ok(rtk_identity::IdentityRecord::Recovery {
         announcement: Signed::sign(
             rtk_identity::RecoveryAnnouncement {
@@ -551,6 +558,7 @@ async fn authority_announcement(
                 device,
                 approving_device: None,
                 removed_device: None,
+                replacement,
                 org: Some(identity.credential.statement.org),
                 controller_set,
                 proposed_at: endpoint.now(),
@@ -1983,7 +1991,13 @@ pub(crate) async fn enroll_link(
             let approval = endpoint
                 .redeem_enrollment_ticket(claim, authority.clone())
                 .await
-                .map_err(domain)?;
+                .map_err(|error| match error {
+                    rtk_sdk::SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable) => Error::refused(
+                        Outcome::NotAdmitted,
+                        "This invitation cannot be used. Ask the organization for a new one. For a re-issue, have the operator repeat the re-issue request for the original principal. The original objection deadline still applies.",
+                    ),
+                    other => domain(other),
+                })?;
             let principal = approval.credential.statement.principal_id;
             publish_principal(endpoint, &client, &authority, principal, None).await?;
             if let Some((previous, _)) = reissue {

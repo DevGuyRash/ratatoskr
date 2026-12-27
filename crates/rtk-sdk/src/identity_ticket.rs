@@ -202,7 +202,7 @@ impl Endpoint {
             let pending = ctx
                 .tx
                 .get::<PendingReissue>(kind::PENDING_REISSUE, previous.as_bytes())?;
-            let (original, replacement) = if let Some(pending) = &pending {
+            let (mut original, mut replacement) = if let Some(pending) = &pending {
                 let ticket = &pending.ticket;
                 if ctx.tx.exists(kind::TICKET_REDEEMED, &ticket.id.0)? {
                     return Err(Outcome::PolicyDenied.into());
@@ -213,31 +213,53 @@ impl Endpoint {
                 }
                 (held, Some(ticket.principal.ok_or_else(not_usable)?))
             } else {
-                (announcement, None)
+                let replacement = announcement.statement.replacement;
+                (announcement, replacement)
             };
-            let mut applied = false;
+            let mut applied = None;
             // A terminal identity permits only delivery of the replacement
             // authorized by this exact event. Cancellation never shortens the window.
             for record in
                 crate::identity_journal::held_recoveries(ctx.tx, trust, ctx.now, previous)?
             {
+                let live = matches!(
+                    record.state,
+                    RecoveryState::WindowOpen { .. } | RecoveryState::Applied { .. }
+                );
                 if record.announcement == original && pending.is_some() {
-                    if !matches!(
-                        record.state,
-                        RecoveryState::WindowOpen { .. } | RecoveryState::Applied { .. }
-                    ) {
+                    if !live {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    applied = matches!(record.state, RecoveryState::Applied { .. });
-                } else if record.announcement.statement.kind == RecoveryEventKind::IdentityReissued
+                } else if live
+                    && record.announcement.statement.kind == RecoveryEventKind::IdentityReissued
                     && record.announcement.statement.device.is_none()
-                    && matches!(
-                        record.state,
-                        RecoveryState::WindowOpen { .. } | RecoveryState::Applied { .. }
-                    )
                 {
-                    return Err(Outcome::PolicyDenied.into());
+                    // The backup may predate the reservation. Only the signed original
+                    // can recover it, and only once the complete log ruled out prior use.
+                    if pending.is_some()
+                        || applied.is_some()
+                        || !ctx
+                            .tx
+                            .exists(kind::LOGGED_AT_RESTORE, previous.as_bytes())?
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    let reserved = record
+                        .announcement
+                        .statement
+                        .replacement
+                        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+                    original = record.announcement;
+                    replacement = Some(reserved);
+                } else {
+                    continue;
                 }
+                applied = Some(matches!(record.state, RecoveryState::Applied { .. }));
+            }
+            if let Some(id) = replacement
+                && already_used(ctx, id)?
+            {
+                return Err(SdkError::ReplacementEnrolled(id));
             }
             if let Some(pending) = pending {
                 let id = pending.ticket.id;
@@ -267,7 +289,7 @@ impl Endpoint {
                 ctx.tx.delete(kind::REISSUE_TICKET, &id.0)?;
             }
             let mut lifetime = rtk_types::defaults::TICKET_LIFETIME;
-            if !applied {
+            if applied != Some(true) {
                 lifetime = DurationMs::from_millis(
                     rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW
                         .as_millis()
@@ -326,15 +348,19 @@ struct PendingReissue {
     claim_key: X25519Public,
 }
 
+fn already_used(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    Ok(ctx
+        .tx
+        .exists(kind::LOGGED_AT_RESTORE, principal.as_bytes())?
+        || crate::facts::load(ctx.tx, principal)?.is_some())
+}
+
 /// Leave the replacement and its announcement, never a usable delivery from the copy.
-pub(crate) fn resume_reissues(
-    ctx: &Ctx<'_>,
-    logged: &std::collections::BTreeMap<PrincipalId, bool>,
-) -> Result<()> {
+pub(crate) fn resume_reissues(ctx: &Ctx<'_>) -> Result<()> {
     for (previous, pending) in ctx.tx.scan::<PendingReissue>(kind::PENDING_REISSUE, &[])? {
         // The invitation may have been redeemed since this copy was made. A principal
         // already in the complete log must never be handed out to a second claimant.
-        if logged.contains_key(&pending.ticket.principal.ok_or_else(not_usable)?) {
+        if already_used(ctx, pending.ticket.principal.ok_or_else(not_usable)?)? {
             ctx.tx.delete(kind::PENDING_REISSUE, &previous)?;
         } else {
             pending.cancel_delivery(ctx, &previous)?;

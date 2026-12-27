@@ -133,6 +133,10 @@ pub struct RecoveryAnnouncement {
     pub approving_device: Option<DeviceId>,
     /// The device a replacement removed.
     pub removed_device: Option<DeviceId>,
+    /// The principal reserved by a re-issuance for the old identity. Older announcements
+    /// lack this binding and require the authority's original reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<PrincipalId>,
     /// The org named in re-issuance and re-establishment text.
     pub org: Option<OrgId>,
     /// The controller set the identity authority re-establishes after a contested change, or the
@@ -162,6 +166,7 @@ impl RecoveryAnnouncement {
             device: Some(certificate.device),
             approving_device: None,
             removed_device: None,
+            replacement: None,
             org: None,
             controller_set: None,
             proposed_at: certificate.issued_at,
@@ -220,6 +225,13 @@ impl RecoveryAnnouncement {
         let principal = announcement.principal;
         if principal != device_set.principal() {
             return Err(IdentityError::NotAdmitted);
+        }
+        if let Some(replacement) = announcement.replacement
+            && (announcement.kind != RecoveryEventKind::IdentityReissued
+                || announcement.device.is_some()
+                || replacement == principal)
+        {
+            return Err(IdentityError::PolicyDenied);
         }
         let proposed_at = announcement.proposed_at;
         match (announcement.kind, announcement.signer) {

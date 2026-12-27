@@ -292,6 +292,7 @@ impl Endpoint {
                         device: Some(replacement),
                         approving_device: Some(ctx.inner.device),
                         removed_device: lost.first().copied(),
+                        replacement: None,
                         org: Some(identity.credential.statement.org),
                         controller_set: None,
                         // The confirmation's time, so a retried announcement is the same event.

@@ -22,15 +22,18 @@ impl Endpoint {
     pub async fn resume_from_copy(&self, logged: BTreeMap<PrincipalId, bool>) -> Result<usize> {
         self.run_changed(move |ctx| {
             ctx.tx.delete_prefix(kind::ENROLLMENT_TICKET, &[])?;
-            crate::identity_ticket::resume_reissues(ctx, &logged)?;
             ctx.tx.delete_prefix(UNMET, &[])?;
             let mut unmet = 0;
             for (principal, active) in &logged {
+                // Unlike the list of cards to fetch, this evidence must outlive meeting a member.
+                ctx.tx
+                    .put(kind::LOGGED_AT_RESTORE, principal.as_bytes(), &true)?;
                 if *active && crate::facts::load(ctx.tx, *principal)?.is_none() {
                     ctx.tx.put(UNMET, principal.as_bytes(), principal)?;
                     unmet += 1;
                 }
             }
+            crate::identity_ticket::resume_reissues(ctx)?;
             Ok(unmet)
         })
         .await
