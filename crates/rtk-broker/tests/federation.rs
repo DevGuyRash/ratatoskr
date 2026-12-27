@@ -1367,6 +1367,24 @@ async fn room_beside_journals(env: Env) {
     a.stop().await;
 }
 
+async fn private_handoffs(outsider: &mut Client, private: SpaceId) {
+    let mut answers = Vec::new();
+    for space in [private, SpaceId::from_bytes(random16())] {
+        let started = std::time::Instant::now();
+        let reply = outsider
+            .call(&rtk_broker::wire::BridgeHandoffRead { space })
+            .await;
+        let elapsed = started.elapsed();
+        assert_eq!(refused(&reply), Outcome::NotFound);
+        assert!(
+            (Duration::from_millis(800)..Duration::from_millis(1300)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        answers.push(reply.body);
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
 /// A partner holds a miss of its own as well. The home server waits for that, so a private space there
 /// is answered like a missing one (§13.9).
 async fn real_partner(env: Env) {
@@ -1374,6 +1392,7 @@ async fn real_partner(env: Env) {
     let mut owner = Client::connect(pair.b.addr, &env.ca, &pair.b_org.identity()).await;
     let mut outsider = Client::connect(pair.a.addr, &env.ca, &env.org.identity()).await;
     let private = create_space(&mut owner).await;
+    private_handoffs(&mut outsider, private).await;
     for space in [private, SpaceId::from_bytes(random16())] {
         let resume = SessionResume {
             cursors: vec![Cursor {
@@ -4962,6 +4981,10 @@ async fn relayed_space(env: Env) {
     let mut alice = Client::connect(q.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(h.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+
+    let mut outsider = Client::connect(h.addr, &env.ca, &b_org.identity()).await;
+    private_handoffs(&mut outsider, space).await;
+    outsider.close().await;
 
     let from_alice = send_text(&mut alice, space, 1, b"from alice").await;
     let seq = from_alice.annotation.statement.seq.0;

@@ -1268,6 +1268,12 @@ async fn non_discoverability(env: Env) {
     let probes: Vec<Box<Probe>> = vec![
         Box::new(|space| {
             (
+                Frame::wrap(0, &rtk_broker::wire::BridgeHandoffRead { space }).unwrap(),
+                "bridge handoffs",
+            )
+        }),
+        Box::new(|space| {
+            (
                 Frame::wrap(
                     0,
                     &CursorRead {
