@@ -66,7 +66,7 @@ One reservation has a record at each of three places. The **broker** holds `tick
 | The person cancels | not told: reserved until T, or until the device redeems anew | asks, waits, invited → over at once. Accepted: `cas-conflict`. An answer still under way changes nothing | hears nothing: its yes ends at T |
 | The person or a rule of theirs declines the invitation | carries the word to the creator, which frees the place | invited → over | yes → over, without a bar |
 | A no, of the creator or of a rule | reserved → over. Consumed stays, and its place is spent. The device is barred in every case | → over, by the exchange, however far it is | undecided, yes, use asked → over, also when an answer is under way. In: `cas-conflict`, and only a removal helps. It is about the device, so every other redemption of the link by it ends alike, and one that arrives later is refused |
-| T | reserved → over. Consumed stays | asks: hears at the next contact that it is over. Waits → over. Accepted: over, unless it is let in | undecided, yes, use asked → over, without a bar. A no stays a no |
+| T | reserved → over. Consumed stays | asks: hears at the next contact that it is over. Waits → over. Accepted: over, unless its Add was made before T | undecided, yes, use asked → over, without a bar. A no stays a no |
 | The link is revoked or expires | reserved → over. Consumed stays | → over, by the exchange | → over. Members void an Add after it |
 | The creator's right is missing | reserved stays and answers nobody. A consume ends it for good | asks on, waits | a consume ends it |
 | The creator's right is withheld for a while: its identity was recovered and somebody can still object (§4.6), or its device is below the space's floor for `invite` (§25 F1) | as before, until T | waits | yes, use asked → judges nobody, asks for no use and makes no Add until the right is back. At T → over, without a bar |
@@ -74,7 +74,7 @@ One reservation has a record at each of three places. The **broker** holds `tick
 | Restart, at any point | everything is stored | goes on from its stored step | goes on from its stored step |
 | The answer is lost, or the look-up took too long | the same request gets the same answer | asks again | asks for the use, and says its yes or its no, again |
 
-Before T, a look of the redeemer that overlaps the consume which takes its use never hears that its reservation is over. The broker can judge a consume just before T and store it just after. A look between the two, at T or later, still finds the use reserved and hears that it is over: the redeemer stops, and the place is spent.
+Before T, a look of the redeemer that overlaps the consume which takes its use never hears that its reservation is over. The broker can judge a consume just before T and store it just after. A look between the two, at T or later, still finds the use reserved and hears that it is over: the redeemer stops, and the place is spent. No Add undoes that. It says until when the yes in it holds, which is T at the latest (`CommitBasis::until`), and the broker refuses it from then on by its own clock, the one that told the redeemer. So a creator whose clock is behind adds nobody after T.
 
 One place can know more than another for a while. These four states are reached without anybody doing anything unusual, by a stop, a lost answer or a person who takes their time:
 

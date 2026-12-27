@@ -1599,6 +1599,76 @@ async fn a_yes_that_was_taken_back_during_the_use_is_a_no() {
     shutdown(world).await;
 }
 
+/// The server took the use a moment before the reservation's end, and the creator's Add arrives after
+/// it, because the creator's clock is behind. A guest that looked in between may have been told that it
+/// is over. The Add says until when the yes in it holds (`rests_on`), and the server's clock decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_after_the_reservation_admits_nobody() {
+    let _turn = turn().await;
+    let away = DurationMs::from_mins(24 * 60 - 5);
+    // See `a_yes_that_ran_out_bars_nobody`: the time away lies before now.
+    let clock = common::OffClock::new(-DurationMs::from_hours(25).as_millis().cast_signed());
+    let servers = common::OffClock::new(-DurationMs::from_hours(25).as_millis().cast_signed());
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let dir = tempfile::tempdir().unwrap();
+    let primary = rtk_store::SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
+    let held = std::sync::Arc::new(servers.clone());
+    let mut world = with_primary(pki, alice, dir, primary, held).await;
+    let (space, thread, bob, bob_client) = open_room(&world).await;
+    let (carol, mut client) = stranger(&world, 453).await;
+    let mut asked = request(&world, space, &[thread], false);
+    asked.expiry = asked.expiry.saturating_add(DurationMs::from_days(3));
+    let (link, url) = create(&world, asked).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let alice = &world.alice.endpoint;
+    // The link asks for no approval, which would end with the reservation in the members' eyes.
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    alice.drive_pending_joins(&world.client).await.unwrap();
+
+    servers.advance(away);
+    away_for(&mut world, &clock, &bob, (&carol, &mut client), away).await;
+    let alice = &world.alice.endpoint;
+    let mut pause = Some(failpoints::pause(YES_LOST));
+    let deadline = tokio::time::Instant::now() + WAIT * 2;
+    // The creator's clock says that some seconds are left, and the server's that it is over.
+    let ends = async || {
+        let progress = alice.join_progress(seen.request).await.unwrap().unwrap();
+        let left = progress.expires.saturating_since(alice.now());
+        let margin = DurationMs::from_secs(20);
+        clock.advance(left.saturating_sub(margin));
+        servers.advance(left.saturating_add(margin));
+    };
+    while !held_pass(alice, &world.client, &mut pause, ends()) {
+        assert!(tokio::time::Instant::now() < deadline, "the use is taken");
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        for held in carol.endpoint.airlock().await.unwrap() {
+            common::accept_from_airlock(&carol, held.space).await;
+        }
+    }
+    let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+    // The creator sends the Add as long as its own clock lets it.
+    for _ in 0..40 {
+        for (endpoint, client) in parties {
+            endpoint.drive_pending_joins(client).await.unwrap();
+        }
+        assert_ne!(status(&carol.endpoint, &seen).await, JoinStatus::Admitted);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(status(alice, &seen).await, JoinStatus::Pending);
+    clock.advance(DurationMs::from_secs(20));
+    drive(&parties, "both sides end it", || async {
+        let ended = status(&carol.endpoint, &seen).await;
+        ended == JoinStatus::NotAdmitted && status(alice, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    assert!(alice.link_guests(space, link).await.unwrap().is_empty());
+    for client in [client, bob_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
 /// A no is about the device, whichever of its redemptions the person says it to. The device gave up
 /// its first one, whose release the server took and only the answer to that is lost, and its second one
 /// was let through. The no to the first comes while the use for the second is under way.
