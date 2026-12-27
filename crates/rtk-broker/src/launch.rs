@@ -545,7 +545,7 @@ async fn sqlite_primary(
     copied: &mut Option<place::Copied>,
 ) -> BrokerResult<SqliteShardRouter> {
     let open = |path: &std::path::Path, name: String| {
-        open_sqlite(config.state_path(path), move |path| match records {
+        open_sqlite(config, config.state_path(path), move |path| match records {
             Some(dir) => SqlitePrimaryStore::open_observed(path, &dir.join(name)),
             None => SqlitePrimaryStore::open(path).map(|db| (db, false)),
         })
@@ -582,7 +582,7 @@ async fn sqlite_journals(
     copied: &mut Option<place::Copied>,
 ) -> BrokerResult<[SqliteJournalStore; 2]> {
     let open = |path: &std::path::Path, name: &'static str| {
-        open_sqlite(config.state_path(path), move |path| match records {
+        open_sqlite(config, config.state_path(path), move |path| match records {
             Some(dir) => SqliteJournalStore::open_observed(path, &dir.join(name)),
             None => SqliteJournalStore::open(path).map(|db| (db, false)),
         })
@@ -598,6 +598,7 @@ async fn sqlite_journals(
 /// transition happens before the backend installs busy_timeout, so simultaneous first starts
 /// otherwise fail with SQLITE_BUSY before the sequencer's transaction fencing can run.
 async fn open_sqlite<T>(
+    config: &BrokerConfig,
     path: std::path::PathBuf,
     open: impl FnOnce(&std::path::Path) -> rtk_store::StoreResult<T>,
 ) -> BrokerResult<T> {
@@ -634,7 +635,13 @@ async fn open_sqlite<T>(
             Err(_) => return Err(BrokerError::Failed("SQLite initialization lock")),
         }
     }
-    let store = open(&path)?;
+    let store = open(&path).map_err(|error| {
+        if config.state.embedded && matches!(error, rtk_store::StoreError::Backend(_)) {
+            place::progress_error(&config.state.dir, &path, error)
+        } else {
+            BrokerError::from(error)
+        }
+    })?;
     drop(lock);
     Ok(store)
 }

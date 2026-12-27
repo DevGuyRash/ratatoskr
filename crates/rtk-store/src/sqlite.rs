@@ -93,13 +93,13 @@ impl Database {
         record: &Path,
     ) -> StoreResult<(Self, bool)> {
         let connection = Connection::open(path).map_err(error)?;
-        let progress = Progress::load(record).map_err(|error| {
-            StoreError::Backend(format!("progress record {}: {error}", record.display()))
-        })?;
+        let progress = Progress::load(record).map_err(|error| record_error(record, error))?;
         let current = version(&connection)?;
         let older = current < progress.seen;
         if current > progress.seen {
-            progress.publish(current)?;
+            progress
+                .publish(current)
+                .map_err(|error| record_error(record, error))?;
         }
         let database = Self::from_connection(Some(path), connection, migrate, Some(progress))?;
         Ok((database, older))
@@ -443,6 +443,13 @@ struct Progress {
     seen: i64,
 }
 
+fn record_error(path: &Path, error: StoreError) -> StoreError {
+    StoreError::Backend(format!(
+        "progress record {}: {error}. Check ownership, free space and quota, or repair the damaged record before retrying.",
+        path.display()
+    ))
+}
+
 impl Progress {
     fn load(path: &Path) -> StoreResult<Self> {
         let file = match rtk_crypto::private_fs::open(path) {
@@ -509,10 +516,14 @@ pub fn inherit_progress(source: &Path, destination: &Path) -> StoreResult<()> {
                 rtk_crypto::private_fs::create(scratch.path().join(file)).map_err(io_error)?;
             std::io::copy(&mut input, &mut output).map_err(io_error)?;
         }
-        let prior = Progress::load(&scratch.path().join(name))?;
-        let current = Progress::load(&destination.join(name))?;
+        let prior = Progress::load(&scratch.path().join(name))
+            .map_err(|error| record_error(&source.join(name), error))?;
+        let target = destination.join(name);
+        let current = Progress::load(&target).map_err(|error| record_error(&target, error))?;
         if prior.seen > current.seen {
-            current.publish(prior.seen)?;
+            current
+                .publish(prior.seen)
+                .map_err(|error| record_error(&target, error))?;
         }
     }
     Ok(())

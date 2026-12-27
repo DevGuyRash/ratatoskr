@@ -675,6 +675,79 @@ async fn part(name: &str, report: &mut Report) {
     }
 }
 
+/// §5.1. Exercise a full parent independently of the service's read-only mount.
+async fn full_parent(env: &common::Env) {
+    let above = Path::new("/run/full-parent");
+    let home = above.join("personal");
+    fs::create_dir(above).unwrap();
+    must(
+        Command::new("/usr/bin/mount")
+            .args(["-t", "tmpfs", "-o", "nr_inodes=2", "tmpfs"])
+            .arg(above),
+    );
+    fs::create_dir(&home).unwrap();
+    must(
+        Command::new("/usr/bin/mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(&home),
+    );
+    assert_eq!(
+        fs::create_dir(above.join("probe")).unwrap_err().kind(),
+        std::io::ErrorKind::StorageFull
+    );
+    let state = home.join("broker");
+    rtk_sdk::local_broker::prepare(&state, env.org.anchor.clone(), rtk_testkit::free_port())
+        .unwrap();
+    let config = rtk_broker::BrokerConfig::load(&state.join("broker.toml")).unwrap();
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    assert_eq!(broker.mode(), rtk_broker::ServingMode::Serving);
+    broker.shutdown().await;
+    // A direct restore command must reject a copied configuration before it
+    // touches the original, including when launched without SDK preparation.
+    let stale = home.join("copy/broker/broker.toml");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::copy(state.join("broker.toml"), &stale).unwrap();
+    let (status, _, why) = run(Command::new("/usr/bin/timeout")
+        .arg("20")
+        .arg(program("rtkd"))
+        .args(["broker", "--restored", "--config"])
+        .arg(&stale));
+    assert!(
+        !status.success() && why.contains("[state] dir") && why.contains(&*stale.to_string_lossy()),
+        "{why}"
+    );
+    let counters = fs::read_dir(&home)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".ratatoskr-progress-")
+        })
+        .unwrap()
+        .path();
+    assert!(counters.join("primary").is_file());
+    chown(&counters, Some(OTHER), None).unwrap();
+    let refusal = rtk_broker::launch(&config, false)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        refusal.contains(&*counters.to_string_lossy())
+            && refusal.contains("private access")
+            && refusal.contains("--restored"),
+        "{refusal}"
+    );
+    chown(&counters, Some(0), None).unwrap();
+    let original = rtk_broker::launch(&config, false).await.unwrap();
+    assert_eq!(original.mode(), rtk_broker::ServingMode::Serving);
+    original.shutdown().await;
+    for path in [home.as_path(), above] {
+        must(Command::new("/usr/bin/umount").arg(path));
+    }
+}
+
 /// The installation, from nothing to services that earn SC-2.
 async fn base(report: &mut Report, personal: bool) {
     for (name, id) in [("operator", OPERATOR), ("other", OTHER), ("phone", PHONE)] {
@@ -789,6 +862,8 @@ async fn base(report: &mut Report, personal: bool) {
                     .ok_or_else(|| format!("{name}: {up}"))
             });
         }
+        full_parent(&env).await;
+        report.step("a full parent leaves the writable volume usable and incorrect counter ownership is reported before serving");
         report.step("the endpoint and bridge run their own brokers under ProtectSystem=strict, with counters in their writable state directories");
         return;
     }

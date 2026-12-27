@@ -297,6 +297,20 @@ fn advice(directory: &Path) -> String {
     )
 }
 
+pub(crate) fn progress_error(
+    directory: &Path,
+    path: &Path,
+    error: impl std::fmt::Display,
+) -> crate::BrokerError {
+    at(
+        path,
+        format!(
+            "{error}. Check free space and quota. Restore private access for the broker user or repair the counters. If they are lost, set the damaged folder aside before declaring a restore. {}",
+            advice(directory)
+        ),
+    )
+}
+
 fn original_present(
     original: &Path,
     directory: &Path,
@@ -314,10 +328,21 @@ impl Personal {
         let directory = directory.canonicalize().map_err(|e| at(directory, e))?;
         let bytes = serde_json::to_vec(&directory).map_err(|e| at(&directory, e))?;
         for path in [directory.join("progress-owner"), self.records.join("owner")] {
-            crate::witnessing::persist(&path, &bytes).map_err(|e| at(&path, e))?;
+            crate::witnessing::persist(&path, &bytes)
+                .map_err(|e| progress_error(&directory, &path, e))?;
         }
         Ok(())
     }
+}
+
+fn fallback(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ReadOnlyFilesystem
+            | io::ErrorKind::StorageFull
+            | io::ErrorKind::QuotaExceeded
+    )
 }
 
 pub(crate) fn personal(
@@ -336,6 +361,7 @@ pub(crate) fn personal(
         ".ratatoskr-progress-{}",
         data_encoding::HEXLOWER.encode(broker.as_bytes())
     );
+    let failed = |path: &Path, error: io::Error| progress_error(&directory, path, error);
     let advice = advice(&directory);
     let busy = || {
         at(
@@ -385,8 +411,10 @@ pub(crate) fn personal(
     #[cfg(not(target_os = "linux"))]
     let identity = {
         let lock = std::env::temp_dir().join(data_encoding::HEXLOWER.encode(lock_name.as_slice()));
-        create(&lock).map_err(|e| at(&lock, e))?;
-        hold(&lock).map_err(|e| at(&lock, e))?.ok_or_else(busy)?
+        create(&lock).map_err(|e| failed(&lock, e))?;
+        hold(&lock)
+            .map_err(|e| failed(&lock, e))?
+            .ok_or_else(busy)?
     };
     let local = installation.join(&name);
     let parent = installation.parent().unwrap_or(installation);
@@ -395,48 +423,54 @@ pub(crate) fn personal(
         create(path)?;
         hold(path)
     };
-    let (records, held) = if let Some(root) = progress_dir {
+    let (records, held, previous) = if let Some(root) = progress_dir {
         let records = root.join(&name);
         if !records.is_absolute() {
             return Err(at(&records, "progress_dir must be absolute"));
         }
-        let held = acquire(&records).map_err(|e| at(&records, e))?;
-        (records, held)
+        let held = acquire(&records).map_err(|e| failed(&records, e))?;
+        (records, held, None)
     } else {
-        let local_records = || {
-            acquire(&local)
-                .map(|held| (local.clone(), held))
-                .map_err(|e| at(&local, e))
-        };
-        if local.try_exists().map_err(|e| at(&local, e))? {
-            local_records()?
-        } else {
-            match acquire(&sibling) {
-                Ok(held) => (sibling.clone(), held),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-                    ) =>
-                {
-                    local_records()?
-                }
-                Err(e) => return Err(at(&sibling, e)),
+        // An existing lock file can open even on a full filesystem. Check
+        // that we can also create and write the next owner file here.
+        let outside = acquire(&sibling).and_then(|held| {
+            if held.is_some() {
+                let mut probe = tempfile::tempfile_in(&sibling)?;
+                probe.write_all(directory.as_os_str().as_encoded_bytes())?;
+                probe.sync_all()?;
             }
+            Ok(held)
+        });
+        match outside {
+            Ok(held) => (sibling.clone(), held, Some(&local)),
+            Err(e) if fallback(e.kind()) => {
+                let held = acquire(&local).map_err(|e| failed(&local, e))?;
+                (local.clone(), held, Some(&sibling))
+            }
+            Err(e) => return Err(failed(&sibling, e)),
         }
     };
     let held = held.ok_or_else(busy)?;
     // The shared owner survives an in-place rollback. The local one accompanies a copy
     // even if the copy is tried under an entirely different parent.
+    let previous = match previous {
+        Some(path) if path != &records && path.try_exists().map_err(|e| failed(path, e))? => {
+            Some(path)
+        }
+        _ => None,
+    };
+    if let Some(path) = previous {
+        create(path).map_err(|e| failed(path, e))?;
+    }
     let owner = records.join("owner");
     let origin = directory.join("progress-owner");
     let read = |path: &Path| -> crate::BrokerResult<Option<PathBuf>> {
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map(Some)
-                .map_err(|e| at(path, e)),
+                .map_err(|e| progress_error(&directory, path, e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(at(path, e)),
+            Err(e) => Err(failed(path, e)),
         }
     };
     if !restored && let Some(original) = read(&owner)?.or(read(&origin)?) {
@@ -460,9 +494,9 @@ pub(crate) fn personal(
             }
         }
     }
-    if records == local && records != sibling && sibling.is_dir() {
-        create(&sibling).map_err(|e| at(&sibling, e))?;
-        rtk_store::inherit_progress(&sibling, &records).map_err(|e| at(&sibling, e))?;
+    if let Some(path) = previous {
+        rtk_store::inherit_progress(path, &records)
+            .map_err(|e| progress_error(&directory, path, e))?;
     }
     if (origin.exists() || directory.join("generation").exists())
         && !records.join("primary").exists()
