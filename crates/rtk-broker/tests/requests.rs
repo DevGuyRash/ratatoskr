@@ -2976,47 +2976,64 @@ async fn exports(env: Env) {
         EvidenceEvent, OutcomeRecord, OutcomeStatus, Signed,
     };
     use rtk_retention::audit::{AuditKind, AuditSubject};
-    let broker = env.start(Start::default()).await;
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
     let id = env.org.identity();
     let mut client = Client::connect(broker.addr, &env.ca, &id).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let (space, _) = space_with(&mut owner, &mut [&mut client]).await;
-    owner.close().await;
     let mut expected = 0;
-    for (path, status, state, exported) in [
+    for (class, path, status, state, exported) in [
         (
+            EffectClass::E3,
             DisclosurePath::Webhook,
             OutcomeStatus::FailedDefinite,
             DisclosureState::Rejected,
             false,
         ),
         (
+            EffectClass::E3,
             DisclosurePath::Webhook,
             OutcomeStatus::Unknown,
             DisclosureState::Possible,
             false,
         ),
         (
+            EffectClass::E3,
             DisclosurePath::Projection,
             OutcomeStatus::Done,
             DisclosureState::Acknowledged,
             false,
         ),
         (
+            EffectClass::E3,
             DisclosurePath::Webhook,
             OutcomeStatus::Done,
             DisclosureState::Acknowledged,
             true,
         ),
         (
+            EffectClass::E3,
             DisclosurePath::Bridge("mirror".into()),
             OutcomeStatus::Done,
             DisclosureState::Acknowledged,
             true,
         ),
+        (
+            EffectClass::E2,
+            DisclosurePath::Webhook,
+            OutcomeStatus::Done,
+            DisclosureState::Acknowledged,
+            true,
+        ),
     ] {
-        let request = request_and_claim(&mut client, space, EffectClass::E3).await;
-        let mut append = attempt(&id, space, request, Generation(1), EffectClass::E3);
+        let request = request_and_claim(&mut client, space, class).await;
+        let mut append = attempt(&id, space, request, Generation(1), class);
         let EvidenceEvent::Attempt(a) = &append.event else {
             unreachable!()
         };
@@ -3059,12 +3076,23 @@ async fn exports(env: Env) {
                 .count()
         };
         assert_eq!(count(broker.audited(space).await), expected);
+        let (signer, generation) = if class == EffectClass::E2 {
+            clock.advance(DurationMs::from_millis(
+                Limits::default().claim_lease_ms + 1,
+            ));
+            let claim = Spec::claim(request, StateChange::Claim, Generation(2));
+            open_or_refusal::<SendAccepted>(&send(&mut owner, space, &claim, b"lookup").await)
+                .unwrap();
+            (&mut owner, Generation(2))
+        } else {
+            (&mut client, Generation(1))
+        };
         let outcome = OutcomeRecord {
             attempt_id: record.attempt_id,
             effect_id: record.effect_id,
             request_id: request,
-            claim_generation: Generation(1),
-            executor: id.device,
+            claim_generation: generation,
+            executor: signer.id.device,
             time: now(),
             status,
             details_seq: Some(Seq(1)),
@@ -3072,16 +3100,31 @@ async fn exports(env: Env) {
         };
         let result = AttemptAppend {
             space,
-            event: EvidenceEvent::Outcome(Signed::sign(outcome, &id.key).unwrap()),
+            event: EvidenceEvent::Outcome(Signed::sign(outcome, &signer.id.key).unwrap()),
         };
         for _ in 0..2 {
-            open_or_refusal::<AttemptAck>(&client.call(&result).await).unwrap();
+            open_or_refusal::<AttemptAck>(&signer.call(&result).await).unwrap();
         }
         expected += usize::from(exported);
         assert_eq!(count(broker.audited(space).await), expected);
     }
+    owner.close().await;
     client.close().await;
     broker.stop().await;
+    let restarted = env
+        .start(Start {
+            clock: Some(clock),
+            ..Start::default()
+        })
+        .await;
+    let audit = restarted.audited(space).await;
+    let exports: Vec<_> = audit
+        .iter()
+        .filter(|e| e.kind == AuditKind::Declassified)
+        .collect();
+    assert_eq!(exports.len(), expected);
+    assert!(exports.iter().all(|e| e.actor == Some(id.device)));
+    restarted.stop().await;
 }
 
 /// §10.2 and §20.1. The same authorized caller can resolve an ordinary unknown,

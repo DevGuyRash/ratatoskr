@@ -1983,16 +1983,10 @@ async fn record_success<T: ApplyTxn>(
     event: &EvidenceEvent,
     submitted: bool,
 ) -> Result<(), StoreError> {
-    let (attempt, request, effect, time, executor) = match event {
+    let (attempt, request, effect, time, outcome) = match event {
         EvidenceEvent::Outcome(o) if o.statement.status == rtk_proto::OutcomeStatus::Done => {
             let r = &o.statement;
-            (
-                r.attempt_id,
-                r.request_id,
-                r.effect_id,
-                r.time,
-                Some((r.executor, r.claim_generation)),
-            )
+            (r.attempt_id, r.request_id, r.effect_id, r.time, Some(r))
         }
         EvidenceEvent::Reconciliation(o)
             if o.statement.resolution == rtk_proto::Resolution::ConfirmedDone =>
@@ -2006,24 +2000,27 @@ async fn record_success<T: ApplyTxn>(
         return Ok(());
     };
     let original: AttemptSummary = rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
-    if original.request != request || original.effect_id != effect {
+    if original.request != request
+        || original.effect_id != effect
+        || outcome.is_some_and(|record| {
+            !record.matches_holder(
+                original.executor,
+                original.claim_generation,
+                original.effect_class,
+            )
+        })
+    {
         return Ok(());
     }
     // §19 step 4. Only a newly submitted positive E2 outcome, fenced by
     // the store against the current holder, resolves a restore mark. Mere
     // replay of old outcomes during journal repair never does.
-    if submitted
-        && original.effect_class == rtk_types::EffectClass::E2
-        && executor.is_some_and(|(device, generation)| {
-            generation > original.claim_generation
-                || (generation == original.claim_generation && device == original.executor)
-        })
-    {
+    if submitted && original.effect_class == rtk_types::EffectClass::E2 && outcome.is_some() {
         tx.delete(evidence_gap_id(request)).await?;
     }
-    if original.external_delivery
-        && executor.is_none_or(|owner| owner == (original.executor, original.claim_generation))
-    {
+    // A later holder can confirm delivery. Attribute it to the original
+    // executor, with the same attempt ID as the audit deduplication key.
+    if original.external_delivery {
         rtk_store::audit::Observation {
             action: rtk_store::audit::Action::ExternalDelivery(attempt),
             actor: original.executor,

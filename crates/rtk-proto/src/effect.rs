@@ -158,11 +158,25 @@ impl OutcomeRecord {
         self.attempt_id == attempt.attempt_id
             && self.effect_id == attempt.effect_id
             && self.request_id == attempt.request_id
-            && ((self.claim_generation == attempt.claim_generation
-                && self.executor == attempt.executor)
-                || (self.claim_generation > attempt.claim_generation
-                    && attempt.effect_class == EffectClass::E2
-                    && self.status == OutcomeStatus::Done))
+            && self.matches_holder(
+                attempt.executor,
+                attempt.claim_generation,
+                attempt.effect_class,
+            )
+    }
+
+    /// Check the claim fields retained in a broker's attempt summary.
+    /// The caller must also match the attempt, request and effect IDs.
+    pub fn matches_holder(
+        &self,
+        executor: DeviceId,
+        generation: Generation,
+        class: EffectClass,
+    ) -> bool {
+        (self.claim_generation == generation && self.executor == executor)
+            || (self.claim_generation > generation
+                && class == EffectClass::E2
+                && self.status == OutcomeStatus::Done)
     }
 
     /// Check the record's own invariants (§10.3, §7.10; Spec 09 §3.9): every explicitly recorded
