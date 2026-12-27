@@ -410,16 +410,16 @@ struct AdmissionsEnded {
 }
 
 /// A guest can still have an ordinary invitation or an approval for another device.
-/// A caller may already have closed one, or know of an approval on another device.
+/// An empty local search is conclusive only if the caller found nothing and no other device can act.
 fn end_person(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     person: PrincipalId,
-    known_open: bool,
+    allow_empty_guest: bool,
 ) -> Result<()> {
     let invited = crate::link_join::withdraw_invitations(ctx, space, person)?;
     let open = end(ctx, space, Which::Person(person))?;
-    if !known_open
+    if !allow_empty_guest
         && !invited
         && !open
         && space::find(ctx.tx, space)?.is_some_and(|record| record.policy.is_guest(person))
@@ -439,11 +439,11 @@ pub(crate) fn end_elsewhere(
     known_open: bool,
 ) -> Result<()> {
     let (me, record) = (ctx.principal()?, space::load(ctx.tx, space)?);
-    end_person(ctx, space, person, known_open)?;
     let everybodys = record.policy.holds_at(me, "space:admin", ctx.now);
     let heeded = space::roster(ctx, space)?
         .iter()
         .any(|member| member.device != ctx.inner.device && (everybodys || member.principal == me));
+    end_person(ctx, space, person, known_open || heeded)?;
     if !heeded {
         return Err(Outcome::NotFound.into());
     }

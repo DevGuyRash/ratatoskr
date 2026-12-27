@@ -78,7 +78,7 @@ A withdrawal or a removal by another member counts when the space sequenced it, 
 
 Even when no other device would heed a withdrawal, withdrawing an ordinary invitation also ends this device’s open invitations by link to that person in the same space. Each device whose link invitation was withdrawn is barred from using that link again.
 
-An accepted Add stands. A local attempt to take back that admission returns `cas-conflict`. An ordinary invitation to the same guest, even one made before the guest joined, can still be withdrawn. An administrator can also decline an approved request from another device of that guest. The guest stays in.
+An accepted Add stands. A local attempt to take back that admission returns `cas-conflict`. An ordinary invitation to the same guest, even one made before the guest joined, can still be withdrawn. If another device of the inviter or, for an administrator, any other member device can act, `withdraw_invitation` returns `OnItsWay` even when this device found nothing open. An administrator can also decline an approved request from another device of that guest. The guest stays in.
 
 Restoring an older copy of the creator’s data can discard a pending invitation or a local decision. If the copy predates acceptance of the Add, `decide_redemption(false)` can report success even though the guest is already in. Only removal takes the guest out.
 

@@ -2837,7 +2837,7 @@ async fn retry_after_add(seed: u64, creator_first: bool) {
 async fn ordinary_invitation_to_a_guest_can_be_withdrawn() {
     let _turn = turn().await;
     let world = world().await;
-    let (space, thread, _bob, bob_client) = open_room(&world).await;
+    let (space, thread, bob, bob_client) = open_room(&world).await;
     let (carol, client) = stranger(&world, 472).await;
     let alice = &world.alice.endpoint;
     let (link, url) = create(&world, request(&world, space, &[thread], false)).await;
@@ -2858,7 +2858,14 @@ async fn ordinary_invitation_to_a_guest_can_be_withdrawn() {
     let left = alice.sent_introductions().await.unwrap();
     assert!(!left.iter().any(|sent| sent.recipient == carol.principal));
     let again = alice.withdraw_invitation(space, carol.principal).await;
-    assert_eq!(refused(again), Outcome::CasConflict);
+    assert_eq!(again.unwrap(), rtk_sdk::Withdrawn::OnItsWay);
+    // Without admin rights or another device, Bob can speak only for this device.
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.link_guests(space, link).await.unwrap() == [carol.principal]
+    })
+    .await;
+    let nothing = bob.endpoint.withdraw_invitation(space, carol.principal).await;
+    assert_eq!(refused(nothing), Outcome::CasConflict);
     assert_eq!(
         alice.link_guests(space, link).await.unwrap(),
         vec![carol.principal]
