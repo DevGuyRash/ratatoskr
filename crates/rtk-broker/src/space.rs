@@ -3645,7 +3645,8 @@ where
                 Some(bytes) => decode(&bytes)?,
                 None => ClaimRecord::default(),
             };
-        if (record.closed_at.is_some() || record.cancellation.is_some()) && change.lease().is_some()
+        if (record.closed_at.is_some() && change.lease().is_some())
+            || (record.cancellation.is_some() && change.is_claim())
         {
             return Err(BrokerError::refused(Outcome::Fenced));
         }

@@ -176,7 +176,7 @@ impl RequestParties {
         generation: Generation,
         at: Timestamp,
     ) -> bool {
-        if self.stopping && change.lease().is_some() {
+        if (self.closed && change.lease().is_some()) || (self.stopping && change.is_claim()) {
             return false;
         }
         let running = self.claim.filter(|claim| at < claim.until);
