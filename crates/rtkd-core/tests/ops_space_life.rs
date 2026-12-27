@@ -1942,3 +1942,70 @@ async fn a_member_that_was_away_learns_an_appointed_resolution() {
 async fn a_member_that_was_away_learns_a_child_was_cancelled() {
     a_member_that_was_away_learns_the_closure(Closure::Child).await;
 }
+
+/// §14.4. Retiring the parent's shared closure evidence at admission
+/// cannot release an executor from a cancellation of its ancestor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_parent_still_stops_its_claimed_child() {
+    use rtk_types::HasOutcome;
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let space = life.space();
+    let parent = life.ask(232, None).await;
+    let child = life.ask_under(233, None, Some(parent)).await;
+    let worker = life.f.members[1].endpoint();
+    until(async || {
+        worker
+            .request_snapshot(space, child)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let claim = worker
+        .claim(space, life.thread().await, child, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    life.accepted(1, claim).await;
+    let executing = worker
+        .request_snapshot(space, child)
+        .await
+        .unwrap()
+        .unwrap()
+        .message;
+    life.answer(parent, b"done").await;
+    let owner = life.f.members[0].endpoint();
+    for resolve in [false, true] {
+        let id = owner
+            .dispute_request(space, parent, "reviewed".into(), resolve)
+            .await
+            .unwrap();
+        life.accepted(0, id).await;
+    }
+    life.admit_newcomer().await;
+    worker
+        .authorize_tool(executing, "send".into(), Vec::new())
+        .await
+        .unwrap();
+    let id = owner
+        .safety_control(
+            space,
+            rtk_delivery::SafetyCommand::Cancel {
+                request: parent,
+                cleanup: vec![],
+                reason: "stop remaining work".into(),
+            },
+        )
+        .await
+        .unwrap();
+    life.accepted(0, id).await;
+    let refused = worker
+        .authorize_tool(executing, "send".into(), Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert!(worker.cancellation(space, child).await.unwrap().is_some());
+    let next = life.send(0, life.message("after the cut", None)).await;
+    until(async || life.read(2, next).await.is_ok()).await;
+    life.close().await;
+}
