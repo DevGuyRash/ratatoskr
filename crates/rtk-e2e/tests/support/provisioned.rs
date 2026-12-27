@@ -420,6 +420,12 @@ async fn deployment_with_faults(
         let runtime = EndpointRuntime::open(state.path()).await.unwrap();
         runtime.start_remote_broker(&remote.endpoint).await.unwrap();
         let endpoint = runtime.endpoint();
+        // The creator in direct_pair previews email notices from both routes.
+        if !introduced && matches!(who, EnrollAs::Person) && index == 0 {
+            let mut policy = endpoint.agent_policy().await.unwrap().unwrap_or_default();
+            policy.approved_destinations.insert("email".into());
+            endpoint.set_agent_policy(policy).await.unwrap();
+        }
         if known.is_empty() && *separated {
             let posture = declared(&identities[index], &root, now);
             endpoint.record_posture(posture).await.unwrap();

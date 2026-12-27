@@ -164,6 +164,25 @@ async fn direct(
     .expect("direct introduction after publication and acceptance")
 }
 
+async fn wait_for_audit(state: &std::path::Path, space: rtk_types::SpaceId) {
+    // Wait for the signed collector, then lose the process and its signing key.
+    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap();
+    until("signed audit prefix", async || {
+        let db = rusqlite::Connection::open_with_flags(
+            state.join("audit.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_records WHERE scope=?1)",
+            [&scope],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    })
+    .await;
+}
+
 async fn journey(env: Env) {
     let (mut people, mut old, remote) = provisioned::direct_pair(&env).await;
     let mut b = people.pop().unwrap();
@@ -218,22 +237,7 @@ async fn journey(env: Env) {
     done(&b, &["send", "--space", space, "--text", "agreed"]).await;
     receives(&a, "agreed").await;
     notify_preview(&a, owner.solo.space, space.parse().unwrap(), false).await;
-    // Wait for the signed collector, then lose the process and its signing key.
-    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space.parse().unwrap())).unwrap();
-    until("signed audit prefix", async || {
-        let db = rusqlite::Connection::open_with_flags(
-            state.join("audit.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM audit_records WHERE scope=?1)",
-            [&scope],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap()
-    })
-    .await;
+    wait_for_audit(&state, space.parse().unwrap()).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
@@ -618,6 +622,7 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
     for member in [&b, &c, &d] {
         receives(member, "before loss").await;
     }
+    wait_for_audit(&state, group).await;
     drop(c.process.take());
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
