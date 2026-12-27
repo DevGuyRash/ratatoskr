@@ -600,6 +600,7 @@ fn spent(
         rtk_crypto::KeyClass::RecoverySigner,
     );
     let rotation = rtk_identity::RecoveryKeyRotation {
+        backup_key: None,
         principal: device.principal,
         new_key: next.verifying_key(),
         rotated_at: now(),
@@ -1472,6 +1473,7 @@ async fn recovery_codes(env: Env) {
     let fresh = || env.org.device_of(other.principal);
     let (code, next) = (recovery_code(), recovery_code());
     let rotation = rtk_identity::RecoveryKeyRotation {
+        backup_key: None,
         principal: other.principal,
         new_key: next.verifying_key(),
         rotated_at: now(),
@@ -1540,6 +1542,7 @@ async fn recovery_settled(env: Env) {
         removed_at: now(),
     };
     let rotation = RecoveryKeyRotation {
+        backup_key: None,
         principal,
         new_key: settled.verifying_key(),
         rotated_at: now(),

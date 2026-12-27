@@ -396,6 +396,7 @@ async fn a_code_hands_over_to_the_next_one() {
     let (next, last) = (fresh(8), fresh(9));
     let rotation = |to: &RecoveryCode, by: &RecoveryCode, rotated_at| {
         let rotation = RecoveryKeyRotation {
+            backup_key: None,
             principal,
             new_key: to.verifying_key(),
             rotated_at,
@@ -457,6 +458,7 @@ async fn the_first_of_two_changes_of_a_code_counts_on_every_device() {
         assert_eq!(asked.signer, code.verifying_key());
         let next = RecoveryCode::generate(&mut SeededRng::from_u64(20 + index as u64));
         let rotation = RecoveryKeyRotation {
+            backup_key: None,
             principal,
             new_key: next.verifying_key(),
             rotated_at: asked.not_before,
@@ -910,6 +912,7 @@ async fn whoever_reads_the_journal_knows_the_same_whatever_they_heard_before() {
             Some(recovery(&code).await)
         };
         let rotation = RecoveryKeyRotation {
+            backup_key: None,
             principal,
             new_key: next.verifying_key(),
             rotated_at: now().await,
@@ -987,6 +990,7 @@ async fn a_removal_heard_of_before_its_settlement_does_not_keep_the_old_code() {
         removed_at: now().await,
     };
     let rotation = RecoveryKeyRotation {
+        backup_key: None,
         principal,
         new_key: next.verifying_key(),
         rotated_at: now().await,
@@ -1073,6 +1077,7 @@ async fn a_recovery_read_late_brings_no_removed_device_back() {
     let certificate = new.recovered(principal, &code, now().await);
     let recovery = new.announcement(&certificate, &code);
     let rotation = RecoveryKeyRotation {
+        backup_key: None,
         principal,
         new_key: other_code(9_763).verifying_key(),
         rotated_at: now().await,
@@ -1427,7 +1432,10 @@ async fn a_first_code_that_somebody_else_made_is_shown_to_the_person() {
     let handoff = alice.endpoint.prepare_recovery_handoff().await;
     assert_eq!(handoff.unwrap(), None);
     let next = other_code(9_594).verifying_key();
-    let replaced = alice.endpoint.replace_unreleased_code(&met.a, next).await;
+    let replaced = alice
+        .endpoint
+        .replace_unreleased_code(&met.a, next, None)
+        .await;
     assert!(!replaced.unwrap());
     let alerts = alice.endpoint.transparency_status().await.unwrap().alerts;
     let accept = rtk_sdk::identity_ops::IdentityDecision::AcceptAlerts { alerts };
@@ -1664,6 +1672,7 @@ async fn a_member_who_was_away_takes_every_change_in_the_order_of_the_journal() 
         let (key, _) = met.first_device();
         let second = other_code(seed + 4);
         let rotation = RecoveryKeyRotation {
+            backup_key: None,
             principal,
             new_key: second.verifying_key(),
             rotated_at: met.pki.now(),

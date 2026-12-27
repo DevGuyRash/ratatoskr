@@ -8,14 +8,12 @@
 #![cfg(target_os = "linux")]
 #[path = "support/moved_clock.rs"]
 mod moved_clock;
-#[path = "support/recovery_client.rs"]
-mod recovery_client;
 #[path = "support/second_device.rs"]
 mod second_device;
 
 use moved_clock::MovedClock;
 use nix::sys::signal::Signal;
-use recovery_client::Client;
+use second_device::recovery_client::Client;
 use rtk_api::dto::Rce;
 use rtk_labels::inventory::CryptographicMembershipInventory;
 use second_device::SecondDevice;
@@ -908,7 +906,9 @@ fn a_person_changes_their_code_while_they_have_it_and_their_devices() {
     person.home.stop();
     person.home.start();
     let args = json!({"declaration": rtk_custodian::keys::BACKUP_DECLARATION}).to_string();
-    let made = person.home.done(None, &["secret", "backup", "--args", &args]);
+    let made = person
+        .home
+        .done(None, &["secret", "backup", "--args", &args]);
     let sealed: rtk_api::dto::Rce<rtk_proto::CustodyBackup> =
         serde_json::from_value(made["backup"].clone()).unwrap();
     let backup = sealed.decode().unwrap();

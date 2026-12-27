@@ -96,6 +96,9 @@ pub struct RecoveryKeyRotation {
     pub principal: PrincipalId,
     /// New recovery public key.
     pub new_key: VerifyingKey,
+    /// What the new signer says opens backups, once the person has the code (§7.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_key: Option<Box<Signed<crate::BackupKeyBinding>>>,
     /// Sequenced rotation time.
     pub rotated_at: Timestamp,
 }
@@ -833,6 +836,12 @@ impl DeviceSet {
         signer: &VerifyingKey,
     ) -> Result<(), IdentityError> {
         let rotation = &signed.statement;
+        if let Some(binding) = &rotation.backup_key
+            && (binding.statement.principal != self.principal
+                || binding.verify(&rotation.new_key).is_err())
+        {
+            return Err(IdentityError::SignatureInvalid);
+        }
         if rotation.principal != self.principal {
             return Err(IdentityError::NotAdmitted);
         }

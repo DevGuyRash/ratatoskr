@@ -175,6 +175,19 @@ enum RecoveryStep {
         #[arg(long)]
         principal: rtk_types::PrincipalId,
     },
+    /// As administrator, give one backup and its private key directly to the empty
+    /// installed custodian. It restarts to adopt them. Keep the key away from agents.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    RestoreCustody {
+        #[arg(long)]
+        service: String,
+        /// The output of rtk --json secret backup.
+        #[arg(long)]
+        backup: PathBuf,
+        /// The administrator-only file from recovery open-backup.
+        #[arg(long)]
+        key_file: PathBuf,
+    },
     /// Type the code to unwrap the key of one backup, which `rtk backup restore --key-file` or
     /// `rtk secret restore --key-file` takes. It is the code that was in force when the backup was
     /// made, and it may have been replaced since.
@@ -1006,6 +1019,19 @@ fn execute(cli: Cli) -> Result<()> {
                 }
                 RecoveryStep::BackupKey { principal } => {
                     rtkd_core::recovery::backup_key(principal).await
+                }
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                RecoveryStep::RestoreCustody {
+                    service,
+                    backup,
+                    key_file,
+                } => {
+                    rtkd_core::recovery::restore_custody(
+                        Service::parse(&service)?,
+                        &backup,
+                        &key_file,
+                    )
+                    .await
                 }
                 RecoveryStep::OpenBackup { backup, key_file } => {
                     rtkd_core::recovery::open_backup(&backup, &key_file).await

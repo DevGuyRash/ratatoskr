@@ -17,7 +17,11 @@ use rtk_secrets::custody::Conformance;
 use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod administration;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod service;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) use administration::{pin_recovery, restore_installed};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use service::{ServicePeer, run_service};
 #[cfg(feature = "remote-custodian")]
@@ -171,7 +175,7 @@ pub(crate) struct Restores {
     staged: Arc<tokio::sync::Mutex<Option<(rtk_types::RequestId, rtk_proto::CustodyBackup)>>>,
     directory: PathBuf,
     keys: Arc<FileKeyStore>,
-    /// The keys of an installed custodian are not replaced by a restore.
+    /// Only a user install accepts a restore through the operator’s ingest socket.
     replaceable: bool,
     restart: CancellationToken,
 }
@@ -212,13 +216,23 @@ impl Restores {
         else {
             return IngestAnswer::Refused(Outcome::NotFound);
         };
-        let Ok(seed) = <[u8; 32]>::try_from(seed.as_slice()) else {
+        self.adopt(custodian, backup, seed).await
+    }
+
+    /// Called directly by the installed administrator channel, never staged for an agent.
+    async fn adopt(
+        &self,
+        custodian: &Custodian,
+        backup: rtk_proto::CustodyBackup,
+        seed: Zeroizing<Vec<u8>>,
+    ) -> rtk_custodian::protocol::IngestAnswer {
+        use rtk_custodian::protocol::IngestAnswer;
+        let Ok(seed) = <&[u8; 32]>::try_from(seed.as_slice()) else {
             return IngestAnswer::Refused(Outcome::Malformed);
         };
-        let seed = Zeroizing::new(seed);
         let restored = match rtk_custodian::backup::RestoredCustody::open(
             &backup,
-            &seed,
+            seed,
             self.keys.as_ref(),
             &mut rand_core::OsRng,
         ) {
@@ -235,7 +249,7 @@ impl Restores {
             file.as_file().sync_all()?;
             file.persist(self.directory.join(RESTORE_FILE))
                 .map_err(|error| Error::Io(error.error))?;
-            std::fs::File::open(&self.directory)?.sync_all()?;
+            rtk_crypto::private_fs::sync_directory(&self.directory)?;
             Ok(())
         })();
         if let Err(error) = written {
@@ -664,6 +678,7 @@ enum Command {
     /// An opt-in custody backup for the holder of this recovery key (§7.9, §7.11 "Backups").
     Backup {
         recovery: rtk_crypto::X25519Public,
+        rotations: Vec<rtk_proto::Signed<rtk_identity::RecoveryKeyRotation>>,
         declaration: String,
         /// The secrets that may go in, as the daemon found them to stand.
         standing: std::collections::BTreeSet<(SecretHandleId, rtk_types::Generation)>,
@@ -1101,18 +1116,23 @@ impl CustodianPeer {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Self::Service(_) = self {
             return Err(Error::refused(
-                Outcome::CapabilityAbsent,
-                "an installed custodian takes on no backup: restore it where you run rtkd yourself",
+                Outcome::SeparationRequired,
+                crate::service::administrator!(
+                    " restores an empty installed custodian: ",
+                    "recovery restore-custody --service SERVICE --backup FILE --key-file KEY",
+                    ". Keep the key from `rtkd recovery open-backup` private to the administrator, away from agents"
+                ),
             ));
         }
         Ok(())
     }
     /// The custodian's opt-in backup of its keys and held secrets, sealed for the holder of
     /// `recovery`, with the secrets in it and their spaces (§7.9, §7.11 "Backups"). An installed
-    /// custodian seals one only to the key root gave it.
+    /// custodian checks the signer from device admission and each handover since.
     pub async fn backup(
         &self,
         recovery: rtk_crypto::X25519Public,
+        rotations: Vec<rtk_proto::Signed<rtk_identity::RecoveryKeyRotation>>,
         declaration: String,
         standing: std::collections::BTreeSet<(SecretHandleId, rtk_types::Generation)>,
     ) -> Result<(
@@ -1123,6 +1143,7 @@ impl CustodianPeer {
             &self
                 .command(encode(&Command::Backup {
                     recovery,
+                    rotations,
                     declaration,
                     standing,
                 })?)
@@ -1133,11 +1154,7 @@ impl CustodianPeer {
             Answer::Refused(Outcome::CapabilityAbsent) if matches!(self, Self::Service(_)) => {
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
-                    crate::service::administrator!(
-                        " has not given the installed custodian the key of your recovery code in force: keep what `rtkd recovery backup-key` prints in a file and run ",
-                        "install --system --backup-key SERVICE=FILE",
-                        ""
-                    ),
+                    "the installed custodian cannot verify this recovery code. Finish device admission with the original answer and comparison code, then check the identity journal and retry",
                 ))
             }
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custody backup")),
@@ -1740,7 +1757,7 @@ struct Calls {
     /// for that may be an agent of the operator's account, which SC-2 is against (§17.5). For the
     /// same reason it seals a backup only to the key that root gave it (§7.9).
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    installed: Option<service::Administered>,
+    installed: Option<administration::Administered>,
     cancellation: CancellationToken,
     sessions: TaskTracker,
     failed: mpsc::UnboundedSender<Error>,
@@ -1893,11 +1910,14 @@ impl Calls {
                 Err(error) => Answer::Refused(error.outcome),
             },
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Ok(Command::Backup { recovery, .. })
-                if self
-                    .installed
-                    .as_ref()
-                    .is_some_and(|installed| !installed.seals_to(recovery)) =>
+            Ok(Command::Backup {
+                recovery,
+                ref rotations,
+                ..
+            }) if self
+                .installed
+                .as_ref()
+                .is_some_and(|installed| !installed.seals_to(recovery, rotations)) =>
             {
                 Answer::Refused(Outcome::CapabilityAbsent)
             }
@@ -1905,6 +1925,7 @@ impl Calls {
                 recovery,
                 declaration,
                 standing,
+                ..
             }) => match self
                 .custodian
                 .backup_custody(recovery, &declaration, &standing)

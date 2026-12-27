@@ -60,6 +60,7 @@ fn recovery(
         issued_at: f.clock.now(),
     };
     let rotation = rtk_identity::RecoveryKeyRotation {
+        backup_key: None,
         principal,
         new_key: next.verifying_key(),
         rotated_at: f.clock.now(),

@@ -1292,28 +1292,95 @@ async fn custody(world: &World, report: &mut Report) {
 
     // ---- A backup for the person's recovery code ----
     let args = json!({"declaration": rtk_custodian::keys::BACKUP_DECLARATION}).to_string();
-    let make = || result(rtk(OPERATOR, &["--service", "endpoint", "secret", "backup", "--args", &args], b""));
+    let make = || {
+        result(rtk(
+            OPERATOR,
+            &["--service", "endpoint", "secret", "backup", "--args", &args],
+            b"",
+        ))
+    };
     let made = make();
     assert!(made["secrets"].as_array().unwrap().contains(&json!(handle)));
     let backup: rtk_api::dto::Rce<rtk_proto::CustodyBackup> =
         serde_json::from_value(made["backup"].clone()).unwrap();
     let backup = backup.decode().unwrap();
     let seed = rtk_custodian::backup::unwrap_key(&backup, &persons_code().backup_key()).unwrap();
+    // A replacement's signed handover reaches the custodian too, with no installer step.
+    let request = result(rtk(
+        OPERATOR,
+        &["--service", "endpoint", "enroll", "--change-code"],
+        b"",
+    ));
+    let mut client = second_device::recovery_client::Client::start(
+        phone(Service::Endpoint).command(rtkd, &["recovery", "change"]),
+    );
+    client.say(request["handover"].as_str().unwrap());
+    client.next();
+    let (sheet, proof) = client.spend(&fs::read_to_string("/root/endpoint.code").unwrap());
+    result(rtk(
+        OPERATOR,
+        &[
+            "--service",
+            "endpoint",
+            "enroll",
+            "--changed-code",
+            proof["handover"].as_str().unwrap(),
+        ],
+        b"",
+    ));
+    let opens_with_new_code = |made: &Value| {
+        let sealed: rtk_api::dto::Rce<rtk_proto::CustodyBackup> =
+            serde_json::from_value(made["backup"].clone()).unwrap();
+        let sealed = sealed.decode().unwrap();
+        let bytes = rtkd_core::recovery::typed(sheet["code"].as_str().unwrap()).unwrap();
+        let code = rtk_identity::RecoveryCode::from_bytes(bytes.as_ref()).unwrap();
+        rtk_custodian::backup::unwrap_key(&sealed, &code.backup_key()).unwrap();
+        assert!(rtk_custodian::backup::unwrap_key(&sealed, &persons_code().backup_key()).is_err());
+    };
+    opens_with_new_code(&make());
     let file = "/tmp/custody-backup";
     fs::write(file, made["backup"].as_str().unwrap()).unwrap();
     let key = "/root/one-backup";
-    let restore = |user| run(as_user(user, "/opt/ratatoskr/rtkd").args([
-        "recovery", "restore-custody", "--service", "endpoint", "--backup", file, "--key-file", key,
-    ]));
+    let restore = |user| {
+        run(as_user(user, "/opt/ratatoskr/rtkd").args([
+            "recovery",
+            "restore-custody",
+            "--service",
+            "endpoint",
+            "--backup",
+            file,
+            "--key-file",
+            key,
+        ]))
+    };
     // The operator's token cannot replace custody, even with a key of the right length.
     fs::write("/tmp/unrelated", [0; 32]).unwrap();
-    let denied = rtk(OPERATOR, &["--service", "endpoint", "secret", "restore", "--backup", file, "--key-file", "/tmp/unrelated"], b"");
+    let denied = rtk(
+        OPERATOR,
+        &[
+            "--service",
+            "endpoint",
+            "secret",
+            "restore",
+            "--backup",
+            file,
+            "--key-file",
+            "/tmp/unrelated",
+        ],
+        b"",
+    );
     refused(&denied, "separation-required");
     assert!(denied.to_string().contains("restore-custody"), "{denied}");
     assert!(restore(OPERATOR).2.contains("policy-denied"));
-    fs::write(key, seed.as_slice()).unwrap();
+    rtk_crypto::private_fs::create(key)
+        .unwrap()
+        .write_all(seed.as_slice())
+        .unwrap();
     let (status, _, error) = restore(0);
-    assert!(!status.success() && error.contains("policy-denied"), "{error}");
+    assert!(
+        !status.success() && error.contains("policy-denied"),
+        "{error}"
+    );
     use_once();
 
     // Lose the custodian, including its keys. Keep the service stopped until adoption.
@@ -1324,7 +1391,10 @@ async fn custody(world: &World, report: &mut Report) {
     systemctl(&["start", unit]);
     fs::write(key, [0; 32]).unwrap();
     let (status, _, error) = restore(0);
-    assert!(!status.success() && error.contains("decrypt-failed"), "{error}");
+    assert!(
+        !status.success() && error.contains("decrypt-failed"),
+        "{error}"
+    );
     let before = pid(unit);
     fs::write(key, seed.as_slice()).unwrap();
     let (status, answer, error) = restore(0);
@@ -1340,7 +1410,13 @@ async fn custody(world: &World, report: &mut Report) {
     earns_sc2("endpoint");
     use_once();
     let again = make();
-    assert!(again["secrets"].as_array().unwrap().contains(&json!(handle)));
+    opens_with_new_code(&again);
+    assert!(
+        again["secrets"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(handle))
+    );
     report.step("the linked person's code opens a custody backup without a separate key setup. Only the administrator restores it into empty custody, and the credential works again at SC-2");
 }
 
@@ -1802,7 +1878,8 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
         data_encoding::BASE64.encode(&rtk_codec::to_vec(&named).unwrap())
     };
     let own = says(rtk_identity::RecoveryCode::generate(&mut rand_core::OsRng));
-    let request = json!({"recovery_key": own, "declaration": rtk_custodian::keys::BACKUP_DECLARATION});
+    let request =
+        json!({"recovery_key": own, "declaration": rtk_custodian::keys::BACKUP_DECLARATION});
     let backup = ask(&["secret", "backup", "--args", &request.to_string()]);
     refused(&backup, "signature-invalid");
     assert!(!backup.to_string().contains(&api.origin()));

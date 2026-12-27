@@ -96,7 +96,7 @@ pub(super) fn release() -> PathBuf {
 pub(super) fn conformance() -> PathBuf {
     data().join("conformance.rce")
 }
-pub(super) fn credential_file(service: Service, name: &str) -> PathBuf {
+pub(crate) fn credential_file(service: Service, name: &str) -> PathBuf {
     data()
         .join("credentials")
         .join(format!("{}.{name}", service.name()))

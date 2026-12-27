@@ -724,6 +724,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     };
     let next = RecoveryCode::generate(&mut rand_core::OsRng);
     let rotation = RecoveryKeyRotation {
+        backup_key: None,
         principal,
         new_key: next.verifying_key(),
         rotated_at: now,
@@ -801,6 +802,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         ..recovered.clone()
     };
     let again = RecoveryKeyRotation {
+        backup_key: None,
         principal,
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
@@ -1094,6 +1096,7 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
         issued_at: now,
     };
     let rotation = RecoveryKeyRotation {
+        backup_key: None,
         principal: first.principal(),
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
@@ -1273,6 +1276,7 @@ async fn a_daemon_lets_nobody_in_with_a_code_that_came_before_its_own() {
         issued_at: now,
     };
     let rotation = RecoveryKeyRotation {
+        backup_key: None,
         principal: first.principal(),
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,

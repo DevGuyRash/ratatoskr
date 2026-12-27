@@ -230,8 +230,21 @@ async fn backup(
     // Sealed for the recovery code, a value is out of every later end's reach: only what stands now
     // goes in.
     let standing = crate::secret_ends::standing_here(&context, &endpoint, peer(&context)?).await?;
+    let rotations = if endpoint.is_installed() {
+        endpoint
+            .endpoint()
+            .identity_facts(endpoint.principal())
+            .await
+            .map_err(domain)?
+            .recovery_changes
+            .into_iter()
+            .map(|change| change.rotation)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (backup, included) = peer(&context)?
-        .backup(recovery, input.declaration, standing)
+        .backup(recovery, rotations, input.declaration, standing)
         .await?;
     // The backup reaches the caller only after it is recorded and declared: every space of a
     // backed-up secret journals the backup in its disclosure ledger before the exposure
