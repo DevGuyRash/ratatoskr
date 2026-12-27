@@ -661,12 +661,7 @@ impl EffectMachine {
                 .record
                 .verify(&o.binding.key)
                 .map_err(|e| DeliveryError::from(e.outcome()))?;
-            if o.attempt_id != r.attempt_id
-                || o.effect_id != r.effect_id
-                || o.request_id != r.request_id
-                || o.executor != signed_outcome.binding.device
-                || o.claim_generation < r.claim_generation
-            {
+            if !o.matches_attempt(r) || o.executor != signed_outcome.binding.device {
                 return Err(Outcome::HeaderMismatch.into());
             }
         }

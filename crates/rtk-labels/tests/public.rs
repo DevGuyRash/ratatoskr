@@ -2249,6 +2249,76 @@ fn rejected_disclosures_never_claim_delivery() {
 }
 
 #[test]
+fn replay_accepts_only_a_later_holders_e2_lookup_for_another_devices_attempt() {
+    use rtk_proto::EvidenceEvent;
+    let mut rng = SeededRng::from_u64(204);
+    let first = SigningKey::generate(&mut rng, KeyClass::Device);
+    let second = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([204; 16]);
+    let event = disclosure_event(&first, 204, space, DisclosurePath::Projection, true);
+    let id = event.disclosure().unwrap().statement.ledger_id;
+    for class in [EffectClass::E2, EffectClass::E3] {
+        let attempt = AttemptRecord {
+            effect_class: class,
+            ..event.record().statement.clone()
+        };
+        let start = AttemptEvent::new(
+            Signed::sign(attempt.clone(), &first).unwrap(),
+            event.disclosure().cloned(),
+            BTreeSet::new(),
+        )
+        .unwrap();
+        let mut history = LabelHistory::new();
+        let mut ledger = DisclosureLedger::new(space);
+        ledger
+            .replay(
+                EvidenceEvent::Attempt(Box::new(start)),
+                Seq(1),
+                &mut history,
+            )
+            .unwrap();
+        for generation in [Generation(1), Generation(2)] {
+            let outcome = Signed::sign(
+                OutcomeRecord {
+                    attempt_id: attempt.attempt_id,
+                    effect_id: attempt.effect_id,
+                    request_id: attempt.request_id,
+                    claim_generation: generation,
+                    executor: DeviceId::from_bytes([205; 16]),
+                    time: Timestamp::from_millis(2000),
+                    status: OutcomeStatus::Done,
+                    details_seq: Some(Seq(3)),
+                    disclosure_state: Some(DisclosureState::Acknowledged),
+                },
+                &second,
+            )
+            .unwrap();
+            let allowed = class == EffectClass::E2 && generation == Generation(2);
+            assert_eq!(
+                ledger
+                    .check_outcome(&outcome, &second.verifying_key())
+                    .is_ok(),
+                allowed
+            );
+            assert_eq!(
+                ledger
+                    .replay(EvidenceEvent::Outcome(outcome), Seq(2), &mut history)
+                    .is_ok(),
+                allowed
+            );
+            assert_eq!(
+                ledger.entry(id).unwrap().state(),
+                if allowed {
+                    DisclosureState::Acknowledged
+                } else {
+                    DisclosureState::Possible
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn replay_rejects_mismatched_outcomes_and_terminal_transitions() {
     use rtk_proto::EvidenceEvent;
     let mut rng = SeededRng::from_u64(203);

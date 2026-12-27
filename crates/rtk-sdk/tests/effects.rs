@@ -971,6 +971,22 @@ async fn takeover_at<P, J>(
                     == Some(ResultStatus::Completed)
             })
             .await;
+            broker.replay_evidence(&carol.endpoint, space).await;
+            let attempts = replacement.attempt_records(space, request).await.unwrap();
+            let outcomes = replacement.outcome_records(space, request).await.unwrap();
+            assert_eq!((attempts.len(), outcomes.len()), (1, 1));
+            let attempt = &attempts[0].statement;
+            let outcome = outcomes[0].verify(&carol.endpoint.device_key()).unwrap();
+            assert_eq!(
+                (attempt.executor, attempt.claim_generation),
+                (bob.device, Generation(1))
+            );
+            assert_eq!(
+                (outcome.executor, outcome.claim_generation),
+                (carol.device, Generation(2))
+            );
+            assert_eq!(outcome.attempt_id, attempt.attempt_id);
+            assert_eq!(outcome.status, rtk_proto::OutcomeStatus::Done);
         }
         _ => {
             // E3 `at-most-once`: Bob's journaled attempt has no outcome, and his sealed copy is

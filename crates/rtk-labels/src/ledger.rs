@@ -149,12 +149,7 @@ pub fn detail_view(
 }
 impl LedgerEntry {
     fn outcome_state(&self, r: &OutcomeRecord) -> Result<DisclosureState, Error> {
-        if r.effect_id != self.attempt.effect_id
-            || r.request_id != self.attempt.request_id
-            || r.executor != self.attempt.executor
-            || r.claim_generation != self.attempt.claim_generation
-            || r.time < self.last_at
-        {
+        if !r.matches_attempt(&self.attempt) || r.time < self.last_at {
             return Err(Error::new(
                 Outcome::Fenced,
                 "outcome does not match attempt",

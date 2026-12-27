@@ -1974,11 +1974,8 @@ impl EffectRunner {
                         crate::evidence::OUTCOME,
                         &crate::evidence::outcome_key(space, attempt.statement.attempt_id),
                     )? {
-                        // The outcome is this endpoint's own record, keyed by the attempt it ends
-                        // and verified when it was stored.
                         if record.statement.request_id != request
-                            || record.statement.effect_id != attempt.statement.effect_id
-                            || record.statement.executor != attempt.statement.executor
+                            || !record.statement.matches_attempt(&attempt.statement)
                         {
                             return Err(crate::store::corrupt("outcome record"));
                         }

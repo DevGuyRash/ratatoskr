@@ -884,10 +884,7 @@ fn recorded_response(
         return Ok(None);
     }
     // A later holder may have journaled the answer it found by lookup.
-    if record.claim_generation < attempt.claim_generation
-        || (record.claim_generation == attempt.claim_generation
-            && record.executor != attempt.executor)
-    {
+    if !record.matches_attempt(attempt) {
         return Err(Outcome::Fenced.into());
     }
     let Some(seq) = record.details_seq else {
