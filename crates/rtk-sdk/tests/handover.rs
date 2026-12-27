@@ -53,7 +53,7 @@ struct BetweenWorkers {
     request: RequestId,
 }
 
-async fn after_first_decline(w: &world::World, space: SpaceId) -> BetweenWorkers {
+async fn after_first_claim(w: &world::World, space: SpaceId) -> BetweenWorkers {
     let (first, first_client) = world::second_member(w, space, 4200).await;
     let bob = common::Member::enroll(&w.pki, 4201, rtk_proto::PrincipalKind::Human).await;
     let client = world::session(w, &bob).await;
@@ -85,6 +85,25 @@ async fn after_first_decline(w: &world::World, space: SpaceId) -> BetweenWorkers
         .await
         .unwrap();
     first_client.wait_accepted(take, WAIT).await.unwrap();
+    BetweenWorkers {
+        first,
+        first_client,
+        bob,
+        client,
+        request,
+    }
+}
+
+async fn after_first_decline(w: &world::World, space: SpaceId) -> BetweenWorkers {
+    let BetweenWorkers {
+        first,
+        first_client,
+        bob,
+        client,
+        request,
+    } = after_first_claim(w, space).await;
+    let worker = &w.alice.endpoint;
+    let thread = worker.space_info(space).await.unwrap().main_thread;
     let release = first
         .endpoint
         .release_claim(space, thread, request, Generation(1))
@@ -160,6 +179,15 @@ async fn requester_cancels_after_one_worker_declines() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn last_decline_burns_progress_before_the_requester_reconnects() {
+    last_decline(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_decline_after_revocation_before_a_roster_change() {
+    last_decline(true).await;
+}
+
+async fn last_decline(revoked: bool) {
     let w = world::world().await;
     let space = world::bare_space(&w).await;
     let BetweenWorkers {
@@ -168,7 +196,36 @@ async fn last_decline_burns_progress_before_the_requester_reconnects() {
         bob,
         client,
         request,
-    } = after_first_decline(&w, space).await;
+    } = if revoked {
+        let team = after_first_claim(&w, space).await;
+        // Revocation ends the caller's session, possibly before its reply.
+        // The grant of generation two below proves the broker released this lease.
+        let revoke = rtk_broker::wire::RevokeSubmit {
+            id: rtk_proto::RevocationId::from_bytes([93; 16]),
+            target: rtk_proto::RevocationTarget::Device {
+                principal: team.first.principal,
+                device: team.first.device,
+            },
+            compromised_since: None,
+            requested_at: w.pki.now(),
+        };
+        let _ = team
+            .first_client
+            .request::<_, rtk_broker::wire::AuthorityAck>(&revoke, WAIT)
+            .await;
+        assert!(
+            w.alice
+                .endpoint
+                .space_info(space)
+                .await
+                .unwrap()
+                .devices
+                .contains(&team.first.device)
+        );
+        team
+    } else {
+        after_first_decline(&w, space).await
+    };
     let worker = &w.alice.endpoint;
     let thread = worker.space_info(space).await.unwrap().main_thread;
     let take = worker
@@ -259,7 +316,11 @@ async fn last_decline_burns_progress_before_the_requester_reconnects() {
     assert!(through > decline.seq);
     let client = world::connect(&w, &bob);
     client.connected(WAIT).await.unwrap();
-    for endpoint in [worker, &first.endpoint, &bob.endpoint] {
+    let mut readers = vec![worker, &bob.endpoint];
+    if !revoked {
+        readers.push(&first.endpoint);
+    }
+    for endpoint in readers {
         eventually(endpoint, || async {
             endpoint.space_info(space).await.unwrap().cursor >= through
         })
