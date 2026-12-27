@@ -3327,7 +3327,15 @@ async fn interrupted_e2_resumes_the_original_post_under_the_same_key() {
         1,
     )
     .await;
-    assert_redrive(&k.fake.requests());
+    // The worker can poll more than once during the forced lookup outage.
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    let requests = k.fake.requests();
+    let key = effect_key(&requests);
+    assert!(matches!(requests.as_slice(), [Send(_), Lookup(first), rest @ ..]
+        if first == key && rest.iter().all(|event| match event {
+            Lookup(found) | Send(Some(found)) => found == key,
+            Send(None) => false,
+        })));
     assert_eq!(
         (k.fake.counts().requests, k.fake.counts().performed),
         (2, 1)

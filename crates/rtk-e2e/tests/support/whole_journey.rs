@@ -1139,7 +1139,7 @@ async fn continued_by_another_device(first: u32, replacement: u32) {
     let (grants, generation) = prepare(&a, &b, request, KEYED, &origins[0]).await;
     assert_eq!(generation, Generation(u64::from(first)));
     claim(&a, &b, request, 1).await;
-    let before = journals.authority_entries(space);
+    let before = journals.deletion_claims(space);
     keyed.queue(rtk_testkit::Disposition::FailBefore(503));
     crash(&mut a, request, grants, 3).await;
     assert_eq!(
@@ -1162,8 +1162,8 @@ async fn continued_by_another_device(first: u32, replacement: u32) {
     );
     check_result(&b, request, 1).await;
     assert_eq!(
-        journals.authority_entries(space),
+        journals.deletion_claims(space),
         before,
-        "retirement wrote to the authority journal"
+        "retirement added a deletion claim"
     );
 }

@@ -75,20 +75,19 @@ impl Journals {
         .await;
     }
 
-    pub fn authority_entries(&self, space: SpaceId) -> usize {
+    pub fn deletion_claims(&self, space: SpaceId) -> usize {
         let scope = rtk_codec::to_vec(&Scope::Space(space)).unwrap();
         let prefix = format!(
             "/bucket/journals/authority/{}/",
             data_encoding::HEXLOWER.encode(&scope)
         );
-        self.store
-            .objects
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|name| {
-                name.strip_prefix(&prefix)
-                    .is_some_and(|entry| entry.contains('-'))
+        // The same scope carries unrelated authority changes. RCE encodes
+        // the event field name immediately followed by the enum variant.
+        let tag = [rtk_codec::to_vec("event").unwrap(),rtk_codec::to_vec("deletion-claim").unwrap()].concat();
+        self.store.objects.lock().unwrap().iter()
+            .filter(|(name,(sealed,_))| {
+                name.strip_prefix(&prefix).is_some_and(|entry| entry.contains('-'))
+                    && sealed.windows(tag.len()).any(|bytes| bytes == tag)
             })
             .count()
     }
