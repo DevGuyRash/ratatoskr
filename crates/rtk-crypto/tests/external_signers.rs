@@ -338,6 +338,139 @@ mod openpgp {
             .collect()
     }
 
+    // Split at the first packet of this type, keeping the surrounding bytes intact.
+    fn split_packet(bytes: &[u8], tag: pgp::types::Tag) -> (&[u8], Vec<u8>, &[u8]) {
+        use std::io::Read;
+        let mut rest = bytes;
+        loop {
+            let offset = bytes.len() - rest.len();
+            let mut packet = pgp::packet::PacketParser::new(rest)
+                .next_owned()
+                .unwrap()
+                .unwrap();
+            let mut body = Vec::new();
+            packet.read_to_end(&mut body).unwrap();
+            let found = packet.packet_header().tag() == tag;
+            rest = packet.into_inner().unwrap();
+            if found {
+                return (&bytes[..offset], body, rest);
+            }
+        }
+    }
+
+    fn packet(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0xc0 | tag, 255];
+        bytes.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    #[test]
+    fn excess_revocation_or_subkey_bytes_invalidate_the_entire_certificate() {
+        use pgp::types::Tag;
+        for (name, tag) in [
+            ("openpgp-cert-revoked.asc", Tag::Signature),
+            ("openpgp-cert.asc", Tag::PublicSubkey),
+        ] {
+            let bytes = dearmor(&fixture(name));
+            let (before, mut body, after) = split_packet(&bytes, tag);
+            if tag == Tag::Signature {
+                assert_eq!(body[1], 0x20);
+            }
+            let rebuild = |b: &[u8]| [before, &packet(tag.into(), b), after].concat();
+            OpenPgpCert::from_binary(&rebuild(&body)).unwrap();
+            body.push(0);
+            assert!(
+                matches!(
+                    OpenPgpCert::from_binary(&rebuild(&body)),
+                    Err(CryptoError::Malformed)
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignorable_packets_preserve_the_statement_and_certificate_revocation() {
+        use pgp::types::Tag;
+        let bytes = dearmor(&fixture("openpgp-cert-revoked.asc"));
+        let (prefix, _, _) = split_packet(&bytes, Tag::Signature);
+        let key = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
+        let sig = dearmor(&fixture("openpgp-sig-primary.asc"));
+        for extra in [packet(10, b"PGP"), packet(50, &[1]), packet(61, &[2])] {
+            let with_extra = [prefix, &extra, &bytes[prefix.len()..]].concat();
+            let revoked = OpenPgpCert::from_binary(&with_extra).unwrap();
+            assert_eq!(revoked.subkey_fingerprints(), key.subkey_fingerprints());
+            assert_eq!(
+                revoked.signing_key_expiry(&key.fingerprint()),
+                Err(CryptoError::VerificationFailed)
+            );
+            let text = armor("PGP SIGNATURE", &[extra.as_slice(), &sig].concat());
+            verify_openpgp_detached(
+                &key,
+                &key.fingerprint(),
+                CONTROLLER_TEST,
+                &statement(),
+                &text,
+            )
+            .unwrap();
+        }
+        let unknown = packet(39, &[1]);
+        assert!(matches!(
+            OpenPgpCert::from_binary(&[bytes, unknown.clone()].concat()),
+            Err(CryptoError::Malformed)
+        ));
+        assert_eq!(
+            verify_openpgp_detached(
+                &key,
+                &key.fingerprint(),
+                CONTROLLER_TEST,
+                &statement(),
+                &armor("PGP SIGNATURE", &[sig, unknown].concat())
+            ),
+            Err(CryptoError::Malformed)
+        );
+    }
+
+    #[test]
+    fn unknown_subkey_version_leaves_known_subkeys_and_revocation_intact() {
+        let bytes = dearmor(&fixture("openpgp-cert-revoked.asc"));
+        let (before, _, _) = split_packet(&bytes, pgp::types::Tag::PublicSubkey);
+        let original = OpenPgpCert::from_binary(&bytes).unwrap();
+        for version in [5, 42] {
+            let extra = packet(14, &[version, 0x66, 0, 0, 0, 8, 0, 0, 0, 4, 1, 2, 3, 4]);
+            let cert = OpenPgpCert::from_binary(&[before, &extra, &bytes[before.len()..]].concat())
+                .unwrap();
+            assert_eq!(cert.subkey_fingerprints(), original.subkey_fingerprints());
+            assert_eq!(
+                cert.signing_key_expiry(&original.fingerprint()),
+                Err(CryptoError::VerificationFailed)
+            );
+        }
+    }
+
+    #[test]
+    fn armor_spacing_is_harmless_but_two_certificates_are_ambiguous() {
+        let key = dearmor(&fixture("openpgp-cert.asc"));
+        let cert = OpenPgpCert::from_binary(&key).unwrap();
+        let sig = dearmor(&fixture("openpgp-sig-primary.asc"));
+        let mut text = armor("PGP SIGNATURE", &sig);
+        text.insert_str(text.find("\n\n").unwrap() + 12, " \t ");
+        verify_openpgp_detached(
+            &cert,
+            &cert.fingerprint(),
+            CONTROLLER_TEST,
+            &statement(),
+            &text,
+        )
+        .unwrap();
+        let pair = [key, dearmor(&fixture("openpgp-cert-rsa3072.asc"))].concat();
+        assert!(matches!(
+            OpenPgpCert::from_armored(&armor("PGP PUBLIC KEY BLOCK", &pair)),
+            Err(CryptoError::Malformed)
+        ));
+    }
+
     #[test]
     fn one_openpgp_object_must_not_hide_more_data() {
         let key = fixture("pgp-021/ed25519-cert.asc");
