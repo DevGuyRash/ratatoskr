@@ -195,7 +195,7 @@ async fn run(
                     Error::refused(Outcome::OutcomeUnknown { reason: None }, "grant projection")
                 })?;
             let disclosure = matches!(input.capability, ExtensionCapability::Network { .. })
-                .then(|| "While the outcome is open, members of the request can read the address and content of outgoing calls saved for retry. An extension can send more than the request contained.".to_owned());
+                .then(|| "While the outcome is open, the request’s audience (all thread subscribers if the request names nobody) can read the address and content of outgoing calls saved for retry. An extension can send more than the request contained.".to_owned());
             crate::api::completed(
                 operation,
                 dto::ExtensionGrantView {

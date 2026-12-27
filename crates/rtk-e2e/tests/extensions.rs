@@ -541,7 +541,7 @@ impl Endpoint {
             let json = serde_json::to_value(&answer).unwrap();
             let disclosure = json["disclosure"].as_str().unwrap();
             for phrase in [
-                "members of the request",
+                "the request’s audience (all thread subscribers if the request names nobody)",
                 "address",
                 "content",
                 "outcome is open",

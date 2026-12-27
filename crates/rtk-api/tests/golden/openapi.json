@@ -52605,7 +52605,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Send one signed grant of a single extension capability, bound to an instance generation, space, principal and operation. With network access, members of the request can read the address and content of outgoing calls saved for retry while the outcome is open. These can contain more than the request.",
+        "summary": "Send one signed grant of a single extension capability, bound to an instance generation, space, principal and operation. With network access, the request’s audience (all thread subscribers if the request names nobody) can read the address and content of outgoing calls saved for retry while the outcome is open. These can contain more than the request.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.ext.grant/2",
         "x-rtk-outcome-families": [
