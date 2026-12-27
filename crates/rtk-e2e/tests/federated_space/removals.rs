@@ -395,10 +395,10 @@ async fn journey(backend: Backend, partner_first: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partner_first_sqlite() {
-    journey(Backend::Sqlite, true).await;
+    rtk_testkit::boxed(|| journey(Backend::Sqlite, true)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn home_first_postgres() {
-    journey(Backend::Postgres, false).await;
+    rtk_testkit::boxed(|| journey(Backend::Postgres, false)).await;
 }
