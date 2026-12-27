@@ -2191,7 +2191,7 @@ fn settle_own(
     entry: outbox::OutboxEntry,
     annotation: SignedAnnotation,
 ) -> Result<()> {
-    let seq = crate::sequencer::verify_item(ctx, &annotation)?.seq;
+    crate::sequencer::verify_item(ctx, &annotation)?;
     ctx.tx.raw().execute_batch("SAVEPOINT rtk_settle")?;
     let refused = entry.clone();
     let sequenced = annotation.clone();
@@ -2220,7 +2220,7 @@ fn settle_own(
                     kind::MESSAGE,
                     &key,
                     &MessageRecord {
-                        annotation: sequenced,
+                        annotation: sequenced.clone(),
                         header: header.clone(),
                         mls,
                         sender: identity.certificate.statement.principal,
@@ -2234,7 +2234,7 @@ fn settle_own(
                     },
                 )?;
             }
-            refuse_own(ctx, refused, seq, &header, outcome)
+            refuse_own(ctx, refused, &sequenced, &header, outcome)
         }
         Ok(Err(outcome)) => {
             ctx.tx
@@ -2254,17 +2254,20 @@ fn settle_own(
 /// This device's own entry was sequenced, and its local effect is refused here as at every other
 /// member. Every member took the item, so it stays in this device's sender chain (§8.6, §9.1):
 /// the chain is appended, never stepped back, the entry fails with the refusal, and the cursor
-/// moves past it.
+/// moves past it. If its header closed the space, it is closed here too, whatever the body was.
 fn refuse_own(
     ctx: &mut Ctx<'_>,
     mut entry: outbox::OutboxEntry,
-    seq: rtk_types::Seq,
+    annotation: &SignedAnnotation,
     header: &SignedHeader,
     outcome: Outcome,
 ) -> Result<()> {
+    let seq = annotation.statement.seq;
     crate::chain::append(ctx, seq, header)?;
     entry.state = EntryState::Failed(outcome);
     outbox::store(ctx.tx, &entry)?;
+    let me = ctx.principal()?;
+    crate::space_close::apply(ctx, annotation, header, me)?;
     let mut record = space::load(ctx.tx, entry.space)?;
     record.cursor = record.cursor.max(seq);
     space::store(ctx.tx, &record)
@@ -2382,7 +2385,7 @@ pub(crate) fn accept_entry(
                 if let Some(outcome) = outcome {
                     let me = identity.certificate.statement.principal;
                     crate::derivation::generation_seen(ctx, entry.space, me, &body)?;
-                    return refuse_own(ctx, entry, statement.seq, &header, outcome);
+                    return refuse_own(ctx, entry, &annotation, &header, outcome);
                 }
             }
         }

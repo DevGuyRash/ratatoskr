@@ -511,9 +511,10 @@ pub(crate) fn apply_sequenced(
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
     let at = annotation.statement.delivered_at;
-    // Of the space's own state this is judged where that is.
+    // Of the space's own state this is judged where that is. A close counts by its header alone.
     if crate::state_control::lasts(&body.payload)
         && crate::state_control::of(&body.payload).is_none()
+        && !crate::space_close::closes(header, &body.payload)
         && crate::state_control::names_its_end(&header.statement)
     {
         return Ok(Some(Outcome::HeaderMismatch));

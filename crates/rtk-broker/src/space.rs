@@ -2538,7 +2538,10 @@ where
                 || header.op_class != OpClass::Control
                 || header.audience != Audience::ThreadSubscribers
                 || header.burn_class != Default::default()
+                || header.retention_class.ceiling().is_some()
             {
+                // Every member takes one that names its own end for void, and nobody would show the
+                // hold (`docs/notes/newcomer-state.md`).
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
             if !holds(
