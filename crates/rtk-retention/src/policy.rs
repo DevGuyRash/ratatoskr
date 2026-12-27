@@ -533,23 +533,22 @@ pub fn effective_envelope(
     {
         return Err(Error::Refused(Outcome::HeaderMismatch));
     }
+    // Inherited bounds follow the current policy. Keep only the message's
+    // stricter bounds when resolving its lifetime.
     let floor = if sent.floor() == at_send.retention.floor() {
-        current.retention.floor()
+        DurationMs::ZERO
     } else {
-        current.retention.floor().max(sent.floor())
+        sent.floor()
     };
     let ceiling = if sent.ceiling() == at_send.retention.ceiling() {
-        current.retention.ceiling()
+        None
     } else {
-        match (current.retention.ceiling(), sent.ceiling()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    }
-    .map(|c| c.max(floor));
+        sent.ceiling()
+    };
+    let limits = RetentionClass::new(floor, ceiling)
+        .expect("removing inherited bounds only widens a valid class");
     Ok(Envelope {
-        retention: RetentionClass::new(floor, ceiling)
-            .ok_or(Error::Invalid("effective envelope"))?,
+        retention: live_retention(current.retention, limits),
         generation: current.generation,
     })
 }
