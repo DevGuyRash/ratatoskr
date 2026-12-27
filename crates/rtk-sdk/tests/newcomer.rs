@@ -2322,6 +2322,8 @@ struct Given {
     device: rtk_types::DeviceId,
     ceremony: Option<Ceremony>,
     devices: History,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posture: Option<Signed<rtk_sdk::MemberPosture>>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Ceremony {
@@ -2436,7 +2438,13 @@ async fn nobody_takes_an_attachment_no_human_approved() {
     by_itself.signed_approval = machine.approval.clone();
     machine.ceremony = Some(by_itself);
 
+    let mut missing = given.clone();
+    missing.ceremony = None;
+    let mut undeclared = given.clone();
+    undeclared.posture = None;
     for (forged, what) in [
+        (missing, "no confirmation"),
+        (undeclared, "no signed device posture"),
         (unsigned, "somebody else's signature"),
         (slipped, "a device nobody of Bob's admitted"),
         (machine.clone(), "an agent's own approval"),
@@ -2464,6 +2472,81 @@ async fn nobody_takes_an_attachment_no_human_approved() {
         assert_eq!(t.state(member).await, SpaceState::Active);
     }
     t.close(vec![m, g, d]).await;
+}
+
+/// Only the bridge has followed a rotation that recertified the same authority
+/// after the confirming device was named (§18.6). The name travels in the approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attachment_keeps_its_device_name_across_a_root_rotation() {
+    let t = team(10_351).await;
+    let (bridge, m) = person(&t, 10_353, &[&t.alice, &t.bob]).await;
+    t.with_a_bridge(&bridge).await;
+    let (id, bytes) = t.approved_attachment(&bridge).await;
+    let mut announcement: Announced = rtk_codec::from_slice(&bytes).unwrap();
+    let given = &mut announcement.approved.as_mut().unwrap().approval.approvals[0];
+    let mut posture = given.posture.take().unwrap().statement;
+    let controllers = common::controllers(t.bob.principal);
+    let keys = rtk_sdk::DeviceKeys {
+        kind: PrincipalKind::Human,
+        key: device_key(&t.bob).verifying_key(),
+        controllers: controllers.keys().to_vec(),
+    };
+    posture.expires = posture.at.saturating_add(DurationMs::from_days(1));
+    posture.issued = Some(rtk_sdk::IssuedPosture {
+        authority: t.pki.authority_cert.clone(),
+        controller_set: controllers,
+        basis: vec![rtk_identity::CustodyBasis::OwnDevice; posture.controllers.len()],
+        stated: None,
+        custodian: None,
+        named: None,
+    });
+    posture.name(keys, &t.pki.authority).unwrap();
+    let since = posture.at.saturating_add(DurationMs::from_millis(1));
+    given.posture = Some(Signed::sign(posture, &t.pki.authority).unwrap());
+
+    let (erin, e) = person(&t, 10_354, &[&bridge]).await;
+    let elsewhere = erin
+        .endpoint
+        .create_space(t.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&t.pki, &erin, &e, &bridge, elsewhere).await;
+    let (rotation, _, _) = rotated_root_since(&t.pki, 10_355, since);
+    erin.endpoint.relay_org_root(rotation).await.unwrap();
+    eventually(&bridge.endpoint, || async {
+        bridge
+            .endpoint
+            .org_root(t.pki.org)
+            .await
+            .unwrap()
+            .generation()
+            == 1
+    })
+    .await;
+    assert_eq!(
+        t.alice
+            .endpoint
+            .org_root(t.pki.org)
+            .await
+            .unwrap()
+            .generation(),
+        0
+    );
+    let sent = t
+        .send_raw(
+            &t.alice,
+            ATTACHED,
+            rtk_codec::to_vec(&announcement).unwrap(),
+        )
+        .await;
+    t.a.wait_accepted(sent, WAIT).await.unwrap();
+    let members = [&t.alice, &t.bob, &bridge];
+    t.attached(&members, &[id]).await;
+    let (dave, d) = person(&t, 10_356, &members).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    t.attached(&[&dave], &[id]).await;
+    t.close(vec![m, e, d]).await;
 }
 
 /// The host keeps the end of an attachment from Bob. He goes on believing in the bridge, and says
