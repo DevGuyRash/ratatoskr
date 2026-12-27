@@ -126,12 +126,7 @@ impl Endpoint {
             "ratatoskr.gateway.secret-intent/1",
             &(delegate, gift, &arguments),
         )?;
-        let digest = rtk_proto::tagged_digest(
-            "ratatoskr.gateway.secret-request/1",
-            &(credential, delegate, space, input.request),
-        )?;
-        let request =
-            RequestId::from_bytes(digest[..16].try_into().map_err(|_| Outcome::Malformed)?);
+        let request = bound::gateway_request(credential, delegate, space, input.request)?;
         let deadline = input.deadline.min(gift.expires).min(scope.expires);
         let grant = delivery
             .grants
@@ -248,7 +243,12 @@ impl Endpoint {
         } else {
             (system.perform(UseEffect::Internal).await?, None)
         };
-        self.require_secret_standing(gift).await?;
+        if external {
+            broker.refresh_authority().await.map_err(|_| unknown())?;
+        }
+        if let Err(error) = self.require_secret_standing(gift).await {
+            return Err(if external { unknown() } else { error });
+        }
         Ok(SecretUseResult {
             handle,
             output: serde_json::from_slice(&output).map_err(|_| unknown())?,

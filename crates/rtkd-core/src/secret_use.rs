@@ -27,7 +27,6 @@ use rtk_api::{
     OperationId,
     dto::{SecretUseRequest, SecretUseResult},
 };
-use rtk_proto::OutcomeStatus;
 use rtk_sdk::{
     CallResult, EffectOutcome, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse,
     ExternalSystem, LookupAnswer,
@@ -425,7 +424,9 @@ pub(crate) async fn use_secret(
         && rtk_sdk::secret_driver::bound::begun(&runner, input.space, request).await;
     let asked = Asked::read(&input, named, &context).await;
     if begun && !matches!(&asked, Ok(asked) if asked.journaled.is_some()) {
-        return Err(recorded(&runner, input.space, request).await);
+        let (outcome, reason) =
+            rtk_sdk::secret_driver::bound::recorded(&runner, input.space, request).await;
+        return Err(Error::refused(outcome, reason));
     }
     let Asked {
         record,
@@ -588,39 +589,6 @@ pub(crate) async fn use_secret(
 
 fn unknown(context: &'static str) -> Error {
     Error::refused(Outcome::OutcomeUnknown { reason: None }, context)
-}
-
-/// How a use that began ended, by its record alone: the secret's policy no longer covers it, so
-/// nothing is asked of the custodian again and nothing the use returned is released.
-async fn recorded(
-    runner: &EffectRunner,
-    space: rtk_types::SpaceId,
-    request: rtk_types::RequestId,
-) -> Error {
-    let last = runner
-        .attempts(space, request)
-        .await
-        .ok()
-        .and_then(|attempts| attempts.last().copied());
-    let status = runner
-        .outcome_records(space, request)
-        .await
-        .ok()
-        .and_then(|records| {
-            records
-                .into_iter()
-                .find(|record| Some(record.statement.attempt_id) == last)
-        })
-        .map(|record| record.statement.status);
-    match status {
-        Some(OutcomeStatus::FailedDefinite) => {
-            Error::refused(Outcome::Failed, "the use was refused at its destination")
-        }
-        Some(OutcomeStatus::Done) => {
-            unknown("the use was performed, and the secret's policy no longer releases its output")
-        }
-        _ => unknown("the use began, and the secret's policy no longer covers it"),
-    }
 }
 
 /// Perform the claimed use, or read how its attempt ended. Once an attempt has `begun`, here or in

@@ -142,6 +142,62 @@ pub async fn begun(runner: &crate::EffectRunner, space: SpaceId, request: Reques
     )
 }
 
+/// Scope an agent's request ID to the authenticated credential.
+pub fn gateway_request(
+    credential: [u8; 32],
+    delegate: PrincipalId,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<RequestId> {
+    let digest = rtk_proto::tagged_digest(
+        "ratatoskr.gateway.secret-request/1",
+        &(credential, delegate, space, request),
+    )?;
+    let request = RequestId::from_bytes(
+        digest[..16]
+            .try_into()
+            .map_err(|_| rtk_types::Outcome::Malformed)?,
+    );
+    Ok(request)
+}
+
+/// Explain a begun use when current authority no longer permits releasing its output.
+pub async fn recorded(
+    runner: &crate::EffectRunner,
+    space: SpaceId,
+    request: RequestId,
+) -> (rtk_types::Outcome, &'static str) {
+    let last = runner
+        .attempts(space, request)
+        .await
+        .ok()
+        .and_then(|attempts| attempts.last().copied());
+    let status = runner
+        .outcome_records(space, request)
+        .await
+        .ok()
+        .and_then(|records| {
+            records
+                .into_iter()
+                .find(|record| Some(record.statement.attempt_id) == last)
+        })
+        .map(|record| record.statement.status);
+    match status {
+        Some(rtk_proto::OutcomeStatus::FailedDefinite) => (
+            rtk_types::Outcome::Failed,
+            "the use was refused at its destination",
+        ),
+        Some(rtk_proto::OutcomeStatus::Done) => (
+            rtk_types::Outcome::OutcomeUnknown { reason: None },
+            "the use was performed, and the secret's policy no longer releases its output",
+        ),
+        _ => (
+            rtk_types::Outcome::OutcomeUnknown { reason: None },
+            "the use began, and the secret's policy no longer covers it",
+        ),
+    }
+}
+
 /// Every adapter destination has the at-most-once contract (§10.2).
 pub fn declaration() -> crate::ExternalDeclaration {
     crate::ExternalDeclaration {

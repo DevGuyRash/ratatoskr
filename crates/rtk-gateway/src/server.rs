@@ -362,12 +362,68 @@ impl Gateway {
         }
         Ok(response)
     }
+    async fn secret_use(
+        &self,
+        auth: &Authenticated,
+        args: dto::SecretUseRequest,
+        digest: [u8; 32],
+    ) -> Result<serde_json::Value> {
+        let registration = &auth.registration;
+        self.custodian.conformance().await?;
+        if self.custodian.class() == rtk_sdk::services::types::CustodianClass::Sc3 {
+            return Err(Error::new(
+                Outcome::UnsupportedForRecipient,
+                "SC-3 custody cannot serve S2 uses. External tools remain X0",
+            ));
+        }
+        let gift = registration
+            .gifts
+            .iter()
+            .find(|gift| gift.space == args.space && gift.handle == args.handle)
+            .copied()
+            .ok_or_else(|| {
+                Error::new(Outcome::NotFound, "no such handle in this delegate's grant")
+            })?;
+        self.auth.require_grant(auth, gift).await?;
+        let gate = DelegateGate {
+            gateway: self,
+            auth,
+            gift,
+        };
+        let result = Box::pin(self.endpoint.use_gateway_secret(
+            &self.broker,
+            &self.observer,
+            &gate,
+            registration.principal,
+            digest,
+            registration.secret_scope()?,
+            gift,
+            args,
+        ))
+        .await;
+        let output = result.map_err(|error| match error.outcome() {
+            outcome @ Outcome::SecretUseDenied { .. } => Error::new(
+                outcome,
+                "this generation has ended or its policy refuses the use",
+            ),
+            Outcome::UnsupportedForReachClass => Error::new(
+                Outcome::UnsupportedForReachClass,
+                "only bound uses are available to a gateway delegate. Its tools remain X0",
+            ),
+            _ => Error::from(error),
+        })?;
+        self.auth.require_grant(auth, gift).await?;
+        value(output)
+    }
+
     async fn execute(
         &self,
         auth: &Authenticated,
         request: api::Request,
     ) -> Result<serde_json::Value> {
-        self.custodian.conformance().await?;
+        if !matches!(&request, api::Request::SecretUse(_)) {
+            self.custodian.conformance().await?;
+        }
         let registration = &auth.registration;
         if let Some(outcome) = request.operation().spec().build_refusal() {
             return Err(Error::new(
@@ -446,49 +502,19 @@ impl Gateway {
                 value(page)
             }
             api::Request::SecretUse(args) => {
-                if self.custodian.class() == rtk_sdk::services::types::CustodianClass::Sc3 {
-                    return Err(Error::new(
-                        Outcome::UnsupportedForRecipient,
-                        "SC-3 custody cannot serve S2 uses. External tools remain X0",
-                    ));
+                use rtk_sdk::secret_driver::bound;
+                let space = args.space;
+                let digest = auth.credential_digest();
+                let request =
+                    bound::gateway_request(digest, registration.principal, space, args.request)?;
+                let runner = rtk_sdk::EffectRunner::new(self.endpoint.clone());
+                let begun = bound::begun(&runner, space, request).await;
+                let result = self.secret_use(auth, args, digest).await;
+                if result.is_err() && (begun || bound::begun(&runner, space, request).await) {
+                    let (outcome, reason) = bound::recorded(&runner, space, request).await;
+                    return Err(Error::new(outcome, reason));
                 }
-                let gift = registration
-                    .gifts
-                    .iter()
-                    .find(|gift| gift.space == args.space && gift.handle == args.handle)
-                    .copied()
-                    .ok_or_else(|| {
-                        Error::new(Outcome::NotFound, "no such handle in this delegate's grant")
-                    })?;
-                let digest = self.auth.require_grant(auth, gift).await?;
-                let gate = DelegateGate {
-                    gateway: self,
-                    auth,
-                    gift,
-                };
-                let result = Box::pin(self.endpoint.use_gateway_secret(
-                    &self.broker,
-                    &self.observer,
-                    &gate,
-                    registration.principal,
-                    digest,
-                    registration.secret_scope()?,
-                    gift,
-                    args,
-                ))
-                .await;
-                self.auth.require_grant(auth, gift).await?;
-                value(result.map_err(|error| match error.outcome() {
-                    outcome @ Outcome::SecretUseDenied { .. } => Error::new(
-                        outcome,
-                        "this generation has ended or its policy refuses the use",
-                    ),
-                    Outcome::UnsupportedForReachClass => Error::new(
-                        Outcome::UnsupportedForReachClass,
-                        "only bound uses are available to a gateway delegate. Its tools remain X0",
-                    ),
-                    _ => Error::from(error),
-                })?)
+                result
             }
             api::Request::Claim(args) => {
                 if args.space != registration.space {

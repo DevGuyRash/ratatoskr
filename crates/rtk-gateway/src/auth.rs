@@ -137,6 +137,10 @@ pub struct Authenticated {
     pub(crate) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Authenticated {
+    pub(crate) fn credential_digest(&self) -> [u8; 32] {
+        rtk_sdk::services::crypto::sha256(&Zeroizing::new(self.token.to_bytes()))
+    }
+
     pub fn context(&self, request: RequestId) -> Result<DelegateContext> {
         Ok(DelegateContext::new(
             self.registration.principal,
@@ -803,9 +807,8 @@ impl AuthStore {
         &self,
         auth: &Authenticated,
         gift: rtk_sdk::SecretGift,
-    ) -> Result<[u8; 32]> {
+    ) -> Result<()> {
         let token = Zeroizing::new(auth.token.to_bytes());
-        let digest = rtk_sdk::services::crypto::sha256(&token);
         let key = credential_key(&token);
         let private = self.private.clone();
         let clock = self.endpoint.clock();
@@ -839,7 +842,7 @@ impl AuthStore {
                     .await
                     .is_ok()
                 {
-                    return Ok(digest);
+                    return Ok(());
                 }
             }
         }

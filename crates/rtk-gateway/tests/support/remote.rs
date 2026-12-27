@@ -9,6 +9,7 @@ pub struct Remote {
     pub creator: custodian::Custodian,
     pub config: custodian::RemoteConfig,
     pub entry: rtk_kt::KtEntry,
+    pub unmarked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<custodian::Result<()>>,
 }
@@ -79,6 +80,8 @@ impl Remote {
         super::private(&config.client_certificate, client.chain()[0].as_ref());
         super::private(&config.client_key, client.key_der().secret_der());
         let (stop, stopped) = tokio::sync::oneshot::channel();
+        let unmarked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let missing = unmarked.clone();
         let task = tokio::spawn(custodian::remote::serve_remote(
             peer.clone(),
             listener,
@@ -90,12 +93,19 @@ impl Remote {
             TrustRoots::Private(vec![ca.cert_der()]),
             vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
             // The other machine is represented by independent marks, never by a class switch.
-            |name| HostMark::new(name, Some(b"second machine"), Some(b"second boot")),
+            move |name| {
+                if missing.load(std::sync::atomic::Ordering::Acquire) {
+                    HostMark::new(name, None, None)
+                } else {
+                    HostMark::new(name, Some(b"second machine"), Some(b"second boot"))
+                }
+            },
             async {
                 let _ = stopped.await;
             },
         ));
         Self {
+            unmarked,
             _files: files,
             peer,
             creator,

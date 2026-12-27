@@ -131,7 +131,7 @@ impl Destination {
                         seen.push(Canary::new(value.as_bytes().to_vec()).unwrap());
                         seen.len()
                     };
-                    if n == 2 {
+                    if n >= 2 {
                         arrived.notify_one();
                         tokio::time::timeout(WAIT, release.notified())
                             .await
@@ -408,6 +408,7 @@ async fn delegate(
     space: SpaceId,
     principal: PrincipalId,
     handle: SecretHandleId,
+    lifetime: DurationMs,
     answers: &mut Vec<Value>,
 ) -> Zeroizing<String> {
     let request = Request::DelegateCreate(dto::DelegateCreateRequest {
@@ -420,8 +421,7 @@ async fn delegate(
         services: vec![],
         assistant: None,
         rights: vec![rtk_policy::Right::new("read").unwrap()],
-        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
-            .saturating_add(DurationMs::from_mins(10)),
+        expiry: rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(lifetime),
     });
     let end = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
@@ -475,8 +475,24 @@ pub async fn journey(
     let second = give(remote, destination, member, (sender, client), space, 22).await;
     let a = PrincipalId::from_bytes([151; 16]);
     let b = PrincipalId::from_bytes([152; 16]);
-    let one = delegate(config, space, a, first, &mut answers).await;
-    let two = delegate(config, space, b, second, &mut answers).await;
+    let one = delegate(
+        config,
+        space,
+        a,
+        first,
+        DurationMs::from_mins(10),
+        &mut answers,
+    )
+    .await;
+    let two = delegate(
+        config,
+        space,
+        b,
+        second,
+        DurationMs::from_mins(10),
+        &mut answers,
+    )
+    .await;
     for (header, other) in [(&one, second), (&two, first)] {
         let answer = curl(config, header, space, other, 1).await;
         let absent = curl(
@@ -528,7 +544,7 @@ pub async fn journey(
         withdrawn
     });
     assert_eq!(ended["reply"]["outcome"], "outcome-unknown");
-    let denied = curl(config, &two, space, second, 2).await;
+    let denied = curl(config, &two, space, second, 1).await;
     assert_eq!(denied["outcome"], "policy-denied");
     answers.extend([withdrawn, ended, denied]);
     let ledger = remote.peer.ledger(second, 0).await.unwrap();
@@ -538,13 +554,52 @@ pub async fn journey(
             .any(|entry| entry.statement.event == custodian::LedgerEvent::Use
                 && entry.statement.on_behalf_of == Some(b))
     );
-    client.revoke_secret(space, first, None).await.unwrap();
+    let short = delegate(
+        config,
+        space,
+        PrincipalId::from_bytes([153; 16]),
+        second,
+        DurationMs::from_secs(8),
+        &mut answers,
+    )
+    .await;
+    let (expired, ()) = tokio::join!(curl(config, &short, space, second, 1), async {
+        tokio::time::timeout(WAIT, destination.arrived.notified())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        destination.release.notify_one();
+    });
+    assert_eq!(expired["reply"]["outcome"], "outcome-unknown");
+    let refused = curl(config, &short, space, second, 1).await;
+    assert_eq!(refused["outcome"], "policy-denied");
+    answers.extend([expired, refused]);
+
+    let (during, ()) = tokio::join!(curl(config, &one, space, first, 2), async {
+        tokio::time::timeout(WAIT, destination.arrived.notified())
+            .await
+            .unwrap();
+        client.revoke_secret(space, first, None).await.unwrap();
+        destination.release.notify_one();
+    });
+    assert_eq!(during["reply"]["outcome"], "outcome-unknown");
+    let replay = curl(config, &one, space, first, 1).await;
+    assert_eq!(replay["reply"]["outcome"], "outcome-unknown");
+    answers.extend([during, replay]);
     let revoked = curl(config, &one, space, first, 3).await;
     assert_eq!(revoked["reply"]["outcome"], "secret-use-denied");
     answers.push(revoked);
+    remote
+        .unmarked
+        .store(true, std::sync::atomic::Ordering::Release);
+    let lost = curl(config, &one, space, first, 1).await;
+    assert_eq!(lost["reply"]["outcome"], "outcome-unknown");
+    let fresh = curl(config, &one, space, first, 4).await;
+    assert_eq!(fresh["reply"]["outcome"], "unsupported-for-recipient");
+    answers.extend([lost, fresh]);
     answers.push(withdraw(config, a).await);
     let canaries = std::mem::take(&mut *destination.seen.lock().unwrap());
-    assert_eq!(canaries.len(), 2);
+    assert_eq!(canaries.len(), 4);
     assert!(canaries[0].value() != canaries[1].value());
     let scanner = CanaryScanner::new(canaries).unwrap();
     assert!(
