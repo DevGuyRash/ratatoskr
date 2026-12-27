@@ -674,36 +674,35 @@ async fn a_reservation_whose_day_is_over_gives_the_place_back() {
     shutdown(world).await;
 }
 
-/// One pass of the join driver of `who`. Where the failpoint `name` holds it, `meanwhile` happens
-/// before it goes on. Whether it was held.
+/// One pass of the join driver of `who`. When it reaches `pause`, `meanwhile` happens before it goes
+/// on. Whether it reached it.
 fn held_pass(
     who: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
-    name: &str,
+    pause: &mut Option<failpoints::Pause>,
     meanwhile: impl Future<Output = ()>,
 ) -> bool {
     let runtime = tokio::runtime::Handle::current();
     let pass = || runtime.block_on(who.drive_pending_joins(client));
-    let pause = std::time::Duration::from_millis(10);
+    let reached =
+        |pause: &Option<failpoints::Pause>| pause.as_ref().is_some_and(failpoints::Pause::entered);
     tokio::task::block_in_place(|| {
         std::thread::scope(|scope| {
             let pass = scope.spawn(pass);
-            let started = std::time::Instant::now();
-            while !pass.is_finished() && started.elapsed().as_secs() < 3 {
-                std::thread::sleep(pause);
+            while !pass.is_finished() && !reached(pause) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            let held = !pass.is_finished();
+            let held = reached(pause);
             if held {
                 runtime.block_on(meanwhile);
-                failpoints::remove(name);
+                assert!(!pass.is_finished());
+                drop(pause.take());
             }
             pass.join().unwrap().unwrap();
             held
         })
     })
 }
-/// Longer than anything a test does meanwhile.
-const HELD: Action = Action::Sleep(60_000);
 
 /// The person cancels while the server's answer to the redemption is under way. The cancel holds: the
 /// answer does not undo it, nor a restart, nor an invitation of the creator, who knows of no cancel.
@@ -721,13 +720,13 @@ async fn a_cancel_holds_against_an_answer_that_is_under_way() {
     clock.set(0);
     let first = redeem(&world, &carol, &url).await.unwrap();
 
-    failpoints::set(RESERVED, HELD);
+    let mut pause = Some(failpoints::pause(RESERVED));
     let cancel = async {
         let cancelled = carol.endpoint.cancel_redemption(space, first.request).await;
         let cancelled = cancelled.unwrap().expect("a redemption of its own");
         assert_eq!(cancelled.status, JoinStatus::NotAdmitted);
     };
-    assert!(held_pass(&carol.endpoint, &client, RESERVED, cancel));
+    assert!(held_pass(&carol.endpoint, &client, &mut pause, cancel));
     assert_eq!(
         status(&carol.endpoint, &first).await,
         JoinStatus::NotAdmitted
@@ -780,7 +779,7 @@ async fn a_no_holds_against_a_use_that_is_under_way() {
     .await;
     decide(&world, link, &seen, CeremonyDecision::Confirm).await;
 
-    failpoints::set(YES_LOST, HELD);
+    let mut pause = Some(failpoints::pause(YES_LOST));
     let deadline = tokio::time::Instant::now() + WAIT * 2;
     loop {
         assert!(tokio::time::Instant::now() < deadline, "the use is asked");
@@ -788,7 +787,7 @@ async fn a_no_holds_against_a_use_that_is_under_way() {
             let declined = alice.decide_redemption(seen.request, false).await;
             assert!(declined.unwrap());
         };
-        if held_pass(alice, &world.client, YES_LOST, no) {
+        if held_pass(alice, &world.client, &mut pause, no) {
             break;
         }
         carol.endpoint.drive_pending_joins(&client).await.unwrap();
