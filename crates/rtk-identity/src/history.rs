@@ -396,8 +396,8 @@ pub struct History<'a> {
     void_since: Option<u64>,
     /// The last position where the recovery code settled something or brought a device.
     used_code: Option<u64>,
-    /// The removals of devices that are not there yet, each with the certificates before it.
-    ahead: HashMap<DeviceId, DeviceRemoval>,
+    /// The removals of devices that are not there yet, with their decision positions.
+    ahead: HashMap<DeviceId, (u64, DeviceRemoval)>,
     pub facts: DeviceLists,
     /// Where `facts` have what.
     known: Known,
@@ -846,29 +846,29 @@ impl<'a> History<'a> {
 
     /// Remove `device`, which came in, where somebody removed it before.
     fn arrived(&mut self, device: DeviceId) {
-        if let Some(removal) = self.ahead.remove(&device)
+        if let Some((decided, removal)) = self.ahead.remove(&device)
             && self.set.remove_ahead(device)
         {
             self.facts.removals.push(DeviceRemoval {
                 after_certificates: self.facts.chain.len(),
                 ..removal
             });
-            self.took();
+            self.took(decided);
         }
     }
 
     /// Look the last change up from now on, and place it in the journal.
-    fn took(&mut self) {
+    fn took(&mut self, position: u64) {
         self.known.go_on(&self.facts);
         // A device and its keys speak for themselves from where they stand ([`JournalIndex`]).
-        if self.position < u64::MAX
+        if position < u64::MAX
             && let Some(entry) = self.set.entries().last()
             && matches!(
                 entry.kind,
                 DeviceSetEntryKind::Removal(_) | DeviceSetEntryKind::RecoveryKeyRotation { .. }
             )
         {
-            let place = (entry.position, self.position);
+            let place = (entry.position, position);
             self.set.journaled([place]);
         }
     }
@@ -883,7 +883,7 @@ impl<'a> History<'a> {
         if matches!(tried, Tried::Counts) {
             // The removal of a device that is not there yet is no entry of the set until it is.
             if self.set.entries().len() > entries {
-                self.took();
+                self.took(self.position);
             }
             self.known.go_on(&self.facts);
             self.applied.push((self.position, change.clone()));
@@ -960,7 +960,7 @@ impl<'a> History<'a> {
                         return Tried::Never;
                     }
                     held.signed_after = Some(after_certificates);
-                    self.ahead.insert(device, held);
+                    self.ahead.insert(device, (self.position, held));
                 }
             }
             DeviceSetChange::RecoveryRotated {
@@ -1058,9 +1058,12 @@ impl<'a> History<'a> {
         let signed_later = (facts.chain[place..].iter())
             .map(|entry| entry.signer)
             .chain(
-                (facts.removals.iter().chain(self.ahead.values()))
-                    .filter(|held| held.signed_after.unwrap_or(held.after_certificates) > place)
-                    .map(|held| held.signer),
+                (facts
+                    .removals
+                    .iter()
+                    .chain(self.ahead.values().map(|(_, removal)| removal)))
+                .filter(|held| held.signed_after.unwrap_or(held.after_certificates) > place)
+                .map(|held| held.signer),
             )
             .chain(
                 (facts.recovery_changes.iter())

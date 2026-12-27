@@ -3692,3 +3692,54 @@ fn a_device_that_a_waiting_settlement_removes_later_may_object_before() {
     let state = c.p.replay_with(&devices, &c.set, &entries, &[], 31 * HOUR);
     assert!(state.contested_recovery().is_some());
 }
+
+#[test]
+fn order_review_early_removal_keeps_its_decision_position() {
+    let p = Principal::new();
+    let mut rng = SeededRng::from_u64(31_150);
+    let parent = SigningKey::generate(&mut rng, KeyClass::Device);
+    let child = SigningKey::generate(&mut rng, KeyClass::Device);
+    let [first, desk, phone] = [43, 64, 65].map(|n| DeviceId::from_bytes([n; 16]));
+    let link = |device, key: &SigningKey, by, signer: &SigningKey| {
+        let cert = DeviceCertificate {
+            principal: p.id,
+            device,
+            device_key: key.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::Device(by),
+            issued_at: at(2),
+        };
+        DeviceSetChange::Admitted {
+            certificate: Signed::sign(cert, signer).unwrap(),
+            signer: signer.verifying_key(),
+        }
+    };
+    let removal = DeviceSetRemoval {
+        principal: p.id,
+        device: phone,
+        removed_at: at(4),
+    };
+    let remove = DeviceSetChange::Removed {
+        removal: Signed::sign(removal, &p.device).unwrap(),
+        signer: p.device.verifying_key(),
+    };
+    let change = |c| IdentityEvent::Record(IdentityRecord::DeviceSet(c));
+    let entries = [
+        (3, change(link(phone, &child, desk, &parent))),
+        (4, change(remove)),
+        (5, change(link(desk, &parent, first, &p.device))),
+    ];
+    let (devices, _) = followed(&p, &p.devices, &p.set(2), &entries);
+    assert!(!devices.device(phone).unwrap().is_active());
+    // What was in force immediately before the third entry?
+    let point = JournalPoint {
+        position: 3,
+        at: at(5),
+    };
+    assert!(
+        !devices
+            .active_device_keys_at(point)
+            .any(|key| key == child.verifying_key())
+    );
+}

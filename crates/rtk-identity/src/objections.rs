@@ -90,8 +90,7 @@ impl<'a> JournalIndex<'a> {
     /// One that no entry has is left out.
     pub(crate) fn counted(&self, device_set: &DeviceSet) -> BTreeMap<u64, Counted> {
         let mut counted = BTreeMap::new();
-        // Since where each device is there, and has the key it has.
-        let mut came: HashMap<DeviceId, u64> = HashMap::new();
+        // Since when each device has its current key.
         let mut keyed: HashMap<DeviceId, u64> = HashMap::new();
         // The code in force, since when each was, and the one before each.
         let mut code = device_set.first_code();
@@ -137,17 +136,16 @@ impl<'a> JournalIndex<'a> {
             match &entry.kind {
                 DeviceSetEntryKind::Certificate(held) => {
                     let place = place(signer).unwrap_or(0);
-                    came.insert(held.statement.device, place);
                     keyed.insert(held.statement.device, place);
                 }
                 DeviceSetEntryKind::DeviceKeyRotation(held) => {
                     keyed.insert(held.device, place(signer).unwrap_or(0));
                 }
-                DeviceSetEntryKind::Removal(held) => {
+                DeviceSetEntryKind::Removal(_) => {
+                    // Only the signer and any settlement code need to be present.
                     if let Some(first) = first() {
-                        let there = came.get(&held.statement.device).copied().unwrap_or(0);
                         let used = settled(first).flatten();
-                        let position = self.entries[first].position.max(signer).max(there);
+                        let position = self.entries[first].position.max(signer);
                         let position = position.max(since(used.as_ref()));
                         let settles = used.is_some();
                         counted.insert(entry.position, Counted { position, settles });
