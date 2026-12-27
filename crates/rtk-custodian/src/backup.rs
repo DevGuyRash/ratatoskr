@@ -170,7 +170,7 @@ impl Custodian {
         let own = backup_key(&seed).public_key();
         let keys = self.inner.keys.backup(own, declaration)?;
         let now = self.now();
-        let (records, retired, mut omitted, mut omitted_secrets, certifier) = self
+        let (records, retired, mut omitted, mut omitted_secrets, pending, certifier) = self
             .read(|state, _| {
                 let (mut kept, mut retired) = (Vec::new(), Vec::new());
                 let mut omitted: BTreeSet<_> = state
@@ -178,10 +178,41 @@ impl Custodian {
                     .values()
                     .map(|pending| pending.principal)
                     .collect();
-                let mut omitted_secrets: BTreeSet<_> = state.pending.keys().copied().collect();
+                let mut omitted_secrets = BTreeSet::new();
                 for (&handle, record) in &state.handles {
                     let policy = &record.bundle.policy;
                     let recipient = self.inner.keys.local_recipient(policy);
+                    let mut standing_handle = handle;
+                    if let Some(pair) = &record.bundle.pair {
+                        let proof = &pair.proof.statement;
+                        standing_handle = proof.primary;
+                        // The public gift names the primary. Back up its two
+                        // envelopes together, never a surviving half or a
+                        // quarantined gate without its rollback-protected history.
+                        let intact = [proof.primary, proof.second].iter().all(|id| {
+                            state.handles.get(id).is_some_and(|member| {
+                                member.bundle.pair == record.bundle.pair
+                                    && member.envelope.is_some()
+                                    && !member.revoked
+                                    && member.bundle.policy.budget.mode.backed_up()
+                                    && member.state.live(&member.bundle.policy, now, now).is_ok()
+                            })
+                        });
+                        if !intact
+                            || now >= proof.expires
+                            || !state
+                                .twins
+                                .get(&proof.primary)
+                                .is_some_and(|gate| !gate.fallback() && !gate.pending())
+                        {
+                            retired.push(policy.handle);
+                            omitted_secrets.insert(standing_handle);
+                            if let Ok(who) = recipient {
+                                omitted.insert(who.principal);
+                            }
+                            continue;
+                        }
+                    }
                     if record.state.live(policy, now, now).is_err()
                         || record.envelope.is_some() && !policy.budget.mode.backed_up()
                     {
@@ -189,28 +220,31 @@ impl Custodian {
                     } else if record.envelope.is_some()
                         && let Ok(who) = &recipient
                         && handle == policy.handle
-                        && standing.contains(&(who.principal, handle, policy.generation))
+                        && standing.contains(&(who.principal, standing_handle, policy.generation))
                     {
-                        kept.push((who.principal, record.clone()));
+                        kept.push((who.principal, standing_handle, record.clone()));
                         continue;
                     }
-                    omitted_secrets.insert(handle);
+                    omitted_secrets.insert(standing_handle);
                     if let Ok(who) = recipient {
                         omitted.insert(who.principal);
                     }
                 }
+                // Restore internal companions before arming their primaries.
+                kept.sort_by_key(|(_, _, r)| r.twin.is_some());
                 Ok((
                     kept,
                     retired,
                     omitted,
                     omitted_secrets,
+                    state.pending.keys().copied().collect::<Vec<_>>(),
                     state.meta.certifier,
                 ))
             })
             .await?;
         let mut held = Vec::with_capacity(records.len());
         let mut included = Vec::with_capacity(records.len());
-        for (who, record) in records {
+        for (who, public, record) in records {
             let envelope = record
                 .envelope
                 .clone()
@@ -221,30 +255,43 @@ impl Custodian {
                 // A halted store still refuses the entire operation.
                 self.read(|_, _| Ok(())).await?;
                 omitted.insert(who);
-                omitted_secrets.insert(id);
+                omitted_secrets.insert(public);
                 continue;
             };
-            included.push((who, id, record.space));
-            held.push(Held {
-                payload: SecretPayload {
-                    handle,
-                    envelopes: vec![envelope],
-                    policy,
-                    authority: record.authority.clone(),
+            if public == id {
+                included.push((who, public, record.space));
+            }
+            held.push((
+                public,
+                Held {
+                    payload: SecretPayload {
+                        handle,
+                        envelopes: vec![envelope],
+                        policy,
+                        authority: record.authority.clone(),
+                    },
+                    facts: AcceptFacts {
+                        creator_root: record.creator_root,
+                        space: record.space,
+                        sequencer: record.sequencer,
+                        twin_of: None,
+                        origin: record.origin,
+                        relay_signers: record.relay_signers.clone(),
+                        activation: None,
+                        recipient_root: record.recipient_root,
+                        held_before: false,
+                    },
                 },
-                facts: AcceptFacts {
-                    creator_root: record.creator_root,
-                    space: record.space,
-                    sequencer: record.sequencer,
-                    twin_of: None,
-                    origin: record.origin,
-                    relay_signers: record.relay_signers.clone(),
-                    activation: None,
-                    recipient_root: record.recipient_root,
-                    held_before: false,
-                },
-            });
+            ));
         }
+        // Either member can be unreadable, even after the other rendered.
+        // Pending imports may share a handle with a valid active generation.
+        included.retain(|(_, id, _)| !omitted_secrets.contains(id));
+        let held = held
+            .into_iter()
+            .filter_map(|(id, entry)| (!omitted_secrets.contains(&id)).then_some(entry))
+            .collect();
+        omitted_secrets.extend(pending);
         let held = Contents {
             held,
             retired,
@@ -330,7 +377,11 @@ impl Custodian {
         .await?;
         let mut count = 0;
         for Held { payload, facts } in held {
+            let companion = crate::PolicyBundle::decode(&payload.policy)?
+                .pair
+                .is_some_and(|p| p.proof.statement.second == payload.handle.id());
             match self.accept_restored(payload, facts).await {
+                Ok(_) if companion => {}
                 Ok(_) => count += 1,
                 Err(error) => {
                     tracing::warn!(outcome = %error.outcome, "a backed-up secret was not restored")

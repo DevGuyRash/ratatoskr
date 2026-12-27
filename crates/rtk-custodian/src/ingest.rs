@@ -280,11 +280,31 @@ impl Custodian {
         if request.origin != IngestOrigin::Exchange {
             return Err(Error::policy("exchange path"));
         }
-        if spec.settlement_url.as_ref().is_some_and(|url| {
-            // Two redemptions under one key are one to its issuer.
-            spec.twin.is_some() || !crate::settle::closes_at_issuer(url, &spec.token_url)
-        }) {
+        if spec
+            .settlement_url
+            .as_ref()
+            .is_some_and(|url| !crate::settle::closes_at_issuer(url, &spec.token_url))
+        {
             return Err(Error::malformed("exchange settlement"));
+        }
+        let policy = PolicyBundle::decode(&request.policy)?.policy;
+        let pair = crate::pair::clause(&policy)?;
+        if pair.is_some() != spec.twin.is_some() {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        if let (Some(clause), Some(second)) = (pair, &spec.twin) {
+            if !self.twin_reviewed(clause, Some(&spec.token_url)) || spec.settlement_url.is_none() {
+                return Err(Outcome::CapabilityAbsent.into());
+            }
+            let other = PolicyBundle::decode(&second.request.policy)?;
+            self.check_request(creator, &second.request, &other)?;
+            crate::pair::validate(&policy, &other.policy)?;
+            if second.request.recipients != request.recipients
+                || second.request.space != request.space
+                || second.request.origin != IngestOrigin::Exchange
+            {
+                return Err(Error::policy("another twin delivery"));
+            }
         }
         let targets = self.creation_targets(creator, &request, approval).await?;
         // Whoever closes the key at the issuer does it only once this call is over.
@@ -301,10 +321,23 @@ impl Custodian {
                 });
             }
         };
-        let policy = PolicyBundle::decode(&request.policy)?.policy;
         self.check_bridge_policy(&policy, request.origin)?;
         let handle = policy.handle;
-        let digest = rtk_crypto::sha256(&request.policy);
+        let digest = if let Some(twin) = &spec.twin {
+            rtk_proto::tagged_digest(
+                "ratatoskr.secret.pair-exchange/1",
+                &(
+                    &request,
+                    &twin.request,
+                    &spec.token_url,
+                    &spec.client_id,
+                    &spec.redirect_uri,
+                    &spec.settlement_url,
+                ),
+            )?
+        } else {
+            rtk_crypto::sha256(&request.policy)
+        };
         // E3 at-most-once: bind the creation to the endpoint's journaled effect key first. A
         // retry under the same key answers the stored result, calls again only after a failure
         // before sending, and is `outcome-unknown` once the code may have reached the issuer.
@@ -332,7 +365,11 @@ impl Custodian {
                 }
                 // Only a retry under a bound key answers without its code; a first redemption
                 // needs one.
-                if spec.code.expose().is_empty() {
+                if spec.code.expose().is_empty()
+                    || spec.twin.as_ref().is_some_and(|t| {
+                        t.code.expose().is_empty() || t.code.expose() == spec.code.expose()
+                    })
+                {
                     return Err(Error::malformed("an exchange needs its authorization code"));
                 }
                 txn.put_attempt(
@@ -341,6 +378,7 @@ impl Custodian {
                         release: None,
                         handle,
                         use_name: crate::settle::EXCHANGE.to_owned(),
+                        pair: spec.twin.as_ref().map(|_| Default::default()),
                         caller: creator.principal,
                         class: rtk_proto::ExternalClass::E3,
                         attempt: spec.attempt_id,
@@ -365,6 +403,7 @@ impl Custodian {
         let issued = self
             .redeem_code(
                 &spec,
+                spec.ext_key,
                 spec.code.expose(),
                 spec.code_verifier.as_ref().map(SecretText::expose),
             )
@@ -391,6 +430,12 @@ impl Custodian {
         self.keep_exchanged(creator, request, &spec, issued, targets)
             .await
             .map_err(|error| {
+                if matches!(
+                    &error.outcome,
+                    Outcome::TwinNotIndependent | Outcome::TwinNotDistinct
+                ) {
+                    return error;
+                }
                 tracing::warn!(outcome = %error.outcome, "an issued credential was not kept");
                 Error::unknown("a credential was issued and is not held here")
             })
@@ -405,29 +450,62 @@ impl Custodian {
         (value, expires_in, issuer_scope): Issued,
         targets: Option<Vec<CustodianRecipient>>,
     ) -> Result<IngestAnswer> {
+        let issuer_expires =
+            expires_in.and_then(|s| self.now().checked_add(rtk_types::DurationMs::from_secs(s)));
         let twin = match &spec.twin {
-            Some(twin) => Some((
-                twin.request.clone(),
-                self.redeem_code(
-                    spec,
-                    twin.code.expose(),
-                    twin.code_verifier.as_ref().map(SecretText::expose),
-                )
-                .await?,
-            )),
+            Some(twin) => {
+                self.transact(|txn, _| {
+                    let pair = txn
+                        .attempt_mut(&spec.ext_key.0)
+                        .and_then(|b| b.pair.as_mut())
+                        .ok_or_else(|| Error::policy("missing pair attempt"))?;
+                    pair.first_issued = true;
+                    Ok(())
+                })
+                .await?;
+                rtk_env::failpoint!("custodian.exchange.before_second")?;
+                Some((
+                    twin.request.clone(),
+                    self.redeem_code(
+                        spec,
+                        crate::settle::companion_key(spec.ext_key)?,
+                        twin.code.expose(),
+                        twin.code_verifier.as_ref().map(SecretText::expose),
+                    )
+                    .await?,
+                ))
+            }
             None => None,
         };
         let entropy = crate::entropy::estimate_kind(&value, request.kind);
         let exposure =
             vec!["the issuer and the custodian, and nothing on the agent's side".to_owned()];
-        let issuer_expires =
-            expires_in.and_then(|s| self.now().checked_add(rtk_types::DurationMs::from_secs(s)));
+        if let Some((_, (other, _, scope))) = &twin {
+            self.transact(|txn, _| {
+                let pair = txn
+                    .attempt_mut(&spec.ext_key.0)
+                    .and_then(|b| b.pair.as_mut())
+                    .ok_or_else(|| Error::policy("missing pair attempt"))?;
+                pair.second_issued = true;
+                Ok(())
+            })
+            .await?;
+            if self.inner.keys.fingerprint(&value) == self.inner.keys.fingerprint(other) {
+                return Err(Outcome::TwinNotDistinct.into());
+            }
+            if !issuer_scope
+                .as_ref()
+                .is_some_and(|s| !s.scopes.is_empty() && Some(s) == scope.as_ref())
+            {
+                return Err(Outcome::TwinNotIndependent.into());
+            }
+        }
         let answer = self
             .create_from(
                 creator,
                 creator.principal,
                 request,
-                targets,
+                targets.clone(),
                 SecretValue::new(value),
                 Some(entropy),
                 true,
@@ -435,8 +513,15 @@ impl Custodian {
                 exposure.clone(),
             )
             .await?;
+        let mut until = issuer_expires.unwrap_or(Timestamp::from_millis(u64::MAX));
         let twin_payload = match twin {
             Some((twin_request, (twin_value, twin_expiry, twin_scope))) => {
+                if let Some(seconds) = twin_expiry {
+                    until = until.min(
+                        self.now()
+                            .saturating_add(rtk_types::DurationMs::from_secs(seconds)),
+                    );
+                }
                 let twin_version = version_id(
                     PolicyBundle::decode(&twin_request.policy)?.policy.handle,
                     PolicyBundle::decode(&twin_request.policy)?
@@ -445,9 +530,11 @@ impl Custodian {
                 );
                 let entropy = crate::entropy::estimate_kind(&twin_value, twin_request.kind);
                 match self
-                    .create(
+                    .create_from(
                         creator,
+                        creator.principal,
                         twin_request,
+                        targets,
                         SecretValue::new(twin_value),
                         Some(entropy),
                         true,
@@ -481,7 +568,7 @@ impl Custodian {
             })
             .await?;
         }
-        let answer = match answer {
+        let mut answer = match answer {
             IngestAnswer::Sealed {
                 payload,
                 exposure,
@@ -495,6 +582,17 @@ impl Custodian {
             },
             other => other,
         };
+        if spec.twin.is_some() {
+            let IngestAnswer::Sealed {
+                payload,
+                twin: Some(companion),
+                ..
+            } = &mut answer
+            else {
+                return Err(Error::unknown("incomplete pair"));
+            };
+            self.bind_pair(payload, companion, &spec.token_url, until)?;
+        }
         // The answer holds envelopes and the handle, never the value: it is stored so a lost
         // answer can be returned again under the same key.
         let output = rtk_codec::to_vec(&answer)?;
@@ -515,6 +613,7 @@ impl Custodian {
     async fn redeem_code(
         &self,
         spec: &ExchangeSpec,
+        key: rtk_proto::ExtKey,
         code: &str,
         verifier: Option<&str>,
     ) -> Result<Issued> {
@@ -547,7 +646,7 @@ impl Custodian {
         if spec.settlement_url.is_some() {
             request.headers.insert(
                 "idempotency-key",
-                http::HeaderValue::from_str(&crate::settle::external(&spec.ext_key))
+                http::HeaderValue::from_str(&crate::settle::external(&key))
                     .map_err(|_| Error::malformed("external key"))?,
             );
         }
@@ -577,7 +676,7 @@ impl Custodian {
             .map_err(|_| Error::unknown("the issuer's credential cannot be read"))?;
         let scope = match (&token.subject, &token.scope) {
             (Some(subject), Some(scope))
-                if !subject.is_empty() && subject.len() <= 512 && scope.len() <= 8192 =>
+                if !subject.trim().is_empty() && subject.len() <= 512 && scope.len() <= 8192 =>
             {
                 Some(crate::state::IssuerScope {
                     issuer: rtk_net::Destination::parse(&spec.token_url)?
@@ -1001,6 +1100,11 @@ impl Custodian {
         bundle: &PolicyBundle,
     ) -> Result<()> {
         let policy = &bundle.policy;
+        if bundle.pair.is_some()
+            || (crate::pair::clause(policy)?.is_some() && request.origin != IngestOrigin::Exchange)
+        {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
         self.check_bridge_policy(policy, request.origin)?;
         policy.validate(self.now())?;
         crate::adapter::slack_sockets::check(&policy.uses)?;

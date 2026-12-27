@@ -426,6 +426,7 @@ fn imported(
     )
     .unwrap();
     let policy = rtk_custodian::PolicyBundle {
+        pair: None,
         policy,
         root: None,
         relays: Vec::new(),

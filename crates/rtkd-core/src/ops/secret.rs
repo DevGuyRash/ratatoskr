@@ -953,6 +953,25 @@ async fn plan_record(
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
     )?;
+    if let Some(read) = policy.uses.iter().find(|c| c.twin.is_some()) {
+        let absent = || {
+            Error::refused(
+                Outcome::CapabilityAbsent,
+                "a twin needs a reviewed pair exchange with issuer settlement",
+            )
+        };
+        let Some(creation::Creation::Exchange(target)) = created else {
+            return Err(absent());
+        };
+        if target.settlement_url.is_none()
+            || policy.require_charged
+            || policy.relay.is_some()
+            || policy.uses.iter().filter(|c| c.twin.is_some()).count() != 1
+            || !rtk_custodian::adapter::twin_review::listed_issuer(read, &target.token_url)
+        {
+            return Err(absent());
+        }
+    }
     if let Some(limit) = ceiling {
         policy.expires = policy.expires.min(created_at.saturating_add(limit));
         policy.validate(created_at).map_err(domain)?;
@@ -1060,7 +1079,31 @@ async fn plan_record(
     let decision = match created {
         None => rtk_codec::to_vec(&policy).map_err(domain)?,
         Some(creation) => rtk_codec::to_vec(&creation::CreationDecision {
-            creation: creation.clone(),
+            creation: {
+                let mut path = creation.clone();
+                if let Some(handle) = metadata.policy.bound_uses.iter().find_map(|b| b.twin) {
+                    let creation::Creation::Exchange(target) = &mut path else {
+                        return Err(Error::refused(
+                            Outcome::CapabilityAbsent,
+                            "paired exchange required",
+                        ));
+                    };
+                    let mut other = policy.clone();
+                    other.handle = handle;
+                    other.lineage = LineageId::from_bytes(random());
+                    other.uses.retain(|u| u.twin.is_some());
+                    for clause in &mut other.uses {
+                        clause.twin = Some(rtk_custodian::ingest::version_id(
+                            policy.handle,
+                            policy.generation,
+                        ));
+                    }
+                    other.reveal = rtk_secrets::policy::Reveal::Never;
+                    other.validate(created_at).map_err(domain)?;
+                    target.companion = Some(Box::new(other));
+                }
+                path
+            },
             display_name: request.display_name.clone(),
             declared_entropy_bits: request.declared_entropy_bits,
             policy: policy.clone(),
@@ -1265,7 +1308,10 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 /// Creation and narrowing use the same adapter grammar and exact destinations.
-fn use_clauses(input: &rtk_api::dto::SecretPolicyInput) -> Result<Vec<UseClause>> {
+fn use_clauses(
+    input: &rtk_api::dto::SecretPolicyInput,
+    generation: Option<Generation>,
+) -> Result<Vec<UseClause>> {
     let mut uses = Vec::new();
     for (index, contained) in input.contained_uses.iter().enumerate() {
         let (form, position) = match &contained.form {
@@ -1339,7 +1385,7 @@ fn use_clauses(input: &rtk_api::dto::SecretPolicyInput) -> Result<Vec<UseClause>
         uses.push(veiled_clause(index, veiled)?);
     }
     for bound in &input.bound_uses {
-        let clause = bound_clause(bound)?;
+        let clause = bound_clause(bound, generation)?;
         if input.adapter_domain.as_ref().is_some_and(
             |domain| !matches!(&clause.form, UseForm::Bound { domain: own, .. } if own == domain),
         ) {
@@ -1370,7 +1416,7 @@ fn policy_from_input(
         ));
     }
     let handle = slot.handle;
-    let uses = use_clauses(&input.policy)?;
+    let uses = use_clauses(&input.policy, Some(slot.generation))?;
     let budget = match &input.policy.budget {
         rtk_api::dto::SecretBudgetInput::None {} => BudgetPolicy {
             mode: BudgetMode::None,
@@ -1506,10 +1552,12 @@ fn veiled_clause(index: usize, input: &rtk_api::dto::VeiledUseInput) -> Result<U
 
 /// A bound use of an adapter built into this binary (§7.11 "Bound uses"): its operation, effect
 /// and typed grammar come from the adapter's schema, and the creator only narrows parameters.
-/// This daemon records no independent adapter review, so every adapter use stays labeled
-/// reveal-equivalent (MRA-4), needs the creator's acknowledgment and controller grant, and
-/// carries a rate, as a contained use does (§25 E1).
-fn bound_clause(input: &rtk_api::dto::BoundUseInput) -> Result<UseClause> {
+/// Only a threshold-accepted paired read can leave the daemon's ordinary
+/// reveal-equivalent classification (§25 E1). No such review ships yet.
+fn bound_clause(
+    input: &rtk_api::dto::BoundUseInput,
+    generation: Option<Generation>,
+) -> Result<UseClause> {
     use rtk_custodian::adapter::{AdapterKind, ParamType};
     let outside = || {
         Error::refused(
@@ -1528,12 +1576,29 @@ fn bound_clause(input: &rtk_api::dto::BoundUseInput) -> Result<UseClause> {
     let operation = manifest
         .operation(&input.operation)
         .map_err(|_| outside())?;
-    if input.twin.is_some() {
-        return Err(Error::refused(
-            Outcome::CapabilityAbsent,
-            "twin gating needs the twin's registered version",
-        ));
-    }
+    let twin = if let Some(handle) = input.twin {
+        let absent = || {
+            Error::refused(
+                Outcome::CapabilityAbsent,
+                "twin gating requires independent review and threshold release acceptance for this build",
+            )
+        };
+        let Some(rtk_api::dto::SecretDestination::Origin { origin, .. }) = &input.destination
+        else {
+            return Err(absent());
+        };
+        if !rtk_custodian::adapter::twin_review::available(manifest.id, operation.name, origin)
+            || input.charged
+        {
+            return Err(absent());
+        }
+        Some(rtk_custodian::ingest::version_id(
+            handle,
+            generation.ok_or_else(absent)?,
+        ))
+    } else {
+        None
+    };
     if input
         .parameters
         .keys()
@@ -1656,7 +1721,11 @@ fn bound_clause(input: &rtk_api::dto::BoundUseInput) -> Result<UseClause> {
             domain: manifest.domain.to_owned(),
         },
         destination,
-        class: UseClass::Mediated(MraClass::Mra4),
+        class: UseClass::Mediated(if twin.is_some() {
+            MraClass::Mra2
+        } else {
+            MraClass::Mra4
+        }),
         parameters,
         effect: operation.effect,
         charged: input.charged,
@@ -1666,7 +1735,7 @@ fn bound_clause(input: &rtk_api::dto::BoundUseInput) -> Result<UseClause> {
             Charge::bits(1).map_err(domain)?
         },
         rate: Some(rate),
-        twin: None,
+        twin,
     })
 }
 
