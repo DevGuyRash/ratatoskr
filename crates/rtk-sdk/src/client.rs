@@ -1519,11 +1519,13 @@ async fn handshake<T: FrameTransport>(
         nonce,
         offer: CapabilityOffer::local(endpoint.offered_capabilities().await?)?,
     };
+    let hello_at = std::time::Instant::now();
     transport.send(Frame::wrap(0, &hello)?).await?;
     let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;
     let challenge: Signed<BrokerChallenge> = frame.open()?;
     let statement = challenge.verify(&endpoint.inner.trust.broker)?.clone();
     statement.check(&hello)?;
+    tracing::debug!(target: "rtk_startup", elapsed = ?hello_at.elapsed(), "broker challenge received");
     // Check the authenticated selection before signing it or sending credentials.
     if !proof.required.is_empty()
         && let Err(error) = endpoint.require_mechanisms(proof.required.to_vec()).await
@@ -1559,6 +1561,7 @@ async fn handshake<T: FrameTransport>(
         expires: endpoint.now().saturating_add(SESSION_LIFETIME),
     };
     let proof = Signed::sign(proof, keys.signing())?;
+    let proof_at = std::time::Instant::now();
     crate::https::prove(
         endpoint,
         &key,
@@ -1585,6 +1588,7 @@ async fn handshake<T: FrameTransport>(
     if ready.session != statement.session {
         return Err(SdkError::Outcome(Outcome::SignatureInvalid));
     }
+    tracing::debug!(target: "rtk_startup", elapsed = ?proof_at.elapsed(), "broker accepted device proof");
     Ok(Ok(Session {
         transport,
         key,
@@ -2599,6 +2603,7 @@ async fn handle_frame(
             .map(|control| control.reply)
             .or_else(|| inflight.domains.remove(&frame.corr))
     {
+        tracing::trace!(target: "rtk_startup", "broker request answered");
         let result = if frame.is::<Refused>() {
             Err(SdkError::Outcome(frame.open::<Refused>()?.outcome))
         } else if frame.is::<Overloaded>() {

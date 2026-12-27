@@ -1965,6 +1965,7 @@ async fn run(
         platform::{ClassContext, HostProbe, Platform, class_report},
         supervisor::{RestartPolicy, Supervisor, SupervisorPlan},
     };
+    let started = std::time::Instant::now();
     rtk_ipc::ensure_secure_socket_dir(&state_dir)?;
     let state_dir = state_dir.canonicalize()?;
     // Before anything of it reaches the network.
@@ -2405,6 +2406,7 @@ async fn run(
         let mut signal_result = Ok(());
         let operator_runtime = context.endpoint()?;
         let retention_endpoint = operator_runtime.endpoint().clone();
+        tracing::debug!(target: "rtk_startup", elapsed = ?started.elapsed(), "serving local API");
         let api_result = api
             .run(async {
                 let signal = shutdown_signal();

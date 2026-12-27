@@ -1456,6 +1456,9 @@ impl EndpointRuntime {
         if rtk_env::JsonLinesSink::requested() {
             command.env(rtk_env::JsonLinesSink::DECISION_TRACE, "1");
         }
+        if tracing::enabled!(target: "rtk_startup", tracing::Level::DEBUG) {
+            command.env("RUST_LOG", "rtk_startup=debug");
+        }
         let child = command
             .arg("--config")
             .arg(directory.join("broker.toml"))
