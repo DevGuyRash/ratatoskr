@@ -70,13 +70,14 @@ impl Person {
             admitted_by: Admitter::Device(by),
             ..self.new_device(f, id, key)
         };
-        self.changes(
-            f,
+        self.changes(f, {
+            let certificate = Signed::sign(certificate, signer).unwrap();
             DeviceSetChange::Admitted {
-                certificate: Signed::sign(certificate, signer).unwrap(),
+                proof: rtk_identity::DeviceProof::direct(&certificate, key).unwrap(),
+                certificate,
                 signer: signer.verifying_key(),
-            },
-        );
+            }
+        });
     }
     fn new_device(&self, f: &Fixture, id: u8, key: &SigningKey) -> DeviceCertificate {
         DeviceCertificate {
@@ -316,7 +317,8 @@ async fn a_contested_recovery_links_nothing() {
     .unwrap();
     let recovered = &admission.certificate;
     let at = recovered.statement.issued_at;
-    set.admit_certificate(recovered.clone(), &first.verifying_key(), at)
+    let evidence = rtk_identity::DeviceProof::direct(recovered, &thief).unwrap();
+    set.admit_certificate(recovered.clone(), &first.verifying_key(), &evidence, at)
         .unwrap();
     set.rotate_recovery_key(
         admission.rotation.clone(),
@@ -666,9 +668,13 @@ async fn a_stolen_device_cannot_end_what_the_authority_reads() {
             admitted_by: Admitter::Device(device(80)),
             ..person.new_device(&f, 1, &key)
         };
-        let change = DeviceSetChange::Admitted {
-            certificate: Signed::sign(certificate, &phone).unwrap(),
-            signer: phone.verifying_key(),
+        let change = {
+            let certificate = Signed::sign(certificate, &phone).unwrap();
+            DeviceSetChange::Admitted {
+                proof: rtk_identity::DeviceProof::direct(&certificate, &key).unwrap(),
+                certificate,
+                signer: phone.verifying_key(),
+            }
         };
         person.changes(&f, change);
     }
@@ -746,9 +752,13 @@ async fn order_review_direct_addition_respects_the_linked_limit() {
             admitted_by: Admitter::Device(first),
             ..person.new_device(&f, 1, &key)
         };
-        let change = DeviceSetChange::Admitted {
-            certificate: Signed::sign(certificate, &person.key).unwrap(),
-            signer: person.key.verifying_key(),
+        let change = {
+            let certificate = Signed::sign(certificate, &person.key).unwrap();
+            DeviceSetChange::Admitted {
+                proof: rtk_identity::DeviceProof::direct(&certificate, &key).unwrap(),
+                certificate,
+                signer: person.key.verifying_key(),
+            }
         };
         person.changes(&f, change);
     }

@@ -845,6 +845,7 @@ impl Endpoint {
                 credential: credential.clone(),
                 authority: identity.authority.clone(),
                 chain: vec![ChainEntry {
+                    proof: rtk_identity::DeviceProof::Enrollment,
                     certificate: presentation.certificate.clone(),
                     signer: enrolled.device_key,
                 }],

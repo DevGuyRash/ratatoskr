@@ -429,6 +429,7 @@ pub(crate) fn install(
         credential: identity.credential.clone(),
         authority: identity.authority.clone(),
         chain: vec![facts::ChainEntry {
+            proof: rtk_identity::DeviceProof::Enrollment,
             certificate: identity.certificate.clone(),
             signer: identity.certificate_signer,
         }],
@@ -922,9 +923,7 @@ impl Endpoint {
         )?)
     }
 
-    /// Sign a device certificate as this device: either this device's own first certificate
-    /// (a new principal's first device admits itself) or, once enrolled, a certificate this
-    /// device admits for another device of the same principal (device linking, §4.3).
+    /// Sign this device's first certificate. Linking another device requires its signed offer.
     pub async fn certify_device(
         &self,
         certificate: DeviceCertificate,
@@ -932,15 +931,11 @@ impl Endpoint {
         let device = self.inner.device;
         let key = self.device_key();
         self.run(move |ctx| {
-            if certificate.admitted_by != Admitter::Device(device) {
+            if certificate.admitted_by != Admitter::Device(device) || certificate.device != device {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            if certificate.device == device {
-                if certificate.device_key != key {
-                    return Err(SdkError::Outcome(Outcome::SignatureInvalid));
-                }
-            } else if ctx.principal()? != certificate.principal {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            if certificate.device_key != key {
+                return Err(SdkError::Outcome(Outcome::SignatureInvalid));
             }
             Ok(Signed::sign(certificate, ctx.inner.keys().signing())?)
         })

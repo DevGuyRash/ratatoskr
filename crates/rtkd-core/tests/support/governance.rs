@@ -348,6 +348,7 @@ impl Fixture {
                 credential: identity.credential.clone(),
                 authority: identity.authority,
                 chain: vec![ChainEntry {
+                    proof: rtk_identity::DeviceProof::Enrollment,
                     certificate: identity.certificate,
                     signer: member.endpoint().device_key(),
                 }],

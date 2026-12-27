@@ -191,6 +191,7 @@ async fn journal_entries_that_arrive_out_of_order_all_count() {
         .unwrap();
     let signer = alice.endpoint.device_key();
     let admitted = DeviceSetChange::Admitted {
+        proof: alice.facts.chain[2].proof.clone(),
         certificate: alice.facts.chain[2].certificate.clone(),
         signer,
     };

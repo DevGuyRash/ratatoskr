@@ -306,6 +306,7 @@ fn told_in(facts: &PrincipalFacts) -> Vec<Told> {
     for (index, entry) in facts.chain.iter().enumerate() {
         if index > 0 {
             let change = DeviceSetChange::Admitted {
+                proof: entry.proof.clone(),
                 certificate: entry.certificate.clone(),
                 signer: entry.signer,
             };

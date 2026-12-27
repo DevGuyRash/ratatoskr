@@ -16,6 +16,7 @@ type Result<T> = std::result::Result<T, IdentityError>;
 /// that signed it (the admitting device or the recovery signer).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainEntry {
+    pub proof: crate::DeviceProof,
     /// The signed certificate.
     pub certificate: Signed<DeviceCertificate>,
     /// The admitting key.
@@ -56,7 +57,7 @@ pub struct RecoveryChange {
 pub struct KeyRotationRecord {
     /// Number of certificates admitted before this rotation.
     pub after_certificates: usize,
-    /// The rotation, signed by the device's previous key.
+    /// The transition, signed by both keys.
     pub rotation: crate::DeviceKeyRotation,
 }
 
@@ -317,9 +318,18 @@ impl Known {
     /// Whether `facts`, whose places these are, have what `change` changes, by it or by another change.
     pub fn has(&self, facts: &DeviceLists, change: &DeviceSetChange) -> bool {
         match change {
-            DeviceSetChange::Admitted { certificate, .. } => {
+            DeviceSetChange::Admitted {
+                certificate,
+                signer,
+                proof,
+            } => {
                 let place = self.devices.get(&certificate.statement.device);
-                place.is_some_and(|place| facts.chain[*place].certificate == *certificate)
+                place.is_some_and(|place| {
+                    let entry = &facts.chain[*place];
+                    entry.certificate == *certificate
+                        && entry.signer == *signer
+                        && entry.proof == *proof
+                })
             }
             DeviceSetChange::Removed { removal, .. } => {
                 self.removed.contains(&removal.statement.device)
@@ -992,7 +1002,11 @@ impl<'a> History<'a> {
                 "it does not check against the recovery code in force",
             ));
         }
+        let IdentityRecord::Recovery { announcement, .. } = record else {
+            return Err(never("no recovery announcement"));
+        };
         let admitted = DeviceSetChange::Admitted {
+            proof: crate::DeviceProof::Recovery(Box::new(announcement.clone())),
             certificate: certificate.clone(),
             signer,
         };
@@ -1087,6 +1101,7 @@ impl<'a> History<'a> {
         }
         match change {
             DeviceSetChange::Admitted {
+                proof,
                 certificate,
                 signer,
             } => {
@@ -1107,12 +1122,13 @@ impl<'a> History<'a> {
                 let recovered = matches!(device.admitted_by, Admitter::RecoverySigner(_));
                 if recovered && self.contradicted
                     || (self.set)
-                        .admit_certificate(certificate.clone(), signer, self.now)
+                        .admit_certificate(certificate.clone(), signer, proof, self.now)
                         .is_err()
                 {
                     return Tried::Never;
                 }
                 self.facts.chain.push(ChainEntry {
+                    proof: proof.clone(),
                     certificate: certificate.clone(),
                     signer: *signer,
                 });

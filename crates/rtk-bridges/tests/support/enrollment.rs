@@ -109,6 +109,7 @@ pub async fn enroll_with(
         credential,
         authority: pki.authority_cert.clone(),
         chain: vec![ChainEntry {
+            proof: rtk_identity::DeviceProof::Enrollment,
             certificate,
             signer: endpoint.device_key(),
         }],

@@ -216,6 +216,8 @@ pub struct PrincipalRecord {
     pub high_risk_withheld_until: Option<Timestamp>,
     /// Signed device admissions, including subsequently revoked devices.
     pub devices: Vec<Signed<DeviceCertificate>>,
+    /// Evidence for each non-initial admission, indexed by the immutable device ID.
+    pub proofs: std::collections::BTreeMap<DeviceId, rtk_identity::DeviceProof>,
     /// The first device's word for the first recovery signer, once it sent it (§4.6).
     #[serde(default)]
     pub recovery_binding: Option<Signed<rtk_identity::RecoveryBinding>>,
@@ -294,18 +296,7 @@ pub struct AuthorityFeed {
     pub events: Vec<(u64, rtk_proto::AuthorityEvent)>,
     pub notifications: Vec<(u64, AuthorityNotification)>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceAdmissionProof {
-    pub certificate_digest: [u8; 32],
-}
-impl Statement for DeviceAdmissionProof {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new(
-            "ratatoskr.authority.device-admission-proof",
-            KeyClass::Device,
-        )
-    }
-}
+pub use rtk_identity::DeviceAdmissionProof;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityFeedRequest {
@@ -1226,6 +1217,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             reissued_from: None,
             high_risk_withheld_until: None,
             devices: vec![result.certificate.clone()],
+            proofs: Default::default(),
             recovery_binding: None,
             recoveries: Vec::new(),
         };
@@ -1596,6 +1588,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 set.admit_certificate(
                     certificate.clone(),
                     &signer,
+                    record
+                        .proofs
+                        .get(&certificate.statement.device)
+                        .ok_or_else(denied)?,
                     certificate.statement.issued_at,
                 )?;
                 if matches!(
@@ -1930,8 +1926,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         certificate.verify(&signer)?;
         proof.verify(&c.device_key)?;
         if c.issued_at > self.clock.now()
-            || proof.statement.certificate_digest
-                != rtk_proto::tagged_digest("ratatoskr.authority.device-certificate", &certificate)?
+            || proof.statement != DeviceAdmissionProof::of(&certificate)?
         {
             return Err(denied());
         }
@@ -1967,15 +1962,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             _ => return Err(denied()),
         };
+        let evidence = rtk_identity::DeviceProof::Direct(proof.signature);
         if let Some(mut set) = self.device_set(&record).await? {
-            set.admit_certificate(certificate.clone(), &signer, self.clock.now())?;
+            set.admit_certificate(certificate.clone(), &signer, &evidence, self.clock.now())?;
         } else {
             certificate.verify(&signer)?;
         }
         proof.verify(&c.device_key)?;
-        if proof.statement.certificate_digest
-            != rtk_proto::tagged_digest("ratatoskr.authority.device-certificate", &certificate)?
-        {
+        if proof.statement != DeviceAdmissionProof::of(&certificate)? {
             return Err(denied());
         }
         let dk = key("device", &c.device)?;
@@ -1985,6 +1979,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let mut entry = self.kt_entry(&record).await?;
         entry.devices.push(c.clone());
+        record.proofs.insert(c.device, evidence);
         record.devices.push(certificate.clone());
         tx.changes.push(self.db.change(pk, &record).await?);
         tx.changes.push(self.db.change(dk, &c.principal).await?);
@@ -2107,6 +2102,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         .await?;
         let mut entry = self.kt_entry(&record).await?;
         entry.devices.push(c.clone());
+        record.proofs.insert(
+            c.device,
+            rtk_identity::DeviceProof::Recovery(Box::new(admission.announcement.clone())),
+        );
         record.devices.push(admission.certificate.clone());
         record.recovery_key = Some(rotation.new_key);
         record.recoveries.push(Recovery {

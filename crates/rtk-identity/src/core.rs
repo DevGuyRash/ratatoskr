@@ -671,6 +671,7 @@ impl DeviceSet {
         &mut self,
         signed: Signed<DeviceCertificate>,
         signer: &VerifyingKey,
+        proof: &crate::DeviceProof,
         now: Timestamp,
     ) -> Result<(), IdentityError> {
         crate::known::verify(&signed, signer)?;
@@ -679,6 +680,7 @@ impl DeviceSet {
             return Err(IdentityError::Invalid("device certificate principal"));
         }
         self.validate_admitter(&certificate, signer, now)?;
+        proof.verify(&signed, signer)?;
         self.append_certificate(signed, certificate)
     }
 
@@ -727,6 +729,7 @@ impl DeviceSet {
         signed: Signed<DeviceCertificate>,
         signer: &VerifyingKey,
         link: &crate::enrollment::LinkApproved,
+        proof: &crate::DeviceProof,
         now: Timestamp,
     ) -> Result<(), IdentityError> {
         if link.approving_device()
@@ -739,7 +742,7 @@ impl DeviceSet {
         {
             return Err(IdentityError::NotAdmitted);
         }
-        self.admit_certificate(signed, signer, now)
+        self.admit_certificate(signed, signer, proof, now)
     }
 
     /// Verifies a candidate certificate against the authenticated set without mutating it. This is

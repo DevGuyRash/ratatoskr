@@ -1383,6 +1383,7 @@ async fn recovery_by_a_device(env: Env) {
         code: None,
     };
     let admitted = IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+        proof: rtk_identity::DeviceProof::Enrollment,
         certificate: certificate.clone().unwrap(),
         signer: code.verifying_key(),
     });

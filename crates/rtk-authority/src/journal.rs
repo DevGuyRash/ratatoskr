@@ -82,6 +82,7 @@ pub struct JournalStanding {
 struct Walk {
     set: DeviceSet,
     devices: Vec<Signed<DeviceCertificate>>,
+    proofs: std::collections::BTreeMap<DeviceId, rtk_identity::DeviceProof>,
     recoveries: Vec<crate::Recovery>,
     changes: Vec<PlacedChange>,
 }
@@ -174,6 +175,7 @@ fn walk(
     let first = record.enrollment.certificate.clone();
     let index = rtk_identity::JournalIndex::of(&journal);
     let base = ChainEntry {
+        proof: rtk_identity::DeviceProof::Enrollment,
         signer: first.statement.device_key,
         certificate: first.clone(),
     };
@@ -199,6 +201,7 @@ fn walk(
         {
             let told = rtk_identity::history::Told {
                 change: DeviceSetChange::Admitted {
+                    proof: record.proofs.get(&c.device).ok_or_else(denied)?.clone(),
                     certificate: certificate.clone(),
                     signer,
                 },
@@ -216,12 +219,16 @@ fn walk(
         }
     }
     let mut devices = vec![first];
+    let mut proofs = std::collections::BTreeMap::new();
     let mut changes = Vec::new();
     let mut recoveries = Vec::new();
     let mut spent = None;
     for (_, change) in history.applied {
         match change {
-            DeviceSetChange::Admitted { certificate, .. } => {
+            DeviceSetChange::Admitted {
+                certificate, proof, ..
+            } => {
+                proofs.insert(certificate.statement.device, proof);
                 if matches!(
                     certificate.statement.admitted_by,
                     Admitter::RecoverySigner(_)
@@ -251,6 +258,7 @@ fn walk(
     Ok(Walk {
         set: history.set,
         devices,
+        proofs,
         changes,
         recoveries,
     })
@@ -374,6 +382,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .copied()
             .collect();
         record.devices = walked.devices;
+        record.proofs = walked.proofs;
         record.recoveries = walked.recoveries;
         let next = DeviceHistory {
             first_code: first_code.filter(|_| record.first_recovery_key() != first_code),

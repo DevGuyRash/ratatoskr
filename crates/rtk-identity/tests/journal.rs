@@ -709,24 +709,22 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
     let replacement_id = DeviceId::from_bytes([44; 16]);
     let surviving = DeviceId::from_bytes([43; 16]);
     let mut devices = p.devices.clone();
+    let issued = Signed::sign(
+        DeviceCertificate {
+            principal: p.id,
+            device: replacement_id,
+            device_key: replacement.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::Device(surviving),
+            issued_at: at(2),
+        },
+        &p.device,
+    )
+    .unwrap();
+    let evidence = rtk_identity::DeviceProof::direct(&issued, &replacement).unwrap();
     devices
-        .admit_certificate(
-            Signed::sign(
-                DeviceCertificate {
-                    principal: p.id,
-                    device: replacement_id,
-                    device_key: replacement.verifying_key(),
-                    client_class: ClientClass::Native,
-                    key_custody: KeyCustody::PrincipalHeld,
-                    admitted_by: Admitter::Device(surviving),
-                    issued_at: at(2),
-                },
-                &p.device,
-            )
-            .unwrap(),
-            &p.device.verifying_key(),
-            at(3),
-        )
+        .admit_certificate(issued, &p.device.verifying_key(), &evidence, at(3))
         .unwrap();
     let announcement = Signed::sign(
         RecoveryAnnouncement {
@@ -927,24 +925,22 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
     let replacement = SigningKey::generate(&mut SeededRng::from_u64(4195), KeyClass::Device);
     let replacement_id = DeviceId::from_bytes([46; 16]);
     let mut devices = p.devices.clone();
+    let issued = Signed::sign(
+        DeviceCertificate {
+            principal: p.id,
+            device: replacement_id,
+            device_key: replacement.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::Device(surviving),
+            issued_at: at(2),
+        },
+        &p.device,
+    )
+    .unwrap();
+    let evidence = rtk_identity::DeviceProof::direct(&issued, &replacement).unwrap();
     devices
-        .admit_certificate(
-            Signed::sign(
-                DeviceCertificate {
-                    principal: p.id,
-                    device: replacement_id,
-                    device_key: replacement.verifying_key(),
-                    client_class: ClientClass::Native,
-                    key_custody: KeyCustody::PrincipalHeld,
-                    admitted_by: Admitter::Device(surviving),
-                    issued_at: at(2),
-                },
-                &p.device,
-            )
-            .unwrap(),
-            &p.device.verifying_key(),
-            at(3),
-        )
+        .admit_certificate(issued, &p.device.verifying_key(), &evidence, at(3))
         .unwrap();
     let announced_by = |key: &SigningKey| {
         IdentityEvent::Record(IdentityRecord::Recovery {
@@ -1164,24 +1160,22 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
 fn second_device(p: &Principal, devices: &mut DeviceSet) -> (DeviceId, SigningKey) {
     let key = SigningKey::generate(&mut SeededRng::from_u64(4160), KeyClass::Device);
     let id = DeviceId::from_bytes([45; 16]);
+    let issued = Signed::sign(
+        DeviceCertificate {
+            principal: p.id,
+            device: id,
+            device_key: key.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::Device(DeviceId::from_bytes([43; 16])),
+            issued_at: at(2),
+        },
+        &p.device,
+    )
+    .unwrap();
+    let evidence = rtk_identity::DeviceProof::direct(&issued, &key).unwrap();
     devices
-        .admit_certificate(
-            Signed::sign(
-                DeviceCertificate {
-                    principal: p.id,
-                    device: id,
-                    device_key: key.verifying_key(),
-                    client_class: ClientClass::Native,
-                    key_custody: KeyCustody::PrincipalHeld,
-                    admitted_by: Admitter::Device(DeviceId::from_bytes([43; 16])),
-                    issued_at: at(2),
-                },
-                &p.device,
-            )
-            .unwrap(),
-            &p.device.verifying_key(),
-            at(3),
-        )
+        .admit_certificate(issued, &p.device.verifying_key(), &evidence, at(3))
         .unwrap();
     (id, key)
 }
@@ -2234,8 +2228,14 @@ impl Recovered {
         )
         .unwrap();
         let mut devices = devices.clone();
+        let evidence = rtk_identity::DeviceProof::direct(&certificate, &key).unwrap();
         devices
-            .admit_certificate(certificate.clone(), &code.verifying_key(), signed_at)
+            .admit_certificate(
+                certificate.clone(),
+                &code.verifying_key(),
+                &evidence,
+                signed_at,
+            )
             .unwrap();
         let (rotation, device_signature) = next_code(p, code, next, &key, hour * HOUR);
         devices
@@ -2587,8 +2587,9 @@ fn whoever_was_there_before_a_recovery_may_object_to_it() {
     )
     .unwrap();
     let mut devices = new.devices.clone();
+    let evidence = rtk_identity::DeviceProof::direct(&link, &linked_key).unwrap();
     devices
-        .admit_certificate(link, &new.key.verifying_key(), at(11 * HOUR))
+        .admit_certificate(link, &new.key.verifying_key(), &evidence, at(11 * HOUR))
         .unwrap();
     let removal = Signed::sign(
         DeviceSetRemoval {
@@ -2675,8 +2676,14 @@ fn whoever_was_there_before_a_recovery_may_object_to_it() {
     };
     let certificate = Signed::sign(certificate, &p.device).unwrap();
     let mut devices = p.devices.clone();
+    let evidence = rtk_identity::DeviceProof::direct(&certificate, &linked_key).unwrap();
     devices
-        .admit_certificate(certificate, &p.device.verifying_key(), at(4 * HOUR))
+        .admit_certificate(
+            certificate,
+            &p.device.verifying_key(),
+            &evidence,
+            at(4 * HOUR),
+        )
         .unwrap();
     let removal = DeviceSetRemoval {
         principal: p.id,
@@ -2855,8 +2862,9 @@ fn a_device_whose_recovery_met_an_objection_names_no_custodian() {
     )
     .unwrap();
     let mut devices = new.devices.clone();
+    let evidence = rtk_identity::DeviceProof::direct(&link, &linked_key).unwrap();
     devices
-        .admit_certificate(link, &new.key.verifying_key(), at(11 * HOUR))
+        .admit_certificate(link, &new.key.verifying_key(), &evidence, at(11 * HOUR))
         .unwrap();
     let custodian = |device: DeviceId, key: &SigningKey| {
         let certificate = CustodianKeyCertificate {
@@ -2992,8 +3000,9 @@ impl Contested {
             &p.device,
         )
         .unwrap();
+        let evidence = rtk_identity::DeviceProof::direct(&link, &phone_key).unwrap();
         p.devices
-            .admit_certificate(link, &p.device.verifying_key(), at(3))
+            .admit_certificate(link, &p.device.verifying_key(), &evidence, at(3))
             .unwrap();
         let set = p.set(2);
         let holding = |key: &SigningKey| {
@@ -3479,6 +3488,7 @@ fn followed(
         panic!("a set begins with a certificate");
     };
     let first = ChainEntry {
+        proof: rtk_identity::DeviceProof::Enrollment,
         certificate: first.clone(),
         signer: p.device.verifying_key(),
     };
@@ -3516,9 +3526,13 @@ fn an_entry_dated_a_year_ahead_moves_no_window_to_object() {
         issued_at: at(HOUR),
         ..new.certificate.statement.clone()
     };
-    let linked = DeviceSetChange::Admitted {
-        certificate: Signed::sign(certificate, &p.device).unwrap(),
-        signer: p.device.verifying_key(),
+    let linked = {
+        let certificate = Signed::sign(certificate, &p.device).unwrap();
+        DeviceSetChange::Admitted {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &desk).unwrap(),
+            certificate,
+            signer: p.device.verifying_key(),
+        }
     };
     let ahead = IdentityEvent::Record(IdentityRecord::DeviceSet(linked));
     let ahead = (365 * 24 * HOUR, ahead);
@@ -3600,9 +3614,13 @@ fn a_code_that_a_contested_device_let_others_put_in_force_ends_with_it() {
         issued_at: at(11 * HOUR),
         ..c.new.certificate.statement.clone()
     };
-    let linked = DeviceSetChange::Admitted {
-        certificate: Signed::sign(certificate, &c.new.key).unwrap(),
-        signer: c.new.key.verifying_key(),
+    let linked = {
+        let certificate = Signed::sign(certificate, &c.new.key).unwrap();
+        DeviceSetChange::Admitted {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &accomplice).unwrap(),
+            certificate,
+            signer: c.new.key.verifying_key(),
+        }
     };
     let (rotation, device_signature) =
         next_code(&c.p, &c.codes[0], &c.codes[1], &accomplice, 12 * HOUR);
@@ -3698,9 +3716,13 @@ fn order_review_early_removal_keeps_its_decision_position() {
             admitted_by: Admitter::Device(by),
             issued_at: at(2),
         };
-        DeviceSetChange::Admitted {
-            certificate: Signed::sign(cert, signer).unwrap(),
-            signer: signer.verifying_key(),
+        {
+            let certificate = Signed::sign(cert, signer).unwrap();
+            DeviceSetChange::Admitted {
+                proof: rtk_identity::DeviceProof::direct(&certificate, key).unwrap(),
+                certificate,
+                signer: signer.verifying_key(),
+            }
         }
     };
     let removal = DeviceSetRemoval {

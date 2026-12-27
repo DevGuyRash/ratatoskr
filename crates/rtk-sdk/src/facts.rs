@@ -577,6 +577,9 @@ impl PrincipalFacts {
             }
             _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
         }
+        if first.proof != rtk_identity::DeviceProof::Enrollment {
+            return Err(Outcome::NotAdmitted.into());
+        }
         // A set its own first device began needs no org's root.
         let mut set = if matches!(
             first.certificate.statement.admitted_by,
@@ -635,7 +638,7 @@ impl PrincipalFacts {
                 changes.apply(position, &mut set, &mut of_removed)?;
             }
             if let Some(entry) = rest.get(position - 1) {
-                set.admit_certificate(entry.certificate.clone(), &entry.signer, now)?;
+                set.admit_certificate(entry.certificate.clone(), &entry.signer, &entry.proof, now)?;
             }
         }
         if set.principal() != self.principal() {

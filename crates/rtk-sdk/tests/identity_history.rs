@@ -113,13 +113,17 @@ async fn an_objection_heard_of_after_a_change_of_key_still_counts() {
     let objected = journaled(&pki, 3, pki.now(), veto);
 
     clock.advance(DurationMs::from_mins(1));
-    let admitted = DeviceSetChange::Admitted {
-        certificate: Signed::sign(
+    let admitted = {
+        let certificate = Signed::sign(
             linked.certificate(principal, Admitter::Device(thief.id), pki.now()),
             &thief.key,
         )
-        .unwrap(),
-        signer: thief.key.verifying_key(),
+        .unwrap();
+        DeviceSetChange::Admitted {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &linked.key).unwrap(),
+            certificate,
+            signer: thief.key.verifying_key(),
+        }
     };
     let admitted = journaled(&pki, 4, pki.now(), IdentityRecord::DeviceSet(admitted));
     clock.advance(DurationMs::from_mins(1));
@@ -135,13 +139,17 @@ async fn an_objection_heard_of_after_a_change_of_key_still_counts() {
     // The journal holds the last device too, but this reader heard of it from elsewhere.
     clock.advance(DurationMs::from_mins(1));
     let mut held = facts().await;
-    held.chain.push(ChainEntry {
-        certificate: Signed::sign(
+    held.chain.push({
+        let certificate = Signed::sign(
             further.certificate(principal, Admitter::Device(linked.id), pki.now()),
             &next,
         )
-        .unwrap(),
-        signer: next.verifying_key(),
+        .unwrap();
+        ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &further.key).unwrap(),
+            certificate,
+            signer: next.verifying_key(),
+        }
     });
     phone.endpoint.record_principal(held).await.unwrap();
     let held = facts().await;
@@ -367,9 +375,13 @@ async fn a_recovered_device_comes_in_with_its_announcement_alone() {
 
     let new = Device::new(21);
     let certificate = new.recovered(alice.principal, &code, pki.now());
-    let entry = ChainEntry {
-        certificate: certificate.clone(),
-        signer: code.verifying_key(),
+    let entry = {
+        let certificate = certificate.clone();
+        ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &new.key).unwrap(),
+            certificate,
+            signer: code.verifying_key(),
+        }
     };
     let notice = rtk_codec::to_vec(&DeviceSetNotice { entry }).unwrap();
     let held = tell("rtk-sdk.device-set", notice).await;
@@ -618,6 +630,7 @@ impl Met {
         let linked = self.alice.link_device(&self.pki, seed).await;
         let admitted = self.alice.facts.chain.last().unwrap().clone();
         self.submit(IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+            proof: admitted.proof,
             certificate: admitted.certificate,
             signer: admitted.signer,
         }))
@@ -801,6 +814,7 @@ async fn a_recovery_is_judged_when_the_journal_is_read() {
     let certificate = new.recovered(met.alice.principal, &code, met.pki.now());
     let admitted = met.alice.facts.chain[1].clone();
     let admitted = IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+        proof: admitted.proof,
         certificate: admitted.certificate,
         signer: admitted.signer,
     });
@@ -916,6 +930,7 @@ async fn a_device_told_with_a_code_does_not_make_the_code_count() {
     assert_eq!(devices(&met.read_by(0).await), own);
     let admitted = met.alice.facts.chain[1].clone();
     met.submit(IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+        proof: admitted.proof,
         certificate: admitted.certificate,
         signer: admitted.signer,
     }))
@@ -1119,9 +1134,13 @@ async fn a_recovery_read_late_brings_no_removed_device_back() {
     let admitted_by = Admitter::Device(met.alice.device);
     let linked = |device: &Device, at| {
         let certificate = device.certificate(principal, admitted_by, at);
-        ChainEntry {
-            certificate: Signed::sign(certificate, &key).unwrap(),
-            signer: key.verifying_key(),
+        {
+            let certificate = Signed::sign(certificate, &key).unwrap();
+            ChainEntry {
+                proof: rtk_identity::DeviceProof::direct(&certificate, &device.key).unwrap(),
+                certificate,
+                signer: key.verifying_key(),
+            }
         }
     };
     let at = met.pki.now();
@@ -1167,10 +1186,12 @@ async fn a_recovery_read_late_brings_no_removed_device_back() {
         rotation,
     };
     let ChainEntry {
+        proof,
         certificate,
         signer,
     } = linked(&desk, now().await);
     let admitted = DeviceSetChange::Admitted {
+        proof,
         certificate,
         signer,
     };
@@ -1826,9 +1847,13 @@ async fn what_was_heard_of_first_does_not_change_what_the_journal_says() {
         let first = (met.alice.device, &key);
         let linked = |device: &Device, (by, key): (DeviceId, &SigningKey), at| {
             let certificate = device.certificate(principal, Admitter::Device(by), at);
-            ChainEntry {
-                certificate: Signed::sign(certificate, key).unwrap(),
-                signer: key.verifying_key(),
+            {
+                let certificate = Signed::sign(certificate, key).unwrap();
+                ChainEntry {
+                    proof: rtk_identity::DeviceProof::direct(&certificate, &device.key).unwrap(),
+                    certificate,
+                    signer: key.verifying_key(),
+                }
             }
         };
         let now = async || {
@@ -1847,6 +1872,7 @@ async fn what_was_heard_of_first_does_not_change_what_the_journal_says() {
             }
         };
         let admitted = |entry: ChainEntry| DeviceSetChange::Admitted {
+            proof: entry.proof,
             certificate: entry.certificate,
             signer: entry.signer,
         };
@@ -1999,15 +2025,20 @@ async fn what_an_earlier_version_kept_is_put_right_once_the_root_is_usable() {
     let named = DeviceSetChange::RecoveryBound {
         binding: binding(principal, &other_code(9_903), &key, since),
     };
-    let phone_in = ChainEntry {
-        certificate: Signed::sign(
+    let phone_in = {
+        let certificate = Signed::sign(
             phone.certificate(principal, Admitter::Device(met.alice.device), met.pki.now()),
             &key,
         )
-        .unwrap(),
-        signer: key.verifying_key(),
+        .unwrap();
+        ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &phone.key).unwrap(),
+            certificate,
+            signer: key.verifying_key(),
+        }
     };
     let admitted = DeviceSetChange::Admitted {
+        proof: phone_in.proof.clone(),
         certificate: phone_in.certificate.clone(),
         signer: phone_in.signer,
     };
@@ -2027,9 +2058,13 @@ async fn what_an_earlier_version_kept_is_put_right_once_the_root_is_usable() {
     let (mut bob, client) = met.others.pop().unwrap();
     client.close().await;
     let mut kept = right.clone();
-    kept.chain.push(ChainEntry {
-        certificate,
-        signer: told.verifying_key(),
+    kept.chain.push({
+        let certificate = certificate;
+        ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &thief.key).unwrap(),
+            certificate,
+            signer: told.verifying_key(),
+        }
     });
     let kept = rtk_codec::to_vec(&kept).unwrap();
     let in_store = |db: &std::path::Path, statement: &str, values: &[&[u8]]| {
@@ -2093,9 +2128,13 @@ async fn a_recovered_device_counts_while_the_journal_is_read_up_to_it() {
         binding: binding(principal, &code, &key, since),
     };
     let phone_in = phone.certificate(principal, Admitter::Device(met.alice.device), met.pki.now());
-    let admitted = DeviceSetChange::Admitted {
-        certificate: Signed::sign(phone_in, &key).unwrap(),
-        signer: key.verifying_key(),
+    let admitted = {
+        let certificate = Signed::sign(phone_in, &key).unwrap();
+        DeviceSetChange::Admitted {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &phone.key).unwrap(),
+            certificate,
+            signer: key.verifying_key(),
+        }
     };
     let certificate = new.recovered(principal, &code, met.pki.now());
     let records = [
@@ -2107,9 +2146,13 @@ async fn a_recovered_device_counts_while_the_journal_is_read_up_to_it() {
     let journal: Vec<_> = journal
         .map(|(at, record)| journaled(&met.pki, at, met.pki.now(), record))
         .collect();
-    met.alice.facts.chain.push(ChainEntry {
-        certificate,
-        signer: code.verifying_key(),
+    met.alice.facts.chain.push({
+        let certificate = certificate;
+        ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &new.key).unwrap(),
+            certificate,
+            signer: code.verifying_key(),
+        }
     });
     let space = met.told(9_912, &code).await;
     let there = [met.alice.device, new.id];
@@ -2136,9 +2179,13 @@ async fn a_key_that_was_told_keeps_nobody_out_of_a_later_page() {
     let code = other_code(9_921);
     let linked = |device: &Device, by, key: &SigningKey| {
         let certificate = device.certificate(principal, Admitter::Device(by), met.pki.now());
-        ChainEntry {
-            certificate: Signed::sign(certificate, key).unwrap(),
-            signer: key.verifying_key(),
+        {
+            let certificate = Signed::sign(certificate, key).unwrap();
+            ChainEntry {
+                proof: rtk_identity::DeviceProof::direct(&certificate, &device.key).unwrap(),
+                certificate,
+                signer: key.verifying_key(),
+            }
         }
     };
     let phone_in = linked(&phone, met.alice.device, &key);
@@ -2151,10 +2198,12 @@ async fn a_key_that_was_told_keeps_nobody_out_of_a_later_page() {
             binding: binding(principal, &code, &key, since),
         },
         DeviceSetChange::Admitted {
+            proof: phone_in.proof.clone(),
             certificate: phone_in.certificate.clone(),
             signer: phone_in.signer,
         },
         DeviceSetChange::Admitted {
+            proof: desk_in.proof,
             certificate: desk_in.certificate,
             signer: desk_in.signer,
         },
@@ -2193,9 +2242,13 @@ async fn an_entry_that_stands_before_what_it_builds_on_counts_wherever_a_page_en
     let (desk, phone) = (Device::new(88), Device::new(89));
     let admitted = |device: &Device, by, key: &SigningKey| {
         let certificate = device.certificate(principal, Admitter::Device(by), met.pki.now());
-        DeviceSetChange::Admitted {
-            certificate: Signed::sign(certificate, key).unwrap(),
-            signer: key.verifying_key(),
+        {
+            let certificate = Signed::sign(certificate, key).unwrap();
+            DeviceSetChange::Admitted {
+                proof: rtk_identity::DeviceProof::direct(&certificate, &device.key).unwrap(),
+                certificate,
+                signer: key.verifying_key(),
+            }
         }
     };
     let desk_in = admitted(&desk, met.alice.device, &key);
@@ -2297,9 +2350,13 @@ impl Journal {
     fn linked(&self, device: &Device, (by, key): (DeviceId, &SigningKey), at: i64) -> ChainEntry {
         let principal = self.met.alice.principal;
         let certificate = device.certificate(principal, Admitter::Device(by), self.at(at));
-        ChainEntry {
-            certificate: Signed::sign(certificate, key).unwrap(),
-            signer: key.verifying_key(),
+        {
+            let certificate = Signed::sign(certificate, key).unwrap();
+            ChainEntry {
+                proof: rtk_identity::DeviceProof::direct(&certificate, &device.key).unwrap(),
+                certificate,
+                signer: key.verifying_key(),
+            }
         }
     }
 
@@ -2379,6 +2436,7 @@ impl Journal {
 
 fn admitted(entry: ChainEntry) -> DeviceSetChange {
     DeviceSetChange::Admitted {
+        proof: entry.proof,
         certificate: entry.certificate,
         signer: entry.signer,
     }
@@ -2489,6 +2547,7 @@ async fn a_removal_dated_ahead_does_not_stand_against_the_next_key_of_another_de
     let next = device_key(99);
     let [desk, other] = [Device::new(93), Device::new(94)];
     let admitted = |entry: ChainEntry| DeviceSetChange::Admitted {
+        proof: entry.proof,
         certificate: entry.certificate,
         signer: entry.signer,
     };
@@ -2525,6 +2584,7 @@ async fn a_told_removal_outlasts_the_next_key_of_its_signer() {
     let entry = journal.linked(&desk, by, 40);
     let read = journal
         .read(vec![DeviceSetChange::Admitted {
+            proof: entry.proof,
             certificate: entry.certificate,
             signer: entry.signer,
         }])
@@ -2547,6 +2607,7 @@ async fn what_a_device_signed_counts_beside_its_next_key() {
     let read = journal
         .read(vec![
             DeviceSetChange::Admitted {
+                proof: entry.proof,
                 certificate: entry.certificate,
                 signer: entry.signer,
             },
@@ -2615,9 +2676,13 @@ async fn a_new_key_counts_again_once_the_removal_does_not() {
     };
     let admitted = |device: &Device, by, key: &SigningKey| {
         let certificate = device.certificate(principal, Admitter::Device(by), pki.now());
-        IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
-            certificate: Signed::sign(certificate, key).unwrap(),
-            signer: key.verifying_key(),
+        IdentityRecord::DeviceSet({
+            let certificate = Signed::sign(certificate, key).unwrap();
+            DeviceSetChange::Admitted {
+                proof: rtk_identity::DeviceProof::direct(&certificate, &device.key).unwrap(),
+                certificate,
+                signer: key.verifying_key(),
+            }
         })
     };
     let linked = entry(admitted(&tablet, alice.device, &key));
@@ -2785,9 +2850,13 @@ async fn a_device_that_was_told_of_does_not_hold_back_the_first_code() {
         Admitter::Device(met.alice.device),
         met.pki.now(),
     );
-    met.alice.facts.chain.push(ChainEntry {
-        certificate: Signed::sign(certificate, &key).unwrap(),
-        signer: key.verifying_key(),
+    met.alice.facts.chain.push({
+        let certificate = Signed::sign(certificate, &key).unwrap();
+        ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &Device::new(95).key).unwrap(),
+            certificate,
+            signer: key.verifying_key(),
+        }
     });
     let bob = &met.others[0].0.endpoint;
     let shown = bob.record_principal(met.alice.facts.clone()).await;
@@ -3601,9 +3670,13 @@ async fn a_full_identity_links_no_device() {
     let by = Admitter::Device(met.alice.device);
     facts.chain.extend((1..DEVICES).map(|number| {
         let device = device_of_many(number);
-        ChainEntry {
-            certificate: Signed::sign(device.certificate(principal, by, since), &key).unwrap(),
-            signer: key.verifying_key(),
+        {
+            let certificate = Signed::sign(device.certificate(principal, by, since), &key).unwrap();
+            ChainEntry {
+                proof: rtk_identity::DeviceProof::direct(&certificate, &device.key).unwrap(),
+                certificate,
+                signer: key.verifying_key(),
+            }
         }
     }));
     alice.record_principal(facts).await.unwrap();
@@ -3613,9 +3686,13 @@ async fn a_full_identity_links_no_device() {
     // Importing a complete card must preserve the recovery reservation too.
     let mut card = alice.identity_facts(principal).await.unwrap();
     let extra = device_of_many(DEVICES);
-    card.chain.push(ChainEntry {
-        certificate: Signed::sign(extra.certificate(principal, by, since), &key).unwrap(),
-        signer: key.verifying_key(),
+    card.chain.push({
+        let certificate = Signed::sign(extra.certificate(principal, by, since), &key).unwrap();
+        ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &extra.key).unwrap(),
+            certificate,
+            signer: key.verifying_key(),
+        }
     });
     let refused = alice.record_principal(card).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::NotAdmitted);

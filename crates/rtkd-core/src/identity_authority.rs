@@ -328,6 +328,12 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
             revoked_devices: Default::default(),
             reissued_from: None,
             high_risk_withheld_until: None,
+            proofs: facts
+                .chain
+                .iter()
+                .skip(1)
+                .map(|entry| (entry.certificate.statement.device, entry.proof.clone()))
+                .collect(),
             devices: facts
                 .chain
                 .into_iter()

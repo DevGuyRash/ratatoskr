@@ -1278,6 +1278,19 @@ pub(crate) fn support_create() -> SpaceCreateRequest {
     }
 }
 
+pub(crate) fn device_signer(dir: &std::path::Path) -> rtk_crypto::SigningKey {
+    use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
+    let machine = MachineId::detect().unwrap();
+    let machine_key = MachineKey::load_or_create(&dir.join("endpoint/machine.key")).unwrap();
+    let keys = FileKeyStore::open(
+        &dir.join("endpoint/keys.rce"),
+        Unlock::MachineKey(&machine_key),
+        &machine,
+    )
+    .unwrap();
+    keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap()
+}
+
 pub(crate) async fn member_pair() -> (Api, Api, OrderedReceipts) {
     member_pair_with_sibling(false).await
 }
@@ -1328,8 +1341,8 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
     if sibling {
         let a = alice.runtime.endpoint();
         let identity = a.identity().await.unwrap();
-        let certificate = a
-            .certify_device(rtk_proto::DeviceCertificate {
+        let certificate = rtk_proto::Signed::sign(
+            rtk_proto::DeviceCertificate {
                 device: runtime.device(),
                 principal: alice.runtime.principal(),
                 device_key: runtime.endpoint().device_key(),
@@ -1337,11 +1350,17 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
                 key_custody: identity.certificate.statement.key_custody.clone(),
                 issued_at: a.now(),
                 admitted_by: rtk_proto::Admitter::Device(a.device()),
-            })
-            .await
-            .unwrap();
+            },
+            &device_signer(alice.directory.path()),
+        )
+        .unwrap();
         let mut facts = a.identity_facts(alice.runtime.principal()).await.unwrap();
         facts.chain.push(rtk_sdk::ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(
+                &certificate,
+                &device_signer(directory.path()),
+            )
+            .unwrap(),
             certificate: certificate.clone(),
             signer: a.device_key(),
         });

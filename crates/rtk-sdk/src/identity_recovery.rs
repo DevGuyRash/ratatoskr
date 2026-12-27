@@ -172,12 +172,14 @@ fn checked(
         return Err(Outcome::DeviceDuplicate.into());
     }
     facts.require_room(&rtk_identity::DeviceSetChange::Admitted {
+        proof: rtk_identity::DeviceProof::Recovery(Box::new(admission.announcement.clone())),
         certificate: admission.certificate.clone(),
         signer,
     })?;
     let announced = admission.announced(signer, ctx.now)?;
     let facts = recovered(
         facts.clone(),
+        &admission.announcement,
         admission.certificate.clone(),
         signer,
         admission.rotation.clone(),
@@ -236,6 +238,7 @@ impl Ignored {
 /// `facts` with the device that `signer`, the recovery code, admitted, and with the next code.
 fn recovered(
     mut facts: PrincipalFacts,
+    announcement: &Signed<RecoveryAnnouncement>,
     certificate: Signed<DeviceCertificate>,
     signer: rtk_crypto::VerifyingKey,
     rotation: Signed<RecoveryKeyRotation>,
@@ -243,6 +246,7 @@ fn recovered(
 ) -> PrincipalFacts {
     let device_key = certificate.statement.device_key;
     facts.chain.push(ChainEntry {
+        proof: rtk_identity::DeviceProof::Recovery(Box::new(announcement.clone())),
         certificate,
         signer,
     });
@@ -270,6 +274,7 @@ pub(crate) fn with_waiting(
     let mut shown: Option<(PrincipalFacts, rtk_identity::DeviceSet)> = None;
     for entry in journal.iter().filter(|entry| entry.position > through) {
         let rtk_identity::IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement,
             certificate: Some(certificate),
             code: Some(code),
             ..
@@ -284,6 +289,7 @@ pub(crate) fn with_waiting(
         }
         let tried = recovered(
             known.clone(),
+            announcement,
             certificate.clone(),
             code.signer,
             code.rotation.clone(),

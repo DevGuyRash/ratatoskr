@@ -378,7 +378,17 @@ async fn recover<P: JournalApplier, J: JournalStore>(
                 }
             },
         };
+        let evidence = if chain.is_empty() {
+            rtk_identity::DeviceProof::Enrollment
+        } else {
+            record
+                .proofs
+                .get(&held.statement.device)
+                .ok_or_else(denied)?
+                .clone()
+        };
         chain.push(rtk_sdk::ChainEntry {
+            proof: evidence,
             certificate: held.clone(),
             signer,
         });
@@ -1010,6 +1020,7 @@ pub(crate) async fn enroll_person(
         credential: result.credential.clone(),
         authority: *authority.clone(),
         chain: vec![rtk_sdk::ChainEntry {
+            proof: rtk_identity::DeviceProof::Enrollment,
             certificate: first.clone(),
             signer,
         }],

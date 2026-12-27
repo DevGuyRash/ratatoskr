@@ -518,6 +518,8 @@ fn recovery_fields<'de, D: serde::Deserializer<'de>>(
 pub enum DeviceSetChange {
     /// A device admitted to the set.
     Admitted {
+        /// Evidence supplied by the admitted device.
+        proof: crate::DeviceProof,
         /// Its certificate.
         certificate: Signed<DeviceCertificate>,
         /// The key that signed it: the admitting device's, or the recovery signer's.
@@ -530,12 +532,12 @@ pub enum DeviceSetChange {
         /// The key that signed it.
         signer: rtk_crypto::VerifyingKey,
     },
-    /// A device rotated its key, the new one signed by the old (§4.5): continuity of the
+    /// A device rotated its key, both keys signing the transition (§4.5): continuity of the
     /// holder, shown to members as a low-key event.
     KeyRotated {
         /// The principal.
         principal: PrincipalId,
-        /// The rotation, signed by the device's previous key.
+        /// The transition, signed by both keys.
         rotation: crate::rotation::DeviceKeyRotation,
     },
     /// The recovery signer rotated, with its previous key and an active device's approval.

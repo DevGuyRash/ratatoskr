@@ -239,12 +239,15 @@ fn recovery_code_admits_a_device_then_rotates_with_its_cosignature() {
         admitted_by: Admitter::RecoverySigner(principal),
         issued_at: Timestamp::from_millis(3),
     };
+    let issued = Signed {
+        signature: old.sign(&candidate).unwrap(),
+        statement: candidate.clone(),
+    };
+    let evidence = rtk_identity::DeviceProof::direct(&issued, &key).unwrap();
     set.admit_certificate(
-        Signed {
-            signature: old.sign(&candidate).unwrap(),
-            statement: candidate.clone(),
-        },
+        issued,
         &old.verifying_key(),
+        &evidence,
         Timestamp::from_millis(3),
     )
     .unwrap();
@@ -268,13 +271,16 @@ fn recovery_code_admits_a_device_then_rotates_with_its_cosignature() {
         issued_at: Timestamp::from_millis(5),
         ..candidate
     };
+    let issued = Signed {
+        signature: old.sign(&candidate).unwrap(),
+        statement: candidate,
+    };
+    let evidence = rtk_identity::DeviceProof::direct(&issued, &key).unwrap();
     assert_eq!(
         set.admit_certificate(
-            Signed {
-                signature: old.sign(&candidate).unwrap(),
-                statement: candidate
-            },
+            issued,
             &old.verifying_key(),
+            &evidence,
             Timestamp::from_millis(5)
         )
         .unwrap_err()
