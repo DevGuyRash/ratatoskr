@@ -183,12 +183,6 @@ pub(crate) fn record(
     let (Some(change), Some(mut parties)) = (statement.claimed_state_change, parties) else {
         return Ok(());
     };
-    if change.is_claim()
-        && let Some(holder) = parties.holder()
-        && !stands(ctx, space, holder)?
-    {
-        parties.release();
-    }
     let counts = parties.take_in(
         (space, request),
         change,
@@ -263,6 +257,8 @@ pub(crate) fn record(
         }
         ctx.tx.put(REMAINING, &key, &remaining)?;
         if !remaining.is_empty() {
+            // This pool, its exhaustion and all later cuts must be reproducible
+            // from the ordered roster and policy alone, even on offline replay.
             let roster = crate::space::shown_roster(ctx, space)?;
             if roster.is_empty() {
                 return Ok(());
@@ -270,7 +266,6 @@ pub(crate) fn record(
             for member in roster {
                 if remaining.contains(&member.device)
                     && policy.holds_at(member.principal, "claim", at)
-                    && still_eligible(ctx, &member, at)?
                 {
                     return Ok(());
                 }
@@ -299,51 +294,6 @@ pub(crate) fn record(
         &statement_key(space, request, annotated.header_digest),
         &annotated.seq,
     )
-}
-
-/// Judge the pool at the signed decline, even on later catch-up. Missing facts
-/// cannot establish that another worker lost eligibility.
-fn still_eligible(
-    ctx: &Ctx<'_>,
-    member: &rtk_proto::DeviceCertificate,
-    at: Timestamp,
-) -> Result<bool> {
-    let Some(facts) = crate::facts::load(ctx.tx, member.principal)? else {
-        return Ok(true);
-    };
-    let set = crate::receive::verdict(facts.device_set_naming(
-        ctx.tx,
-        at,
-        &ctx.inner.trust,
-        member,
-        None,
-    ))?;
-    Ok(set
-        .as_ref()
-        .ok()
-        .and_then(|set| set.device(member.device))
-        .is_none_or(|device| device.is_active()))
-}
-
-/// Whether the holder of a claim is still an active member device.
-fn stands(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
-    if !crate::space::roster(ctx, space)?
-        .iter()
-        .any(|member| member.device == device)
-    {
-        return Ok(false);
-    }
-    let Some(principal) = crate::facts::principal_of(ctx.tx, device)? else {
-        return Ok(true);
-    };
-    Ok(crate::receive::verdict(crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        principal,
-        device,
-    ))?
-    .is_ok())
 }
 
 /// The caller has verified the notice's sequencer signature and payload binding.

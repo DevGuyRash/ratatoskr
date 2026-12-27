@@ -56,7 +56,9 @@ impl RequestParties {
         }
     }
 
-    /// Resolve a sealed appointment against the signer of this exact transition.
+    /// Replay a sequenced transition, resolving appointments against the exact signer.
+    /// The sequencer fences concurrent claims. A higher generation in its log
+    /// supersedes the old lease even before news of a revocation arrives.
     pub fn take_in(
         &mut self,
         target: (rtk_types::SpaceId, RequestId),
@@ -75,7 +77,17 @@ impl RequestParties {
         )?;
         Ok(match valid {
             Some(StateChange::AppointedAccept(_) | StateChange::AppointedResolve(_)) => true,
-            Some(other) => self.take(other, author, generation, at),
+            Some(other) => {
+                let mut next = *self;
+                if other.is_claim() && generation > self.generation {
+                    next.release();
+                }
+                let accepted = next.take(other, author, generation, at);
+                if accepted {
+                    *self = next;
+                }
+                accepted
+            }
             None => false,
         })
     }
