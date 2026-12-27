@@ -84,6 +84,7 @@ pub struct ObjectJournalStore<T> {
     retention_days: Option<u64>,
     clock: Arc<dyn rtk_env::Clock>,
     known: Arc<Mutex<Known>>,
+    registering: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Committed heads remembered at every multiple of this position.
@@ -163,16 +164,17 @@ where
             retention_days: None,
             clock: Arc::new(rtk_env::SystemClock),
             known: Arc::default(),
+            registering: Arc::default(),
         };
-        // The probe has its own permanent reserved key; it is never a journal entry.
-        let mut old = store
-            .request(Method::GET, "_rtk_cas_probe", None, None)
-            .await?;
+        // Each opener tests a fresh object. Sharing it can make another broker's
+        // stale ETag current again on stores that derive the tag from the body.
+        let probe = probe_name("cas")?;
+        let mut old = store.request(Method::GET, &probe, None, None).await?;
         if old.status == StatusCode::NOT_FOUND {
             let created = store
                 .request(
                     Method::PUT,
-                    "_rtk_cas_probe",
+                    &probe,
                     Some(vec![0]),
                     Some(("if-none-match", "*".into())),
                 )
@@ -180,9 +182,7 @@ where
             if !created.status.is_success() && created.status != StatusCode::PRECONDITION_FAILED {
                 return Err(StoreError::Unavailable);
             }
-            old = store
-                .request(Method::GET, "_rtk_cas_probe", None, None)
-                .await?;
+            old = store.request(Method::GET, &probe, None, None).await?;
         }
         if matches!(old.status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
             return Err(StoreError::Invalid(
@@ -203,7 +203,7 @@ where
         let moved = store
             .request(
                 Method::PUT,
-                "_rtk_cas_probe",
+                &probe,
                 Some(changed),
                 Some(("if-match", tag.clone())),
             )
@@ -212,12 +212,7 @@ where
             return Err(StoreError::Fenced);
         }
         let stale = store
-            .request(
-                Method::PUT,
-                "_rtk_cas_probe",
-                Some(vec![2]),
-                Some(("if-match", tag)),
-            )
+            .request(Method::PUT, &probe, Some(vec![2]), Some(("if-match", tag)))
             .await?;
         if stale.status != StatusCode::PRECONDITION_FAILED {
             return Err(StoreError::Invalid("object journal requires linearizable conditional head writes; stale If-Match succeeded".into()));
@@ -225,7 +220,7 @@ where
         let duplicate = store
             .request(
                 Method::PUT,
-                "_rtk_cas_probe",
+                &probe,
                 Some(vec![3]),
                 Some(("if-none-match", "*".into())),
             )
@@ -251,9 +246,8 @@ where
         let mut store = Self::new(endpoint, transport, key).await?;
         store.retention_days = Some(deployment.compliance_retention_days);
         store.clock = clock;
-        let old = store
-            .request(Method::GET, "_rtk_retention_probe", None, None)
-            .await?;
+        let probe = probe_name("retention")?;
+        let old = store.request(Method::GET, &probe, None, None).await?;
         let condition = if old.status == StatusCode::NOT_FOUND {
             ("if-none-match", "*".into())
         } else if old.status.is_success() {
@@ -266,12 +260,7 @@ where
             return Err(StoreError::Unavailable);
         };
         let result = store
-            .request(
-                Method::PUT,
-                "_rtk_retention_probe",
-                Some(vec![0]),
-                Some(condition),
-            )
+            .request(Method::PUT, &probe, Some(vec![0]), Some(condition))
             .await?;
         if !result.status.is_success() {
             return Err(StoreError::Unavailable);
@@ -410,6 +399,17 @@ where
                 .get("x-amz-object-lock-mode")
                 .and_then(|v| v.to_str().ok());
             let retained = retention_date(&stored.headers, "x-amz-object-lock-retain-until-date");
+            // A competing registration may already have extended our version.
+            // Retry against the authenticated, locked registry and check that
+            // it actually contains our scope. Never relax a head write this way.
+            if key == SCOPES
+                && stored.status.is_success()
+                && version_id.is_some()
+                && stored_version != version_id.as_deref()
+                && stored_tag != put_tag
+            {
+                return Err(StoreError::Fenced);
+            }
             if !stored.status.is_success()
                 || version.is_none_or(|v| v.is_empty() || v == "null")
                 || version_id.is_none()
@@ -731,6 +731,8 @@ where
                 if object.tag.is_none() {
                     return Err(StoreError::Invalid("scope registry missing ETag".into()));
                 }
+                self.verify_retention(&object)
+                    .map_err(|_| StoreError::Unavailable)?;
                 decode(&object.body)?
             } else {
                 return Err(StoreError::Unavailable);
@@ -749,6 +751,8 @@ where
         if self.known().registered.contains(&scope) {
             return Ok(());
         }
+        // A burst in this process should not exhaust the CAS retries.
+        let _registration = self.registering.lock().await;
         for _ in 0..16 {
             let (mut scopes, tag) = self.load_scopes().await?;
             let count = scopes.len() as u64;
@@ -759,15 +763,22 @@ where
             let condition = tag
                 .map(|tag| ("if-match", tag))
                 .unwrap_or(("if-none-match", "*".into()));
-            let result = self
+            let result = match self
                 .request(Method::PUT, SCOPES, Some(encode(&scopes)?), Some(condition))
-                .await?;
+                .await
+            {
+                Err(StoreError::Fenced) => continue,
+                other => other?,
+            };
             if result.status.is_success() {
                 self.mark(SCOPES_SERIES, count + 1).await?;
                 self.known().registered = scopes;
                 return Ok(());
             }
-            if result.status != StatusCode::PRECONDITION_FAILED {
+            if !matches!(
+                result.status,
+                StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT
+            ) {
                 return Err(StoreError::Unavailable);
             }
         }
@@ -949,6 +960,14 @@ fn retention_date(headers: &HeaderMap, name: &str) -> Option<time::OffsetDateTim
 fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> StoreResult<T> {
     rtk_codec::from_slice(bytes).map_err(|e| StoreError::unreadable("journal object", &e))
 }
+fn probe_name(kind: &str) -> StoreResult<String> {
+    let mut bytes = [0; 16];
+    let rng: &mut dyn rtk_crypto::Rng = &mut rtk_crypto::OsRng;
+    rng.try_fill_bytes(&mut bytes)
+        .map_err(|_| StoreError::Unavailable)?;
+    Ok(format!("{PROBE}{kind}_probe-{}", hex(&bytes)))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
