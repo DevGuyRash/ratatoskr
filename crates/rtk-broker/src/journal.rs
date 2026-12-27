@@ -1719,15 +1719,6 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             return Ok(());
         }
         let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
-        if matches!(event.scope(), Scope::Principal(_))
-            && (matches!(event, AuthorityEvent::Revocation { .. })
-                || (data.credential.is_some()
-                    && identity_revocation(&event)
-                        .map_err(store_invalid)?
-                        .is_some()))
-        {
-            tx.index_revocation(entry.position()).await?;
-        }
         if let Some(retention) = data.retention {
             let AuthorityEvent::PolicyGeneration { generation, .. } = &event else {
                 return Err(StoreError::Refused(Outcome::Malformed));
@@ -1755,6 +1746,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 && let Ok(rtk_identity::IdentityRecord::Expulsion { expulsion, .. }) =
                     rtk_identity::IdentityRecord::decode(record)
             {
+                tx.index_revocation(entry.position()).await?;
                 let (_, key) = revocation_state(&expulsion.statement.target());
                 tx.put(key, store_encode(&expulsion.statement.at)?).await?;
             }
@@ -1832,6 +1824,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 .await
             }
             AuthorityEvent::Revocation { target, at, .. } => {
+                if matches!(event.scope(), Scope::Principal(_)) {
+                    tx.index_revocation(entry.position()).await?;
+                }
                 let (_, key) = revocation_state(target);
                 tx.put(key, store_encode(at)?).await
             }
@@ -1945,6 +1940,8 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             // submitter may remove the device was decided before it was journaled.
             AuthorityEvent::IdentityRecord { .. } => match removal_in(&event) {
                 Some(removal) => {
+                    // Even without a relay credential this closes local sessions.
+                    tx.index_revocation(entry.position()).await?;
                     let removal = &removal.statement;
                     tx.put(removed_device_key(removal.device), Vec::new())
                         .await?;

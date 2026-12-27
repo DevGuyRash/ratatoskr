@@ -290,6 +290,8 @@ pub(crate) struct Sessions {
     pending: Mutex<HashMap<SessionId, Pending>>,
     live: Mutex<HashMap<SessionId, Arc<Session>>>,
     admission: Arc<tokio::sync::Semaphore>,
+    revocation_page: AtomicU64,
+    recheck: Mutex<BTreeSet<PrincipalId>>,
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -330,6 +332,8 @@ impl Sessions {
             pending: Mutex::default(),
             live: Mutex::default(),
             admission: Arc::new(tokio::sync::Semaphore::new(capacity)),
+            revocation_page: AtomicU64::new(0),
+            recheck: Mutex::default(),
         }
     }
 
@@ -484,6 +488,7 @@ impl Sessions {
         let asker = crate::limits::Subject::Address(address);
         enlist(shared, asker, &certificate).await?;
         verify_certificate(shared, &prove.certificate, &credential, now, false).await?;
+        let page = self.revocation_page.load(Ordering::Acquire);
         if shared
             .is_revoked(certificate.principal, certificate.device)
             .await?
@@ -571,6 +576,7 @@ impl Sessions {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         live.retain(|_, s| s.expires > now && s.closer.reason().is_none());
         live.insert(session.id, session.clone());
+        self.registered(page, caller.principal);
         tracing::info!(device = %caller.device, "session established");
         Ok(session)
     }
@@ -627,6 +633,7 @@ impl Sessions {
         J: JournalStore + Clone + 'static,
     {
         let now = shared.now();
+        let page = self.revocation_page.load(Ordering::Acquire);
         let verified =
             verify_origin(shared, &certificate, &credential, now, origin.is_some()).await?;
         let presented = credential.statement.clone();
@@ -693,6 +700,7 @@ impl Sessions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(session.id, session.clone());
+        self.registered(page, caller.principal);
         tracing::info!(device = %caller.device, ?origin, "server-side session established");
         Ok(session)
     }
@@ -757,30 +765,91 @@ impl Sessions {
         }
     }
 
-    /// Idle sessions, including proxies, learn of another writer's revocations from
-    /// the applied journal projection. Directory checks have an independent schedule.
-    pub(crate) async fn watch_revocations<P, J>(self: Arc<Self>, shared: Arc<Shared<P, J>>)
-    where
+    /// The watcher publishes a page before taking its live snapshot. Either
+    /// that snapshot includes this session or we see the change after insertion.
+    fn registered(&self, page: u64, principal: PrincipalId) {
+        if self.revocation_page.load(Ordering::Acquire) != page {
+            self.recheck
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(principal);
+        }
+    }
+
+    /// Follow every applied page in order, including changes during admission.
+    /// Directory checks have an independent schedule.
+    pub(crate) async fn watch_revocations<P, J>(
+        self: Arc<Self>,
+        shared: Arc<Shared<P, J>>,
+        mut cursor: u64,
+    ) where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        loop {
-            tokio::select! {
-                () = shared.cancel.cancelled() => return,
-                () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
-            }
-            for session in self.sessions() {
-                if session.ended(shared.now()).is_none()
-                    && matches!(
-                        shared
-                            .journal_revoked(None, session.caller.principal, session.caller.device)
-                            .await,
-                        Ok(true)
-                    )
-                {
-                    session.closer.close(Outcome::PolicyDenied);
+        let follow = async {
+            loop {
+                let page = shared
+                    .journals
+                    .primary
+                    .revocations(Some(cursor), shared.limits.catch_up_page)
+                    .await;
+                let mut changed =
+                    std::mem::take(&mut *self.recheck.lock().unwrap_or_else(|e| e.into_inner()));
+                let mut caught_up = true;
+                match page {
+                    Ok(rows) => {
+                        caught_up = rows.len() < shared.limits.catch_up_page;
+                        if let Some(last) = rows.last() {
+                            cursor = last.0;
+                            self.revocation_page.store(cursor, Ordering::Release);
+                        }
+                        for (_, scope, _) in rows {
+                            if let rtk_proto::Scope::Principal(principal) = scope {
+                                changed.insert(principal);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read applied revocations, retrying this page")
+                    }
+                }
+                if !changed.is_empty() {
+                    let affected: Vec<_> = self
+                        .live
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .filter(|s| changed.contains(&s.caller.principal))
+                        .cloned()
+                        .collect();
+                    for session in affected {
+                        if session.ended(shared.now()).is_some() {
+                            continue;
+                        }
+                        let principal = session.caller.principal;
+                        match shared
+                            .journal_revoked(None, principal, session.caller.device)
+                            .await
+                        {
+                            Ok(true) => session.closer.close(Outcome::PolicyDenied),
+                            Ok(false) => {}
+                            Err(_) => {
+                                self.recheck
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(principal);
+                            }
+                        }
+                    }
+                }
+                if caught_up {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             }
+        };
+        tokio::select! {
+            () = shared.cancel.cancelled() => {}
+            () = follow => {}
         }
     }
 
