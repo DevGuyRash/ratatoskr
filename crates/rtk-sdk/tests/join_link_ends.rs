@@ -931,10 +931,11 @@ async fn link_order_older_collection_cannot_release_a_renewed_enrollment() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn link_order_expiry_before_automatic_revocation_has_no_confirmed_cause() {
+async fn link_order_an_earlier_revocation_is_not_an_automatic_ending() {
+    use rtk_links::endpoint::{LinkQuery, REVOKE, capability};
+
     let _turn = turn().await;
-    let clock = common::OffClock::new(0);
-    let world = clocked_world(&clock).await;
+    let world = world().await;
     let (space, thread, _bob, bob_client) = room(&world).await;
     let (guest, client) = stranger(&world, 454).await;
     let alice = &world.alice.endpoint;
@@ -945,10 +946,19 @@ async fn link_order_expiry_before_automatic_revocation_has_no_confirmed_cause() 
     alice.drive_pending_joins(&world.client).await.unwrap();
     decide(&world, link, &seen, CeremonyDecision::Decline).await;
     let mut pause = Some(failpoints::pause("link.before_auto_revoke"));
-    let expires = async {
-        clock.advance(DurationMs::from_hours(1));
+    let revoke = async {
+        // A separate revocation reaches the broker first. Its receipt did not reach the
+        // creator's local link record, so the automatic request will hear only not-found.
+        let cap = capability(rtk_types::LinkLevel::L1).parse().unwrap();
+        world
+            .client
+            .domain_request(cap, REVOKE.into(), LinkQuery { space, link })
+            .await
+            .unwrap();
+        assert!(!alice.link_over(link).await.unwrap());
     };
-    assert!(held_pass(alice, &world.client, &mut pause, expires));
+    assert!(held_pass(alice, &world.client, &mut pause, revoke));
+    assert!(alice.link_over(link).await.unwrap());
     assert!(!alice.link_leaked(link).await.unwrap());
     client.stop().await.ok();
     bob_client.stop().await.ok();
