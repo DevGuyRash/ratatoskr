@@ -295,7 +295,7 @@ fn must(command: &mut Command) -> String {
     assert!(status.success(), "{command:?}: {status} {stdout} {stderr}");
     stdout
 }
-fn systemctl(arguments: &[&str]) -> String {
+pub(crate) fn systemctl(arguments: &[&str]) -> String {
     must(Command::new("/usr/bin/systemctl").args(arguments))
 }
 pub(crate) fn as_user(uid: u32, program: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -564,7 +564,7 @@ fn with(mut options: Vec<String>, more: &[&str]) -> Vec<String> {
     options
 }
 
-fn pid(unit: &str) -> String {
+pub(crate) fn pid(unit: &str) -> String {
     systemctl(&["show", "--property=MainPID", "--value", unit])
         .trim()
         .to_owned()

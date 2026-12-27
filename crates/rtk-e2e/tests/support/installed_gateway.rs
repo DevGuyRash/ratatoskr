@@ -24,6 +24,7 @@ use rtk_sdk::{
     },
 };
 use rtk_testkit::canary::{Canary, CanaryScanner};
+use rtk_testkit::credential_api::CredentialApi;
 use rtk_types::{
     CustodianClass, DurationMs, EffectClass, Generation, LineageId, MraClass, PrincipalId,
     RequestId, SecretHandleId, SecretKind, SpaceId, UseClass,
@@ -48,7 +49,7 @@ fn admin(action: &str) -> Command {
 #[path = "../../../rtk-sdk/tests/common/gifts.rs"]
 mod gifts;
 
-pub const PROOF: &str = "curl as the operator's agent distinguishes a signed webhook from a changed one through the installed gateway. Neither that account nor another can read the gateway's keys or custodian store. Weakened separation withdraws SC-2 live and at restart";
+pub const PROOF: &str = "curl as the operator's agent distinguishes a signed webhook from a changed one through the installed gateway. Neither that account nor another can read the gateway's keys or custodian store. Weakened separation withdraws SC-2 live and at restart. On Unix, repair and republication restore use";
 #[cfg(unix)]
 const ACCOUNT: &str = "rtk-gateway";
 #[cfg(unix)]
@@ -57,6 +58,7 @@ const STATE: &str = "/var/lib/rtk-gateway";
 const PROGRAM: &str = "/opt/ratatoskr/rtk-gateway";
 #[cfg(windows)]
 const PROGRAM: &str = r"C:\Program Files\Ratatoskr\rtk-gateway.exe";
+const CANCEL: &str = "bound:github-actions:cancel_run";
 const USE: &str = "bound:webhook-verify:verify";
 
 #[cfg(unix)]
@@ -157,7 +159,7 @@ fn provision(
     origin
 }
 
-async fn delegate(space: SpaceId, handle: SecretHandleId) -> Zeroizing<String> {
+async fn delegate(space: SpaceId, handles: &[SecretHandleId]) -> Zeroizing<String> {
     #[cfg(unix)]
     let state = Path::new(STATE);
     let args = rtk_api::dto::DelegateCreateRequest {
@@ -165,7 +167,7 @@ async fn delegate(space: SpaceId, handle: SecretHandleId) -> Zeroizing<String> {
         class: Some(rtk_types::DelegateClass::Gd),
         space,
         threads: vec![],
-        secrets: vec![handle],
+        secrets: handles.to_vec(),
         program: None,
         services: vec![],
         assistant: None,
@@ -187,7 +189,13 @@ async fn delegate(space: SpaceId, handle: SecretHandleId) -> Zeroizing<String> {
         if output.status.success() {
             let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
             let result = &answer["reply"]["result"];
-            assert_eq!(result["secrets"], json!([handle]));
+            let granted = result["secrets"].as_array().unwrap();
+            assert_eq!(granted.len(), handles.len());
+            assert!(
+                handles
+                    .iter()
+                    .all(|handle| granted.contains(&json!(handle)))
+            );
             let id = result["credential_proposal"].as_str().unwrap();
             #[cfg(unix)]
             {
@@ -224,6 +232,11 @@ struct Agent<'a> {
     handle: SecretHandleId,
 }
 
+#[cfg(unix)]
+type Pending = std::process::Child;
+#[cfg(windows)]
+type Pending = Vec<u8>;
+
 impl Agent<'_> {
     fn judge(&self, key: &[u8], request: u8, class: &str) -> Value {
         let now = SystemClock.now();
@@ -234,6 +247,10 @@ impl Agent<'_> {
         let request = json!({"space":self.space,"handle":self.handle,"request":RequestId::from_bytes([request;16]),"use_name":USE,
         "args":{"parameters":{"msg_id":"event-1","timestamp":sent,"signature":format!("v1,{signature}")},"content_base64":data_encoding::BASE64.encode(body)},
         "deadline":now.saturating_add(DurationMs::from_mins(5))});
+        self.send(&request, class)
+    }
+
+    fn start(&self, request: &Value) -> Pending {
         let body = request.to_string();
         let url = format!("{}/v1/operations/secret.use", self.origin);
         let args = [
@@ -257,7 +274,7 @@ impl Agent<'_> {
         ];
         let header = Zeroizing::new(format!("Authorization: Bearer {}", self.bearer.as_str()));
         #[cfg(unix)]
-        let stdout = {
+        {
             let mut child = command(self.user, "/usr/bin/curl")
                 .args(args)
                 .stdin(Stdio::piped())
@@ -265,12 +282,10 @@ impl Agent<'_> {
                 .spawn()
                 .unwrap();
             writeln!(child.stdin.take().unwrap(), "{}", header.as_str()).unwrap();
-            let output = child.wait_with_output().unwrap();
-            assert!(output.status.success());
-            output.stdout
-        };
+            child
+        }
         #[cfg(windows)]
-        let stdout = {
+        {
             let (ok, out, err) = self.proof.as_user(
                 self.user,
                 Path::new(r"C:\Windows\System32\curl.exe"),
@@ -279,7 +294,18 @@ impl Agent<'_> {
             );
             assert!(ok, "{err}");
             out.into_bytes()
+        }
+    }
+
+    fn send(&self, request: &Value, class: &str) -> Value {
+        #[cfg(unix)]
+        let stdout = {
+            let output = self.start(request).wait_with_output().unwrap();
+            assert!(output.status.success());
+            output.stdout
         };
+        #[cfg(windows)]
+        let stdout = self.start(request);
         assert!(self.scanner.scan(&stdout).is_empty());
         let (headers, body) = std::str::from_utf8(&stdout)
             .unwrap()
@@ -365,6 +391,41 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
         space,
     } = Box::pin(group::start(&mut env)).await;
     let connection = group::broker_enrollment::connection(&env, &broker, &pki);
+    // Pin the same broker the enrollment uses before starting the gateway.
+    let pins = rtk_testkit::private_tempdir().unwrap();
+    let mut install = Command::new(rtkd_core::service::own_installer().unwrap());
+    install.args(["install", "--system"]);
+    let mut pin = |option: &str, bytes: Vec<u8>| {
+        let path = pins.path().join(option);
+        fs::write(&path, bytes).unwrap();
+        install
+            .arg(option)
+            .arg(format!("gateway={}", path.display()));
+    };
+    pin("--broker", rtk_codec::to_vec(&connection.broker).unwrap());
+    pin("--kt-trust", rtk_codec::to_vec(&connection.kt).unwrap());
+    #[cfg(target_os = "linux")]
+    let (api, token) = {
+        let mut seed = Zeroizing::new([0; 32]);
+        OsRng.fill_bytes(&mut *seed);
+        let token = Zeroizing::new(data_encoding::HEXLOWER.encode(seed.as_slice()));
+        let api = CredentialApi::start(&env.ca, token.as_bytes()).await;
+        pin(
+            "--network",
+            rtk_codec::to_vec(&rtkd_core::custody::NetworkProvision {
+                ca: env.ca.cert_der().to_vec(),
+                destinations: vec![rtkd_core::custody::PinnedDestination {
+                    origin: api.origin(),
+                    addresses: vec!["127.0.0.1".parse().unwrap()],
+                    spki: api.spki(),
+                }],
+                postgres: None,
+            })
+            .unwrap(),
+        );
+        (api, token)
+    };
+    assert!(install.status().unwrap().success());
     let sender = Box::pin(group::broker_enrollment::enroll(
         &broker,
         &pki,
@@ -407,18 +468,22 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
     let entry = member.endpoint.kt_entry(None, 1).await.unwrap().unwrap();
     broker
         .running
-        .kt_append(rtk_kt::LookupIdentifier::Principal(member.principal), entry)
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(member.principal),
+            entry.clone(),
+        )
         .await;
     let origin = provision(&member, &pki, &env, &broker);
     let mut key = Zeroizing::new([0; 32]);
     OsRng.fill_bytes(&mut *key);
     let handle = Box::pin(give(
         &pki,
-        identity,
+        &identity,
         &member,
         (&sender, &sender_client),
         space,
-        &key,
+        key.as_slice(),
+        None,
     ))
     .await;
     #[cfg(windows)]
@@ -437,6 +502,27 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
             .unwrap();
         ca.path().to_owned()
     };
+    let handles = vec![handle];
+    let canaries = vec![Canary::new(key.to_vec()).unwrap()];
+    #[cfg(target_os = "linux")]
+    let (handles, canaries) = {
+        let mut handles = handles;
+        handles.push(
+            Box::pin(give(
+                &pki,
+                &identity,
+                &member,
+                (&sender, &sender_client),
+                space,
+                token.as_bytes(),
+                Some(&api),
+            ))
+            .await,
+        );
+        let mut canaries = canaries;
+        canaries.push(Canary::new(token.as_bytes().to_vec()).unwrap());
+        (handles, canaries)
+    };
     let agent = Agent {
         #[cfg(windows)]
         proof,
@@ -445,8 +531,8 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
         origin: &origin,
         space,
         handle,
-        bearer: delegate(space, handle).await,
-        scanner: CanaryScanner::new([Canary::new(key.to_vec()).unwrap()]).unwrap(),
+        bearer: delegate(space, &handles).await,
+        scanner: CanaryScanner::new(canaries).unwrap(),
     };
     for (request, expected) in [(1, true), (2, false)] {
         let answer = agent.judge(
@@ -497,7 +583,9 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
     #[cfg(unix)]
     {
         private(&agent, other);
-        weakened(&agent, &key).await;
+        #[cfg(target_os = "linux")]
+        interrupted(&agent, handles[1], &api).await;
+        weakened(&agent, &key, &sender, &sender_client, &broker, entry).await;
         fs::remove_file(Path::new(STATE).join("gateway.json")).unwrap();
     }
     sender_client.close().await;
@@ -507,7 +595,14 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
 // The issuer and the credential stay the same. Only the custodian's
 // private directory changes, first with the gateway live and then across startup.
 #[cfg(unix)]
-async fn weakened(agent: &Agent<'_>, key: &[u8; 32]) {
+async fn weakened(
+    agent: &Agent<'_>,
+    key: &[u8; 32],
+    sender: &Member,
+    client: &BrokerClient,
+    broker: &common::TestBroker,
+    entry: rtk_kt::KtEntry,
+) {
     let root = Path::new("/var/lib/rtk-gateway-custodian");
     struct Restore<'a>(&'a Path, fs::Permissions);
     impl Drop for Restore<'_> {
@@ -515,7 +610,7 @@ async fn weakened(agent: &Agent<'_>, key: &[u8; 32]) {
             fs::set_permissions(self.0, self.1.clone()).unwrap();
         }
     }
-    let _restore = Restore(root, fs::metadata(root).unwrap().permissions());
+    let restore = Restore(root, fs::metadata(root).unwrap().permissions());
     fs::set_permissions(root, fs::Permissions::from_mode(0o750)).unwrap();
     let refused = agent.judge(key, 3, "SC-3");
     assert_eq!(refused["reply"]["outcome"], "unsupported-for-recipient");
@@ -528,17 +623,63 @@ async fn weakened(agent: &Agent<'_>, key: &[u8; 32]) {
             .success()
     );
     let config = Path::new(STATE).join("gateway.json");
+    restart(&config).await;
+    let restarted = agent.judge(key, 4, "SC-3");
+    assert_eq!(restarted["reply"]["outcome"], "unsupported-for-recipient");
+    drop(restore);
+    restart(&config).await;
+    // Repair issues a new certificate. Only the journaled replacement, published
+    // by the fixture's authority, can restore standing.
+    assert_eq!(
+        agent.judge(key, 5, "SC-3")["reply"]["outcome"],
+        "unsupported-for-recipient"
+    );
+    sender
+        .endpoint
+        .sync_member_identities(client)
+        .await
+        .unwrap();
+    let principal = entry.principal;
+    let repaired = sender
+        .endpoint
+        .principal_kt_entry(principal, Some(entry), 2)
+        .await
+        .unwrap()
+        .expect("missing replacement certificate");
+    assert!(
+        repaired
+            .custodian_keys
+            .iter()
+            .any(|key| key.custodian_class == CustodianClass::Sc2)
+    );
+    broker
+        .running
+        .kt_append(rtk_kt::LookupIdentifier::Principal(principal), repaired)
+        .await;
+    restart(&config).await;
+    assert_eq!(
+        agent.judge(key, 6, "SC-2")["reply"]["result"]["output"]["valid"],
+        true
+    );
+}
+
+#[cfg(unix)]
+async fn restart(config: &Path) {
     assert!(
         command(ACCOUNT, PROGRAM)
             .arg("stop")
-            .arg(&config)
+            .arg(config)
             .output()
             .unwrap()
             .status
             .success()
     );
-    // The control listener exits as it answers stop. Both service managers
-    // restart the supervisor when its released child exits.
+    wait_ready().await;
+}
+
+#[cfg(unix)]
+async fn wait_ready() {
+    let config = Path::new(STATE).join("gateway.json");
     let end = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -554,17 +695,114 @@ async fn weakened(agent: &Agent<'_>, key: &[u8; 32]) {
         }
         assert!(tokio::time::Instant::now() < end, "gateway did not restart");
     }
-    let restarted = agent.judge(key, 4, "SC-3");
-    assert_eq!(restarted["reply"]["outcome"], "unsupported-for-recipient");
+}
+
+#[cfg(target_os = "linux")]
+async fn interrupted(agent: &Agent<'_>, handle: SecretHandleId, api: &CredentialApi) {
+    use crate::system_install::{pid, systemctl};
+    const GATEWAY: &str = "rtkd-gateway.service";
+    const CUSTODIAN: &str = "rtkd-custodian-gateway.service";
+    let request = |id: u8| {
+        json!({"space":agent.space,"handle":handle,"request":RequestId::from_bytes([id;16]),"use_name":CANCEL,
+        "args":{"parameters":{"owner":"acme","repo":"widgets","run_id":42}},
+        "deadline":SystemClock.now().saturating_add(DurationMs::from_mins(5))})
+    };
+    // Each interrupted call spends one of the three uses. The fourth must never leave custody.
+    for (index, target) in ["gateway", "supervisor", "custodian"]
+        .into_iter()
+        .enumerate()
+    {
+        systemctl(&["reset-failed", GATEWAY, CUSTODIAN]);
+
+        let unit = if target == "custodian" {
+            CUSTODIAN
+        } else {
+            GATEWAY
+        };
+        let previous = pid(unit);
+        let victim = if target == "gateway" {
+            // The service has a single released child. Check its executable before signalling.
+            let supervisor = &previous;
+            let children =
+                fs::read_to_string(format!("/proc/{supervisor}/task/{supervisor}/children"))
+                    .unwrap();
+            let child = children.trim().to_owned();
+            assert_eq!(
+                fs::read_link(format!("/proc/{child}/exe")).unwrap(),
+                Path::new(PROGRAM)
+            );
+            child
+        } else {
+            previous.clone()
+        };
+        let victim = victim.parse::<i32>().unwrap();
+        assert!(victim > 1);
+        let body = request(7 + index as u8);
+        api.hold_completion();
+        let pending = agent.start(&body);
+        tokio::time::timeout(WAIT, api.completion_accepted())
+            .await
+            .expect("destination did not accept cancellation");
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(victim),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        let end = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let now = pid(unit);
+            if now != "0"
+                && now != previous
+                && systemctl(&["show", "--property=ActiveState", "--value", unit]).trim()
+                    == "active"
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < end,
+                "{target} did not restart"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        api.release_completion();
+        let lost = pending.wait_with_output().unwrap();
+        assert!(agent.scanner.scan(&lost.stdout).is_empty());
+        if target == "custodian" {
+            // A broken exchange withdraws standing. Recheck publication on startup.
+            systemctl(&["restart", GATEWAY]);
+        } else {
+            assert!(
+                !lost.status.success(),
+                "{target} returned an unexpected reply"
+            );
+        }
+        wait_ready().await;
+        let replay = agent.send(&body, "SC-2");
+        let reply = &replay["reply"];
+        assert!(
+            reply["outcome"] == "outcome-unknown"
+                || (reply["status"] == "completed"
+                    && reply["result"]["output"] == json!({"outcome":"cancel-requested"})),
+            "{target}: {reply}"
+        );
+        assert_eq!(api.authorized(), index + 1, "{target}");
+        assert_eq!(api.refused(), 0);
+    }
+    let exhausted = agent.send(&request(10), "SC-2");
+    assert_eq!(exhausted["reply"]["outcome"], "secret-budget-exhausted");
+    assert_eq!(api.authorized(), 3);
+    assert_eq!(api.refused(), 0);
+    systemctl(&["reset-failed", GATEWAY]);
 }
 
 async fn give(
     pki: &sdk::Pki,
-    identity: CustodianIdentity,
+    identity: &CustodianIdentity,
     recipient: &Member,
     from: (&Member, &BrokerClient),
     space: SpaceId,
-    value: &[u8; 32],
+    value: &[u8],
+    outside: Option<&CredentialApi>,
 ) -> SecretHandleId {
     let files = rtk_testkit::private_tempdir().unwrap();
     let creator_service = custodian::Custodian::open(group::creator(pki, files.path()))
@@ -573,10 +811,10 @@ async fn give(
     let key = identity.custodian_key;
     let now = from.0.endpoint.now();
     let creator = from.0.principal;
-    let id = 52;
+    let id = if outside.is_some() { 53 } else { 52 };
     let nonce = [id; 32];
     let handle = rtk_proto::secret_handle_id(creator, &nonce).unwrap();
-    let clause = UseClause {
+    let mut clause = UseClause {
         name: USE.into(),
         form: UseForm::Bound {
             adapter: "webhook-verify".into(),
@@ -613,13 +851,48 @@ async fn give(
         }),
         twin: None,
     };
+    let mut budget = BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::None,
+        count: None,
+        slices: vec![],
+    };
+    let mut kind = SecretKind::MacKey;
+    if let Some(api) = outside {
+        kind = SecretKind::Token;
+        clause.name = CANCEL.into();
+        clause.form = UseForm::Bound {
+            adapter: "github-actions".into(),
+            operation: "cancel_run".into(),
+            domain: "ci".into(),
+        };
+        clause.destination = secrets::policy::Destination::Origin {
+            origin: api.origin(),
+            identity_pin: api.spki(),
+        };
+        clause.effect = EffectClass::E3;
+        let fixed = |text: &str| ParameterRule::Enumeration([text.to_owned()].into());
+        clause.parameters = [
+            ("owner".into(), fixed("acme")),
+            ("repo".into(), fixed("widgets")),
+            ("run_id".into(), ParameterRule::Integer { min: 1, max: 100 }),
+        ]
+        .into();
+        budget.mode = BudgetMode::Partitioned;
+        budget.count = Some(3);
+        budget.slices.push(secrets::budget::SliceGrant {
+            id: secrets::SliceId([id; 16]),
+            custodian: key.into(),
+            size: 3,
+        });
+    }
     let policy = UsePolicy {
         handle,
         lineage: LineageId::from_bytes([id; 16]),
         creator,
         generation: Generation(1),
         evidence: secrets::custody::CapabilityEvidence {
-            kind: SecretKind::MacKey,
+            kind,
             recognized_kind: None,
             policy_decrypts: false,
             policy_mints: false,
@@ -636,13 +909,7 @@ async fn give(
         uses: vec![clause],
         relay: None,
         depth: 0,
-        budget: BudgetPolicy {
-            carry: None,
-
-            mode: BudgetMode::None,
-            count: None,
-            slices: vec![],
-        },
+        budget,
         expires: now.saturating_add(DurationMs::from_hours(2)),
         reveal: Reveal::Never,
         acknowledgments: Acknowledgments {
@@ -679,8 +946,8 @@ async fn give(
     .to_bytes();
     let request = IngestRequest {
         space,
-        display_name: "Webhook verifier".into(),
-        kind: SecretKind::MacKey,
+        display_name: policy.uses[0].name.clone(),
+        kind,
         origin: IngestOrigin::Import,
         declared_entropy_bits: Some(256),
         policy: custodian::PolicyBundle {
@@ -699,7 +966,7 @@ async fn give(
             device: recipient.device,
             custodian_key: key,
         }],
-        value_len: 32,
+        value_len: value.len().try_into().unwrap(),
     };
 
     let answer = creator_service
@@ -717,7 +984,7 @@ async fn give(
             generation: Generation(1),
             recipient: recipient.principal,
             destination: policy.uses[0].destination.clone(),
-            use_name: USE.into(),
+            use_name: policy.uses[0].name.clone(),
             expires: policy.expires,
             acknowledgment: "acknowledged: reveal-equivalent".into(),
         },
