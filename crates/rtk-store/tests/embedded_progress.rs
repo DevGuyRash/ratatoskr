@@ -9,6 +9,7 @@ async fn embedded_progress_distinguishes_failures_from_rollback() {
     failed_writes_never_look_like_a_restore().await;
     an_older_local_journal_is_detected_on_its_own().await;
     crash_after_primary_commit().await;
+    a_start_that_cannot_catch_up_names_the_record().await;
 }
 
 async fn failed_writes_never_look_like_a_restore() {
@@ -173,5 +174,31 @@ async fn crash_after_primary_commit() {
         SqlitePrimaryStore::open_observed(&backup, &record)
             .unwrap()
             .1
+    );
+}
+
+async fn a_start_that_cannot_catch_up_names_the_record() {
+    let disk = rtk_testkit::private_tempdir().unwrap();
+    let path = disk.path().join("primary.db");
+    let record = disk.path().join("record");
+    let (store, _) = SqlitePrimaryStore::open_observed(&path, &record).unwrap();
+    rtk_env::failpoints::set("sqlite.progress_sync", rtk_env::failpoints::Action::Error);
+    let result = store
+        .advance_generation(
+            SpaceId::from_bytes([1; 16]),
+            Generation(1),
+            BrokerId::from_bytes([1; 32]),
+        )
+        .await;
+    assert!(result.is_err());
+    drop(store);
+    let said = SqlitePrimaryStore::open_observed(&path, &record)
+        .err()
+        .unwrap()
+        .to_string();
+    rtk_env::failpoints::remove("sqlite.progress_sync");
+    assert!(
+        said.contains(&*record.to_string_lossy()) && said.contains("free space"),
+        "{said}"
     );
 }

@@ -34,3 +34,20 @@ fn storage_claim_needs_independent_answers() {
         }
     }
 }
+
+/// What `server init` of `main` wrote for an operator who answered nothing, and the help's
+/// own placeholder, after the operator adds a layer and a number of days.
+#[test]
+fn the_programs_own_non_answers_are_unqualified() {
+    let qualified: Vec<_> = [
+        "not declared by the operator",
+        "operating system storage",
+        "<METHOD>",
+    ]
+    .into_iter()
+    .filter(|method| {
+        StorageDeclaration::new(Some(EncryptionLayer::Volume), method, Some(42)).qualified()
+    })
+    .collect();
+    assert!(qualified.is_empty(), "{qualified:?}");
+}

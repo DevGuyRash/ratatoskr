@@ -2955,3 +2955,7 @@ async fn a_personal_counter_can_survive_a_home_restore_and_warns_if_missing() {
         "{again:?}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[path = "support/personal.rs"]
+mod personal_starts;
