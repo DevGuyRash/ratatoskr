@@ -1029,7 +1029,9 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
     let shown = signing.next();
     person.home.clock.pass(73 * HOUR);
     signing.say(&format!("CONFIRM {}", text(&shown, "code")));
-    assert!(signing.refusal().contains("separation-required"));
+    let refusal = signing.refusal();
+    assert!(refusal.contains("separation-required"));
+    assert!(refusal.contains("rtkd recovery finish"));
     person.decides(&last.device);
     let (_, current) = person.ask(&last);
     let previous = text(&decides, "device");
