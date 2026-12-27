@@ -213,7 +213,7 @@ async fn carry(revoke: bool) {
         user.endpoint.visible_message(forwarded).await.is_ok()
     })
     .await;
-    // The final user's endpoint hands its custodian the creator's envelope, unchanged.
+    // The final user's endpoint receives the creator's envelope unchanged.
     let received = user
         .endpoint
         .secret_for_custodian(forwarded, custodian.public_key())
@@ -240,6 +240,22 @@ async fn carry(revoke: bool) {
         gifts::standing(&user, gift).await,
         rtk_sdk::SecretStanding::Stands { .. }
     ));
+    // Even a current, signed word from the creator cannot replace a feed
+    // checked independently by the custodian. Refuse before opening the policy.
+    #[cfg(feature = "secret-driver")]
+    {
+        let identity = rtk_custodian::protocol::CustodianIdentity {
+            custodian_key: custodian.public_key(),
+            statement_key: user.endpoint.device_key(),
+            earlier: Vec::new(),
+        };
+        let refused =
+            rtk_sdk::secret_driver::verify(&user.endpoint, identity, gift, forwarded, None)
+                .await
+                .err()
+                .expect("outside recipient cannot supply the original feed");
+        assert_eq!(refused.outcome(), Outcome::UnsupportedForRecipient);
+    }
     // A rotated destination asks through the same carrier. Only the maker
     // answers and no new message of kind secret comes into existence.
     let next =

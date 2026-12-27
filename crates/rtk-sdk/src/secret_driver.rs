@@ -28,6 +28,18 @@ pub async fn verify(
     message: MessageRef,
     source: Option<&crate::KtSource>,
 ) -> Result<Delivery> {
+    // The endpoint can check a carried gift's signed standing, but the
+    // custodian needs its own reader in the space bound into the seal.
+    if message.space != given.space
+        && !sdk
+            .run(move |ctx| {
+                Ok(crate::space::find(ctx.tx, given.space)?
+                    .is_some_and(|record| record.is_followed()))
+            })
+            .await?
+    {
+        return Err(Outcome::UnsupportedForRecipient.into());
+    }
     // One sealed before this custodian rotated its key is still its own (§4.5).
 
     let mut own = vec![identity.custodian_key];
