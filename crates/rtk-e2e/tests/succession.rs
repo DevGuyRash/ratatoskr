@@ -859,11 +859,9 @@ async fn interrupted_posts() {
             assert_eq!(same.link, link);
             let mut another = input.clone();
             another.expiry = e.now().saturating_add(rtk_types::DurationMs::from_hours(1));
-            let error = e
-                .prepare_link(another, origin.clone(), None)
-                .await
-                .err()
-                .expect("a new box requires home authority");
+            let Err(error) = e.prepare_link(another, origin.clone(), None).await else {
+                panic!("a new box requires home authority");
+            };
             assert_eq!(error.outcome(), Outcome::PolicyInputStale);
         }
         let summary = a

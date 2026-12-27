@@ -443,7 +443,7 @@ async fn deployment_with_faults(
         let dir = host
             .join("agents")
             .join(rtk_types::PrincipalId::from_bytes(crate::common::random16()).to_string());
-        rtk_ipc::ensure_secure_socket_dir(&host.join("agents")).unwrap();
+        rtk_ipc::ensure_secure_socket_dir(host.join("agents")).unwrap();
         rtk_ipc::ensure_secure_socket_dir(&dir).unwrap();
         std::fs::write(dir.join("name"), "courier").unwrap();
         std::fs::write(dir.join("unfinished"), b"").unwrap();
