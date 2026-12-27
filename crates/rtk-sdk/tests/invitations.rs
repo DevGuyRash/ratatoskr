@@ -1353,7 +1353,7 @@ async fn whoever_joined_unnoticed_stays_when_a_later_invitation_is_withdrawn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invitation_stops_waiting_for_a_definitively_failed_removal() {
     let _serial = FAILPOINTS.lock().await;
-    let team = Team::new(7521, 4).await;
+    let mut team = Team::new(7521, 4).await;
     for who in [BOB, CAROL, DAVE] {
         team.invite(ALICE, who).await;
         team.until("join", async || team.is_in(who).await).await;
@@ -1377,6 +1377,15 @@ async fn an_invitation_stops_waiting_for_a_definitively_failed_removal() {
         team.status(ALICE, BOB).await,
         Some(IntroductionStatus::Pending)
     );
+    // Save the original permission in the layout used before leave tracking.
+    let db = rusqlite::Connection::open(&team.members[ALICE].db).unwrap();
+    let old: Vec<u8> = db
+        .query_row(
+            "SELECT value FROM sdk_records WHERE kind='admission-permission'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     // An inconclusive attempt keeps both the commit and the wait.
     let unavailable = Held::failing();
     let attempt = alice
@@ -1405,7 +1414,82 @@ async fn an_invitation_stops_waiting_for_a_definitively_failed_removal() {
     })
     .await;
     assert!(team.is_in(BOB).await);
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Accepted)
+    );
+    // Older versions left the failed commit on disk in this permission.
+    assert_eq!(
+        db.execute(
+            "UPDATE sdk_records SET value=?1 WHERE kind='admission-permission' AND value<>?1",
+            [&old]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    team.restart(ALICE).await;
     assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.close().await;
+}
+
+/// A missing outbox row by itself is not proof that somebody has left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_removal_needs_the_roster_to_show_the_departure() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7541, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("join", async || team.is_in(BOB).await).await;
+    team.settled(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    let removal = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.invite(ALICE, BOB).await;
+    let db = rusqlite::Connection::open(&team.members[ALICE].db).unwrap();
+    let old: Vec<u8> = db
+        .query_row(
+            "SELECT value FROM sdk_records WHERE kind='admission-permission'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let hide = "UPDATE sdk_records SET kind='held-index' WHERE kind='outbox-id' AND key=?1";
+    assert_eq!(db.execute(hide, [&removal.0]).unwrap(), 1);
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE sdk_records SET kind='outbox-id' WHERE kind='held-index'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    alice
+        .commit_native_change(&team.clients[ALICE], removal)
+        .await
+        .unwrap();
+    sdk::eventually(alice, || async { team.size(ALICE).await == 1 }).await;
+    assert_eq!(db.execute(hide, [&removal.0]).unwrap(), 1);
+    assert_eq!(
+        db.execute(
+            "UPDATE sdk_records SET value=?1 WHERE kind='admission-permission'",
+            [&old]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    team.restart(ALICE).await;
+    team.until("the return after removal", async || {
+        team.is_in(BOB).await && team.size(ALICE).await == 2
+    })
+    .await;
     team.close().await;
 }
 

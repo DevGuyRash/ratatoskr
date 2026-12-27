@@ -240,13 +240,28 @@ pub(crate) fn open_until(
 }
 /// Whether that yes is for after a removal of `person` that is still to come.
 pub(crate) fn waits_for_removal(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     person: PrincipalId,
     invitation: &InvitationDigest,
 ) -> Result<bool> {
     let held = open_until(ctx, space, person, invitation)?;
-    Ok(held.is_some_and(|(_, ordered)| ordered.is_some()))
+    match held.and_then(|(_, ordered)| ordered) {
+        None => Ok(false),
+        Some(Ordered::Leave) => {
+            Ok(!crate::space_management::leaving_devices(ctx.tx, space, person)?.is_empty())
+        }
+        Some(Ordered::Commit(id)) => match crate::outbox::load(ctx.tx, id)? {
+            // Older installations kept the condition after a definitive refusal.
+            Some(entry) if matches!(entry.state, crate::outbox::EntryState::Failed(_)) => Ok(false),
+            Some(entry) if entry.waits() => Ok(true),
+            // Losing the outbox record is not proof of departure. A successful
+            // removal normally clears the condition with the roster change.
+            _ => Ok(space::shown_roster(ctx, space)?
+                .iter()
+                .any(|member| member.principal == person)),
+        },
+    }
 }
 /// Whether the yes given in the exchange `request` still lets anybody in.
 pub(crate) fn exchange_open(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
