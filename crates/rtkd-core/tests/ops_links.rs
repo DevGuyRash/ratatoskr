@@ -911,6 +911,7 @@ mod shortening {
         now: rtk_types::Timestamp,
         /// The answer of every call that changes something is lost, after it took effect.
         loses_answers: bool,
+        refuse: Option<&'static str>,
     }
 
     impl ShlinkUse for FakeCustody {
@@ -927,6 +928,9 @@ mod shortening {
             parameters: BTreeMap<String, Parameter>,
             permit: &EffectPermit,
         ) -> rtkd_core::Result<ShlinkAnswer> {
+            if self.refuse == Some(operation) {
+                return Ok(ShlinkAnswer { result: rtk_proto::UseResult::Refused(Outcome::PolicyDenied),before_call:true });
+            }
             if operation == "delete" {
                 assert_eq!(permit.class, rtk_proto::ExternalClass::E2);
             }
@@ -1044,13 +1048,16 @@ mod shortening {
             .unwrap();
             Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls)
         };
+        let caller=runtime.principal();
         let custody = || FakeCustody {
+            refuse:None,
             network: network.clone(),
             origin: origin.clone(),
-            caller: runtime.principal(),
+            caller,
             now,
             loses_answers: false,
         };
+        let (pending, address) = {
         let client = runtime.sequencer().await.unwrap();
         let broker = format!("https://127.0.0.1:{}", server.local_addr().port());
         let create = || async {
@@ -1267,6 +1274,27 @@ mod shortening {
                 .unwrap()
                 .is_empty()
         );
+        let link=create().await;
+        let short=client.shorten_link(link,&system).await.unwrap();
+        client.revoke_link(space,link).await.unwrap();
+        for (operation,expected) in [("lookup", Outcome::TargetUnavailable),("delete",Outcome::PolicyDenied)] {
+            let blocked=Shortener::new(FakeCustody {refuse:Some(operation),..custody()},origin.clone()).for_deletion(runtime.endpoint());
+            let error=client.unshorten_link(link,&blocked).await.unwrap_err();
+            assert_eq!(rtk_types::HasOutcome::outcome(&error),expected);
+            assert_eq!(redirects(short.as_str().to_owned()).await,302);
+        }
+        (link,short)
+        };
+        runtime.shutdown().await;
+        drop(runtime);
+        let reopened=rtkd_core::endpoint::EndpointRuntime::open(_state.path()).await.unwrap();
+        reopened.start_remote_broker(&format!("wss://127.0.0.1:{}/v1/ws",server.local_addr().port())).await.unwrap();
+        assert_eq!(reopened.endpoint().links_to_unshorten().await.unwrap(),vec![pending]);
+        let system=Shortener::new(custody(),origin.clone()).for_deletion(reopened.endpoint());
+        reopened.sequencer().await.unwrap().unshorten_link(pending,&system).await.unwrap();
+        let response=network.send(HttpRequest::new(http::Method::GET, Destination::parse(address.as_str()).unwrap(),zeroize::Zeroizing::new(Vec::new())),Limits::default(),SendProgress::default()).await.unwrap();
+        assert_eq!(response.status,http::StatusCode::NOT_FOUND);
+        reopened.shutdown().await;
         server.shutdown().await;
     }
 }
