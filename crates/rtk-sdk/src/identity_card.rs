@@ -534,18 +534,34 @@ impl Endpoint {
         if cards.len() > MAX_INVITATION {
             return Err(Outcome::Malformed.into());
         }
-        self.run_changed(move |ctx| {
-            for card in cards {
-                card.begun(ctx.now)?;
-                card.take(ctx)?;
-            }
-            Ok(())
-        })
-        .await?;
+        let (inviter, device) = (invitation.inviter, invitation.inviter_device);
+        let missing = self
+            .run_changed(move |ctx| {
+                let mut sender = None;
+                for card in cards {
+                    card.begun(ctx.now)?;
+                    if card.principal() == inviter {
+                        sender = Some(card.clone());
+                    }
+                    card.take(ctx)?;
+                }
+                Ok(if facts::load(ctx.tx, inviter)?.is_none() {
+                    sender
+                } else {
+                    None
+                })
+            })
+            .await?;
         let Some(kt) = kt else {
             return Ok(());
         };
-        let (inviter, device) = (invitation.inviter, invitation.inviter_device);
+        // A named handoff has no enclosing introduction to refresh. If the card
+        // predates a witnessed lookup, there is no stored principal to refresh yet.
+        if let Some(mut card) = missing {
+            let (_, proof) = self.proof_of_stranger(kt, inviter).await?;
+            card.shown_by(proof);
+            self.run_changed(move |ctx| card.learn(ctx)).await?;
+        }
         let answered = match self.refresh_aged_lookup(kt, inviter).await {
             // Whoever answers for the log is not trusted. What the log did not sign is no word of it,
             // so it ends nothing either.
