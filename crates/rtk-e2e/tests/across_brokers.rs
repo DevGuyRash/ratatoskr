@@ -44,8 +44,9 @@ struct Org {
     broker: Option<Process>,
     env: Env,
     device: rtk_types::DeviceId,
-    /// The key with which the person answers on a device apart from the daemon's machine, which is
-    /// where somebody who has one decides (§20.1).
+    /// Signs the person's answers as from a separate device, where the daemon expects those of somebody
+    /// who has one (§20.1). It is the daemon's own key: this stands in for the form of such an answer
+    /// and does not show that a device operated apart from the daemon gave it.
     apart: Option<rtk_crypto::SigningKey>,
 }
 
