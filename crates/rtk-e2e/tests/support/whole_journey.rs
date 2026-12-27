@@ -136,7 +136,14 @@ async fn journey(backend: Backend, pb: u8) {
         thread,
         principal: a_id.principal,
     };
-    if lost {
+    let mut reader = if lost {
+        // A will have observed a newer primary than the one we restore.
+        // Keep a separate space member offline across the two attempts.
+        let mut daemon = agents.pop().unwrap();
+        let identity = attach(&daemon, &remote).await;
+        assert_ne!(identity.principal, a.principal);
+        assert_ne!(identity.principal, b.principal);
+        join::admit(&b.daemon, &daemon, space).await;
         let role = b
             .daemon
             .call::<ops::RoleCreate>(&RoleWriteRequest {
@@ -145,7 +152,7 @@ async fn journey(backend: Backend, pb: u8) {
                 if_generation: Generation(0),
                 rights: vec!["reconcile".parse().unwrap()],
                 constraints: vec![],
-                holders: vec![a.principal],
+                holders: vec![identity.principal],
                 parents: vec![],
                 expires: None,
                 reason: "inspect the restored claims from another device".into(),
@@ -157,7 +164,16 @@ async fn journey(backend: Backend, pb: u8) {
             Some(&Outcome::DurablyQueued),
             "{role:?}"
         );
-    }
+        drop(daemon.process.take());
+        Some(Endpoint {
+            daemon,
+            space,
+            thread,
+            principal: identity.principal,
+        })
+    } else {
+        None
+    };
     for principal in [b.principal, a.principal] {
         completed(
             b.daemon
@@ -351,11 +367,26 @@ async fn journey(backend: Backend, pb: u8) {
                 reason: Some(rtk_types::UnknownReason::EvidenceGap)
             }
         );
-        // The former executor can inspect all outstanding decisions, even
-        // though only B appears in the active claims for this request.
-        a.daemon.restart().await;
-        attach(&a.daemon, &remote).await;
-        let other = pending(&a, request)
+        let reader = reader.as_mut().unwrap();
+        reader.daemon.restart().await;
+        attach(&reader.daemon, &remote).await;
+        until("the offline reader catches up to the request", || async {
+            matches!(
+                reader
+                    .daemon
+                    .call::<ops::RequestGet>(&RequestRef { space, request })
+                    .await
+                    .reply,
+                Reply::Completed {
+                    result: RequestDetail {
+                        request: Some(ReadableMessage::Readable { .. }),
+                        ..
+                    }
+                }
+            )
+        })
+        .await;
+        let other = pending(reader, request)
             .await
             .expect("separate reader sees the gap");
         assert!(other.may_reconcile && other.evidence_gap, "{other:?}");
@@ -377,7 +408,7 @@ async fn journey(backend: Backend, pb: u8) {
         .await;
         assert_eq!(approved_attempt, Some(original_attempt.attempt_id));
         until("the other reader sees the decision", || async {
-            pending(&a, request).await.is_none()
+            pending(reader, request).await.is_none()
         })
         .await;
         eprintln!("PB4: restart B and check the proposal and reconciliation inbox");

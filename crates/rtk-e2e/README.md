@@ -70,7 +70,7 @@ Run `cargo test --locked -p rtk-e2e --test extensions whole_journey::sqlite_pb3 
 | `sqlite_pb1` | `postgres_pb1` | No attempt. B makes the first call. |
 | `sqlite_pb2` | `postgres_pb2` | Attempt without a call. Reconcile as not done. E2 provider ignores keys. |
 | `sqlite_pb3` | `postgres_pb3` | Call without outcome. Restore intact and reconcile as done. |
-| `sqlite_pb4` | `postgres_pb4` | Recorded outcome. Restore with the later evidence missing. Require fail-closed and the named gap before recovering the missing objects and seeking a confirmed decision. B’s own shell must leave the proposal pending. A separately enrolled device of B confirms it. Restart B and require both the proposal and the gap to be gone. The explanation must still name the approved attempt and the confirmed decision. |
+| `sqlite_pb4` | `postgres_pb4` | Recorded outcome. Restore with the later evidence missing. Require fail-closed and the named gap before recovering the missing objects and seeking a confirmed decision. B’s own shell must leave the proposal pending. A third space member who was offline across the backup sees the same gap without holding a claim. A separately enrolled device of B confirms it. Restart B and require both the proposal and the gap to be gone. The explanation must still name the approved attempt and the confirmed decision. |
 | `sqlite_pb5` | `postgres_pb5` | At least once, first response lost. Count duplicate and restore intact after result queueing. |
 
 | PRD lines | Native observation or gap |
