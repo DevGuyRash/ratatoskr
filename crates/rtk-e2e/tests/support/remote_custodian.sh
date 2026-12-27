@@ -88,7 +88,7 @@ case "$driver" in
     secret-tool clear ratatoskr-custodian signing
     refuses 'target-unavailable.*Secret Service'
     random_hex | secret-tool store --label=wrong ratatoskr-custodian signing
-    refuses 'policy-denied.*unlock'
+    refuses 'decrypt-failed.*unlock'
     secret-tool store --label=custody ratatoskr-custodian signing < /root/original
     ;;
 esac
