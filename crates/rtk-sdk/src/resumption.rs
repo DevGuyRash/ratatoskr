@@ -21,13 +21,8 @@ impl Endpoint {
     /// learns of them.
     pub async fn resume_from_copy(&self, logged: BTreeSet<PrincipalId>) -> Result<usize> {
         self.run_changed(move |ctx| {
-            for ticket in [
-                kind::ENROLLMENT_TICKET,
-                kind::REISSUE_TICKET,
-                kind::PENDING_REISSUE,
-            ] {
-                ctx.tx.delete_prefix(ticket, &[])?;
-            }
+            ctx.tx.delete_prefix(kind::ENROLLMENT_TICKET, &[])?;
+            crate::identity_ticket::resume_reissues(ctx, &logged)?;
             let mut unmet = 0;
             for principal in &logged {
                 if crate::facts::load(ctx.tx, *principal)?.is_none() {

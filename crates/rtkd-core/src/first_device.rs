@@ -43,27 +43,9 @@ const PAGE: &str = include_str!("first_device/passkey.html");
 /// that got lost costs the person nothing.
 const RECIPIENT: &str = "first-device-recovery";
 
-/// Enroll this computer as the first device of the person `invitation` invites. The state directory
-/// has to be connected to the organization's server (`rtk connect`) and unused otherwise. Run again
-/// after an interruption, it goes on where it stopped.
-pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
-    enroll_with(state, || Ok(zeroize::Zeroizing::new(invitation.to_owned()))).await
-}
-
-/// Read the invitation file only if enrollment still needs it.
+/// Enroll this computer as a person's first device. Read the invitation file only
+/// if enrollment still needs it. An installed device can finish transcription offline.
 pub async fn enroll_from_file(state: &Path, invitation: &Path) -> Result<()> {
-    enroll_with(state, || {
-        Ok(zeroize::Zeroizing::new(std::fs::read_to_string(
-            invitation,
-        )?))
-    })
-    .await
-}
-
-async fn enroll_with(
-    state: &Path,
-    read: impl FnOnce() -> Result<zeroize::Zeroizing<String>>,
-) -> Result<()> {
     let runtime = EndpointRuntime::open(state).await?;
     let endpoint = runtime.endpoint();
     let keys = runtime.identity_keys()?;
@@ -82,7 +64,7 @@ async fn enroll_with(
         Err(error) => return Err(domain(error)),
     }
     runtime.enrollment()?;
-    let invitation = read()?;
+    let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
     let invitation = invitation.as_str();
     let (invited, ticket) = Invited::read(&runtime, invitation).await?;
     if ticket.mode != rtk_identity::EnrollmentMode::HumanFirstDevice {
@@ -204,6 +186,15 @@ async fn show_code(
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "first-device recovery code"))?;
     let secret = recipient.open(sealed.proposal, &sealed.code)?;
+    // The original envelope survives a rotation. Show it only while this
+    // device still recognizes the signer the code would give the person.
+    let key = crate::recovery::signer(&secret)?.verifying_key();
+    if endpoint.recovery_signer().await.map_err(domain)? != Some(key) {
+        recipient.discard(runtime)?;
+        return Err(Error::denied(
+            "the recovery code from enrollment is no longer in force on this device",
+        ));
+    }
     println!(
         "You are enrolled as {principal}.\n\n  Recovery code   {}\n\nWrite down the code and the principal and keep them apart from this computer. You can repeat this command until you confirm. Whoever has it can take over your identity, so type it only into `rtkd recovery` on a device of your own. It also opens the backups you make. Without it and without a device, only the organization can give you a new identity.\n\nNext: rtk --state-dir {} daemon run",
         crate::recovery::written(&secret).as_str(),

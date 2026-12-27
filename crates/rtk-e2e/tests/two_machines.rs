@@ -1033,6 +1033,44 @@ fn an_installed_first_device_finishes_offline_until_the_code_is_written_down() {
     running.stop();
 }
 
+/// §4.6: the person used the code before acknowledging the enrollment sheet.
+#[test]
+fn an_installed_first_device_does_not_repeat_a_spent_code() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let machine = server.join();
+    std::fs::write(machine.invitation(), server.invitation(&["--human"])).unwrap();
+    let (page, mut client) = enrolling(&machine);
+    client.confirm();
+    let (_, code) = client.line_with("Recovery code");
+    drop(client.client.stdin.take());
+    assert!(!client.client.wait().unwrap().success());
+    drop(page);
+
+    let (daemon, principal) = machine.up();
+    let recovered = server.recover(&principal, &code);
+    let (other, identity) = recovered.up();
+    assert_eq!(identity, principal);
+    // Wait until this computer has actually learned the new signer.
+    machine.wait_for(&["daemon", "status"], |status| {
+        status["expiring"]
+            .as_array()?
+            .iter()
+            .any(|item| item["what"] == "recovery-objection")
+            .then_some(())
+    });
+    daemon.stop();
+    other.stop();
+    running.stop();
+
+    for reason in ["no longer in force", "already enrolled"] {
+        let answer = enroll_command(&machine).output().unwrap();
+        assert!(!answer.status.success());
+        assert!(!String::from_utf8_lossy(&answer.stdout).contains("Recovery code"));
+        assert!(String::from_utf8_lossy(&answer.stderr).contains(reason));
+    }
+}
+
 /// §4.6: a person loses their computer and comes back on another one, with what they wrote down.
 #[test]
 fn a_person_who_lost_their_computer_comes_back_with_their_code() {

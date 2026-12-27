@@ -1038,7 +1038,7 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
     if keys.is_empty() {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "this device holds no current controller key for this principal",
+            "this device holds no current controller key for this principal. If you recovered this device, repeat `rtk enroll --admit-recovery` with the same handover and give the latest answer to `rtkd recovery finish` to see whether anyone objected and which keys count.",
         ));
     }
     let signed =

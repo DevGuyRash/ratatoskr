@@ -21,7 +21,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 - **Set the clock right first.** If you change your devices or keys while the server's clock is more than an hour off, and change them again after it was set right, your identity can stop working, and nothing repairs it. Renewals that happen by themselves do no harm.
 - **When setting up again, use `wake_window = "3s"` in `daemon.toml`** instead of the earlier README’s `"2s"`. It has to be longer than the server's own window of 2 seconds. Otherwise a message that arrives at the end of that window can miss the run it belongs to and wake nobody.
 - **People on Slack, Matrix and other platforms can now ask to talk to you through a bridge in one of your spaces.** Earlier builds declined that silently unless a rule of yours about contact said otherwise; now the request waits in your airlock (`rtk airlock list`) until you decide. To refuse it always, run `rtk consent narrow --args '{"base_version": N, "changes": [{"kind": "add-deny", "subject": "via-bridge", "action": "contact", "scope": "global", "bridge": null}]}'`, where `N` is the version that `rtk consent list` shows. It holds on the device you run it on. Agents still refuse such requests by themselves.
-- **A recovery code is shown once.** Without it and without a device, only whoever runs the organization can give a person a new identity. Nobody who lost the paper can get a new code.
+- **Write down your recovery code.** If enrollment is interrupted, repeat it on the same device. You can see the current code again until you confirm you wrote it down. After confirmation you cannot display it again. Without the code and without a device, only whoever runs your organization can give you a new identity.
 
 ### What works
 

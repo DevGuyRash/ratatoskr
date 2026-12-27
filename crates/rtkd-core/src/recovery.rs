@@ -317,6 +317,10 @@ impl CodeRecipient {
         input
             .confirmed_by_human(tokio::time::Instant::now() + PERSON, prompt)
             .await?;
+        self.discard(runtime)
+    }
+
+    pub(crate) fn discard(&self, runtime: &EndpointRuntime) -> Result<()> {
         runtime.identity_keys()?.remove(self.slot).map_err(domain)?;
         Ok(())
     }
@@ -387,7 +391,7 @@ pub async fn save(state: &Path) -> Result<()> {
     }).await
 }
 
-fn signer(code: &[u8; CODE_BYTES]) -> Result<RecoveryCode> {
+pub(crate) fn signer(code: &[u8; CODE_BYTES]) -> Result<RecoveryCode> {
     RecoveryCode::from_bytes(code).map_err(domain)
 }
 
