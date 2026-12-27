@@ -325,6 +325,9 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(presented.key.to_bytes(), presented);
+            if let Some(federation) = &self.federation {
+                federation.judge_unproven();
+            }
         }
         Ok(())
     }

@@ -1,0 +1,392 @@
+//! A partner's revocation that no authority key held here proves (PRD §3.1, §18.6): it takes no
+//! effect, holds up nothing behind it, and is not lost, whenever this broker stops and however many
+//! there are. It takes effect once the organization's authority key is known here. Both stores.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use common::counting;
+use common::peers::{FakePeer, PeerCa, Site, wait_peered};
+use common::*;
+use rtk_broker::TrustAnchor;
+use rtk_broker::federation::{FederationSettings, MAX_HOPS, Peer, PeerMessage, Route};
+use rtk_broker::wire::{AuthorityAck, OrgRootSubmit};
+use rtk_crypto::{KeyClass, OsRng, SigningKey};
+use rtk_identity::{
+    IdentityAuthorityKeyCertificate, OrgRootRotation, OrgRootStatement, OrgSigners,
+    SignedOrgRootRotation,
+};
+use rtk_proto::{
+    AuthorityEvent, BrokerId, EntryHash, PrincipalCredential, RevocationId, RevocationTarget,
+    Scope, Signed,
+};
+use rtk_types::{DeviceId, PrincipalId, Timestamp};
+
+on_both! {
+    an_unproven_revocation_waits_through_restarts_for_the_key => waits_for_the_key;
+    revocations_past_the_bound_are_asked_for_again => past_the_bound;
+}
+
+/// How many unproven revocations a broker keeps for one peer.
+const KEPT: usize = 256;
+
+fn signer_set(signers: &[SigningKey]) -> OrgSigners {
+    OrgSigners::new(signers.iter().map(SigningKey::verifying_key).collect(), 2).unwrap()
+}
+
+/// An entry of the partner's journal, in the scope of `principal`.
+struct Entry {
+    principal: PrincipalId,
+    position: u64,
+    message: PeerMessage,
+}
+
+/// Up to where the broker that `fake` connected to has the partner's journal of `principal`.
+fn has(fake: &FakePeer, principal: PrincipalId) -> Option<u64> {
+    let resumed = fake.resumed.get(&Scope::Principal(principal));
+    resumed.map(|(position, _)| *position)
+}
+
+/// A scripted peer that homes an org, whose identity authority also signs with a key that the broker
+/// does not know at first.
+struct Partner {
+    ca: PeerCa,
+    site: Site,
+    key: SigningKey,
+    cert: common::peers::PeerCert,
+    pin: Peer,
+    org: Org,
+    unknown: SigningKey,
+    signers: Vec<SigningKey>,
+}
+
+impl Partner {
+    fn new(env: &Env) -> Self {
+        let ca = PeerCa::new();
+        let mut org = Org::new(false);
+        let signers: Vec<_> = (0..2)
+            .map(|_| SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority))
+            .collect();
+        org.anchor.signers = Some(signer_set(&signers));
+        let site = Site::main(env, &ca, "a.peers.test", env.org.id, "a.example");
+        let key = FakePeer::key_below(site.id());
+        let cert = ca.issue("f.peers.test");
+        let pin = Peer {
+            key: key.verifying_key(),
+            name: "f.peers.test".into(),
+            address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+            roots: vec![ca.root()],
+            orgs: [org.id].into(),
+            kt: peer_kt([org.id]),
+            handle_domains: Default::default(),
+        };
+        Self {
+            ca,
+            site,
+            key,
+            cert,
+            pin,
+            org,
+            unknown: SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority),
+            signers,
+        }
+    }
+
+    /// The unknown key as `root` certifies it.
+    fn certified(&self, root: &SigningKey) -> IdentityAuthorityKeyCertificate {
+        IdentityAuthorityKeyCertificate::sign(
+            self.org.id,
+            self.unknown.verifying_key(),
+            Timestamp::UNIX_EPOCH,
+            FAR,
+            root,
+        )
+        .unwrap()
+    }
+
+    /// The org's anchor with the unknown key in it.
+    fn complete_anchor(&self) -> TrustAnchor {
+        let mut anchor = self.org.anchor.clone();
+        anchor.authorities.push(self.certified(&self.org.root));
+        anchor
+    }
+
+    /// The org rotates its root while the broker runs, and the new one certifies the unknown key.
+    async fn rotate(&self, client: &mut Client) {
+        let root = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+        let mut rotation = SignedOrgRootRotation::sign(
+            OrgRootRotation {
+                org: self.org.id,
+                old_root: self.org.root.verifying_key(),
+                new_root: root.verifying_key(),
+                generation: 1,
+                issued_at: now(),
+                agreed_by: signer_set(&self.signers),
+                signers: signer_set(&self.signers),
+                authorities: vec![self.certified(&root)],
+            },
+            &self.org.root,
+            &root,
+        )
+        .unwrap();
+        for key in &self.signers {
+            rotation.add_signer(key).unwrap();
+        }
+        let statement = OrgRootStatement::Rotation { rotation };
+        let taken = client.call(&OrgRootSubmit { statement }).await;
+        let _: AuthorityAck = open_or_refusal(&taken).unwrap();
+    }
+
+    fn options(&self, env: &Env, anchor: TrustAnchor) -> Start {
+        Start {
+            trust: Some(vec![env.org.anchor.clone(), anchor]),
+            ..Start::default()
+        }
+    }
+
+    async fn start(&self, env: &Env, anchor: TrustAnchor) -> TestBroker {
+        let options = self.options(env, anchor);
+        self.site.start(env, vec![self.pin.clone()], options).await
+    }
+
+    /// What the partner's journal has of a new person: one of their devices revoked, with a credential
+    /// the known key signed, and then the person, with one the unknown key signed.
+    fn unproven(&self) -> [Entry; 2] {
+        let person = self.org.identity();
+        let principal = person.principal;
+        let device = DeviceId::from_bytes(random16());
+        let device = RevocationTarget::Device { principal, device };
+        let unknown = Signed::sign(person.credential.statement.clone(), &self.unknown).unwrap();
+        [
+            self.entry(1, device, &person.credential),
+            self.entry(2, RevocationTarget::Principal(principal), &unknown),
+        ]
+    }
+
+    /// Another new person, whose credential the known key signed.
+    fn proven(&self) -> Entry {
+        let person = self.org.identity();
+        let target = RevocationTarget::Principal(person.principal);
+        self.entry(1, target, &person.credential)
+    }
+
+    fn entry(
+        &self,
+        position: u64,
+        target: RevocationTarget,
+        credential: &Signed<PrincipalCredential>,
+    ) -> Entry {
+        let event = AuthorityEvent::Revocation {
+            id: RevocationId::from_bytes(random16()),
+            target,
+            compromised_since: None,
+            at: now(),
+        };
+        Entry {
+            principal: credential.statement.principal_id,
+            position,
+            message: PeerMessage::Authority {
+                route: Route {
+                    message: event.dedup_key().unwrap().0,
+                    path: vec![BrokerId::from_key(&self.key.verifying_key())],
+                    hops_left: MAX_HOPS,
+                },
+                credential: Box::new(credential.clone()),
+                event: Box::new(event),
+            },
+        }
+    }
+
+    /// Link up and replay `entries`, with a checkpoint behind each batch, as a broker does.
+    async fn replay(&self, broker: &TestBroker, entries: &[Entry]) -> FakePeer {
+        // The link before this one must not pass for it.
+        wait_unpeered(broker, BrokerId::from_key(&self.key.verifying_key())).await;
+        let mut fake =
+            FakePeer::connect_unsynced(&self.site, &self.ca, &self.cert, self.key.clone()).await;
+        for batch in entries.chunks(128) {
+            let mut positions = BTreeMap::new();
+            for entry in batch {
+                fake.send(&entry.message).await;
+                let applied = (entry.position, EntryHash([1; 32]));
+                positions.insert(Scope::Principal(entry.principal), applied);
+            }
+            fake.send(&PeerMessage::AuthorityPosition { positions })
+                .await;
+        }
+        fake.send(&PeerMessage::AuthoritySynced).await;
+        fake.finish_sync().await.expect("the replay handshake");
+        // The broker takes the barrier after everything before it.
+        wait_peered(broker, fake.id).await;
+        fake
+    }
+}
+
+/// Wait until the link to `peer` is down, for less time than a broker waits for a silent peer.
+async fn wait_unpeered(broker: &TestBroker, peer: BrokerId) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while broker.running.peered(peer) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the link ends");
+}
+
+async fn in_force(broker: &TestBroker, principal: PrincipalId) -> bool {
+    broker
+        .running
+        .authority()
+        .revoked(RevocationTarget::Principal(principal))
+        .await
+        .unwrap()
+}
+
+async fn wait_in_force(broker: &TestBroker, principal: PrincipalId) {
+    tokio::time::timeout(WAIT, async {
+        while !in_force(broker, principal).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the revocation takes effect");
+}
+
+/// The broker stops after its checkpoint passed the entry, so the partner never sends it again.
+async fn waits_for_the_key(env: Env) {
+    let partner = Partner::new(&env);
+    let mut entries = Vec::from(partner.unproven());
+    entries.push(partner.proven());
+    let (unproven, proven) = (entries[0].principal, entries[2].principal);
+    let known = partner.org.anchor.clone();
+
+    let broker = partner.start(&env, known.clone()).await;
+    let fake = partner.replay(&broker, &entries).await;
+    wait_in_force(&broker, proven).await;
+    assert!(!in_force(&broker, unproven).await, "nothing proves it");
+    drop(fake);
+    broker.stop().await;
+
+    // Started again without the key: it still waits, and the partner has nothing to send.
+    let broker = partner.start(&env, known).await;
+    let fake = partner.replay(&broker, &[]).await;
+    assert_eq!(has(&fake, unproven), Some(2), "the checkpoint is behind it");
+    assert_eq!(has(&fake, proven), Some(1));
+    assert!(!in_force(&broker, unproven).await, "nothing proves it");
+    drop(fake);
+    broker.stop().await;
+
+    // The operator pinned the key. The partner does not even connect.
+    let broker = partner.start(&env, partner.complete_anchor()).await;
+    wait_in_force(&broker, unproven).await;
+    broker.stop().await;
+}
+
+/// One more than are kept. It is neither in force nor forgotten, what is behind it applies, and the
+/// partner is asked for it until there is room. The key arrives while the broker runs.
+async fn past_the_bound(env: Env) {
+    let partner = Partner::new(&env);
+    let mut entries: Vec<_> = (0..=KEPT).flat_map(|_| partner.unproven()).collect();
+    entries.push(partner.proven());
+    let (kept, rest) = entries.split_at(2 * KEPT);
+    let (first, over, proven) = (kept[0].principal, rest[0].principal, rest[2].principal);
+
+    let broker = partner.start(&env, partner.org.anchor.clone()).await;
+    let fake = partner.replay(&broker, &entries).await;
+    wait_in_force(&broker, proven).await;
+    drop(fake);
+
+    // No checkpoint passed the one that found no room, so the partner sends it again.
+    let fake = partner.replay(&broker, rest).await;
+    assert_eq!(has(&fake, first), Some(2));
+    assert_eq!(has(&fake, over), None);
+    for entry in &entries[..=2 * KEPT] {
+        assert!(
+            !in_force(&broker, entry.principal).await,
+            "nothing proves it"
+        );
+    }
+
+    // Everything kept takes effect, and the link starts over for the one that was turned away.
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    partner.rotate(&mut alice).await;
+    for entry in kept {
+        wait_in_force(&broker, entry.principal).await;
+    }
+    wait_unpeered(&broker, fake.id).await;
+    drop(fake);
+    // Its first entry is in force from before, though the new root certifies the key no more that
+    // proved it.
+    let fake = partner.replay(&broker, &rest[..2]).await;
+    assert_eq!(has(&fake, over), None);
+    wait_in_force(&broker, over).await;
+    drop(fake);
+    let fake = partner.replay(&broker, &[]).await;
+    assert_eq!(has(&fake, over), Some(2), "it is settled");
+    drop(fake);
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// The store fails at each of the two writes about a kept entry: when it is put aside, which ends the
+/// link before any checkpoint, and when it is forgotten, after it took effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_between_two_writes_loses_no_unproven_revocation() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let settings = FederationSettings {
+        listen: partner.site.address(),
+        identity: partner.site.cert.identity(),
+        peers: vec![partner.pin.clone()],
+    };
+    let options = partner.options(&env, partner.org.anchor.clone());
+    let entries = partner.unproven();
+    let unproven = entries[0].principal;
+    let scope = Scope::Principal(unproven);
+
+    let (broker, primary, _) = counting::start_with(&env, options, Some(settings)).await;
+    let mut fake = FakePeer::connect(
+        &partner.site,
+        &partner.ca,
+        &partner.cert,
+        partner.key.clone(),
+        None,
+    )
+    .await;
+    wait_peered(&broker, fake.id).await;
+    let failed = primary.fail_next_apply(Scope::Deployment);
+    fake.send(&entries[1].message).await;
+    failed.await.expect("putting it aside failed");
+    drop(fake);
+    let fake = partner.replay(&broker, &entries).await;
+    assert_eq!(has(&fake, unproven), None, "it is asked for again");
+    drop(fake);
+
+    // It is judged again after the failure, and is in force already.
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let before = primary.apply_calls(Scope::Deployment);
+    let failed = primary.fail_next_apply(Scope::Deployment);
+    partner.rotate(&mut alice).await;
+    failed.await.expect("forgetting it failed");
+    assert!(in_force(&broker, unproven).await, "applied before that");
+    tokio::time::timeout(WAIT, async {
+        while primary.apply_calls(Scope::Deployment) < before + 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it is tried again");
+    alice.close().await;
+    broker.stop().await;
+    let entries_of_scope = "SELECT count(*) FROM journal_entries WHERE scope = $1";
+    let encoded = [SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap())];
+    assert_eq!(
+        env.query_count(Db::Authority, entries_of_scope, &encoded)
+            .await,
+        2,
+        "the device, and the person once"
+    );
+}

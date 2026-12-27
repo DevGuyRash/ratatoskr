@@ -565,6 +565,17 @@ pub(crate) fn end_device<P, J>(
         .close_all([(principal, device)], &Outcome::PolicyDenied);
 }
 
+/// What became of a peer's revocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Foreign {
+    /// In force here, or of a kind that is not kept here.
+    Applied,
+    /// It can never take effect, whatever this broker learns.
+    Ignored,
+    /// No authority key held here proves the credential it came with. One learned later may.
+    Unproven,
+}
+
 /// A peer's revocation of a principal it homes (§18.6). The principal's credential, verified
 /// under its org's pinned root, shows which org it belongs to (the caller checked the peer homes
 /// that org). The revocation is committed journal-first to this broker's own authority journal
@@ -575,7 +586,7 @@ pub(crate) async fn apply_foreign<P, J>(
     sessions: &Sessions,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     event: AuthorityEvent,
-) -> BrokerResult<()>
+) -> BrokerResult<Foreign>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -590,7 +601,7 @@ where
         RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. }
     ) {
         tracing::debug!("a peer's revocation of a secret is not kept here");
-        return Ok(());
+        return Ok(Foreign::Applied);
     }
     let principal = match target {
         RevocationTarget::Device { principal, .. }
@@ -604,10 +615,26 @@ where
     // The credential shows whose principal it is, as of its issuance: a revocation only takes
     // authority away, so one of a principal whose credential has since expired still applies.
     let verified =
-        crate::session::verify_credential(shared, credential, credential.statement.issued_at)
-            .await?;
+        match crate::session::verify_credential(shared, credential, credential.statement.issued_at)
+            .await
+        {
+            Ok(verified) => verified,
+            // No key signed it that this broker holds for the org, or the org's root is declared
+            // compromised and vouches for nothing until the operator pins another.
+            Err(BrokerError::Refused(Outcome::NotAdmitted | Outcome::PolicyInputStale)) => {
+                // A repeat of one in force needs no proof again: the key that gave it may be gone.
+                let known = shared.journals.holds(event.scope(), event.dedup_key()?);
+                return Ok(if known.await? {
+                    Foreign::Applied
+                } else {
+                    Foreign::Unproven
+                });
+            }
+            Err(error) => return Err(error),
+        };
     if verified.principal_id != principal {
-        return Err(BrokerError::refused(Outcome::PolicyDenied));
+        tracing::warn!(%principal, credential = %verified.principal_id, "a peer's revocation came with somebody else's credential; ignored");
+        return Ok(Foreign::Ignored);
     }
     let scope = event.scope();
     let lock = shared.scope_lock(scope);
@@ -628,7 +655,7 @@ where
         .await?;
     enforce(shared, sessions, &target);
     tracing::info!("a peer's revocation committed and enforced");
-    Ok(())
+    Ok(Foreign::Applied)
 }
 
 /// A secret revocation runs in the space actor. Whoever is in the space may have one journaled
