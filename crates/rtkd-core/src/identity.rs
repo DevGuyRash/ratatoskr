@@ -1075,6 +1075,8 @@ async fn admit_elsewhere(
     }
 }
 
+const TICKET_REFUSED: &str = "This invitation cannot be used. Ask the organization for a new one. For a re-issue, have the operator repeat the re-issue request for the original principal. The original objection deadline still applies.";
+
 /// What the org's identity authority approves of `step`, asked through the broker.
 async fn approved_remotely(
     runtime: &EndpointRuntime,
@@ -1092,6 +1094,10 @@ async fn approved_remotely(
                 outcome,
                 reason: reason.to_owned(),
             });
+        }
+        // Give the same advice locally without printing arbitrary text from the relay.
+        if outcome == Outcome::NotAdmitted && matches!(step, EnrollLink::RedeemTicket { .. }) {
+            return Err(Error::refused(outcome, TICKET_REFUSED));
         }
         return Err(Error::refused(
             outcome,
@@ -1992,10 +1998,9 @@ pub(crate) async fn enroll_link(
                 .redeem_enrollment_ticket(claim, authority.clone())
                 .await
                 .map_err(|error| match error {
-                    rtk_sdk::SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable) => Error::refused(
-                        Outcome::NotAdmitted,
-                        "This invitation cannot be used. Ask the organization for a new one. For a re-issue, have the operator repeat the re-issue request for the original principal. The original objection deadline still applies.",
-                    ),
+                    rtk_sdk::SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable) => {
+                        Error::refused(Outcome::NotAdmitted, TICKET_REFUSED)
+                    }
                     other => domain(other),
                 })?;
             let principal = approval.credential.statement.principal_id;
