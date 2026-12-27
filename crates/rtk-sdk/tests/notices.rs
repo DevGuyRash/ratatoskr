@@ -137,6 +137,7 @@ async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
     let info = member.endpoint.space_info(space).await.unwrap();
     let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
     grant_link_rights(&mut policy);
+    policy = common::as_published(&policy, member.principal);
     policy.confidentiality = info.confidentiality;
     policy.visibility = info.discoverability;
     let mut initial: NoticeDeliver = notice(&pki, space, 1, Notice::Policy(Box::new(policy)))
@@ -1487,6 +1488,7 @@ async fn ordinary_sessions_refuse_initial_policy_epoch_and_lower_generations() {
         client.connected(WAIT).await.unwrap();
         let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
         grant_link_rights(&mut policy);
+        policy = common::as_published(&policy, member.principal);
         policy.visibility = info.discoverability;
         policy.confidentiality = info.confidentiality;
         if outcome == Outcome::PolicyDenied {
