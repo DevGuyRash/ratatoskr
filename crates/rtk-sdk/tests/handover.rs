@@ -634,6 +634,8 @@ async fn queued_cancel(claim_first: bool) {
         capability: None,
         effect_key: None,
     });
+    input.retention =
+        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1)));
     input.burn = Some(rtk_proto::HeaderBurnClass {
         triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::OnOperationalClose]),
         hide_until_floor: false,
@@ -702,8 +704,20 @@ async fn queued_cancel(claim_first: bool) {
                 generation,
             },
         ] {
+            let acknowledging = matches!(command, SafetyCommand::AcknowledgeCancellation { .. });
             let id = worker.safety_control(space, command).await.unwrap();
-            w.client.wait_accepted(id, WAIT).await.unwrap();
+            let seq = w.client.wait_accepted(id, WAIT).await.unwrap();
+            if acknowledging {
+                eventually(worker, || async {
+                    worker.space_info(space).await.unwrap().cursor >= seq
+                })
+                .await;
+                assert!(
+                    worker.body(target).await.is_ok(),
+                    "acknowledging only confirms receipt"
+                );
+                assert!(stored().await);
+            }
         }
     }
     eventually(worker, || async {
