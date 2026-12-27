@@ -58,15 +58,30 @@ impl crate::JournalStore for SqliteJournalStore {
         limit: usize,
     ) -> StoreResult<Vec<(Scope, u64)>> {
         let start = after.map(encode_scope).transpose()?.unwrap_or_default();
-        self.database.read(move |db| {
-            let mut q = db.prepare("SELECT scope, position FROM journal_pending WHERE scope > ?1 ORDER BY scope LIMIT ?2").map_err(sqlite_error)?;
-            let rows = q.query_map(params![start, limit], |r| Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,i64>(1)?))).map_err(sqlite_error)?;
-            rows.map(|row| {
-                let (key, position) = row.map_err(sqlite_error)?;
-                let scope = rtk_codec::from_slice(&key).map_err(|e| StoreError::Invalid(e.to_string()))?;
-                Ok((scope,i64_u64(position, "journal position")?))
-            }).collect()
-        }).await.map_err(journal_failure)
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.database
+            .read(move |db| {
+                let mut q = db
+                    .prepare(
+                        "SELECT scope, position FROM journal_pending
+                 WHERE scope > ?1 ORDER BY scope LIMIT ?2",
+                    )
+                    .map_err(sqlite_error)?;
+                let rows = q
+                    .query_map(params![start, limit], |r| {
+                        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+                    })
+                    .map_err(sqlite_error)?;
+                rows.map(|row| {
+                    let (key, position) = row.map_err(sqlite_error)?;
+                    let scope = rtk_codec::from_slice(&key)
+                        .map_err(|e| StoreError::Invalid(e.to_string()))?;
+                    Ok((scope, i64_u64(position, "journal position")?))
+                })
+                .collect()
+            })
+            .await
+            .map_err(journal_failure)
     }
 
     async fn acknowledge_applications(&self, applied: &[(Scope, u64)]) -> StoreResult<()> {
