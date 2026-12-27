@@ -52,6 +52,7 @@ pub const HANDLE_DOMAIN: &str = "test.example";
 
 /// The trust roots of one test deployment.
 pub struct Pki {
+    pub kt_trust: rtk_sdk::KtTrust,
     kt_log: Arc<std::sync::Mutex<kt::Log>>,
     /// Roots of other orgs this deployment's endpoints pin (§18.1).
     pub peers: Vec<OrgRoot>,
@@ -170,7 +171,7 @@ impl Pki {
                 },
                 addresses: vec![address.ip()],
             },
-            kt: kt::trust(),
+            kt: self.kt_trust.clone(),
             witness_routes: Default::default(),
         }
     }
@@ -223,6 +224,7 @@ impl Pki {
             .unwrap(),
         );
         Pki {
+            kt_trust: kt::trust(),
             kt_log: Arc::new(std::sync::Mutex::new(kt::Log::new())),
             peers: Vec::new(),
             org,
@@ -266,7 +268,7 @@ impl Pki {
         )
         .unwrap();
         TrustAnchors {
-            kt: kt::trust(),
+            kt: self.kt_trust.clone(),
             org_roots: std::iter::once(org).chain(self.peers.clone()).collect(),
             broker: self.broker.verifying_key(),
             release_signers: vec![self.release.verifying_key()],
