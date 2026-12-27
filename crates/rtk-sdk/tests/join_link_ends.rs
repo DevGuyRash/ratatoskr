@@ -2103,7 +2103,13 @@ impl Joining<'_> {
 
     /// `event` happens. A cancel, a no and an end of the invitations that come too late are refused
     /// or change nothing.
-    async fn happens(&self, world: &World, event: Event) -> Meaning {
+    async fn happens(
+        &self,
+        world: &World,
+        event: Event,
+        collected: bool,
+        add_started: bool,
+    ) -> Meaning {
         let (space, request) = (self.space, self.seen.request);
         let alice = &world.alice.endpoint;
         let late = |error: rtk_sdk::SdkError| {
@@ -2122,18 +2128,31 @@ impl Joining<'_> {
                     Err(error) => late(error),
                 }
             }
-            Event::CreatorRefuses => match alice.decide_redemption(request, false).await {
-                Ok(true) => Meaning::No,
-                // The creator has not heard of the redemption, or is done with it.
-                Ok(false) => Meaning::None,
-                Err(error) => late(error),
-            },
+            Event::CreatorRefuses => {
+                let refused = alice.decide_redemption(request, false).await;
+                if add_started {
+                    return late(refused.unwrap_err());
+                }
+                assert_eq!(refused.unwrap(), collected);
+                if collected {
+                    Meaning::No
+                } else {
+                    Meaning::None
+                }
+            }
             Event::InvitationsEnd => {
-                let invited = self.approved && !self.is_member(world).await;
-                match alice.end_invitations(space, self.carol.principal).await {
-                    Ok(()) if invited => Meaning::No,
-                    Ok(()) => Meaning::None,
-                    Err(error) => late(error),
+                let ended = alice.end_invitations(space, self.carol.principal).await;
+                if add_started {
+                    if let Err(error) = ended {
+                        return late(error);
+                    }
+                    return Meaning::None;
+                }
+                ended.unwrap();
+                if self.approved {
+                    Meaning::No
+                } else {
+                    Meaning::None
                 }
             }
             Event::DayPasses => {
@@ -2178,7 +2197,6 @@ async fn one_join(
     // What it meant, and by then: the uses, and whether the guest was a member.
     let mut happened: Option<(Meaning, u32, bool)> = None;
     let deadline = tokio::time::Instant::now() + WAIT * 2;
-    let mut done = false;
     for step in 0.. {
         assert!(tokio::time::Instant::now() < deadline, "{case}: no end");
         if happened.is_none() && point == Point::Before(step) {
@@ -2200,7 +2218,11 @@ async fn one_join(
                     Meaning::Over
                 }
             } else {
-                joining.happens(world, event).await
+                // The guest submits on step zero and the creator collects on step one.
+                // A completed step that spent the use also started the Add.
+                joining
+                    .happens(world, event, step >= 2, before.0 != 0)
+                    .await
             };
             happened = Some((meaning, before.0, before.1));
             if event == Event::Restart {
@@ -2251,7 +2273,9 @@ async fn one_join(
             let mut pause = Some(failpoints::pause(name));
             let lost = event == Event::AnswerIsLost;
             let reached = pass_through(who, session, &mut pause, lost, async {
-                meaning = joining.happens(world, event).await;
+                // At the use reply the creator still has to make the Add.
+                let collected = matches!(name, YES_LOST | LET_GO);
+                meaning = joining.happens(world, event, collected, false).await;
             });
             drop(pause);
             if reached {
@@ -2281,7 +2305,7 @@ async fn one_join(
         );
         let creator = alice.join_progress(seen.request).await.unwrap();
         let creator = creator.map(|progress| progress.status);
-        done = guest != JoinStatus::Pending
+        let done = guest != JoinStatus::Pending
             && (creator != Some(JoinStatus::Pending) || event == Event::GuestCancels);
         if done {
             break;
@@ -2296,11 +2320,7 @@ async fn one_join(
     let info = alice.space_info(space).await.unwrap();
     let is_in = info.members.contains(&carol.principal);
     let guest = status(&carol.endpoint, &seen).await;
-    assert_eq!(
-        done && guest == JoinStatus::Admitted,
-        is_in,
-        "{case}: {guest:?}"
-    );
+    assert_eq!(guest == JoinStatus::Admitted, is_in, "{case}: {guest:?}");
     match meaning {
         Meaning::None => assert!(is_in, "{case}: {guest:?}"),
         Meaning::No => assert!(!is_in, "{case}"),
