@@ -905,7 +905,7 @@ pub(super) async fn change_answer(
             let reason = if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
                 LOCAL
             } else {
-                "Revoked on this device. The broker refused publication to the space."
+                "Revoked on this device. Publication to the space failed."
             };
             crate::api::reported(operation, outcome, None, Some(reason))
         }
