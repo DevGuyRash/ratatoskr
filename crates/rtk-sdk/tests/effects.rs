@@ -5822,6 +5822,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
                 let c = BrokerClient::start(t.carol.endpoint.clone(), t.broker.connector());
                 c.connected(WAIT).await.unwrap();
                 c.synchronize_evidence(space).await.unwrap();
+                t.carol.endpoint.complete_resync().await.unwrap();
                 let runner = EffectRunner::new(t.carol.endpoint.clone());
                 if end == End::RetryRefused {
                     fake.queue(Disposition::FailBefore(422));
