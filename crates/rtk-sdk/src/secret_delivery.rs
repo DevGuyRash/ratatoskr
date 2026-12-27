@@ -17,6 +17,7 @@ const REQUESTS: &str = "secret-delivery-requests";
 const WAITING: &str = "secret-delivery-waiting";
 const RETRY: DurationMs = DurationMs::from_mins(2);
 const GONE: &str = "secret-delivery-gone";
+const REFUSED: &str = "secret-relay-refused";
 const NOTICE: &str = "secret-delivery-notice";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +56,7 @@ impl rtk_proto::Statement for Reply {
 enum Control {
     Ask(Signed<SecretDeliveryRequest>),
     Answer(Signed<Reply>),
+    Refused(MessageRef),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,6 +67,8 @@ struct Waiting {
     message: MessageRef,
     reply: Option<Reply>,
 }
+
+type Sent = (MessageRef, SecretGift, DeviceId, X25519Public);
 
 pub(crate) fn sent(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) -> Result<()> {
     let Some(authority) = &payload.authority else {
@@ -116,6 +120,26 @@ pub(crate) fn receive(
         return Ok(());
     };
     match control {
+        Control::Refused(message) => {
+            // The sealed control authenticates its sender. Bind the report
+            // to the exact destination device and message, never the handle
+            // alone. It is advisory and cannot authorize a refund.
+            if message.space == space
+                && ctx
+                    .tx
+                    .scan::<Sent>(SENT, &[])?
+                    .into_iter()
+                    .any(|(_, (sent, gift, to, _))| {
+                        sent == message
+                            && device == to
+                            && gift.space == space
+                            && gift.device != ctx.inner.device
+                    })
+            {
+                ctx.tx.put(REFUSED, &rtk_codec::to_vec(&message)?, &())?;
+                tracing::warn!(target:"rtk_sdk", %device, ?message, "recipient refused the relay; transferred uses remain spent");
+            }
+        }
         Control::Ask(signed) => {
             let r = &signed.statement;
             let original = ctx
@@ -382,6 +406,13 @@ impl Endpoint {
                 } else {
                     ctx.tx.delete(WAITING, &id)?;
                     ctx.tx.delete(NOTICE, gift.handle.as_bytes())?;
+                    ctx.tx.delete(
+                        crate::secret_consent::RECEIVED,
+                        &crate::store::seq_key(message.space, message.seq),
+                    )?;
+                    #[cfg(feature = "test-support")]
+                    rtk_env::failpoint!("secret.receipt.before_queue")
+                        .map_err(|_| SdkError::Outcome(Outcome::Failed))?;
                 }
                 let signed = Signed::sign(request, ctx.inner.keys().signing())?;
                 queue(ctx, message.space, to, Control::Ask(signed))?;
@@ -399,13 +430,26 @@ impl Endpoint {
             .await
     }
 
+    /// A refusal is evidence of a failed handover, never proof of erasure.
+    pub async fn relay_refused(&self, message: MessageRef) -> Result<bool> {
+        self.inspect(move |ctx| ctx.tx.exists(REFUSED, &rtk_codec::to_vec(&message)?))
+            .await
+    }
+
     /// Preserve the typed outcome for the person inspecting this delivery.
     pub async fn record_secret_refusal(&self, message: MessageRef, outcome: Outcome) -> Result<()> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
             if let Some(row) = crate::secret_standing::delivery_in(ctx, message)?
                 && row.recipients.contains(&ctx.inner.device)
             {
                 ctx.tx.put(NOTICE, row.gift.handle.as_bytes(), &outcome)?;
+                if row.onward
+                    && message.space == row.gift.space
+                    && let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)?
+                    && held.header.statement.sender_device != row.gift.device
+                {
+                    queue(ctx, message.space, held.sender, Control::Refused(message))?;
+                }
             }
             Ok(())
         })

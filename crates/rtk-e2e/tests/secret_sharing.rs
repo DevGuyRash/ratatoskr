@@ -607,6 +607,33 @@ async fn giving_and_ending() {
 
     // A relay moves three of eight uses and never mints a second generation.
     confer(&person, &d, space, &["secret:use", "secret:share"]).await;
+    let refused_plan = put(
+        &person,
+        credential(space, VALUE_LEN, &[(who(&b), 8)], &[who(&d)]),
+    )
+    .await
+    .unwrap();
+    let refused = give(&person, &phone, refused_plan, &fresh()).await;
+    eventually("the relayer holds the gift before refusal", || async {
+        b.remaining(refused).await == Some(8)
+    })
+    .await;
+    let fault = "secret.relay.before_accept";
+    rtk_env::failpoints::set(fault, rtk_env::failpoints::Action::Error);
+    let first = b.relay(refused, who(&d), 3, 11).await;
+    assert!(matches!(first, Ok(3) | Err(Outcome::PolicyDenied)));
+    eventually("the relayer learns of the recipient refusal", || async {
+        b.relay(refused, who(&d), 3, 11).await == Err(Outcome::PolicyDenied)
+    })
+    .await;
+    rtk_env::failpoints::remove(fault);
+    assert_eq!(b.remaining(refused).await, Some(5));
+    assert_eq!(d.remaining(refused).await, None);
+    assert!(matches!(
+        revoke(&person, refused).await,
+        Reply::Completed { .. }
+    ));
+
     let plan = put(
         &person,
         credential(space, VALUE_LEN, &[(who(&b), 8)], &[who(&d)]),

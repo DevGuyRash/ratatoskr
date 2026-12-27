@@ -356,65 +356,71 @@ async fn receive(
         return Ok(());
     }
     for given in waiting {
-        let message = given.message;
-        match accept(context, endpoint, custodian, given.gift, message).await {
-            Ok(held) => {
-                if !at_first_use(endpoint, custodian, given.gift.creator)
-                    && let Err(error) = sdk.acknowledge_secret_delivery(message).await
-                {
-                    tracing::warn!(target:"rtk_service",%error,"receipt of the secret could not be queued");
-                }
-                tracing::info!(target: "rtk_service", handle = %held, "a received secret is in custody");
-            }
-            // Evidence or a peer that is not there now may be there at the next round.
-            Err(error) if waits(&error.outcome()) => {
-                tracing::info!(target: "rtk_service", %error, "a received secret waits");
-                continue;
-            }
-            Err(error) => {
-                // The class can go while the secret is handed over, as when the custodian started
-                // again with another build: that says nothing of the secret either.
-                if error.outcome() == Outcome::UnsupportedForRecipient
-                    && withheld(context, custodian).await
-                {
-                    tracing::info!(target: "rtk_service", %error, "a received secret waits for its custodian");
-                    return Ok(());
-                }
-                tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
-                if message.space != given.gift.space
-                    || sdk
-                        .secret_delivery_notice(given.gift.handle)
-                        .await
-                        .map_err(domain)?
-                        .is_some()
-                {
-                    sdk.record_secret_refusal(message, error.outcome())
-                        .await
-                        .map_err(domain)?;
-                }
-                // A refused copy must never retire a handle already in use.
-                // Only clean up the exact interrupted handover.
-                if !secret_state::load_received(&context.state_dir, given.gift.handle)?
-                    .is_some_and(|r| !r.accepted && r.message == message)
-                {
-                    sdk.secret_handed_over(message).await.map_err(domain)?;
-                    continue;
-                }
-                let (handle, generation) = (given.gift.handle, given.gift.generation);
-                if let Err(error) =
-                    crate::secret_ends::tell(custodian, GateCall::Retire { handle, generation })
-                        .await
-                {
-                    tracing::info!(target: "rtk_service", %error, "a refused secret waits");
-                    continue;
-                }
-            }
-        }
-        sdk.secret_handed_over(message).await.map_err(domain)?;
-        context
-            .changes
-            .send_modify(|value| *value = value.wrapping_add(1));
+        receive_one(context, endpoint, custodian, given).await?;
     }
+    Ok(())
+}
+
+async fn receive_one(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+    given: rtk_sdk::GivenSecret,
+) -> Result<()> {
+    let sdk = endpoint.endpoint();
+    let message = given.message;
+    match accept(context, endpoint, custodian, given.gift, message).await {
+        Ok(held) => {
+            if at_first_use(endpoint, custodian, given.gift.creator)
+                && secret_state::load_received(&context.state_dir, held)?
+                    .is_some_and(|r| r.message == message && !r.facts.held_before)
+            {
+                // A confined cell accepts this gift on first use. Keep its
+                // receipt pending until that acceptance is recorded.
+                return Ok(());
+            }
+            sdk.secret_accepted(given).await.map_err(domain)?;
+            tracing::info!(target: "rtk_service", handle = %held, "a received secret is in custody");
+        }
+        // Evidence or a peer that is not there now may be there at the next round.
+        Err(error) if waits(&error.outcome()) => {
+            tracing::info!(target: "rtk_service", %error, "a received secret waits");
+            return Ok(());
+        }
+        Err(error) => {
+            // The class can go while the secret is handed over, as when the custodian started
+            // again with another build: that says nothing of the secret either.
+            if error.outcome() == Outcome::UnsupportedForRecipient
+                && withheld(context, custodian).await
+            {
+                tracing::info!(target: "rtk_service", %error, "a received secret waits for its custodian");
+                return Ok(());
+            }
+            tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
+            sdk.record_secret_refusal(message, error.outcome())
+                .await
+                .map_err(domain)?;
+            // A refused copy must never retire a handle already in use.
+            // Only clean up the exact interrupted handover.
+            if !secret_state::load_received(&context.state_dir, given.gift.handle)?
+                .is_some_and(|r| !r.accepted && r.message == message)
+            {
+                sdk.secret_handed_over(message).await.map_err(domain)?;
+                return Ok(());
+            }
+            let (handle, generation) = (given.gift.handle, given.gift.generation);
+            if let Err(error) =
+                crate::secret_ends::tell(custodian, GateCall::Retire { handle, generation }).await
+            {
+                tracing::info!(target: "rtk_service", %error, "a refused secret waits");
+                return Ok(());
+            }
+            sdk.secret_handed_over(message).await.map_err(domain)?;
+        }
+    }
+    context
+        .changes
+        .send_modify(|value| *value = value.wrapping_add(1));
     Ok(())
 }
 
@@ -447,6 +453,11 @@ async fn accept(
     } = rtk_sdk::secret_driver::verify(sdk, identity.clone(), given, message, source.as_ref())
         .await
         .map_err(domain)?;
+    #[cfg(feature = "test-support")]
+    if message.space == gift.space && policy.depth > 0 {
+        rtk_env::failpoint!("secret.relay.before_accept")
+            .map_err(|_| Error::refused(Outcome::PolicyDenied, "relay acceptance"))?;
+    }
     let handle = gift.handle;
     let _write = secret_state::lock(handle).await;
     secret_state::require_not_ended(&context.state_dir, handle)?;
