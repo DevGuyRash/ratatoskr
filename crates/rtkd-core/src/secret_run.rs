@@ -716,6 +716,34 @@ mod implementation {
             .wait_accepted(outbox, WAIT)
             .await
             .map_err(|error| Error::refused(error.outcome(), "secret effect request acceptance"))?;
+        // The confined tool cannot resubmit this intercepted request by ID.
+        // Keep this same request pending, without a claim or a paid reservation.
+        let approval = async {
+            while !rtk_sdk::secret_driver::bound::approved(
+                &binding.endpoint,
+                client,
+                binding.record.space,
+                id,
+            )
+            .await
+            .map_err(domain)?
+            {
+                if let Some(live) = &binding.behalf {
+                    live.require_active()?;
+                }
+                if binding.endpoint.now() >= deadline {
+                    return Err(Error::refused(
+                        Outcome::TimedOut,
+                        "secret approval deadline",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(30), approval)
+            .await
+            .map_err(|_| Error::refused(Outcome::TimedOut, "secret approval deadline"))??;
         if let Some(budget) = binding.provider_budget(system, id).await? {
             *system
                 .provider

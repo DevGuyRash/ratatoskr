@@ -12,9 +12,6 @@ pub struct Lifecycle {
     pub(crate) adapters: Arc<crate::agent::Adapters>,
     /// Asks for an introduction pass now, by whoever waits for one to finish.
     pub(super) introductions: Arc<tokio::sync::Notify>,
-    /// The execution cell of `secret.use`, kept between its calls.
-    #[cfg(feature = "notify")]
-    pub(crate) bound_uses: Arc<crate::bound_use::BoundUses>,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
@@ -25,8 +22,6 @@ impl Default for Lifecycle {
             reminders: Default::default(),
             adapters: Default::default(),
             introductions: Default::default(),
-            #[cfg(feature = "notify")]
-            bound_uses: Default::default(),
         }
     }
 }
