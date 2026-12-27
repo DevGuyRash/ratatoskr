@@ -61,7 +61,7 @@ An assistant leaves `not yet examined` through an examination record: a JSON `Ex
 
 ## Same-machine custody
 
-On Linux, macOS and Windows, add `--broker gateway=FILE --gateway-executable FILE --gateway-release RECORD --gateway-release-trust TRUST` to the system install. For the broker file use the gateway’s own `RemoteBrokerProvision` with the broker address, trust pins and organization anchor. Use the gateway's own executable, witnessed release record and release trust. Subsequent installs keep it unless you supply another gateway release. Its version history and signer changes are independent of the daemon's. The ordinary system uninstall removes both.
+On Linux, macOS and Windows, add `--broker gateway=FILE --kt-trust gateway=TRUST_FILE --gateway-executable FILE --gateway-release RECORD --gateway-release-trust TRUST` to the system install. For the broker file use the gateway’s own `RemoteBrokerProvision` with the broker address, trust pins and organization anchor. Supply the matching key-transparency log and witness pins in a separate `KtTrust` file. Encode both files in RCE. Use the gateway's own executable, witnessed release record and release trust. Subsequent installs keep it unless you supply another gateway release. Its version history and signer changes are independent of the daemon's. The ordinary system uninstall removes both.
 
 The installer sets up `rtk-gateway` and `rtk-gateway-custodian` (on Windows, `rtk-custodian-gateway`). The supervisor and custodian receive the link seed. The gateway runs under the supervisor’s account and shares its access. The supervisor verifies the gateway program against the installation receipt before launching it and accepts calls only from its own service account on the private use socket. The gateway needs no daemon library. Service separation, installation integrity, the signed construction record and publication of the statement in key transparency must all hold for SC-2.
 
@@ -78,7 +78,19 @@ On Windows, open an elevated terminal and use the installed program in `%Program
 
 After a member gives the gateway a sealed secret, name its handle in `delegate.create` under `secrets`. Give the credential only ordinary rights such as `read`. The gateway checks the parent's authority separately. A withdrawal uses `delegate.revoke`. Only the operator can list registrations.
 
-Send `POST /v1/operations/secret.use` with the bearer header and a JSON object containing `space`, `request`, `handle`, `use_name`, `args` and `deadline`. Put the bound adapter's parameters in `args.parameters` and a document, if required, in `args.content_base64`. Repeat the same request with the same credential and request ID to read the outcome of an external effect. If the use began and its output can no longer be released, expect `outcome-unknown` or a recorded destination failure. A withdrawn or expired credential is refused even on replay. Ask the operator to check the custodian’s use ledger for the handle, delegate and attempt before considering another use. A new credential or request ID can cause a second call. The agent receives the adapter's projection. Its tools remain X0, shown in the `X-Ratatoskr-Agent-Enforcement` response header. The gateway mediates the use at X1. The `X-Ratatoskr-Custodian` header reports the current class. If service separation fails, even a previously granted handle is refused at SC-3. Restoring permissions alone does not establish the class until the evidence and publication check succeeds again. A GD cannot request a contained use or spend the parent's monetary budget.
+Send `POST /v1/operations/secret.use` with the bearer header and a JSON object containing `space`, `request`, `handle`, `use_name`, `args` and `deadline`. Put the bound adapter's parameters in `args.parameters` and a document, if required, in `args.content_base64`. The agent receives the adapter's projection.
+
+### Looking up an earlier call
+
+Keep the original request body. If the reply is lost, repeat the same POST with that body and the same bearer credential. The gateway scopes the request ID to the credential, delegate and space. A new credential or ID can cause a second call. If the use began but its output can no longer be released, expect `outcome-unknown` or a recorded destination failure. Treat `outcome-unknown` as a possible completed action.
+
+An expired or withdrawn credential gets `policy-denied` even on replay. That answers whether the agent has access now. It says nothing about the earlier call. Give the operator the handle, delegate, use name, time and any attempt ID you received. Keep the bearer private.
+
+The operator can check the custodian’s signed use ledger through its authenticated gate with `GateCall::Ledger { handle, after: 0 }`. Find the `Use` entry by `on_behalf_of`, `use_name`, `at` and `attempt`. The ledger records the attempt ID separately from the agent’s request ID. There is no delegate REST route for this lookup. If the record is missing or ambiguous, reconcile with the destination before authorizing another call.
+
+### Enforcement
+
+The agent’s tools remain X0, shown in the `X-Ratatoskr-Agent-Enforcement` response header. The gateway mediates the use at X1. The `X-Ratatoskr-Custodian` header reports the current class. If service separation fails, a fresh use of even a previously granted handle is refused at SC-3. Restoring permissions alone does not establish the class until the evidence and publication check succeeds again. A GD cannot request a contained use or spend the parent's monetary budget.
 
 ## Delegates that sign, links and TLS
 
