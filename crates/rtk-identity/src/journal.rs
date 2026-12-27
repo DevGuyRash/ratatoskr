@@ -358,6 +358,14 @@ impl RecoveryAnnouncement {
 #[serde(rename_all = "kebab-case")]
 #[allow(clippy::large_enum_variant)]
 pub enum IdentityRecord {
+    /// Replacement authority signature for an earlier entry (§18.6).
+    /// This record itself never opens a second window.
+    Recertified {
+        /// The owner of the original journal.
+        principal: PrincipalId,
+        /// A canonical carried decision including the original receipt fields.
+        decision: Vec<u8>,
+    },
     /// A device of the principal vetoes a pending statement or recovery event.
     DeviceVeto(Signed<DeviceControllerVeto>),
     /// The principal's recovery signer vetoes a pending statement or recovery event.
@@ -626,7 +634,9 @@ impl IdentityRecord {
             Self::RecoveryVeto(veto) => veto.statement.principal,
             Self::AuthorityVeto { veto, .. } => veto.statement.principal,
             Self::Recovery { announcement, .. } => announcement.statement.principal,
-            Self::BindingEvidence { principal, .. } => *principal,
+            Self::Recertified { principal, .. } | Self::BindingEvidence { principal, .. } => {
+                *principal
+            }
             Self::BindingRevocation { revocation, .. } => revocation.principal,
             Self::DeviceSet(change) => change.principal(),
             Self::DeviceStanding(standing) => standing.statement.principal,
@@ -657,6 +667,7 @@ impl IdentityRecord {
             Self::RecoveryVeto(veto) => Some(veto.statement.change),
             Self::AuthorityVeto { veto, .. } => Some(veto.statement.change),
             Self::Recovery { .. }
+            | Self::Recertified { .. }
             | Self::BindingEvidence { .. }
             | Self::BindingRevocation { .. }
             | Self::DeviceSet(_)
@@ -2071,6 +2082,7 @@ fn vetoes_of(ordered: &[&JournaledIdentity], owner: PrincipalId) -> Vetoes {
             IdentityEvent::Statement(_)
             | IdentityEvent::Record(
                 IdentityRecord::Recovery { .. }
+                | IdentityRecord::Recertified { .. }
                 | IdentityRecord::BindingEvidence { .. }
                 | IdentityRecord::BindingRevocation { .. }
                 | IdentityRecord::DeviceSet(_)

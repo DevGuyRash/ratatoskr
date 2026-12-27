@@ -486,6 +486,48 @@ async fn replacing_both_keys_keeps_the_original_recovery_windows() {
             )
             .await
             .unwrap();
+        // A newly installed device knows only the new authority and the
+        // receipts handed over. The replacement signature comes last.
+        let late = Member::enroll(&pki, 9361, PrincipalKind::Human).await;
+        let client = BrokerClient::start(person.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        let access = AuthorityAccess {
+            access: Signed::sign(
+                IdentityAuthorityAccess {
+                    org: pki.org,
+                    principal,
+                    issued_at: pki.now(),
+                },
+                &pki.authority,
+            )
+            .unwrap(),
+            authority: pki.authority_cert.clone(),
+        };
+        assert!(
+            person
+                .endpoint
+                .publish_decisions(&client, access.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !person
+                .endpoint
+                .publish_decisions(&client, access)
+                .await
+                .unwrap()
+        );
+        let notices = person.endpoint.identity_notices().await.unwrap();
+        late.endpoint.take_identity_notices(notices).await.unwrap();
+        let replay = late.endpoint.identity_events(principal).await.unwrap();
+        assert_eq!(replay.recoveries.len(), 1);
+        assert_eq!(replay.recoveries[0].position, receipt.position);
+        assert_eq!(replay.recoveries[0].state, before.state);
+        replay.recoveries[0]
+            .announcement
+            .verify(&pki.authority.verifying_key())
+            .unwrap();
+        client.stop().await.unwrap();
         let after = person
             .endpoint
             .identity_events(principal)

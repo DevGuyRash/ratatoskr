@@ -410,6 +410,10 @@ async fn publish_own(
     // A device this daemon admitted to its own principal with a recovery code (§4.6): nobody meets
     // it before its objection window is open.
     let access = authority_access(endpoint, authority, principal).await?;
+    let carried = endpoint
+        .publish_decisions(client, access.clone())
+        .await
+        .map_err(domain)?;
     let announced = endpoint
         .announce_admitted(client, access, principal)
         .await
@@ -420,7 +424,7 @@ async fn publish_own(
     }
     // The log takes only an entry that reflects the whole journal, and what these wrote there is
     // read back by nobody before the next round.
-    if !matches!((&announced, &declared), (Ok(false), Ok(false))) {
+    if carried || !matches!((&announced, &declared), (Ok(false), Ok(false))) {
         endpoint.sync_identity(client).await.map_err(domain)?;
     }
     let current: KtCurrent = client
@@ -1300,6 +1304,13 @@ async fn publish_principal(
             .await
             .map_err(domain)
     };
+    if current.entry.is_some() {
+        let access = authority_access(endpoint, authority, principal).await?;
+        endpoint
+            .publish_decisions(client, access)
+            .await
+            .map_err(domain)?;
+    }
     let mut journal = read().await?;
     // A device admitted with a recovery code is published only once its objection window is open.
     let announce = async || -> Result<bool> {

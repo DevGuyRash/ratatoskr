@@ -205,6 +205,9 @@ fn authority_record(
                 authority: None, ..
             },
         ) => announced_device(&record, principal, now).is_some(),
+        Ok(IdentityRecord::Recertified {
+            principal: owner, ..
+        }) => owner == principal,
         Ok(IdentityRecord::Renewal(renewal)) => {
             renewal.credential.statement.principal_id == principal
                 && renewal.authority == access.authority
@@ -1199,6 +1202,10 @@ where
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
+    let recertified = matches!(
+        record,
+        Some(rtk_identity::IdentityRecord::Recertified { .. })
+    );
     let by_code = record.is_some_and(|record| record.is_recovery_by_code());
     let own = principal == caller.principal;
     if by_code
@@ -1211,7 +1218,7 @@ where
     {
         return journal(shared, principal, &submit.event).await;
     }
-    if !own || by_code {
+    if !own || by_code || recertified {
         let access = submit
             .authority
             .clone()

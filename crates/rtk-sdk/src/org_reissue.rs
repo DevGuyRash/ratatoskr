@@ -135,7 +135,14 @@ pub(crate) fn carried(
     let Some(new) = tx.get::<CarriedDecision>(DECISIONS, &decision_key(at))? else {
         return Ok(event);
     };
-    let same = match (old, &new.record) {
+    if new.at != *at || !same_statement(old, &new.record) {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(IdentityEvent::Record(new.record))
+}
+
+pub(crate) fn same_statement(old: &IdentityRecord, new: &IdentityRecord) -> bool {
+    match (old, new) {
         (
             IdentityRecord::AuthorityVeto { veto: a, .. },
             IdentityRecord::AuthorityVeto { veto: b, .. },
@@ -153,11 +160,87 @@ pub(crate) fn carried(
             },
         ) => a.statement == b.statement,
         _ => false,
-    };
-    if new.at != *at || !same {
-        return Err(Outcome::PolicyInputStale.into());
     }
-    Ok(IdentityEvent::Record(new.record))
+}
+
+/// A handover can deliver the two receipts in either order. Only a signature
+/// from this principal's current authority over the identical decision can
+/// substitute for the original. Leave the raw receipts untouched.
+pub(crate) fn from_journal(
+    tx: &crate::store::Tx<'_>,
+    principal: rtk_types::PrincipalId,
+    notices: &[crate::IdentityNotice],
+) -> Result<std::collections::BTreeMap<u64, CarriedDecision>> {
+    let mut found = std::collections::BTreeMap::new();
+    let Some(facts) = crate::facts::load(tx, principal)? else {
+        return Ok(found);
+    };
+    for notice in notices {
+        let Ok(Some(IdentityEvent::Record(IdentityRecord::Recertified { decision, .. }))) =
+            IdentityEvent::from_authority(&notice.event)
+        else {
+            continue;
+        };
+        let Ok(new) = rtk_codec::from_slice::<CarriedDecision>(&decision) else {
+            continue;
+        };
+        if new.at.principal == principal
+            && new.at.position < notice.receipt.statement.position
+            && new
+                .verify(&facts.authority.key)
+                .is_ok_and(|cert| cert.org == facts.authority.org)
+        {
+            found.insert(new.at.position, new);
+        }
+    }
+    Ok(found)
+}
+
+impl Endpoint {
+    /// Journal this authority's retained decisions once, so late readers can
+    /// apply them at their original positions. A lost reply is deduplicated.
+    pub async fn publish_decisions(
+        &self,
+        client: &crate::BrokerClient,
+        access: rtk_broker::wire::AuthorityAccess,
+    ) -> Result<bool> {
+        let principal = access.access.statement.principal;
+        let key = access.authority.key;
+        let missing = self
+            .run(move |ctx| {
+                let held = ctx
+                    .tx
+                    .scan::<CarriedDecision>(DECISIONS, principal.as_bytes())?;
+                if held.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let notices = crate::identity_journal::entries_of(
+                    ctx.tx,
+                    principal,
+                    principal == ctx.principal()?,
+                )?;
+                let published = from_journal(ctx.tx, principal, &notices)?;
+                Ok(held
+                    .into_iter()
+                    .map(|(_, d)| d)
+                    .filter(|d| d.verify(&key).is_ok() && published.get(&d.at.position) != Some(d))
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        let any = !missing.is_empty();
+        for held in missing {
+            self.authority_submit(
+                client,
+                access.clone(),
+                IdentityRecord::Recertified {
+                    principal,
+                    decision: rtk_codec::to_vec(&held)?,
+                },
+            )
+            .await?;
+        }
+        Ok(any)
+    }
 }
 
 /// Every credential of the org this endpoint knows.

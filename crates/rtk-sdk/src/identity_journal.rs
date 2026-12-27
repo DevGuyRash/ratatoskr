@@ -362,11 +362,25 @@ pub(crate) fn entries(
         kind::IDENTITY_NOTICE
     };
     let mut entries = Vec::new();
-    for (_, notice) in tx.scan::<IdentityNotice>(store, principal.as_bytes())? {
+    let notices: Vec<_> = tx
+        .scan::<IdentityNotice>(store, principal.as_bytes())?
+        .into_iter()
+        .map(|(_, notice)| notice)
+        .collect();
+    let mut carried = crate::org_reissue::from_journal(tx, principal, &notices)?;
+    for notice in notices {
         let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
             continue;
         };
-        let event = crate::org_reissue::carried(tx, &notice.receipt.statement, event)?;
+        let at = &notice.receipt.statement;
+        let mut event = crate::org_reissue::carried(tx, at, event)?;
+        if let IdentityEvent::Record(old) = &event
+            && let Some(new) = carried.remove(&at.position)
+            && new.at == *at
+            && crate::org_reissue::same_statement(old, &new.record)
+        {
+            event = IdentityEvent::Record(new.record);
+        }
         entries.push(JournaledIdentity {
             position: notice.receipt.statement.position,
             sequenced_at: notice.receipt.statement.sequenced_at,
