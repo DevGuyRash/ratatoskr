@@ -658,16 +658,16 @@ impl JournalApplier for SqlitePrimaryStore {
             };
             let mut stmt = db.prepare(sql).map_err(sqlite_error)?;
             let mut rows = match after {
-                Some(cursor) => stmt.query(params![u64_i64(cursor, "cursor")?, limit]),
+                Some(cursor) => stmt.query(params![u64_i64(cursor, "cursor")?, u64_i64(limit as u64, "limit")?]),
                 None => stmt.query([]),
             }.map_err(sqlite_error)?;
             let mut result = Vec::new();
             while let Some(row) = rows.next().map_err(sqlite_error)? {
                 let scope: Vec<u8> = row.get(1).map_err(sqlite_error)?;
                 result.push((
-                    row.get(0).map_err(sqlite_error)?,
+                    i64_u64(row.get(0).map_err(sqlite_error)?, "cursor")?,
                     rtk_codec::from_slice(&scope).map_err(|e| StoreError::Invalid(e.to_string()))?,
-                    row.get(2).map_err(sqlite_error)?,
+                    i64_u64(row.get(2).map_err(sqlite_error)?, "position")?,
                 ));
             }
             Ok(result)
