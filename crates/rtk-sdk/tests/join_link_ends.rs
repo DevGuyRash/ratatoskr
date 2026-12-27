@@ -2830,6 +2830,8 @@ async fn ordinary_invitation_to_a_guest_can_be_withdrawn() {
     let alice = &world.alice.endpoint;
     let (link, url) = create(&world, request(&world, space, &[thread], false)).await;
     admit(&world, link, &url, &carol, &client).await;
+    // A Welcome awaiting its first word also appears among sent introductions.
+    hears(&world.alice, &carol, &client, text(space, thread, "here")).await;
     alice
         .invite_member(space, carol.principal, None)
         .await
@@ -2840,6 +2842,14 @@ async fn ordinary_invitation_to_a_guest_can_be_withdrawn() {
     assert!(
         withdrawn.is_ok(),
         "the yes cannot be taken back: {withdrawn:?}"
+    );
+    let left = alice.sent_introductions().await.unwrap();
+    assert!(!left.iter().any(|sent| sent.recipient == carol.principal));
+    let again = alice.withdraw_invitation(space, carol.principal).await;
+    assert_eq!(refused(again), Outcome::CasConflict);
+    assert_eq!(
+        alice.link_guests(space, link).await.unwrap(),
+        vec![carol.principal]
     );
     client.stop().await.ok();
     bob_client.stop().await.ok();
