@@ -249,6 +249,7 @@ async fn launch_with(
     let created = std::fs::create_dir_all(directory);
     created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
     let held = hold(directory).await?;
+    config.check_primary_layout().await?;
     let copied = standing(config, restored)?;
     let mut launched = launch_stores(config, copied.is_some(), enrollment, metadata).await?;
     if copied.is_some() && launched.mode() == ServingMode::Serving {
@@ -290,6 +291,34 @@ fn claim(directory: &std::path::Path) -> BrokerResult<()> {
         .canonicalize()
         .and_then(|path| place::claim(directory, &path))
         .map_err(unusable)
+}
+
+impl BrokerConfig {
+    /// Check every configured primary before claiming a directory, declaring
+    /// a restore, starting the operator or initializing any of the shards.
+    pub async fn check_primary_layout(&self) -> BrokerResult<()> {
+        match &self.store {
+            StoreConfig::Sqlite { path, spaces } => {
+                for file in
+                    std::iter::once(path).chain(spaces.iter().filter_map(|s| s.database.as_ref()))
+                {
+                    SqlitePrimaryStore::check_layout(&self.state_path(file))?;
+                }
+            }
+            #[cfg(feature = "postgres")]
+            StoreConfig::Postgres { conninfo, ca } => {
+                let pool = crate::pg::pool(conninfo, &self.state_path(ca), 1)?;
+                rtk_store_pg::PostgresPrimaryStore::check_layout(&pool).await?;
+            }
+            #[cfg(not(feature = "postgres"))]
+            StoreConfig::Postgres { .. } => {
+                return Err(BrokerError::Config(
+                    "PostgreSQL needs the `postgres` feature".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What shows that the state of this broker is a copy, if anything does. A directory that never

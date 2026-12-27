@@ -87,7 +87,16 @@ struct State {
 /// What a broker that lost or changed part of a space's record says instead of what it sequenced.
 #[derive(Default)]
 struct Told {
+    omit_resume: bool,
+    resumes: usize,
+    omit_report: Option<Seq>,
+    kept_reads: Vec<u64>,
+    kept_probe: Option<OverloadProbe<u64>>,
+    silent_kept: bool,
+    kept_denial: Option<Denial>,
     silent_reads: bool,
+    report_probe: Option<(DeviceId, Seq, OverloadProbe<()>)>,
+    read_probe: Option<OverloadProbe<rtk_proto::CursorRead>>,
     omit_next_read: bool,
     readers: BTreeSet<u64>,
     departed: Option<(DeviceId, Seq)>,
@@ -130,9 +139,31 @@ fn delivery_frame(
 
 type BlobChunkKey = (SpaceId, [u8; 32], u32);
 
-struct ResumeProbe {
+struct OverloadProbe<T> {
     retry_after: Option<DurationMs>,
-    attempts: mpsc::Sender<(std::time::Instant, SessionResume)>,
+    attempts: mpsc::Sender<(std::time::Instant, T)>,
+}
+
+impl<T> OverloadProbe<T> {
+    fn new(delay: DurationMs) -> (Self, mpsc::Receiver<(std::time::Instant, T)>) {
+        let (attempts, rx) = mpsc::channel(SESSION_QUEUE);
+        (
+            Self {
+                retry_after: Some(delay),
+                attempts,
+            },
+            rx,
+        )
+    }
+
+    fn observe(&mut self, request: T) -> Option<Overloaded> {
+        self.attempts
+            .try_send((std::time::Instant::now(), request))
+            .unwrap();
+        self.retry_after
+            .take()
+            .map(|retry_after| Overloaded { retry_after })
+    }
 }
 
 struct Inner<P, J> {
@@ -191,7 +222,7 @@ struct Inner<P, J> {
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     /// How many more resumes of a space are refused, with everything else they name.
     busy: StdMutex<BTreeMap<SpaceId, u64>>,
-    resume_probe: StdMutex<Option<ResumeProbe>>,
+    resume_probe: StdMutex<Option<OverloadProbe<SessionResume>>>,
     /// Reports to refuse, by the space they are about.
     unreported: StdMutex<BTreeMap<SpaceId, (u64, Outcome)>>,
     denial_refusals: StdMutex<BTreeMap<MessageRef, u64>>,
@@ -859,11 +890,43 @@ where
         &self,
         delay: DurationMs,
     ) -> mpsc::Receiver<(std::time::Instant, SessionResume)> {
-        let (attempts, rx) = mpsc::channel(SESSION_QUEUE);
-        *self.inner.resume_probe.lock().unwrap() = Some(ResumeProbe {
-            retry_after: Some(delay),
-            attempts,
-        });
+        let (probe, rx) = OverloadProbe::new(delay);
+        *self.inner.resume_probe.lock().unwrap() = Some(probe);
+        rx
+    }
+
+    /// Refuse the first frame reporting this message, and timestamp each attempt.
+    pub fn overload_report(
+        &self,
+        device: DeviceId,
+        message: MessageRef,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, ())> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(message.space)
+            .or_default()
+            .report_probe = Some((device, message.seq, probe));
+        rx
+    }
+
+    /// Overload one space's first cursor read and observe its retries.
+    pub fn overload_read(
+        &self,
+        space: SpaceId,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, rtk_proto::CursorRead)> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .read_probe = Some(probe);
         rx
     }
 
@@ -944,6 +1007,91 @@ where
             except: None,
             broker: self.clone(),
         }
+    }
+
+    pub fn omit_resume(&self, space: SpaceId) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .omit_resume = true;
+    }
+
+    pub fn resumes(&self, space: SpaceId) -> usize {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .map_or(0, |t| t.resumes)
+    }
+
+    pub fn omit_report(&self, space: SpaceId, seq: Seq) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .omit_report = Some(seq);
+    }
+
+    pub fn report_omitted(&self, space: SpaceId) -> bool {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .is_some_and(|t| t.omit_report.is_none())
+    }
+
+    pub fn overload_kept(
+        &self,
+        space: SpaceId,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, u64)> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .kept_probe = Some(probe);
+        rx
+    }
+
+    pub fn silence_kept(&self, space: SpaceId) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .silent_kept = true;
+    }
+
+    pub fn keep_denial(&self, denial: Denial) {
+        let space = denial.message.space;
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .kept_denial = Some(denial);
+    }
+
+    pub fn kept_reads(&self, space: SpaceId) -> Vec<u64> {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .map(|t| t.kept_reads.clone())
+            .unwrap_or_default()
     }
 
     pub fn omit_next_read(&self, space: SpaceId) {
@@ -1620,41 +1768,21 @@ where
                 handle.cursor_reads.insert(read.space);
                 (handle.principal, handle.selected_e1)
             };
-            self.inner
-                .told
-                .lock()
-                .unwrap()
-                .entry(read.space)
-                .or_default()
-                .readers
-                .insert(session);
-            if self
-                .inner
-                .told
-                .lock()
-                .unwrap()
-                .get(&read.space)
-                .is_some_and(|told| told.silent_reads)
-            {
-                return Some(Vec::new());
-            }
-            if self
-                .inner
-                .told
-                .lock()
-                .unwrap()
-                .get_mut(&read.space)
-                .is_some_and(|t| std::mem::take(&mut t.omit_next_read))
-            {
-                return None;
-            }
-            let departed = self
-                .inner
-                .told
-                .lock()
-                .unwrap()
-                .get(&read.space)
-                .and_then(|t| t.departed);
+            let departed = {
+                let mut told = self.inner.told.lock().unwrap();
+                let info = told.entry(read.space).or_default();
+                info.readers.insert(session);
+                if let Some(overload) = info.read_probe.as_mut().and_then(|p| p.observe(read)) {
+                    return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+                }
+                if info.silent_reads {
+                    return Some(Vec::new());
+                }
+                if std::mem::take(&mut info.omit_next_read) {
+                    return None;
+                }
+                info.departed
+            };
             if departed.is_some_and(|(who, until)| who == device && read.after >= until) {
                 let outcome = Outcome::NotFound;
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
@@ -1725,20 +1853,57 @@ where
             out.push(Frame::wrap(frame.corr, &end).ok()?);
             return Some(out);
         }
+        if frame.is::<rtk_broker::wire::ReportsRead>() {
+            use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+            let ReportsRead { space, taken } = frame.open().ok()?;
+            let mut told = self.inner.told.lock().unwrap();
+            let state = told.entry(space).or_default();
+            state.kept_reads.push(taken);
+            if let Some(overload) = state
+                .kept_probe
+                .as_mut()
+                .and_then(|probe| probe.observe(taken))
+            {
+                return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+            }
+            if state.silent_kept {
+                return None;
+            }
+            let reports: Vec<_> = state
+                .kept_denial
+                .clone()
+                .filter(|_| taken == 0)
+                .map(Report::Denial)
+                .into_iter()
+                .collect();
+            let through = taken + reports.len() as u64;
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &KeptReports {
+                        space,
+                        reports,
+                        through,
+                    },
+                )
+                .ok()?,
+            ]);
+        }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;
+            for cursor in &resume.cursors {
+                let mut told = self.inner.told.lock().unwrap();
+                let state = told.entry(cursor.space).or_default();
+                state.resumes += 1;
+                if std::mem::take(&mut state.omit_resume) {
+                    return None;
+                }
+            }
             if !resume.cursors.is_empty()
                 && let Some(probe) = self.inner.resume_probe.lock().unwrap().as_mut()
+                && let Some(overload) = probe.observe(resume.clone())
             {
-                probe
-                    .attempts
-                    .try_send((std::time::Instant::now(), resume.clone()))
-                    .unwrap();
-                if let Some(retry_after) = probe.retry_after.take() {
-                    return Some(vec![
-                        Frame::wrap(frame.corr, &Overloaded { retry_after }).ok()?,
-                    ]);
-                }
+                return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
             }
             let refused = resume.cursors.iter().any(|cursor| {
                 let mut busy = self.inner.busy.lock().unwrap();
@@ -1780,6 +1945,16 @@ where
                 };
                 out.push(Frame::wrap(0, &end).ok()?);
             }
+            out.push(
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::Accepted {
+                        seq: None,
+                        data: None,
+                    },
+                )
+                .ok()?,
+            );
             return Some(out);
         }
         // A commit that says whom it adds and removes is sequenced like any other: who may make it
@@ -2031,6 +2206,31 @@ where
                     }
                 });
                 let about: Vec<_> = about.collect();
+                // Several receipts for the same message in one frame are one attempt.
+                if let Some((space, _)) = about.first()
+                    && let Some((who, target, probe)) = self
+                        .inner
+                        .told
+                        .lock()
+                        .unwrap()
+                        .get_mut(space)
+                        .and_then(|info| info.report_probe.as_mut())
+                    && *who == device
+                    && about.iter().any(|(_, reported)| *reported == *target)
+                    && let Some(overload) = probe.observe(())
+                {
+                    return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+                }
+                if about.iter().any(|(space, seq)| {
+                    self.inner
+                        .told
+                        .lock()
+                        .unwrap()
+                        .get_mut(space)
+                        .is_some_and(|t| t.omit_report.take_if(|target| *target == *seq).is_some())
+                }) {
+                    return None;
+                }
                 let spaces = about.iter().map(|(space, _)| *space);
                 if let Some(outcome) = self.report_refused(spaces) {
                     return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);

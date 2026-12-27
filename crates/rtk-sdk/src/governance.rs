@@ -1850,11 +1850,19 @@ fn signatures(
     set: &ControllerSet,
     statement: &SignedControllerStatement,
 ) -> Result<usize> {
+    Ok(signers(ctx, set, statement)?.len())
+}
+
+fn signers(
+    ctx: &Ctx<'_>,
+    set: &ControllerSet,
+    statement: &SignedControllerStatement,
+) -> Result<Vec<rtk_proto::ControllerKeyId>> {
     // The statement is of now, so a revoked key signs none, whatever later date a clock that ran
     // ahead gave the revocation (§4.7).
     let mut bindings = crate::identity_bindings::live(ctx, statement.statement.principal)?;
     bindings.retain(|binding| binding.revocation().is_none());
-    Ok(rtk_identity::valid_controller_signature_count(
+    Ok(rtk_identity::valid_controller_signers(
         set,
         statement,
         &bindings,
@@ -1918,10 +1926,65 @@ fn in_force(ctx: &Ctx<'_>) -> Result<ConsentManifest> {
         }))
 }
 
+/// F3 requires a separated key among those that actually signed the
+/// opt-in. The deployment declaration binds each location to a key ID.
+fn bridge_signer(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
+    if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Agent {
+        return Ok(());
+    }
+    match &statement.statement.body {
+        ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
+            crate::consent_review::bounded_opt_in(ctx, target, *expiry)?
+        }
+        ControllerStatementBody::ConsentReplace(next)
+        | ControllerStatementBody::ConsentLoosen(next) => {
+            let old = in_force(ctx)?;
+            let mut added = false;
+            for rule in &next.rules {
+                if rule.decision() == rtk_proto::ConsentDecision::Allow
+                    && let Some(target) = rule.bridge()
+                    && !old.rules.contains(rule)
+                {
+                    crate::consent_review::bounded_opt_in(
+                        ctx,
+                        target,
+                        rule.expiry().ok_or(Outcome::PolicyDenied)?,
+                    )?;
+                    added = true;
+                }
+            }
+            if !added {
+                return Ok(());
+            }
+        }
+        _ => return Ok(()),
+    }
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
+        .ok_or(Outcome::SeparationRequired)?;
+    // Applying a journal entry already runs inside settle. Replay only
+    // the controller facts here, without applying the entry again.
+    let set = crate::identity_journal::state_of(ctx, ctx.principal()?)?
+        .controller_set
+        .ok_or(Outcome::SeparationRequired)?;
+    let signed = signers(ctx, &set, statement)?;
+    if !posture.controllers.iter().any(|location| {
+        !location.on_agent_host
+            && matches!(
+                location.separation,
+                rtk_types::ControllerSeparation::Cc1 | rtk_types::ControllerSeparation::Cc2
+            )
+            && location.key.id().is_ok_and(|id| signed.contains(&id))
+    }) {
+        return Err(Outcome::SeparationRequired.into());
+    }
+    Ok(())
+}
+
 /// Refuse a statement whose local effect could not apply now: a loosening or replacement that
 /// was made from another decision than the one in force fails its compare-and-set before it is
 /// journaled (§12.9), and an agent's allowance or opt-in that lasts too long is no version at all.
 pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
+    bridge_signer(ctx, statement)?;
     match &statement.statement.body {
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
@@ -1947,6 +2010,7 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
 /// effect through the replayed controller set, a role binding through the binding store, and a
 /// reveal through the secret path that verifies its window; none has another local effect.
 pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
+    bridge_signer(ctx, statement)?;
     match &statement.statement.body {
         ControllerStatementBody::ConsentNarrow(manifest) => {
             let old = in_force(ctx)?;

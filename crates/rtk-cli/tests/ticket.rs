@@ -50,7 +50,7 @@ fn redeem(claim: &Value) -> Value {
     })
 }
 
-// Replay the real daemon's presentation, then give the binary clock diagnostics
+// Replay the real daemon's presentation, then give the binary submission errors
 // from the authority or local transport. The CLI must keep the claim.
 struct Enrollment {
     presentation: EnrollmentResult,
@@ -85,7 +85,8 @@ impl rtkd_core::api::ApiExecutor for Enrollment {
     }
 }
 
-async fn check_clock_hints(state: &Path, handoff: &str, mut result: Value) {
+async fn check_submission_hints(state: &Path, handoff: &str, mut result: Value) -> Value {
+    let mut timed_out_claim = None;
     for field in ["claim", "not_sent", "next"] {
         result.as_object_mut().unwrap().remove(field);
     }
@@ -105,7 +106,13 @@ async fn check_clock_hints(state: &Path, handoff: &str, mut result: Value) {
             rtkd_core::identity::ENROLL_TLS,
             "certificate",
         ),
+        (
+            rtk_types::Outcome::TimedOut,
+            "The enrollment server did not answer in time.",
+            "may already have acted",
+        ),
     ] {
+        let timed_out = outcome == rtk_types::Outcome::TimedOut;
         let executor = Enrollment {
             presentation: serde_json::from_value(result.clone()).unwrap(),
             outcome,
@@ -146,13 +153,26 @@ async fn check_clock_hints(state: &Path, handoff: &str, mut result: Value) {
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
         let answer = &value["reply"]["result"];
         assert!(answer["claim"].is_string());
-        assert_eq!(answer["not_sent"], reason);
         let next = answer["next"].as_str().unwrap();
+        if timed_out {
+            assert_eq!(output.status.code(), Some(6));
+            assert_eq!(value["reply"]["outcome"], "timed-out (state unknown)");
+            assert_eq!(value["reply"]["reason"], reason);
+            assert!(answer.get("not_sent").is_none());
+            assert!(next.contains(remedy) && next.contains("resume"));
+            assert!(next.contains("--redeem CLAIM") && next.contains("--accept APPROVAL"));
+            let text = rtk_cli::render(&value, false);
+            assert!(text.contains(answer["claim"].as_str().unwrap()) && text.contains(next));
+            timed_out_claim = Some(answer["claim"].clone());
+            continue;
+        }
+        assert_eq!(answer["not_sent"], reason);
         assert!(
             next.contains(remedy) && !next.contains("--redeem"),
             "{next}"
         );
     }
+    timed_out_claim.expect("manual handoff after timeout")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -178,8 +198,8 @@ async fn a_handed_over_ticket_enrolls_one_device_once() {
     assert_eq!(presented["reply"]["status"], "completed", "{presented}");
     let result = &presented["reply"]["result"];
     assert!(result["next"].as_str().unwrap().contains("--redeem"));
-    check_clock_hints(enrolling.path(), handoff, result.clone()).await;
-    let claim = result["claim"].clone();
+    // Redeem the claim returned after timeout through the issuing daemon below.
+    let claim = check_submission_hints(enrolling.path(), handoff, result.clone()).await;
     let decoded: Rce<TicketClaim> = serde_json::from_value(claim.clone()).unwrap();
     let decoded = decoded.decode().unwrap();
     assert_eq!(decoded.presentation.proof.ticket, grant.ticket.id);

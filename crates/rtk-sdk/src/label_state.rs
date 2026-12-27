@@ -191,7 +191,7 @@ pub(crate) fn record_admission(
 /// How a device came in (§3.5, input 2). `policy` is the one its Add left, which names the join
 /// link a guest came by. A link that admitted it without comparing codes marks it. One that was
 /// merely live meanwhile does not: it was not this device's way in.
-fn provenance(
+pub(crate) fn provenance(
     ctx: &Ctx<'_>,
     space: SpaceId,
     policy: &SpacePolicy,

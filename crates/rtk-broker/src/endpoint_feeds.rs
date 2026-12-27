@@ -103,24 +103,27 @@ impl Statement for FeedSnapshot {
 pub(crate) async fn member_head<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
-    device: DeviceId,
+    caller: &crate::Caller,
 ) -> BrokerResult<rtk_store::JournalHead>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let head = shared.journals.authority.head(Scope::Space(space)).await?;
-    if !is_member(shared, space, device).await? {
+    if !is_member(shared, space, caller).await? {
         return Err(BrokerError::not_found());
     }
+    rtk_env::failpoints::rendezvous("broker.member_head").await;
     Ok(head)
 }
 
-/// Whether `device` is in the stored roster of `space`.
+/// While KT still lists the previous key, the device must sync burns and revocations
+/// before processing the space log that confirms its rotation. Give that reader the
+/// same time to finish a slow lookup as any other member.
 pub(crate) async fn is_member<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
-    device: DeviceId,
+    caller: &crate::Caller,
 ) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -136,7 +139,9 @@ where
         return Ok(false);
     };
     let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
-    Ok(roster.members.contains_key(&device))
+    Ok(roster.members.get(&caller.device).is_some_and(|entry| {
+        entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
+    }))
 }
 
 pub(crate) async fn handle<P, J>(
@@ -162,7 +167,7 @@ where
     }
     // The timestamp precedes all observations: later concurrent commits remain within the
     // PRD freshness bound, and cannot be mislabeled as having preceded this snapshot.
-    let at = shared.now();
+    let mut at = shared.now();
     let mut logs = Vec::with_capacity(query.spaces.len());
     let mut scopes = BTreeMap::from([
         (Scope::Principal(caller.principal), None),
@@ -172,7 +177,8 @@ where
     for space in &query.spaces {
         let scope = Scope::Space(*space);
         shared.journals.settle(scope).await?;
-        let head = member_head(shared, *space, caller.device).await?;
+        // Establish the common time before observing any signed head. On rollback
+        // a later space may already have witnessed a higher timestamp.
         let state: crate::journal::SpaceState = crate::wire::decode(
             &shared
                 .journals
@@ -181,8 +187,13 @@ where
                 .await?
                 .ok_or_else(BrokerError::not_found)?,
         )?;
-        logs.push((*space, Seq(state.next_seq.0.saturating_sub(1))));
-        scopes.insert(scope, Some(head));
+        at = state.time(at);
+    }
+    for space in &query.spaces {
+        let head = member_head(shared, *space, caller).await?;
+        let (through, _) = crate::space::observe(shared, *space, at).await?;
+        logs.push((*space, through));
+        scopes.insert(Scope::Space(*space), Some(head));
     }
     let mut after = BTreeMap::new();
     for cursor in &query.cursors {

@@ -547,7 +547,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     "Messages sent before you join may be shown to you, and later members may be shown yours."
                 }
             ));
-            if !airlock.direct && airlock.policy.policy.floor.without_separation() {
+            if airlock.policy.kind == crate::SpaceKind::Group {
+                text.push_str(&crate::space::controller_label(&airlock.policy));
+                text.push('\n');
+            } else if !airlock.direct && airlock.policy.policy.floor.without_separation() {
                 text.push_str(crate::space::WITHOUT_SEPARATION);
                 text.push('\n');
             }
@@ -579,12 +582,12 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 (None, true) => "This device's own copy of the space was not stopped. Whether to go on with these members is your decision.\n".into(),
             });
             text.push_str(&render_disputed(&recovery.disputed));
-            if let Some(excluded) = plan.excluded {
+            for &excluded in &plan.excluded {
                 text.push_str(&format!(
                     "Principal {excluded} stays out and can't be invited to the new space.\n"
                 ));
                 if recovery.named != Some(excluded) {
-                    text.push_str(if recovery.proven {
+                    text.push_str(if recovery.proven.contains(&excluded) {
                         "The proposer sent two statements signed by them that can't both be true. This device checked that.\n"
                     } else {
                         "Only the proposer says that they conflicted. This device has no evidence of it.\n"
@@ -1093,26 +1096,24 @@ pub(crate) fn separated_device(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<()> {
-    separated_device_at(ctx, principal, device, ctx.now)
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
+        .filter(|p| p.principal == principal)
+        .ok_or(Outcome::SeparationRequired)?;
+    check_separation(ctx, &posture)
 }
 
-/// A decision replayed after the posture expired was made at the confirmation time.
-pub(crate) fn separated_device_at(
-    ctx: &Ctx<'_>,
-    principal: PrincipalId,
-    device: DeviceId,
-    at: Timestamp,
-) -> Result<()> {
+/// Apply the same separation and custody rules to a verified declaration,
+/// whether it came from the local store or accompanied a recorded decision.
+pub(crate) fn check_separation(ctx: &Ctx<'_>, posture: &crate::MemberPosture) -> Result<()> {
+    let principal = posture.principal;
+    let device = posture.device;
     let refused = || SdkError::Outcome(Outcome::SeparationRequired);
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, at)?
-        .filter(|p| p.principal == principal)
-        .ok_or_else(refused)?;
     if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
         return Err(refused());
     }
     if posture.issued.is_some() {
         let facts = crate::facts::load(ctx.tx, principal)?.ok_or_else(refused)?;
-        let set = crate::declaration::set_of(ctx.tx, &facts, &posture)?.ok_or_else(refused)?;
+        let set = crate::declaration::set_of(ctx.tx, &facts, posture)?.ok_or_else(refused)?;
         let (records, active) = crate::identity_journal::custody(ctx, principal)?;
         if !records.decides(device, &set, &active) {
             return Err(refused());

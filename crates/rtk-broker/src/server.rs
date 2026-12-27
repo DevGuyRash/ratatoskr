@@ -548,7 +548,11 @@ where
             let binding = server.binding(browser, exporter);
             session_prove(server, request, ip, binding).await
         }
-        (Method::POST, "/v1/frames") if rtk_env::failpoint!("broker.block_frames").is_err() => {
+        (Method::POST, "/v1/frames")
+            if rtk_env::failpoint!("broker.block_frames").is_err()
+                || (request.uri().query().is_none()
+                    && rtk_env::failpoint!("broker.block_cleanup").is_err()) =>
+        {
             not_found()
         }
         (Method::POST, "/v1/frames") => frames(server, request).await,
@@ -824,7 +828,7 @@ where
         tokio::select! {
             () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
             _ = delivery_changed.changed() => {}
-            live = session.next_live() => match live {
+            live = session.next_live(), if !pending => match live {
                 Some(live) => session.absorb(live).await,
                 None => return frames_response(&[]),
             },
@@ -898,7 +902,7 @@ where
             tokio::select! {
                 () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
                 _ = delivery_changed.changed() => {}
-                live = session.next_live() => match live {
+                live = session.next_live(), if !pending => match live {
                     Some(live) => session.absorb(live).await,
                     None => return,
                 },
@@ -1962,10 +1966,37 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let bytes = frame.encode()?;
+    if frame.op == core_ops::SESSION_READY {
+        rtk_env::failpoint!("broker.write_session_ready")
+            .map_err(|_| BrokerError::Failed("websocket write"))?;
+    }
     tokio::time::timeout(timeout, ws.send(Message::Binary(bytes.into())))
         .await
         .map_err(|_| BrokerError::Failed("slow client"))?
         .map_err(|_| BrokerError::Failed("websocket write"))
+}
+
+/// Publication precedes the ready write. Its deadline, cancellation or a write
+/// failure must release the same registration as a connection that reached service.
+struct WssRegistration<'a, P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    server: &'a Server<P, J>,
+    session: Arc<Session>,
+}
+
+impl<P, J> Drop for WssRegistration<'_, P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    fn drop(&mut self) {
+        // An actor may still own the session after its request lane has gone away.
+        self.server.sessions.end(&self.server.shared, &self.session);
+        tracing::trace!(name: "broker.wss_ended", "WSS session deregistered");
+    }
 }
 
 /// One WSS session: establishment frames, then signed batches in and deliveries out.
@@ -2023,10 +2054,14 @@ where
                     };
                     match proved {
                         Ok(session) => {
-                            let mut ready = ready_frame(&session)?;
+                            let registered = WssRegistration {
+                                server: &server,
+                                session,
+                            };
+                            let mut ready = ready_frame(&registered.session)?;
                             ready.corr = frame.corr;
                             ws_send(&mut ws, &ready, write_timeout).await?;
-                            return Ok(session);
+                            return Ok(registered);
                         }
                         Err(error) => {
                             let mut refused = refusal(&error);
@@ -2040,15 +2075,16 @@ where
             }
         }
     });
-    let session = tokio::select! {
+    let registered = tokio::select! {
         session = establish => session
             .map_err(|_| BrokerError::Failed("session establishment deadline"))??,
         () = shared.cancel.cancelled() => return Ok(()),
     };
     drop(probes);
-    let result = ws_serve(&server, &mut ws, &session, &mut probe_rx).await;
-    server.sessions.end(&shared, &session);
-    if let Some(reason) = session.closer.reason()
+    let result = ws_serve(&server, &mut ws, &registered.session, &mut probe_rx).await;
+    let reason = registered.session.closer.reason();
+    drop(registered);
+    if let Some(reason) = reason
         && let Some(frame) = close_frame(reason)
     {
         let _ = ws_send(&mut ws, &frame, write_timeout).await;
@@ -2082,7 +2118,11 @@ where
     // when delivery is waiting for a space actor.
     let mut delivery = next_page(&shared, session);
     loop {
-        if session.ended(shared.now()).is_some() {
+        if let Some(reason) = session.ended(shared.now()) {
+            if reason == Outcome::Fenced {
+                let last = last_answers(server, ws, session, &mut lanes);
+                let _ = tokio::time::timeout(LAST_ANSWERS, last).await;
+            }
             return Ok(());
         }
         let expires_in =
@@ -2109,7 +2149,8 @@ where
             Some(probe) = probe_rx.recv() => {
                 ping(ws, &mut probes, probe, write_timeout).await?;
             }
-            () = session.closer.closed() => return Ok(()),
+            // Judged at the top of the loop.
+            () = session.closer.closed() => {}
             () = tokio::time::sleep_until(last_heard + idle) => {
                 return Err(BrokerError::Failed("idle timeout"));
             }
@@ -2120,6 +2161,30 @@ where
             () = shared.cancel.cancelled() => return Ok(()),
         }
     }
+}
+
+/// How long a connection whose space went to another sequencer waits for answers it still owes.
+const LAST_ANSWERS: Duration = Duration::from_secs(1);
+
+/// A session closed as `fenced` lost no right: its space goes on elsewhere. What was asked before
+/// is answered, so that a refusal does not look like an unknown outcome.
+async fn last_answers<P, J, S>(
+    server: &Arc<Server<P, J>>,
+    ws: &mut WebSocketStream<S>,
+    session: &Arc<Session>,
+    lanes: &mut Lanes,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    while let Some(answers) = lanes.answers(server, session).await {
+        for answer in answers? {
+            ws_send(ws, &answer, LAST_ANSWERS).await?;
+        }
+    }
+    Ok(())
 }
 
 type Page = BrokerResult<Option<Vec<Frame>>>;

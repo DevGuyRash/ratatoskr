@@ -124,6 +124,11 @@ struct State {
     #[serde(with = "serde_bytes")]
     calls: Option<Vec<u8>>,
     admissions: BTreeMap<DeviceId, Admission>,
+    /// Last sequenced derivative decisions, including withdrawals (§12.9).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    derivatives: BTreeMap<PrincipalId, rtk_policy::ConsentProjection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bridge_admissions: BTreeMap<DeviceId, crate::let_in::Binding>,
     /// The bridges attached to the space, and those whose attachment ended before its expiry.
     bridges: BTreeMap<rtk_types::RegistrationId, crate::bridge_approval::HeldAttachment>,
 }
@@ -141,9 +146,6 @@ struct Handoff {
     commit: Seq,
     newcomer: DeviceId,
     state: State,
-    /// Audience-specific evidence is never part of the shared anchor digest.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    requests: crate::request_close::handoff::Requests,
     /// The identity facts of principals who signed a document in the state and left since: the
     /// newcomer could not check their signatures without them. Each authenticates itself.
     departed: Vec<PrincipalFacts>,
@@ -365,6 +367,13 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         #[cfg(not(feature = "calls"))]
         calls: None,
         admissions: admissions(ctx.tx, space)?,
+        derivatives: ctx
+            .tx
+            .scan::<rtk_policy::ConsentProjection>(crate::derivation::CONSENT, &[])?
+            .into_iter()
+            .filter_map(|(_, p)| (p.space == space).then_some((p.principal, p)))
+            .collect(),
+        bridge_admissions: crate::let_in::bindings(ctx.tx, space)?,
         bridges: crate::bridge_approval::held(ctx.tx, space)?,
         statement: record.policy_statement,
         policy: record.policy,
@@ -538,6 +547,100 @@ fn handoff_key(
     Ok((AeadKey::from_bytes(Zeroizing::new(bytes)), context))
 }
 
+/// Projecting the Add and releasing it must count the same signers and evidence.
+fn mandatory(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    commit: Seq,
+    newcomer: DeviceId,
+    state: State,
+    roster: &[DeviceCertificate],
+) -> Result<Handoff> {
+    let present: BTreeSet<PrincipalId> = roster.iter().map(|member| member.principal).collect();
+    let mut departed = Vec::new();
+    for principal in signers(ctx, &state)?.difference(&present) {
+        departed.extend(crate::facts::load(ctx.tx, *principal)?);
+    }
+    let labels = Some(crate::label_state::snapshot(ctx, space, roster)?);
+    #[cfg(feature = "test-support")]
+    let labels = if ctx.tx.exists(space::LEGACY_LABELS, space.as_bytes())? {
+        None
+    } else {
+        labels
+    };
+    let roots = crate::trust::rotations(ctx, roster)?;
+    Ok(Handoff {
+        space,
+        commit,
+        newcomer,
+        state,
+        departed,
+        labels,
+        roots,
+        missed: gaps(ctx.tx, space)?.before(u64::MAX),
+    })
+}
+
+/// Budget the signed statement's field names, Ed25519 signature, AEAD tag,
+/// byte-string lengths and field framing.
+const SEAL_OVERHEAD: usize = 256;
+
+pub(crate) fn projected_size(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    admission: &space::AdmissionData,
+) -> Result<usize> {
+    let mut state = capture(ctx, space)?;
+    let candidate = &admission.certificate.statement;
+    if let Some(id) = admission.bridge {
+        state
+            .bridge_admissions
+            .insert(candidate.device, crate::let_in::Binding::new(id));
+    }
+    let mut roster = space::roster(ctx, space)?;
+    roster.retain(|member| member.device != candidate.device);
+    roster.push(candidate.clone());
+    crate::governance::arrived(
+        &mut state.policy,
+        candidate.principal,
+        admission.redemption.as_ref(),
+    );
+    // The open admission can settle immediately. Count it until that is known.
+    let commit = Seq(u64::MAX);
+    state.admissions.insert(
+        candidate.device,
+        Admission {
+            seq: commit,
+            epoch: u64::MAX,
+            committer: ctx.inner.device,
+            source: ctx.principal()?,
+            asked: 0,
+            asked_at: None,
+        },
+    );
+    let mut handoff = mandatory(ctx, space, commit, candidate.device, state, &roster)?;
+    if let Some(labels) = &mut handoff.labels {
+        labels.admissions.insert(
+            candidate.device,
+            crate::label_state::provenance(
+                ctx,
+                space,
+                &handoff.state.policy,
+                candidate,
+                u64::MAX,
+                space::admission_path(admission.join_intent.is_some()),
+            )?,
+        );
+        if let Some(d) = &admission.egress {
+            labels
+                .declarations
+                .retain(|(_, old)| old.statement.device != candidate.device);
+            labels.declarations.push((commit, d.clone()));
+        }
+    }
+    Ok(rtk_codec::to_vec(&handoff)?.len() + SEAL_OVERHEAD)
+}
+
 /// The committer of the Add at `commit`, once it is applied in full: the state sealed for
 /// `newcomer`, which its Welcome carries.
 pub(crate) fn handoff(
@@ -545,46 +648,12 @@ pub(crate) fn handoff(
     space: SpaceId,
     commit: Seq,
     newcomer: DeviceId,
-    welcome: &space::Welcome,
 ) -> Result<Vec<u8>> {
     let state = capture(ctx, space)?;
     #[cfg(feature = "test-support")]
     let state = falsified(ctx, space, state)?;
     let roster = space::roster(ctx, space)?;
-    let recipient = roster
-        .iter()
-        .find(|member| member.device == newcomer)
-        .ok_or(Outcome::NotAdmitted)?
-        .principal;
-    let present: BTreeSet<PrincipalId> = roster.iter().map(|member| member.principal).collect();
-    let mut departed = Vec::new();
-    for principal in signers(ctx, &state)?.difference(&present) {
-        departed.extend(crate::facts::load(ctx.tx, *principal)?);
-    }
-    let labels = Some(crate::label_state::snapshot(ctx, space, &roster)?);
-    let roots = crate::trust::rotations(ctx, space)?;
-    let mut handoff = Handoff {
-        space,
-        commit,
-        newcomer,
-        state,
-        requests: BTreeMap::new(),
-        departed,
-        labels,
-        roots,
-        missed: gaps(ctx.tx, space)?.before(u64::MAX),
-    };
-    // Leave room for signature, seal and field framing within the Welcome budget.
-    let room = crate::identity_card::MAX_WELCOME.saturating_sub(
-        rtk_codec::to_vec(welcome)?.len() + rtk_codec::to_vec(&handoff)?.len() + 256,
-    );
-    handoff.requests = crate::request_close::handoff::capture(
-        ctx,
-        space,
-        recipient,
-        welcome.commit.statement.delivered_at,
-        room,
-    )?;
+    let handoff = mandatory(ctx, space, commit, newcomer, state, &roster)?;
     let signed = Signed::sign(handoff, ctx.inner.keys().signing())?;
     // The key is used once: it is bound to this epoch, commit and newcomer.
     let (key, aad) = handoff_key(ctx, space, commit, newcomer)?;
@@ -654,6 +723,23 @@ pub(crate) fn accept(
     crate::reporting::verify_held(space, &state.policy, &group.members)?;
     crate::bridge_approval::check_held(&state.policy, &state.bridges, &group.members, commit)?;
 
+    // Never let readmission roll an author back, or refresh an old
+    // decision with the time of the Welcome.
+    for (author, projection) in &state.derivatives {
+        if (projection.space, projection.principal) != (space, *author)
+            || projection.cg == 0
+            || projection.published_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let key = rtk_codec::to_vec(&(space, *author))?;
+        if let Some(old) = crate::derivation::projection(ctx.tx, space, *author)?
+            && (old.cg > projection.cg || (old.cg == projection.cg && old != *projection))
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        ctx.tx.put(crate::derivation::CONSENT, &key, projection)?;
+    }
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     crate::andon::replace(ctx.tx, space, &state.andons)?;
     crate::space_management::replace_pending(ctx.tx, space, &state.pending)?;
@@ -664,6 +750,12 @@ pub(crate) fn accept(
     }
     crate::space_management::replace_leaving(ctx.tx, space, &state.leaving)?;
     crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
+    for (&device, &binding) in &state.bridge_admissions {
+        if !group.members.iter().any(|member| member.device == device) {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        crate::let_in::bind(ctx.tx, space, device, binding)?;
+    }
     let revoked = state.policy.all_revoked();
     crate::governance::remember_revoked(ctx, revoked.map(|(id, until)| (id.clone(), *until)))?;
     let mut record = space::load(ctx.tx, space)?;
@@ -671,7 +763,6 @@ pub(crate) fn accept(
     record.policy = state.policy.clone();
     record.policy_statement = state.statement.clone();
     space::store(ctx.tx, &record)?;
-    crate::request_close::handoff::install(ctx, space, commit, &handoff.requests)?;
     #[cfg(feature = "calls")]
     crate::calls::snapshot::install(ctx, space, state.calls.as_deref(), &group)?;
     ctx.tx.delete_prefix(ADMISSION, space.as_bytes())?;

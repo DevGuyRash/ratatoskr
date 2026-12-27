@@ -123,7 +123,12 @@ fn mandatory_security_capabilities_cover_the_prd_list() {
 
 #[test]
 fn withdrawn_identifiers_are_refused_with_their_own_outcome() {
-    for id in ["bridge.notify", "bridge.email.relay-sealed", "secret.s2"] {
+    for id in [
+        "bridge.notify",
+        "bridge.email.relay-sealed",
+        "secret.s2",
+        "space.controls/1",
+    ] {
         let cap: CapabilityId = id.parse().unwrap();
         let refusal = check_required(&cap).unwrap_err();
         assert_eq!(refusal, Outcome::CapabilityWithdrawn { id: cap.clone() });

@@ -96,7 +96,9 @@ impl crate::Endpoint {
                 request,
             )
             .await?;
+        rtk_env::failpoint!("outbound.queued")?;
         client.wait_accepted(outbox, WAIT).await?;
+        rtk_env::failpoint!("outbound.accepted")?;
         crate::EffectRunner::new(self.clone())
             .claim(client, carrier, request, rtk_types::Generation(1))
             .await

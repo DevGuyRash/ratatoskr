@@ -62,6 +62,8 @@ pub struct SignedRotation {
 pub struct SignedTrustChange {
     pub previous: ReleaseTrust,
     pub next: ReleaseTrust,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<rtk_kt::CuratedPoolMember>,
     pub signature: ReleaseSignature,
 }
 
@@ -192,23 +194,29 @@ pub fn sign_trust_change(
     previous: &Path,
     next: &Path,
     signers: Option<ReleaseSignerSet>,
+    reviews: Vec<rtk_kt::CuratedPoolMember>,
 ) -> Result<SignedTrustChange> {
     let previous = read::<ReleaseConfiguration>(previous)?.trust;
     let next = read::<ReleaseConfiguration>(next)?.trust;
     check_trust(&next)?;
     let key = signer(state)?;
-    if !signers
-        .as_ref()
-        .unwrap_or(&previous.signers)
-        .keys
-        .contains(&key.verifying_key())
-    {
+    let signers = signers.as_ref().unwrap_or(&previous.signers);
+    TrustChange::verify_new_witnesses(
+        &previous,
+        &next,
+        &reviews,
+        signers,
+        rtk_env::SystemClock.now(),
+    )
+    .map_err(domain)?;
+    if !signers.keys.contains(&key.verifying_key()) {
         return Err(Error::denied("this key is not one of the signers in force"));
     }
     let signature = rtk_kt::sign_trust_change(&key, &previous, &next).map_err(|_| {
         Error::malformed("the next channel needs the same signers, and a new log name with a new log key or neither")
     })?;
     Ok(SignedTrustChange {
+        reviews,
         previous,
         next,
         signature,
@@ -588,7 +596,7 @@ pub async fn publish(
             let (trust, state) = (trust.clone(), state.to_owned());
             move || -> Result<_> {
                 let key = own_log_key(&state, &trust)?;
-                let (current, history) = accept(&directory, &trust, release, rotation)?;
+                let (current, history) = accept(&directory, &trust, release, rotation, now)?;
                 let (log, heads, index) = append(&directory, &trust.origin, &current, now)?;
                 let checkpoint = log.checkpoint(&key).map_err(domain)?;
                 Ok((log, heads, checkpoint, index, current, history))
@@ -775,13 +783,14 @@ pub async fn change_trust(
     let (previous, next) = (first.previous.clone(), first.next.clone());
     if parts
         .iter()
-        .any(|part| part.previous != previous || part.next != next)
+        .any(|part| part.previous != previous || part.next != next || part.reviews != first.reviews)
     {
         return Err(Error::malformed(
             "signatures for different changes of trust",
         ));
     }
     check_trust(&next)?;
+    let reviews = first.reviews.clone();
     let mut signatures: Vec<_> = parts.into_iter().map(|part| part.signature).collect();
     let active = active_channel
         .map(read::<ReleaseConfiguration>)
@@ -818,7 +827,9 @@ pub async fn change_trust(
     if let Some(change) = kept {
         signatures.retain(|signature| !change.signatures.contains(signature));
         change.signatures.append(&mut signatures);
-        TrustChange::verify_signatures(&previous, &next, &change.signatures, &signers)
+        change.reviews = reviews;
+        change
+            .verify(&signers, rtk_env::SystemClock.now())
             .map_err(domain)?;
     } else {
         if active.is_some() {
@@ -836,6 +847,14 @@ pub async fn change_trust(
             ));
         }
         TrustChange::verify_signatures(&previous, &next, &signatures, &signers).map_err(domain)?;
+        TrustChange::verify_new_witnesses(
+            &previous,
+            &next,
+            &reviews,
+            &signers,
+            rtk_env::SystemClock.now(),
+        )
+        .map_err(domain)?;
         let key = own_log_key(state, &next)?;
         let leaf = TrustChange::leaf(&previous, &next).map_err(domain)?;
         let (mut log, _, last) = replay(&directory, &next.origin)?;
@@ -849,6 +868,7 @@ pub async fn change_trust(
         let (log, checkpoint) =
             cosign(network, &previous, &next.log_key, log, checkpoint, &clock).await?;
         let change = TrustChange {
+            reviews,
             inclusion_proof: log
                 .lock()
                 .map_err(|_| Error::refused(Outcome::Failed, "release log lock"))?
@@ -884,6 +904,7 @@ fn accept(
     trust: &ReleaseTrust,
     release: Option<(Vec<u8>, Vec<SignedRelease>)>,
     rotation: Vec<SignedRotation>,
+    now: Timestamp,
 ) -> Result<(Current, History)> {
     let History {
         mut rotations,
@@ -914,15 +935,10 @@ fn accept(
     let signers = in_force(&trust.signers, &rotations)?;
     // Installations count only the signers in force, for an earlier change as well.
     for change in &trust_changes {
-        TrustChange::verify_signatures(
-            &change.previous,
-            &change.next,
-            &change.signatures,
-            &signers,
-        )
+        change.verify(&signers, now)
         .map_err(|_| {
             Error::denied(
-                "too few of these signers signed an earlier change of trust; add their signatures with `change-trust` first",
+                "an earlier change of trust or its witness reviews failed verification; repair it with `change-trust` first",
             )
         })?;
     }

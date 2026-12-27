@@ -22,7 +22,7 @@ use crate::{
 };
 use rtk_crypto::{ComputePool, KeyClass, StatementClass};
 use rtk_proto::{DedupKey, KeyPackageRef, Signed, Statement};
-use rtk_store::{ApplyTxn, JournalApplier, JournalStore, StateTable};
+use rtk_store::{ApplyTxn, JournalApplier, JournalStore, StateTable, StoreResult};
 use rtk_types::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,15 +40,15 @@ pub const CONSUME: &str = "link.ticket-consume";
 /// The creating device leaves the answer for a redeemer whose use it consumed:
 /// `Signed<TicketReply>`; the reply is empty.
 pub const ANSWER: &str = "link.ticket-answer";
-/// The creating device lets a redeemer go and frees the ticket: `Signed<TicketRefuse>`; the reply
-/// is empty.
+/// The creating device lets a redeemer go and frees the ticket: `Signed<TicketRefuse>`; the reply is
+/// a `bool`, and `false` if only the link's end keeps that device out.
 pub const REFUSE: &str = "link.ticket-refuse";
 
 /// The media type of a [`TicketAnswer`].
 pub const ANSWER_CONTENT: &str = "application/vnd.ratatoskr.ticket-answer";
 /// The most a claim or a reply carries.
 pub const MAX_CLAIM: usize = 64 * 1024;
-/// The most device keys one ticket refuses before only revoking it helps.
+/// The most device keys one ticket refuses. Its creator ends a link that would need more.
 const MAX_REFUSED: usize = 64;
 /// The most reservations one space keeps waiting for their creators.
 const MAX_WAITING: usize = 256;
@@ -343,7 +343,8 @@ impl PackageUse {
     }
 }
 
-type Waiting = BTreeMap<RequestId, DeviceId>;
+/// Who created the link of each reservation that waits in a space, and when that reservation ends.
+type Waiting = BTreeMap<RequestId, (DeviceId, Timestamp)>;
 
 async fn read<T: serde::de::DeserializeOwned + Serialize>(
     tx: &mut impl ApplyTxn,
@@ -398,6 +399,27 @@ async fn settle(tx: &mut impl ApplyTxn, space: SpaceId, exchanges: &[RequestId])
     let mut waiting: Waiting = read(tx, waiting_key(space)).await?.unwrap_or_default();
     waiting.retain(|exchange, _| !exchanges.contains(exchange));
     write(tx, waiting_key(space), &waiting).await
+}
+/// No reservation of `link` waits any more. Part of applying the link's end, whoever ended it.
+pub(crate) async fn end_waiting<T: ApplyTxn>(
+    tx: &mut T,
+    space: SpaceId,
+    link: LinkId,
+) -> StoreResult<()> {
+    let state = tx
+        .get_sequenced(StateTable::Registers, state_key(link))
+        .await?;
+    let state: TicketState =
+        state.map_or_else(|| Ok(Default::default()), |bytes| decode(&bytes))?;
+    let key = waiting_key(space);
+    let waiting = tx.get_sequenced(StateTable::Registers, key).await?;
+    if let Some(bytes) = waiting.filter(|_| !state.reserved.is_empty()) {
+        let mut waiting: Waiting = decode(&bytes)?;
+        waiting.retain(|exchange, _| !state.reserved.contains_key(exchange));
+        tx.put_sequenced(StateTable::Registers, key, encode(&waiting)?)
+            .await?;
+    }
+    Ok(())
 }
 
 impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
@@ -502,11 +524,12 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         let mut waiting: Waiting = read(&mut tx, waiting_key(self.space))
             .await?
             .unwrap_or_default();
-        waiting.retain(|exchange, _| !freed.contains(exchange));
+        waiting.retain(|exchange, (_, until)| now < *until && !freed.contains(exchange));
         if waiting.len() >= MAX_WAITING {
             return Err(Error::new(Outcome::Overloaded, "tickets waiting"));
         }
-        waiting.insert(exchange, row.declaration.device);
+        let until = row.declaration.expiry.min(now.saturating_add(PATIENCE));
+        waiting.insert(exchange, (row.declaration.device, until));
         if let Some(package) = request.key_package {
             // A KeyPackage admits its device once, so it redeems one ticket.
             if read::<PackageUse>(&mut tx, package_key(package))
@@ -537,7 +560,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             consumed_at: None,
             reply: None,
         };
-        let until = row.declaration.expiry.min(now.saturating_add(PATIENCE));
         state.holders.insert(exchange, false);
         state.reserved.insert(exchange, (until, device));
         write(&mut tx, waiting_key(self.space), &waiting).await?;
@@ -565,8 +587,8 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .unwrap_or_default();
         let mut kept = waiting.clone();
         let mut tasks = Vec::new();
-        let mine = waiting.iter().filter(|(exchange, creator)| {
-            **creator == device && after.is_none_or(|after| **exchange > after)
+        let mine = waiting.iter().filter(|(exchange, (creator, _))| {
+            *creator == device && after.is_none_or(|after| **exchange > after)
         });
         for (exchange, _) in mine {
             let holder: Option<Holder> = read(&mut tx, holder_key(*exchange)).await?;
@@ -748,7 +770,10 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     /// but that one if it was refused. A use that was consumed stays spent. Repeating it, or
     /// asking when there is nothing to free, is answered alike. A creator that suspects the URL
     /// leaked revokes the link instead (§13.8).
-    pub async fn refuse_ticket(&self, refuse: &TicketRefuse, device: DeviceId) -> Result<()> {
+    ///
+    /// `false` if the ticket cannot bar another device. Nothing changes in that case.
+    /// Any outstanding reservation still expires at its ordinary deadline.
+    pub async fn refuse_ticket(&self, refuse: &TicketRefuse, device: DeviceId) -> Result<bool> {
         let mut tx = self.current().await?;
         let id = refuse.redemption.link;
         let exchange = refuse.redemption.exchange()?;
@@ -772,7 +797,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         let bars = refuse.bar && !state.refused.contains(&refused);
         if bars {
             if state.refused.len() >= MAX_REFUSED {
-                return Err(Error::new(Outcome::Overloaded, "refused redeemers"));
+                return Ok(false);
             }
             state.refused.insert(refused);
             freed.extend(state.free(|_, key| *key == refused));
@@ -782,6 +807,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             settle(&mut tx, self.space, &freed).await?;
             tx.commit().await?;
         }
-        Ok(())
+        Ok(true)
     }
 }

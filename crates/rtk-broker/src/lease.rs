@@ -443,6 +443,14 @@ impl Leases {
         }
     }
 
+    /// A stopped or failed actor cannot retire its successor's generation.
+    pub(crate) fn release_if_held(&self, scope: Scope, lease: SequencerLease) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.get(&scope) == Some(&lease) {
+            held.remove(&scope);
+        }
+    }
+
     /// Forget a lease (its sequencer stopped).
     pub fn release(&self, scope: Scope) {
         self.held

@@ -357,12 +357,21 @@ fn result(reply: Value) -> Value {
 fn refused(reply: &Value, outcome: &str) {
     assert_eq!(reply["reply"]["outcome"], outcome, "{reply}");
 }
-fn eventually<T>(what: &str, mut probe: impl FnMut() -> Result<T, String>) -> T {
+fn eventually<T>(what: &str, probe: impl FnMut() -> Result<T, String>) -> T {
+    eventually_with_diagnostics(what, probe, String::new)
+}
+
+fn eventually_with_diagnostics<T>(
+    what: &str,
+    mut probe: impl FnMut() -> Result<T, String>,
+    diagnostics: impl FnOnce() -> String,
+) -> T {
     let deadline = Instant::now() + WAIT;
     loop {
         match probe() {
             Ok(value) => return value,
-            Err(last) => assert!(Instant::now() < deadline, "{what}: {last}"),
+            Err(last) if Instant::now() >= deadline => panic!("{what}: {last}{}", diagnostics()),
+            Err(_) => {}
         }
         std::thread::sleep(Duration::from_millis(500));
     }

@@ -57,8 +57,8 @@ fn is_named(name: &str) -> bool {
         crate::join_link::ENDED_CONTROL,
         crate::reporting::CONTROL,
         crate::permission::ENDED_CONTROL,
-        crate::bridge_approval::ATTACHMENT,
-        crate::bridge_approval::DETACHED,
+        crate::bridge_approval::ATTACHMENT_CONTROL,
+        crate::bridge_approval::DETACHED_CONTROL,
     ]
     .contains(&name)
         || is_call_control(name)
@@ -167,6 +167,7 @@ fn check_form(
         || !body.refs.is_empty()
         || !body.attachments.is_empty()
         || !body.lineage.derived_from.is_empty()
+        || body.bridge_only
         || body.derivative_policy != Default::default()
         || body.effect_key.is_some()
     {
@@ -222,8 +223,8 @@ pub(crate) fn apply(
         | crate::capability::CONTROL
         | crate::join_link::CREATED_CONTROL
         | crate::join_link::ENDED_CONTROL
-        | crate::bridge_approval::ATTACHMENT
-        | crate::bridge_approval::DETACHED => false,
+        | crate::bridge_approval::ATTACHMENT_CONTROL
+        | crate::bridge_approval::DETACHED_CONTROL => false,
         _ => true,
     };
     let seq = annotation.statement.seq;
@@ -277,11 +278,11 @@ pub(crate) fn apply(
             crate::reporting::apply(ctx, space, &author, &roster, bytes)?;
             Effect::Bounded
         }
-        crate::bridge_approval::ATTACHMENT => {
+        crate::bridge_approval::ATTACHMENT_CONTROL => {
             crate::bridge_approval::apply_announced(ctx, space, &roster, &author, seq, bytes)?;
             Effect::Added
         }
-        crate::bridge_approval::DETACHED => {
+        crate::bridge_approval::DETACHED_CONTROL => {
             crate::bridge_approval::apply_detached(ctx, space, &author, seq, bytes)?;
             Effect::Bounded
         }

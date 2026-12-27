@@ -73,6 +73,7 @@ on_both! {
     the_time_tells_no_private_space_at_a_peer_from_a_missing_one => partners_distance;
     a_commit_is_judged_when_the_partner_has_answered => judged_after_the_answer;
     a_space_goes_on_while_a_partner_is_asked_about_an_addition => space_goes_on;
+    remote_receipts_need_one_matching_confirmation => receipt_confirmation;
     a_refused_space_keeps_no_receipt_from_another => receipts_beside_a_refusal;
     journals_a_peer_does_not_send_leave_room_to_look_for_a_space => room_beside_journals;
     a_real_partner_tells_no_private_space_from_a_missing_one => real_partner;
@@ -96,6 +97,7 @@ on_both! {
     receipts_for_a_private_space_at_a_peer_find_nothing => receipts_nowhere;
     many_spaces_at_a_stopped_partner_hold_up_no_message_at_home => many_spaces_away;
     a_silent_peer_holds_up_no_other_request_and_no_delivery => silent_peer;
+    a_resume_honors_the_longest_partner_delay_in_either_order => longest_delay;
     two_silent_partners_leave_room_for_home_delivery => two_silent_partners;
     a_silent_peer_does_not_hold_a_home_send_in_the_same_https_batch => silent_https;
     a_commit_that_waits_for_a_silent_home_holds_up_no_other_space => silent_home;
@@ -1269,6 +1271,82 @@ fn receipt_in(
     Signed::sign(receipt.unwrap(), &id.key).unwrap()
 }
 
+/// An outer peer response alone cannot retire a device's signed report (§9.2).
+async fn receipt_confirmation(env: Env) {
+    let org = Org::new(false);
+    let (_, broker, mut fake) = with_fake_peer(&env, &org, None).await;
+    let device = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &device).await;
+    let home = create_space(&mut owner).await;
+    let sent = send_text(&mut owner, home, 0, b"read").await;
+    let away = SpaceId::from_bytes(random16());
+    let report = rtk_proto::Receipts {
+        receipts: vec![receipt_in(
+            &device,
+            away,
+            sent.annotation.statement.message_ref(),
+        )],
+    };
+    let story = async {
+        for _ in 0..5 {
+            assert_eq!(
+                refused(&owner.call(&report).await),
+                Outcome::TargetUnavailable
+            );
+        }
+        assert_eq!(refused(&owner.call(&report).await), Outcome::Malformed);
+        open_or_refusal::<Accepted>(&owner.call(&report).await).unwrap();
+    };
+    let replies = async {
+        let mut attempt = 0;
+        loop {
+            match fake.recv(WAIT).await.expect("partner link stays open") {
+                PeerMessage::Locate { id, space, .. } => {
+                    fake.send(&PeerMessage::Located {
+                        id,
+                        relays: (space == away).then_some(0),
+                    })
+                    .await;
+                }
+                PeerMessage::Request { id, frame, .. } => {
+                    assert!(frame.is::<rtk_proto::Receipts>());
+                    let accepted = Accepted {
+                        seq: None,
+                        data: None,
+                    };
+                    let corr = frame.corr;
+                    let ok = Frame::wrap(corr, &accepted).unwrap();
+                    let refusal = Refused {
+                        outcome: Outcome::Malformed,
+                    };
+                    let frames = match attempt {
+                        0 => vec![],
+                        1 => vec![
+                            Frame::wrap(corr, &rtk_proto::SessionClose { reason: None }).unwrap(),
+                        ],
+                        2 => vec![Frame::wrap(corr + 1, &accepted).unwrap()],
+                        3 => vec![ok.clone(), ok],
+                        4 => vec![Frame::wrap(corr + 1, &refusal).unwrap()],
+                        5 => vec![Frame::wrap(corr, &refusal).unwrap()],
+                        6 => vec![ok],
+                        _ => panic!("unexpected extra request"),
+                    };
+                    attempt += 1;
+                    fake.send(&PeerMessage::Response { id, frames }).await;
+                }
+                _ => {}
+            }
+        }
+    };
+    tokio::select! {
+        () = story => {}
+        () = replies => unreachable!(),
+    }
+    owner.close().await;
+    drop(fake);
+    broker.stop().await;
+}
+
 /// Receipts for several spaces go on to the others when one of them refuses.
 async fn receipts_beside_a_refusal(env: Env) {
     let pair = Pair::new(&env).await;
@@ -1787,12 +1865,9 @@ async fn reaches(seen: &tokio::sync::watch::Sender<usize>, count: usize) {
     );
 }
 
-/// Both links answer discovery but hold every forwarded send. The client
-/// offers 48 different spaces to each partner, then publishes at home on
-/// that same socket, without waiting for the excess sends to be refused.
-async fn two_silent_partners(env: Env) {
+async fn two_partners(env: &Env) -> (TestBroker, FakePeer, FakePeer) {
     let ca = PeerCa::new();
-    let site = Site::main(&env, &ca, "r.peers.test", env.org.id, "r.example");
+    let site = Site::main(env, &ca, "r.peers.test", env.org.id, "r.example");
     let (left, right) = (Org::new(false), Org::new(false));
     let pin = |name: &str, org: OrgId| {
         let key = FakePeer::key_below(site.id());
@@ -1812,7 +1887,7 @@ async fn two_silent_partners(env: Env) {
     let trust = [&env.org, &left, &right].map(|org| org.anchor.clone());
     let broker = site
         .start(
-            &env,
+            env,
             vec![a, b],
             Start {
                 trust: Some(trust.into()),
@@ -1820,10 +1895,85 @@ async fn two_silent_partners(env: Env) {
             },
         )
         .await;
-    let mut a = FakePeer::connect(&site, &ca, &cert_a, key_a, None).await;
-    let mut b = FakePeer::connect(&site, &ca, &cert_b, key_b, None).await;
+    let a = FakePeer::connect(&site, &ca, &cert_a, key_a, None).await;
+    let b = FakePeer::connect(&site, &ca, &cert_b, key_b, None).await;
     wait_peered(&broker, a.id).await;
     wait_peered(&broker, b.id).await;
+    (broker, a, b)
+}
+
+async fn longest_delay(env: Env) {
+    async fn busy(peer: &mut FakePeer, homes: &[SpaceId], ms: u64) {
+        let retry_after = rtk_types::DurationMs::from_millis(ms);
+        loop {
+            match peer.recv(WAIT).await.expect("partner link stays open") {
+                PeerMessage::Locate { id, space, .. } => {
+                    peer.send(&PeerMessage::Located {
+                        id,
+                        relays: homes.contains(&space).then_some(0),
+                    })
+                    .await;
+                }
+                PeerMessage::Request {
+                    id, space, frame, ..
+                } => {
+                    assert!(homes.contains(&space));
+                    assert!(frame.is::<SessionResume>() || frame.is::<rtk_proto::Receipts>());
+                    let frames =
+                        vec![Frame::wrap(frame.corr, &Overloaded { retry_after }).unwrap()];
+                    peer.send(&PeerMessage::Response { id, frames }).await;
+                }
+                _ => {}
+            }
+        }
+    }
+    let (broker, mut a, mut b) = two_partners(&env).await;
+    let device = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &device).await;
+    let home = create_space(&mut owner).await;
+    let sent = send_text(&mut owner, home, 0, b"read").await;
+    let known = sent.annotation.statement.message_ref();
+    // Receipts are grouped in space order, regardless of wire order.
+    let [first, middle, last] = [1, 2, 3].map(|n| SpaceId::from_bytes([n; 16]));
+    let slow = Cursor {
+        space: middle,
+        after: Seq(0),
+    };
+    let fast = Cursor {
+        space: first,
+        after: Seq(0),
+    };
+    let ask = async {
+        for other in [first, last] {
+            let receipts = vec![
+                receipt_in(&device, other, known),
+                receipt_in(&device, middle, known),
+            ];
+            let answer = owner.call(&rtk_proto::Receipts { receipts }).await;
+            assert_eq!(retry_after(&answer).unwrap().as_millis(), 3_123);
+        }
+        for cursors in [vec![slow, fast], vec![fast, slow]] {
+            let answer = owner.call(&SessionResume { cursors }).await;
+            assert_eq!(retry_after(&answer).unwrap().as_millis(), 3_123);
+        }
+    };
+    let slower = [middle];
+    let faster = [first, last];
+    tokio::select! {
+        () = ask => {}
+        () = busy(&mut a, &slower, 3_123) => unreachable!(),
+        () = busy(&mut b, &faster, 100) => unreachable!(),
+    }
+    owner.close().await;
+    drop((a, b));
+    broker.stop().await;
+}
+
+/// Both links answer discovery but hold every forwarded send. The client
+/// offers 48 different spaces to each partner, then publishes at home on
+/// that same socket, without waiting for the excess sends to be refused.
+async fn two_silent_partners(env: Env) {
+    let (broker, mut a, mut b) = two_partners(&env).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     // Only the reader follows now. The mixed resume below must actually

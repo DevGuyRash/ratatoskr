@@ -16,11 +16,15 @@ pub struct MessageView {
     pub message: MessageRef,
     #[schemars(with = "Via<PrincipalId>")]
     pub author: PrincipalId,
-    /// The author's delegate that wrote it under its own capability (§10.6, §12.5). The author
-    /// vouches for this name; it is no member of the space.
+    /// The delegate named as writing for the author (§10.6, §12.5). For a copy, check
+    /// `copy_attribution` before relying on this name. A delegate is no member of the space.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub on_behalf_of: Option<PrincipalId>,
+    /// Evidence for delegate authorship in an archive, restored backup or link snapshot.
+    /// Absent on live messages and from older endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_attribution: Option<CopyAttribution>,
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
     #[schemars(with = "Via<Kind>")]
@@ -67,6 +71,18 @@ pub struct MessageView {
     /// Says what a burn trigger does before the retention floor, when the sender chose
     /// `hide-until-floor` (PRD §8.3).
     pub burn_label: Option<String>,
+}
+
+/// What supports a copy's delegate attribution (§12.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CopyAttribution {
+    /// The endpoint holds the author's signed delegate statement for this message.
+    AuthorSigned,
+    /// Only the creator of the link names the delegate.
+    LinkCreator,
+    /// No delegate statement is available. The author may still have used a delegate.
+    Unknown,
 }
 
 /// The original of a shared message.
