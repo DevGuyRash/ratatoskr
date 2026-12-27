@@ -4,8 +4,11 @@ use common::{Member, Pki, WAIT, direct_space, eventually, introduce};
 use rtk_proto::{Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{BrokerClient, Compose};
 
-async fn attachments<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
-where
+async fn attachments<P, J>(
+    clock: &rtk_env::ManualClock,
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
@@ -206,6 +209,17 @@ where
             .await
             .is_err()
     );
+    use std::sync::atomic::Ordering;
+    blobs.held_deletes.store(2, Ordering::SeqCst);
+    for (seconds, remaining) in [(0, 1), (2, 1), (2, 0), (4, 0)] {
+        clock.advance(rtk_types::DurationMs::from_secs(seconds));
+        assert_eq!(
+            bob.endpoint.flush_blob_deletions(&blobs, 10).await.unwrap(),
+            0
+        );
+        assert_eq!(blobs.held_deletes.load(Ordering::SeqCst), remaining);
+    }
+    clock.advance(rtk_types::DurationMs::from_secs(4));
     assert_eq!(
         bob.endpoint.flush_blob_deletions(&blobs, 10).await.unwrap(),
         1
@@ -326,17 +340,19 @@ where
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_attachments_over_tls_on_sqlite() {
-    let pki = common::system_pki();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(common::system_pki().now()));
+    let pki = Pki::new(clock.clone());
     let broker = pki.sqlite_broker();
-    attachments(&pki, &broker).await;
+    attachments(&clock, &pki, &broker).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_attachments_over_tls_on_postgresql() {
-    let pki = common::system_pki();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(common::system_pki().now()));
+    let pki = Pki::new(clock.clone());
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    attachments(&pki, &broker).await;
+    attachments(&clock, &pki, &broker).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -46,6 +46,7 @@ on_both! {
     kept_files_do_not_revive_between_equal_policy_timestamps => same_tick;
     file_repair_stored_introductions => stored_introductions;
     file_repair_unbound_deadline => unbound_deadline;
+    file_repair_replaced_file => replaced_file;
     file_repair_message_limit => message_limit;
     file_repair_pending_hold => pending_file_hold;
     kept_files_count_from_upload_until_accepted => upload_floor;
@@ -4666,6 +4667,58 @@ async fn stalled_hold<S>(env: &Env, broker: TestBroker, primary: counting::Count
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
     a.close().await;
     b.close().await;
+    broker.stop().await;
+}
+
+async fn replaced_file(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Default::default()
+        })
+        .await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    let blob = upload_file(&mut a, space).await;
+    let get = BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    let file = open_or_refusal::<BlobChunk>(&a.call(&get).await).unwrap();
+    let header = altered_header(&owner, space, &Spec::text(), b"short", |h| {
+        h.retention_class =
+            rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(2)))
+                .unwrap();
+    });
+    let mut send = message_with(header, space, 0, b"short");
+    send.ordinary_blobs.push(blob);
+    open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
+    open_or_refusal::<Accepted>(&a.call(&BlobDelete { space, blob }).await).unwrap();
+    open_or_refusal::<Accepted>(
+        &a.call(&BlobPut {
+            space,
+            blob,
+            index: 0,
+            chunk: file.chunk,
+        })
+        .await,
+    )
+    .unwrap();
+    open_or_refusal::<Accepted>(
+        &a.call(&BlobSeal {
+            space,
+            blob,
+            chunks: 1,
+        })
+        .await,
+    )
+    .unwrap();
+    clock.advance(DurationMs::from_secs(3));
+    open_or_refusal::<BlobChunk>(&a.call(&get).await).unwrap();
+    a.close().await;
     broker.stop().await;
 }
 

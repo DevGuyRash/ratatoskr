@@ -14,6 +14,7 @@ pub struct Blobs {
     url: String,
     chunks: Chunks,
     tasks: tokio::task::JoinSet<()>,
+    pub held_deletes: std::sync::atomic::AtomicUsize,
     gets: std::sync::atomic::AtomicUsize,
 }
 impl Blobs {
@@ -87,6 +88,7 @@ impl Blobs {
             url: format!("https://127.0.0.1:{port}"),
             chunks,
             tasks,
+            held_deletes: Default::default(),
             gets: Default::default(),
         }
     }
@@ -176,6 +178,17 @@ impl BlobTransport for Blobs {
         self.call("get", space, hash, index, Vec::new()).await
     }
     async fn delete(&self, space: SpaceId, hash: [u8; 32], _: MessageRef) -> Result<()> {
+        if self
+            .held_deletes
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(Outcome::BurnConflictsRetentionFloor.into());
+        }
         self.call("delete", space, hash, 0, Vec::new()).await?;
         Ok(())
     }
