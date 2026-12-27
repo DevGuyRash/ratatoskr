@@ -608,7 +608,17 @@ async fn group_journey(env: Env) {
     // certificate. Neither the poster nor the URL changes during succession.
     let certificate = dropbox::creator(&a, &owner).await;
     let args = serde_json::to_string(&dropbox::plain_box(group)).unwrap();
-    let created = done(&a, &["link", "create", "--args", &args]).await;
+    let mut created = Value::Null;
+    until("the creator has caught up with the departure", async || {
+        let (_, reply) = a.cli(&["link", "create", "--args", &args], None).await;
+        if reply["reply"]["outcome"] == "policy-input-stale" {
+            return false;
+        }
+        assert_eq!(reply["reply"]["status"], "completed", "{reply}");
+        created = reply["reply"]["result"].clone();
+        true
+    })
+    .await;
     let url = created["share_url"].as_str().unwrap();
     let link = serde_json::from_value(created["link"].clone()).unwrap();
     let opened = rtk_links::urls::OpenUrl::parse(url).unwrap();

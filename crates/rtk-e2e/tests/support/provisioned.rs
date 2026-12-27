@@ -54,6 +54,7 @@ fn declared(
     identity: &rtk_sdk::Identity,
     root: &SigningKey,
     now: Timestamp,
+    valid_for: DurationMs,
 ) -> Signed<MemberPosture> {
     let separation = rtk_types::ControllerSeparation::Cc2;
     let credential = &identity.credential.statement;
@@ -63,7 +64,7 @@ fn declared(
         device: identity.certificate.statement.device,
         generation: Generation(1),
         at: now,
-        expires: now.saturating_add(DurationMs::from_days(1)),
+        expires: now.saturating_add(valid_for),
         declaration: rtk_policy::MemberDeclaration {
             controller_separation: separation,
             ..Default::default()
@@ -479,7 +480,7 @@ async fn deployment_with_faults(
         runtime.start_remote_broker(&remote.endpoint).await.unwrap();
         let endpoint = runtime.endpoint();
         if known.is_empty() && *separated {
-            let posture = declared(&identities[index], &root, now);
+            let posture = declared(&identities[index], &root, now, DurationMs::from_days(1));
             endpoint.record_posture(posture).await.unwrap();
             if moderator == Some(index) {
                 // The direct pair's owner also previews an email notice.
@@ -495,7 +496,10 @@ async fn deployment_with_faults(
         } else if !known.is_empty() {
             for (facts, identity) in known.iter().zip(&identities) {
                 endpoint.record_principal(facts.clone()).await.unwrap();
-                let posture = declared(identity, &root, now);
+                // The mixed team tests a delayed Welcome. The controller
+                // declaration outlasts its one-day deputy assignment.
+                let days = if agent.is_some() { 4 } else { 1 };
+                let posture = declared(identity, &root, now, DurationMs::from_days(days));
                 endpoint.record_posture(posture).await.unwrap();
             }
             trusts_its_org(&runtime, remote.anchor.org, now).await;

@@ -363,14 +363,25 @@ pub async fn admit_after_stop(
         organizer
             .restart_with_failpoints(&format!("{point}=crash"))
             .await;
+        let mut refusal = Value::Null;
         until(point, async || {
-            let _ = organizer
+            let (_, bytes) = organizer
                 .run_cli(
                     true,
                     &["space", "recover", "--args", &args.to_string()],
                     None,
                 )
                 .await;
+            if let Ok(reply) = serde_json::from_slice::<Value>(&bytes)
+                && reply["reply"]["status"] == "reported"
+                && refusal != reply["reply"]["outcome"]
+            {
+                refusal = reply["reply"]["outcome"].clone();
+                eprintln!(
+                    "Waiting for {point}: {refusal} {}",
+                    reply["reply"]["reason"]
+                );
+            }
             organizer
                 .process
                 .as_mut()
@@ -391,7 +402,14 @@ pub async fn admit_after_stop(
     until(
         "the elected organizer commits the consenting member",
         async || {
-            admitted = recovery_step(organizer, args.clone()).await;
+            let reply = recovery_step(organizer, args.clone()).await;
+            if reply["status"] == "reported" && admitted["outcome"] != reply["outcome"] {
+                eprintln!(
+                    "Waiting for admission: {} {}",
+                    reply["outcome"], reply["reason"]
+                );
+            }
+            admitted = reply;
             admitted["status"] == "completed"
         },
     )

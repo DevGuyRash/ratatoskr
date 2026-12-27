@@ -1113,7 +1113,7 @@ enum Cause {
 
 fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
     crate::facts::require_fresh_in(ctx, d.space)?;
-    crate::recovery_evidence::require_ready(ctx)?;
+    crate::succession::require_ready(ctx, d.space)?;
     if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
         for (seq, digest) in sources {
             let Some(held) = crate::receive::message(ctx.tx, d.space, *seq)?
