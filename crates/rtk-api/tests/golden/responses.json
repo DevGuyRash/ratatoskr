@@ -956,7 +956,8 @@
         ],
         "pending": [
           "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "unread_consent": []
       },
       "status": "completed"
     },
@@ -7619,7 +7620,8 @@
               "start": 1000
             }
           ],
-          "vetoes": []
+          "vetoes": [],
+          "unread_consent": []
         },
         "delegations": [
           {
