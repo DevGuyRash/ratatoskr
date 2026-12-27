@@ -501,11 +501,13 @@ impl<T> Bridge<T> {
     /// decides; an invitation it declines is left unanswered. An invitation or a Welcome that
     /// fails never holds up the others: a fault that may clear is returned after the pass.
     pub async fn serve_handoffs(&self, space: SpaceId) -> Result<Handoffs> {
-        let handoffs: rtk_broker::wire::BridgeHandoffs = self
-            .client
-            .request(&rtk_broker::wire::BridgeHandoffRead { space }, WAIT)
-            .await
-            .map_err(mapped)?;
+        let read = rtk_broker::wire::BridgeHandoffRead { space };
+        let handoffs = match self.client.request(&read, WAIT).await.map_err(mapped) {
+            // Nobody has invited the bridge, or no longer. The broker does not say whether there is
+            // such a space (§13.9).
+            Err(crate::Error(Outcome::NotFound)) => rtk_broker::wire::BridgeHandoffs::default(),
+            handoffs => handoffs?,
+        };
         let mut report = Handoffs::default();
         let mut waits = None;
         let listed = handoffs.invitations.iter().chain(&handoffs.welcomes);
