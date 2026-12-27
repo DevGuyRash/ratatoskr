@@ -1529,22 +1529,16 @@ fn replies_automatically(ctx: &mut Ctx<'_>, author: PrincipalId) -> Result<bool>
 
 const REVIEWS: &str = "controller-reply-reviews";
 const REVIEW_ORDER: &[u8] = b"controller-reply-order";
-const LEGACY_REVIEW: &[u8] = b"controller-reply-review";
 
 fn reviews(ctx: &Ctx<'_>) -> Result<Vec<MessageRef>> {
     let mut rows = ctx.tx.scan::<(u64, MessageRef)>(REVIEWS, &[])?;
     rows.sort_unstable_by_key(|(_, (order, _))| *order);
-    let legacy = ctx.tx.get::<MessageRef>(kind::SINGLETON, LEGACY_REVIEW)?;
-    Ok(legacy
-        .into_iter()
-        .chain(rows.into_iter().map(|(_, (_, target))| target))
-        .collect())
+    Ok(rows.into_iter().map(|(_, (_, target))| target).collect())
 }
 
 pub(crate) fn ask_controller(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
     let key = rtk_codec::to_vec(&target)?;
     if ctx.tx.exists(REVIEWS, &key)?
-        || ctx.tx.get::<MessageRef>(kind::SINGLETON, LEGACY_REVIEW)? == Some(target)
         || !receive::message(ctx.tx, target.space, target.seq)?
             .is_some_and(|held| held.reference() == target && held.has_content())
     {
@@ -1562,9 +1556,6 @@ pub(crate) fn ask_controller(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
 pub(crate) fn directed(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
     if ctx.preview.is_none() {
         ctx.tx.delete(REVIEWS, &rtk_codec::to_vec(&target)?)?;
-        if ctx.tx.get::<MessageRef>(kind::SINGLETON, LEGACY_REVIEW)? == Some(target) {
-            ctx.tx.delete(kind::SINGLETON, LEGACY_REVIEW)?;
-        }
     }
     Ok(())
 }

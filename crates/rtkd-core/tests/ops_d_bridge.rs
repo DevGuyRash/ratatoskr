@@ -1810,6 +1810,43 @@ async fn agent_approver() {
             "did not ask for it",
         );
     }
+    // A stopped chain must not displace a pending human decision on a one-item page.
+    let bob = &base.bob.endpoint;
+    bob.configure_operational_defaults(rtk_types::OperationalDefaults {
+        max_auto_reply_depth: 1,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let thread = bob.space_info(base.space).await.unwrap().main_thread;
+    let root = base.says(&base.bob, &base.b, "review root").await;
+    let id = bob
+        .reply(root, thread, "review target".into(), None)
+        .await
+        .unwrap();
+    base.b.wait_accepted(id, sdk::WAIT).await.unwrap();
+    let target = bob.sent_ref(id).await.unwrap();
+    let mut reply = rtk_sdk::Compose::new(
+        base.space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "automatic".into(),
+            supersedes: None,
+        }),
+    );
+    reply.reply_to = Some(target);
+    reply.automatic = Some(true);
+    assert!(bob.send(reply).await.is_err());
+    let mut query = page();
+    query.limit = 1;
+    let first = completed(bobs.call::<ops::ApprovalList>(&query).await);
+    assert_eq!(first.items[0].message, message);
+    assert!(!first.items[0].reply_review);
+    query.cursor = Some(first.next_cursor.unwrap());
+    let second = completed(bobs.call::<ops::ApprovalList>(&query).await);
+    assert_eq!(second.items[0].message, target);
+    assert!(second.items[0].reply_review);
+    assert!(second.items[0].rendered.contains("burn-own-copy"));
     let refused = completed(bobs.call::<ops::ApprovalReject>(&ask).await)
         .proposal
         .decode()

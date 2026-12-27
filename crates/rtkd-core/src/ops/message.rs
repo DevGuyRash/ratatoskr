@@ -482,6 +482,21 @@ pub(super) async fn dispatch(
         (OperationId::ApprovalList, Request::ApprovalList(page)) => {
             super::thread::offset(&page)?;
             let mut items = Vec::new();
+            let local = endpoint.endpoint();
+            let spaces = match page.space {
+                Some(space) => vec![space],
+                None => local.spaces().await.map_err(domain)?,
+            };
+            for space in spaces {
+                let asks = local.approval_asks(space).await.map_err(domain)?;
+                items.extend(asks.into_iter().map(|ask| rtk_api::dto::ApprovalAskView {
+                    reply_review: false,
+                    message: ask.message,
+                    requester: ask.requester,
+                    operation: ask.request.op,
+                    rendered: ask.rendered,
+                }));
+            }
             let controller = match context.caller {
                 Some(caller) if context.agents.is_managed().await => {
                     context.agents.is_owner(caller.token).await
@@ -507,26 +522,11 @@ pub(super) async fn dispatch(
                             items.push(rtk_api::dto::ApprovalAskView {
                                 reply_review: true, message, requester: agent.principal(),
                                 operation: "reply-review".into(),
-                                rendered: "Automatic replies stopped. Inspect the message and send a directed reply as this principal to continue.".into(),
+                                rendered: "Automatic replies stopped. Inspect the message and send a directed reply as this principal to continue. To dismiss by deleting your local copy, use rtk burn-own-copy.".into(),
                             });
                         }
                     }
                 }
-            }
-            let endpoint = endpoint.endpoint();
-            let spaces = match page.space {
-                Some(space) => vec![space],
-                None => endpoint.spaces().await.map_err(domain)?,
-            };
-            for space in spaces {
-                let asks = endpoint.approval_asks(space).await.map_err(domain)?;
-                items.extend(asks.into_iter().map(|ask| rtk_api::dto::ApprovalAskView {
-                    reply_review: false,
-                    message: ask.message,
-                    requester: ask.requester,
-                    operation: ask.request.op,
-                    rendered: ask.rendered,
-                }));
             }
             crate::api::completed(operation, super::thread::page(items, &page)?)
         }

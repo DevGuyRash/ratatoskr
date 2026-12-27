@@ -44,6 +44,8 @@ Pass the complete `reply.result.ask` object to `rtk approval ask --args @ask.jso
 
 For a human decision, find the question with `rtk approval list`, then run `rtk approval propose --args '{"message":MESSAGE}'` to agree or `rtk approval reject --args '{"message":MESSAGE}'` to refuse. Check the decision and typed arguments and [confirm the proposal on a separate device](#confirming-a-decision). The older `rtk approve` checks a proposal and reports that a ceremony is required. Where no ceremony is required, inspect the approval-request message in the inbox and use `rtk approval decide --args '{"message":MESSAGE,"decision":"reject"}'` or choose `"approve"`. This signs and queues the decision immediately.
 
+`rtk approval list` shows human approvals first, then stopped automatic replies marked `reply_review: true`. Follow `next_cursor` to see every case. For a reply review, inspect the message as the named requester. Send a directed reply with `rtk send --directed` or dismiss the review by deleting your local copy with `rtk burn-own-copy`.
+
 An administrator can run `rtk space policy-set-threshold --args '{"space":"…","if_generation":1,"threshold":2}'` using the current policy generation from `rtk space get SPACE`. Choose a positive count of distinct principals. Check that enough members can actually decide, especially where only people can sign.
 
 The local operations are `approval.status`, `approval.ask`, `approval.list`, `approval.propose`, `approval.reject`, `approval.decide` and `space.policy.set_threshold`. MCP uses the same arguments and replaces dots with underscores.
