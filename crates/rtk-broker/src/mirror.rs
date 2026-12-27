@@ -795,6 +795,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     staging.execute_batch("BEGIN").map_err(storage)?;
     // Never leave an open copy stream idle while another partner answers.
     // Stage privately, then check every anchored position before opening the destinations.
+    let heads = Arc::new(heads);
     let compare = async {
         let mut unchecked = Vec::new();
         for pin in config.federation.iter().flat_map(|f| &f.peers) {
@@ -810,20 +811,33 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
                 unchecked.push(pin.name.clone());
                 continue;
             };
-            if other.policy != expected.policy
-                || other.log_key != expected.log_key
-                || streams(&other).next().is_none()
-                || (other.origin != heads.origin
-                    && steps(&config.state.dir)
-                        .and_then(|history| {
-                            check_origin(&keys.verifying_key(), &other, &heads, &history)
-                        })
-                        .is_err())
-                || other.check_extension(None, SystemClock.now()).is_err()
-            {
+            // join! polls both futures on one task. Never block its reader on
+            // another partner's per-scope signatures or local succession file.
+            let selected = heads.clone();
+            let state = config.state.dir.clone();
+            let key = keys.verifying_key();
+            let checked = tokio::task::spawn_blocking(move || {
+                if other.policy != selected.policy
+                    || other.log_key != selected.log_key
+                    || streams(&other).next().is_none()
+                    || (other.origin != selected.origin
+                        && steps(&state)
+                            .and_then(|history| check_origin(&key, &other, &selected, &history))
+                            .is_err())
+                    || other.check_extension(None, SystemClock.now()).is_err()
+                {
+                    return Ok::<_, BrokerError>(None);
+                }
+                boundary("comparing")?;
+                let extends = selected.check_after_succession(&other, SystemClock.now());
+                Ok(Some((other, extends)))
+            })
+            .await
+            .map_err(|_| BrokerError::Failed("partner comparison worker"))??;
+            let Some((other, extends)) = checked else {
                 unchecked.push(pin.name.clone());
                 continue;
-            }
+            };
             if let Some((kind, h)) = streams(&other).find(|(kind, h)| {
                 positions
                     .get(&(*kind, h.scope))
@@ -843,9 +857,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
                     pin.name
                 ))
             };
-            heads
-                .check_after_succession(&other, SystemClock.now())
-                .map_err(contradicts)?;
+            extends.map_err(contradicts)?;
             include(&other, Some(&pin.name)).map_err(contradicts)?;
         }
         Ok::<_, BrokerError>(unchecked)
@@ -932,7 +944,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     }
     // Survives every partial fill and ordinary restart until the broker has
     // replayed both stores and durably marked potentially lost attempts.
-    crate::witnessing::persist(&config.state.dir.join(PENDING), &encode(&heads)?)?;
+    crate::witnessing::persist(&config.state.dir.join(PENDING), &encode(heads.as_ref())?)?;
     let now = SystemClock.now().as_millis() / 1000;
     let signed = expected
         .authority

@@ -1560,6 +1560,22 @@ async fn journal_return(env: Env, large: bool) {
     use rtk_store::JournalStore;
     home.stores = Stores::named(&env, "restored").await;
     let mut partners = vec![remote.as_peer(&ca)];
+    let comparing = if large {
+        let org = Org::new(false);
+        let site = Site::other(&env, &ca, "checking.peers.test", org.id, "checking.example").await;
+        partners.push(site.as_peer(&ca));
+        let folder = env.path(&site.stores.state).join("peer-heads");
+        std::fs::create_dir_all(&folder).unwrap();
+        let owner = data_encoding::HEXLOWER.encode(home.id().as_bytes());
+        std::fs::write(
+            folder.join(format!("{owner}.rce")),
+            first_complete.as_ref().unwrap(),
+        )
+        .unwrap();
+        Some(site.start(&env, vec![source_pin.clone()], options()).await)
+    } else {
+        None
+    };
     let silent = if large {
         let third = Org::new(false);
         let site = Site::other(&env, &ca, "silent.peers.test", third.id, "silent.example").await;
@@ -1606,7 +1622,12 @@ async fn journal_return(env: Env, large: bool) {
             );
         }
     }
-    let result = tokio::process::Command::new(&standalone)
+    let mut recovery = tokio::process::Command::new(&standalone);
+    if large {
+        // Stall only verification of the other partner, beyond the write deadline.
+        recovery.env("RTK_FAILPOINTS", "mirror.comparing=sleep(13000)");
+    }
+    let result = recovery
         .arg("--recover-journals")
         .arg(&remote.name)
         .arg(&config_path)
@@ -1671,7 +1692,12 @@ async fn journal_return(env: Env, large: bool) {
     holder.stop().await;
     if let Some(listener) = silent {
         assert!(tokio::time::timeout(WAIT, listener.accept()).await.is_ok());
-        assert!(String::from_utf8_lossy(&result.stdout).contains("silent.peers.test"));
+        let summary = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            summary.contains("silent.peers.test") && !summary.contains("checking.peers.test"),
+            "{summary}"
+        );
+        comparing.unwrap().stop().await;
         s1.shutdown().await.unwrap();
         s2.shutdown().await.unwrap();
         return;
