@@ -514,7 +514,7 @@ pub(super) async fn relay(
     let mut compose = rtk_sdk::Compose::new(
         held.space,
         info.main_thread,
-        rtk_proto::Payload::Secret(relayed),
+        rtk_proto::Payload::Secret(*relayed),
     );
     compose.burn = Some(burn);
     let outbox = sdk.send(compose).await.map_err(domain)?;

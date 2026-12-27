@@ -858,8 +858,9 @@ impl Custodian {
             let hour = self.now().as_millis() / rtk_types::DurationMs::from_hours(1).as_millis();
             if hour > verifier.epoch().counter {
                 let command = verifier.epoch_command(hour)?;
-                let (authorization, proof) =
-                    self.authorize_v(&mut verifier, command, None, None).await?;
+                let (authorization, proof) = self
+                    .authorize_v(&mut verifier, command, None, None, &mut Vec::new())
+                    .await?;
                 verifier.redeem(&authorization, command, Some(&proof))?;
                 verifier.advance_epoch(hour, Some(&proof))?;
             }

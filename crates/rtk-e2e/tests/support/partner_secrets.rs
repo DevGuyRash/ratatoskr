@@ -268,7 +268,7 @@ async fn a_gift_survives_both_restarts_and_a_change_of_key_but_not_withdrawal() 
     for broker in [world.a.take(), world.b.take()].into_iter().flatten() {
         broker.stop().await;
     }
-    assert!(scanner.scan_dir(&world.env.path(".")).unwrap().is_empty());
+    assert!(scanner.scan_dir(world.env.path(".")).unwrap().is_empty());
 }
 
 async fn member(world: &World, away: bool, seed: u64) -> (Seat, sdk::Member) {

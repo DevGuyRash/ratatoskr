@@ -3044,7 +3044,8 @@ async fn urgent_ends<P, J>(
             () = session.closer.closed() => break,
             () = shared.cancel.cancelled() => break,
         };
-        let Some(frame) = item.frame_for(recipient) else {
+        let joins = crate::session::wake_joins(&session.selection);
+        let Ok(Some(frame)) = item.frame_for(recipient, joins) else {
             continue;
         };
         if session.current(&shared, false).await.is_err() {
@@ -3052,8 +3053,11 @@ async fn urgent_ends<P, J>(
         }
         let checked =
             crate::session::delivery_allowed(&shared, item.space, vec![item.seq], recipient).await;
-        if matches!(checked,Ok(allowed) if allowed == [true])
-            && !send_delivery(&shared, &federation, &session, frame).await
+        // A held message has lost its content since: the ordinary delivery brings its position.
+        use crate::wire::ViewClass::{Header, Skip};
+        let whole = |class: &_| !matches!(class, Skip | Header);
+        if checked.is_ok_and(|classes| classes.first().is_some_and(whole))
+            && !send_delivery(&shared, &federation, &session, &frame).await
         {
             break;
         }
