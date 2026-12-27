@@ -2101,12 +2101,14 @@ async fn at_every_point(event: Event, answers: &[&'static str], seeds: u64) {
             // See `a_yes_that_ran_out_bars_nobody`: the time away lies before now.
             let clock =
                 common::OffClock::new(-DurationMs::from_hours(27).as_millis().cast_signed());
-            let new = clocked_world(&clock).await;
-            let (space, thread, bob, client) = room(&new).await;
+            let new = Box::pin(clocked_world(&clock)).await;
+            let (space, thread, bob, client) = Box::pin(room(&new)).await;
             world = Some((new, clock, (space, thread), bob, client));
         }
         let (world, clock, place, bob, _) = world.as_mut().unwrap();
-        let was_member = one_join(world, clock, bob, *place, seed, (event, point)).await;
+        // Boxed: a join and its world together are more than the test's own thread holds.
+        let join = one_join(world, clock, bob, *place, seed, (event, point));
+        let was_member = Box::pin(join).await;
         let Some(was_member) = was_member else {
             assert!(
                 matches!(point, Point::Before(steps) if steps > 6),
