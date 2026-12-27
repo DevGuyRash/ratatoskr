@@ -24,10 +24,17 @@ pub(super) async fn dispatch(
             let (source, through) = sdk.recovery_prefix(input.space).await.map_err(domain)?;
             let mut view = held(&endpoint, source).await?;
             if let Some(through) = through {
-                view.agents_held = Some(format!(
-                    "This read-only archive shows the original policy through position {}. The new group is not serving.",
-                    through.0
-                ));
+                view.agents_held = Some(if source == input.space {
+                    format!(
+                        "This space is closed. Its agreed history ends at position {}. Use the new group for messages.",
+                        through.0
+                    )
+                } else {
+                    format!(
+                        "This read-only archive shows the original policy through position {}. The new group is not serving.",
+                        through.0
+                    )
+                });
                 return crate::api::completed(operation, view);
             }
             let holds = sdk.introduction_holds(input.space).await.map_err(domain)?;

@@ -1706,6 +1706,12 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
     let history = done(organizer, &["space", "recovery", next.as_str().unwrap()]).await;
     assert_eq!(history["recovered_from"]["source"], name);
     assert!(history["prepared"].is_null());
+    if !team {
+        let kept = done(organizer, &["state", "read", "--args", &read(name)]).await;
+        assert_eq!(kept["space"], name);
+        assert_eq!(kept["seq"], prior);
+        assert_eq!(kept["value"]["value"], "market");
+    }
     let (_, blocked) = organizer
         .cli(&["send", "--space", name, "--text", "retired"], None)
         .await;

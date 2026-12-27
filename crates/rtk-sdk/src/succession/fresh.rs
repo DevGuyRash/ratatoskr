@@ -493,6 +493,13 @@ fn prepared(ctx: &mut Ctx<'_>, destination: SpaceId) -> Result<Option<Plan>> {
 
 /// Only for reads. Never translate a write, burn, receipt or effect ID.
 pub(crate) fn read_prefix(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<(SpaceId, Option<Seq>)> {
+    if let Some(dest) = ctx.tx.get::<SpaceId>(RETIRED, space.as_bytes())? {
+        let plan = prepared(ctx, dest)?.ok_or(Outcome::Fenced)?;
+        if plan.statement.space != space {
+            return Err(Outcome::Fenced.into());
+        }
+        return Ok((space, Some(plan.statement.anchor.seq)));
+    }
     if ctx.tx.exists(ACTIVE, space.as_bytes())? {
         return Ok((space, None));
     }
