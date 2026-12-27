@@ -201,6 +201,26 @@ async fn journey() {
         b.remaining(handle).await == Some(8)
     })
     .await;
+    let message = b
+        .endpoint()
+        .secret_given(handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .message;
+    let forward = b
+        .daemon
+        .call::<ops::SecretForward>(&SecretForwardRequest {
+            message,
+            space,
+            thread: None,
+        })
+        .await
+        .reply;
+    assert!(
+        matches!(&forward, Reply::Reported { outcome: Outcome::UnsupportedForRecipient, reason: Some(reason), .. } if reason.contains("revocation")),
+        "{forward:?}"
+    );
     let old = holder.identity().custodian_key;
     rotate(&b, &holder).await;
     publish(&world.b_pki, &mut b, &[&a, &c]).await;
