@@ -1090,9 +1090,13 @@ fn gate(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = &mut *wake;
     let local_ceiling = local_ceiling.min(runtime.ceiling);
-    runtime
-        .budgets
-        .limit_dispatch(ctx.now, message.space, entry.sender, &mut rights);
+    runtime.budgets.limit_dispatch(
+        ctx.now,
+        message.space,
+        entry.sender,
+        &mut rights,
+        handling_retry,
+    );
     let asked = if request.wake_targets().contains(&me) {
         request.wake_requested()
     } else {

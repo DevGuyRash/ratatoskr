@@ -869,7 +869,7 @@ fn independent_interrupt_does_not_raise_a_budget_limited_urgent_join() {
     let grant = grant_wake(input).unwrap();
     assert_eq!(grant.granted, WakeLevel::Normal);
     assert_eq!(grant.reason, Some(WakeReason::RecipientPolicy));
-    budgets.limit_dispatch(time(1), space, principal(1), &mut role);
+    budgets.limit_dispatch(time(1), space, principal(1), &mut role, false);
     for (request, consent) in [
         (&urgent, WakeLevel::Interrupt),
         (&interrupt, WakeLevel::Urgent),

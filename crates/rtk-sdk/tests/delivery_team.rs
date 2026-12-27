@@ -2089,53 +2089,7 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
         .await;
     team.b = BrokerClient::start(team.bob.endpoint.clone(), team.broker.connector());
     team.b.connected(WAIT).await.unwrap();
-    const POISON_AFTER: u32 = 3;
-    retry::set_retry_policy(
-        &team.bob,
-        rtk_delivery::RetryPolicy::webhook(4, POISON_AFTER).unwrap(),
-    );
-    let request = team.submit().await;
-    let message = team
-        .alice
-        .endpoint
-        .request_trace_message(request)
-        .await
-        .unwrap();
-    EffectRunner::new(team.bob.endpoint.clone())
-        .claim(&team.b, team.space, request, Generation(1))
-        .await
-        .unwrap();
-    // Each retry is of the same message while the sender's single-wake bucket is empty
-    // (PRD §10.1, §11.5). The test explicitly supplies N and counts the failed attempts.
-    for failed in 1..=POISON_AFTER {
-        assert_eq!(
-            team.bob
-                .endpoint
-                .next_dispatch()
-                .await
-                .unwrap()
-                .unwrap()
-                .message,
-            message
-        );
-        let row = team
-            .bob
-            .endpoint
-            .report_handling(team.space, request, Generation(1), Some(Outcome::Failed))
-            .await
-            .unwrap();
-        assert_eq!(row.failed_attempts(), failed);
-        assert_eq!(
-            row.state(),
-            if failed == POISON_AFTER {
-                rtk_delivery::DeliveryState::Quarantined
-            } else {
-                rtk_delivery::DeliveryState::RetryPending
-            }
-        );
-        team.clock.advance(DurationMs::from_secs(5 << (failed - 1)));
-    }
-    assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
+    let (request, message) = exhaust_handling(&team, &team.alice, &team.a).await;
     eventually(&team.alice.endpoint, || async {
         team.alice
             .endpoint
@@ -4150,6 +4104,136 @@ async fn withdrawn_locator_stays_signed_but_cannot_be_opened_or_cited_again() {
             "evidence that {} accepted the result of request {}",
             team.alice.principal, pending
         )]
+    );
+    team.close().await;
+}
+
+async fn exhaust_handling(
+    team: &Team,
+    author: &Member,
+    client: &BrokerClient,
+) -> (RequestId, rtk_types::MessageRef) {
+    const POISON_AFTER: u32 = 3;
+    retry::set_retry_policy(
+        &team.bob,
+        rtk_delivery::RetryPolicy::webhook(4, POISON_AFTER).unwrap(),
+    );
+    let request = team.submit_as(author, client).await;
+    let message = author
+        .endpoint
+        .request_trace_message(request)
+        .await
+        .unwrap();
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, team.space, request, Generation(1))
+        .await
+        .unwrap();
+    // Each retry is of the same message while the sender's single-wake bucket is empty
+    // (PRD §10.1, §11.5). The test explicitly supplies N and counts the failed attempts.
+    for failed in 1..=POISON_AFTER {
+        assert_eq!(
+            team.bob
+                .endpoint
+                .next_dispatch()
+                .await
+                .unwrap()
+                .unwrap()
+                .message,
+            message
+        );
+        let row = team
+            .bob
+            .endpoint
+            .report_handling(team.space, request, Generation(1), Some(Outcome::Failed))
+            .await
+            .unwrap();
+        assert_eq!(row.failed_attempts(), failed);
+        assert_eq!(
+            row.state(),
+            if failed == POISON_AFTER {
+                rtk_delivery::DeliveryState::Quarantined
+            } else {
+                rtk_delivery::DeliveryState::RetryPending
+            }
+        );
+        team.clock.advance(DurationMs::from_secs(5 << (failed - 1)));
+    }
+    assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
+    (request, message)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handling_retries_keep_a_borrowed_wake_but_a_distinct_request_needs_another_token() {
+    let team = Team::new(9800).await;
+    let alice = &team.alice.endpoint;
+    let id = alice
+        .publish_authority(
+            team.space,
+            team.carol.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(
+                    ["read", "send", "claim"]
+                        .into_iter()
+                        .map(|r| rtk_policy::Right::new(r).unwrap())
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let normal = rtk_policy::Right::new("wake:normal").unwrap();
+    let role = rtk_sdk::RoleWrite {
+        role: "one-wake".into(),
+        expected: Generation(0),
+        rights: [normal.clone()].into(),
+        constraints: [rtk_policy::Constraint::WakeBudget(1)].into(),
+        holders: [team.alice.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "one wake per holder".into(),
+        stop: Default::default(),
+    };
+    let id = alice
+        .write_role(team.space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    alice
+        .issue_grant(
+            team.space,
+            team.carol.principal,
+            team.carol.endpoint.device_key(),
+            [normal].into(),
+            team.pki.now().saturating_add(DurationMs::from_mins(30)),
+            None,
+        )
+        .await
+        .unwrap();
+    eventually(&team.carol.endpoint, || async {
+        !team
+            .carol
+            .endpoint
+            .grant_records(team.space)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    exhaust_handling(&team, &team.carol, &team.c).await;
+    let second = team.submit_as(&team.carol, &team.c).await;
+    let message = team
+        .carol
+        .endpoint
+        .request_trace_message(second)
+        .await
+        .unwrap();
+    assert_eq!(
+        team.bob.endpoint.dispatch(message).await.unwrap().level,
+        WakeLevel::None
     );
     team.close().await;
 }

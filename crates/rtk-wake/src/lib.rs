@@ -559,8 +559,18 @@ impl WakeBudgetLedger {
         space: SpaceId,
         sender: PrincipalId,
         rights: &mut WakeRights,
+        handling_retry: bool,
     ) {
-        let used = self.used(now, BudgetKey::LocalSender(space, sender));
+        // Retries reuse a paid wake, but a newly imposed zero cap still stops them.
+        let used = if handling_retry {
+            0
+        } else {
+            self.used(now, BudgetKey::LocalSender(space, sender))
+        };
+        if rights.sender_limit == Some(0) {
+            rights.ceiling = WakeLevel::None;
+            rights.interrupt = false;
+        }
         for sources in rights.borrowed.values_mut() {
             sources.retain(|source| source.maximum.is_none_or(|max| used < max));
         }
