@@ -909,6 +909,22 @@ impl Away {
         client.stop().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
+    /// The broker dropped the content of `message` by its ceiling: the second member, who is online,
+    /// holds the proof of that for this very message.
+    async fn dropped(&self, message: MessageRef) {
+        until(async || {
+            let proofs = self.endpoint(1).message_tombstones(message).await.unwrap();
+            proofs.iter().any(|proof| {
+                let burned = &proof.statement;
+                burned.seq == message.seq
+                    && matches!(
+                        burned.burn_authorization,
+                        rtk_proto::BurnAuthorization::Ceiling { .. }
+                    )
+            })
+        })
+        .await;
+    }
     async fn reaches(&self, member: usize, seq: rtk_types::Seq) {
         until(async || {
             let info = self.endpoint(member).space_info(self.f.space).await;
@@ -919,7 +935,7 @@ impl Away {
 }
 
 /// PRD §8.3: the broker drops a control's content when the ceiling in its header is over. The third
-/// member may stop agents, and stops them for a millisecond, so that nobody can read it, and then for a
+/// member may stop agents, and stops them for a millisecond while everybody is there, and then for a
 /// second while the owner is away. Everybody sees by the header that it stops nobody. The owner lacks
 /// nothing by it, its agents go on, and it removes that member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -963,9 +979,10 @@ async fn a_stop_that_is_gone_before_it_is_read_holds_nobody() {
     for member in 0..2 {
         away.reaches(member, first.seq).await;
     }
+    away.dropped(first).await;
     away.stopped(0).await;
     let second = away.short_lived(STOP, stop, DurationMs::from_secs(1)).await;
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    away.dropped(second).await;
     let back = away.connect(0).await;
     for member in 0..2 {
         away.reaches(member, second.seq).await;
@@ -976,8 +993,6 @@ async fn a_stop_that_is_gone_before_it_is_read_holds_nobody() {
         let sure = endpoint.state_confirmation(space).await.unwrap();
         assert_eq!(sure, StateConfirmation::Confirmed, "member {member}");
     }
-    // The broker had dropped the content by then.
-    away.endpoint(0).body(second).await.map(drop).unwrap_err();
     let device = away.endpoint(2).device();
     let removal = away.endpoint(0).remove_device(space, device).await;
     back.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
@@ -1002,7 +1017,7 @@ async fn a_request_to_leave_that_is_gone_before_it_is_read_removes_nobody() {
         .short_lived(LEAVE, leave, DurationMs::from_secs(1))
         .await;
     away.reaches(1, asked.seq).await;
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    away.dropped(asked).await;
     let back = away.connect(0).await;
     away.reaches(0, asked.seq).await;
     // Whoever may remove a member that asked to leave does so within that time.
