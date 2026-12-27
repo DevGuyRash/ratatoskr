@@ -707,6 +707,7 @@ where
     let mut entries = Vec::new();
     let mut admissions = std::collections::HashSet::new();
     let mut first_spend = None;
+    let mut recovered = std::collections::BTreeSet::new();
     let mut journaled = Vec::new();
     let mut after = 0u64;
     loop {
@@ -740,7 +741,9 @@ where
                     }
                 }
                 IdentityRecord::Recovery { .. } => {
-                    if let Some((_, code)) = announced_device(&record, principal, at) {
+                    if let Some((certificate, code)) = announced_device(&record, principal, at) {
+                        // KT may first list this device after it rotated its key.
+                        recovered.insert(certificate.statement.device);
                         first_spend.get_or_insert(code.signer);
                     }
                 }
@@ -762,7 +765,8 @@ where
         .iter()
         .filter(|held| seen.insert(held.device))
         .filter(|held| {
-            !matches!(held.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
+            !recovered.contains(&held.device)
+                && !matches!(held.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
                 && !admissions.contains(&(held.device, held.device_key))
         })
         .cloned()
@@ -1052,6 +1056,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    // Only a complete log can establish that the proposed key has never been listed.
+    shared.kt.require_complete()?;
     let listed = shared
         .kt
         .entry(principal)?

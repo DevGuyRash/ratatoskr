@@ -229,7 +229,9 @@ impl KtLog {
         &self,
         principal: PrincipalId,
     ) -> BrokerResult<Vec<rtk_proto::DeviceCertificate>> {
-        self.require_complete()?;
+        if self.incomplete() {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
         self.with(|log| Ok(log.device_history(principal).to_vec()))
     }
 
