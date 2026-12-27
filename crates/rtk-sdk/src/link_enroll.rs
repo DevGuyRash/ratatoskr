@@ -346,6 +346,10 @@ impl Endpoint {
         let (boxed, fragment) = link_join::fetch(open, network).await?;
         let passphrase = crate::links::passphrase(passphrase)?;
         self.run_changed(move |ctx| {
+            // Another open may have ended meanwhile, and the link been redeemed since.
+            if let Some(held) = ctx.tx.get::<Opened>(OPENED, link.as_bytes())? {
+                return Ok((link, held.ticket));
+            }
             let (declaration, credential, content) =
                 link_join::open(ctx, link, &boxed, &fragment, passphrase.as_ref())?;
             let TicketContent::Enroll {

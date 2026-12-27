@@ -965,6 +965,157 @@ fn enrollment(world: &World, space: SpaceId) -> LinkCreate {
     input
 }
 
+/// A way to the server on `port` that holds what the server says on the first connection after the
+/// handshake, until `go` is sent. Its own port, and how many bytes it holds.
+async fn slow_way(
+    port: u16,
+    go: tokio::sync::oneshot::Receiver<()>,
+) -> (u16, tokio::sync::watch::Receiver<usize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
+    use tokio::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let own = listener.local_addr().unwrap().port();
+    let (held, holds) = tokio::sync::watch::channel(0);
+    tokio::spawn(async move {
+        let connect = move || TcpStream::connect(("127.0.0.1", port));
+        let (near, _) = listener.accept().await.unwrap();
+        let (mut hears, mut asks) = connect().await.unwrap().into_split();
+        let (mut near_asks, mut near_hears) = near.into_split();
+        // The client speaks twice: its hello, and its request once it heard the server's.
+        let (spoke, mut second) = tokio::sync::watch::channel(0);
+        tokio::spawn(async move {
+            let mut buffer = [0; 16 * 1024];
+            while let Ok(read @ 1..) = near_asks.read(&mut buffer).await {
+                spoke.send_modify(|times| *times += 1);
+                asks.write_all(&buffer[..read]).await.unwrap();
+            }
+        });
+        tokio::spawn(async move {
+            let mut buffer = [0; 16 * 1024];
+            while *second.borrow_and_update() < 2 {
+                tokio::select! {
+                    read = hears.read(&mut buffer) => {
+                        near_hears.write_all(&buffer[..read.unwrap()]).await.unwrap();
+                    }
+                    _ = second.changed() => {}
+                }
+            }
+            let (mut kept, mut go) = (Vec::new(), go);
+            loop {
+                tokio::select! {
+                    read = hears.read_buf(&mut kept) => {
+                        held.send_replace(kept.len());
+                        if read.unwrap() == 0 {
+                            break;
+                        }
+                    }
+                    _ = &mut go => break,
+                }
+            }
+            if !go.is_terminated() {
+                go.await.ok();
+            }
+            near_hears.write_all(&kept).await.unwrap();
+            copy(&mut hears, &mut near_hears).await.ok();
+        });
+        while let Ok((mut near, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut far = connect().await.unwrap();
+                copy_bidirectional(&mut near, &mut far).await.ok();
+            });
+        }
+    });
+    (own, holds)
+}
+
+/// A device opens its enrollment link twice at once. While the first look-up is under way the second
+/// one ends, and the device redeems the link and its use is taken. The first one changes nothing of
+/// that: the device gets its identity, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_that_ends_late_does_not_undo_an_enrollment() {
+    let world = world().await;
+    let alice = &world.alice.endpoint;
+    let space = bare_space(&world).await;
+    let (go, gate) = tokio::sync::oneshot::channel();
+    let (port, mut holds) = slow_way(world.port, gate).await;
+    let mut input = enrollment(&world, space);
+    input.enroll.as_mut().unwrap().approve_on_redeem = false;
+    let origin = format!("https://127.0.0.1:{port}");
+    let prepared = alice.prepare_link(input, origin, None).await.unwrap();
+    let created = world.client.create_link(prepared.link).await.unwrap();
+    let link = created.summary.declaration.link;
+    let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
+    let url = credential.share_url().unwrap().to_string();
+    let network = common::loopback_network(&world.ca, world.pki.clock.clone(), &[port]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new());
+    let start = |seed| {
+        let store = rtk_store::EndpointStore::open(dir.path().join("endpoint.db")).unwrap();
+        (store, world.pki.config(keystore.clone(), seed))
+    };
+    let (store, config) = start(441);
+    let device = Endpoint::create(store, config).await.unwrap();
+    let late = tokio::spawn({
+        let (device, url, network) = (device.clone(), url.clone(), network.clone());
+        async move { device.open_enrollment_link(&url, None, &network).await }
+    });
+    // More than a session ticket: the box.
+    let box_is_there = holds.wait_for(|held| *held > 1024);
+    tokio::time::timeout(WAIT, box_is_there)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (_, ticket) = device
+        .open_enrollment_link(&url, None, &network)
+        .await
+        .unwrap();
+    let principal = ticket.principal.unwrap();
+    let controllers = common::controllers(principal);
+    let presented = device
+        .present_enrollment_ticket(ticket, controllers, None, None, None)
+        .await
+        .unwrap();
+    let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
+        panic!("an agent needs no ceremony of its own")
+    };
+    let seen = device
+        .redeem_enrollment_link(link, *presentation)
+        .await
+        .unwrap();
+    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    assert!(answer.is_none());
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let authority = &world.pki.authority;
+    let taken = world.client.approved_enrollments(authority).await.unwrap();
+    let approval = alice
+        .enroll_redeemer(&taken[0], authority.clone())
+        .await
+        .unwrap();
+    world
+        .client
+        .answer_enrollment(link, approval)
+        .await
+        .unwrap();
+
+    assert!(!late.is_finished());
+    go.send(()).unwrap();
+    assert_eq!(late.await.unwrap().unwrap().1.principal, Some(principal));
+    let held = device.enrollment_link_redemption(link).await.unwrap();
+    assert_eq!(held.unwrap().request, seen.request);
+    drop(device);
+    let (store, config) = start(442);
+    let device = Endpoint::open(store, config).await.unwrap();
+    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer else {
+        panic!("the identity its creator made")
+    };
+    let identity = device.install_link(*approval).await.unwrap();
+    assert_eq!(identity.credential.statement.principal_id, principal);
+    shutdown(world).await;
+}
+
 /// Once the use of an enrollment link was taken, nothing ends the enrollment: not the link's
 /// expiry, not that its creator loses the right, takes the yes back, leaves the space or starts
 /// again. The device gets its identity, and still can the next day (§4.2, §13.8).
