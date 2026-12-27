@@ -4177,10 +4177,8 @@ async fn daemon_bootstrap_restarts_after_key_persistence() {
     bootstrap_boundary("endpoint.created_keys").await;
 }
 
-/// §7.11 "Three ways to carry a secret", S1: this version hands no secret onward, and says so
-/// through the CLI, the API and the daemon, also to somebody who may share secrets where the
-/// message is. (rtk-sdk's `secret_carry` test follows a carried envelope to the final user's
-/// custodian.) The secret is a generated veiled one, whose put names its message; it needs T-CELL.
+/// §7.11 S1 carry requires both the right to share and the creator's
+/// permission to forward. This generated secret carries no onward grant.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sealed_secret_is_forwarded_to_no_other_space_sqlite() {
@@ -4249,10 +4247,7 @@ async fn a_sealed_secret_is_forwarded_to_no_other_space_sqlite() {
             .daemon
             .cli(&["secret", "forward", "--args", &forward], None)
             .await;
-        assert_eq!(
-            refused["reply"]["outcome"], "capability-absent",
-            "{refused}"
-        );
+        assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     }
     fixture.stop().await;
 }
