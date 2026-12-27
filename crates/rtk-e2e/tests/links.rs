@@ -277,10 +277,12 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
     assert!(status.success());
     let url = repeat["reply"]["result"]["share_url"].as_str().unwrap();
     assert_eq!(repeat["reply"]["result"]["level"], "L1");
+    // A 32-byte prefix cannot fill the age reader’s initial 36-byte probe.
+    // Reader failures share the invalid-box outcome.
     agent.truncate_next(32);
     assert_eq!(
         open(&mut agent, &certificate, url, false, None).await,
-        Err(Outcome::Malformed)
+        Err(Outcome::NotVisible)
     );
     for _ in 0..2 {
         assert_eq!(
