@@ -2910,13 +2910,9 @@ async fn handle_frame(
         if end.through < held {
             report_regression(endpoint, status, space, held, end.through).await?;
         } else if let Some(broker) = lost {
-            let (recovered, holds) = endpoint
-                .run_changed(move |ctx| {
-                    let recovered = crate::contradiction::recovered(ctx, space, &again)?;
-                    Ok((recovered, crate::contradiction::held(ctx.tx)?))
-                })
+            let recovered = endpoint
+                .run_changed(move |ctx| crate::contradiction::recovered(ctx, space, &again))
                 .await?;
-            endpoint.set_regressed(holds);
             if recovered {
                 // A new session reads what came after, and sends what was held.
                 return Ok(Some(SessionEnd::Lost(None)));
@@ -3031,32 +3027,28 @@ async fn report_regression(
         .run_changed(move |ctx| crate::contradiction::regressed(ctx, of))
         .await?
     {
-        publish_regression(endpoint, Some(status), space, loss);
+        tracing::warn!(target: "rtk_sdk", "broker-record-regressed");
+        publish_regression(status, space, loss);
     }
     Ok(())
 }
 
 pub(crate) fn publish_regression(
-    endpoint: &Endpoint,
-    status: Option<&watch::Sender<ClientStatus>>,
+    status: &watch::Sender<ClientStatus>,
     space: SpaceId,
     loss: crate::Regression,
 ) {
-    endpoint.set_regressed(true);
-    tracing::warn!(target: "rtk_sdk", "broker-record-regressed");
-    if let Some(status) = status {
-        status.send_if_modified(|current| {
-            if !current.in_session() {
-                return false;
-            }
-            *current = ClientStatus::BrokerRegressed {
-                space,
-                held: Seq(loss.held),
-                broker: Seq(loss.broker),
-            };
-            true
-        });
-    }
+    status.send_if_modified(|current| {
+        if !current.in_session() {
+            return false;
+        }
+        *current = ClientStatus::BrokerRegressed {
+            space,
+            held: Seq(loss.held),
+            broker: Seq(loss.broker),
+        };
+        true
+    });
 }
 
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is

@@ -301,10 +301,8 @@ impl Endpoint {
                 crate::contradiction::caught_up(ctx, None)?;
                 confirmed(ctx.tx, value.generation)?;
             }
-            ctx.inner.regressed.store(
-                crate::contradiction::held(ctx.tx)?,
-                std::sync::atomic::Ordering::Release,
-            );
+            ctx.regression_change
+                .set(Some(crate::contradiction::held(ctx.tx)?));
             let state = match decision {
                 rtk_identity::SafeRejoinDecision::Normal => {
                     if crate::rejoin::rejoin_state(ctx.tx)?.detected_at.is_some() {

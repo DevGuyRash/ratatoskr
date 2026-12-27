@@ -2591,7 +2591,7 @@ pub(crate) fn apply_burn_feed(
     space: SpaceId,
     entries: &[BurnFeedEntry],
     head: &Signed<rtk_retention::feed::BurnFeedHead>,
-) -> Result<Option<crate::Regression>> {
+) -> Result<bool> {
     crate::space::load(ctx.tx, space)?;
     let mut feed: rtk_retention::feed::BurnFeed = ctx
         .tx
@@ -2638,9 +2638,9 @@ pub(crate) fn apply_burn_feed(
             record_burn_notice_only(ctx, &notice)?;
         }
     }
-    let loss = crate::burn_sync::finish(ctx, &mut feed, head)?;
+    crate::burn_sync::finish(ctx, &mut feed, head)?;
     ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)?;
-    Ok(loss)
+    Ok(feed.catch_up_ready())
 }
 
 /// After a restart every space's burn feed needs a newly verified head before it gates

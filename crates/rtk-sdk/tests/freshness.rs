@@ -424,9 +424,69 @@ async fn a_replayed_feed_cannot_refresh_kt_age() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum Journal {
+    Intact,
+    Fork,
+    Gap,
+}
+
+fn offer_head(
+    broker: &common::SqliteBroker,
+    space: rtk_types::SpaceId,
+    through: rtk_types::Seq,
+    at: rtk_types::Timestamp,
+    journal: Journal,
+) {
+    use rtk_proto::{EntryHash, FeedHead, JournalHead, Scope};
+    use rtk_retention::feed::{BurnFeedHead, BurnFeedRecord};
+
+    let mut entries = Vec::new();
+    let position = match journal {
+        Journal::Intact | Journal::Fork => 0,
+        Journal::Gap => {
+            // The signed range skips position one.
+            entries.push(broker.signs(BurnFeedRecord {
+                head: JournalHead {
+                    scope: Scope::Space(space),
+                    position: 2,
+                    generation: rtk_types::Generation(1),
+                    hash: EntryHash([1; 32]),
+                },
+                prev_hash: EntryHash::GENESIS,
+                notice: None,
+                proof: None,
+            }));
+            2
+        }
+    };
+    let hash = if matches!(journal, Journal::Intact) {
+        [0; 32]
+    } else {
+        [1; 32]
+    };
+    broker.burn_sync_page(
+        space,
+        Ok(rtk_broker::burn_feed::Page {
+            query: rtk_broker::burn_feed::Query {
+                space,
+                after: 0,
+                nonce: [0; 32],
+            },
+            entries,
+            head: broker.signs(BurnFeedHead {
+                space,
+                journal: FeedHead { position, hash },
+                through,
+                at,
+            }),
+        }),
+    );
+}
+
 /// §19: the backup contains the first message. The device read both messages and synchronized
 /// burns before the loss. At startup it reads burns again before resuming the message stream.
-async fn return_with_shorter_log(altered_journal: bool) {
+async fn return_with_shorter_log(journal: Journal) {
     use rtk_sdk::{BrokerClient, SpaceState};
 
     let pki = common::system_pki();
@@ -450,38 +510,25 @@ async fn return_with_shorter_log(altered_journal: bool) {
     let backup = send("before backup").await;
     let held = send("after backup").await;
     assert!(backup < held);
-    let offer = |through, hash| {
-        broker.burn_sync_page(
-            space,
-            Ok(rtk_broker::burn_feed::Page {
-                query: rtk_broker::burn_feed::Query {
-                    space,
-                    after: 0,
-                    nonce: [0; 32],
-                },
-                entries: vec![],
-                head: broker.signs(rtk_retention::feed::BurnFeedHead {
-                    space,
-                    journal: rtk_proto::FeedHead { position: 0, hash },
-                    through,
-                    at: pki.now(),
-                }),
-            }),
-        );
-    };
-    offer(held, [0; 32]);
+    offer_head(&broker, space, held, pki.now(), Journal::Intact);
     client.synchronize_burns().await.unwrap();
     client.close().await;
 
     broker.end_record(space, Some(backup));
-    offer(backup, [u8::from(altered_journal); 32]);
+    offer_head(&broker, space, backup, pki.now(), journal);
     let startup = BrokerClient::start_bootstrap(endpoint.clone(), broker.connector());
     startup.connected(common::WAIT).await.unwrap();
     startup.synchronize_burns().await.unwrap();
     startup.close().await;
     let trouble = endpoint.trouble(space).await.unwrap();
-    if altered_journal {
-        assert_eq!(trouble.contradiction.unwrap().0.kind, "burn head fork");
+    let conflict = match journal {
+        Journal::Intact => None,
+        Journal::Fork => Some("burn head fork"),
+        Journal::Gap => Some("authority-feed-gap-or-fork"),
+    };
+    if let Some(reason) = conflict {
+        assert_eq!(trouble.contradiction.unwrap().0.kind, reason);
+        assert!(trouble.regressions.is_empty());
         assert_eq!(
             endpoint.space_info(space).await.unwrap().state,
             SpaceState::Contradicted
@@ -513,12 +560,17 @@ async fn return_with_shorter_log(altered_journal: bool) {
 
 #[tokio::test]
 async fn burn_sync_after_restore_reports_the_shorter_log() {
-    return_with_shorter_log(false).await;
+    return_with_shorter_log(Journal::Intact).await;
 }
 
 #[tokio::test]
 async fn burn_sync_after_restore_still_detects_a_changed_journal() {
-    return_with_shorter_log(true).await;
+    return_with_shorter_log(Journal::Fork).await;
+}
+
+#[tokio::test]
+async fn burn_sync_after_restore_still_detects_a_gap_in_the_journal() {
+    return_with_shorter_log(Journal::Gap).await;
 }
 
 /// §19: no item at the lost position ever reached this device. It knows only
@@ -545,20 +597,7 @@ async fn signed_coverage_survives_restart_replay_and_replacement_messages() {
         .unwrap();
     let backup = client.wait_accepted(first, common::WAIT).await.unwrap();
     let held = Seq(backup.0 + 1);
-    let offer = |through| {
-        broker.burn_sync_page(
-            space,
-            Ok(rtk_broker::burn_feed::Page {
-                query: rtk_broker::burn_feed::Query {
-                    space,
-                    after: 0,
-                    nonce: [0; 32],
-                },
-                entries: vec![],
-                head: pki.burn_head(space, through),
-            }),
-        );
-    };
+    let offer = |through| offer_head(&broker, space, through, pki.now(), Journal::Intact);
     offer(held);
     client.synchronize_burns().await.unwrap();
     client.close().await;
@@ -603,10 +642,13 @@ async fn signed_coverage_survives_restart_replay_and_replacement_messages() {
         }
         let client = BrokerClient::start(endpoint.clone(), broker.connector());
         common::eventually(endpoint, || async { client.regressed() }).await;
-        assert!(
-            matches!(*client.status().borrow(), ClientStatus::BrokerRegressed {
-            held: at, broker: short, ..
-        } if at == held && short == backup)
+        assert_eq!(
+            *client.status().borrow(),
+            ClientStatus::BrokerRegressed {
+                space,
+                held,
+                broker: backup
+            }
         );
         client.synchronize_burns().await.unwrap();
         client.close().await;
@@ -623,6 +665,15 @@ async fn signed_coverage_survives_restart_replay_and_replacement_messages() {
         .propose_acknowledgment(rtk_sdk::Acknowledge::Regression(Some(space)))
         .await
         .unwrap();
+    let shown = endpoint.proposal(proposal).await.unwrap().text;
+    assert!(
+        shown.contains(&format!("ended at sequence {}", backup.0)),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("up to sequence {}", held.0)),
+        "{shown}"
+    );
     endpoint
         .confirm_recovery(proposal, common::confirmed(&member, proposal).await)
         .await
@@ -655,17 +706,12 @@ async fn a_shorter_feed_applied_directly_reports_the_loss_before_native_replay()
         Outcome::BrokerRecordRegressed
     );
     assert!(endpoint.broker_regressed());
-    broker.burn_sync_page(
+    offer_head(
+        &broker,
         space,
-        Ok(rtk_broker::burn_feed::Page {
-            query: rtk_broker::burn_feed::Query {
-                space,
-                after: 0,
-                nonce: [0; 32],
-            },
-            entries: vec![],
-            head: head(3),
-        }),
+        rtk_types::Seq(3),
+        pki.now(),
+        Journal::Intact,
     );
     let client = rtk_sdk::BrokerClient::start_bootstrap(endpoint.clone(), broker.connector());
     client.connected(common::WAIT).await.unwrap();

@@ -97,14 +97,6 @@ impl BurnFeed {
             latest_burn: None,
         }
     }
-    /// Replay authority entries under new private anchors. Journal hashes cannot
-    /// cross projections, but signed message coverage and time still apply.
-    pub fn restart_projection(self) -> Self {
-        Self {
-            confirmed: self.confirmed,
-            ..Self::new(self.space)
-        }
-    }
     pub fn space(&self) -> SpaceId {
         self.space
     }
@@ -125,6 +117,16 @@ impl BurnFeed {
         }
         feed.needs_sync = true;
         Ok(feed)
+    }
+    /// Restore the saved coverage floor when a replay under new private
+    /// journal anchors reaches its end. The new head still needs verification.
+    pub fn restore_coverage(&mut self, old: BurnFeedHead) -> Result<(), Error> {
+        if old.space != self.space || self.confirmed.is_some() {
+            return Err(Error::Invalid("unexpected burn coverage floor"));
+        }
+        self.confirmed = Some(old);
+        self.needs_sync = true;
+        Ok(())
     }
     pub fn notice(&self, target: &MessageRef) -> Option<&rtk_proto::BurnNotice> {
         self.burned.get(target)

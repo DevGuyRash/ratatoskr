@@ -351,23 +351,24 @@ impl BrokerClient {
                         .tx
                         .exists("native-burn-private-anchors-v2", space.as_bytes())?
                     {
-                        let feed = if let Some(old) = ctx.tx.get::<rtk_retention::feed::BurnFeed>(
+                        if let Some(old) = ctx.tx.get::<rtk_retention::feed::BurnFeed>(
                             kind::BURN_FEED,
                             space.as_bytes(),
                         )? {
                             ctx.tx.put(
                                 "native-burn-anchor-floor",
                                 space.as_bytes(),
-                                &old.journal_head(),
+                                &(old.journal_head(), old.confirmed_head().cloned()),
                             )?;
-                            old.restart_projection()
-                        } else {
-                            rtk_retention::feed::BurnFeed::new(space)
-                        };
+                        }
                         // Replay once into the private namespace. Keep verified tombstones,
                         // erasure facts and policy history, and retain the old rollback floors
                         // until this pass completes, including across a restart (§8.5, §19).
-                        ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)?;
+                        ctx.tx.put(
+                            kind::BURN_FEED,
+                            space.as_bytes(),
+                            &rtk_retention::feed::BurnFeed::new(space),
+                        )?;
                         ctx.tx
                             .put("native-burn-private-anchors-v2", space.as_bytes(), &true)?;
                     }
@@ -497,13 +498,21 @@ impl BrokerClient {
                     let complete = feed.journal_head().position == head.journal.position;
                     let mut loss = None;
                     if complete {
-                        if let Some(old) = ctx.tx.get::<rtk_proto::JournalHead>(
+                        if let Some((old, confirmed)) = ctx.tx.get::<(
+                            rtk_proto::JournalHead,
+                            Option<rtk_retention::feed::BurnFeedHead>,
+                        )>(
                             "native-burn-anchor-floor",
                             space.as_bytes(),
-                        )? && (feed.journal_head().position < old.position
-                            || feed.journal_head().generation < old.generation)
-                        {
-                            return Err(Outcome::PolicyInputStale.into());
+                        )? {
+                            if feed.journal_head().position < old.position
+                                || feed.journal_head().generation < old.generation
+                            {
+                                return Err(Outcome::PolicyInputStale.into());
+                            }
+                            if let Some(confirmed) = confirmed {
+                                feed.restore_coverage(confirmed)?;
+                            }
                         }
                         match finish(ctx, &mut feed, &page.head) {
                             Ok(report) => loss = report,
@@ -535,12 +544,11 @@ impl BrokerClient {
                 .await?
                 .map_err(SdkError::Outcome)?;
             if let Some(loss) = loss {
-                crate::client::publish_regression(
-                    &self.endpoint,
-                    self.status_tx.upgrade().as_deref(),
-                    space,
-                    loss,
-                );
+                tracing::warn!(target: "rtk_sdk", %space, held = loss.held, broker = loss.broker,
+                    "broker-record-regressed: shorter signed burn coverage");
+                if let Some(status) = self.status_tx.upgrade() {
+                    crate::client::publish_regression(&status, space, loss);
+                }
             }
             if complete {
                 break;
