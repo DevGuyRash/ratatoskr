@@ -113,6 +113,7 @@ where
     if !is_member(shared, space, device).await? {
         return Err(BrokerError::not_found());
     }
+    rtk_env::failpoints::rendezvous("broker.member_head").await;
     Ok(head)
 }
 
