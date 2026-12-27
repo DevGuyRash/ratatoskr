@@ -324,10 +324,11 @@ where
             position,
             hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set-private/2", &heads)?,
         };
-        let kt = shared
-            .kt
-            .require_complete()
-            .is_ok()
+        // With separate enrollment the public log is the authority's (§7.6).
+        // The local listing need not have the same entries or order. Its head
+        // would contradict an independently witnessed lookup and make the SDK
+        // reject even the revocation and burn heads in this same transaction.
+        let kt = (shared.enrollment.is_none() && shared.kt.require_complete().is_ok())
             .then(|| shared.kt.head());
         Some(Signed::sign(
             AuthorityFeeds {

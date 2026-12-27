@@ -1217,6 +1217,41 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
                 .unwrap();
         assert_eq!(name.device, runtime.device());
         assert_eq!(name.key, runtime.endpoint().device_key());
+
+        // This broker's private index of admitted devices is a different log.
+        // The signed revocation and burn snapshot must not assert its head as
+        // the one this member witnessed from the organization's authority.
+        use rtk_broker::endpoint_feeds::{FeedQuery, FeedSnapshot};
+        runtime
+            .start_remote_broker(&provision.endpoint)
+            .await
+            .unwrap();
+        let client = runtime.sequencer().await.unwrap();
+        let frame = client
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                "endpoint.feeds".into(),
+                FeedQuery {
+                    nonce: [42; 32],
+                    device: runtime.device(),
+                    spaces: Vec::new(),
+                    cursors: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let snapshot: rtk_proto::Signed<FeedSnapshot> = rtk_codec::from_slice(&frame.body).unwrap();
+        let snapshot = snapshot.verify(&provision.broker).unwrap();
+        assert_eq!(snapshot.nonce, [42; 32]);
+        let heads = snapshot
+            .feeds
+            .as_ref()
+            .unwrap()
+            .verify(&provision.broker)
+            .unwrap();
+        assert!(heads.revocation_head.is_some() && heads.burn_head.is_some());
+        assert!(heads.kt_head.is_none() && heads.kt_at.is_none());
+        runtime.shutdown().await;
     }
     operator(
         "revoke",
