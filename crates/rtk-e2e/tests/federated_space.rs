@@ -571,7 +571,12 @@ async fn joins(alice: &Seat, bob: &Seat, space: SpaceId) {
 /// existing session. Exercise this below operator provisioning (§13.8, §18.7).
 #[test]
 fn a_guest_ticket_reaches_the_partner_that_issued_it() {
-    on_stack(guest_ticket);
+    on_stack(|| guest_ticket(rtk_proto::PrincipalKind::Human));
+}
+
+#[test]
+fn issuer_approval_alone_does_not_admit_a_partner_agent() {
+    on_stack(|| guest_ticket(rtk_proto::PrincipalKind::Agent));
 }
 
 fn on_stack<F: std::future::Future<Output = ()> + 'static>(test: fn() -> F) {
@@ -820,9 +825,9 @@ async fn redemption_after_restart() {
     world.close([alice, bob, carol]).await;
 }
 
-async fn guest_ticket() {
+async fn guest_ticket(kind: rtk_proto::PrincipalKind) {
     let world = World::peered().await;
-    let (alice, bob) = seated(&world).await;
+    let (alice, bob) = seated_as(&world, kind, rtk_types::KeyCustody::PrincipalHeld).await;
     let (host, visitor) = (&alice.member.endpoint, &bob.member.endpoint);
     let [a, b] = world.partners();
     host.trust_partners(Some(a)).await.unwrap();
@@ -843,7 +848,15 @@ async fn guest_ticket() {
             .saturating_add(rtk_types::DurationMs::from_mins(30)),
     )
     .await;
-    complete_guest(&world, &alice, &bob, space, link, &url, true).await;
+    let status = complete_guest(&world, &alice, &bob, space, link, &url, true).await;
+    if kind == rtk_proto::PrincipalKind::Agent {
+        assert_eq!(status, rtk_sdk::JoinStatus::NotAdmitted);
+        assert!(visitor.space_info(space).await.is_err());
+        assert!(host.link_guests(space, link).await.unwrap().is_empty());
+        world.close([alice, bob]).await;
+        return;
+    }
+    assert_eq!(status, rtk_sdk::JoinStatus::Admitted);
     assert_eq!(
         host.link_guests(space, link).await.unwrap(),
         [bob.member.principal]
@@ -2070,7 +2083,10 @@ async fn two_guests() {
             .trust_partners(Some(b.clone()))
             .await
             .unwrap();
-        complete_guest(&world, &alice, guest, space, link, &url, false).await;
+        assert_eq!(
+            complete_guest(&world, &alice, guest, space, link, &url, false).await,
+            rtk_sdk::JoinStatus::Admitted
+        );
     }
     let guests = host.link_guests(space, link).await.unwrap();
     assert_eq!(guests.len(), 2);
@@ -2088,7 +2104,7 @@ async fn complete_guest(
     link: rtk_types::LinkId,
     url: &str,
     approval: bool,
-) {
+) -> rtk_sdk::JoinStatus {
     let (host, visitor) = (&alice.member.endpoint, &bob.member.endpoint);
     let port = world.alices().addr.port();
     let network = sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[port]);
@@ -2125,8 +2141,9 @@ async fn complete_guest(
             sdk::accept_from_airlock(&bob.member, space).await;
         }
         let progress = visitor.join_progress(seen.request).await.unwrap().unwrap();
-        if progress.status == rtk_sdk::JoinStatus::Admitted {
-            break;
+        if progress.status != rtk_sdk::JoinStatus::Pending {
+            assert_eq!(approved, approval);
+            return progress.status;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -2135,5 +2152,4 @@ async fn complete_guest(
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert_eq!(approved, approval);
 }
