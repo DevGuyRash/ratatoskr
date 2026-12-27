@@ -60,12 +60,13 @@ async fn outlasts<S>(
     slow: Duration,
     name: &str,
     ask: impl Fn(&Client) -> Frame,
-) where
+) -> Result<(), String>
+where
     counting::Counting<S>: Clone + Send + 'static,
 {
     let frame = client.corr_frame(ask(client));
     let plain = refusal(&client.call_frame(frame).await);
-    let until = Instant::now() + WAIT;
+    let until = Instant::now() + WAIT / 2;
     loop {
         let store = primary.clone();
         rtk_env::failpoints::pause_once(KNOWN, async move {
@@ -77,14 +78,15 @@ async fn outlasts<S>(
         let frame = client.corr_frame(ask(client));
         let answer = refusal(&client.call_frame(frame).await);
         if answer == plain && started.elapsed() >= slow {
-            return;
+            return Ok(());
         }
         // On a busy machine the decision itself can come too late. Then nothing was shown yet.
-        assert!(
-            Instant::now() < until,
-            "{name}: {answer:?} after {:?} instead of {plain:?}",
-            started.elapsed()
-        );
+        if Instant::now() >= until {
+            let took = started.elapsed();
+            return Err(format!(
+                "{name}: {answer:?} after {took:?} instead of {plain:?}"
+            ));
+        }
     }
 }
 
@@ -212,10 +214,13 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
         org: Some(env.org.id),
     };
     ask("another member's journal", Box::new(wrapped(query)));
+    let mut cut_off = Vec::new();
     for (name, ask) in asked {
         let slow = Duration::from_millis(600);
-        outlasts(&mut alice, &primary, space, slow, name, ask).await;
+        let answered = outlasts(&mut alice, &primary, space, slow, name, ask).await;
+        cut_off.extend(answered.err());
     }
+    assert!(cut_off.is_empty(), "{cut_off:#?}");
     alice.close().await;
     broker.stop().await;
 }
@@ -259,7 +264,9 @@ async fn a_members_page_may_take_longer_on_a_server_with_partners() {
         max: 10,
     };
     let slow = Duration::from_millis(1500);
-    outlasts(&mut alice, &primary, space, slow, "cursor", wrapped(read)).await;
+    outlasts(&mut alice, &primary, space, slow, "cursor", wrapped(read))
+        .await
+        .unwrap();
     alice.close().await;
     drop(fake);
     broker.stop().await;
