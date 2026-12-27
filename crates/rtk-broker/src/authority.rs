@@ -639,7 +639,15 @@ where
     let scope = event.scope();
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
-    let lease = scope_lease(shared, scope).await?;
+    let lease = scope_lease(shared, scope).await;
+    // Another node of this deployment writes this scope. It may have applied the same entry.
+    if matches!(lease, Err(BrokerError::Refused(Outcome::Fenced)))
+        && shared.journals.holds(scope, event.dedup_key()?).await?
+    {
+        enforce(shared, sessions, &target);
+        return Ok(Foreign::Applied);
+    }
+    let lease = lease?;
     shared
         .journals
         .commit_authority_data(

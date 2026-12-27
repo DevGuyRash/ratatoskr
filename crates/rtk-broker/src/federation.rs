@@ -455,9 +455,9 @@ struct Link {
 struct LinkReady {
     incoming: std::sync::atomic::AtomicBool,
     outgoing: std::sync::atomic::AtomicBool,
-    /// One of the peer's revocations could neither be proven, under these keys, nor kept. For the
+    /// One of the peer's revocations could neither be applied nor kept as things stood here. For the
     /// rest of this link no checkpoint moves, so the next one brings it again.
-    turned_away: OnceLock<crate::unproven::Keys>,
+    turned_away: OnceLock<crate::unproven::Standing>,
 }
 
 impl LinkReady {
@@ -1267,11 +1267,11 @@ impl Federation {
         self.keys_changed.notify_one();
     }
 
-    /// The keys under which the link to `peer` turned revocations away, if it did.
-    pub(crate) fn turned_away(&self, peer: BrokerId) -> Option<crate::unproven::Keys> {
+    /// How things stood when the link to `peer` turned revocations away, if it did.
+    pub(crate) fn turned_away(&self, peer: BrokerId) -> Option<crate::unproven::Standing> {
         // Also of a link that still takes the replay, which `link` leaves out.
         let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-        links.get(&peer)?.ready.turned_away.get().cloned()
+        links.get(&peer)?.ready.turned_away.get().copied()
     }
 
     /// A link that turned revocations away starts over, which brings them again.

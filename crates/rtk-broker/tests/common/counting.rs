@@ -73,6 +73,7 @@ pub struct Counting<S> {
     page_stall: Arc<Mutex<Option<PageStall>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
+    begin_stall: Arc<Mutex<Option<ScopeStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
 }
 
@@ -93,6 +94,7 @@ impl<S> Counting<S> {
             page_stall: Arc::default(),
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
+            begin_stall: Arc::default(),
             register_failure: Arc::default(),
         }
     }
@@ -221,6 +223,17 @@ impl<S> Counting<S> {
         (seen, release)
     }
 
+    /// Pause before the next transaction of `scope` begins.
+    pub fn hold_next_apply(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.begin_stall, scope)
+    }
+
     pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
         self.fail_applies(scope, Outcome::JournalUnavailable, 1)
     }
@@ -302,6 +315,44 @@ pub async fn start_with(
         .await
         .unwrap();
     (broker, primary, authority)
+}
+
+/// Start `site` over its PostgreSQL stores, with the primary counted.
+pub async fn start_site(
+    env: &Env,
+    site: &super::peers::Site,
+    peers: Vec<rtk_broker::federation::Peer>,
+    options: Start,
+) -> (TestBroker, Counting<rtk_store_pg::PostgresPrimaryStore>) {
+    let pg = env.pg.as_ref().unwrap();
+    let pool = pg.pool(&site.stores.primary, 16);
+    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool)
+        .await
+        .unwrap();
+    let journal =
+        |db: &str| rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(db, 8), &primary);
+    let authority = journal(&site.stores.authority).await.unwrap();
+    let evidence = journal(&site.stores.evidence).await.unwrap();
+    let counted = Counting::new(primary.clone());
+    let settings = rtk_broker::federation::FederationSettings {
+        listen: site.address(),
+        identity: site.cert.identity(),
+        peers,
+    };
+    let broker = env
+        .run(
+            counted.clone(),
+            authority,
+            evidence,
+            options,
+            true,
+            site.seed,
+            &site.stores.state,
+            Some(settings),
+        )
+        .await
+        .unwrap();
+    (broker, counted)
 }
 
 impl<S: PrimaryStore> PrimaryStore for Counting<S> {
@@ -434,6 +485,15 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
                 let _ = stall.observed.send(lease);
                 let _ = stall.released.await;
             }
+        }
+        let stall = self
+            .begin_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
         }
         *self.apply_calls.lock().unwrap().entry(scope).or_default() += 1;
         let failed = {

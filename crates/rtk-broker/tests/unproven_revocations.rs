@@ -161,13 +161,23 @@ impl Partner {
     /// The same, with `key` for the unknown one.
     fn signed_by(&self, key: &SigningKey) -> [Entry; 2] {
         let person = self.org.identity();
-        let principal = person.principal;
+        let second = Signed::sign(person.credential.statement.clone(), key).unwrap();
+        self.device_and_person(&person.credential, &second)
+    }
+
+    /// A revocation of a device of the person with `credential`, and then one of the person, which
+    /// comes with `second`.
+    fn device_and_person(
+        &self,
+        credential: &Signed<PrincipalCredential>,
+        second: &Signed<PrincipalCredential>,
+    ) -> [Entry; 2] {
+        let principal = credential.statement.principal_id;
         let device = DeviceId::from_bytes(random16());
         let device = RevocationTarget::Device { principal, device };
-        let unknown = Signed::sign(person.credential.statement.clone(), key).unwrap();
         [
-            self.entry(1, device, &person.credential),
-            self.entry(2, RevocationTarget::Principal(principal), &unknown),
+            self.entry(1, device, credential),
+            self.entry(2, RevocationTarget::Principal(principal), second),
         ]
     }
 
@@ -408,15 +418,90 @@ async fn beside(env: &Env) -> (Partner, Site) {
     (partner, second)
 }
 
-/// Start both nodes of [`beside`], which share their leases as well.
-async fn nodes(env: &Env, partner: &Partner, second: &Site) -> (TestBroker, TestBroker) {
+/// Start both nodes of [`beside`], which share their leases as well, the second with its store counted.
+async fn nodes(
+    env: &Env,
+    partner: &Partner,
+    second: &Site,
+) -> (
+    TestBroker,
+    TestBroker,
+    counting::Counting<rtk_store_pg::PostgresPrimaryStore>,
+) {
     let options = Start {
         node: true,
         ..partner.options(env, partner.org.anchor.clone())
     };
     let peers = vec![partner.pin.clone()];
-    let first = partner.site.start(env, peers.clone(), options.clone());
-    (first.await, second.start(env, peers, options).await)
+    let first = partner
+        .site
+        .start(env, peers.clone(), options.clone())
+        .await;
+    let (other, primary) = counting::start_site(env, second, peers, options).await;
+    (first, other, primary)
+}
+
+/// The key comes to the node with the lease while the other, which judged the revocation without it,
+/// has not written it down yet. Nothing changes after that, and it takes effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_kept_after_the_key_came_is_judged_by_the_node_with_the_lease() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let (first, other, primary) = nodes(&env, &partner, &second).await;
+    let [device, person] = partner.unproven();
+    let mut to_first = partner.replay(&first, &[]).await;
+    to_first.send(&device.message).await;
+    wait_revoked(&first, &device).await;
+
+    let mut fake = partner.replay_to(&second, &other, &[]).await;
+    let (about_to_keep, keep) = primary.hold_next_apply(Scope::Deployment);
+    fake.send(&person.message).await;
+    about_to_keep
+        .await
+        .expect("it is judged and about to be kept");
+    let mut alice = Client::connect(first.addr, &env.ca, &env.org.identity()).await;
+    partner.rotate(&mut alice).await;
+    alice.close().await;
+    // The first node looks at once and finds nothing.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!in_force(&first, person.principal).await);
+    keep.send(()).unwrap();
+    wait_in_force(&first, person.principal).await;
+    assert!(first.running.peered(to_first.id));
+    assert!(other.running.peered(fake.id), "on the link it came over");
+    drop((to_first, fake));
+    first.stop().await;
+    other.stop().await;
+}
+
+/// A proven revocation comes to the node without the lease. The other applies it, and neither that nor
+/// a repeat ends the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_at_the_node_without_the_lease_takes_effect() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let (first, other, _) = nodes(&env, &partner, &second).await;
+    let known = partner.org.identity().credential;
+    let [device, person] = partner.device_and_person(&known, &known);
+    let mut to_first = partner.replay(&first, &[]).await;
+    to_first.send(&device.message).await;
+    wait_revoked(&first, &device).await;
+
+    let mut fake = partner.replay_to(&second, &other, &[]).await;
+    fake.send(&person.message).await;
+    wait_in_force(&other, person.principal).await;
+    fake.send(&person.message).await;
+    let behind = partner.proven();
+    fake.send(&behind.message).await;
+    wait_in_force(&other, behind.principal).await;
+    assert!(other.running.peered(fake.id), "on the link it came over");
+    drop((to_first, fake));
+    first.stop().await;
+    other.stop().await;
 }
 
 /// One node keeps a revocation and holds the lease of the person. The other takes the key in, and
@@ -427,7 +512,7 @@ async fn a_key_taken_by_another_node_proves_what_this_one_keeps() {
         return;
     };
     let (partner, second) = beside(&env).await;
-    let (first, other) = nodes(&env, &partner, &second).await;
+    let (first, other, _) = nodes(&env, &partner, &second).await;
 
     // The device's revocation is in force, which gives the first node the lease.
     let entries = partner.unproven();
@@ -508,7 +593,7 @@ async fn two_nodes_do_not_both_fill_the_last_place() {
         return;
     };
     let (partner, second) = beside(&env).await;
-    let (first, other) = nodes(&env, &partner, &second).await;
+    let (first, other, _) = nodes(&env, &partner, &second).await;
     let nodes = [(&partner.site, first), (&second, other)];
     let entries: Vec<_> = (1..KEPT).flat_map(|_| partner.unproven()).collect();
     drop(partner.replay(&nodes[0].1, &entries).await);
