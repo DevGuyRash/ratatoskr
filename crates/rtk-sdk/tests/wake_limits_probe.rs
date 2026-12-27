@@ -785,7 +785,7 @@ async fn regression_operator_window_cannot_lift_the_role_limit() {
         parents: vec![],
         expires: None,
         reason: "one wake a minute".into(),
-        stop: vec![],
+        stop: Default::default(),
     };
     let id = alice
         .endpoint
@@ -824,7 +824,7 @@ async fn regression_operator_window_cannot_lift_the_role_limit() {
         parents: vec![],
         expires: None,
         reason: "one wake every two minutes".into(),
-        stop: vec![],
+        stop: Default::default(),
     };
     let id = alice
         .endpoint
@@ -882,7 +882,7 @@ async fn regression_old_counters_retire_without_recharging_reopened_messages() {
         WakeLevel::Normal
     );
     let db = rusqlite::Connection::open(&p.bob.db).unwrap();
-    let count: usize = db
+    let count: i64 = db
         .query_row(
             "SELECT count(*) FROM sdk_records WHERE kind='wake-role-charges'",
             [],
@@ -1079,7 +1079,7 @@ async fn regression_window_edits_follow_the_limit_and_keep_current_charges() {
             parents: vec![],
             expires: None,
             reason: "adjust wake interval".into(),
-            stop: vec![],
+            stop: Default::default(),
         };
         let mutation = if version == 0 {
             RoleMutation::Create
