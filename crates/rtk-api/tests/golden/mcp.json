@@ -27580,7 +27580,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.attach/3:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.attach/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Attach a declared bridge; authors still need their own opt-in.",
@@ -27721,7 +27721,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.list/3:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.list/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {

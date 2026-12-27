@@ -359,7 +359,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.attach/3"
+    "schema": "cli.json.bridge.attach/4"
   },
   "bridge.confirm": {
     "operation": "bridge.confirm",
@@ -414,7 +414,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.list/3"
+    "schema": "cli.json.bridge.list/4"
   },
   "bridge.proposals": {
     "operation": "bridge.proposals",

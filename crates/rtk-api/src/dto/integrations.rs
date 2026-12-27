@@ -803,9 +803,7 @@ pub struct BridgeView {
     pub mode: rtk_proto::BridgeMode,
     pub operator: String,
     pub infrastructure: String,
-    /// Absent in the answer of a daemon from before this field: then nothing is known of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<BridgeState>,
+    pub state: BridgeState,
     /// Why the state is `not-joined` or `ended`. `bridge.detach` takes such an attachment off the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<String>,
