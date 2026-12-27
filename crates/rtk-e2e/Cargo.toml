@@ -83,6 +83,14 @@ url.workspace = true
 rcgen = { workspace = true, features = ["x509-parser"] }
 ct-merkle.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rtkd-core = { workspace = true, features = ["egress-proxy"] }
+
+[[test]]
+name = "late_approval"
+path = "tests/late_approval.rs"
+harness = false
+
 [[test]]
 name = "system_install"
 path = "tests/system_install.rs"
