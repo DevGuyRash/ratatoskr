@@ -230,6 +230,7 @@ struct Asked {
     journaled: Option<Call>,
 }
 struct Call {
+    generation: Generation,
     arguments: Vec<u8>,
     target: String,
     intent: [u8; 32],
@@ -325,6 +326,7 @@ impl Asked {
                 return Err(outside("the use's destination"));
             };
             Some(Call {
+                generation: record.policy.generation,
                 intent,
                 arguments,
                 target: origin.clone(),
@@ -457,6 +459,31 @@ pub(crate) async fn use_secret(
     };
     let custodian = Arc::new(custodian);
     let custody = SecretUse::new(context.clone(), custodian.clone()).on_behalf_of(behalf.clone());
+    let release = async |ended: rtk_sdk::EffectOutcome| {
+        // Recheck only a successful result. Loss of authority must not
+        // replace a destination's definite failure or an existing unknown.
+        let withheld = matches!(&ended, rtk_sdk::EffectOutcome::Done { .. })
+            && !may_release(&context, &record, &clause, behalf.as_deref()).await;
+        let body = rtk_sdk::secret_driver::bound::released_projection(ended, !withheld)
+            .map_err(|outcome| match outcome {
+                Outcome::OutcomeUnknown { .. } if withheld => unknown(
+                    "the use was performed, but current authority does not release its output",
+                ),
+                Outcome::OutcomeUnknown { .. } => Error::refused(outcome,
+                    "the use began, but no verified output is available; check its recorded outcome"),
+                _ => custodian.refusal(outcome),
+            })?;
+        // A new generation can have the same handle and clause name. It
+        // cannot authorize reading the previous generation's private result.
+        let (generation, output): (Generation, Value) = serde_json::from_slice(&body)
+            .map_err(|_| unknown("the use was performed, and its output cannot be read"))?;
+        if generation != record.policy.generation {
+            return Err(unknown(
+                "the use was performed under a secret that has since rotated",
+            ));
+        }
+        Ok(output)
+    };
     if begun && let Some(call) = &journaled {
         let use_ = Journaled::new(&custody, &custodian, handle, wanted, call);
         let client = endpoint.sequencer().await.map_err(|_| {
@@ -465,7 +492,7 @@ pub(crate) async fn use_secret(
         let output = outcome(&runner, &client, record.space, request, &use_, true).await?;
         let attempts = runner.attempts(record.space, request).await;
         return answer(
-            output,
+            release(output).await?,
             attempts.ok().and_then(|attempts| attempts.last().copied()),
         );
     }
@@ -586,9 +613,71 @@ pub(crate) async fn use_secret(
     if let Some((_, ledger)) = provider {
         provider_budget::cancel_unstarted(endpoint.endpoint(), ledger, request).await;
     }
-    let output = output?;
+    let output = release(output?).await?;
     let attempt = *use_.attempt.lock().unwrap_or_else(PoisonError::into_inner);
     answer(output, attempt)
+}
+
+/// Authority to read the private result, on the first answer and every replay.
+async fn may_release(
+    context: &DispatchContext,
+    original: &crate::secret_state::Usable,
+    clause: &UseClause,
+    behalf: Option<&Live>,
+) -> bool {
+    let Ok(runtime) = context.endpoint() else {
+        return false;
+    };
+    let endpoint = runtime.endpoint();
+    let Ok(client) = runtime.sequencer().await else {
+        return false;
+    };
+    if client
+        .refresh_secret_authority(original.space)
+        .await
+        .is_err()
+        || !separate(context).await
+        || crate::bound_use::require_path(
+            endpoint,
+            original.space,
+            clause,
+            context.classes.enforcement,
+        )
+        .await
+        .is_err()
+        || crate::secret_ends::require_standing(&runtime, original.gift)
+            .await
+            .is_err()
+        || !runtime
+            .revoked_among(original.sources.clone())
+            .await
+            .is_ok_and(|revoked| revoked.is_empty())
+        || endpoint
+            .secret_gate_state(original.space, "secret:use".into())
+            .await
+            .and_then(|state| state.require())
+            .is_err()
+    {
+        return false;
+    }
+    let Ok(identity) = endpoint.identity().await else {
+        return false;
+    };
+    let Ok(current) = crate::bound_use::usable(context, original.policy.handle).await else {
+        return false;
+    };
+    let now = endpoint.now();
+    current.policy.generation == original.policy.generation
+        && now < current.policy.expires
+        && now < identity.credential.statement.expiry
+        && confirmation(&current, clause).is_ok_and(|required| required.is_none())
+        && current
+            .grant(&clause.name)
+            .is_none_or(|grant| now < grant.grant.statement.expires)
+        && behalf.is_none_or(Live::active)
+        && context
+            .caller
+            .is_none_or(|caller| context.tokens.is_active(caller.token))
 }
 
 fn unknown(context: &'static str) -> Error {
@@ -606,10 +695,9 @@ async fn recorded(
         Ok(rtk_sdk::EffectStanding::Ended) => {
             Error::refused(Outcome::Failed, "the use failed or was abandoned")
         }
-        Ok(rtk_sdk::EffectStanding::Done) => Error::refused(
-            Outcome::PolicyDenied,
-            "the use was performed, and the secret's policy no longer releases its output",
-        ),
+        Ok(rtk_sdk::EffectStanding::Done) => {
+            unknown("the use was performed, and the secret's policy no longer releases its output")
+        }
         _ => unknown("the use began, and the secret's policy no longer covers it"),
     }
 }
@@ -623,8 +711,8 @@ async fn outcome(
     request: rtk_types::RequestId,
     system: &Journaled<'_>,
     begun: bool,
-) -> Result<Value> {
-    let ended = Box::pin(runner.run(client, space, request, system))
+) -> Result<rtk_sdk::EffectOutcome> {
+    Box::pin(runner.run(client, space, request, system))
         .await
         .map_err(|error| {
             let began = system
@@ -637,16 +725,7 @@ async fn outcome(
             } else {
                 Error::refused(error.outcome(), "secret effect")
             }
-        })?;
-    let body =
-        rtk_sdk::secret_driver::bound::projection(ended).map_err(|outcome| match outcome {
-            Outcome::OutcomeUnknown { .. } => {
-                Error::refused(outcome, "whether the use took effect must be reconciled")
-            }
-            _ => system.custodian.refusal(outcome),
-        })?;
-    serde_json::from_slice(&body)
-        .map_err(|_| unknown("the use was performed, and its output cannot be read"))
+        })
 }
 
 /// One use as the effect runner calls it. No destination of an adapter keeps an idempotency key
@@ -656,6 +735,7 @@ struct Journaled<'a> {
     custodian: &'a crate::custody::CustodianPeer,
     handle: rtk_types::SecretHandleId,
     wanted: BoundUse,
+    generation: Generation,
     arguments: Vec<u8>,
     target: String,
     /// A provider call's reservation, made once its request is sequenced.
@@ -675,6 +755,7 @@ impl<'a> Journaled<'a> {
             custodian,
             handle,
             wanted,
+            generation: call.generation,
             arguments: call.arguments.clone(),
             target: call.target.clone(),
             provider: None,
@@ -734,9 +815,9 @@ impl ExternalSystem for Journaled<'_> {
             provider_budget::settle(endpoint, budget.ledger, permit.request, true, usage).await;
         }
         match performed.used {
-            Used::Done(output) => {
-                CallResult::Done(response(serde_json::to_vec(&output).unwrap_or_default()))
-            }
+            Used::Done(output) => CallResult::Done(response(
+                serde_json::to_vec(&(self.generation, output)).unwrap_or_default(),
+            )),
             Used::Unknown => CallResult::Ambiguous(response(Vec::new())),
             Used::Refused(outcome) => refused(outcome),
         }
