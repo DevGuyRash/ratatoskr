@@ -3985,7 +3985,7 @@ async fn run_reissue(case: Reissue) {
         daemon
             .runtime
             .endpoint()
-            .resume_from_copy([previous, principal].into())
+            .resume_from_copy([(previous, false), (principal, true)].into())
             .await
             .unwrap();
         daemon.read_feeds().await;
@@ -4030,7 +4030,7 @@ async fn run_reissue(case: Reissue) {
             daemon
                 .runtime
                 .endpoint()
-                .resume_from_copy([previous].into())
+                .resume_from_copy([(previous, true)].into())
                 .await
                 .unwrap();
             reported(

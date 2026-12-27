@@ -329,12 +329,12 @@ struct PendingReissue {
 /// Leave the replacement and its announcement, never a usable delivery from the copy.
 pub(crate) fn resume_reissues(
     ctx: &Ctx<'_>,
-    logged: &std::collections::BTreeSet<PrincipalId>,
+    logged: &std::collections::BTreeMap<PrincipalId, bool>,
 ) -> Result<()> {
     for (previous, pending) in ctx.tx.scan::<PendingReissue>(kind::PENDING_REISSUE, &[])? {
         // The invitation may have been redeemed since this copy was made. A principal
         // already in the complete log must never be handed out to a second claimant.
-        if logged.contains(&pending.ticket.principal.ok_or_else(not_usable)?) {
+        if logged.contains_key(&pending.ticket.principal.ok_or_else(not_usable)?) {
             ctx.tx.delete(kind::PENDING_REISSUE, &previous)?;
         } else {
             pending.cancel_delivery(ctx, &previous)?;
