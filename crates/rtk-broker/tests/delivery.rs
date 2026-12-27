@@ -4302,17 +4302,28 @@ async fn kept_uses(env: Env) {
     };
     open_or_refusal::<Accepted>(&a.call(&expire).await).unwrap();
     clock.advance(DurationMs::from_secs(2));
+    send_text(&mut b, space, 1, b"advance").await;
+    let later = clock.now();
+    clock.set(first.sent);
+    let accepted = send_text(&mut b, space, 1, b"share").await;
     let again = BlobUse {
-        sent: clock.now(),
+        sent: accepted.annotation.statement.delivered_at,
         ..first
     };
-    open_or_refusal::<Accepted>(&a.call(&again).await).unwrap();
+    assert_eq!(again.sent, later);
+    for _ in 0..2 {
+        open_or_refusal::<Accepted>(&b.call(&again).await).unwrap();
+    }
     open_or_refusal::<Accepted>(&a.call(&first).await).unwrap();
-    let foreign = BlobUse {
-        class: rtk_types::RetentionClass::new(DurationMs::from_secs(90), None).unwrap(),
+    let future = BlobUse {
+        sent: later.saturating_add(DurationMs::from_hours(1)),
         ..again
     };
-    assert_eq!(refused(&b.call(&foreign).await), Outcome::NotFound);
+    assert_eq!(refused(&b.call(&future).await), Outcome::Malformed);
+    let mut outside = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    assert_eq!(refused(&outside.call(&again).await), Outcome::NotFound);
+    outside.close().await;
+    clock.set(later);
     assert_eq!(
         refused(
             &b.call(&BlobExpire {
@@ -4323,13 +4334,19 @@ async fn kept_uses(env: Env) {
         ),
         Outcome::NotFound
     );
-    b.close().await;
     clock.advance(DurationMs::from_secs(1));
     open_or_refusal::<AuthorityAck>(
-        &a.call_frame(floor_frame(&owner, space, DurationMs::from_secs(60)))
-            .await,
+        &a.call_frame(floor_with_reader(
+            &owner,
+            space,
+            DurationMs::from_secs(60),
+            true,
+        ))
+        .await,
     )
     .unwrap();
+    assert_eq!(refused(&b.call(&again).await), Outcome::PolicyDenied);
+    b.close().await;
     a.close().await;
     broker.stop().await;
 
@@ -4409,7 +4426,23 @@ async fn upload_floor(env: Env) {
 }
 
 fn floor_frame(owner: &Identity, space: rtk_types::SpaceId, floor: DurationMs) -> Frame {
+    floor_with_reader(owner, space, floor, false)
+}
+
+fn floor_with_reader(
+    owner: &Identity,
+    space: rtk_types::SpaceId,
+    floor: DurationMs,
+    read_only: bool,
+) -> Frame {
     let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+    if read_only {
+        policy
+            .roles
+            .get_mut("member")
+            .unwrap()
+            .retain(|right| right.as_str() == "read");
+    }
     policy.generation = Generation(2);
     let change = rtk_broker::retention_policy::Change {
         through: None,

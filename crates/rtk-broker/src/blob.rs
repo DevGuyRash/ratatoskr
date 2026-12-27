@@ -106,6 +106,7 @@ pub struct BlobExpire {
 pub struct BlobUse {
     pub space: SpaceId,
     pub blob: BlobName,
+    /// Rounded acceptance time, independent of notice arrival or retry.
     pub sent: Timestamp,
     pub class: rtk_types::RetentionClass,
 }
@@ -113,6 +114,7 @@ pub struct BlobUse {
 #[derive(Default, Serialize, Deserialize)]
 struct Uses {
     uploaded: Timestamp,
+    owner_used: bool,
     accepted: Vec<(Timestamp, rtk_types::RetentionClass)>,
 }
 
@@ -308,6 +310,7 @@ impl BlobStore {
             None => {
                 let uses = Uses {
                     uploaded: now,
+                    owner_used: false,
                     accepted: Vec::new(),
                 };
                 write_atomic(&dir.join(USES), &encode(&uses)?).await?;
@@ -440,9 +443,11 @@ impl BlobStore {
             class,
         } = notice;
         let _guard = self.deadlines(space).lock_owned().await;
-        if self.owner(space, &blob).await? != Some(device)
-            || self.sealed(space, &blob).await?.is_none()
-        {
+        let owner = self
+            .owner(space, &blob)
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        if self.sealed(space, &blob).await?.is_none() {
             return Err(BrokerError::not_found());
         }
         let dir = self.path(space, &blob);
@@ -454,14 +459,29 @@ impl BlobStore {
             return Err(BrokerError::refused(Outcome::CasConflict));
         }
         let mut uses = Self::uses(&dir).await?;
-        if sent < uses.uploaded || sent > now || class.attachment_deadline().is_some() {
+        if sent < uses.uploaded || class.attachment_deadline().is_some() {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
+        if sent > now {
+            // A clock setback cannot invalidate the sequencer's own stamp.
+            let state = primary
+                .read_register(space, crate::journal::space_state_key())
+                .await?
+                .ok_or_else(BrokerError::not_found)?;
+            let state: crate::journal::SpaceState = decode(&state)?;
+            let latest = state.time(now);
+            let limit = rtk_retention::policy::attachment_use_time(latest, class.floor(), class);
+            if sent > limit {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+        }
+        let first_owner = device == owner && !uses.owner_used;
+        uses.owner_used |= first_owner;
         if let Some((last, _)) = uses.accepted.iter_mut().find(|(_, old)| *old == class) {
-            if *last >= sent {
+            if *last >= sent && !first_owner {
                 return Ok(());
             }
-            *last = sent;
+            *last = sent.max(*last);
         } else {
             uses.accepted.push((sent, class));
         }
@@ -492,14 +512,19 @@ impl BlobStore {
             let (end, floor) = changes.lifetime(binding.sent, until, binding.minimum);
             return Ok((Some(end), floor));
         }
-        if uses.accepted.is_empty() {
-            // Before acceptance the upload age guards owner actions.
-            // A pre-existing timer on an unrelated upload still runs.
-            let (_, floor) = changes.ordinary_lifetime(uses.uploaded, Default::default(), None);
-            return Ok((original, floor));
-        }
+        // A sharer cannot give an unrelated upload a ceiling or
+        // shorten the protection it has while awaiting its owner.
         let mut end = Timestamp::UNIX_EPOCH;
         let mut floor = Timestamp::UNIX_EPOCH;
+        if !uses.owner_used {
+            floor = changes
+                .ordinary_lifetime(uses.uploaded, Default::default(), None)
+                .1;
+            if uses.accepted.is_empty() {
+                return Ok((original, floor));
+            }
+            end = original.unwrap_or(Timestamp::from_millis(u64::MAX));
+        }
         for (sent, class) in uses.accepted {
             let (until, earliest) = changes.ordinary_lifetime(sent, class, original);
             end = end.max(until);

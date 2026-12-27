@@ -120,3 +120,19 @@ fn ordinary_files_follow_live_holds_but_never_reopen_after_the_ceiling() {
     changes.record(at(2200), D::from_millis(5000));
     assert_eq!(lifetime(&changes), (at(2200), at(2100)));
 }
+
+#[test]
+fn file_use_rounding_fits_the_floor_and_ceiling() {
+    use rtk_retention::policy::attachment_use_time;
+    let at = Timestamp::from_millis;
+    let floor = D::from_millis(1000);
+    let limited = RetentionClass::new(floor, Some(D::from_millis(1010))).unwrap();
+    assert_eq!(attachment_use_time(at(12), floor, limited), at(22));
+    assert_eq!(attachment_use_time(at(98), floor, limited), at(100));
+    assert_eq!(attachment_use_time(at(100), floor, limited), at(100));
+    assert_eq!(attachment_use_time(at(12), D::ZERO, limited), at(12));
+    assert_eq!(
+        attachment_use_time(at(12), D::from_days(1), RetentionClass::default()),
+        at(3_600_000)
+    );
+}

@@ -2389,14 +2389,19 @@ pub(crate) fn accept_entry(
                 // remove the body. Only the local retry key names a message.
                 for file in &body.attachments {
                     if file.expires_at.is_none() && !file.erased() {
+                        let class = header
+                            .statement
+                            .retention_class
+                            .with_attachment_deadline(None);
                         let notice = rtk_broker::blob::BlobUse {
                             space: message.space,
                             blob: file.sealed.ciphertext_hash,
-                            sent: statement.delivered_at,
-                            class: header
-                                .statement
-                                .retention_class
-                                .with_attachment_deadline(None),
+                            sent: rtk_retention::policy::attachment_use_time(
+                                statement.delivered_at,
+                                record.policy.envelope()?.retention.floor(),
+                                class,
+                            ),
+                            class,
                         };
                         let mut key = seq_key(message.space, message.seq);
                         key.extend_from_slice(&notice.blob);

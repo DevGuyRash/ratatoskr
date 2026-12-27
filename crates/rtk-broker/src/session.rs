@@ -3198,7 +3198,10 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_USE) => {
             let notice: crate::blob::BlobUse = frame.open()?;
-            member_of(shared, &caller, notice.space).await?;
+            let rights = member_of(shared, &caller, notice.space).await?;
+            if !crate::policy::holds(&rights, crate::policy::rights::SEND) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
             shared
                 .blobs
                 .note_use(

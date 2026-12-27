@@ -193,6 +193,24 @@ pub fn trigger_deadline(
     }
 }
 
+/// Round an ordinary use up to a tenth of the space floor, at most an
+/// hour. The protected interval must fit inside the signed ceiling (§8.3).
+pub fn attachment_use_time(
+    sent: Timestamp,
+    space_floor: DurationMs,
+    class: RetentionClass,
+) -> Timestamp {
+    let width = (space_floor.as_millis() / 10).min(DurationMs::from_hours(1).as_millis());
+    if width == 0 {
+        return sent;
+    }
+    let shift = DurationMs::from_millis((width - sent.as_millis() % width) % width);
+    let shift = class.ceiling().map_or(shift, |cap| {
+        shift.min(cap.saturating_sub(class.floor().max(space_floor)))
+    });
+    sent.saturating_add(shift)
+}
+
 /// Ordered changes to the space envelope for still-live files (§8.3).
 /// A change is effective at its sequencing time, even if the first read or
 /// physical sweep happens much later. Replaying a publication is idempotent.

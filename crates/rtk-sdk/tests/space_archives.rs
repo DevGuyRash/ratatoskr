@@ -932,17 +932,32 @@ where
     J: rtk_store::JournalStore + Clone + 'static,
 {
     use rtk_types::{HasOutcome, Outcome};
-    let [mut alice, bob] = world.members(7411).await;
+    let [mut alice, bob, carol] = world.members(7411).await;
     let lost = Arc::new(tokio::sync::Notify::new());
     let a = world
         .deployment
         .client_losing_uses(&alice, Some(lost.clone()))
         .await;
     let b = world.deployment.client(&bob).await;
+    let c = world.deployment.client(&carol).await;
     let space = world
         .with_history((&alice, &a), HistoryPolicy::ReShare)
         .await;
     world.join((&alice, &a), (&bob, &b), space).await;
+    world.join((&alice, &a), (&carol, &c), space).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&carol.principal)
+    })
+    .await;
+    bob.endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
     alice
         .endpoint
         .acknowledge_membership(space, None)
@@ -950,19 +965,29 @@ where
         .unwrap();
     // The upload alone will be old enough for deletion at the hold.
     // Only the replayed acceptance can protect this ordinary file.
-    let plain = alice
-        .endpoint
-        .prepare_attachment(
-            space,
-            std::io::Cursor::new(b"plain".to_vec()),
-            "plain.txt".into(),
-            "text/plain".into(),
-            5,
-            a.as_ref(),
-        )
-        .await
-        .unwrap();
+    let mut uploads = vec![];
+    for _ in 0..2 {
+        uploads.push(
+            alice
+                .endpoint
+                .prepare_attachment(
+                    space,
+                    std::io::Cursor::new(b"plain".to_vec()),
+                    "plain.txt".into(),
+                    "text/plain".into(),
+                    5,
+                    a.as_ref(),
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    // Force the held deletion to sort first in the device queue.
+    uploads.sort_by_key(|file| file.info().ciphertext_hash);
+    let other = uploads.pop().unwrap();
+    let plain = uploads.pop().unwrap();
     let blob = plain.info().ciphertext_hash;
+    let unrelated = other.info().ciphertext_hash;
     world.clock.advance(DurationMs::from_secs(6));
     let ordinary = say((&alice, &a), space, "ordinary", |compose| {
         compose.attachments.push(plain)
@@ -972,6 +997,19 @@ where
     close_broker_client(a).await;
     alice.reopen(&world.deployment.pki).await;
     let a = world.deployment.client(&alice).await;
+    let other = say((&alice, &a), space, "unrelated", |compose| {
+        compose.attachments.push(other)
+    })
+    .await;
+    let other = alice
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.message.seq == other)
+        .unwrap()
+        .message;
     let start = world.clock.now();
     let mut files = vec![];
     for ms in [4999, 5001] {
@@ -1090,19 +1128,19 @@ where
             .outcome(),
         Outcome::BurnConflictsRetentionFloor
     );
-    let shared = alice
+    let shared = bob
         .endpoint
         .reshare(
             vec![ordinary],
-            [bob.principal].into(),
+            [carol.principal].into(),
             rtk_types::RequestId::from_bytes([7; 16]),
             [7; 32],
         )
         .await
         .unwrap()[0];
-    let copy = a.wait_accepted(shared, WAIT).await.unwrap();
-    eventually(&bob.endpoint, || async {
-        bob.endpoint.space_info(space).await.unwrap().cursor >= copy
+    let copy = b.wait_accepted(shared, WAIT).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.space_info(space).await.unwrap().cursor >= copy
     })
     .await;
     for (member, client) in [(&alice, a.as_ref()), (&bob, b.as_ref())] {
@@ -1141,14 +1179,36 @@ where
     a.burn(alice.endpoint.request_burn(ordinary).await.unwrap())
         .await
         .unwrap();
+    a.burn(alice.endpoint.request_burn(other).await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(
         alice
             .endpoint
-            .flush_blob_deletions(a.as_ref(), 10)
+            .flush_blob_deletions(a.as_ref(), 1)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .flush_blob_deletions(a.as_ref(), 1)
+            .await
+            .unwrap(),
+        1
+    );
+    let gone = rtk_broker::blob::BlobGet {
+        space,
+        blob: unrelated,
+        index: 0,
+    };
+    assert_eq!(
+        a.request::<_, rtk_broker::blob::BlobChunk>(&gone, WAIT)
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::BurnConflictsRetentionFloor
+        Outcome::NotFound
     );
     let get = rtk_broker::blob::BlobGet {
         space,
@@ -1158,7 +1218,7 @@ where
     a.request::<_, rtk_broker::blob::BlobChunk>(&get, WAIT)
         .await
         .unwrap();
-    world.clock.advance(DurationMs::from_millis(5001));
+    world.clock.advance(DurationMs::from_millis(6001));
     assert_eq!(
         alice
             .endpoint
@@ -1180,4 +1240,5 @@ where
     }
     close_broker_client(a).await;
     close_broker_client(b).await;
+    close_broker_client(c).await;
 }
