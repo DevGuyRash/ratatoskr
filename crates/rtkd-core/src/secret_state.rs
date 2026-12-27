@@ -367,9 +367,11 @@ fn proposals(state: &Path) -> impl Iterator<Item = Result<Record>> {
 pub(crate) fn unopened(
     state: &Path,
     key: rtk_crypto::X25519Public,
-) -> Result<Vec<(UsePolicy, SecretEnvelope)>> {
-    let mut copies = Vec::new();
-    let mut bytes = 0usize;
+    copies: &mut Vec<(UsePolicy, SecretEnvelope)>,
+    bytes: &mut usize,
+) -> Result<()> {
+    // A missing agent directory is not a directory with no records.
+    std::fs::read_dir(state)?;
     let mut add = |policy: UsePolicy, payload: Option<SecretPayload>| -> Result<()> {
         let Some(envelope) =
             payload.and_then(|p| p.envelopes.into_iter().find(|e| e.custodian_key == key))
@@ -380,12 +382,12 @@ pub(crate) fn unopened(
             return Ok(());
         }
         let copy = (policy, envelope);
-        bytes = bytes.saturating_add(
+        *bytes = bytes.saturating_add(
             rtk_codec::to_vec(&copy)
                 .map_err(crate::custody::domain)?
                 .len(),
         );
-        if bytes > rtk_custodian::protocol::MAX_CALL_BYTES {
+        if *bytes > rtk_custodian::protocol::MAX_CALL_BYTES {
             return Err(Error::refused(
                 Outcome::Overloaded,
                 "too many unopened envelopes for one rotation; use or retire secrets first",
@@ -407,7 +409,7 @@ pub(crate) fn unopened(
             add(record.policy, record.payload)?;
         }
     }
-    Ok(copies)
+    Ok(())
 }
 
 /// The secrets with an exchange nobody has finished, and its request.

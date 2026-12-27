@@ -29,8 +29,25 @@ pub(super) async fn dispatch(
                         "custodian key changed during rotation",
                     ));
                 }
-                let unopened =
-                    crate::secret_state::unopened(&context.state_dir, info.identity.custodian_key)?;
+                let mut directories = context.agents.rotation_directories().await?;
+                directories.push((runtime.principal(), context.state_dir.clone()));
+                let mut unopened = Vec::new();
+                let mut bytes = 0;
+                for (principal, state) in directories {
+                    crate::secret_state::unopened(
+                        &state,
+                        info.identity.custodian_key,
+                        &mut unopened,
+                        &mut bytes,
+                    )
+                    .map_err(|error| Error::Explained {
+                        outcome: error.outcome(),
+                        reason: format!(
+                            "Cannot collect sealed secrets for {principal}: {}",
+                            error.reason().unwrap_or("unreadable agent state")
+                        ),
+                    })?;
+                }
                 custodian.provision(&runtime).await?;
                 info = custodian.rotate(&runtime, unopened).await?;
             } else if !info.identity.earlier.iter().any(|key| hex(key) == replace) {

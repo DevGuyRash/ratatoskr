@@ -504,6 +504,26 @@ impl AgentDirectory {
             .map(|(_, endpoint, state_dir)| (endpoint.clone(), state_dir.clone()))
             .collect()
     }
+    /// Rotation destroys the old key even for agents that failed to open.
+    pub(crate) async fn rotation_directories(
+        &self,
+    ) -> Result<Vec<(rtk_types::PrincipalId, PathBuf)>> {
+        let state = self.0.lock().await;
+        if let Some((_, directory, outcome)) = state.closed.first() {
+            return Err(Error::Explained {
+                outcome: outcome.clone(),
+                reason: format!(
+                    "Cannot rotate custody while agent {} is closed",
+                    directory.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            });
+        }
+        Ok(state
+            .agents
+            .iter()
+            .map(|(&principal, (_, _, path))| (principal, path.clone()))
+            .collect())
+    }
     /// Re-open existing identities and their sealed credentials before accepting API calls.
     /// Directory names are validated IDs; no caller supplies a filesystem path.
     pub async fn open(
