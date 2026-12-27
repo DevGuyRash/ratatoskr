@@ -1372,7 +1372,7 @@ async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
     metadata.policy.contained_uses.clear();
     metadata.policy.bound_uses = vec![
         serde_json::from_value(serde_json::json!({
-            "adapter":"shlink","operation":"probe_begin","charged":false,
+            "adapter":"shlink","operation":"health","charged":false,
             "parameters":{
                 "hosting":{"kind":"enumeration","values":["shared-operator"]},
                 "identity_pin":{"kind":"enumeration","values":["ab".repeat(32)]}
@@ -1383,7 +1383,7 @@ async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
         .unwrap(),
     ];
     let policy = uploaded_policy(&daemon, metadata.clone()).await;
-    let clause = policy.clause("bound:shlink:probe_begin").unwrap();
+    let clause = policy.clause("bound:shlink:health").unwrap();
     assert_eq!(
         clause.destination,
         Destination::Origin {

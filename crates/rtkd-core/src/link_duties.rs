@@ -63,6 +63,7 @@ fn custodian(context: &DispatchContext) -> Result<&CustodianPeer> {
 /// never stops the pass. `context` is the task's own (`DispatchContext::resume_joins`).
 pub(crate) async fn run(context: Arc<DispatchContext>) {
     let uses = BoundUses::default();
+    let mut retries = BTreeMap::new();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -70,7 +71,7 @@ pub(crate) async fn run(context: Arc<DispatchContext>) {
         let Ok(endpoint) = context.endpoint() else {
             continue;
         };
-        if let Err(error) = pass(&context, &endpoint, &uses).await {
+        if let Err(error) = pass(&context, &endpoint, &uses, &mut retries).await {
             tracing::debug!(outcome = %error.outcome(), "link duties deferred");
         }
     }
@@ -80,11 +81,12 @@ async fn pass(
     context: &Arc<DispatchContext>,
     endpoint: &Arc<EndpointRuntime>,
     uses: &BoundUses,
+    retries: &mut BTreeMap<LinkId, (tokio::time::Instant, Duration)>,
 ) -> Result<()> {
     // A fault in one duty never keeps the others.
     let taken = take_deposits(context, endpoint).await;
     let cleared = clear_intakes(context, endpoint).await;
-    let unshortened = unshorten(context, endpoint, uses).await;
+    let unshortened = unshorten(context, endpoint, uses, retries).await;
     taken.and(cleared).and(unshortened)
 }
 
@@ -92,17 +94,25 @@ async fn unshorten(
     context: &Arc<DispatchContext>,
     endpoint: &Arc<EndpointRuntime>,
     uses: &BoundUses,
+    retries: &mut BTreeMap<LinkId, (tokio::time::Instant, Duration)>,
 ) -> Result<()> {
     let client = endpoint.sequencer().await?;
     if let Err(error) = crate::identity::settle_enrollment_links(endpoint).await {
         tracing::debug!(outcome = %error.outcome(), "link enrollments deferred");
     }
-    for link in endpoint
+    let pending = endpoint
         .endpoint()
         .links_to_unshorten()
         .await
-        .map_err(domain)?
-    {
+        .map_err(domain)?;
+    retries.retain(|link, _| pending.contains(link));
+    for link in pending {
+        if retries
+            .get(&link)
+            .is_some_and(|(until, _)| *until > tokio::time::Instant::now())
+        {
+            continue;
+        }
         let spec = endpoint
             .endpoint()
             .link_shortener(link)
@@ -111,7 +121,12 @@ async fn unshorten(
             .ok_or_else(|| Error::refused(Outcome::NotFound, "link shortener"))?;
         let system = shortener(context, endpoint, uses, &spec).for_deletion(endpoint.endpoint());
         if let Err(error) = client.unshorten_link(link, &system).await {
+            let delay = (retries.get(&link).map_or(TICK, |(_, delay)| *delay) * 2)
+                .min(Duration::from_secs(3600));
+            retries.insert(link, (tokio::time::Instant::now() + delay, delay));
             tracing::debug!(outcome = %error.outcome(), "short URL cleanup deferred");
+        } else {
+            retries.remove(&link);
         }
     }
     Ok(())

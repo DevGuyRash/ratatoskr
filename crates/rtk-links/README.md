@@ -72,11 +72,15 @@ Serving expiry, ciphertext acquisition, key exposure and opening are separate ev
 
 ## Shortener integration
 
-Only endpoints construct `EndpointShlink`. The API key is a `SecretHandle`; `ShlinkCustodian::send` is the narrow adapter seam where the custodian checks bound-use policy, injects `X-Api-Key` and sends through `rtk_net::Network` with C1 limits. `probe_isolation` produces the private-field conformance record only after lookup, list, edit, delete and visit probes succeed against a disposable owner URL and a distinct principal’s key. Its mutations require journaled effect permits too. The record binds the origin, owner, key handle and server-reported version; shared operations recheck the version and refuse changes until reprobed. A failing version supports only `Hosting::OwnInstance`; no deployment-wide key/ownership-map fallback exists.
+Only endpoints construct `EndpointShlink`. The API key is a `SecretHandle`; `ShlinkCustodian::send` is the narrow adapter seam where the custodian checks bound-use policy, injects `X-Api-Key` and sends through `rtk_net::Network` with C1 limits. Shared use checks the pinned server against the same release list as the custodian.
 
 `prepare` accepts only a canonical `PublicLinkUrl` matching the creator and declaration, and refuses tickets. Locators cannot fit that type. The custom slug is lowercase base32 of `SHA256(b"ratatoskr.shlink.slug/1" || effect_id)`, so retries use the same slug. Register the effect's argument commitment over `ShortenCommand` with operation `shortener.create` and scope `origin.as_str()`. Deletion uses operation `shortener.delete` and the short URL string as its argument. `EffectCall` requires the existing delivery machine's durable journal acknowledgment before issuing the external call. The SDK records outcomes and owns retries/reconciliation.
 
 Classification is E2 only when exact-slug lookup and retention satisfy the delivery contract, otherwise E3 at-most-once. Reconciliation checks the returned long URL, slug, origin, expiry, maximum visits and absence of redirect rules. Append the fragment only after shortening. The declaration exposes `shortener <origin> sees click metadata.`; the SDK carries it into the disclosure detail and destination line. Shlink's second-precision expiry rounds down; broker serving still enforces the exact millisecond limit.
+
+## Shared Shlink releases
+
+No release is listed yet. For each candidate, pin the published Linux amd64 Shlink image digest and expected health version in `tests/shlink_image.sh`. Run `cargo test -p rtk-links --test shlink_image -- --ignored` on a GitHub Actions runner with Docker. Keep a case per listed release. Only after all five ownership checks and their owner controls pass, add that exact health version to `SHARED_VERSIONS` in `src/shortener.rs` and record the version and digest here. Leave failures personal-only. See [operator duties](../rtk-custodian/README.md#shared-shlink).
 
 ## Verification and remaining assembly
 

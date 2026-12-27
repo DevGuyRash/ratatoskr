@@ -24,18 +24,7 @@ pub struct ShortenerFake {
     state: Arc<Mutex<Inner>>,
 }
 
-/// Exactly one ownership check the fake should fail (Appendix E5).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CrossAuthorAccess {
-    Lookup,
-    Visits,
-    List,
-    Edit,
-    Delete,
-}
-
 struct Inner {
-    cross_author: Option<CrossAuthorAccess>,
     authenticated: u64,
     origin: String,
     version: String,
@@ -73,7 +62,6 @@ impl ShortenerFake {
     /// Any nonempty X-Api-Key represents one author; all five E5 isolation probes apply.
     pub async fn start(ca: &TestCa, now: Timestamp) -> Self {
         let state = Arc::new(Mutex::new(Inner {
-            cross_author: None,
             authenticated: 0,
             origin: String::new(),
             version: "rtk-shlink-fake/1".into(),
@@ -88,13 +76,6 @@ impl ShortenerFake {
 
     pub fn url(&self) -> String {
         self.server.base_url()
-    }
-
-    pub fn allow_cross_author(&self, access: CrossAuthorAccess) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cross_author = Some(access);
     }
 
     /// Count calls carrying the credential without exposing any header to the test.
@@ -249,8 +230,7 @@ async fn serve(
                 .urls
                 .values()
                 .filter(|entry| {
-                    (entry.owner.as_slice() == owner
-                        || state.cross_author == Some(CrossAuthorAccess::List))
+                    entry.owner.as_slice() == owner
                         && search
                             .as_ref()
                             .is_none_or(|search| entry.request.custom_slug.contains(search))
@@ -267,17 +247,10 @@ async fn serve(
     let (slug, visits) = suffix
         .strip_suffix("/visits")
         .map_or((suffix, false), |slug| (slug, true));
-    let allowed = match state.cross_author {
-        Some(CrossAuthorAccess::Lookup) => !visits && method == Method::GET,
-        Some(CrossAuthorAccess::Visits) => visits && method == Method::GET,
-        Some(CrossAuthorAccess::Edit) => !visits && method == Method::PATCH,
-        Some(CrossAuthorAccess::Delete) => !visits && method == Method::DELETE,
-        _ => false,
-    };
     let Some(entry) = state
         .urls
         .get(slug)
-        .filter(|entry| entry.owner.as_slice() == owner || allowed)
+        .filter(|entry| entry.owner.as_slice() == owner)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };

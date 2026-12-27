@@ -11,16 +11,9 @@ use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UsePolicy};
 use rtk_testkit::{TestCa, shortener::ShortenerFake};
 use rtk_types::{AttemptId, EffectClass, MraClass, SecretKind};
 use rtk_types::{DurationMs, LinkId};
-use serde_json::{Value, json};
+use serde_json::Value;
 use zeroize::Zeroizing;
 
-const PROBES: [&str; 5] = [
-    "probe_lookup",
-    "probe_visits",
-    "probe_list",
-    "probe_edit",
-    "probe_delete",
-];
 const SHARED: &str = "shared-operator";
 
 struct Author {
@@ -34,14 +27,12 @@ struct Instance {
     fake: ShortenerFake,
     holder: Custodian,
     owner: Author,
-    other: Author,
     personal: Author,
-    elsewhere: ShortenerFake,
 }
 
 fn effect(name: &str) -> EffectClass {
     match name {
-        "probe_begin" | "probe_edit" | "probe_delete" | "create" => EffectClass::E3,
+        "create" => EffectClass::E3,
         "delete" => EffectClass::E2,
         _ => EffectClass::E1,
     }
@@ -53,14 +44,8 @@ impl Instance {
         let env = Env::new();
         let fake = ShortenerFake::start(&ca, env.now()).await;
         fake.set_version("rtk-shlink-fake-1");
-        let elsewhere = ShortenerFake::start(&ca, env.now()).await;
-        elsewhere.set_version("rtk-shlink-fake-1");
         let mut config = env.config();
-        config.network = Some(network(
-            &ca,
-            &[&fake.url(), &elsewhere.url()],
-            env.clock.clone(),
-        ));
+        config.network = Some(network(&ca, &[&fake.url()], env.clock.clone()));
         config.reviewed_adapters.insert(reviewed("shlink"));
         let holder = Custodian::open(config).await.unwrap();
         let author = |id, names: &[&str], hosting: &str| {
@@ -111,16 +96,6 @@ impl Instance {
                         clause
                             .parameters
                             .insert("short_url".into(), ParameterRule::Text { max_bytes: 2048 });
-                    } else if name.starts_with("probe_") && name != "probe_begin" {
-                        clause
-                            .parameters
-                            .insert("run".into(), ParameterRule::Text { max_bytes: 52 });
-                    }
-                    if name == "health" {
-                        clause.destination = Destination::Origin {
-                            origin: elsewhere.url(),
-                            identity_pin: elsewhere.spki(),
-                        };
                     }
                     clause
                 })
@@ -139,21 +114,9 @@ impl Instance {
                 value: Zeroizing::new(data_encoding::HEXLOWER.encode(&random32())),
             }
         };
-        let owner = author(
-            1,
-            &[
-                "probe_begin",
-                "probe_report",
-                "create",
-                "lookup",
-                "delete",
-                "health",
-            ],
-            SHARED,
-        );
-        let other = author(3, &[&PROBES[..], &["create"]].concat(), SHARED);
+        let owner = author(1, &["create", "lookup", "delete"], SHARED);
         let personal = author(4, &["create"], "principal-own-instance");
-        for who in [&owner, &other, &personal] {
+        for who in [&owner, &personal] {
             import(
                 &holder,
                 &who.creator,
@@ -168,18 +131,8 @@ impl Instance {
             fake,
             holder,
             owner,
-            other,
             personal,
-            elsewhere,
         }
-    }
-
-    async fn call(&self, who: &Author, name: &str, run: Option<&str>) -> UseAnswer {
-        let mut fields = params(&[("hosting", text(SHARED))]);
-        if let Some(run) = run {
-            fields.insert("run".into(), text(run));
-        }
-        self.send(who, name, fields).await
     }
 
     async fn create(&self, who: &Author, hosting: &str) -> UseAnswer {
@@ -232,7 +185,7 @@ impl Instance {
         );
         let answer = self.holder.use_secret(call).await;
         let encoded = rtk_codec::to_vec(&answer).unwrap();
-        for author in [&self.owner, &self.other, &self.personal] {
+        for author in [&self.owner, &self.personal] {
             assert!(
                 !encoded
                     .windows(author.value.len())
@@ -255,154 +208,36 @@ impl Instance {
         );
         answer
     }
-
-    async fn begin(&self) -> String {
-        let output = done(&self.call(&self.owner, "probe_begin", None).await);
-        serde_json::from_slice::<Value>(&output).unwrap()["run"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    }
-
-    async fn qualify(&self, fail: Option<&str>) {
-        let run = self.begin().await;
-        for name in PROBES {
-            let output = done(&self.call(&self.other, name, Some(&run)).await);
-            let isolated = Some(name) != fail;
-            assert_eq!(
-                serde_json::from_slice::<Value>(&output).unwrap(),
-                json!({"isolated":isolated})
-            );
-            if !isolated {
-                break;
-            }
-        }
-        let report = done(&self.call(&self.owner, "probe_report", Some(&run)).await);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&report).unwrap(),
-            json!({
-                "origin":self.fake.url(), "version":"rtk-shlink-fake-1", "checked_at_ms":START.as_millis(),
-                "hosting":if fail.is_none() {SHARED} else {"personal-only"}, "passed":fail.is_none(),
-                "failed_probe":fail.map_or("none", |name| name.strip_prefix("probe_").unwrap())
-            })
-        );
-    }
 }
 
 #[tokio::test]
-async fn only_the_five_separate_rights_on_the_disposable_mapping_can_qualify() {
-    let instance = Instance::new().await;
-    let run = instance.begin().await;
-    refusal(
-        &instance
-            .call(&instance.other, "probe_delete", Some(&run))
-            .await,
-    );
-    refusal(
-        &instance
-            .call(&instance.other, "probe_lookup", Some(&"a".repeat(52)))
-            .await,
-    );
-    refusal(
-        &instance
-            .call(&instance.owner, "probe_lookup", Some(&run))
-            .await,
-    );
-    refusal(
-        &instance
-            .call(&instance.owner, "probe_report", Some(&run))
-            .await,
-    );
-    instance.qualify(None).await;
-}
-
-#[tokio::test]
-async fn shared_creation_needs_the_live_listing_for_this_author_and_instance() {
+async fn shared_uses_check_the_pinned_version_before_sending() {
     let i = Instance::new().await;
     let missing = i.create(&i.owner, SHARED).await;
     assert!(missing.before_call);
-    refusal(&missing);
-    refusal(&i.create(&i.owner, "principal-own-instance").await);
-    done(&i.create(&i.personal, "principal-own-instance").await);
-    i.qualify(None).await;
-    refusal(&i.create(&i.other, SHARED).await);
-    assert_ne!(i.elsewhere.url(), i.fake.url());
-    refusal(&i.call(&i.owner, "health", None).await);
-    let output = done(&i.create(&i.owner, SHARED).await);
-    let answer: Value = serde_json::from_slice(&output).unwrap();
-    assert!(
-        answer["short_url"]
-            .as_str()
-            .unwrap()
-            .starts_with(&format!("{}/", i.fake.url()))
+    assert_eq!(
+        refusal(&missing).to_string(),
+        "secret-use-denied: unlisted shlink version"
     );
-    i.env.clock.advance(DurationMs::from_mins(60));
-    let stale = i.create(&i.owner, SHARED).await;
-    assert!(stale.before_call);
-    refusal(&stale);
+    assert!(
+        missing
+            .ledger
+            .as_ref()
+            .unwrap()
+            .verify(&i.holder.identity().statement_key)
+            .unwrap()
+            .stamp
+            .is_none()
+    );
+    refusal(&i.create(&i.owner, "principal-own-instance").await);
+    assert_eq!(i.fake.authenticated_requests(), 0);
     done(&i.create(&i.personal, "principal-own-instance").await);
-}
-
-#[tokio::test]
-async fn every_cross_author_permission_fails_its_own_probe_and_withdraws_a_prior_pass() {
-    use rtk_testkit::shortener::CrossAuthorAccess;
-    for (access, expected) in [
-        (CrossAuthorAccess::Lookup, "probe_lookup"),
-        (CrossAuthorAccess::Visits, "probe_visits"),
-        (CrossAuthorAccess::List, "probe_list"),
-        (CrossAuthorAccess::Edit, "probe_edit"),
-        (CrossAuthorAccess::Delete, "probe_delete"),
-    ] {
-        let i = Instance::new().await;
-        i.qualify(None).await;
-        i.fake.allow_cross_author(access);
-        i.qualify(Some(expected)).await;
-        let before = i.fake.authenticated_requests();
-        let answer = i.create(&i.owner, SHARED).await;
-        assert!(answer.before_call);
-        refusal(&answer);
-        assert_eq!(i.fake.authenticated_requests(), before);
-        done(&i.create(&i.personal, "principal-own-instance").await);
-    }
-}
-
-#[tokio::test]
-async fn a_changed_version_stops_before_the_key_and_rollback_does_not_requalify() {
-    let i = Instance::new().await;
-    i.qualify(None).await;
-    // Owner creates and checks twice. The five probes run under the second key.
-    // The public version checks carry neither key.
-    assert_eq!(i.fake.authenticated_requests(), 8);
-    i.fake.set_version("rtk-shlink-fake-2");
-    refusal(&i.create(&i.owner, SHARED).await);
-    i.fake.set_version("rtk-shlink-fake-1");
-    refusal(&i.create(&i.owner, SHARED).await);
-    assert_eq!(i.fake.authenticated_requests(), 8);
-    i.qualify(None).await;
-    done(&i.create(&i.owner, SHARED).await);
-    assert_eq!(i.fake.authenticated_requests(), 17);
-}
-
-#[tokio::test]
-async fn a_version_change_during_qualification_cannot_mix_two_versions() {
-    let i = Instance::new().await;
-    let run = i.begin().await;
-    done(&i.call(&i.other, "probe_lookup", Some(&run)).await);
-    i.fake.set_version("rtk-shlink-fake-2");
-    refusal(&i.call(&i.other, "probe_visits", Some(&run)).await);
-    let report = done(&i.call(&i.owner, "probe_report", Some(&run)).await);
-    let result: Value = serde_json::from_slice(&report).unwrap();
-    assert_eq!(result["passed"], false);
-    assert_eq!(result["version"], "rtk-shlink-fake-1");
-    assert_eq!(result["failed_probe"], "version");
-    refusal(&i.create(&i.owner, SHARED).await);
-    assert_eq!(i.fake.authenticated_requests(), 3);
-}
-
-#[tokio::test]
-async fn shared_lookup_and_deletion_recheck_the_version_too() {
-    let i = Instance::new().await;
-    i.qualify(None).await;
+    let Some(version) = rtk_links::shortener::SHARED_VERSIONS.first() else {
+        return;
+    };
+    i.fake.set_version(version);
+    let (a, b) = tokio::join!(i.create(&i.owner, SHARED), i.create(&i.owner, SHARED));
+    assert_ne!(done(&a), done(&b));
     let mut lookup = i.mapping(SHARED);
     let created = done(&i.send(&i.owner, "create", lookup.clone()).await);
     let value: Value = serde_json::from_slice(&created).unwrap();
@@ -413,10 +248,11 @@ async fn shared_lookup_and_deletion_recheck_the_version_too() {
     for (operation, fields) in [("lookup", &lookup), ("delete", &delete)] {
         let before = i.fake.authenticated_requests();
         i.fake.set_version("rtk-shlink-fake-2");
-        refusal(&i.send(&i.owner, operation, fields.clone()).await);
+        let denied = i.send(&i.owner, operation, fields.clone()).await;
+        assert!(denied.before_call);
+        refusal(&denied);
         assert_eq!(i.fake.authenticated_requests(), before);
-        i.fake.set_version("rtk-shlink-fake-1");
-        i.qualify(None).await;
+        i.fake.set_version(version);
         let output = done(&i.send(&i.owner, operation, fields.clone()).await);
         let result: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(

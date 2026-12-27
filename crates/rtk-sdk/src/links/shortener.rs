@@ -206,12 +206,9 @@ impl<S: ExternalSystem> ExternalSystem for Bound<'_, S> {
             match self.lookup(permit).await {
                 LookupAnswer::Found(response) => return CallResult::Done(response),
                 LookupAnswer::NotFound => return self.inner.call(permit, op, args).await,
-                _ => {
-                    return CallResult::Ambiguous(ExternalResponse {
-                        status: None,
-                        body: Vec::new(),
-                    });
-                }
+                // No DELETE was attempted. Recovery of an earlier ambiguous
+                // DELETE still uses lookup() directly and remains unresolved.
+                _ => return CallResult::NotSent,
             }
         }
         match self.inner.call(permit, op, args).await {
@@ -547,7 +544,24 @@ impl BrokerClient {
             .await?
         {
             EffectOutcome::Done { .. } => {}
-            EffectOutcome::FailedDefinite { response, .. } => return Err(refusal(&response).into()),
+            EffectOutcome::FailedDefinite { response, .. } => {
+                // A terminal refusal is replayed forever under this request.
+                // Retire only that attempt, never another worker's replacement.
+                self.endpoint
+                    .run_changed(move |ctx| {
+                        let mut state: State = ctx
+                            .tx
+                            .get(STATE, link.as_bytes())?
+                            .ok_or(Outcome::NotFound)?;
+                        if state.delete.is_some_and(|(id, _)| id == request) {
+                            state.delete = None;
+                            ctx.tx.put(STATE, link.as_bytes(), &state)?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                return Err(refusal(&response).into());
+            }
             _ => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
         }
         self.endpoint

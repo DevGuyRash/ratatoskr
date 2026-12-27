@@ -1,4 +1,3 @@
-# Appendix E5. A probe right only addresses a holder-created disposable alias.
 id = "shlink"
 domain = "shlink"
 kind = "protocol"
@@ -6,7 +5,7 @@ feature = "adapter-http"
 review = "unreviewed"
 queue = 0
 placement = { kind = "header", name = "x-api-key", prefix = "" }
-reflection = "Only a checked short-to-long mapping, a deletion verdict, a bounded public server version and isolation verdicts are projected. API keys, raw error bodies, visit data, listing, editing and redirect rules are never returned."
+reflection = "Only a checked short-to-long mapping, a deletion verdict and a bounded public server version are projected. API keys, raw error bodies, visit data, listing, editing and redirect rules are never returned."
 leaks = "The public link mapping, outcome and timing; the shortener operator sees click metadata and can redirect browsers."
 max_response_bytes = 65536
 
@@ -59,86 +58,3 @@ class = "MRA-3"
 safe_idempotent = true
 params = [{ name = "hosting", type = "enum", values = ["principal-own-instance", "shared-operator"], fixed = true }]
 projection = [{ name = "version", type = "text", max = 128, rule = "compared", near_uniform_bits = 0 }]
-
-[[operations]]
-name = "probe_begin"
-effect = "E3"
-class = "MRA-3"
-safe_idempotent = false
-params = [
-    { name = "hosting", type = "enum", values = ["shared-operator"], fixed = true },
-]
-projection = [{ name = "run", type = "text", max = 52, rule = "compared", near_uniform_bits = 0 }]
-
-[[operations]]
-name = "probe_lookup"
-effect = "E1"
-class = "MRA-3"
-safe_idempotent = true
-params = [
-    { name = "hosting", type = "enum", values = ["shared-operator"], fixed = true },
-    { name = "run", type = "text", max = 52, charset = "id" },
-]
-projection = [{ name = "isolated", type = "boolean", rule = "compared" }]
-
-[[operations]]
-name = "probe_visits"
-effect = "E1"
-class = "MRA-3"
-safe_idempotent = true
-params = [
-    { name = "hosting", type = "enum", values = ["shared-operator"], fixed = true },
-    { name = "run", type = "text", max = 52, charset = "id" },
-]
-projection = [{ name = "isolated", type = "boolean", rule = "compared" }]
-
-[[operations]]
-name = "probe_list"
-effect = "E1"
-class = "MRA-3"
-safe_idempotent = true
-params = [
-    { name = "hosting", type = "enum", values = ["shared-operator"], fixed = true },
-    { name = "run", type = "text", max = 52, charset = "id" },
-]
-projection = [{ name = "isolated", type = "boolean", rule = "compared" }]
-
-[[operations]]
-name = "probe_edit"
-effect = "E3"
-class = "MRA-3"
-safe_idempotent = false
-params = [
-    { name = "hosting", type = "enum", values = ["shared-operator"], fixed = true },
-    { name = "run", type = "text", max = 52, charset = "id" },
-]
-projection = [{ name = "isolated", type = "boolean", rule = "compared" }]
-
-[[operations]]
-name = "probe_delete"
-effect = "E3"
-class = "MRA-3"
-safe_idempotent = false
-params = [
-    { name = "hosting", type = "enum", values = ["shared-operator"], fixed = true },
-    { name = "run", type = "text", max = 52, charset = "id" },
-]
-projection = [{ name = "isolated", type = "boolean", rule = "compared" }]
-
-[[operations]]
-name = "probe_report"
-effect = "E1"
-class = "MRA-3"
-safe_idempotent = true
-params = [
-    { name = "hosting", type = "enum", values = ["shared-operator"], fixed = true },
-    { name = "run", type = "text", max = 52, charset = "id" },
-]
-projection = [
-    { name = "origin", type = "text", max = 512, rule = "compared", near_uniform_bits = 0 },
-    { name = "version", type = "text", max = 128, rule = "compared", near_uniform_bits = 0 },
-    { name = "checked_at_ms", type = "integer", min = 0, max = 253402300799999, rule = "compared" },
-    { name = "hosting", type = "enum", values = ["shared-operator", "personal-only"], rule = "compared" },
-    { name = "passed", type = "boolean", rule = "compared" },
-    { name = "failed_probe", type = "enum", values = ["none", "lookup", "visits", "list", "edit", "delete", "verify", "version"], rule = "compared" },
-]

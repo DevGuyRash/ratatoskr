@@ -662,19 +662,39 @@ impl Custodian {
             prepared.plaintext = plain;
             prepared.opened = Some(value);
         }
-        #[cfg(feature = "adapter-http")]
-        if let Some(Plan::Shlink(shared)) = &prepared.plan
-            && !self
-                .shlink_listed(shared, &prepared.clause.destination, policy)
-                .await
-        {
-            prepared.plan = None;
-            prepared.plan_error = Some(outside());
-        }
         if prepared.plan.as_ref().is_some_and(Plan::uses_network)
             && let Destination::Origin { origin, .. } = &prepared.clause.destination
         {
             prepared.network_allowed = self.destination_allowed(origin).await;
+        }
+        #[cfg(feature = "adapter-http")]
+        if prepared.plan.is_some()
+            && prepared.network_allowed
+            && manifest.id == "shlink"
+            && matches!(prepared.params.get("hosting"), Some(rtk_secrets::policy::Parameter::Text(mode)) if mode=="shared-operator")
+            && let Destination::Origin {
+                origin,
+                identity_pin,
+            } = &prepared.clause.destination
+        {
+            let listed = match (
+                self.network(Some(*identity_pin)),
+                rtk_net::Origin::parse(origin),
+            ) {
+                (Some(network), Ok(origin)) => {
+                    rtk_links::shortener::listed(&network, &origin).await
+                }
+                _ => false,
+            };
+            if !listed {
+                prepared.plan = None;
+                prepared.plan_error = Some(Error::new(
+                    Outcome::SecretUseDenied {
+                        reason: Some(rtk_types::SecretUseDeniedReason::UnlistedShlink),
+                    },
+                    "Shlink version unavailable or unlisted for shared use",
+                ));
+            }
         }
         prepared.adapter = Some(bound);
         Ok(prepared)
@@ -1652,17 +1672,6 @@ impl Custodian {
                     return self
                         .execute_aws(aws.clone(), &prepared.clause.destination, value, received)
                         .await;
-                }
-                #[cfg(feature = "adapter-http")]
-                Plan::Shlink(shared) => {
-                    return Box::pin(self.execute_shlink(
-                        shared,
-                        &input,
-                        &record.bundle.policy,
-                        value,
-                        received,
-                    ))
-                    .await;
                 }
                 Plan::Http(http) => {
                     let (status, body) = self
