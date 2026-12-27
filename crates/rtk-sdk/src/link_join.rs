@@ -637,17 +637,18 @@ pub(crate) fn withdraw_invitations(
     Ok(found)
 }
 
-/// Expiry or a new invitation may already have cleared the permission. The caller
-/// applies this control at its sequenced time, including after a restart.
+/// Expiry or a new invitation may already have cleared the permission. Judge a
+/// withdrawal or removal at its sequenced time, including after a restart.
 pub(crate) fn withdraw_earlier(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     person: PrincipalId,
+    at: Timestamp,
 ) -> Result<()> {
     for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
         if held.redemption.statement.principal != person
             || rtk_links::ticket::target_space(&held.declaration) != space
-            || held.invited_until.is_none_or(|until| ctx.now >= until)
+            || held.invited_until.is_none_or(|until| at >= until)
         {
             continue;
         }

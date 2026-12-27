@@ -473,7 +473,7 @@ pub(crate) fn apply_ended(
     {
         crate::contact::note_ended(ctx, space, person, author.principal)?;
         withdraw_all(ctx, &of_person(space, person))?;
-        crate::link_join::withdraw_earlier(ctx, space, person)?;
+        crate::link_join::withdraw_earlier(ctx, space, person, ctx.now)?;
     }
     Ok(())
 }
@@ -497,6 +497,7 @@ pub(crate) fn follow_roster(
     own: Option<OutboxId>,
     roster: &[DeviceCertificate],
     removes: &[DeviceCertificate],
+    at: Timestamp,
 ) -> Result<()> {
     let gone: BTreeSet<_> = removes
         .iter()
@@ -515,12 +516,14 @@ pub(crate) fn follow_roster(
             .tx
             .scan::<Permission>(PERMISSION, &of_person(space, person))?;
         crate::join_flow::end_requests(ctx, space, Some(person))?;
+        // As with admissions-ended, the invitation may already have lapsed here.
+        crate::link_join::withdraw_earlier(ctx, space, person, at)?;
         for (key, held) in held {
             let ordered = match held.ordered() {
                 Some(Ordered::Commit(commit)) if own == Some(commit) => None,
                 Some(Ordered::Leave) if left => remaining.then_some(Ordered::Leave),
                 _ => {
-                    withdraw(ctx, &key, held)?;
+                    ctx.tx.delete(PERMISSION, &key)?;
                     continue;
                 }
             };
