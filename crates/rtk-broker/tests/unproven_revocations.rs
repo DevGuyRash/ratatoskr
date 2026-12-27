@@ -550,6 +550,40 @@ async fn a_revocation_at_the_node_without_the_lease_takes_effect() {
     other.stop().await;
 }
 
+/// The node with the lease stops before it has looked at the proven revocation that the other one put
+/// into the list. The other applies it, without hearing of it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proven_revocation_outlasts_the_node_with_the_lease() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let (first, other, primary, _) = nodes(&env, &partner, &second).await;
+    let known = partner.org.identity().credential;
+    let [device, person] = partner.device_and_person(&known, &known);
+    let mut to_first = partner.replay(&first, &[]).await;
+    to_first.send(&device.message).await;
+    wait_revoked(&first, &device).await;
+    assert!(has_lease(&env, &partner.site, person.principal).await);
+
+    let mut fake = partner.replay_to(&second, &other, &[]).await;
+    let before = primary.apply_calls(Scope::Deployment);
+    fake.send(&person.message).await;
+    tokio::time::timeout(WAIT, async {
+        while primary.apply_calls(Scope::Deployment) == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it goes into the list");
+    drop(to_first);
+    first.stop().await;
+    wait_in_force(&other, person.principal).await;
+    assert!(other.running.peered(fake.id), "on the link it came over");
+    drop(fake);
+    other.stop().await;
+}
+
 /// The node with the lease has no peers at all: it trusts the partner's organization, and took what
 /// that says of the person. A proven revocation that comes to the other node is in force there too,
 /// while both run.
