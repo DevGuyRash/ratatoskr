@@ -9,7 +9,10 @@ use std::sync::Arc;
 
 use common::*;
 use rtk_broker::{config::Limits, wire::AuthorityAck};
-use rtk_env::failpoints::{self, Action};
+use rtk_env::{
+    Clock as _,
+    failpoints::{self, Action},
+};
 use rtk_proto::{Frame, SendAccepted, SessionClose, Signed};
 use rtk_types::{DurationMs, Generation, Outcome, RetentionClass, SpaceId};
 
