@@ -408,6 +408,17 @@ async fn beside(env: &Env) -> (Partner, Site) {
     (partner, second)
 }
 
+/// Start both nodes of [`beside`], which share their leases as well.
+async fn nodes(env: &Env, partner: &Partner, second: &Site) -> (TestBroker, TestBroker) {
+    let options = Start {
+        node: true,
+        ..partner.options(env, partner.org.anchor.clone())
+    };
+    let peers = vec![partner.pin.clone()];
+    let first = partner.site.start(env, peers.clone(), options.clone());
+    (first.await, second.start(env, peers, options).await)
+}
+
 /// One node keeps a revocation and holds the lease of the person. The other takes the key in, and
 /// may not apply it. The first does, with the link it has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -416,16 +427,7 @@ async fn a_key_taken_by_another_node_proves_what_this_one_keeps() {
         return;
     };
     let (partner, second) = beside(&env).await;
-    let options = Start {
-        node: true,
-        ..partner.options(&env, partner.org.anchor.clone())
-    };
-    let peers = vec![partner.pin.clone()];
-    let first = partner
-        .site
-        .start(&env, peers.clone(), options.clone())
-        .await;
-    let other = second.start(&env, peers, options).await;
+    let (first, other) = nodes(&env, &partner, &second).await;
 
     // The device's revocation is in force, which gives the first node the lease.
     let entries = partner.unproven();
@@ -506,14 +508,8 @@ async fn two_nodes_do_not_both_fill_the_last_place() {
         return;
     };
     let (partner, second) = beside(&env).await;
-    let anchor = &partner.org.anchor;
-    let first = partner.start(&env, anchor.clone()).await;
-    let options = partner.options(&env, anchor.clone());
-    let peers = vec![partner.pin.clone()];
-    let nodes = [
-        (&partner.site, first),
-        (&second, second.start(&env, peers, options).await),
-    ];
+    let (first, other) = nodes(&env, &partner, &second).await;
+    let nodes = [(&partner.site, first), (&second, other)];
     let entries: Vec<_> = (1..KEPT).flat_map(|_| partner.unproven()).collect();
     drop(partner.replay(&nodes[0].1, &entries).await);
 
