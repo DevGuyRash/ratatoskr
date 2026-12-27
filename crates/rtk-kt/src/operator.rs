@@ -94,6 +94,9 @@ pub struct StorageDeclaration<'a> {
 }
 
 impl<'a> StorageDeclaration<'a> {
+    /// Default of older server configurations when no method was supplied.
+    pub const UNDECLARED: &'static str = "not declared by the operator";
+
     pub const MAX_DAYS: u64 = 36_525;
 
     pub fn new(layer: Option<EncryptionLayer>, method: &'a str, retention_ms: Option<u64>) -> Self {
@@ -105,6 +108,13 @@ impl<'a> StorageDeclaration<'a> {
     }
 
     pub fn qualified(&self) -> bool {
+        // Older examples included the layer in the text. Reject the program's
+        // own defaults and examples without interpreting an operator's prose.
+        let method = self
+            .method
+            .rsplit_once(':')
+            .map_or(self.method, |(_, name)| name)
+            .trim();
         matches!(
             self.layer,
             Some(EncryptionLayer::Volume | EncryptionLayer::StorageLayer)
@@ -113,15 +123,15 @@ impl<'a> StorageDeclaration<'a> {
             .is_some_and(|ms| ms <= Self::MAX_DAYS * 86_400_000)
             && self.method.len() <= 512
             && !self.method.chars().any(char::is_control)
-            && !self.method.trim().is_empty()
-            && !self
-                .method
-                .trim()
-                .rsplit(':')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .eq_ignore_ascii_case("METHOD")
+            && !method.is_empty()
+            && ![
+                Self::UNDECLARED,
+                "operating system storage",
+                "METHOD",
+                "<METHOD>",
+            ]
+            .iter()
+            .any(|default| method.eq_ignore_ascii_case(default))
     }
 }
 

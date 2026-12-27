@@ -34,7 +34,7 @@ pub use resume::{Resumed, resume};
 const TRUST: &str = "trust.rce";
 const CONNECTION: &str = "connection.toml";
 /// What a new server says about a practice its operator has not declared yet.
-const UNDECLARED: &str = "not declared by the operator";
+const UNDECLARED: &str = rtk_kt::StorageDeclaration::UNDECLARED;
 /// How long a certificate of the server's own authority is valid: within what public ones may be.
 const CERTIFICATE_DAYS: i64 = 397;
 const AUTHORITY_DAYS: i64 = 3650;
