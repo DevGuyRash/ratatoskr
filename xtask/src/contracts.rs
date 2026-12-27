@@ -50,7 +50,15 @@ fn collect<'a>(
                     collect(doc, target, refs)?;
                 }
             }
-            for child in map.values() {
+            for (key, child) in map {
+                // Reply::Reported uses the declared families below. Every other
+                // Outcome reference (including one in result) is ordinary data.
+                if key == "outcome"
+                    && value["status"]["const"] == "reported"
+                    && child["$ref"] == "#/components/schemas/Outcome"
+                {
+                    continue;
+                }
                 collect(doc, child, refs)?;
             }
         }
@@ -68,7 +76,30 @@ struct Contract<'a> {
     revision: u64,
     request: BTreeMap<&'a str, &'a Value>,
     response: BTreeMap<&'a str, &'a Value>,
-    outcomes: &'a Value,
+    outcomes: (&'a [Value], Value),
+}
+
+// rtk-api::outcomes::schema emits exact strings and anchored patterns.
+// Both start with the family name followed by an optional colon and detail.
+fn declared_outcomes<'a>(doc: &Value, families: &'a [Value]) -> (&'a [Value], Value) {
+    let declared = |text: &str| {
+        let name = text
+            .trim_start_matches('^')
+            .split(':')
+            .next()
+            .unwrap_or_default();
+        families.iter().any(|family| family == name)
+    };
+    let mut details = doc["components"]["schemas"]["Outcome"].clone();
+    if let Some(variants) = details.get_mut("anyOf").and_then(Value::as_array_mut) {
+        variants.retain_mut(|variant| {
+            if let Some(values) = variant.get_mut("enum").and_then(Value::as_array_mut) {
+                values.retain(|v| v.as_str().is_none_or(declared));
+            }
+            variant["pattern"].as_str().is_none_or(declared)
+        });
+    }
+    (families, details)
 }
 
 fn operations(doc: &Value) -> Result<BTreeMap<&str, Contract<'_>>, String> {
@@ -95,9 +126,12 @@ fn operations(doc: &Value) -> Result<BTreeMap<&str, Contract<'_>>, String> {
             revision,
             request: schema("/requestBody/content")?,
             response: schema("/responses/200/content")?,
-            outcomes: post
-                .get("x-rtk-outcome-families")
-                .ok_or_else(|| format!("{id}: missing outcomes"))?,
+            outcomes: declared_outcomes(
+                doc,
+                post["x-rtk-outcome-families"]
+                    .as_array()
+                    .ok_or_else(|| format!("{id}: missing outcomes"))?,
+            ),
         };
         if ops.insert(id, contract).is_some() {
             return Err(format!("{id}: duplicate operation"));

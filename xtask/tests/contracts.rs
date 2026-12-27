@@ -111,3 +111,34 @@ fn missing_commit_fails_closed() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("no-such-revision"));
 }
+
+#[test]
+fn failure_details_are_scoped_but_outcomes_as_data_are_not() {
+    let mut old: Value = serde_json::from_slice(
+        &std::fs::read(xtask::workspace::root().join("crates/rtk-api/tests/golden/openapi.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let paths = old["paths"].as_object_mut().unwrap();
+    paths.retain(|_, path| {
+        matches!(
+            path["post"]["operationId"].as_str(),
+            Some("budget.apply" | "ack" | "handling.report" | "result")
+        )
+    });
+    // Isolate the request and result paths from the failure declarations.
+    for id in ["handling.report", "result"] {
+        paths.get_mut(&format!("/v1/operations/{id}")).unwrap()["post"]["x-rtk-outcome-families"] =
+            json!([]);
+    }
+    let mut now = old.clone();
+    now["components"]["schemas"]["Outcome"]["anyOf"][0]["enum"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("secret-use-denied: new-detail"));
+    let changes = compare(old, now).unwrap();
+    assert_eq!(changes.len(), 3, "{changes:?}");
+    assert!(changes[0].starts_with("budget.apply: outcomes changed"));
+    assert!(changes[1].starts_with("handling.report: request changed"));
+    assert!(changes[2].starts_with("result: request, response changed"));
+}
