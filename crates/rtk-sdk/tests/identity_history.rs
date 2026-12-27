@@ -632,6 +632,15 @@ impl Met {
         self.submit(device.announcement(&certificate, code)).await;
     }
 
+    async fn reopen_reader(&mut self, index: usize) {
+        let (mut member, client) = self.others.remove(index);
+        client.close().await;
+        member.reopen(&self.pki).await;
+        let client = BrokerClient::start(member.endpoint.clone(), self.broker.connector());
+        client.connected(WAIT).await.unwrap();
+        self.others.insert(index, (member, client));
+    }
+
     /// What the other of that number knows of Alice after reading her journal.
     async fn read_by(&self, other: usize) -> PrincipalFacts {
         let (member, client) = &self.others[other];
@@ -4153,7 +4162,7 @@ fn counting(facts: &PrincipalFacts) -> (BTreeSet<DeviceId>, Option<VerifyingKey>
 
 impl Journal {
     /// Three people who know Alice's first devices and her code read `entries`. One hears of them in a
-    /// space, the last one first, and then reads them all. One reads them one after the other. One was
+    /// space, the last one first, and then reads them all. One reads them one by one and restarts before the last page. One was
     /// never told of anything and reads them at once. The first two were shown `card` with her as well.
     /// Returns what all of them hold in the end.
     async fn agreed(
@@ -4176,14 +4185,31 @@ impl Journal {
         for read in 2..=entries.len() {
             self.met.broker.keep_journal(entries[..read].to_vec());
             self.met.read_by(first + 1).await;
+            if read + 1 == entries.len() {
+                self.met.reopen_reader(first + 1).await;
+            }
         }
-        let mut held = Vec::new();
-        for reader in first..first + 3 {
-            held.push(counting(&self.met.read_by(reader).await));
+        let once = self.met.read_by(first + 2).await;
+        let journaled = devices(&once);
+        for reader in [first, first + 1] {
+            let mut held = self.met.read_by(reader).await;
+            assert_eq!(counting(&held), counting(&once));
+            // A card can also name a removed device whose certificate has
+            // not reached the journal. Only card readers can attach that removal.
+            for entry in card {
+                let id = entry.certificate.statement.device;
+                if !journaled.contains(&id) {
+                    assert!(gone(&held).contains(&id));
+                    held.chain.retain(|e| e.certificate.statement.device != id);
+                    held.removals.retain(|r| r.removal.statement.device != id);
+                }
+            }
+            assert_eq!(held.chain, once.chain);
+            assert_eq!(held.rotations, once.rotations);
+            assert_eq!(held.removals, once.removals);
+            assert_eq!(held.recovery_changes, once.recovery_changes);
         }
-        assert_eq!(held[0], held[2], "heard backwards, and read at once");
-        assert_eq!(held[1], held[2], "read one by one, and at once");
-        held.pop().unwrap()
+        counting(&once)
     }
 
     /// The same for `changes` behind the phone and the tablet.
@@ -4552,6 +4578,7 @@ async fn order_review_a_second_objection_cannot_move_the_first_one() {
         );
     }
 }
+
 /// §4.6. Announcements whose device never arrives have no work to do
 /// each time somebody objects or another device changes its key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4592,4 +4619,59 @@ async fn order_review_absent_devices_wait_for_their_own_certificate() {
     assert_eq!(facts.rotations.len(), 100);
     let steps = j.steps_per_entry();
     assert!(steps < 16.0, "{steps} visits per record");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn order_review_waits_for_device_then_key_across_reopens() {
+    let mut j = Journal::new(31_110, |_| vec![]).await;
+    let desk = Device::new(111);
+    let child = Device::new(112);
+    let next = device_key(151);
+    let changes = vec![
+        admitted(j.linked(&child, (desk.id, &next), 30)),
+        admitted(j.linked(&desk, (j.met.alice.device, &j.key), 10)),
+        j.rekeyed(desk.id, &desk.key, 151, 20),
+    ];
+    let entries = j.entries(changes);
+    for end in [3, 4] {
+        j.met.broker.keep_journal(entries[..end].to_vec());
+        let prefix = j.met.read_by(0).await;
+        assert!(!devices(&prefix).contains(&child.id));
+        assert_eq!(devices(&prefix).contains(&desk.id), end == 4);
+        j.met.reopen_reader(0).await;
+    }
+    j.met.broker.keep_journal(entries.clone());
+    let held = j.met.read_by(0).await;
+    let mut expected = BTreeSet::from(j.own());
+    expected.extend([desk.id, child.id]);
+    assert_eq!(counting(&held), (expected.clone(), None));
+    assert_eq!(held.chain.len(), 5);
+    assert_eq!(held.rotations.len(), 1);
+    assert_eq!(held.rotations[0].rotation.new_key, next.verifying_key());
+    assert_eq!(j.agreed(&entries, &[]).await, (expected, None));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn order_review_legacy_change_does_not_wait_for_an_unnamed_code() {
+    let mut j = Journal::new(31_170, |_| vec![]).await;
+    let a = other_code(31_171);
+    let rotation = RecoveryKeyRotation {
+        principal: j.met.alice.principal,
+        old_key: None,
+        new_key: other_code(31_172).verifying_key(),
+        rotated_at: j.at(20),
+    };
+    let legacy = DeviceSetChange::RecoveryRotated {
+        device_signature: j
+            .key
+            .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap(),
+        signer: j.key.verifying_key(),
+        rotation: signed(rotation, &a),
+    };
+    let first = j.recoded(&j.code, 31_171, &j.key, 10);
+    let early = j.agreed_on(vec![legacy.clone(), first.clone()]).await;
+    assert_eq!(early.1, Some(a.verifying_key()));
+    let current = j.agreed_on(vec![first, legacy]).await;
+    assert_eq!(current.1, Some(other_code(31_172).verifying_key()));
 }

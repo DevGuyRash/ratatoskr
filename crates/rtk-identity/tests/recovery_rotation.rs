@@ -283,3 +283,26 @@ fn recovery_code_admits_a_device_then_rotates_with_its_cosignature() {
     );
     assert_eq!(set, before);
 }
+
+#[test]
+fn order_review_predecessor_free_rotation_retains_its_wire_bytes() {
+    #[derive(serde::Serialize)]
+    struct Original {
+        principal: PrincipalId,
+        new_key: VerifyingKey,
+        rotated_at: Timestamp,
+    }
+    let mut rng = SeededRng::from_u64(31_120);
+    let original = Original {
+        principal: PrincipalId::from_bytes([42; 16]),
+        new_key: RecoveryCode::generate(&mut rng).verifying_key(),
+        rotated_at: Timestamp::from_millis(110),
+    };
+    let bytes = rtk_codec::to_vec(&original).unwrap();
+    let read: RecoveryKeyRotation = rtk_codec::from_slice(&bytes).unwrap();
+    assert_eq!(read.old_key, None);
+    assert_eq!(read.new_key, original.new_key);
+    assert_eq!(read.principal, original.principal);
+    assert_eq!(read.rotated_at, original.rotated_at);
+    assert_eq!(rtk_codec::to_vec(&read).unwrap(), bytes);
+}
