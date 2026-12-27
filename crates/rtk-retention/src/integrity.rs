@@ -421,10 +421,10 @@ fn verify_authorization(
                         && m.annotation.statement.delivered_at <= closed_at,
                     "transition belongs to another request or future",
                 )?;
-                // The driver's independently derived timeline binds the final decline.
-                // A standalone decline never opens a deletion path.
+                // Only the independently derived timeline can establish that the
+                // holder declined last or the queued cancellation found no holder.
                 operational |= match m.header.statement.claimed_state_change {
-                    Some(StateChange::Decline) => {
+                    Some(StateChange::Decline | StateChange::CancelDescendants) => {
                         transitions.first() == Some(digest)
                             && m.annotation.statement.delivered_at == close.operational_closed_at
                     }

@@ -195,9 +195,9 @@ pub enum StateChange {
     Decline,
     /// Operationally close: completed.
     Complete,
-    /// Requester cancellation while the root still awaits its holder's stop (§14.4).
+    /// Requester saw a holder when queuing cancellation. The sequenced lease decides (§14.4).
     CancelDescendants,
-    /// Operationally close: cancelled.
+    /// Holder stopped, or requester saw no holder when queuing cancellation (§14.4).
     Cancel,
     /// Operationally close: dead-lettered.
     DeadLetter,

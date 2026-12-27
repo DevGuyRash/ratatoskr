@@ -752,6 +752,7 @@ struct AcceptanceFence<T> {
 
 #[derive(Default)]
 struct ClaimChange {
+    closed: bool,
     exhaustion: Option<(DeviceId, rtk_proto::Denial)>,
     closed_external: Option<RequestId>,
 }
@@ -762,6 +763,8 @@ struct ClaimRecord {
     last_generation: Generation,
     claim: Option<Claim>,
     declined: BTreeSet<DeviceId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopping: bool,
     closed_at: Option<Timestamp>,
 }
 
@@ -2738,6 +2741,7 @@ where
                 .await?;
         }
         let ClaimChange {
+            closed,
             exhaustion,
             closed_external,
         } = if let Some(change) = header.claimed_state_change
@@ -2752,14 +2756,7 @@ where
             ClaimChange::default()
         };
         if self
-            .track_request(
-                &mut txn,
-                &caller,
-                &header,
-                digest,
-                now,
-                exhaustion.is_some(),
-            )
+            .track_request(&mut txn, &caller, &header, digest, now, closed)
             .await?
         {
             retention_next = Some(now);
@@ -3441,7 +3438,7 @@ where
         header: &rtk_proto::PublicHeader,
         digest: HeaderDigest,
         now: Timestamp,
-        exhausted: bool,
+        closed: bool,
     ) -> BrokerResult<bool> {
         let request = header.subject_request();
         let (timeline_key, dependents_key) = (
@@ -3462,6 +3459,7 @@ where
         // The sealed handoff can prune an edge at any epoch change. Only a root
         // submitted since the last cut guarantees the entire path is still shared.
         if own
+            && header.claim_generation == Generation(0)
             && record.submitted_epoch == Some(self.state.epoch)
             && matches!(
                 header.claimed_state_change,
@@ -3529,12 +3527,17 @@ where
                 )
                 .await?;
             }
-            verified
+            match verified {
+                Some(StateChange::Cancel | StateChange::CancelDescendants) => {
+                    closed.then_some(StateChange::Cancel)
+                }
+                other => other,
+            }
         } else {
             None
         };
         let change = change.filter(|change| match change {
-            StateChange::Decline => exhausted,
+            StateChange::Decline => closed,
             StateChange::Complete
             | StateChange::Cancel
             | StateChange::DeadLetter
@@ -3620,12 +3623,22 @@ where
                 Some(bytes) => decode(&bytes)?,
                 None => ClaimRecord::default(),
             };
-        if record.closed_at.is_some() && change.lease().is_some() {
+        if (record.closed_at.is_some() || record.stopping) && change.lease().is_some() {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
+        // A requester sees neither subsequent leases nor the broker's private
+        // revocation feed. Use the same signed lease as every reader.
+        let requester_cancel = header.claim_generation == Generation(0)
+            && matches!(change, StateChange::Cancel | StateChange::CancelDescendants);
+        let transition = rtk_retention::request::at_fence(
+            change,
+            header.claim_generation,
+            record.closed_at.is_some() || record.claim.is_some_and(|claim| claim.valid_at(now)),
+            record.stopping,
+        );
         // A claim held by a device that was revoked or left the space is fenced (§4.7): the
         // next claimant takes the request at the next generation without waiting for the lease.
-        if let Some(claim) = record.claim {
+        if !requester_cancel && let Some(claim) = record.claim {
             let holder = self.roster.members.get(&claim.holder).map(|e| e.principal);
             let lapsed = match holder {
                 None => true,
@@ -3727,6 +3740,7 @@ where
             }
             StateChange::Decline => {
                 coordinator.decline(caller.device, header.claim_generation, now)?;
+                closed = transition == StateChange::Cancel;
             }
             StateChange::Complete => {
                 coordinator.release(caller.device, header.claim_generation, now)?;
@@ -3743,16 +3757,24 @@ where
                     _ => Err(BrokerError::refused(Outcome::Fenced)),
                 };
             }
-            StateChange::Cancel => {
-                let holder = matches!(coordinator.state(), ClaimState::Held(claim)
-                    if claim.accepts(caller.device, header.claim_generation, now));
-                if !holder && request_record.principal != caller.principal {
+            StateChange::Cancel | StateChange::CancelDescendants => {
+                if requester_cancel {
+                    if request_record.principal != caller.principal {
+                        return Err(BrokerError::refused(Outcome::Fenced));
+                    }
+                    if record.closed_at.is_some() {
+                        return Ok(ClaimChange::default());
+                    }
+                } else if change != StateChange::Cancel
+                    || !matches!(coordinator.state(), ClaimState::Held(claim)
+                    if claim.accepts(caller.device, header.claim_generation, now))
+                {
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
-                closed = true;
+                closed = transition == StateChange::Cancel;
+                record.stopping = !closed;
             }
             StateChange::FollowBurn { .. }
-            | StateChange::CancelDescendants
             | StateChange::Appoint(_)
             | StateChange::AppointedAccept(_)
             | StateChange::AppointedResolve(_)
@@ -3774,6 +3796,7 @@ where
         }
         let mut report = None;
         if change == StateChange::Decline
+            && !closed
             && coordinator.exhausted()
             && let Some((message, _)) = pool
         {
@@ -3786,6 +3809,7 @@ where
             report = Some((request_record.requester, denial));
         }
         if closed {
+            record.stopping = false;
             record.closed_at = Some(now);
         }
         txn.put(StateTable::Registers, claim_key(request), encode(&record)?)
@@ -3801,9 +3825,7 @@ where
         // Cancellation closes the existing generation. A requester cancelling between
         // workers must not replace the executor and key recorded for that generation.
         let (executor, executor_key) = match &previous {
-            Some(old)
-                if change == StateChange::Cancel && old.generation == record.last_generation =>
-            {
+            Some(old) if requester_cancel && old.generation == record.last_generation => {
                 (old.executor, old.executor_key)
             }
             _ => (executor, executor_key),
@@ -3819,6 +3841,7 @@ where
         })
         .await?;
         Ok(ClaimChange {
+            closed,
             exhaustion: report,
             closed_external: (closed && effect_class != EffectClass::E1).then_some(request),
         })

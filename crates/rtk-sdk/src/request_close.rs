@@ -170,6 +170,7 @@ pub(crate) fn record(
     let (Some(change), Some(mut parties)) = (statement.claimed_state_change, parties) else {
         return Ok(());
     };
+    let transition = parties.transition(change, statement.claim_generation, at);
     let counts = parties.take_in(
         (space, request),
         change,
@@ -196,13 +197,19 @@ pub(crate) fn record(
         && crate::space::shown_roster(ctx, space)?
             .iter()
             .any(|m| m.device == author.device && m.principal == sender);
-    if replay {
-        if statement.kind == Kind::Progress {
-            crate::request::apply_claim(ctx.tx, statement, sender, at)?;
-        }
-        crate::request_lifecycle::follow(ctx, statement, request, change, sender, at)?;
+    if replay && statement.kind == Kind::Progress {
+        crate::request::apply_claim(ctx.tx, statement, sender, at)?;
+    }
+    // A decline can itself confirm a pending stop. A control queued
+    // while claimed can also arrive after the holder has already declined.
+    if replay
+        || (transition == rtk_proto::StateChange::Cancel
+            && item.as_ref().is_some_and(MessageRecord::has_content))
+    {
+        crate::request_lifecycle::follow(ctx, statement, request, transition, sender, at)?;
     }
     let cancels_tree = sender == parties.requester()
+        && statement.claim_generation == rtk_types::Generation(0)
         && matches!(
             change,
             rtk_proto::StateChange::Cancel | rtk_proto::StateChange::CancelDescendants
@@ -249,7 +256,7 @@ pub(crate) fn record(
         .get::<RequestTimeline>(TIMELINE, &key)?
         .unwrap_or_default();
     let mut timeline = before;
-    if change == rtk_proto::StateChange::Decline {
+    if transition == rtk_proto::StateChange::Decline {
         // Only the coordinator sees every revocation at this position.
         // Its signed verdict counts only after the holder's lease, signature
         // and generation have passed take_in above.
@@ -259,7 +266,7 @@ pub(crate) fn record(
         timeline.exhausted(annotated.header_digest, at);
         crate::request::exhausted(ctx, statement, at)?;
     } else {
-        timeline.record(change, annotated.header_digest, at);
+        timeline.record(transition, annotated.header_digest, at);
     }
     if timeline == before {
         return Ok(());

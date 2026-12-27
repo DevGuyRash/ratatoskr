@@ -291,7 +291,10 @@ pub(crate) fn follow(
         // A claimed request closes only once its holder stopped (§14.4).
         StateChange::Cancel
             if held.claim.is_none_or(|claim| {
-                request == header.subject_request() && claim.device == header.sender_device
+                request == header.subject_request()
+                    && (claim.expires() <= at
+                        || (claim.device == header.sender_device
+                            && header.claim_generation == claim.generation))
             }) =>
         {
             close(CloseReason::Cancelled)

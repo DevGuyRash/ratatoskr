@@ -30,6 +30,28 @@ struct Claim {
     until: Timestamp,
 }
 
+/// A generation-zero cancellation describes the requester's view when it
+/// queued the control. Only the sequenced lease determines whether work
+/// has stopped (§6.5, §14.4). A holder can also stop by declining.
+pub fn at_fence(
+    change: StateChange,
+    generation: Generation,
+    running: bool,
+    stopping: bool,
+) -> StateChange {
+    match change {
+        StateChange::Cancel | StateChange::CancelDescendants if generation == Generation(0) => {
+            if running {
+                StateChange::CancelDescendants
+            } else {
+                StateChange::Cancel
+            }
+        }
+        StateChange::Decline if stopping => StateChange::Cancel,
+        _ => change,
+    }
+}
+
 /// Who may change one request's state, as the signed headers alone tell it (§6.5, §8.6). The
 /// sequencer enforces the same when it takes a statement. A member checks it again, because a
 /// statement of anybody else would delete evidence at everyone.
@@ -42,6 +64,8 @@ pub struct RequestParties {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     appointment: Option<[u8; 32]>,
     closed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopping: bool,
 }
 
 impl RequestParties {
@@ -53,7 +77,24 @@ impl RequestParties {
             generation: Generation(0),
             appointment: None,
             closed: false,
+            stopping: false,
         }
+    }
+
+    /// Interpret a transition at this position, before applying it. A
+    /// repeated requester cancellation must not restart a dispute window.
+    pub fn transition(
+        &self,
+        change: StateChange,
+        generation: Generation,
+        at: Timestamp,
+    ) -> StateChange {
+        at_fence(
+            change,
+            generation,
+            self.closed || self.claim.is_some_and(|claim| at < claim.until),
+            self.stopping,
+        )
     }
 
     /// Replay a sequenced transition, resolving appointments against the exact signer.
@@ -123,6 +164,9 @@ impl RequestParties {
         generation: Generation,
         at: Timestamp,
     ) -> bool {
+        if self.stopping && change.lease().is_some() {
+            return false;
+        }
         let running = self.claim.filter(|claim| at < claim.until);
         let holds = running.is_some_and(|claim| claim.device == author.device)
             && generation == self.generation;
@@ -155,19 +199,34 @@ impl RequestParties {
             StateChange::Decline => {
                 if holds {
                     self.claim = None;
+                    if self.stopping {
+                        self.closed = true;
+                        self.stopping = false;
+                    }
                 }
                 holds
             }
-            StateChange::Complete | StateChange::Cancel => {
-                let may = holds
-                    || (change == StateChange::Cancel && self.requester.1 == author.principal);
-                if may {
-                    self.closed = true;
+            StateChange::Cancel | StateChange::CancelDescendants if generation == Generation(0) => {
+                if self.requester.1 != author.principal {
+                    return false;
                 }
-                may
+                if !self.closed {
+                    self.stopping =
+                        self.transition(change, generation, at) == StateChange::CancelDescendants;
+                    self.closed = !self.stopping;
+                }
+                true
             }
+            StateChange::Complete | StateChange::Cancel => {
+                if holds {
+                    self.closed = true;
+                    self.stopping = false;
+                }
+                holds
+            }
+            StateChange::CancelDescendants => false,
             StateChange::DeadLetter => holds,
-            StateChange::CancelDescendants | StateChange::Accept | StateChange::ResolveDispute => {
+            StateChange::Accept | StateChange::ResolveDispute => {
                 self.requester.1 == author.principal
             }
             StateChange::Dispute => true,
