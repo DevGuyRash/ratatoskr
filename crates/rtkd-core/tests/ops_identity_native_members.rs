@@ -355,7 +355,7 @@ async fn members() {
             issued_at: a.now(),
             admitted_by: rtk_proto::Admitter::Device(a.device()),
         },
-        &fixture::device_signer(alice.directory.path()),
+        &receipts.first,
     )
     .unwrap();
     let mut facts = a.identity_facts(alice.runtime.principal()).await.unwrap();
