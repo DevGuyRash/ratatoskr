@@ -965,67 +965,52 @@ fn enrollment(world: &World, space: SpaceId) -> LinkCreate {
     input
 }
 
-/// A way to the server on `port` that holds what the server says on the first connection after the
-/// handshake, until `go` is sent. Its own port, and how many bytes it holds.
+/// A way to the world's server that holds the answer to the first connection until `go` is sent. Its
+/// own port, and when that answer is there.
+///
+/// TLS ends here, so the server's first byte is the beginning of its HTTP answer: whatever the
+/// network cuts the handshake or the request into, nothing of the answer passes before `go`.
 async fn slow_way(
-    port: u16,
+    world: &World,
     go: tokio::sync::oneshot::Receiver<()>,
-) -> (u16, tokio::sync::watch::Receiver<usize>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
+) -> (u16, tokio::sync::oneshot::Receiver<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, split};
     use tokio::net::{TcpListener, TcpStream};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let own = listener.local_addr().unwrap().port();
-    let (held, holds) = tokio::sync::watch::channel(0);
+    let server = world.port;
+    let serves = std::sync::Arc::new(world.ca.issue_localhost().server_config());
+    let serves = tokio_rustls::TlsAcceptor::from(serves);
+    let calls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(world.ca.client_config()));
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    let mut first = Some((answered, go));
     tokio::spawn(async move {
-        let connect = move || TcpStream::connect(("127.0.0.1", port));
-        let (near, _) = listener.accept().await.unwrap();
-        let (mut hears, mut asks) = connect().await.unwrap().into_split();
-        let (mut near_asks, mut near_hears) = near.into_split();
-        // The client speaks twice: its hello, and its request once it heard the server's.
-        let (spoke, mut second) = tokio::sync::watch::channel(0);
-        tokio::spawn(async move {
-            let mut buffer = [0; 16 * 1024];
-            while let Ok(read @ 1..) = near_asks.read(&mut buffer).await {
-                spoke.send_modify(|times| *times += 1);
-                asks.write_all(&buffer[..read]).await.unwrap();
-            }
-        });
-        tokio::spawn(async move {
-            let mut buffer = [0; 16 * 1024];
-            while *second.borrow_and_update() < 2 {
-                tokio::select! {
-                    read = hears.read(&mut buffer) => {
-                        near_hears.write_all(&buffer[..read.unwrap()]).await.unwrap();
-                    }
-                    _ = second.changed() => {}
-                }
-            }
-            let (mut kept, mut go) = (Vec::new(), go);
-            loop {
-                tokio::select! {
-                    read = hears.read_buf(&mut kept) => {
-                        held.send_replace(kept.len());
-                        if read.unwrap() == 0 {
-                            break;
-                        }
-                    }
-                    _ = &mut go => break,
-                }
-            }
-            if !go.is_terminated() {
-                go.await.ok();
-            }
-            near_hears.write_all(&kept).await.unwrap();
-            copy(&mut hears, &mut near_hears).await.ok();
-        });
-        while let Ok((mut near, _)) = listener.accept().await {
+        while let Ok((near, _)) = listener.accept().await {
+            let (serves, calls, held) = (serves.clone(), calls.clone(), first.take());
             tokio::spawn(async move {
-                let mut far = connect().await.unwrap();
-                copy_bidirectional(&mut near, &mut far).await.ok();
+                let (mut asks, mut hears) = split(serves.accept(near).await.unwrap());
+                let far = TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+                let name = "127.0.0.1".try_into().unwrap();
+                let (mut says, mut far) = split(calls.connect(name, far).await.unwrap());
+                let request = async {
+                    copy(&mut asks, &mut far).await.ok();
+                    far.shutdown().await.ok();
+                };
+                let answer = async {
+                    if let Some((answered, go)) = held {
+                        let begins = says.read_u8().await.unwrap();
+                        answered.send(()).unwrap();
+                        go.await.unwrap();
+                        hears.write_u8(begins).await.unwrap();
+                    }
+                    copy(&mut says, &mut hears).await.ok();
+                    hears.shutdown().await.ok();
+                };
+                tokio::join!(request, answer);
             });
         }
     });
-    (own, holds)
+    (own, answer)
 }
 
 /// A device opens its enrollment link twice at once. While the first look-up is under way the second
@@ -1037,7 +1022,7 @@ async fn an_open_that_ends_late_does_not_undo_an_enrollment() {
     let alice = &world.alice.endpoint;
     let space = bare_space(&world).await;
     let (go, gate) = tokio::sync::oneshot::channel();
-    let (port, mut holds) = slow_way(world.port, gate).await;
+    let (port, answer) = slow_way(&world, gate).await;
     let mut input = enrollment(&world, space);
     input.enroll.as_mut().unwrap().approve_on_redeem = false;
     let origin = format!("https://127.0.0.1:{port}");
@@ -1060,12 +1045,7 @@ async fn an_open_that_ends_late_does_not_undo_an_enrollment() {
         let (device, url, network) = (device.clone(), url.clone(), network.clone());
         async move { device.open_enrollment_link(&url, None, &network).await }
     });
-    // More than a session ticket: the box.
-    let box_is_there = holds.wait_for(|held| *held > 1024);
-    tokio::time::timeout(WAIT, box_is_there)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(WAIT, answer).await.unwrap().unwrap();
 
     let (_, ticket) = device
         .open_enrollment_link(&url, None, &network)
