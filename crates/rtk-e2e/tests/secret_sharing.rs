@@ -506,7 +506,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         ends.unwrap().count()
     };
     let before = ends();
-    let pause = rtk_env::failpoints::set_sleep(NOTED, 45_000);
+    let pause = rtk_env::failpoints::set_sleep(NOTED, 150_000);
     let asked = SpaceLeaveRequest {
         space: other,
         leave_unadministered: true,
