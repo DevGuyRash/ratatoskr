@@ -3291,8 +3291,9 @@ where
                             .federation
                             .as_ref()
                             .ok_or_else(BrokerError::not_found)?
-                            .route_to_home(org)?;
-                        if pinned != peer {
+                            .homes(org)
+                            .any(|home| home == peer);
+                        if !pinned {
                             return Err(BrokerError::not_found());
                         }
                         held.abroad = true;
