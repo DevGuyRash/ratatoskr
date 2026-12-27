@@ -4787,8 +4787,10 @@ async fn first_code_repetitions_keep_the_first_verified_evidence_and_alert() {
     let foreign = other_code(31_132);
     let later = since.saturating_add(DurationMs::from_millis(1));
     met.bind(&foreign, &device_key(46), since).await;
+    met.alice.endpoint.sync_identity(&met.a).await.unwrap();
     assert!(met.alerts().await.is_empty());
     met.bind(&foreign, &key, later).await;
+    met.alice.endpoint.sync_identity(&met.a).await.unwrap();
     let before = met
         .alice
         .endpoint
@@ -4800,6 +4802,7 @@ async fn first_code_repetitions_keep_the_first_verified_evidence_and_alert() {
     let another = other_code(31_133);
     met.bind(&another, &key, later).await;
     met.bind(&another, &key, since).await;
+    met.alice.endpoint.sync_identity(&met.a).await.unwrap();
     assert_eq!(
         met.alerts().await,
         [
