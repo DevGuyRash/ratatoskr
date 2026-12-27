@@ -817,7 +817,7 @@ catalogue! {
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 5, JoinRequest => JoinView, Identity, false, "Ask for admission or redeem a link. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.";
     JoinApprove: "join.approve", 4, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
-    MessageSend: "message.send", 8, MessageSendRequest => MessageSendResult, Send, false, "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.";
+    MessageSend: "message.send", 10, MessageSendRequest => MessageSendResult, Send, false, "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.";
     JoinList: "join.list", 1, PageRequest => Page<JoinRequestView>, Read, false, "List the join requests waiting for the caller's decision, with their untrusted notes.";
     JoinGet: "join.get", 1, JoinGetRequest => JoinRequestView, Read, false, "Inspect a pending join and its comparison code. Follow it through completion with request_get using space and request.";
     SpaceAutoAdmit: "space.auto_admit", 2, AutoAdmitRequest => SpaceView, Identity, false, "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.";

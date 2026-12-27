@@ -1003,9 +1003,9 @@
   },
   "message.send": {
     "outcomes": "1685de7f6d4d7b9f39a84498852ac478f61247b3c109da36af1a75430750b787",
-    "request": "0c2832142b20c16a2cc6209a76540e25c8f7b998583c59336bfaadcf50b71862",
-    "response": "b72e1e85ddb50af9a22e8ff3636fbab32b2c39a3d792fea413b3d2f6f55cc0e6",
-    "schema": "cli.json.message.send/8"
+    "request": "749da04c510f180a5b610a832d2a771ba1dbe07f2b24a683e2e0d4cf7a42905b",
+    "response": "b28bdb95608faa67b8759499f0dd6044167d07637c2087ea7de5a6a1306b60eb",
+    "schema": "cli.json.message.send/10"
   },
   "notice.cancel": {
     "outcomes": "261c9583f22845ccc432d4ef9e3c407104c84a74cff93f6f18b234a55f305fcf",

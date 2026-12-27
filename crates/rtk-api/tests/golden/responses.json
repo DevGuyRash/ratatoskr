@@ -8824,7 +8824,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.send/8"
+    "schema": "cli.json.message.send/10"
   },
   "notice.cancel": {
     "operation": "notice.cancel",
