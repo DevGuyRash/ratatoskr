@@ -477,12 +477,10 @@ impl SpacePolicy {
                 ends.iter().all(|(right, end)| {
                     current.expires.get(principal).and_then(|e| e.get(right)) == Some(end)
                         || !holds(&assigned.rights_of(*principal), right.as_str())
-                        // An assigned wake may actually be withheld or temporary.
-                        // The preceding check guards every extension of an existing end.
-                        || (matches!(right.as_str(), rights::WAKE_NORMAL | rights::WAKE_URGENT | rights::WAKE_INTERRUPT)
-                            && (current.expires.get(principal).is_some_and(|prior| prior.contains_key(right))
-                                || (!holds(&current.rights_of(*principal), right.as_str())
-                                    && holds(held, right.as_str()))))
+                        // An editor may already withdraw an assigned wake. Adding
+                        // an end only shortens it. Extensions are checked above,
+                        // and restoring a withheld right is an addition below.
+                        || matches!(right.as_str(), rights::WAKE_NORMAL | rights::WAKE_URGENT | rights::WAKE_INTERRUPT)
                 })
             })
             && self

@@ -2613,7 +2613,7 @@ where
                 &header,
                 &role_rights,
                 &mut txn,
-                now,
+                accepted_at,
                 policy_decision.wake_ceiling.unwrap_or(WakeLevel::Interrupt),
             )
             .await?;
