@@ -1510,6 +1510,34 @@ async fn stopped_before_the_announcement() {
     daemon.close().await;
 }
 
+/// A bridge may be quiet after declaring its destination. A new member
+/// sees its earlier publication through the checkpoint in the Welcome.
+#[test]
+fn a_late_member_sees_a_quiet_bridge_as_joined() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
+        let (space, bridge) = (base.space, base.member.principal);
+        let alice = Daemon::start(&base).await;
+        let id = attached(&base, &alice).await;
+        sdk_until(&base, || async {
+            base.bridge.adopt().await.unwrap();
+            (base.alice.endpoint.heard_from(space, bridge).await.unwrap() > 0).then_some(())
+        })
+        .await;
+        alice.close().await;
+
+        let (late, client) = base.late_member(space).await;
+        held_by(&late, space, &[id]).await;
+        assert!(late.endpoint.heard_from(space, bridge).await.unwrap() > 0);
+        let daemon = Daemon::start_for(&base, &late, client).await;
+        let list = completed(daemon.call::<ops::BridgeList>(&page()).await);
+        let item = list.items.iter().find(|item| item.registration == id).unwrap();
+        assert_eq!(item.state, Some(BridgeState::Joined));
+        daemon.close().await;
+    });
+}
+
 /// Dora joined after the bridge. With Alice's daemon and the bridge service stopped,
 /// she can still finish the detach as the current administrator.
 #[test]
