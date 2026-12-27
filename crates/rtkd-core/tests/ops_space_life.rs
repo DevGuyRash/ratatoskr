@@ -1911,6 +1911,12 @@ async fn a_member_that_was_away_learns_the_closure(closure: Closure) {
             && endpoint.erasure(target).await.unwrap() != rtk_sdk::Erasure::Held
     })
     .await;
+    if matches!(closure, Closure::Child) {
+        assert!(
+            endpoint.cancellation(space, root).await.unwrap().is_some(),
+            "a burned cancellation must still stop local work"
+        );
+    }
     for holder in [endpoint, owner] {
         until(async || !holder.message_tombstones(target).await.unwrap().is_empty()).await;
     }
@@ -1952,6 +1958,7 @@ async fn a_cut_parent_still_stops_its_claimed_child() {
     let space = life.space();
     let parent = life.ask(232, None).await;
     let child = life.ask_under(233, None, Some(parent)).await;
+    let waiting = life.ask_under(234, None, Some(parent)).await;
     let worker = life.f.members[1].endpoint();
     until(async || {
         worker
@@ -1982,6 +1989,16 @@ async fn a_cut_parent_still_stops_its_claimed_child() {
         life.accepted(0, id).await;
     }
     life.admit_newcomer().await;
+    let input = life
+        .about(
+            0,
+            waiting,
+            "unclaimed sibling",
+            Some(BurnTrigger::OnOperationalClose),
+            None,
+        )
+        .await;
+    until(async || life.read(1, input).await.is_ok() && life.read(2, input).await.is_ok()).await;
     worker.acknowledge_membership(space, None).await.unwrap();
     assert!(!worker.automation_paused(space).await.unwrap());
     let args = worker
@@ -2016,6 +2033,16 @@ async fn a_cut_parent_still_stops_its_claimed_child() {
         worker.false_anchor(space).await.unwrap() == late.false_anchor(space).await.unwrap()
     })
     .await;
+    // A local stop on an edge outside the cut cannot provide burn evidence.
+    assert!(worker.cancellation(space, waiting).await.unwrap().is_some());
+    for holder in [worker, late] {
+        holder.settle_due_burns().await.unwrap();
+        assert_eq!(
+            holder.erasure(input).await.unwrap(),
+            rtk_sdk::Erasure::Held,
+            "the unshared edge cannot authorize deletion"
+        );
+    }
     let next = life.send(0, life.message("after the cut", None)).await;
     until(async || life.read(2, next).await.is_ok()).await;
     life.close().await;
