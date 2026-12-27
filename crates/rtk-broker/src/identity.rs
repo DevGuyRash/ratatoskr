@@ -430,9 +430,7 @@ impl Recoveries {
         None
     }
 
-    /// The recovery that `record` announces, where it counts `at` that time and after everything read so
-    /// far (§4.6). What goes into the journal and what is read from it go by this one rule. `listed` are
-    /// the devices the log names, for an announcement that is not journaled yet.
+    /// Check a new announcement under the writer lease, including all past KT views.
     fn recovery<'a>(
         &self,
         record: &'a rtk_identity::IdentityRecord,
@@ -446,7 +444,11 @@ impl Recoveries {
         let (certificate, code) = announced_device(record, principal, at)
             .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
         let mut known = listed.iter().chain(&self.admitted);
-        if known.any(|held| held.device == certificate.statement.device) {
+        if known.any(|held| {
+            held.device == certificate.statement.device
+                || held.device_key == certificate.statement.device_key
+        }) || self.holder(&certificate.statement.device_key).is_some()
+        {
             return Err(BrokerError::refused(Outcome::DeviceDuplicate));
         }
         // The first code is known to the authority alone, whose word this then is.
@@ -641,36 +643,31 @@ impl Recoveries {
         }
     }
 
-    /// Take on a change of the device set. Whoever may write to the journal can put anything in it, so
-    /// only what a known key signed counts.
-    fn change(&mut self, change: &rtk_identity::DeviceSetChange, waiting: &mut Waiting) {
+    /// Only changes accepted by the common replay reach this point.
+    fn learn(
+        &mut self,
+        position: u64,
+        change: rtk_identity::DeviceSetChange,
+        waiting: &mut Waiting,
+    ) {
         use rtk_identity::DeviceSetChange;
-        match change {
-            DeviceSetChange::Admitted {
-                certificate,
-                signer,
-            } => {
-                let held = &certificate.statement;
-                let known = matches!(held.admitted_by, rtk_proto::Admitter::Device(admitter)
-                    if admitter != held.device && self.keys_of(admitter).contains(signer));
-                if known && certificate.verify(signer).is_ok() {
-                    self.admitters
-                        .entry(held.device)
-                        .or_insert(held.admitted_by);
-                    self.know(held.device, held.device_key);
-                    waiting.wake([Awaits::Key(held.device_key)]);
-                    self.admitted.push(held.clone());
-                }
+        let (device, key) = match change {
+            DeviceSetChange::Admitted { certificate, .. } => {
+                let held = certificate.statement;
+                self.admitters.insert(held.device, held.admitted_by);
+                let pair = (held.device, held.device_key);
+                self.admitted.push(held);
+                pair
             }
-            DeviceSetChange::KeyRotated { rotation, .. }
-                if self.keys_of(rotation.device).contains(&rotation.old_key)
-                    && rotation.verify().is_ok() =>
-            {
-                self.know(rotation.device, rotation.new_key);
-                waiting.wake([Awaits::Key(rotation.new_key)]);
+            DeviceSetChange::KeyRotated { rotation, .. } => {
+                let pair = (rotation.device, rotation.new_key);
+                self.rotations.push((position, rotation));
+                pair
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        self.know(device, key);
+        waiting.wake([Awaits::Key(key)]);
     }
 }
 
@@ -706,20 +703,10 @@ where
 {
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryEventKind};
     let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
-    let listed = shared
-        .kt
-        .entry(principal)?
-        .map(|entry| entry.devices)
-        .unwrap_or_default();
-    let mut found = Recoveries::default();
-    for device in &listed {
-        found.know(device.device, device.device_key);
-        // The log names the devices as they are now. One that rotated its key admitted that itself
-        // (§4.5): who let the device in is in the journal, like everything of those that are gone.
-        if device.admitted_by != rtk_proto::Admitter::Device(device.device) {
-            found.admitters.insert(device.device, device.admitted_by);
-        }
-    }
+    let listed = shared.kt.device_history(principal)?;
+    let mut entries = Vec::new();
+    let mut admissions = std::collections::HashSet::new();
+    let mut first_spend = None;
     let mut journaled = Vec::new();
     let mut after = 0u64;
     loop {
@@ -745,15 +732,61 @@ where
             let (Ok(record), Some(at)) = (IdentityRecord::decode(record), data.sequenced_at) else {
                 continue;
             };
-            // Whoever signed with a later key is known only with every rotation.
-            if let IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated { rotation, .. }) = &record
-                && rotation.verify().is_ok()
-            {
-                found.rotations.push((entry.position(), rotation.clone()));
+            match &record {
+                IdentityRecord::DeviceSet(DeviceSetChange::Admitted { certificate, .. }) => {
+                    let c = &certificate.statement;
+                    if matches!(c.admitted_by, rtk_proto::Admitter::Device(by) if by != c.device) {
+                        admissions.insert((c.device, c.device_key));
+                    }
+                }
+                IdentityRecord::Recovery { .. } => {
+                    if let Some((_, code)) = announced_device(&record, principal, at) {
+                        first_spend.get_or_insert(code.signer);
+                    }
+                }
+                _ => {}
             }
+            entries.push(rtk_identity::JournaledIdentity {
+                position: entry.position(),
+                sequenced_at: at,
+                event: rtk_identity::IdentityEvent::Record(record.clone()),
+            });
             journaled.push((entry.position(), at, event, record, data.present));
         }
         after = last;
+    }
+    // A current listing can include later rotations or a recovery being replayed.
+    // Seed only devices whose first admission was outside the journal.
+    let mut seen = std::collections::BTreeSet::new();
+    let base: Vec<_> = listed
+        .iter()
+        .filter(|held| seen.insert(held.device))
+        .filter(|held| {
+            !matches!(held.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
+                && !admissions.contains(&(held.device, held.device_key))
+        })
+        .cloned()
+        .collect();
+    let binding = base
+        .first()
+        .and_then(|first| rtk_identity::history::first_binding(&entries, first));
+    let code = match binding {
+        Some((_, binding, alone)) => alone.then_some(binding.statement.key),
+        None => first_spend,
+    };
+    let now = entries
+        .last()
+        .map_or(shared.now(), |last| last.sequenced_at.max(shared.now()));
+    let applied = rtk_identity::history::listed_changes(principal, &base, code, &entries, now)
+        .map_err(|error| BrokerError::from_outcome(&error))?;
+    let mut applied = applied.into_iter().peekable();
+    let mut found = Recoveries::default();
+    if binding.is_some() {
+        found.codes = CodeHistory::new(code);
+    }
+    for held in base {
+        found.know(held.device, held.device_key);
+        found.admitters.insert(held.device, held.admitted_by);
     }
     let mut waiting = Waiting::default();
     let mut changes = Vec::new();
@@ -788,9 +821,13 @@ where
         }
         match &record {
             IdentityRecord::Recovery { announcement, .. } => {
-                let Ok((certificate, code)) = found.recovery(&record, principal, at, &[]) else {
+                if !matches!(applied.peek(), Some((at, DeviceSetChange::Admitted { .. })) if *at == position)
+                {
                     continue;
-                };
+                }
+                applied.next();
+                let (certificate, code) = announced_device(&record, principal, at)
+                    .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
                 let device = certificate.statement.device;
                 let Ok(recovery) = rtk_identity::recovery_event(
                     principal,
@@ -804,10 +841,6 @@ where
                     continue;
                 };
                 let present = present.unwrap_or_default();
-                for held in &present {
-                    found.know(held.device, held.device_key);
-                    waiting.wake([Awaits::Key(held.device_key)]);
-                }
                 let next = code.rotation.statement.new_key;
                 found.announced.push(Announced {
                     device,
@@ -841,8 +874,11 @@ where
                 found.change_code(changes.len(), &record, &mut waiting);
                 changes.push(record);
             }
-            IdentityRecord::DeviceSet(change) => found.change(change, &mut waiting),
+            IdentityRecord::DeviceSet(_) => {}
             _ => continue,
+        }
+        while let Some((_, change)) = applied.next_if(|(at, _)| *at == position) {
+            found.learn(position, change, &mut waiting);
         }
         while let Some((index, _)) = waiting.pop() {
             found.change_code(index, &changes[index], &mut waiting);
@@ -1022,7 +1058,7 @@ where
         .map(|entry| entry.devices)
         .unwrap_or_default();
     let known = recoveries(shared, principal).await?;
-    known.recovery(record, principal, at, &listed)?;
+    known.recovery(record, principal, at, &shared.kt.device_history(principal)?)?;
     let mut present: Vec<rtk_proto::DeviceCertificate> = Vec::new();
     for held in listed.iter().chain(&known.admitted) {
         if known.settled.contains(&held.device)
@@ -1772,6 +1808,8 @@ where
     // The entry reflects the principal's whole identity journal, so a publisher that has not
     // read the latest device-set change, binding or controller change cannot roll it back.
     let scope = Scope::Principal(principal);
+    let lock = shared.scope_lock(scope);
+    let _serial = lock.lock().await;
     shared.journals.settle(scope).await?;
     let journal = shared
         .journals

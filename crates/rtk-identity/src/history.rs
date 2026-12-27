@@ -95,7 +95,14 @@ impl HistoryLimit {
 pub fn check_devices(
     admissions: impl IntoIterator<Item = Admitter>,
 ) -> std::result::Result<usize, HistoryLimit> {
-    let (mut linked, mut recovered) = (0, 0);
+    check_with_listings(admissions, 0)
+}
+
+fn check_with_listings(
+    admissions: impl IntoIterator<Item = Admitter>,
+    mut linked: usize,
+) -> std::result::Result<usize, HistoryLimit> {
+    let mut recovered = 0;
     for by in admissions {
         if matches!(by, Admitter::RecoverySigner(_)) {
             recovered += 1;
@@ -148,6 +155,14 @@ impl DeviceLists {
     /// Removals always fit. Beyond the ordinary key budget, allow one last
     /// rotation per device so a removal it already signed still counts.
     pub fn require_room(&self, change: &DeviceSetChange) -> std::result::Result<(), HistoryLimit> {
+        self.room_with(change, 0)
+    }
+
+    fn room_with(
+        &self,
+        change: &DeviceSetChange,
+        listed: usize,
+    ) -> std::result::Result<(), HistoryLimit> {
         let admissions = self
             .chain
             .iter()
@@ -155,10 +170,10 @@ impl DeviceLists {
         match change {
             DeviceSetChange::Admitted { certificate, .. } => {
                 let by = certificate.statement.admitted_by;
-                if self.chain.len() >= DEVICES - RECOVERIES
+                if self.chain.len() + listed >= DEVICES - RECOVERIES
                     || matches!(by, Admitter::RecoverySigner(_))
                 {
-                    check_devices(admissions.chain([by]))?;
+                    check_with_listings(admissions.chain([by]), listed)?;
                 }
             }
             DeviceSetChange::RecoveryRotated { .. }
@@ -533,6 +548,7 @@ pub struct History<'a> {
     /// The removals of devices that are not there yet, with their decision positions.
     ahead: HashMap<DeviceId, (u64, DeviceRemoval)>,
     pub facts: DeviceLists,
+    listed: usize,
     /// Where `facts` have what.
     known: Known,
     pub set: DeviceSet,
@@ -549,6 +565,26 @@ pub struct History<'a> {
     came: Vec<Awaits>,
 }
 
+/// Replay the broker's journal from the authority's first listings. Keep unsigned
+/// directory views out of the signed chain and return only the changes that counted.
+pub fn listed_changes(
+    principal: rtk_types::PrincipalId,
+    listed: &[DeviceCertificate],
+    code: Option<VerifyingKey>,
+    entries: &[JournaledIdentity],
+    now: Timestamp,
+) -> Result<Vec<(u64, DeviceSetChange)>> {
+    check_devices(listed.iter().map(|c| c.admitted_by))?;
+    let mut set = DeviceSet::empty(principal, code, None);
+    for cert in listed {
+        set.listed(cert.clone())?;
+    }
+    let index = JournalIndex::of(entries);
+    let history = History::start(set, DeviceLists::default(), now, false, &index);
+    let read = history.follow(entries, &mut ContestedDevices::default(), None, None)?;
+    Ok(read.applied)
+}
+
 impl<'a> History<'a> {
     /// Begin from the enrolled device. The caller checks the original enrollment and first code.
     pub fn new(
@@ -562,8 +598,19 @@ impl<'a> History<'a> {
             chain: vec![first],
             ..Default::default()
         };
+        Self::start(set, facts, now, contradicted, index)
+    }
+
+    fn start(
+        set: DeviceSet,
+        facts: DeviceLists,
+        now: Timestamp,
+        contradicted: bool,
+        index: &'a JournalIndex<'a>,
+    ) -> Self {
         let principal = set.principal();
         Self {
+            listed: set.ever().count().saturating_sub(facts.chain.len()),
             known: Known::of(&facts),
             facts,
             set,
@@ -1034,7 +1081,7 @@ impl<'a> History<'a> {
     ) -> Tried {
         // What is missing is asked first: a signature takes much longer to check.
         let after_certificates = self.facts.chain.len();
-        if !self.facts.has_room(change) {
+        if self.facts.room_with(change, self.listed).is_err() {
             return Tried::Never;
         }
         match change {

@@ -32,6 +32,7 @@ on_both! {
     an_objection_reaches_the_next_recovery_with_a_stolen_code => recovered_again;
     only_the_authority_announces_a_recovery => recovery_by_a_device;
     each_recovery_takes_the_code_the_last_one_brought => recovery_codes;
+    a_rotated_key_cannot_admit_another_device => rotated_key_owner;
     order_review_recovery_after_reversed_changes => reversed_changes;
     a_settled_code_stays_in_force_without_the_device_that_settled => recovery_settled;
     a_recovery_is_contested_also_once_the_log_drops_its_device => recovery_dropped;
@@ -2714,5 +2715,40 @@ async fn reversed_changes(env: Env) {
     }
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let (record, _) = recovery(&mut fresh(), &founder, &third);
+    offered(&env, &mut session, record, true).await.unwrap();
+}
+
+async fn rotated_key_owner(env: Env) {
+    use rtk_identity::{DeviceKeyRotation, DeviceSetChange, IdentityRecord};
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    listed(&env, &mut session, &[&founder], None, 0)
+        .await
+        .unwrap();
+    let mut other = env.org.device_of(founder.principal);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let rotation = DeviceKeyRotation::sign(
+        founder.device,
+        &founder.key,
+        other.key.verifying_key(),
+        now(),
+    )
+    .unwrap();
+    let record = IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+        principal: founder.principal,
+        rotation,
+    });
+    offered(&env, &mut session, record, false).await.unwrap();
+    let end = journal_end(&mut session).await;
+    let code = recovery_code();
+    let (record, _) = recovery(&mut other, &founder, &code);
+    assert_eq!(
+        offered(&env, &mut session, record, true).await.err(),
+        Some(Outcome::DeviceDuplicate)
+    );
+    assert_eq!(journal_end(&mut session).await, end);
+    let mut fresh = env.org.device_of(founder.principal);
+    let (record, _) = recovery(&mut fresh, &founder, &code);
     offered(&env, &mut session, record, true).await.unwrap();
 }

@@ -354,13 +354,13 @@ impl DeviceSet {
         Ok(set)
     }
 
-    fn first(
-        signed: Signed<DeviceCertificate>,
+    pub(crate) fn empty(
+        principal: PrincipalId,
         recovery_key: Option<VerifyingKey>,
         principal_kind: Option<PrincipalKind>,
-    ) -> Result<Self, IdentityError> {
-        let mut set = DeviceSet {
-            principal: signed.statement.principal,
+    ) -> Self {
+        Self {
+            principal,
             entries: Vec::new(),
             devices: BTreeMap::new(),
             keys: HashMap::new(),
@@ -371,7 +371,28 @@ impl DeviceSet {
             org_enrollment_expiry: None,
             principal_kind,
             sequenced: None,
-        };
+        }
+    }
+
+    /// The broker starts with the authority's authenticated KT views for devices
+    /// admitted outside this journal. They are not signed chain entries.
+    pub(crate) fn listed(&mut self, certificate: DeviceCertificate) -> Result<(), IdentityError> {
+        let id = certificate.device;
+        if certificate.principal != self.principal || self.devices.contains_key(&id) {
+            return Err(IdentityError::DeviceSetConflict);
+        }
+        self.claim(id, certificate.device_key)?;
+        self.devices
+            .insert(id, Device::new(certificate, None, self.codes.current()));
+        Ok(())
+    }
+
+    fn first(
+        signed: Signed<DeviceCertificate>,
+        recovery_key: Option<VerifyingKey>,
+        principal_kind: Option<PrincipalKind>,
+    ) -> Result<Self, IdentityError> {
+        let mut set = Self::empty(signed.statement.principal, recovery_key, principal_kind);
         let certificate = signed.statement.clone();
         set.append_certificate(signed, certificate)?;
         Ok(set)

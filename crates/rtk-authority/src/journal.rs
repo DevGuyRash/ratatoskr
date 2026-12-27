@@ -109,7 +109,7 @@ fn walk(
     initial: DeviceSet,
     record: &PrincipalRecord,
     entries: &[JournaledIdentity],
-    others: &BTreeSet<DeviceId>,
+    others: &BTreeSet<u64>,
     root: &rtk_identity::OrgRoot,
     now: rtk_types::Timestamp,
 ) -> Result<Walk> {
@@ -125,9 +125,12 @@ fn walk(
             })) => {
                 let device = certificate.statement.device;
                 linked.insert(device);
-                !others.contains(&device)
+                !others.contains(&entry.position)
                     && matches!(certificate.statement.admitted_by, Admitter::Device(_))
             }
+            IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+                ..
+            })) => !others.contains(&entry.position),
             IdentityEvent::Record(
                 word @ IdentityRecord::Recovery {
                     certificate: Some(certificate),
@@ -236,8 +239,6 @@ fn walk(
             DeviceSetChange::RecoveryRotated { ref rotation, .. } if spent == Some(rotation) => {
                 spent = None
             }
-            DeviceSetChange::KeyRotated { ref rotation, .. }
-                if !history.set.had(rotation.device, &rotation.new_key) => {}
             // A device that never came.
             DeviceSetChange::Removed { ref removal, .. }
                 if history.set.device(removal.statement.device).is_none() => {}
@@ -428,6 +429,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     certificate.clone(),
                 )));
         }
+        self.index_rotations(&mut tx, principal, &next).await?;
         tx.changes.push(self.db.change(pk, &standing.record).await?);
         tx.changes.push(
             self.db
@@ -448,27 +450,51 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         Ok(Some(standing))
     }
 
-    /// The devices that `entries` link to `principal` though they, or their keys, are another's.
+    /// Keep even the keys learned after removal, so direct admission and recovery
+    /// consult the same ownership evidence as the journal.
+    pub(crate) async fn index_rotations(
+        &self,
+        tx: &mut crate::persistence::Transaction,
+        principal: PrincipalId,
+        history: &DeviceHistory,
+    ) -> Result<()> {
+        for placed in &history.changes {
+            if let DeviceSetChange::KeyRotated { rotation, .. } = &placed.change {
+                let public = key("device-public-key", &rotation.new_key)?;
+                match self.db.read::<PrincipalId>(public).await? {
+                    Some(owner) if owner != principal => return Err(denied()),
+                    Some(_) => {}
+                    None => tx.changes.push(self.db.change(public, &principal).await?),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exclude just the conflicting entry. A later change of that device may count.
     async fn devices_of_others(
         &self,
         principal: PrincipalId,
         entries: &[JournaledIdentity],
-    ) -> Result<BTreeSet<DeviceId>> {
+    ) -> Result<BTreeSet<u64>> {
         let mut others = BTreeSet::new();
         for entry in entries {
-            let IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
-                certificate,
-                ..
-            })) = &entry.event
-            else {
+            let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = &entry.event else {
                 continue;
             };
-            let c = &certificate.statement;
-            let public = key("device-public-key", &c.device_key)?;
-            for owned in [key("device", &c.device)?, public] {
+            let (device, public) = match change {
+                DeviceSetChange::Admitted { certificate, .. } => {
+                    let c = &certificate.statement;
+                    (Some(c.device), c.device_key)
+                }
+                DeviceSetChange::KeyRotated { rotation, .. } => (None, rotation.new_key),
+                _ => continue,
+            };
+            let id = device.map(|id| key("device", &id)).transpose()?;
+            for owned in id.into_iter().chain([key("device-public-key", &public)?]) {
                 let owner: Option<PrincipalId> = self.db.read(owned).await?;
                 if owner.is_some_and(|owner| owner != principal) {
-                    others.insert(c.device);
+                    others.insert(entry.position);
                 }
             }
         }

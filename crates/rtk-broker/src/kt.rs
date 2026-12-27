@@ -225,6 +225,14 @@ impl KtLog {
         }
     }
 
+    pub(crate) fn device_history(
+        &self,
+        principal: PrincipalId,
+    ) -> BrokerResult<Vec<rtk_proto::DeviceCertificate>> {
+        self.require_complete()?;
+        self.with(|log| Ok(log.device_history(principal).to_vec()))
+    }
+
     /// The current head.
     pub fn head(&self) -> LogHead {
         self.with(|log| Ok(log.head())).unwrap_or_else(|_| LogHead {

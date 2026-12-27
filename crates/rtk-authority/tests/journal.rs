@@ -767,3 +767,55 @@ async fn order_review_direct_addition_respects_the_linked_limit() {
     assert_eq!(adoption.unwrap_err().outcome(), Outcome::NotAdmitted);
     assert_eq!(listed(&a, person.principal).await, before);
 }
+
+#[tokio::test]
+async fn a_removed_devices_late_rotation_reserves_its_key_without_spending_the_code() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, code) = Person::new(&mut f, &a, 2).await;
+    let first = person.device();
+    let signer = person.key.clone();
+    let phone = device_key(&mut f);
+    person.links(&f, (first, &signer), 80, &phone);
+    let next = device_key(&mut f);
+    let rotation = rtk_identity::DeviceKeyRotation::sign(
+        device(80),
+        &phone,
+        next.verifying_key(),
+        f.clock.now(),
+    )
+    .unwrap();
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: person.principal,
+        device: device(80),
+        removed_at: f.clock.now(),
+    };
+    person.changes(
+        &f,
+        DeviceSetChange::Removed {
+            removal: Signed::sign(removal, &signer).unwrap(),
+            signer: signer.verifying_key(),
+        },
+    );
+    person.changes(
+        &f,
+        DeviceSetChange::KeyRotated {
+            principal: person.principal,
+            rotation,
+        },
+    );
+    assert_eq!(person.read_by(&a).await.active, [first].into());
+    let replacement = RecoveryCode::generate(&mut f.rng);
+    let reused = person.recovers(&f, (&code, &replacement), 81, &next);
+    assert_eq!(
+        a.recover_device(reused).await.unwrap_err().outcome(),
+        Outcome::DeviceDuplicate
+    );
+    let fresh = device_key(&mut f);
+    let good = person.recovers(&f, (&code, &replacement), 81, &fresh);
+    a.recover_device(good).await.unwrap();
+    assert_eq!(
+        a.active_device(device(81)).await.unwrap(),
+        fresh.verifying_key()
+    );
+}

@@ -1426,6 +1426,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             );
         }
         if !history.changes.is_empty() {
+            self.index_rotations(&mut tx, principal, &history).await?;
             tx.changes.push(
                 self.db
                     .change(key("device-history", &principal)?, &history)
@@ -1584,6 +1585,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         };
         let mut recoveries = record.recoveries.iter();
         let mut changes = history.changes.iter().peekable();
+        let mut removed = rtk_identity::history::KeysOfRemoved::new();
         for (index, certificate) in record.devices.iter().enumerate() {
             if index > 0 {
                 let signer = match certificate.statement.admitted_by {
@@ -1622,7 +1624,18 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         }
                     }
                     DeviceSetChange::KeyRotated { rotation, .. } => {
-                        set.apply_device_key_rotation(rotation)?;
+                        if set
+                            .device(rotation.device)
+                            .is_some_and(|device| !device.is_active())
+                        {
+                            rtk_identity::history::check_of_removed(
+                                &mut set,
+                                &mut removed,
+                                &rotation,
+                            )?;
+                        } else {
+                            set.apply_device_key_rotation(rotation)?;
+                        }
                     }
                     DeviceSetChange::RecoveryRotated {
                         rotation,
