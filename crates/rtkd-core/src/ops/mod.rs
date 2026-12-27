@@ -15,6 +15,7 @@ pub mod adapter;
 mod airlock;
 mod archive;
 mod backup;
+pub(crate) use backup::parse_backup;
 pub(crate) mod bridge;
 mod call;
 pub mod config;

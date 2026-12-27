@@ -408,7 +408,7 @@ pub(super) async fn declare(
     Ok(())
 }
 
-fn parse_backup(bytes: &[u8]) -> Result<BackupEnvelope> {
+pub(crate) fn parse_backup(bytes: &[u8]) -> Result<BackupEnvelope> {
     let limits = rtk_codec::Limits {
         max_size: bytes.len(),
         max_seq_len: bytes.len(),

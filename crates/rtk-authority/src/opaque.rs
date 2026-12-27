@@ -337,7 +337,9 @@ mod server {
             );
             let _guard = tx.writer_guard.take();
             self.db.commit(tx).await?;
-            self.finish_retirement().await?;
+            self.finish_retirement()
+                .await
+                .map_err(|_| Error::Refused(Outcome::OutcomeUnknown { reason: None }))?;
             Ok(next)
         }
         async fn stored_record(

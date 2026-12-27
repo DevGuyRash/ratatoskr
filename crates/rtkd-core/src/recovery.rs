@@ -481,11 +481,7 @@ fn carried_backup(path: &Path) -> Result<Carried> {
     if bytes.len() as u64 > MAX_BACKUP {
         return Err(Error::malformed(what));
     }
-    let limits = rtk_codec::Limits {
-        max_size: bytes.len(),
-        ..rtk_codec::Limits::DEFAULT
-    };
-    match rtk_codec::from_slice_with_limits(&bytes, limits) {
+    match crate::ops::parse_backup(&bytes) {
         Ok(envelope) => Ok(Carried::Endpoint(Box::new(envelope))),
         Err(_) => {
             printed(&bytes, "backup", what).map(|custody| Carried::Custody(Box::new(custody)))

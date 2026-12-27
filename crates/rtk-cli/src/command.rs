@@ -1765,9 +1765,21 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                 .map(|p| authenticator(p, false))
                 .transpose()?;
             if new_passkey.is_some() {
+                use std::io::IsTerminal;
                 eprintln!(
                     "Use the key for the new credential now. Keep both credential files until you verify the replacement."
                 );
+                if io::stdin().is_terminal() {
+                    eprintln!("Plug in only the new key, then press Enter.");
+                    let mut line = String::new();
+                    if io::stdin()
+                        .read_line(&mut line)
+                        .map_err(|_| SurfaceError::TargetUnavailable)?
+                        == 0
+                    {
+                        return Err(SurfaceError::TargetUnavailable);
+                    }
+                }
             }
             let new_key = new_passkey
                 .as_deref()
