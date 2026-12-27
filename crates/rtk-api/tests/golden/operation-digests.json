@@ -668,7 +668,7 @@
   "ext.grant": {
     "outcomes": "b31c89ba687921857cb141a99ac82407937e3a844326f2057e450ae283508814",
     "request": "996d69c804612520f6c89104ae528d32823da5f70de50e352e23d981d9ab0ce0",
-    "response": "b3bd8bf7ac764a62b31c53bca8e5160e3aefa1e4b5dbabd91916e0b098bcd1eb",
+    "response": "0e21996a39e808d6f74c3bcfb4d744a78989de0f137c730c52acd663c9e8602c",
     "schema": "cli.json.ext.grant/2"
   },
   "ext.install": {

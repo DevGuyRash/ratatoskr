@@ -79,6 +79,7 @@ pub struct ExtensionInstallation {
     pub destinations: Vec<String>,
 }
 
+/// The grant request and, for network access, who can read saved calls.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExtensionGrantView {
     #[serde(flatten)]

@@ -54,6 +54,8 @@ The local operations are `approval.status`, `approval.ask`, `approval.list`, `ap
 
 ## Files the operator writes
 
+`rtk ext grant` can allow an extension to send more than the original request contained. When you grant network access, members of the request can read the address and content of outgoing calls saved for retry while the outcome is open. The grant answer includes this disclosure.
+
 `rtk operator show KIND` prints one of this machine's provisioning files as JSON: its `value`, in which a byte string is `base64:…`, and the `digest` of the file. Save that, edit `value` and give it back with `rtk operator write KIND --from FILE`. It replaces the file once the program that reads it accepts it. If somebody changed the file since you read it, the answer is `cas-conflict` and nothing is written. For a file that does not exist yet `digest` is `null`. The kinds are `kt-trust`, `monitoring`, `public-fetch`, `public-fetch-proof`, `monitor-network`, `extensions`, `metadata-extension`, `custodian-network` and `journal-witnessing`. Files are found in the state directory; an identity authority and a separate broker keep theirs elsewhere, so give `--file PATH` for `monitor-network` and `journal-witnessing`. To start a `monitoring` file, use the `value` of `rtk operator show kt-trust` as its `kt`. Restart the program to use a new file.
 
 ## Waking a local agent
