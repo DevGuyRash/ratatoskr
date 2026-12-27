@@ -229,6 +229,13 @@ fn settle_one(
     Ok(Ok(()))
 }
 
+/// Neither a failed read nor a notice without its deletion proof
+/// establishes a complete burn feed (§8.5).
+pub(crate) fn pending(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(ctx.tx.exists("burn-sync-error", space.as_bytes())?
+        || ctx.tx.any_with_prefix(PENDING, space.as_bytes())?)
+}
+
 /// Judge again what waited.
 pub(crate) fn settle(
     ctx: &mut Ctx<'_>,

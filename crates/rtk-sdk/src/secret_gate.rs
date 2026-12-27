@@ -478,10 +478,7 @@ pub(crate) async fn take_feeds(
             let round = apply_feed_snapshot(ctx, at.as_ref(), only, &query, &snapshot, None)?;
             let mut waiting = false;
             for space in &query.spaces {
-                waiting |= ctx.tx.exists("burn-sync-error", space.as_bytes())?
-                    || ctx
-                        .tx
-                        .any_with_prefix("native-burn-pending", space.as_bytes())?;
+                waiting |= crate::burn_sync::pending(ctx, *space)?;
             }
             Ok((round, waiting))
         })
@@ -495,16 +492,29 @@ pub(crate) async fn read_feeds_of(
     client: &crate::BrokerClient,
     at: Option<Partner>,
 ) -> Result<bool> {
+    let only = client.successor_space;
+    let stale = |error, reason| match error {
+        SdkError::Outcome(outcome @ Outcome::PolicyInputStale) if only.is_some() => {
+            SdkError::RecoveryStep { outcome, reason }
+        }
+        other => other,
+    };
     for _ in 0..FEED_ROUNDS {
-        let (query, frame) = ask_feeds(endpoint, at, client.successor_space).await?;
-        let answer = client.domain(frame).await?;
+        let (query, frame) = ask_feeds(endpoint, at, only).await.map_err(|e| stale(e,
+            "This device lacks current membership records. Let it finish the replacement session and repeat the refresh."))?;
+        let answer = client.domain(frame).await.map_err(|e| stale(e,
+            "The replacement could not read current authority. Ask its operator to check the original journal and the applied membership."))?;
         if let (FeedRound::Complete, waiting) =
-            take_feeds(endpoint, at, client.successor_space, query, &answer).await?
+            take_feeds(endpoint, at, only, query, &answer).await.map_err(|e| stale(e,
+                "The replacement’s signed answer is behind this device. Ask the operator to compare its journal and clock with the last saved answer."))?
         {
             return Ok(waiting);
         }
     }
-    Err(Outcome::PolicyInputStale.into())
+    Err(stale(
+        Outcome::PolicyInputStale.into(),
+        "Authority catch-up is incomplete. Keep the replacement connected and repeat the refresh from the saved position.",
+    ))
 }
 
 /// Apply the broker's current authority heads. Returns whether a burn they named still waits for the

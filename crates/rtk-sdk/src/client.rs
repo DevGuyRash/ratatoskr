@@ -369,9 +369,20 @@ impl BrokerClient {
     pub async fn refresh_authority(&self) -> Result<()> {
         self.synchronize_burns().await?;
         if crate::secret_gate::refresh_authority(&self.endpoint, self).await?
-            && self.successor_space.is_some()
+            && let Some(space) = self.successor_space
         {
-            return Err(Outcome::PolicyInputStale.into());
+            // A new snapshot can name burns after the last page we saw.
+            // Read their proofs before judging the scoped feed incomplete.
+            self.synchronize_burns_in(vec![space]).await?;
+            self.endpoint.run(move |ctx| {
+                if crate::burn_sync::pending(ctx, space)? {
+                    return Err(SdkError::RecoveryStep {
+                        outcome: Outcome::PolicyInputStale,
+                        reason: "A reported deletion still needs its proof. Ask the replacement operator to restore the signed burn history and let the device catch up.",
+                    });
+                }
+                Ok(())
+            }).await?;
         }
         Ok(())
     }

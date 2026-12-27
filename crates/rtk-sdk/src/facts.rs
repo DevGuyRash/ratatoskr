@@ -2117,10 +2117,7 @@ pub(crate) fn require_appointed_feeds(ctx: &Ctx<'_>, space: SpaceId) -> Result<(
     if crate::rejoin::restore_unresolved(ctx.tx, space)?
         || !crate::sequencer::followed(ctx, space)?
         || !feeds_fresh(&marks_in(ctx, space)?, ctx.now)
-        || ctx.tx.exists("burn-sync-error", space.as_bytes())?
-        || ctx
-            .tx
-            .any_with_prefix("native-burn-pending", space.as_bytes())?
+        || crate::burn_sync::pending(ctx, space)?
     {
         return Err(Outcome::PolicyInputStale.into());
     }
