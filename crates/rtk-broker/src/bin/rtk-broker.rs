@@ -130,26 +130,18 @@ fn serve() -> ExitCode {
                 };
             }
             let result = match (action.to_str(), input.to_str(), operands.get(1)) {
-                (Some("--recover-journals"), Some(name), None) => mirror::recover(&config, Source::Partner(name)).await,
-                (Some("--import-journals"), _, None) => mirror::recover(&config, Source::File(input.as_ref())).await,
-                (Some("--mirror-status"), Some(name), None) => mirror::status(&config, name),
-                (Some("--export-mirror"), Some(name), Some(file)) => mirror::export(&config, name, file.as_ref()),
+                (Some("--recover-journals"), Some(name), None) => mirror::recover(&config, Source::Partner(name)).await.map(Some),
+                (Some("--import-journals"), _, None) => mirror::recover(&config, Source::File(input.as_ref())).await.map(Some),
+                (Some("--mirror-status"), Some(name), None) => mirror::status(&config, name).map(|report| {println!("{name} {report}");None}),
+                (Some("--export-mirror"), Some(name), Some(file)) => mirror::export(&config, name, file.as_ref()).map(|report|{println!("{name} {report}");None}),
                 _ => return usage(),
             };
             return match result {
-                Ok([authority,evidence]) => {
-                    if action=="--mirror-status" || action=="--export-mirror" {
-                        match mirror::describe(&config,input.to_str().unwrap_or_default(),[authority,evidence]) {
-                            Ok(status)=>println!("{status}"),
-                            Err(e)=>{eprintln!("{e}");return ExitCode::FAILURE;}
-                        }
-                    }else {
-                        println!("Verified through witnessed positions, authority={authority} evidence={evidence}");
-                    }
-                    if action == "--recover-journals" || action == "--import-journals" {
-                        if let Ok(summary) = std::fs::read_to_string(config.state.dir.join(mirror::RETURN_REPORT)) {println!("{summary}");}
-                        println!("Later activity is unknown. Run the ordinary --restore checks before serving.");
-                    }
+                Ok(None)=>ExitCode::SUCCESS,
+                Ok(Some([authority,evidence])) => {
+                    println!("Verified through witnessed positions, authority={authority} evidence={evidence}");
+                    if let Ok(summary) = std::fs::read_to_string(config.state.dir.join(mirror::RETURN_REPORT)) {println!("{summary}");}
+                    println!("Later activity is unknown. Run the ordinary --restore checks before serving.");
                     ExitCode::SUCCESS
                 }
                 Err(error) => {

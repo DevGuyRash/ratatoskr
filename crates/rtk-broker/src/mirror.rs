@@ -134,12 +134,12 @@ fn lookup(db: &Connection, evidence: bool, scope: Scope, position: u64) -> Broke
 /// Verify every retained signature and link up to both advertised heads. Counts are
 /// authority then evidence. Missing records never count as a completed mirror.
 pub fn inspect(state: &Path, key: &VerifyingKey) -> BrokerResult<[u64; 2]> {
-    walk(state, key, |_| Ok(()))
+    walk(state, key, |_| Ok(())).map(|report| report.verified)
 }
 
 /// Check a configured owner's retained copy or write a portable sealed stream. No
 /// SQLite file from a partner is ever opened by the recovering operator.
-pub fn export(config: &crate::BrokerConfig, name: &str, target: &Path) -> BrokerResult<[u64; 2]> {
+pub fn export(config: &crate::BrokerConfig, name: &str, target: &Path) -> BrokerResult<Report> {
     use std::io::Write;
     let key = pinned(config, name)?;
     let mut out = rtk_crypto::private_fs::create(target)
@@ -155,37 +155,35 @@ pub fn export(config: &crate::BrokerConfig, name: &str, target: &Path) -> Broker
 }
 
 /// The signature and chain check for the operator of the holding broker.
-pub fn status(config: &crate::BrokerConfig, name: &str) -> BrokerResult<[u64; 2]> {
-    inspect(&config.state.dir, &pinned(config, name)?)
+pub fn status(config: &crate::BrokerConfig, name: &str) -> BrokerResult<Report> {
+    walk(&config.state.dir, &pinned(config, name)?, |_| Ok(()))
 }
 
-/// Show both the verified prefix and the checkpoint still owed, even on export.
-pub fn describe(
-    config: &crate::BrokerConfig,
-    name: &str,
-    counts: [u64; 2],
-) -> BrokerResult<String> {
-    use rtk_env::Clock;
-    let key = pinned(config, name)?;
-    let latest = read_heads(&path(
-        &config.state.dir.join("peer-heads"),
-        BrokerId::from_key(&key),
-    ))?;
-    latest.check_extension(None, rtk_env::SystemClock.now())?;
-    let mut target = [0u64; 2];
-    for (kind, h) in streams(&latest) {
-        let n = &mut target[usize::from(kind)];
-        *n = n.checked_add(h.position).ok_or_else(invalid)?;
+/// A single view of both checkpoints, also used by the export writer.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Report {
+    pub verified: [u64; 2],
+    pub latest: [u64; 2],
+    pub caught_up: bool,
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = if self.caught_up {
+            "caught up"
+        } else {
+            "behind, preserve the newer evidence"
+        };
+        write!(
+            f,
+            "{state}. Verified prefix authority={} evidence={}. Latest heads authority={} evidence={}.",
+            self.verified[0], self.verified[1], self.latest[0], self.latest[1]
+        )
     }
-    let state = if counts == target {
-        "caught up"
-    } else {
-        "behind, preserve the newer evidence"
-    };
-    Ok(format!(
-        "{name} {state}. Verified prefix authority={} evidence={}. Latest heads authority={} evidence={}.",
-        counts[0], counts[1], target[0], target[1]
-    ))
+}
+
+fn same_positions(heads: &WitnessedHeads, latest: &WitnessedHeads) -> bool {
+    heads.origin == latest.origin && streams(heads).eq(streams(latest))
 }
 
 fn pinned(config: &crate::BrokerConfig, name: &str) -> BrokerResult<VerifyingKey> {
@@ -204,7 +202,7 @@ fn walk(
     state: &Path,
     key: &VerifyingKey,
     mut visit: impl FnMut(&[u8]) -> BrokerResult<()>,
-) -> BrokerResult<[u64; 2]> {
+) -> BrokerResult<Report> {
     use rtk_env::Clock;
     let file = path(&state.join("peer-heads"), BrokerId::from_key(key));
     let heads = read_heads(&file.with_extension("complete"))?;
@@ -228,7 +226,16 @@ fn walk(
         let count = &mut counts[usize::from(evidence)];
         *count = count.checked_add(end.position).ok_or_else(invalid)?;
     }
-    Ok(counts)
+    let mut target = [0u64; 2];
+    for (kind, h) in streams(&latest) {
+        let n = &mut target[usize::from(kind)];
+        *n = n.checked_add(h.position).ok_or_else(invalid)?;
+    }
+    Ok(Report {
+        verified: counts,
+        latest: target,
+        caught_up: same_positions(&heads, &latest),
+    })
 }
 
 /// Why a partner stopped advancing the copy.
@@ -643,7 +650,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             let latest: WitnessedHeads = decode(&record(&mut input, MAX_HEADS)?)?;
             let heads: WitnessedHeads = decode(&record(&mut input, MAX_HEADS)?)?;
             latest.check_after_succession(&heads, SystemClock.now())?;
-            if heads.origin != latest.origin || !streams(&heads).eq(streams(&latest)) {
+            if !same_positions(&heads, &latest) {
                 return Err(BrokerError::Config("the exported prefix is behind the partner's latest witnessed positions. Preserve this file and obtain the remaining entries".into()));
             }
             (Transfer::File(input), heads)

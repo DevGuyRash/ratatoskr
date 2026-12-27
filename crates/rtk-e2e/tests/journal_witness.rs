@@ -1545,7 +1545,9 @@ async fn journal_return(env: Env, large: bool) {
     let mut holder_config = rtk_broker::BrokerConfig::load(&partner_config).unwrap();
     holder_config.state.dir = env.path(&remote.stores.state);
     assert_eq!(
-        rtk_broker::mirror::export(&holder_config, &home.name, &package).unwrap(),
+        rtk_broker::mirror::export(&holder_config, &home.name, &package)
+            .unwrap()
+            .verified,
         counts
     );
     assert_eq!(
@@ -1578,8 +1580,8 @@ async fn journal_return(env: Env, large: bool) {
     std::fs::write(file.with_extension("complete"), first_complete.unwrap()).unwrap();
     let partial = independent.path().join("partial");
     let prefix = rtk_broker::mirror::export(&holder_config, &home.name, &partial).unwrap();
-    assert!(prefix[1] < counts[1]);
-    let status = rtk_broker::mirror::describe(&holder_config, &home.name, prefix).unwrap();
+    assert!(prefix.verified[1] < counts[1]);
+    let status = prefix.to_string();
     assert!(
         status.contains("behind") && status.contains(&format!("evidence={previous}")),
         "{status}"
@@ -1588,6 +1590,41 @@ async fn journal_return(env: Env, large: bool) {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("behind"), "{error}");
+    // Identical positions across a change of origin are still two snapshots.
+    let latest_file = file.with_extension("rce");
+    let original = std::fs::read(&latest_file).unwrap();
+    let heads: Vec<_> = anchor.authority.iter().map(|h| h.journal_head).collect();
+    let old = witnessed(&heads, &log_key(7));
+    let mut changed = old.clone();
+    changed.origin = "successor.example/journals".into();
+    let leaves: Vec<_> = heads
+        .iter()
+        .map(|h| rtk_kt::encode_journal_head(h).unwrap())
+        .collect();
+    let successor = cosigned_log(&changed.origin, &leaves, &log_key(7));
+    for (h, proof) in changed.authority.iter_mut().zip(successor.proofs) {
+        h.checkpoint = successor.note.clone();
+        h.inclusion_proof = proof;
+    }
+    std::fs::write(
+        file.with_extension("complete"),
+        rtk_codec::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&latest_file, rtk_codec::to_vec(&changed).unwrap()).unwrap();
+    let switched = independent.path().join("switched");
+    let exported = rtk_broker::mirror::export(&holder_config, &home.name, &switched).unwrap();
+    assert_eq!(
+        exported,
+        rtk_broker::mirror::status(&holder_config, &home.name).unwrap()
+    );
+    assert_eq!(exported.verified, exported.latest);
+    assert!(!exported.caught_up);
+    let error = rtk_broker::mirror::recover(&config, Source::File(&switched))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("behind"), "{error}");
+    std::fs::write(&latest_file, original).unwrap();
     rusqlite::Connection::open(file)
         .unwrap()
         .execute("DELETE FROM entries WHERE pos=1", [])

@@ -321,11 +321,10 @@ pub async fn run(step: Step) -> Result<()> {
             layout.require()?;
             let status=rtk_broker::BrokerConfig::load(&layout.broker_configuration())
                 .and_then(|config| {
-                    let counts=match to {
+                    match to {
                         Some(path) => rtk_broker::mirror::export(&config,&owner,&path),
                         None=>rtk_broker::mirror::status(&config,&owner),
-                    }?;
-                    rtk_broker::mirror::describe(&config,&owner,counts)
+                    }
                 })
                     .map_err(|e| Error::Explained {
                         outcome: e.outcome(),
@@ -333,7 +332,9 @@ pub async fn run(step: Step) -> Result<()> {
                             "No complete partner copy verified for {owner}. Check the name, free space and mirror log. Do not send a partial file. {e}"
                         ),
                     })?;
-            println!("{status} Only the owner can compare with the latest independent heads.");
+            println!(
+                "{owner} {status} Only the owner can compare with the latest independent heads."
+            );
             Ok(())
         }
         Step::Resume {
