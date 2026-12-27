@@ -2345,3 +2345,88 @@ async fn a_repeated_parent_cancellation_rechecks_outstanding_child_leases() {
     }
     life.close().await;
 }
+
+/// §6.5, §8.4. The reader lost the appointment body, but receives both
+/// the authority's dispute and its resolution as ordinary messages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_erased_appointment_still_protects_disputed_evidence() {
+    let mut life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    life.admit_newcomer().await;
+    let space = life.space();
+    let request = life.ask(244, None).await;
+    life.answer(request, b"done").await;
+    let evidence = life
+        .about(
+            0,
+            request,
+            "protected",
+            Some(BurnTrigger::OnDisputeClose),
+            None,
+        )
+        .await;
+    drop(life.api.remove(2));
+    drop(life.f.members.remove(2));
+    let owner = life.f.members[0].endpoint();
+    let party = life.f.members[1].endpoint();
+    let id = owner
+        .coordinate(
+            space,
+            rtk_delivery::CoordinationCommand::AcceptanceAuthority {
+                request,
+                authority: life.f.members[1].principal(),
+            },
+        )
+        .await
+        .unwrap();
+    let appointment = life.accepted(0, id).await;
+    let burn = owner.request_burn(appointment).await.unwrap();
+    life.f.members[0]
+        .sequencer()
+        .await
+        .unwrap()
+        .burn(burn)
+        .await
+        .unwrap();
+    until(async || life.host(appointment).await.is_none()).await;
+    let id = party
+        .dispute_request(space, request, "check".into(), false)
+        .await
+        .unwrap();
+    let dispute = life.accepted(1, id).await;
+    let runtime = support::open_runtime(life.f.dirs[2].path()).await;
+    support::connect(&runtime, &life.f.address).await;
+    let reader = runtime.endpoint();
+    until(async || reader.space_info(space).await.unwrap().cursor >= dispute.seq).await;
+    assert!(reader.body(appointment).await.is_err());
+    assert!(reader.body(evidence).await.is_ok());
+    let id = party
+        .dispute_request(space, request, "checked".into(), true)
+        .await
+        .unwrap();
+    let resolution = life.accepted(1, id).await;
+    until(async || reader.space_info(space).await.unwrap().cursor >= resolution.seq).await;
+    assert!(
+        reader.body(resolution).await.is_ok(),
+        "a proven resolution must be readable"
+    );
+    assert_eq!(
+        reader
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        rtk_delivery::RequestState::DisputeClosed
+    );
+    until(async || {
+        !reader
+            .message_tombstones(evidence)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    drop(runtime);
+    life.close().await;
+}

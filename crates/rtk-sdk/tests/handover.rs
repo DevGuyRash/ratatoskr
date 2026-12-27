@@ -331,6 +331,32 @@ async fn last_decline(revoked: bool) {
         );
         check(endpoint).await;
     }
+    #[cfg(feature = "test-support")]
+    if !revoked {
+        let before = worker.false_anchor(space).await.unwrap();
+        let cancel = bob
+            .endpoint
+            .safety_control(
+                space,
+                rtk_delivery::SafetyCommand::Cancel {
+                    request,
+                    cleanup: vec![],
+                    reason: "already exhausted".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let seq = client.wait_accepted(cancel, WAIT).await.unwrap();
+        eventually(worker, || async {
+            worker.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        assert_eq!(
+            before,
+            worker.false_anchor(space).await.unwrap(),
+            "cancellation reopened an exhausted timeline"
+        );
+    }
     first_client.close().await;
     client.close().await;
     world::shutdown(w).await;
@@ -596,6 +622,8 @@ enum WorkerAction {
     DeclineBefore,
     DeclineAfter,
     LeaseExpires,
+    WindDown,
+    Force,
 }
 
 /// The requester queues its signed cancellation offline. The broker's order,
@@ -603,11 +631,13 @@ enum WorkerAction {
 async fn queued_cancel(action: WorkerAction) {
     use rtk_delivery::{CancellationState, CleanupStep, SafetyCommand, SafetyView};
     let expires = matches!(action, WorkerAction::LeaseExpires);
-    let claim_first = matches!(action, WorkerAction::ClaimBefore) || expires;
+    let renewing = matches!(action, WorkerAction::WindDown | WorkerAction::Force);
+    let forced = matches!(action, WorkerAction::Force);
+    let claim_first = matches!(action, WorkerAction::ClaimBefore) || expires || renewing;
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
         &rtk_env::SystemClock,
     )));
-    let w = if expires {
+    let w = if expires || renewing {
         let pki = world::broker_pki_at(clock.clone());
         let alice = common::Member::enroll(&pki, 311, rtk_proto::PrincipalKind::Human).await;
         world::connect_world(pki, alice).await
@@ -670,7 +700,7 @@ async fn queued_cancel(action: WorkerAction) {
             space,
             SafetyCommand::Cancel {
                 request,
-                cleanup: if expires {
+                cleanup: if expires || forced {
                     vec![CleanupStep {
                         request: step,
                         deadline: w.pki.now().saturating_add(DurationMs::from_mins(5)),
@@ -693,14 +723,16 @@ async fn queued_cancel(action: WorkerAction) {
         first_client.wait_accepted(id, WAIT).await.unwrap();
     };
     let generation = Generation(2);
-    if expires {
+    if expires || renewing {
         let lease = DurationMs::from_secs(2);
         let id = worker
             .claim_for(space, thread, request, generation, lease)
             .await
             .unwrap();
         w.client.wait_accepted(id, WAIT).await.unwrap();
-        clock.advance(lease);
+        if expires {
+            clock.advance(lease);
+        }
     } else if claim_first {
         let id = worker
             .claim(space, thread, request, generation)
@@ -725,7 +757,64 @@ async fn queued_cancel(action: WorkerAction) {
             .first()
             .is_some_and(|row| row.seq == target.seq)
     };
-    if matches!(action, WorkerAction::ClaimBefore) {
+    if renewing {
+        let renew = worker
+            .renew_for(
+                space,
+                thread,
+                request,
+                "winding down".into(),
+                generation,
+                DurationMs::from_secs(30),
+            )
+            .await
+            .unwrap();
+        let seq = w.client.wait_accepted(renew, WAIT).await.unwrap();
+        eventually(worker, || async {
+            worker.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        clock.advance(DurationMs::from_secs(3));
+        let progress = worker
+            .progress(space, thread, request, "finishing".into(), generation)
+            .await
+            .unwrap();
+        let seq = w.client.wait_accepted(progress, WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        assert!(stored().await && worker.body(target).await.is_ok());
+    }
+    if forced {
+        let cancel = bob
+            .endpoint
+            .safety_control(
+                space,
+                SafetyCommand::Cancel {
+                    request,
+                    cleanup: vec![],
+                    reason: "force the end".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let seq = client.wait_accepted(cancel, WAIT).await.unwrap();
+        eventually(worker, || async {
+            worker.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let Some(SafetyView::Cancellation(end)) =
+            worker.cancellation(space, request).await.unwrap()
+        else {
+            panic!("missing forced end")
+        };
+        assert_eq!(end.state(), CancellationState::ForceClosed);
+        assert_eq!(
+            end.force_close_record().unwrap().outstanding_cleanup,
+            [step]
+        );
+    } else if matches!(action, WorkerAction::ClaimBefore | WorkerAction::WindDown) {
         assert!(worker.cancellation(space, request).await.unwrap().is_some());
         assert!(
             worker.body(target).await.is_ok(),
@@ -811,6 +900,16 @@ async fn queued_cancel(action: WorkerAction) {
             panic!("missing cleanup")
         };
         assert_eq!(done.state(), CancellationState::CleanedUp);
+    } else if forced {
+        assert_eq!(cancellation.state(), CancellationState::ForceClosed);
+        assert_eq!(
+            bob.endpoint
+                .force_close_report(space, request)
+                .await
+                .unwrap()
+                .outstanding_cleanup,
+            [step]
+        );
     } else if claim_first {
         assert_eq!(cancellation.state(), CancellationState::Stopped);
     } else {
@@ -839,4 +938,14 @@ async fn a_queued_cancellation_closes_when_the_holder_declines() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_cancellation_after_lease_expiry_allows_requester_cleanup() {
     queued_cancel(WorkerAction::LeaseExpires).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopping_holder_renews_reports_progress_and_stops() {
+    queued_cancel(WorkerAction::WindDown).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_cancellation_forces_an_end_without_claiming_the_holder_stopped() {
+    queued_cancel(WorkerAction::Force).await;
 }
