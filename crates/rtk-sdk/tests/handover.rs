@@ -595,14 +595,25 @@ enum WorkerAction {
     ClaimBefore,
     DeclineBefore,
     DeclineAfter,
+    LeaseExpires,
 }
 
 /// The requester queues its signed cancellation offline. The broker's order,
 /// including intervening claims and declines, decides when work stopped.
 async fn queued_cancel(action: WorkerAction) {
-    let claim_first = matches!(action, WorkerAction::ClaimBefore);
-    use rtk_delivery::SafetyCommand;
-    let w = world::world().await;
+    use rtk_delivery::{CancellationState, CleanupStep, SafetyCommand, SafetyView};
+    let expires = matches!(action, WorkerAction::LeaseExpires);
+    let claim_first = matches!(action, WorkerAction::ClaimBefore) || expires;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let w = if expires {
+        let pki = world::broker_pki_at(clock.clone());
+        let alice = common::Member::enroll(&pki, 311, rtk_proto::PrincipalKind::Human).await;
+        world::connect_world(pki, alice).await
+    } else {
+        world::world().await
+    };
     let space = world::bare_space(&w).await;
     let BetweenWorkers {
         first,
@@ -652,13 +663,22 @@ async fn queued_cancel(action: WorkerAction) {
     let target = bob.endpoint.sent_ref(input).await.unwrap();
     eventually(worker, || async { worker.body(target).await.is_ok() }).await;
     client.close().await;
+    let step = RequestId::from_bytes([119; 16]);
     let cancel = bob
         .endpoint
         .safety_control(
             space,
             SafetyCommand::Cancel {
                 request,
-                cleanup: Vec::new(),
+                cleanup: if expires {
+                    vec![CleanupStep {
+                        request: step,
+                        deadline: w.pki.now().saturating_add(DurationMs::from_mins(5)),
+                        completed_at: None,
+                    }]
+                } else {
+                    vec![]
+                },
                 reason: "stop".into(),
             },
         )
@@ -673,7 +693,15 @@ async fn queued_cancel(action: WorkerAction) {
         first_client.wait_accepted(id, WAIT).await.unwrap();
     };
     let generation = Generation(2);
-    if claim_first {
+    if expires {
+        let lease = DurationMs::from_secs(2);
+        let id = worker
+            .claim_for(space, thread, request, generation, lease)
+            .await
+            .unwrap();
+        w.client.wait_accepted(id, WAIT).await.unwrap();
+        clock.advance(lease);
+    } else if claim_first {
         let id = worker
             .claim(space, thread, request, generation)
             .await
@@ -697,7 +725,7 @@ async fn queued_cancel(action: WorkerAction) {
             .first()
             .is_some_and(|row| row.seq == target.seq)
     };
-    if claim_first {
+    if matches!(action, WorkerAction::ClaimBefore) {
         assert!(worker.cancellation(space, request).await.unwrap().is_some());
         assert!(
             worker.body(target).await.is_ok(),
@@ -751,6 +779,43 @@ async fn queued_cancel(action: WorkerAction) {
             .state,
         RequestState::OperationallyClosed
     );
+    let Some(SafetyView::Cancellation(cancellation)) =
+        worker.cancellation(space, request).await.unwrap()
+    else {
+        panic!("missing cancellation")
+    };
+    if expires {
+        assert_eq!(cancellation.state(), CancellationState::Stopped);
+        let generation = Generation(0);
+        for command in [
+            SafetyCommand::Cleanup {
+                request,
+                step,
+                generation,
+            },
+            SafetyCommand::CleanedUp {
+                request,
+                generation,
+            },
+        ] {
+            let id = bob.endpoint.safety_control(space, command).await.unwrap();
+            let seq = client.wait_accepted(id, WAIT).await.unwrap();
+            eventually(worker, || async {
+                worker.space_info(space).await.unwrap().cursor >= seq
+            })
+            .await;
+        }
+        let Some(SafetyView::Cancellation(done)) =
+            worker.cancellation(space, request).await.unwrap()
+        else {
+            panic!("missing cleanup")
+        };
+        assert_eq!(done.state(), CancellationState::CleanedUp);
+    } else if claim_first {
+        assert_eq!(cancellation.state(), CancellationState::Stopped);
+    } else {
+        assert_eq!(cancellation.state(), CancellationState::CleanedUp);
+    }
     first_client.close().await;
     client.close().await;
     world::shutdown(w).await;
@@ -769,4 +834,9 @@ async fn a_queued_cancellation_closes_after_an_intervening_decline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_cancellation_closes_when_the_holder_declines() {
     queued_cancel(WorkerAction::DeclineAfter).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_cancellation_after_lease_expiry_allows_requester_cleanup() {
+    queued_cancel(WorkerAction::LeaseExpires).await;
 }
