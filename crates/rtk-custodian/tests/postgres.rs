@@ -264,18 +264,32 @@ async fn a_lost_commit_answer_does_not_poison_the_next_request() {
         BEGIN PERFORM pg_advisory_xact_lock(711); RETURN NEW; END $$;
         CREATE CONSTRAINT TRIGGER delayed AFTER UPDATE ON custodian_head
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION delay_commit();
-        BEGIN; SELECT pg_advisory_xact_lock(711);
     ",
         )
+        .await
+        .unwrap();
+    // Commit the DDL before taking the advisory lock. Otherwise BEGIN
+    // extends the implicit batch transaction and holds the schema lock too.
+    blocker
+        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(711)")
         .await
         .unwrap();
     let reader = pool.get().await.unwrap();
     let block_confirmation = async {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !blocker.query_one("SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND objid=711 AND NOT granted)", &[]).await.unwrap().get::<_, bool>(0) {
+            let waiting = "SELECT EXISTS (SELECT FROM pg_locks
+                WHERE locktype='advisory' AND objid=711 AND NOT granted)";
+            while !blocker
+                .query_one(waiting, &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .expect("the deferred trigger is waiting at COMMIT");
         reader
             .batch_execute("BEGIN; LOCK TABLE custodian_head IN ACCESS EXCLUSIVE MODE")
             .await
