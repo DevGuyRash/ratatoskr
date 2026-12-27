@@ -13,7 +13,9 @@ mod support;
 use rtk_api::{dto::*, ops};
 use rtk_proto::{Audience, Payload, TextPayload};
 use rtk_sdk::{BrokerClient, Compose, HistoryStatus, StateConfirmation};
-use rtk_types::{BurnClass, BurnTrigger, DurationMs, MessageRef, Outcome, RetentionClass};
+use rtk_types::{
+    BurnClass, BurnTrigger, DurationMs, HasOutcome, MessageRef, Outcome, RetentionClass,
+};
 use support::{Fixture, WAIT, until};
 
 struct Away {
@@ -854,5 +856,189 @@ async fn three_thousand_burned_positions_hold_nothing_up() {
         rtk_sdk::ClientStatus::Connected { .. }
     ));
     back.close().await;
+    away.f.close().await;
+}
+
+#[derive(serde::Serialize)]
+struct LeaveBody {
+    principal: rtk_types::PrincipalId,
+    devices: std::collections::BTreeSet<rtk_types::DeviceId>,
+}
+const STOP: &str = "rtk-sdk.andon/2";
+const LEAVE: &str = "rtk-sdk.leave-request";
+impl Away {
+    async fn control(&self, member: usize, name: &str, body: Vec<u8>) -> Compose {
+        let info = self
+            .endpoint(member)
+            .space_info(self.f.space)
+            .await
+            .unwrap();
+        let name = name.into();
+        let payload = Payload::Control(rtk_proto::ControlPayload::Domain { name, body });
+        Compose::new(self.f.space, info.main_thread, payload)
+    }
+    /// The third member's modified client sends a control whose content the broker drops after `kept`.
+    /// Its own device holds it for void. An honest client sends no such thing.
+    async fn short_lived(&self, name: &str, body: Vec<u8>, kept: DurationMs) -> MessageRef {
+        let kept = RetentionClass::new(DurationMs::ZERO, Some(kept)).unwrap();
+        let mut honest = self.control(2, name, body.clone()).await;
+        honest.retention = Some(kept);
+        let refused = self.endpoint(2).send(honest).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+        let under = (kept, rtk_proto::HeaderBurnClass::default());
+        let compose = self.control(2, name, body).await;
+        let sent = self.endpoint(2).send_under(compose, under, None);
+        let sent = sent.await.unwrap();
+        let client = self.f.members[2].sequencer().await.unwrap();
+        let void = client.wait_accepted(sent, WAIT).await.unwrap_err();
+        assert_eq!(void.outcome(), Outcome::HeaderMismatch);
+        self.last_of_third().await
+    }
+    /// What the third member's device sent last, void or not.
+    async fn last_of_third(&self) -> MessageRef {
+        let history = self.endpoint(2).history(self.f.space).await.unwrap();
+        let third = self.f.members[2].principal();
+        let own = history.iter().filter(|entry| entry.sender == third);
+        own.map(|entry| entry.message)
+            .max_by_key(|of| of.seq)
+            .unwrap()
+    }
+    /// The daemon of `member` loses its connection.
+    async fn stopped(&self, member: usize) {
+        let client = self.f.members[member].sequencer().await.unwrap();
+        client.stop().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    async fn reaches(&self, member: usize, seq: rtk_types::Seq) {
+        until(async || {
+            let info = self.endpoint(member).space_info(self.f.space).await;
+            info.unwrap().cursor >= seq
+        })
+        .await;
+    }
+}
+
+/// PRD §8.3: the broker drops a control's content when the ceiling in its header is over. The third
+/// member may stop agents, and stops them for a millisecond, so that nobody can read it, and then for a
+/// second while the owner is away. Everybody sees by the header that it stops nobody. The owner lacks
+/// nothing by it, its agents go on, and it removes that member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_is_gone_before_it_is_read_holds_nobody() {
+    let away = Away::of_three().await;
+    let space = away.f.space;
+    let write = rtk_sdk::RoleWrite {
+        role: "stopper".into(),
+        expected: rtk_types::Generation(0),
+        rights: [rtk_policy::Right::new("andon").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [away.f.members[2].principal()].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "may stop agents".into(),
+        stop: Default::default(),
+    };
+    let role = away
+        .endpoint(0)
+        .write_role(space, write, rtk_sdk::RoleMutation::Create);
+    let client = away.f.members[0].sequencer().await.unwrap();
+    client
+        .wait_accepted(role.await.unwrap(), WAIT)
+        .await
+        .unwrap();
+    for member in 1..3 {
+        until(async || {
+            let role = away.endpoint(member).role_record(space, "stopper".into());
+            role.await.is_ok()
+        })
+        .await;
+    }
+    let stop = (
+        rtk_sdk::AndonScope::Space,
+        rtk_proto::AndonControl::StopExecution,
+        true,
+    );
+    let stop = rtk_codec::to_vec(&stop).unwrap();
+    let at_once = DurationMs::from_millis(1);
+    let first = away.short_lived(STOP, stop.clone(), at_once).await;
+    for member in 0..2 {
+        away.reaches(member, first.seq).await;
+    }
+    away.stopped(0).await;
+    let second = away.short_lived(STOP, stop, DurationMs::from_secs(1)).await;
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let back = away.connect(0).await;
+    for member in 0..2 {
+        away.reaches(member, second.seq).await;
+        let endpoint = away.endpoint(member);
+        let info = endpoint.space_info(space).await.unwrap();
+        assert!(!info.agents_held, "member {member}");
+        assert!(endpoint.andons(space).await.unwrap().is_empty());
+        let sure = endpoint.state_confirmation(space).await.unwrap();
+        assert_eq!(sure, StateConfirmation::Confirmed, "member {member}");
+    }
+    // The broker had dropped the content by then.
+    away.endpoint(0).body(second).await.map(drop).unwrap_err();
+    let device = away.endpoint(2).device();
+    let removal = away.endpoint(0).remove_device(space, device).await;
+    back.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+    back.close().await;
+    away.f.close().await;
+}
+
+/// PRD §4.6, §8.3: a request to leave that is gone after a second takes nobody out. Otherwise those who
+/// read it would remove the member, and the owner, who was away, would take their commit for one that
+/// nobody had the right to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_to_leave_that_is_gone_before_it_is_read_removes_nobody() {
+    let away = Away::of_three().await;
+    let space = away.f.space;
+    away.stopped(0).await;
+    let leave = LeaveBody {
+        principal: away.f.members[2].principal(),
+        devices: [away.endpoint(2).device()].into(),
+    };
+    let leave = rtk_codec::to_vec(&leave).unwrap();
+    let asked = away
+        .short_lived(LEAVE, leave, DurationMs::from_secs(1))
+        .await;
+    away.reaches(1, asked.seq).await;
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let back = away.connect(0).await;
+    away.reaches(0, asked.seq).await;
+    // Whoever may remove a member that asked to leave does so within that time.
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    for member in 0..2 {
+        let info = away.endpoint(member).space_info(space).await.unwrap();
+        assert_eq!(info.state, rtk_sdk::SpaceState::Active, "member {member}");
+        assert_eq!(info.members.len(), 3, "member {member}");
+        assert!(!info.agents_held, "member {member}");
+    }
+    back.close().await;
+    away.f.close().await;
+}
+
+/// PRD §8.6: its sender cannot burn a request to leave, nor the certificate of the key it signs grants
+/// with, before everybody has read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_burns_a_request_to_leave_or_a_certificate() {
+    let away = Away::of_three().await;
+    let client = away.f.members[2].sequencer().await.unwrap();
+    for name in [LEAVE, "rtk-sdk.capability-issuer/1"] {
+        // Its header says what it is, whatever it contains.
+        let compose = away.control(2, name, vec![0]).await;
+        let sent = away.endpoint(2).send(compose).await.unwrap();
+        client
+            .wait_accepted(sent, WAIT)
+            .await
+            .map(drop)
+            .unwrap_err();
+        let sent = away.last_of_third().await;
+        let request = away.endpoint(2).request_burn(sent).await;
+        let refused = match request {
+            Ok(request) => client.burn(request).await.map(drop).unwrap_err(),
+            Err(error) => panic!("its client asks: {error:?}"),
+        };
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied, "{name}");
+    }
     away.f.close().await;
 }
