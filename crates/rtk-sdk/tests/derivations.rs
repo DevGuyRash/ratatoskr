@@ -495,6 +495,13 @@ async fn derivatives<P, J>(
             .any(|w| w == copy.header_digest.as_bytes())
     );
     assert!(fields.contains_key("grant") && fields.contains_key("files"));
+    let shown = content.manifest.statement.without_source();
+    assert!(
+        serde_json::to_value(shown)
+            .unwrap()
+            .get("binding")
+            .is_none()
+    );
     let binding = content.manifest.statement.binding.unwrap();
     assert_eq!(question.salt, binding.salt);
     assert_ne!(binding.opening, question.salt);
