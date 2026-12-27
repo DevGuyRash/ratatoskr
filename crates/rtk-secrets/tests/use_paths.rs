@@ -1534,7 +1534,9 @@ fn sequenced_admission_preflights_before_writing_the_register() {
         run(&p, &mut state, &mut l, &c, 2, now())
             .unwrap_err()
             .outcome(),
-        Outcome::SecretUseDenied { reason: None }
+        Outcome::SecretUseDenied {
+            reason: Some(rtk_types::SecretUseDeniedReason::RateLimit)
+        }
     );
     assert_eq!(register.remaining(), 1);
     assert_eq!(l.reserved_factor(), 2);
