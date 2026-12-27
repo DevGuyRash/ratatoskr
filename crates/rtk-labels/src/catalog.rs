@@ -106,6 +106,7 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "The sending principal and device (every submission is authenticated; no sender privacy from the host, §12.8).",
     "Recipients and timestamps, the thread ID, each message's audience and wake targets. Audience expansions and subscription changes are visible as such.",
     "Sizes, padded to the space's size buckets.",
+    "For ordinary uploads, the upload time and, per use, the ciphertext hash, acceptance time and retention class. No message ID or file list is sent with a use. Timing and class can identify a message (§7.9, §8.3).",
     "For timed uploads, each ciphertext hash and deletion deadline, and which uploads belong to the same message (§7.9, §8.3).",
     "The message kind and operation class, including that a message carries a sealed secret (kind: secret) or a register write (kind: state), including the reservation writes of a sequenced secret budget (§7.11).",
     "Request IDs and their ancestry, claimed state transitions and their generations, and hop counts.",
