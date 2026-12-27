@@ -319,7 +319,9 @@ impl Endpoint {
 
     /// A dedicated original pair and its successors use the same scoped transport.
     pub async fn uses_space_session(&self, space: SpaceId) -> Result<bool> {
-        self.run(move |ctx| Ok(current(ctx.tx, space)?.is_some()))
+        // Exclude retired scopes from the home session too, even if
+        // the source was never moved before this appointment.
+        self.run(move |ctx| Ok(retired(ctx.tx, space)? || current(ctx.tx, space)?.is_some()))
             .await
     }
     /// A connection made for one of these spaces waits for the installed proof.
@@ -494,10 +496,14 @@ impl Endpoint {
     }
 }
 
+pub(crate) fn retired(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.exists(fresh::RETIRED, space.as_bytes())
+}
+
 /// Maintenance may prepare new work only for an installed route. The
 /// candidate connection exists earlier, while it verifies installation.
 pub(crate) fn maintains(tx: &Tx<'_>, only: Option<SpaceId>, space: SpaceId) -> Result<bool> {
-    if tx.exists(fresh::RETIRED, space.as_bytes())? {
+    if retired(tx, space)? {
         return Ok(false);
     }
     Ok(match only {
@@ -581,7 +587,7 @@ fn route_key(tx: &Tx<'_>, proposal: &Proposal) -> Result<Option<VerifyingKey>> {
 }
 
 pub(crate) fn candidate(tx: &Tx<'_>, space: SpaceId) -> Result<VerifyingKey> {
-    if tx.exists(fresh::RETIRED, space.as_bytes())? {
+    if retired(tx, space)? {
         return Err(Outcome::Fenced.into());
     }
     if let Some(p) = tx.get::<Proposal>(APPROVED, space.as_bytes())? {
@@ -593,6 +599,9 @@ pub(crate) fn candidate(tx: &Tx<'_>, space: SpaceId) -> Result<VerifyingKey> {
 /// Only a space that passed its own nonce, storage and epoch comparison may
 /// resume without the home broker. Device-wide work stays held.
 pub(crate) fn require_ready(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    if retired(ctx.tx, space)? {
+        return Err(Outcome::Fenced.into());
+    }
     if crate::recovery_evidence::require_ready(ctx).is_ok() {
         return Ok(());
     }

@@ -1193,6 +1193,9 @@ impl EffectRunner {
         system: &S,
     ) -> Result<EffectOutcome> {
         let _guard = self.lock(space, request).await;
+        if self.endpoint.retired_destination(space).await?.is_some() {
+            return Err(Outcome::Fenced.into());
+        }
         if self.endpoint.broker_regressed()
             || self
                 .endpoint
@@ -3123,6 +3126,9 @@ impl<S: ExternalSystem> Run<'_, S> {
                 let mut stored =
                     read_log(ctx, &key)?.ok_or_else(|| crate::store::missing("attempt log"))?;
                 let current = stored.record.as_ref().map(|r| r.statement.attempt_id);
+                if crate::succession::retired(ctx.tx, space)? {
+                    return Err(Outcome::Fenced.into());
+                }
                 if stored.revision != log.revision
                     || current != Some(attempt)
                     || stored.call_started == Some(attempt)

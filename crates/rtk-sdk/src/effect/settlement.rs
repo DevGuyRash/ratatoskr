@@ -204,7 +204,10 @@ impl EffectRunner {
             .run({
                 let log = log.clone();
                 move |ctx| {
-                    Ok(holds_reconcile(ctx, space)?
+                    // The ordinary adapter may continue an unanswered call.
+                    // A retired space grants only check_original's read.
+                    Ok(!crate::succession::retired(ctx.tx, space)?
+                        && holds_reconcile(ctx, space)?
                         && (log.extension.is_some()
                             || matches!(
                                 local_standing(ctx, &log, false)?,
@@ -351,7 +354,8 @@ impl EffectRunner {
     ) -> Result<Option<EffectPermit>> {
         let held = self.request_record(space, request).await?;
         let me = self.endpoint.device();
-        if self.endpoint.broker_regressed()
+        if self.endpoint.retired_destination(space).await?.is_some()
+            || self.endpoint.broker_regressed()
             || held.history_only
             || held.result.is_some()
             || held
@@ -506,7 +510,11 @@ impl EffectRunner {
         request: RequestId,
     ) -> Result<()> {
         let held = self.request_record(space, request).await?;
-        if self.endpoint.broker_regressed() || held.result.is_some() || held.history_only {
+        if self.endpoint.retired_destination(space).await?.is_some()
+            || self.endpoint.broker_regressed()
+            || held.result.is_some()
+            || held.history_only
+        {
             return Ok(());
         }
         let generation = match held.claim {
@@ -691,6 +699,7 @@ fn result_released(ctx: &Ctx<'_>, log: &AttemptLog, sending: Option<Generation>)
 
 fn pending_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
     Ok(log.extension.is_some()
+        && !crate::succession::retired(ctx.tx, log.space)?
         && log.record_acked
         && !log.evidence_gap
         && crate::request::load(ctx.tx, log.space, log.request)?

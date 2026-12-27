@@ -1381,6 +1381,18 @@ impl EndpointRuntime {
             .await
             .map_err(domain)?
         {
+            if self
+                .endpoint
+                .retired_destination(space)
+                .await
+                .map_err(domain)?
+                .is_some()
+            {
+                return Err(Error::refused(
+                    Outcome::Fenced,
+                    "The old space is closed. Use the agreed new space for messages. Ask the original executor to settle old work with rtk space recover.",
+                ));
+            }
             let clients = self.successors.lock().await;
             return clients.get(&space).cloned().ok_or_else(|| {
                 Error::refused(Outcome::TargetUnavailable,"The replacement has not connected yet. Ask the operator to start it at the original address.")

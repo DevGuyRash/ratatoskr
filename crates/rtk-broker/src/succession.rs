@@ -54,7 +54,7 @@ pub enum HistoryGap {
     )]
     RevokedMember,
     #[error(
-        "This is a read-only recovery archive. The members agreed, but the new server cannot start the group in this version. Keep the original records and the appointment. Read the archive with rtk space recovery."
+        "The group is still a read-only archive on this device. Ask the operator for the opening receipt and the organizer for your Welcome. Use rtk space recover to enter. The organizer uses the activate step."
     )]
     Prepared,
     #[error(

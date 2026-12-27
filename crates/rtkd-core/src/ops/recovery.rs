@@ -378,7 +378,11 @@ async fn recover(
                 let receipt = runner
                     .settle_original(&client, space, request)
                     .await
-                    .map_err(fresh_error)?;
+                    .map_err(|e|match e.outcome(){
+                        Outcome::Fenced | Outcome::JournalUnavailable | Outcome::HeaderMismatch=> Error::refused(e.outcome(),"Keep the original attempt. Ask the replacement operator to restore the original evidence journal and check its appointment, then repeat reconcile."),
+                        Outcome::NotAdmitted | Outcome::PolicyDenied=>Error::refused(e.outcome(),"The original executor must still be a member with permission to reconcile in both spaces. Keep this request open and ask its administrator to check those rights."),
+                        _=>domain(e)
+                    })?;
                 handovers(vec![(runtime.principal(), receipt)])?
             } else {
                 vec![]
