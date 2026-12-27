@@ -213,6 +213,13 @@ pub fn publish_builds(
         }
         Ok(())
     })();
+    after_tests(test_result, publication)
+}
+
+fn after_tests(
+    test_result: Result<(), String>,
+    publication: Result<(), String>,
+) -> Result<(), String> {
     match (test_result, publication) {
         (Err(test), Err(publication)) => {
             eprintln!("evidence publication after test failure: {publication}");

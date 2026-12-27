@@ -300,7 +300,7 @@ fn conclude(parts: &[Part], results: &std::path::Path, failures: Vec<String>) ->
         std::env::consts::ARCH,
         std::env::consts::OS
     );
-    evidence::reach::publish(results, &agents, judged.is_ok())?;
+    let judged = evidence::reach::publish_after(results, &agents, judged);
     let mut binaries = Vec::new();
     for program in package::programs() {
         let binary = results.join("binaries").join(program.file_name());

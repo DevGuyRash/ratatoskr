@@ -147,3 +147,13 @@ pub fn publish(results: &Path, configuration: &str, joined: bool) -> Result<(), 
     )
     .map_err(|e| e.to_string())
 }
+
+/// Keep the test failure primary if the collector also fails.
+pub fn publish_after(
+    results: &Path,
+    configuration: &str,
+    tests: Result<(), String>,
+) -> Result<(), String> {
+    let publication = publish(results, configuration, tests.is_ok());
+    super::after_tests(tests, publication)
+}

@@ -267,6 +267,12 @@ fn failed_tests_keep_their_error_and_publish_unproven_manifests_and_backend_gaps
         "cargo test failed"
     );
     assert!(publish(&blocked, Ok(())).is_err());
+    assert_eq!(
+        evidence::reach::publish_after(&blocked, "fixture", Err("registry failed".into()))
+            .unwrap_err(),
+        "registry failed"
+    );
+    assert!(evidence::reach::publish_after(&blocked, "fixture", Ok(())).is_err());
 }
 
 #[test]
