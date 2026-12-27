@@ -49,7 +49,20 @@ async fn private_posture_is_replayed_only_with_explicit_memory_capture() {
         None,
     )
     .unwrap();
-    w.alice.narrow_consent(&w.pki, vec![deny], &[]).await;
+    // Preserve every existing allowance exactly. Only add the new denial.
+    let mut manifest = endpoint
+        .consent_manifest(w.alice.principal)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    manifest.base_version = Some(manifest.version);
+    manifest.version += 1;
+    manifest.rules.push(deny);
+    endpoint
+        .configure_consent(Some(manifest), None)
+        .await
+        .unwrap();
     assert!(
         endpoint
             .check_notify_registration(space, "slack".into())
@@ -435,7 +448,7 @@ fn activation_recovery_matches_the_recorded_keeper_events() {
             expected
         );
     }
-    verify_each(&sink.take(), &["runtime.activation"; 3]).unwrap();
+    verify_each(&sink.take(), &["runtime.activation"; 4]).unwrap();
 }
 
 #[test]
