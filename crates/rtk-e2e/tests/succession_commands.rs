@@ -102,6 +102,68 @@ async fn notify_preview(
     }
 }
 
+// Let the recipient publish its introduction card, then answer in its
+// own airlock. An invitation still waiting is never sent a second time.
+async fn direct(
+    a: &Daemon,
+    b: &Daemon,
+    owner: &rtk_api::dto::UpResult,
+    other: &rtk_api::dto::UpResult,
+    key: &rtk_crypto::SigningKey,
+) -> Value {
+    let peer = other.principal.to_string();
+    let mut retry = false;
+    let mut accepted = false;
+    tokio::time::timeout(Duration::from_secs(220), async {
+        loop {
+            let mut args = vec!["dm", peer.as_str()];
+            if retry {
+                args.push("--new");
+            }
+            let (_, asked) = a.cli(&args, None).await;
+            if asked["reply"]["status"] == "completed" {
+                return asked["reply"]["result"].clone();
+            }
+            retry = asked["reply"]["outcome"] == "not-found";
+            if !retry {
+                assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+                let airlock = done(b, &["airlock", "list"]).await;
+                let held = &airlock["held"][0];
+                if !held.is_null() && !accepted {
+                    assert_eq!(held["sender"], json!(owner.principal));
+                    assert_eq!(held["direct"], true);
+                    let proposal = serde_json::from_value(held["proposal"].clone()).unwrap();
+                    let (_, _, yes) = provisioned::confirmed(b, key, other.device, proposal).await;
+                    let confirm = rtk_api::dto::ConfirmRequest {
+                        proposal,
+                        confirmation: Some(yes),
+                        secret_grants: vec![],
+                    };
+                    let (_, answer) = b
+                        .cli(
+                            &[
+                                "confirm",
+                                "--args",
+                                &serde_json::to_string(&confirm).unwrap(),
+                            ],
+                            None,
+                        )
+                        .await;
+                    assert!(
+                        answer["reply"]["status"] == "completed"
+                            || answer["reply"]["outcome"] == "durably-queued",
+                        "{answer}"
+                    );
+                    accepted = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .expect("direct introduction after publication and acceptance")
+}
+
 async fn journey(env: Env) {
     let (mut people, mut old, remote) = provisioned::direct_pair(&env).await;
     let mut b = people.pop().unwrap();
@@ -122,39 +184,7 @@ async fn journey(env: Env) {
             .unwrap()
             .contains("private notebook")
     );
-    let peer = other.principal.to_string();
-    let (_, asked) = a.cli(&["dm", &peer], None).await;
-    if asked["reply"]["outcome"] == "ceremony-required" {
-        let mut accepted = false;
-        until("the recipient accepts the direct invitation", async || {
-            let airlock = done(&b, &["airlock", "list"]).await;
-            let held = &airlock["held"][0];
-            if !held.is_null() && !accepted {
-                assert_eq!(held["sender"], json!(owner.principal));
-                assert_eq!(held["direct"], true);
-                let proposal = serde_json::from_value(held["proposal"].clone()).unwrap();
-                let (_, _, yes) = provisioned::confirmed(&b, &kb, other.device, proposal).await;
-                let args = serde_json::to_string(&rtk_api::dto::ConfirmRequest {
-                    proposal,
-                    confirmation: Some(yes),
-                    secret_grants: vec![],
-                })
-                .unwrap();
-                let (_, answer) = b.cli(&["confirm", "--args", &args], None).await;
-                assert!(
-                    answer["reply"]["status"] == "completed"
-                        || answer["reply"]["outcome"] == "durably-queued",
-                    "{answer}"
-                );
-                accepted = true;
-            }
-            a.cli(&["dm", &peer], None).await.1["reply"]["status"] == "completed"
-        })
-        .await;
-    } else {
-        assert_eq!(asked["reply"]["status"], "completed", "{asked}");
-    }
-    let chat = done(&a, &["dm", &peer]).await;
+    let chat = direct(&a, &b, &owner, &other, &kb).await;
     let space = chat["space"].as_str().unwrap();
     let list = ["space", "successors", space];
     until("the peer joined the direct conversation", async || {
