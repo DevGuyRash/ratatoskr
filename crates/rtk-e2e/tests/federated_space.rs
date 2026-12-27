@@ -994,7 +994,7 @@ async fn a_bridge_joins_from_its_own_organization() {
         .consider_handoff(Some(&kt), space, wrong)
         .await;
     assert_eq!(
-        refused.err().expect("wrong inviter card").outcome(),
+        refused.expect_err("wrong inviter card").outcome(),
         Outcome::NotFound
     );
     assert!(
