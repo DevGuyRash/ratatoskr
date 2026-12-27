@@ -696,6 +696,16 @@ async fn objection(env: common::Env) {
     assert_eq!(done(&operator, &get).await["pending"], json!([]));
     drop(operator.process.take());
     drop(broker);
+    let selection = format!("{principal}:1");
+    let unknown = [
+        "replace",
+        "--state-dir",
+        &state,
+        "--keep-decision",
+        &selection,
+    ];
+    let refusal = step(&rtkd, &unknown, None, true, None).unwrap_err();
+    assert!(refusal.contains("no matching decision"), "{refusal}");
     let args = ["replace", "--state-dir", &state];
     let (printed, failed) = watched(
         &rtkd,
@@ -706,6 +716,7 @@ async fn objection(env: common::Env) {
     );
     assert!(failed.is_some());
     assert_eq!(printed[0]["decisions"][0]["kind"], "authority-veto");
+    assert_eq!(printed[0]["decisions"][0]["keep"], true);
     let resume = ["replace", "--state-dir", &state, "--resume"];
     let pin = step(&rtkd, &resume, None, false, None).unwrap();
     assert_eq!(step(&rtkd, &resume, None, false, None).unwrap(), pin);

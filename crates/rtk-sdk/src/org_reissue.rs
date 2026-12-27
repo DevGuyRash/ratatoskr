@@ -74,6 +74,18 @@ impl CarriedDecision {
         Ok(certificate)
     }
 
+    /// After a compromise keep protective objections, but require an explicit
+    /// choice for each suspect transfer of identity or controller authority.
+    pub fn retain_under(
+        &self,
+        old: &rtk_identity::OrgRoot,
+        keep: &[(rtk_types::PrincipalId, u64)],
+    ) -> bool {
+        matches!(self.record, IdentityRecord::AuthorityVeto { .. })
+            || !old.statement_is_suspect(self.at.sequenced_at)
+            || keep.contains(&(self.at.principal, self.at.position))
+    }
+
     /// Give the same statement the new authority's signature. Never move its window.
     pub fn reissue(
         mut self,

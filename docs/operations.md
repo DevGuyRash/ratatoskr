@@ -138,7 +138,7 @@ rtk --state-dir /srv/ratatoskr/server/operator enroll --issue-ticket --human   #
 rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 ```
 
-The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**. Write it down with the principal and keep them apart from the computer. Type `CONFIRM` and the short prompt code to finish. Until you confirm, run the same command again after an interruption. Once installed, this device can finish offline even if you already deleted the invitation. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
+The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**. Write it down with the principal and keep them apart from the computer. Type `CONFIRM` and the short prompt code to finish. Until you confirm, run the same command again after an interruption. The first display needs the server to record the code. After that, you can repeat the display and confirm offline even if you already deleted the invitation. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
 
 ### By a link instead
 
@@ -485,6 +485,8 @@ When a partner changes its root, its witnesses or its address, repeat steps 3 to
 ## When the organization's root key was stolen
 
 Whoever has the root key can certify members in your name. Stop the server and follow [Changing an org's root](../crates/rtkd-core/README.md#changing-an-orgs-root) for the state directory `/srv/ratatoskr/server/operator`. At its next start the server takes the new root on, writes a new `connection.toml` and prints its fingerprint. Destroy every copy of the old file.
+
+When you replace a compromised root, review the list of decisions by principal and journal position. Vetoes stay in force. A reissue or controller reset recorded from the declared compromise time onward is excluded by default. To keep a verified decision, repeat `rtkd org-root replace` with `--keep-decision PRINCIPAL:POSITION` for each such entry before confirming. Excluding a reissue leaves the old identity in place unless it ended separately. Excluding a controller reset leaves the previous controllers or their contest in place.
 
 Whoever you expelled stays out, and you do not repeat it. A thief can have expelled somebody with your keys, and that cannot be taken back either. `rtkd org-root replace` lists everybody who was expelled: whoever you did not expel yourself needs a new invitation and comes back as somebody new.
 

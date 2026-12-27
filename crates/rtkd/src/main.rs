@@ -318,6 +318,14 @@ enum OrgRootStep {
         /// every space for good, and would need a new identity to come back.
         #[arg(long, requires = "state_dir")]
         without: Vec<rtk_types::PrincipalId>,
+        /// Retain this suspect transfer of identity or controllers. Repeat for each decision.
+        #[arg(
+            long,
+            requires = "state_dir",
+            conflicts_with = "resume",
+            value_name = "PRINCIPAL:POSITION"
+        )]
+        keep_decision: Vec<String>,
         /// Recover the committed replacement pin without making another root.
         #[arg(long, requires = "state_dir", conflicts_with = "without")]
         resume: bool,
@@ -1124,6 +1132,7 @@ fn execute(cli: Cli) -> Result<()> {
                     new_key_dir,
                     state_dir,
                     without,
+                    keep_decision,
                     signers,
                     resume,
                 } => match (new_key_dir, state_dir) {
@@ -1131,7 +1140,9 @@ fn execute(cli: Cli) -> Result<()> {
                     (Some(keys), _) => {
                         org_root::replace(&keys, signers.keys()?, signers.threshold).await
                     }
-                    (None, Some(state)) => rtkd_core::founded_root::replace(&state, &without).await,
+                    (None, Some(state)) => {
+                        rtkd_core::founded_root::replace(&state, &without, &keep_decision).await
+                    }
                     (None, None) => Err(which("--new-key-dir or --state-dir")),
                 },
                 OrgRootStep::Install { state_dir, anchor } => {

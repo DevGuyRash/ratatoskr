@@ -442,6 +442,24 @@ async fn replacing_both_keys_keeps_the_original_recovery_windows() {
             .await
             .unwrap();
         assert_eq!(held.decisions.len(), 1);
+        let mut old = person.endpoint.org_root(pki.org).await.unwrap();
+        let decision = &held.decisions[0];
+        assert!(decision.retain_under(&old, &[]));
+        old.apply_compromise(
+            &Signed::sign(
+                RootCompromiseStatement {
+                    org: pki.org,
+                    root: pki.root.verifying_key(),
+                    compromised_since: receipt.sequenced_at,
+                },
+                &pki.root,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!decision.retain_under(&old, &[]));
+        assert!(!decision.retain_under(&old, &[(principal, receipt.position + 1)]));
+        assert!(decision.retain_under(&old, &[(principal, receipt.position)]));
         pki.root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
         pki.authority = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
         pki.authority_cert = IdentityAuthorityKeyCertificate::sign(
