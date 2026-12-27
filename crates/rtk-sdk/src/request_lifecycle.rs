@@ -204,6 +204,12 @@ fn dispute_event(
     if lifecycle.state() != rtk_delivery::RequestState::Disputed
         && crate::request_close::open_dispute(ctx.tx, space, lifecycle.id())?
     {
+        // The local window may have elapsed while the timeline still
+        // holds evidence. Only the signed resolution is outstanding.
+        lifecycle.tick(at)?;
+        if lifecycle.terminal() {
+            return Ok(LifecycleEvent::Tick { now: at });
+        }
         lifecycle.apply(LifecycleEvent::Dispute { at }, Ok(()))?;
     }
     Ok(LifecycleEvent::ResolveDispute { at })
@@ -324,8 +330,7 @@ pub(crate) fn follow(
         // take_in verified the requester or the current appointment opening
         // against this space, request and signer, even if the appointment burned.
         StateChange::ResolveDispute | StateChange::AppointedResolve(_) => {
-            lifecycle.tick(at)?;
-            if lifecycle.terminal() || lifecycle.state() == rtk_delivery::RequestState::Submitted {
+            if lifecycle.state() == rtk_delivery::RequestState::Submitted {
                 return Ok(());
             }
             dispute_event(ctx, header.space, &mut lifecycle, true, at)?
