@@ -189,6 +189,7 @@ impl Creator {
 
     pub fn facts(&self, origin: IngestOrigin) -> AcceptFacts {
         AcceptFacts {
+            standing: None,
             creator_root: self.root,
             space: space(),
             sequencer: None,
@@ -490,6 +491,7 @@ pub fn policy(
         require_charged: false,
         require_attested: false,
         q_l: None,
+        carry_key: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     }
 }

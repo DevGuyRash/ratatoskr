@@ -9,7 +9,7 @@
 use rtk_crypto::{HpkeEnvelope, StatementClass, VerifyingKey, X25519Public};
 use rtk_types::{
     AttemptId, DeviceId, Generation, Outcome, PrincipalId, RequestId, SecretHandleId, SecretKind,
-    Seq, SpaceId,
+    Seq, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -406,4 +406,76 @@ pub struct CustodyBackup {
     pub keys: HpkeEnvelope,
     /// The held secrets.
     pub secrets: HpkeEnvelope,
+}
+
+/// One generation of a secret as its creator gave it: what its signed statement and its policy
+/// say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretGift {
+    pub space: SpaceId,
+    pub handle: SecretHandleId,
+    pub creator: PrincipalId,
+    /// The device that made the secret.
+    pub device: DeviceId,
+    pub generation: Generation,
+    /// How far that device had read the space's log.
+    pub after: Seq,
+    pub expires: Timestamp,
+}
+impl SecretGift {
+    /// The gift `authority` states, under a policy that expires at `expires`.
+    pub fn new(authority: &SecretAuthority, expires: Timestamp) -> Result<Self, ProtoError> {
+        Ok(Self {
+            space: authority.space,
+            handle: authority.handle()?,
+            creator: authority.creator,
+            device: authority.device,
+            generation: authority.generation,
+            after: authority.after,
+            expires,
+        })
+    }
+}
+
+/// Why a secret is over here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecretEnd {
+    /// Its creator revoked it, for good. The message that gave it may be burned as well.
+    Revoked {
+        burned: bool,
+    },
+    /// Its creator gave a newer generation.
+    Replaced,
+    /// The message that gave it is burned.
+    Burned,
+    Expired,
+    /// The device that made it is not in the space, or came into it again since.
+    CreatorAway,
+    /// This device is not in the space.
+    Outside,
+}
+
+/// The maker's word on exactly one S1 gift (§7.11). The delivery digest
+/// covers the original ciphertext. The policy binding survives a certified
+/// transport key replacement and is checked again inside custody.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretProof {
+    pub gift: SecretGift,
+    pub subject: [u8; 32],
+    pub binding: [u8; 32],
+    pub as_of: Timestamp,
+    pub end: Option<SecretEnd>,
+}
+impl SecretProof {
+    pub fn binding(policy: &[u8]) -> Result<[u8; 32], ProtoError> {
+        tagged_digest(
+            "ratatoskr.secret.carried-policy",
+            &serde_bytes::Bytes::new(policy),
+        )
+    }
+}
+impl Statement for SecretProof {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.secret.standing", rtk_crypto::KeyClass::Device)
+    }
 }

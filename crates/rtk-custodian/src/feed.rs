@@ -26,6 +26,43 @@ pub(crate) struct Progress {
     complete: bool,
 }
 
+/// Only the maker can advance this clock. The exact policy names the
+/// recipient, device and original custodian even across key replacement.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Carried {
+    pub gift: rtk_proto::SecretGift,
+    pub binding: [u8; 32],
+    pub read: Option<Timestamp>,
+    pub ended: bool,
+}
+
+impl Carried {
+    pub fn observe(
+        &mut self,
+        policy: &rtk_secrets::policy::UsePolicy,
+        signed: &Signed<rtk_proto::SecretProof>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let key = policy.carry_key.ok_or(Outcome::SignatureInvalid)?;
+        let proof = signed.verify(&key).map_err(|_| Outcome::SignatureInvalid)?;
+        if proof.gift != self.gift || proof.binding != self.binding {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        if proof.end.is_some() {
+            self.ended = true;
+            return Ok(());
+        }
+        if self.ended {
+            return Err(Outcome::SecretUseDenied { reason: None }.into());
+        }
+        rtk_secrets::budget::check_freshness(proof.as_of, now, policy.revocation_freshness)?;
+        if self.read.is_none_or(|prior| prior < proof.as_of) {
+            self.read = Some(proof.as_of);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Partners {
     pub home: rtk_types::OrgId,
     pub listed: Vec<(VerifyingKey, crate::KeyPins)>,
@@ -92,7 +129,33 @@ impl Custodian {
         Ok(None)
     }
 
+    pub(crate) async fn standing(
+        &self,
+        proof: &Signed<rtk_proto::SecretProof>,
+    ) -> Result<GateAnswer> {
+        self.transact(|txn, _| {
+            let record = txn
+                .handle_mut(&proof.statement.gift.handle)
+                .ok_or(Outcome::NotFound)?;
+            let carried = record.carried.as_mut().ok_or(Outcome::SignatureInvalid)?;
+            carried.observe(&record.bundle.policy, proof, self.now())?;
+            Ok(GateAnswer::Done)
+        })
+        .await
+    }
+
     pub(crate) fn check_feed(&self, record: &HandleRecord, now: Timestamp) -> Result<()> {
+        if record.bundle.policy.carry_key.is_some() {
+            let carried = record.carried.as_ref().ok_or(Outcome::PolicyInputStale)?;
+            if carried.ended {
+                return Err(Outcome::SecretUseDenied { reason: None }.into());
+            }
+            rtk_secrets::budget::check_freshness(
+                carried.read.ok_or(Outcome::PolicyInputStale)?,
+                now,
+                record.bundle.policy.revocation_freshness,
+            )?;
+        }
         let Some(key) = self.feed_key()? else {
             return if record.feed.is_none() {
                 Ok(())
@@ -160,6 +223,7 @@ impl Custodian {
             let log = record
                 .authority
                 .as_ref()
+                .filter(|a| a.statement.space == record.space)
                 .map_or(Seq(0), |a| a.statement.after);
             txn.handle_mut(&handle).ok_or(Outcome::NotFound)?.feed = Some(Progress {
                 key,

@@ -414,6 +414,7 @@ fn imported(
         require_charged: false,
         require_attested: false,
         q_l: None,
+        carry_key: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(

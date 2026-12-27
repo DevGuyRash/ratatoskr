@@ -282,6 +282,7 @@ fn spend_rules(
         high_value: false,
         require_charged: false,
         require_attested: false,
+        carry_key: None,
         revocation_freshness: bound,
     };
     let checks = results.entry("H-SEC-9").or_default();

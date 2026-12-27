@@ -468,6 +468,7 @@ impl Custodian {
             self.accept(
                 issued.payload,
                 crate::protocol::AcceptFacts {
+                    standing: None,
                     creator_root: issued.creator_root,
                     space: issued.space,
                     sequencer: None,

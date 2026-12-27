@@ -112,6 +112,9 @@ pub(crate) struct HandleRecord {
     pub state: UseState,
     /// The sequencer key of the space whose spend register holds a sequenced budget.
     pub sequencer: Option<VerifyingKey>,
+    /// Independent source standing. A restored copy starts without a date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried: Option<crate::feed::Carried>,
     /// Verified journal prefix for precisely this delivery (§7.11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed: Option<crate::feed::Progress>,

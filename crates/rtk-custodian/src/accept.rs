@@ -327,11 +327,58 @@ impl Custodian {
         let (space, value) = self
             .compute(move || crate::envelope::open_scoped(&keys, &sealed, &bound))
             .await??;
-        if space.is_some_and(|s| s != facts.space)
-            || (space.is_none() && self.feed_key()?.is_some() && !restored)
-        {
-            return Err(Outcome::DecryptFailed.into());
-        }
+        let carried = if let Some(key) = policy.carry_key {
+            let signed = payload
+                .authority
+                .as_ref()
+                .ok_or(Outcome::SignatureInvalid)?;
+            let authority = signed.verify(&key).map_err(|_| Outcome::SignatureInvalid)?;
+            let gift = rtk_proto::SecretGift::new(authority, policy.expires)?;
+            if space != Some(gift.space)
+                || facts.space == gift.space
+                || gift.handle != policy.handle
+                || gift.creator != policy.creator
+                || gift.generation != policy.generation
+                || authority.root != *facts.creator_root.as_bytes()
+                || authority.origin != facts.origin
+                || recipient.device != Some(envelope.device)
+                || !authority
+                    .onward
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&envelope.device))
+                || !policy.relayable_to(&rtk_proto::RelayTarget::Principal(recipient.principal))
+                || !bundle.relays.is_empty()
+                || bundle.pair.is_some()
+                || policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced
+            {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            let mut carried = crate::feed::Carried {
+                gift,
+                binding: rtk_proto::SecretProof::binding(&payload.policy)?,
+                read: None,
+                ended: false,
+            };
+            if !restored {
+                carried.observe(
+                    &policy,
+                    facts.standing.as_deref().ok_or(Outcome::PolicyInputStale)?,
+                    self.now(),
+                )?;
+                if carried.ended {
+                    return Err(Outcome::SecretUseDenied { reason: None }.into());
+                }
+            }
+            Some(carried)
+        } else {
+            if space.is_some_and(|s| s != facts.space)
+                || (space.is_none() && self.feed_key()?.is_some() && !restored)
+                || facts.standing.is_some()
+            {
+                return Err(Outcome::DecryptFailed.into());
+            }
+            None
+        };
         if crate::entropy::recognize(value.expose())
             .is_some_and(|kinds| !kinds.contains(&policy.evidence.kind))
         {
@@ -517,6 +564,10 @@ impl Custodian {
                         _ => policy.lineage,
                     };
                     if let Some(old) = &existing {
+                        if (old.carried.is_some() || carried.is_some()) && old.space != facts.space
+                        {
+                            return Err(Outcome::PolicyDenied.into());
+                        }
                         if policy.generation == old.bundle.policy.generation
                             && bundle.pair != old.bundle.pair
                         {
@@ -718,6 +769,7 @@ impl Custodian {
                             // The new generation's count is its own: its private replay
                             // starts again under the new policy digest.
                             old.spend = None;
+                            old.carried.clone_from(&carried);
                             old.feed = None;
                             txn.record(
                                 keys,
@@ -763,6 +815,7 @@ impl Custodian {
                             importer: policy.creator,
                             state: UseState::new(&policy, now)?,
                             sequencer: facts.sequencer,
+                            carried: carried.clone(),
                             feed: None,
                             spend: None,
                             twin: None,
