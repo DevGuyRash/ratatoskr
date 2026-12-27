@@ -595,7 +595,7 @@ async fn derivatives<P, J>(
                     == rtk_sdk::SpaceState::Removed
             })
             .await;
-            clock.advance(DurationMs::from_secs(310));
+            clock.advance(DurationMs::from_secs(20));
             c.burn_copies().await.unwrap();
             assert_eq!(
                 queries.load(SeqCst) + attempts.load(SeqCst),
@@ -606,7 +606,7 @@ async fn derivatives<P, J>(
                 }
             );
             join(pki, &alice, &a, &carol, destination).await;
-            clock.advance(DurationMs::from_secs(310));
+            clock.advance(DurationMs::from_secs(20));
             c.burn_copies().await.unwrap();
             assert_eq!(
                 attempts.load(SeqCst),

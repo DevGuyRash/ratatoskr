@@ -4218,8 +4218,20 @@ async fn a_bystander_dispute_cannot_veto_acceptance() {
     });
     control.state_change = Some((rtk_proto::StateChange::Dispute, Generation(0)));
     let id = team.carol.endpoint.send(control).await.unwrap();
-    team.through(team.c.wait_accepted(id, WAIT).await.unwrap())
-        .await;
+    // The control is sequenced, but its sealed statement is refused even
+    // by the sender. Wait for both readers to see the signed objection.
+    assert_eq!(
+        team.c.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let log = team.broker.log(space).await;
+    let dispute = log
+        .iter()
+        .find(|row| {
+            row.header.statement.claimed_state_change == Some(rtk_proto::StateChange::Dispute)
+        })
+        .unwrap();
+    team.through(dispute.annotation.statement.seq).await;
     let id = team
         .alice
         .endpoint
