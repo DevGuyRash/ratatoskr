@@ -125,7 +125,7 @@ async fn an_objection_heard_of_after_a_change_of_key_still_counts() {
     clock.advance(DurationMs::from_mins(1));
     let next = device_key(14);
     let rotation =
-        DeviceKeyRotation::sign(linked.id, &linked.key, next.verifying_key(), pki.now()).unwrap();
+        DeviceKeyRotation::sign(principal, linked.id, &linked.key, &next, pki.now()).unwrap();
     let rotated = DeviceSetChange::KeyRotated {
         principal,
         rotation,
@@ -1068,8 +1068,8 @@ async fn a_removal_heard_of_before_its_settlement_does_not_keep_the_old_code() {
             .unwrap(),
         rotation: signed(rotation, &code),
     };
-    let (first, own) = (met.alice.device, device_key(67).verifying_key());
-    let rotated = DeviceKeyRotation::sign(first, &key, own, now().await).unwrap();
+    let (first, own) = (met.alice.device, device_key(67));
+    let rotated = DeviceKeyRotation::sign(principal, first, &key, &own, now().await).unwrap();
     let new = Device::new(66);
     let records = [
         IdentityRecord::DeviceSet(admitted(phone.facts.chain[1].clone())),
@@ -1159,8 +1159,9 @@ async fn a_recovery_read_late_brings_no_removed_device_back() {
         removal: Signed::sign(removal, &tablet.key).unwrap(),
         signer: tablet.key.verifying_key(),
     };
-    let next = device_key(65).verifying_key();
-    let rotation = DeviceKeyRotation::sign(tablet.id, &tablet.key, next, now().await).unwrap();
+    let next = device_key(65);
+    let rotation =
+        DeviceKeyRotation::sign(principal, tablet.id, &tablet.key, &next, now().await).unwrap();
     let rotated = DeviceSetChange::KeyRotated {
         principal,
         rotation,
@@ -1850,10 +1851,10 @@ async fn what_was_heard_of_first_does_not_change_what_the_journal_says() {
             signer: entry.signer,
         };
         let rekeyed = |(device, key): (DeviceId, &SigningKey), at| {
-            let next = device_key(75).verifying_key();
+            let next = device_key(75);
             DeviceSetChange::KeyRotated {
                 principal,
-                rotation: DeviceKeyRotation::sign(device, key, next, at).unwrap(),
+                rotation: DeviceKeyRotation::sign(principal, device, key, &next, at).unwrap(),
             }
         };
         let known = [
@@ -2142,7 +2143,7 @@ async fn a_key_that_was_told_keeps_nobody_out_of_a_later_page() {
     };
     let phone_in = linked(&phone, met.alice.device, &key);
     let desk_in = linked(&desk, phone.id, &phone.key);
-    let next = device_key(87).verifying_key();
+    let next = device_key(87);
     let at = phone_in.certificate.statement.issued_at;
     let at = at.saturating_add(DurationMs::from_millis(1));
     let changes = [
@@ -2168,7 +2169,7 @@ async fn a_key_that_was_told_keeps_nobody_out_of_a_later_page() {
     met.alice.facts.chain.push(phone_in);
     met.alice.facts.rotations.push(rtk_sdk::KeyRotationRecord {
         after_certificates: 2,
-        rotation: DeviceKeyRotation::sign(phone.id, &phone.key, next, at).unwrap(),
+        rotation: DeviceKeyRotation::sign(principal, phone.id, &phone.key, &next, at).unwrap(),
     });
     let space = met.told(9_922, &code).await;
     met.say_to(0, space, &journal[2]).await;
@@ -2199,11 +2200,11 @@ async fn an_entry_that_stands_before_what_it_builds_on_counts_wherever_a_page_en
     };
     let desk_in = admitted(&desk, met.alice.device, &key);
     let phone_in = admitted(&phone, desk.id, &desk.key);
-    let next = device_key(90).verifying_key();
+    let next = device_key(90);
     let later = met.pki.now().saturating_add(DurationMs::from_millis(1));
     let rekeyed = DeviceSetChange::KeyRotated {
         principal,
-        rotation: DeviceKeyRotation::sign(desk.id, &desk.key, next, later).unwrap(),
+        rotation: DeviceKeyRotation::sign(principal, desk.id, &desk.key, &next, later).unwrap(),
     };
     let journal: Vec<_> = (1..)
         .zip([phone_in, desk_in, rekeyed])
@@ -2315,10 +2316,16 @@ impl Journal {
     }
 
     fn rekeyed(&self, id: DeviceId, from: &SigningKey, to: u8, at: i64) -> DeviceSetChange {
-        let next = device_key(to).verifying_key();
         DeviceSetChange::KeyRotated {
             principal: self.met.alice.principal,
-            rotation: DeviceKeyRotation::sign(id, from, next, self.at(at)).unwrap(),
+            rotation: DeviceKeyRotation::sign(
+                self.met.alice.principal,
+                id,
+                from,
+                &device_key(to),
+                self.at(at),
+            )
+            .unwrap(),
         }
     }
 
@@ -2628,7 +2635,7 @@ async fn a_new_key_counts_again_once_the_removal_does_not() {
         signer: thief.key.verifying_key(),
     }));
     let rotation =
-        DeviceKeyRotation::sign(tablet.id, &tablet.key, next.verifying_key(), pki.now()).unwrap();
+        DeviceKeyRotation::sign(principal, tablet.id, &tablet.key, &next, pki.now()).unwrap();
     let rekeyed = entry(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
         principal,
         rotation,
@@ -3248,7 +3255,8 @@ impl Journal {
         let keys = (0..count).map(|number| {
             let to = one_of_many(number);
             let at = self.at(10 + i64::try_from(number).unwrap());
-            let rotation = DeviceKeyRotation::sign(device.id, &from, to.verifying_key(), at);
+            let rotation =
+                DeviceKeyRotation::sign(self.met.alice.principal, device.id, &from, &to, at);
             from = to;
             IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
                 principal: self.met.alice.principal,

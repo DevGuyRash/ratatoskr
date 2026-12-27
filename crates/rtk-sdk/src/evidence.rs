@@ -247,7 +247,7 @@ pub(crate) fn historical_signer_in<T: rtk_proto::Statement>(
         .filter(|record| record.rotation.device == device)
     {
         let rotation = &record.rotation;
-        if rotation.old_key != key || rotation.verify().is_err() {
+        if rotation.old_key != key || rotation.verify(facts.principal()).is_err() {
             return Err(crate::store::corrupt("device key continuity"));
         }
         key = rotation.new_key;

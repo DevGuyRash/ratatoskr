@@ -415,9 +415,10 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         .device_set
         .apply_device_key_rotation(
             DeviceKeyRotation::sign(
+                principal,
                 candidate_id,
                 &candidate_key,
-                new_key.verifying_key(),
+                &new_key,
                 Timestamp::from_millis(12),
             )
             .unwrap(),
@@ -2257,8 +2258,15 @@ fn device_rotation_is_signed_by_the_current_device_and_updates_the_set() {
     .unwrap();
     let new = SigningKey::generate(&mut rng, KeyClass::Device);
     let rotation =
-        DeviceKeyRotation::sign(device, &old, new.verifying_key(), Timestamp::from_millis(2))
-            .unwrap();
+        DeviceKeyRotation::sign(principal, device, &old, &new, Timestamp::from_millis(2)).unwrap();
+    assert!(rotation.verify(ids(101).0).is_err());
+    let mut incomplete = rotation.clone();
+    incomplete.new_signature = incomplete.old_signature;
+    assert_eq!(
+        set.apply_device_key_rotation(incomplete),
+        Err(IdentityError::SignatureInvalid)
+    );
+    assert_eq!(set.active_with(&old.verifying_key()), Some(device));
     set.apply_device_key_rotation(rotation).unwrap();
     assert_eq!(
         set.device(device).unwrap().current_key(),
@@ -2267,48 +2275,39 @@ fn device_rotation_is_signed_by_the_current_device_and_updates_the_set() {
 
     let outsider = SigningKey::generate(&mut rng, KeyClass::Device);
     let forged = DeviceKeyRotation::sign(
+        principal,
         device,
         &outsider,
-        old.verifying_key(),
+        &old,
         Timestamp::from_millis(3),
     )
     .unwrap();
     assert!(set.apply_device_key_rotation(forged).is_err());
 
     let fresh = SigningKey::generate(&mut rng, KeyClass::Device);
-    let backdated = DeviceKeyRotation::sign(
-        device,
-        &new,
-        fresh.verifying_key(),
-        Timestamp::from_millis(1),
-    )
-    .unwrap();
+    let backdated =
+        DeviceKeyRotation::sign(principal, device, &new, &fresh, Timestamp::from_millis(1))
+            .unwrap();
     assert_eq!(
         set.apply_device_key_rotation(backdated),
         Err(IdentityError::DeviceSetConflict)
     );
-    let same_timestamp = DeviceKeyRotation::sign(
-        device,
-        &new,
-        fresh.verifying_key(),
-        Timestamp::from_millis(2),
-    )
-    .unwrap();
+    let same_timestamp =
+        DeviceKeyRotation::sign(principal, device, &new, &fresh, Timestamp::from_millis(2))
+            .unwrap();
     assert_eq!(
         set.apply_device_key_rotation(same_timestamp),
         Err(IdentityError::DeviceSetConflict)
     );
 
     let backward =
-        DeviceKeyRotation::sign(device, &new, old.verifying_key(), Timestamp::from_millis(3))
-            .unwrap();
+        DeviceKeyRotation::sign(principal, device, &new, &old, Timestamp::from_millis(3)).unwrap();
     assert_eq!(
         set.apply_device_key_rotation(backward),
         Err(IdentityError::DeviceSetConflict)
     );
     let reused =
-        DeviceKeyRotation::sign(device, &new, new.verifying_key(), Timestamp::from_millis(4))
-            .unwrap();
+        DeviceKeyRotation::sign(principal, device, &new, &new, Timestamp::from_millis(4)).unwrap();
     assert_eq!(
         set.apply_device_key_rotation(reused),
         Err(IdentityError::DeviceSetConflict)
@@ -2883,7 +2882,7 @@ fn a_removed_device_keeps_every_key_it_owned() {
     let admitted = issue(second, &old);
     set.admit_certificate(admitted.clone(), &signer, at(2))
         .unwrap();
-    let change = DeviceKeyRotation::sign(second, &old, new.verifying_key(), at(3)).unwrap();
+    let change = DeviceKeyRotation::sign(principal, second, &old, &new, at(3)).unwrap();
     set.apply_device_key_rotation(change).unwrap();
     assert_eq!(
         set.validate_certificate(&admitted, &signer, at(4))
@@ -2908,7 +2907,7 @@ fn a_removed_device_keeps_every_key_it_owned() {
             set.admit_certificate(candidate, &signer, at(6)),
             Err(IdentityError::DeviceSetConflict)
         );
-        let rotation = DeviceKeyRotation::sign(first, &owner, key.verifying_key(), at(6)).unwrap();
+        let rotation = DeviceKeyRotation::sign(principal, first, &owner, key, at(6)).unwrap();
         assert_eq!(
             set.apply_device_key_rotation(rotation),
             Err(IdentityError::DeviceSetConflict)

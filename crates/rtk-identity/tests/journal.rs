@@ -782,10 +782,10 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
     rotated
         .apply_device_key_rotation(
             rtk_identity::DeviceKeyRotation::sign(
+                p.id,
                 surviving,
                 &p.device,
-                SigningKey::generate(&mut SeededRng::from_u64(4151), KeyClass::Device)
-                    .verifying_key(),
+                &SigningKey::generate(&mut SeededRng::from_u64(4151), KeyClass::Device),
                 at(20 * HOUR),
             )
             .unwrap(),
@@ -809,9 +809,10 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
     // whatever earlier time its signer put in it (§4.11): the announcement the previous key
     // signed stands, and so do the window and the withholding.
     let backdated = rtk_identity::DeviceKeyRotation::sign(
+        p.id,
         surviving,
         &p.device,
-        SigningKey::generate(&mut SeededRng::from_u64(4152), KeyClass::Device).verifying_key(),
+        &SigningKey::generate(&mut SeededRng::from_u64(4152), KeyClass::Device),
         at(9 * HOUR),
     )
     .unwrap();
@@ -845,13 +846,9 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
     );
     // A rotation journaled before an announcement is in force for it: the new key signs it.
     let next = SigningKey::generate(&mut SeededRng::from_u64(4153), KeyClass::Device);
-    let earlier = rtk_identity::DeviceKeyRotation::sign(
-        surviving,
-        &p.device,
-        next.verifying_key(),
-        at(8 * HOUR),
-    )
-    .unwrap();
+    let earlier =
+        rtk_identity::DeviceKeyRotation::sign(p.id, surviving, &p.device, &next, at(8 * HOUR))
+            .unwrap();
     let mut rotated = devices.clone();
     rotated.apply_device_key_rotation(earlier.clone()).unwrap();
     let signed_by = |key: &SigningKey| {
@@ -974,13 +971,9 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
     };
     // The approving device rotates its key in the same instant as the announcement.
     let next = SigningKey::generate(&mut SeededRng::from_u64(4196), KeyClass::Device);
-    let rotation = rtk_identity::DeviceKeyRotation::sign(
-        surviving,
-        &p.device,
-        next.verifying_key(),
-        at(10 * HOUR),
-    )
-    .unwrap();
+    let rotation =
+        rtk_identity::DeviceKeyRotation::sign(p.id, surviving, &p.device, &next, at(10 * HOUR))
+            .unwrap();
     let mut rotated = devices.clone();
     rotated.apply_device_key_rotation(rotation.clone()).unwrap();
     let rotated_event =
@@ -2641,13 +2634,8 @@ fn whoever_was_there_before_a_recovery_may_object_to_it() {
     let [second, third] = [4604, 4605]
         .map(|seed| SigningKey::generate(&mut SeededRng::from_u64(seed), KeyClass::Device));
     for (key, next, hour) in [(&p.device, &second, 12), (&second, &third, 14)] {
-        let rotation = rtk_identity::DeviceKeyRotation::sign(
-            first,
-            key,
-            next.verifying_key(),
-            at(hour * HOUR),
-        )
-        .unwrap();
+        let rotation =
+            rtk_identity::DeviceKeyRotation::sign(p.id, first, key, next, at(hour * HOUR)).unwrap();
         devices.apply_device_key_rotation(rotation.clone()).unwrap();
         let change = DeviceSetChange::KeyRotated {
             principal: p.id,

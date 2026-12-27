@@ -987,7 +987,7 @@ impl DeviceSet {
         &mut self,
         rotation: crate::rotation::DeviceKeyRotation,
     ) -> Result<(), IdentityError> {
-        rotation.verify()?;
+        rotation.verify(self.principal())?;
         let Some(device) = self.devices.get(&rotation.device) else {
             return Err(IdentityError::NotAdmitted);
         };

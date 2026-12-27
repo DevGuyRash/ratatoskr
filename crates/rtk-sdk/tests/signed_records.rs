@@ -663,9 +663,10 @@ async fn stored_disclosures_keep_both_sides_of_an_authenticated_device_rotation(
     facts.rotations.push(rtk_sdk::KeyRotationRecord {
         after_certificates: facts.chain.len(),
         rotation: rtk_identity::DeviceKeyRotation::sign(
+            member.principal,
             member.device,
             &previous,
-            next.verifying_key(),
+            &next,
             rotated_at,
         )
         .unwrap(),
@@ -721,9 +722,10 @@ async fn stored_disclosures_keep_both_sides_of_an_authenticated_device_rotation(
                 let mut facts: rtk_sdk::PrincipalFacts = rtk_codec::from_slice(bytes).unwrap();
                 if unrelated_key {
                     facts.rotations[0].rotation = rtk_identity::DeviceKeyRotation::sign(
+                        member.principal,
                         member.device,
                         &unrelated,
-                        next.verifying_key(),
+                        &next,
                         rotated_at,
                     )
                     .unwrap();

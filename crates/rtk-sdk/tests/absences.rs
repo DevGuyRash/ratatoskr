@@ -81,9 +81,10 @@ fn learned(pki: &Pki, what: &Learned, alice: &Member, carol: &Member) -> Option<
             facts.rotations.push(rtk_sdk::KeyRotationRecord {
                 after_certificates: facts.chain.len(),
                 rotation: rtk_identity::DeviceKeyRotation::sign(
+                    alice.principal,
                     alice.device,
                     &device_key(alice),
-                    next.verifying_key(),
+                    &next,
                     pki.now(),
                 )
                 .unwrap(),

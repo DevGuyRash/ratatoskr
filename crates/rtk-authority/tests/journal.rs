@@ -549,7 +549,7 @@ async fn a_rotation_waits_for_the_key_that_signed_it() {
     let third = device_key(&mut f);
     f.clock.advance(DurationMs::from_secs(1));
     let rotation = |old: &SigningKey, new: &SigningKey| {
-        rtk_identity::DeviceKeyRotation::sign(first, old, new.verifying_key(), f.clock.now())
+        rtk_identity::DeviceKeyRotation::sign(person.principal, first, old, new, f.clock.now())
             .unwrap()
     };
     let early = rotation(&person.key, &second);
@@ -709,9 +709,14 @@ async fn a_long_history_of_one_person_stops_the_authority_for_nobody() {
     f.clock.advance(DurationMs::from_secs(1));
     for _ in 0..4_000 {
         let next = device_key(&mut f);
-        let rotation =
-            rtk_identity::DeviceKeyRotation::sign(first, &key, next.verifying_key(), f.clock.now())
-                .unwrap();
+        let rotation = rtk_identity::DeviceKeyRotation::sign(
+            person.principal,
+            first,
+            &key,
+            &next,
+            f.clock.now(),
+        )
+        .unwrap();
         let principal = person.principal;
         let change = DeviceSetChange::KeyRotated {
             principal,
@@ -779,9 +784,10 @@ async fn a_removed_devices_late_rotation_reserves_its_key_without_spending_the_c
     person.links(&f, (first, &signer), 80, &phone);
     let next = device_key(&mut f);
     let rotation = rtk_identity::DeviceKeyRotation::sign(
+        person.principal,
         device(80),
         &phone,
-        next.verifying_key(),
+        &next,
         f.clock.now(),
     )
     .unwrap();

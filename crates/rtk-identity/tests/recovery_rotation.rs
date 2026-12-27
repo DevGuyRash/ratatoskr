@@ -121,9 +121,10 @@ fn recovery_rotation_requires_both_current_signers_and_refuses_replay_and_reuse(
     // Device-key continuity must use the current key, never a retired device signer.
     set.apply_device_key_rotation(
         DeviceKeyRotation::sign(
+            principal,
             device,
             &key,
-            outsider.verifying_key(),
+            &outsider,
             Timestamp::from_millis(2),
         )
         .unwrap(),

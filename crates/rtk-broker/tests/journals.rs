@@ -1008,7 +1008,7 @@ async fn appealed(env: Env) {
             &later.key,
         );
         let rotation =
-            DeviceKeyRotation::sign(device.device, &device.key, later.key.verifying_key(), now())
+            DeviceKeyRotation::sign(principal, device.device, &device.key, &later.key, now())
                 .unwrap();
         let change = DeviceSetChange::KeyRotated {
             principal,
@@ -2729,9 +2729,10 @@ async fn rotated_key_owner(env: Env) {
     let mut other = env.org.device_of(founder.principal);
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let rotation = DeviceKeyRotation::sign(
+        founder.principal,
         founder.device,
         &founder.key,
-        other.key.verifying_key(),
+        &other.key,
         now(),
     )
     .unwrap();

@@ -394,9 +394,10 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
     rotating.rotations.push(rtk_sdk::KeyRotationRecord {
         after_certificates: 1,
         rotation: rtk_identity::DeviceKeyRotation::sign(
+            erin.principal,
             erin.device,
             &own_key(&erin),
-            key(1).verifying_key(),
+            &key(1),
             pki.now(),
         )
         .unwrap(),

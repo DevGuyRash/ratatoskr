@@ -239,7 +239,7 @@ pub fn check_of_removed(
     if rotation.old_key != keys.last || rotation.rotated_at <= keys.since {
         return Err(IdentityError::NotAdmitted);
     }
-    rotation.verify()?;
+    rotation.verify(set.principal())?;
     set.claim(rotation.device, rotation.new_key)?;
     keys.last = rotation.new_key;
     keys.since = rotation.rotated_at;
