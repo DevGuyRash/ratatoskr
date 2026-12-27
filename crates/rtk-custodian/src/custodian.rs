@@ -855,78 +855,89 @@ impl Custodian {
             )>,
         ) -> Result<T>,
     ) -> Result<T> {
-        for _ in 0..64 {
-            let mut durable = self.inner.durable.clone().lock_owned().await;
-            self.refresh_deployment(&mut durable).await?;
-            let mut verifier = durable.verifier.clone();
-            // §7.11 E-INV. The clock proposes an hourly boundary. Only V can
-            // advance the deployment epoch. Stage it with the protected write,
-            // so neither a restart nor a losing CAS grants a second allowance.
-            let hour = self.now().as_millis() / rtk_types::DurationMs::from_hours(1).as_millis();
-            if hour > verifier.epoch().counter {
-                let command = verifier.epoch_command(hour)?;
-                if let Some(config) = self.inner.verifier.as_ref().filter(|v| v.installed) {
-                    // This ballot only approves the step. No V changes epoch until
-                    // the signed step accompanies a durably prepared anchor.
-                    let request = crate::verifier::AuthorizeRequest {
-                        custodian: self.keys().custodian_key(),
-                        id: rtk_secrets::AuthorizationId(self.random()),
-                        epoch: verifier.epoch(),
-                        command,
-                        release: None,
-                        anchor: None,
-                        advance_to: Some(hour),
-                    };
-                    let keys = self.inner.keys.clone();
-                    let step = self
-                        .compute(move || rtk_proto::Signed::sign(request, keys.device()))
-                        .await??;
-                    let (authorization, proof) = config
-                        .client
-                        .collect(
-                            step.clone(),
-                            &mut verifier,
-                            Some(&mut Vec::new()),
-                            durable.step.as_ref(),
-                        )
+        // Keep the epoch vote and staged transaction off the caller's stack.
+        Box::pin(async move {
+            for _ in 0..64 {
+                let mut durable = self.inner.durable.clone().lock_owned().await;
+                self.refresh_deployment(&mut durable).await?;
+                let mut verifier = durable.verifier.clone();
+                // §7.11 E-INV. The clock proposes an hourly boundary. Only V can
+                // advance the deployment epoch. Stage it with the protected write,
+                // so neither a restart nor a losing CAS grants a second allowance.
+                let hour =
+                    self.now().as_millis() / rtk_types::DurationMs::from_hours(1).as_millis();
+                if hour > verifier.epoch().counter {
+                    let command = verifier.epoch_command(hour)?;
+                    if let Some(config) = self.inner.verifier.as_ref().filter(|v| v.installed) {
+                        // This ballot only approves the step. No V changes epoch until
+                        // the signed step accompanies a durably prepared anchor.
+                        let request = crate::verifier::AuthorizeRequest {
+                            custodian: self.keys().custodian_key(),
+                            id: rtk_secrets::AuthorizationId(self.random()),
+                            epoch: verifier.epoch(),
+                            command,
+                            release: None,
+                            anchor: None,
+                            advance_to: Some(hour),
+                        };
+                        let keys = self.inner.keys.clone();
+                        let step = self
+                            .compute(move || rtk_proto::Signed::sign(request, keys.device()))
+                            .await??;
+                        let (authorization, proof) = config
+                            .client
+                            .collect(
+                                step.clone(),
+                                &mut verifier,
+                                Some(&mut Vec::new()),
+                                durable.step.as_ref(),
+                            )
+                            .await?;
+                        verifier.redeem(&authorization, command, Some(&proof))?;
+                        verifier.advance_epoch(hour, Some(&proof))?;
+                        let mut txn = Txn::new(&durable.state);
+                        txn.verifier = Some(verifier);
+                        txn.step = Some(step);
+                        let changes = txn.finish();
+                        self.commit_changes(durable, changes).await?;
+                        continue;
+                    }
+                    let (authorization, proof) = self
+                        .authorize_v(&mut verifier, command, None, None, None)
                         .await?;
                     verifier.redeem(&authorization, command, Some(&proof))?;
                     verifier.advance_epoch(hour, Some(&proof))?;
+                }
+                let commands = commands(&durable.state, &verifier)?;
+                let mut grants = std::collections::VecDeque::new();
+                for (command, release) in commands {
+                    grants.push_back(
+                        self.authorize_v(
+                            &mut verifier,
+                            command,
+                            release,
+                            None,
+                            durable.step.as_ref(),
+                        )
+                        .await?,
+                    );
+                }
+                let (result, changes) = {
                     let mut txn = Txn::new(&durable.state);
                     txn.verifier = Some(verifier);
-                    txn.step = Some(step);
-                    let changes = txn.finish();
-                    self.commit_changes(durable, changes).await?;
-                    continue;
+                    let result = decide(&mut txn, &durable, &mut grants);
+                    (result, txn.finish())
+                };
+                if self.commit_changes(durable, changes).await? {
+                    return result;
                 }
-                let (authorization, proof) = self
-                    .authorize_v(&mut verifier, command, None, None, None)
-                    .await?;
-                verifier.redeem(&authorization, command, Some(&proof))?;
-                verifier.advance_epoch(hour, Some(&proof))?;
             }
-            let commands = commands(&durable.state, &verifier)?;
-            let mut grants = std::collections::VecDeque::new();
-            for (command, release) in commands {
-                grants.push_back(
-                    self.authorize_v(&mut verifier, command, release, None, durable.step.as_ref())
-                        .await?,
-                );
-            }
-            let (result, changes) = {
-                let mut txn = Txn::new(&durable.state);
-                txn.verifier = Some(verifier);
-                let result = decide(&mut txn, &durable, &mut grants);
-                (result, txn.finish())
-            };
-            if self.commit_changes(durable, changes).await? {
-                return result;
-            }
-        }
-        Err(Error::new(
-            Outcome::Overloaded,
-            "deployment write contention",
-        ))
+            Err(Error::new(
+                Outcome::Overloaded,
+                "deployment write contention",
+            ))
+        })
+        .await
     }
 
     fn retry_head(&self, durable: &mut Durable, error: &Error) -> bool {
@@ -957,6 +968,12 @@ impl Custodian {
         if !durable.uncertain && !self.inner.keys.shared_deployment() && !self.installed() {
             return Ok(());
         }
+        // The pending write, full snapshot and quorum futures would otherwise
+        // occupy space in every nested read, including local-only operations.
+        Box::pin(self.refresh_snapshot(durable)).await
+    }
+
+    async fn refresh_snapshot(&self, durable: &mut Durable) -> Result<()> {
         for _ in 0..64 {
             let counter = self.inner.key_store.state_counter();
             let head = self.inner.store.head(durable.uncertain).await?;
