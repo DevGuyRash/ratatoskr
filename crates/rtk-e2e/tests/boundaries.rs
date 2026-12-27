@@ -3805,13 +3805,15 @@ async fn relay_stays_in_the_secrets_space(backend: common::Backend) {
         .grant_own_rights(space, &["secret:create", "secret:share"])
         .await;
     let target = rtk_proto::RelayTarget::Principal(rtk_types::PrincipalId::from_bytes([64; 16]));
-    let (handle, _) = fixture
+    let (handle, proposal) = fixture
         .import_with(&canary, |metadata| {
             metadata["space"] = serde_json::json!(space);
             metadata["policy"]["relay_to"] = serde_json::json!([target.clone()]);
             metadata["policy"]["max_relay_depth"] = 1.into();
         })
         .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
     let response = fixture
         .daemon
         .call::<ops::SecretRelay>(&SecretRelayRequest {
