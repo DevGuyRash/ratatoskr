@@ -3399,6 +3399,12 @@ impl<S: ExternalSystem> Run<'_, S> {
             .await?;
         let permit = permit_of(&log, permit.ext_key)?;
         let args = self.runner.args(log.space, log.request).await?;
+        rtk_env::failpoints::rendezvous("executor.before_external_call").await;
+        if !machine.key_window_open(self.endpoint().now()) {
+            // The durable permit and argument read can outlast the key.
+            // Leave the earlier send open to lookup, never infer absence.
+            return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
+        }
         let result = self
             .system
             .call(&permit, &self.held.op, args.as_slice())

@@ -3024,8 +3024,13 @@ async fn a_second_interrupted_e2_call_cannot_renew_the_providers_window() {
     use rtk_crypto::KeyStore;
     use rtk_proto::{AttemptEvent, EvidenceEvent, JournalEntry, JournalHead, Scope, Signed};
     let _serial = FAILPOINTS.lock().await;
-    for days in [29, 31] {
-        let p = pair(CHARGE_E2, 3270 + days).await;
+    // Signed age (seconds) and the time spent taking the durable permit.
+    let window = 30 * 24 * 3600;
+    for (age, wait) in [(window + 1, 0), (window - 5, 4), (window - 5, 6)] {
+        let clock = ManualClock::new(SystemClock.now());
+        let pki = Pki::new(Arc::new(clock.clone()));
+        let broker = pki.sqlite_broker();
+        let p = pair_at(pki, broker, CHARGE_E2, 3270 + wait).await;
         let ca = TestCa::new();
         let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
         let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
@@ -3053,11 +3058,7 @@ async fn a_second_interrupted_e2_call_cannot_renew_the_providers_window() {
             .unwrap()
             .unwrap();
         let mut first = first.record().statement.clone();
-        first.time = p
-            .pki
-            .now()
-            .checked_sub(DurationMs::from_days(days))
-            .unwrap();
+        first.time = p.pki.now().checked_sub(DurationMs::from_secs(age)).unwrap();
         let earlier = EvidenceEvent::Attempt(Box::new(
             AttemptEvent::new(Signed::sign(first, &key).unwrap(), None, BTreeSet::new()).unwrap(),
         ));
@@ -3086,8 +3087,19 @@ async fn a_second_interrupted_e2_call_cannot_renew_the_providers_window() {
         });
         endpoint.finish_evidence_replay(proof, None).await.unwrap();
         let fresh = EffectRunner::new(endpoint.clone());
+        if wait > 0 {
+            let elapsed = clock.clone();
+            failpoints::pause_once("executor.before_external_call", async move {
+                elapsed.advance(DurationMs::from_secs(wait));
+            });
+        }
+        let before = clock.now();
         let outcome = fresh.run(&p.b, space, request, &system).await.unwrap();
-        if days == 29 {
+        assert_eq!(
+            clock.now(),
+            before.saturating_add(DurationMs::from_secs(wait))
+        );
+        if age + wait < window {
             assert!(matches!(outcome, EffectOutcome::Done { .. }));
             assert_eq!(fake.counts().requests, 3);
         } else {

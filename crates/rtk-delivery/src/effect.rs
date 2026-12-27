@@ -338,6 +338,14 @@ impl EffectMachine {
     pub fn limit_key_window(&mut self, first: Timestamp) {
         self.first_attempt_at = Some(self.first_attempt_at.map_or(first, |at| at.min(first)));
     }
+    /// A driver which persists the permit before dispatch must check
+    /// again after that wait. Other effect classes have no E2 window.
+    pub fn key_window_open(&self, now: Timestamp) -> bool {
+        self.contract.class != EffectClass::E2
+            || self
+                .first_attempt_at
+                .is_some_and(|at| self.contract.within_window(at, now))
+    }
     pub fn external_key(&self, key: &EffectKey) -> ExtKey {
         ExtKey(rtk_crypto::ext_key(key, &self.effect, self.epoch))
     }
@@ -494,11 +502,7 @@ impl EffectMachine {
         }
         let r = &self.record.as_ref().ok_or(Outcome::Malformed)?.statement;
         checks.check(r.executor, r.claim_generation, now)?;
-        if self.contract.class == EffectClass::E2
-            && self
-                .first_attempt_at
-                .is_none_or(|at| !self.contract.within_window(at, now))
-        {
+        if !self.key_window_open(now) {
             // Once the sink may have forgotten its key, another call can duplicate an earlier
             // effect. Expiry proves neither non-delivery nor a retention burn.
             return Err(unknown(false).into());
@@ -797,12 +801,7 @@ impl EffectMachine {
         if self.state != AttemptState::LookingUp {
             return Err(Outcome::PolicyDenied.into());
         }
-        if result == LookupResult::NotFound
-            && evidence_complete
-            && self
-                .first_attempt_at
-                .is_some_and(|at| self.contract.within_window(at, now))
-        {
+        if result == LookupResult::NotFound && evidence_complete && self.key_window_open(now) {
             self.evidence_gap = false;
             self.state = AttemptState::RetryReady;
         }
