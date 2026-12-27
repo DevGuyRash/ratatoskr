@@ -270,7 +270,8 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     assert!(put_back > 0, "something happened after the backup");
     let (resumed, said) = step(&machine, "resume", &directory, &gone_for_good);
     assert!(
-        !resumed && said.contains("do not show that nothing is missing")
+        !resumed
+            && said.contains("do not show that nothing is missing")
             && said.contains("retry `rtkd server resume --dir DIR --original-is-gone`")
             && !said.contains("restore the backup again"),
         "{said}"
