@@ -103,7 +103,11 @@ The worker reads the request in its briefing, claims it with `rtk claim` and ret
 
 ### Running the worker
 
-With `confined = true` the command runs in the platform's sandbox: it sees `/usr`, its workspace and the local API, and has no other network. Where the host cannot build the sandbox the agent is not started. An agent that needs its provider's network, such as `claude -p` or `codex exec`, runs with `confined = false`. Ratatoskr then controls none of its tools, and its enforcement class is X0.
+With `confined = true` the command runs in the platform's sandbox. It can reach the local API and has no other network. On Linux it sees `/usr` read-only, including a separate partition at `/usr/local`. It starts in `/workspace`, where it can save work on a mounted volume. Read-only inputs stay read-only and `noexec` still prevents running programs from that mount. Keep daemon state, keys and sockets out of the whole workspace, including its mounts.
+
+If the sandbox cannot isolate a mount, the command stays off. Check `rtk adapter status` or the local API's `adapter.status` for `capability-absent`. If it says “a mount under the runtime or workspace could not be isolated”, check for a stacked mount or a filesystem also mounted elsewhere, including a bind mount. Use a separate filesystem mounted just once, or copy the needed files into the workspace.
+
+An agent that needs its provider's network, such as `claude -p` or `codex exec`, runs with `confined = false`. Ratatoskr then controls none of its tools, and its enforcement class is X0.
 
 ### On a Linux system install
 
