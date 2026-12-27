@@ -79,6 +79,14 @@ pub struct ExtensionInstallation {
     pub destinations: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionGrantView {
+    #[serde(flatten)]
+    pub grant: RequestView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosure: Option<String>,
+}
+
 /// Send one signed `ext:grant:<capability>` request (PRD §16.4). It binds the capability to an
 /// instance generation, a space, the principal who may use it, and one operation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

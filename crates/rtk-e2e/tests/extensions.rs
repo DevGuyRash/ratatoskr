@@ -550,7 +550,7 @@ impl Endpoint {
                 assert!(disclosure.contains(phrase), "{disclosure}");
             }
         }
-        answer.request
+        answer.grant.request
     }
     async fn invoke(
         &self,

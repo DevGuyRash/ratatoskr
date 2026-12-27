@@ -667,9 +667,9 @@
   },
   "ext.grant": {
     "outcomes": "b31c89ba687921857cb141a99ac82407937e3a844326f2057e450ae283508814",
-    "request": "c7f48a6f12bb1dbc208faa11832a42f928e99c00e61bfcb3a38e06f53cb14bbd",
-    "response": "94d22c716ae294ee24de83d415416fade1f517264f998a82cdc73e28c83187cb",
-    "schema": "cli.json.ext.grant/1"
+    "request": "996d69c804612520f6c89104ae528d32823da5f70de50e352e23d981d9ab0ce0",
+    "response": "b3bd8bf7ac764a62b31c53bca8e5160e3aefa1e4b5dbabd91916e0b098bcd1eb",
+    "schema": "cli.json.ext.grant/2"
   },
   "ext.install": {
     "outcomes": "7c66d0973630f03031613a5631a25787a28e46a390f8d33efb46ca0f4a3c54bc",
