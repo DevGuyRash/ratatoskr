@@ -1110,6 +1110,7 @@ async fn an_in_flight_relay_keeps_one_slice_across_rotation_and_late_copies() {
     let next = user.custodian.next_key().await.unwrap();
     user.custodian
         .rotate_key(&rtk_custodian::KeyRotation {
+            unopened: Vec::new(),
             old: certify(target.custodian_key),
             new: certify(next),
             device_key: key.verifying_key(),

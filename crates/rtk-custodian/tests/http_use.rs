@@ -5169,6 +5169,7 @@ async fn another_holder_checks_both_versions_and_rotates_both_envelopes() {
     };
     receiver
         .rotate_key(&rtk_custodian::KeyRotation {
+            unopened: Vec::new(),
             old: certify(key),
             new: certify(receiver.next_key().await.unwrap()),
             device_key: signer.verifying_key(),
