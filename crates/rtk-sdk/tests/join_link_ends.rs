@@ -761,6 +761,17 @@ fn held_pass(
     pause: &mut Option<failpoints::Pause>,
     meanwhile: impl Future<Output = ()>,
 ) -> bool {
+    pass_through(who, client, pause, false, meanwhile)
+}
+
+/// The same, where the answer the pass waits for at `pause` is `lost` afterwards.
+fn pass_through(
+    who: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    pause: &mut Option<failpoints::Pause>,
+    lost: bool,
+    meanwhile: impl Future<Output = ()>,
+) -> bool {
     let runtime = tokio::runtime::Handle::current();
     let pass = || runtime.block_on(who.drive_pending_joins(client));
     let reached =
@@ -774,9 +785,12 @@ fn held_pass(
             let held = reached(pause);
             if held {
                 // Also a failure in here lets the pass go on, which the scope waits for.
-                let _pause = pause.take();
+                let pause = pause.take();
                 runtime.block_on(meanwhile);
                 assert!(!pass.is_finished());
+                if lost {
+                    pause.into_iter().for_each(failpoints::Pause::fail);
+                }
             }
             pass.join().unwrap().unwrap();
             held
@@ -984,11 +998,15 @@ async fn away_for(
     for client in [&world.client, &*client] {
         client.connected(WAIT).await.unwrap();
     }
-    // A daemon asks the log anew by itself; these passes have none to ask.
-    for subject in [&world.alice, bob, carol] {
+    asks_the_log(world, &[&world.alice, bob, carol], &[&world.alice, carol]).await;
+}
+
+/// A daemon asks the log anew by itself; these passes have none to ask.
+async fn asks_the_log(world: &World, subjects: &[&Member], readers: &[&Member]) {
+    for subject in subjects {
         let mut facts = subject.facts.clone();
         facts.kt.push(world.pki.kt_current(subject.principal));
-        for reader in [&world.alice, carol] {
+        for reader in readers {
             let endpoint = &reader.endpoint;
             endpoint.record_principal(facts.clone()).await.unwrap();
         }
@@ -1482,6 +1500,482 @@ async fn a_guest_waits_while_its_creator_may_not_invite() {
         bob_client.stop().await.ok();
         shutdown(world).await;
     }
+}
+
+/// The creator ends its invitations to the guest by name while it still waits for the use of the
+/// ticket. The use is not asked for any more: the place is free for anybody but that device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yes_that_was_taken_back_spends_no_use() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, client) = stranger(&world, 446).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+    drive(&parties, "the redemption", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    failpoints::set(SLOW.0, SLOW.1);
+    use_asked(&world, (link, &seen), (&carol, &client), "too slow").await;
+    alice.end_invitations(space, carol.principal).await.unwrap();
+    failpoints::remove(SLOW.0);
+    drive(&parties, "both sides end it", || async {
+        status(alice, &seen).await == JoinStatus::NotAdmitted
+            && status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    let info = world.client.link_get(space, link, world.origin()).await;
+    assert_eq!(info.unwrap().redemptions, 0);
+    stays_out(&world, link, &url, (&carol, &client)).await;
+    let (dave, waiting) = stranger(&world, 447).await;
+    admit(&world, link, &url, &dave, &waiting).await;
+    for client in [client, waiting, bob_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// The same while the server's answer about the use is under way. The use is spent, and the link has
+/// another one. It is not for that device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yes_that_was_taken_back_during_the_use_is_a_no() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, client) = stranger(&world, 448).await;
+    let alice = &world.alice.endpoint;
+    let mut asked = request(&world, space, &[thread], true);
+    asked.mode = rtk_links::RetrievalMode::Repeatable;
+    asked.join.as_mut().unwrap().uses = 2;
+    let (link, url) = create(&world, asked).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+    drive(&parties, "the redemption", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+    let mut pause = Some(failpoints::pause(YES_LOST));
+    let deadline = tokio::time::Instant::now() + WAIT * 2;
+    let ends = async || {
+        let ended = alice.end_invitations(space, carol.principal).await;
+        ended.unwrap();
+    };
+    while !held_pass(alice, &world.client, &mut pause, ends()) {
+        assert!(tokio::time::Instant::now() < deadline, "the use is asked");
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        for held in carol.endpoint.airlock().await.unwrap() {
+            common::accept_from_airlock(&carol, held.space).await;
+        }
+    }
+    drive(&parties, "both sides end it", || async {
+        status(alice, &seen).await == JoinStatus::NotAdmitted
+            && status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    stays_out(&world, link, &url, (&carol, &client)).await;
+    let (dave, waiting) = stranger(&world, 449).await;
+    admit(&world, link, &url, &dave, &waiting).await;
+    for client in [client, waiting, bob_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// `who` opens the link again, and its creator never hears of it.
+async fn stays_out(
+    world: &World,
+    link: LinkId,
+    url: &str,
+    (who, client): (&Member, &rtk_sdk::BrokerClient),
+) {
+    let alice = &world.alice.endpoint;
+    let again = redeem(world, who, url).await.unwrap();
+    for _ in 0..3 {
+        who.endpoint.drive_pending_joins(client).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        assert!(alice.link_redeemers(link).await.unwrap().is_empty());
+        assert_eq!(status(&who.endpoint, &again).await, JoinStatus::Pending);
+    }
+    let cancelled = who
+        .endpoint
+        .cancel_redemption(again.space, again.request)
+        .await;
+    cancelled.unwrap().expect("a redemption of its own");
+}
+
+/// What happens to a join, once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    Nothing,
+    /// Both programs stop and start again.
+    Restart,
+    AnswerIsLost,
+    GuestCancels,
+    CreatorRefuses,
+    InvitationsEnd,
+    DayPasses,
+    LinkIsRevoked,
+}
+
+/// When it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Point {
+    /// Before this step of the join.
+    Before(usize),
+    /// While an answer of the server is under way, or before the server opens the exchange.
+    At(&'static str),
+}
+
+/// What it means, by the table in `docs/notes/join-links.md`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meaning {
+    /// The guest comes in.
+    None,
+    /// The guest is out, and its device is barred.
+    No,
+    /// The guest is out, and may come again.
+    Over,
+    /// The guest is out unless it was in, and nobody comes by the link any more.
+    LinkEnded,
+}
+
+/// One join by a link of its own, one step of one side after the other.
+struct Joining<'a> {
+    space: rtk_types::SpaceId,
+    link: LinkId,
+    seen: rtk_sdk::LinkRedemption,
+    carol: &'a Member,
+    clock: &'a common::OffClock,
+    approved: bool,
+}
+
+/// Where an answer of the server, or its opening of the exchange, can be held.
+const ANSWERS: [&str; 4] = [NO_EXCHANGE_YET, RESERVED, YES_LOST, LET_GO];
+const MORE_THAN_A_DAY: DurationMs = DurationMs::from_hours(25);
+
+impl Joining<'_> {
+    async fn is_member(&self, world: &World) -> bool {
+        let info = world.alice.endpoint.space_info(self.space).await.unwrap();
+        info.members.contains(&self.carol.principal)
+    }
+
+    async fn uses(&self, world: &World) -> u32 {
+        let client = &world.client;
+        let info = client.link_get(self.space, self.link, world.origin()).await;
+        info.unwrap().redemptions
+    }
+
+    /// `event` happens. A cancel, a no and an end of the invitations that come too late are refused
+    /// or change nothing.
+    async fn happens(&self, world: &World, event: Event) -> Meaning {
+        let (space, request) = (self.space, self.seen.request);
+        let alice = &world.alice.endpoint;
+        let late = |error: rtk_sdk::SdkError| {
+            assert_eq!(error.outcome(), Outcome::CasConflict);
+            Meaning::None
+        };
+        match event {
+            Event::Nothing | Event::Restart | Event::AnswerIsLost => Meaning::None,
+            Event::GuestCancels => {
+                match self.carol.endpoint.cancel_redemption(space, request).await {
+                    Ok(cancelled) => {
+                        let cancelled = cancelled.expect("a redemption of its own");
+                        assert_eq!(cancelled.status, JoinStatus::NotAdmitted);
+                        Meaning::Over
+                    }
+                    Err(error) => late(error),
+                }
+            }
+            Event::CreatorRefuses => match alice.decide_redemption(request, false).await {
+                Ok(true) => Meaning::No,
+                // The creator has not heard of the redemption, or is done with it.
+                Ok(false) => Meaning::None,
+                Err(error) => late(error),
+            },
+            Event::InvitationsEnd => {
+                let invited = self.approved && !self.is_member(world).await;
+                match alice.end_invitations(space, self.carol.principal).await {
+                    Ok(()) if invited => Meaning::No,
+                    Ok(()) => Meaning::None,
+                    Err(error) => late(error),
+                }
+            }
+            Event::DayPasses => {
+                self.clock.advance(MORE_THAN_A_DAY);
+                Meaning::Over
+            }
+            Event::LinkIsRevoked => {
+                world.client.revoke_link(space, self.link).await.unwrap();
+                Meaning::LinkEnded
+            }
+        }
+    }
+}
+
+/// Carol joins by a link of its own, and `event` happens at `point`. Then both sides go on until they
+/// are done. Whether Carol was a member at `point`, if the join got as far as that.
+async fn one_join(
+    world: &mut World,
+    clock: &common::OffClock,
+    bob: &Member,
+    (space, thread): (rtk_types::SpaceId, rtk_types::ThreadId),
+    seed: u64,
+    (event, point): (Event, Point),
+) -> Option<bool> {
+    let case = format!("{event:?} {point:?}");
+    println!("{case}");
+    asks_the_log(world, &[&world.alice, bob], &[&world.alice, bob]).await;
+    let (mut carol, mut client) = stranger(world, seed).await;
+    let mut asked = request(world, space, &[thread], true);
+    asked.expiry = asked.expiry.saturating_add(DurationMs::from_days(3));
+    // A use that is spent on nobody leaves one, by which the bar shows.
+    let uses = if point == Point::At(YES_LOST) { 2 } else { 1 };
+    asked.join.as_mut().unwrap().uses = uses;
+    if uses > 1 {
+        asked.mode = rtk_links::RetrievalMode::Repeatable;
+    }
+    let (link, url) = create(world, asked).await;
+    let seen = redeem(world, &carol, &url).await.unwrap();
+
+    let mut approved = false;
+    let mut refused_first = false;
+    // What it meant, and by then: the uses, and whether the guest was a member.
+    let mut happened: Option<(Meaning, u32, bool)> = None;
+    let deadline = tokio::time::Instant::now() + WAIT * 2;
+    let mut done = false;
+    for step in 0.. {
+        assert!(tokio::time::Instant::now() < deadline, "{case}: no end");
+        if happened.is_none() && point == Point::Before(step) {
+            let joining = Joining {
+                space,
+                link,
+                seen: seen.clone(),
+                carol: &carol,
+                clock,
+                approved,
+            };
+            let before = (joining.uses(world).await, joining.is_member(world).await);
+            let meaning = if event == Event::DayPasses {
+                away_for(world, clock, bob, (&carol, &mut client), MORE_THAN_A_DAY).await;
+                // Before the server has the redemption, no reservation runs out.
+                if step == 0 {
+                    Meaning::None
+                } else {
+                    Meaning::Over
+                }
+            } else {
+                joining.happens(world, event).await
+            };
+            happened = Some((meaning, before.0, before.1));
+            if event == Event::Restart {
+                restart(world).await;
+                common::stopped(&client).await;
+                carol.reopen(&world.pki).await;
+                client = connect(world, &carol);
+                client.connected(WAIT).await.unwrap();
+            }
+            if (event, step) == (Event::LinkIsRevoked, 0) {
+                // The server never had the redemption, so it says the same as of any unknown link.
+                for _ in 0..3 {
+                    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+                }
+                assert_eq!(status(&carol.endpoint, &seen).await, JoinStatus::Pending);
+                break;
+            }
+        }
+
+        let alice = &world.alice.endpoint;
+        let guests_turn = step % 2 == 0;
+        let (who, session) = match guests_turn {
+            true => (&carol.endpoint, &client),
+            false => (alice, &world.client),
+        };
+        let asked = carol.endpoint.airlock().await.unwrap();
+        let undecided = !approved && !alice.link_redeemers(link).await.unwrap().is_empty();
+        let over = happened.is_some_and(|(meaning, ..)| meaning != Meaning::None);
+        if guests_turn && !asked.is_empty() {
+            common::accept_from_airlock(&carol, space).await;
+        } else if !guests_turn && undecided && !over {
+            decide(world, link, &seen, CeremonyDecision::Confirm).await;
+            approved = true;
+        } else if let (Point::At(name), None) = (point, happened) {
+            if name == LET_GO && approved && !refused_first {
+                assert!(alice.decide_redemption(seen.request, false).await.unwrap());
+                refused_first = true;
+            }
+            let joining = Joining {
+                space,
+                link,
+                seen: seen.clone(),
+                carol: &carol,
+                clock,
+                approved: approved && !refused_first,
+            };
+            let mut meaning = Meaning::None;
+            let mut pause = Some(failpoints::pause(name));
+            let lost = event == Event::AnswerIsLost;
+            let reached = pass_through(who, session, &mut pause, lost, async {
+                meaning = joining.happens(world, event).await;
+            });
+            drop(pause);
+            if reached {
+                if refused_first && meaning != Meaning::LinkEnded {
+                    meaning = Meaning::No;
+                }
+                happened = Some((meaning, u32::from(name == YES_LOST), false));
+                if event == Event::DayPasses {
+                    let moment = DurationMs::from_mins(1);
+                    away_for(world, clock, bob, (&carol, &mut client), moment).await;
+                }
+            }
+        } else {
+            who.drive_pending_joins(session).await.unwrap();
+        }
+
+        // A side that waits before it asks again does not wait long here.
+        clock.advance(DurationMs::from_secs(2));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let alice = &world.alice.endpoint;
+        let guest = status(&carol.endpoint, &seen).await;
+        let info = alice.space_info(space).await.unwrap();
+        let member = info.members.contains(&carol.principal);
+        assert!(
+            !(member && guest == JoinStatus::NotAdmitted),
+            "{case}: a member reads no"
+        );
+        let creator = alice.join_progress(seen.request).await.unwrap();
+        let creator = creator.map(|progress| progress.status);
+        done = guest != JoinStatus::Pending
+            && (creator != Some(JoinStatus::Pending) || event == Event::GuestCancels);
+        if done {
+            break;
+        }
+    }
+
+    let Some((meaning, used, was_member)) = happened else {
+        client.stop().await.ok();
+        return None;
+    };
+    let alice = &world.alice.endpoint;
+    let info = alice.space_info(space).await.unwrap();
+    let is_in = info.members.contains(&carol.principal);
+    let guest = status(&carol.endpoint, &seen).await;
+    assert_eq!(
+        done && guest == JoinStatus::Admitted,
+        is_in,
+        "{case}: {guest:?}"
+    );
+    match meaning {
+        Meaning::None => assert!(is_in, "{case}: {guest:?}"),
+        Meaning::No => assert!(!is_in, "{case}"),
+        Meaning::Over | Meaning::LinkEnded => {
+            assert!(!is_in || used > 0 || was_member, "{case}");
+            assert!(is_in || !was_member, "{case}");
+        }
+    }
+    if meaning != Meaning::LinkEnded {
+        let info = world.client.link_get(space, link, world.origin()).await;
+        let info = info.unwrap();
+        assert_eq!(info.redemptions, if is_in { 1 } else { used }, "{case}");
+        // Unless its last use is spent, the link is still there.
+        let stands = !is_in && used < uses;
+        if stands && meaning == Meaning::No {
+            stays_out(world, link, &url, (&carol, &client)).await;
+        }
+        // The place is free. Of a device that cancelled the server hears by its next redemption.
+        let same = meaning == Meaning::Over
+            && (event == Event::GuestCancels || matches!(point, Point::Before(n) if n % 2 == 0));
+        if stands && same {
+            redeem(world, &carol, &url).await.unwrap();
+            admit(world, link, &url, &carol, &client).await;
+        } else if stands {
+            let (dave, waiting) = stranger(world, seed + 1).await;
+            admit(world, link, &url, &dave, &waiting).await;
+            waiting.stop().await.ok();
+        }
+    }
+    client.stop().await.ok();
+    Some(was_member)
+}
+
+/// `event` at every point of an ordinary join. Every case is a join of its own.
+async fn at_every_point(event: Event, answers: &[&'static str], seeds: u64) {
+    // An answer is lost only where there is one.
+    let steps = (0..).map(Point::Before);
+    let steps = steps.take_while(|_| event != Event::AnswerIsLost);
+    let points = answers.iter().copied().map(Point::At).chain(steps);
+    let mut world: Option<(World, common::OffClock, _, Member, rtk_sdk::BrokerClient)> = None;
+    // A device that started again makes no link until its program has read all feeds, which nothing
+    // here does.
+    let once = matches!(event, Event::DayPasses | Event::Restart);
+    let mut cases = 0;
+    for (seed, point) in (seeds..).step_by(2).zip(points) {
+        // What a device knows of the others and of the log grows old over the cases.
+        cases += 1;
+        if (once || cases % 8 == 0)
+            && let Some((world, ..)) = world.take()
+        {
+            shutdown(world).await;
+        }
+        if world.is_none() {
+            // See `a_yes_that_ran_out_bars_nobody`: the time away lies before now.
+            let clock =
+                common::OffClock::new(-DurationMs::from_hours(27).as_millis().cast_signed());
+            let new = clocked_world(&clock).await;
+            let (space, thread, bob, client) = room(&new).await;
+            world = Some((new, clock, (space, thread), bob, client));
+        }
+        let (world, clock, place, bob, _) = world.as_mut().unwrap();
+        let was_member = one_join(world, clock, bob, *place, seed, (event, point)).await;
+        let Some(was_member) = was_member else {
+            assert!(
+                matches!(point, Point::Before(steps) if steps > 6),
+                "{point:?}"
+            );
+            break;
+        };
+        // Every decision comes too late from then on.
+        let decides = !matches!(event, Event::Restart | Event::DayPasses);
+        if event == Event::Nothing || decides && was_member {
+            break;
+        }
+    }
+    if let Some((world, .., client)) = world {
+        client.stop().await.ok();
+        shutdown(world).await;
+    }
+}
+
+/// Every step of an ordinary join, and every answer of the server in it. Nothing that is lost there,
+/// and no restart, keeps the guest out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_outlasts_a_restart_and_a_lost_answer_at_every_step() {
+    let _turn = turn().await;
+    at_every_point(Event::Nothing, &[], 10_000).await;
+    at_every_point(Event::Restart, &[], 10_100).await;
+    at_every_point(Event::AnswerIsLost, &ANSWERS, 10_200).await;
+}
+
+/// The same where somebody ends it: the guest is in or out for both sides alike. If it is out, a use
+/// that was not asked for by then is not spent, and its device may come again unless somebody said no.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_ends_alike_for_everybody_at_every_step() {
+    let _turn = turn().await;
+    at_every_point(Event::GuestCancels, &ANSWERS, 11_000).await;
+    at_every_point(Event::CreatorRefuses, &ANSWERS, 11_100).await;
+    at_every_point(Event::InvitationsEnd, &ANSWERS, 11_200).await;
+    at_every_point(Event::LinkIsRevoked, &ANSWERS, 11_300).await;
+}
+
+/// The same where the day of the reservation passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_whose_day_passes_ends_alike_for_everybody_at_every_step() {
+    let _turn = turn().await;
+    at_every_point(Event::DayPasses, &ANSWERS, 12_000).await;
 }
 
 /// `guest` lets its person decide about every invitation.
