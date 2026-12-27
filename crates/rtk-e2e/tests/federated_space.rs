@@ -639,6 +639,17 @@ async fn guest_link(
     space: SpaceId,
     expiry: rtk_types::Timestamp,
 ) -> (rtk_types::LinkId, String) {
+    guest_link_with(world, alice, space, expiry, true, 1).await
+}
+
+async fn guest_link_with(
+    world: &World,
+    alice: &Seat,
+    space: SpaceId,
+    expiry: rtk_types::Timestamp,
+    approve_on_redeem: bool,
+    uses: u32,
+) -> (rtk_types::LinkId, String) {
     use rtk_sdk::links::{JoinSpec, LinkCreate, LinkCredential};
     let host = &alice.member.endpoint;
     let main = host.space_info(space).await.unwrap().main_thread;
@@ -646,7 +657,11 @@ async fn guest_link(
         space,
         level: rtk_types::LinkLevel::L1,
         verb: rtk_links::LinkVerb::JoinGuest,
-        mode: rtk_links::RetrievalMode::Once,
+        mode: if uses == 1 {
+            rtk_links::RetrievalMode::Once
+        } else {
+            rtk_links::RetrievalMode::Repeatable
+        },
         messages: vec![],
         expiry,
         rights: Default::default(),
@@ -655,8 +670,8 @@ async fn guest_link(
         shortener: None,
         join: Some(JoinSpec {
             threads: [main].into(),
-            approve_on_redeem: true,
-            uses: 1,
+            approve_on_redeem,
+            uses,
             projection: None,
         }),
         enroll: None,
@@ -828,54 +843,7 @@ async fn guest_ticket() {
             .saturating_add(rtk_types::DurationMs::from_mins(30)),
     )
     .await;
-    let port = world.alices().addr.port();
-    let network = sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[port]);
-    let ticket = visitor
-        .open_join_ticket(&url, None, &network)
-        .await
-        .unwrap();
-    let (_, seen) = visitor.redeem_join_ticket(ticket).await.unwrap();
-    let mut approved = false;
-    let deadline = tokio::time::Instant::now() + PATIENCE;
-    loop {
-        visitor.drive_pending_joins(&bob.client).await.unwrap();
-        host.drive_pending_joins(&alice.client).await.unwrap();
-        if !approved && let Some(waiting) = host.link_redeemers(link).await.unwrap().first() {
-            assert_eq!(waiting.device, bob.member.device);
-            assert_eq!(waiting.code, seen.code);
-            assert!(visitor.space_info(space).await.is_err());
-            let proposal = waiting.proposal.unwrap();
-            let answer = sdk::confirmed(&alice.member, proposal).await;
-            host.confirm_redemption(proposal, answer).await.unwrap();
-            approved = true;
-        }
-        if let Some(held) = visitor
-            .airlock()
-            .await
-            .unwrap()
-            .iter()
-            .find(|h| h.space == space)
-        {
-            let prompt = visitor.proposal(held.proposal).await.unwrap();
-            assert!(
-                prompt.text.contains("metadata for the entire space"),
-                "{}",
-                prompt.text
-            );
-            sdk::accept_from_airlock(&bob.member, space).await;
-        }
-        let progress = visitor.join_progress(seen.request).await.unwrap().unwrap();
-        if progress.status == rtk_sdk::JoinStatus::Admitted {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{:?}",
-            progress.status
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(approved);
+    complete_guest(&world, &alice, &bob, space, link, &url, true).await;
     assert_eq!(
         host.link_guests(space, link).await.unwrap(),
         [bob.member.principal]
@@ -2069,4 +2037,103 @@ async fn colleague_invitation() {
         "{text}"
     );
     world.close([alice, bob, dora]).await;
+}
+
+#[test]
+fn two_partner_guests_join_an_open_link_without_creator_approval() {
+    on_stack(two_guests);
+}
+
+async fn two_guests() {
+    let world = World::peered().await;
+    let (alice, bob) = seated(&world).await;
+    let carol = seat_in(&world, true, 9103).await;
+    let [a, b] = world.partners();
+    let host = &alice.member.endpoint;
+    host.trust_partners(Some(a)).await.unwrap();
+    let space = opened(
+        &world,
+        &alice,
+        rtk_policy::SpaceTemplate::Community,
+        SpaceKind::Group,
+    )
+    .await;
+    alice.client.register_endpoint_state().await.unwrap();
+    let expiry = host
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(30));
+    let (link, url) = guest_link_with(&world, &alice, space, expiry, false, 2).await;
+    for guest in [&bob, &carol] {
+        guest
+            .member
+            .endpoint
+            .trust_partners(Some(b.clone()))
+            .await
+            .unwrap();
+        complete_guest(&world, &alice, guest, space, link, &url, false).await;
+    }
+    let guests = host.link_guests(space, link).await.unwrap();
+    assert_eq!(guests.len(), 2);
+    for guest in [&bob, &carol] {
+        assert!(guests.contains(&guest.member.principal));
+    }
+    world.close([alice, bob, carol]).await;
+}
+
+async fn complete_guest(
+    world: &World,
+    alice: &Seat,
+    bob: &Seat,
+    space: SpaceId,
+    link: rtk_types::LinkId,
+    url: &str,
+    approval: bool,
+) {
+    let (host, visitor) = (&alice.member.endpoint, &bob.member.endpoint);
+    let port = world.alices().addr.port();
+    let network = sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[port]);
+    let ticket = visitor.open_join_ticket(url, None, &network).await.unwrap();
+    let (_, seen) = visitor.redeem_join_ticket(ticket).await.unwrap();
+    let mut approved = false;
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        visitor.drive_pending_joins(&bob.client).await.unwrap();
+        host.drive_pending_joins(&alice.client).await.unwrap();
+        if !approved && let Some(waiting) = host.link_redeemers(link).await.unwrap().first() {
+            assert!(approval);
+            assert_eq!(waiting.device, bob.member.device);
+            assert_eq!(waiting.code, seen.code);
+            assert!(visitor.space_info(space).await.is_err());
+            let proposal = waiting.proposal.unwrap();
+            let answer = sdk::confirmed(&alice.member, proposal).await;
+            host.confirm_redemption(proposal, answer).await.unwrap();
+            approved = true;
+        }
+        if let Some(held) = visitor
+            .airlock()
+            .await
+            .unwrap()
+            .iter()
+            .find(|h| h.space == space)
+        {
+            let prompt = visitor.proposal(held.proposal).await.unwrap();
+            assert!(
+                prompt.text.contains("metadata for the entire space"),
+                "{}",
+                prompt.text
+            );
+            sdk::accept_from_airlock(&bob.member, space).await;
+        }
+        let progress = visitor.join_progress(seen.request).await.unwrap().unwrap();
+        if progress.status == rtk_sdk::JoinStatus::Admitted {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{:?}",
+            progress.status
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(approved, approval);
 }
