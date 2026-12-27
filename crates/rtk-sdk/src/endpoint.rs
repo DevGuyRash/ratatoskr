@@ -1160,7 +1160,11 @@ impl Endpoint {
             self.run_changed(move |ctx| crate::space::contradict(ctx, space))
                 .await?;
         }
-        applied
+        if let Some(loss) = applied? {
+            crate::client::publish_regression(self, None, space, loss);
+            return Err(Outcome::BrokerRecordRegressed.into());
+        }
+        Ok(())
     }
 
     /// The D1 pairing gate: pairing codes are unavailable in this build (§22.3), with the

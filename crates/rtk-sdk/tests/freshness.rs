@@ -489,8 +489,9 @@ async fn return_with_shorter_log(altered_journal: bool) {
         return;
     }
     assert!(trouble.contradiction.is_none(), "{trouble:?}");
+    assert!(endpoint.broker_regressed());
     let client = BrokerClient::start(endpoint.clone(), broker.connector());
-    common::eventually(endpoint, || async { endpoint.broker_regressed() }).await;
+    common::eventually(endpoint, || async { client.regressed() }).await;
     let trouble = endpoint.trouble(space).await.unwrap();
     assert_eq!(
         trouble.regressions,
@@ -518,4 +519,169 @@ async fn burn_sync_after_restore_reports_the_shorter_log() {
 #[tokio::test]
 async fn burn_sync_after_restore_still_detects_a_changed_journal() {
     return_with_shorter_log(true).await;
+}
+
+/// §19: no item at the lost position ever reached this device. It knows only
+/// the length the sequencer signed. A different suffix cannot prove recovery.
+#[tokio::test]
+async fn signed_coverage_survives_restart_replay_and_replacement_messages() {
+    use rtk_sdk::{BrokerClient, ClientStatus, OutboxStatus};
+    use rtk_types::{RequestId, Seq};
+
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut member = Member::enroll(&pki, 3513, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(common::WAIT).await.unwrap();
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let first = endpoint
+        .send_text(space, thread, "kept".into())
+        .await
+        .unwrap();
+    let backup = client.wait_accepted(first, common::WAIT).await.unwrap();
+    let held = Seq(backup.0 + 1);
+    let offer = |through| {
+        broker.burn_sync_page(
+            space,
+            Ok(rtk_broker::burn_feed::Page {
+                query: rtk_broker::burn_feed::Query {
+                    space,
+                    after: 0,
+                    nonce: [0; 32],
+                },
+                entries: vec![],
+                head: pki.burn_head(space, through),
+            }),
+        );
+    };
+    offer(held);
+    client.synchronize_burns().await.unwrap();
+    client.close().await;
+    member.reopen(&pki).await;
+    let endpoint = &member.endpoint;
+    assert_eq!(endpoint.space_info(space).await.unwrap().cursor, backup);
+    let startup = BrokerClient::start_bootstrap(endpoint.clone(), broker.connector());
+    startup.connected(common::WAIT).await.unwrap();
+    offer(backup);
+    startup.synchronize_burns().await.unwrap();
+    assert!(startup.regressed());
+    assert!(endpoint.broker_regressed());
+    startup.close().await;
+    let waiting = endpoint
+        .send_text(space, thread, "keep here".into())
+        .await
+        .unwrap();
+    member.reopen(&pki).await;
+    let endpoint = &member.endpoint;
+    assert!(endpoint.broker_regressed());
+    let loss = rtk_sdk::Regression {
+        space: Some(space),
+        held: held.0,
+        broker: backup.0,
+    };
+    for end in [backup, Seq(held.0 + 1)] {
+        if end > backup {
+            for id in [1, 2] {
+                broker
+                    .sequence_notice(
+                        space,
+                        rtk_broker::wire::Notice::BudgetSettled {
+                            request: RequestId::from_bytes([id; 16]),
+                            ledger: "tokens".into(),
+                            settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
+                        },
+                        None,
+                    )
+                    .await;
+            }
+            offer(end);
+        }
+        let client = BrokerClient::start(endpoint.clone(), broker.connector());
+        common::eventually(endpoint, || async { client.regressed() }).await;
+        assert!(
+            matches!(*client.status().borrow(), ClientStatus::BrokerRegressed {
+            held: at, broker: short, ..
+        } if at == held && short == backup)
+        );
+        client.synchronize_burns().await.unwrap();
+        client.close().await;
+        let trouble = endpoint.trouble(space).await.unwrap();
+        assert!(trouble.contradiction.is_none());
+        assert_eq!(trouble.regressions, [(loss, None)]);
+        assert_eq!(endpoint.space_info(space).await.unwrap().cursor, backup);
+        assert_eq!(
+            endpoint.outbox_status(waiting).await.unwrap(),
+            OutboxStatus::Queued
+        );
+    }
+    let proposal = endpoint
+        .propose_acknowledgment(rtk_sdk::Acknowledge::Regression(Some(space)))
+        .await
+        .unwrap();
+    endpoint
+        .confirm_recovery(proposal, common::confirmed(&member, proposal).await)
+        .await
+        .unwrap();
+    assert!(!endpoint.broker_regressed());
+    assert_eq!(endpoint.loss_holding(waiting).await.unwrap(), Some(loss));
+}
+
+#[tokio::test]
+async fn a_shorter_feed_applied_directly_reports_the_loss_before_native_replay() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 3514, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let head = |n| pki.burn_head(space, rtk_types::Seq(n));
+    endpoint
+        .apply_burn_feed(space, vec![], head(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint
+            .apply_burn_feed(space, vec![], head(4))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BrokerRecordRegressed
+    );
+    assert!(endpoint.broker_regressed());
+    broker.burn_sync_page(
+        space,
+        Ok(rtk_broker::burn_feed::Page {
+            query: rtk_broker::burn_feed::Query {
+                space,
+                after: 0,
+                nonce: [0; 32],
+            },
+            entries: vec![],
+            head: head(3),
+        }),
+    );
+    let client = rtk_sdk::BrokerClient::start_bootstrap(endpoint.clone(), broker.connector());
+    client.connected(common::WAIT).await.unwrap();
+    client.synchronize_burns().await.unwrap();
+    let trouble = endpoint.trouble(space).await.unwrap();
+    assert!(trouble.contradiction.is_none());
+    assert_eq!(
+        trouble.regressions,
+        [(
+            rtk_sdk::Regression {
+                space: Some(space),
+                held: 5,
+                broker: 3
+            },
+            None
+        )]
+    );
+    client.close().await;
 }

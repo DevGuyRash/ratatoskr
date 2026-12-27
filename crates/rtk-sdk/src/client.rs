@@ -316,6 +316,8 @@ pub struct BrokerClient {
     /// a place in the bounded command queue from a request that needs an answer.
     flush: Arc<tokio::sync::Notify>,
     status: watch::Receiver<ClientStatus>,
+    // Burn replay also reports losses. Only the driver keeps the channel open.
+    pub(crate) status_tx: std::sync::Weak<watch::Sender<ClientStatus>>,
     pub(crate) endpoint: Endpoint,
     native: bool,
     tasks: JoinSet<()>,
@@ -444,6 +446,8 @@ impl BrokerClient {
         let stop = Arc::new(tokio::sync::Notify::new());
         let flush = Arc::new(tokio::sync::Notify::new());
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
+        let status_tx = Arc::new(status_tx);
+        let reports = Arc::downgrade(&status_tx);
         let mut tasks = JoinSet::new();
         tasks.spawn(drive(
             endpoint.clone(),
@@ -462,6 +466,7 @@ impl BrokerClient {
             stop,
             flush,
             status,
+            status_tx: reports,
             endpoint,
             native,
             tasks,
@@ -1193,7 +1198,7 @@ async fn drive<C: Connector>(
     mut connector: C,
     mut commands: Commands,
     flush: Arc<tokio::sync::Notify>,
-    status: watch::Sender<ClientStatus>,
+    status: Arc<watch::Sender<ClientStatus>>,
     mut sending: bool,
     native: bool,
 ) {
@@ -3022,19 +3027,36 @@ async fn report_regression(
         held: held.0,
         broker: broker.0,
     };
-    if endpoint
+    if let Some(loss) = endpoint
         .run_changed(move |ctx| crate::contradiction::regressed(ctx, of))
         .await?
     {
-        tracing::warn!(target: "rtk_sdk", "broker-record-regressed");
-        endpoint.set_regressed(true);
-        status.send_replace(ClientStatus::BrokerRegressed {
-            space,
-            held,
-            broker,
-        });
+        publish_regression(endpoint, Some(status), space, loss);
     }
     Ok(())
+}
+
+pub(crate) fn publish_regression(
+    endpoint: &Endpoint,
+    status: Option<&watch::Sender<ClientStatus>>,
+    space: SpaceId,
+    loss: crate::Regression,
+) {
+    endpoint.set_regressed(true);
+    tracing::warn!(target: "rtk_sdk", "broker-record-regressed");
+    if let Some(status) = status {
+        status.send_if_modified(|current| {
+            if !current.in_session() {
+                return false;
+            }
+            *current = ClientStatus::BrokerRegressed {
+                space,
+                held: Seq(loss.held),
+                broker: Seq(loss.broker),
+            };
+            true
+        });
+    }
 }
 
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is

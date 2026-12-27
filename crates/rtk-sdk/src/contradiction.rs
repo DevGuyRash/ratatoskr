@@ -304,25 +304,26 @@ pub(crate) fn device_lost(tx: &Tx<'_>) -> Result<bool> {
         .get::<Regressed>(REGRESSION, &regression_key(None))?
         .is_some_and(|regressed| regressed.acknowledged.is_none()))
 }
-/// The broker's record is older than this device's own. Whether that holds this device's work: it
-/// does until its human acknowledges the loss.
-pub(crate) fn regressed(ctx: &Ctx<'_>, of: Regression) -> Result<bool> {
+/// Record the loss and return the report that still holds this device's work, if any.
+pub(crate) fn regressed(ctx: &Ctx<'_>, mut of: Regression) -> Result<Option<Regression>> {
     let key = regression_key(of.space);
-    // A space that stopped already says more than this would.
-    if let Some(space) = of.space
-        && space::load(ctx.tx, space)?.state != SpaceState::Active
-    {
-        return Ok(false);
+    if let Some(space) = of.space {
+        let record = space::load(ctx.tx, space)?;
+        if record.state != SpaceState::Active {
+            return Ok(None);
+        }
+        of.held = of.held.max(record.cursor.0);
     }
-    let known = ctx.tx.get::<Regressed>(REGRESSION, &key)?;
-    // Nothing more is missing than was known. What others wrote since is no part of what was lost,
-    // so the entry keeps where the record ended. A space stands still meanwhile; this device's own
-    // generation does not.
-    if let Some(known) = known
-        && of.broker >= known.of.broker
-        && (of.space.is_none() || of.held == known.of.held)
-    {
-        return Ok(known.acknowledged.is_none());
+    if let Some(known) = ctx.tx.get::<Regressed>(REGRESSION, &key)? {
+        // Cursor replay and signed burn heads can report the same loss in either
+        // order. Keep the whole missing interval, even after the log grows again.
+        if of.space.is_some() {
+            of.held = of.held.max(known.of.held);
+        }
+        if of.broker >= known.of.broker && (of.space.is_none() || of.held == known.of.held) {
+            return Ok(known.acknowledged.is_none().then_some(known.of));
+        }
+        of.broker = of.broker.min(known.of.broker);
     }
     ctx.tx.put(
         REGRESSION,
@@ -332,7 +333,7 @@ pub(crate) fn regressed(ctx: &Ctx<'_>, of: Regression) -> Result<bool> {
             acknowledged: None,
         },
     )?;
-    Ok(true)
+    Ok(Some(of))
 }
 /// The broker's record of `space` was read to its end after a loss. Whether that settles the loss:
 /// every position from where the record had ended up to this device's cursor has to hold what this
@@ -340,11 +341,19 @@ pub(crate) fn regressed(ctx: &Ctx<'_>, of: Regression) -> Result<bool> {
 /// meanwhile. As long as one position is open the space stays held: a record that is only as long
 /// as before can be another one. A space that stopped waits for nothing.
 pub(crate) fn recovered(ctx: &mut Ctx<'_>, space: SpaceId, again: &BTreeSet<Seq>) -> Result<bool> {
-    if let Some(end) = lost_from(ctx.tx, space)?
-        && !settled_since(ctx, space, end, again)?
-        && space::load(ctx.tx, space)?.state == SpaceState::Active
+    if let Some(loss) = ctx
+        .tx
+        .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
     {
-        return Ok(false);
+        let record = space::load(ctx.tx, space)?;
+        // A signed head can cover positions we never applied. Length alone
+        // cannot prove that replacements there are the missing messages.
+        if record.state == SpaceState::Active
+            && (loss.of.held > record.cursor.0
+                || !settled_since(ctx, space, loss.of.broker, again)?)
+        {
+            return Ok(false);
+        }
     }
     caught_up(ctx, Some(space))?;
     Ok(true)

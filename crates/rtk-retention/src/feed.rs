@@ -97,6 +97,14 @@ impl BurnFeed {
             latest_burn: None,
         }
     }
+    /// Replay authority entries under new private anchors. Journal hashes cannot
+    /// cross projections, but signed message coverage and time still apply.
+    pub fn restart_projection(self) -> Self {
+        Self {
+            confirmed: self.confirmed,
+            ..Self::new(self.space)
+        }
+    }
     pub fn space(&self) -> SpaceId {
         self.space
     }

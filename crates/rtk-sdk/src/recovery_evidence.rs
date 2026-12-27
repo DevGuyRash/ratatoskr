@@ -294,7 +294,7 @@ impl Endpoint {
                     held: local.generation,
                     broker: value.generation,
                 };
-                if !crate::contradiction::regressed(ctx, of)? {
+                if crate::contradiction::regressed(ctx, of)?.is_none() {
                     decision = rtk_identity::SafeRejoinDecision::Normal;
                 }
             } else if decision == rtk_identity::SafeRejoinDecision::Normal {

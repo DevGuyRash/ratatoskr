@@ -242,6 +242,34 @@ pub(crate) fn settle(
     Ok(Ok(()))
 }
 
+/// Commit a verified authority replay even when the ordinary message log is
+/// shorter (§19). Save its loss in the same transaction as the feed cursor.
+pub(crate) fn finish(
+    ctx: &Ctx<'_>,
+    feed: &mut rtk_retention::feed::BurnFeed,
+    head: &rtk_proto::Signed<rtk_retention::feed::BurnFeedHead>,
+) -> Result<Option<crate::Regression>> {
+    let space = feed.space();
+    let key = crate::sequencer::key(ctx, space)?;
+    match feed.finish_sync(head, &key, ctx.now) {
+        Ok(()) => Ok(None),
+        Err(rtk_retention::Error::Refused(Outcome::BrokerRecordRegressed)) => {
+            let old = feed
+                .confirmed_head()
+                .ok_or_else(|| crate::store::corrupt("burn head"))?;
+            crate::contradiction::regressed(
+                ctx,
+                crate::Regression {
+                    space: Some(space),
+                    held: old.through.0,
+                    broker: head.statement.through.0,
+                },
+            )
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl BrokerClient {
     /// Replay the burn feeds of the spaces the own broker sequences. Those of a partner's are read
     /// with the rest of what its broker says ([`Self::follow_partners`]).
@@ -323,24 +351,23 @@ impl BrokerClient {
                         .tx
                         .exists("native-burn-private-anchors-v2", space.as_bytes())?
                     {
-                        if let Some(old) = ctx.tx.get::<rtk_retention::feed::BurnFeed>(
+                        let feed = if let Some(old) = ctx.tx.get::<rtk_retention::feed::BurnFeed>(
                             kind::BURN_FEED,
                             space.as_bytes(),
                         )? {
                             ctx.tx.put(
                                 "native-burn-anchor-floor",
                                 space.as_bytes(),
-                                &(old.journal_head(), old.confirmed_head().cloned()),
+                                &old.journal_head(),
                             )?;
-                        }
+                            old.restart_projection()
+                        } else {
+                            rtk_retention::feed::BurnFeed::new(space)
+                        };
                         // Replay once into the private namespace. Keep verified tombstones,
                         // erasure facts and policy history, and retain the old rollback floors
                         // until this pass completes, including across a restart (§8.5, §19).
-                        ctx.tx.put(
-                            kind::BURN_FEED,
-                            space.as_bytes(),
-                            &rtk_retention::feed::BurnFeed::new(space),
-                        )?;
+                        ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)?;
                         ctx.tx
                             .put("native-burn-private-anchors-v2", space.as_bytes(), &true)?;
                     }
@@ -379,7 +406,7 @@ impl BrokerClient {
                         max_seq_len: 65536,
                     },
                 )?;
-            let complete = self
+            let (complete, loss) = self
                 .endpoint
                 .run_changed(move |ctx| {
                     let sequencer = crate::sequencer::key(ctx, space)?;
@@ -468,28 +495,26 @@ impl BrokerClient {
                         }
                     }
                     let complete = feed.journal_head().position == head.journal.position;
+                    let mut loss = None;
                     if complete {
-                        if let Some((old, confirmed)) = ctx.tx.get::<(
-                            rtk_proto::JournalHead,
-                            Option<rtk_retention::feed::BurnFeedHead>,
-                        )>(
+                        if let Some(old) = ctx.tx.get::<rtk_proto::JournalHead>(
                             "native-burn-anchor-floor",
                             space.as_bytes(),
                         )? && (feed.journal_head().position < old.position
-                            || feed.journal_head().generation < old.generation
-                            || confirmed
-                                .is_some_and(|old| head.through < old.through || head.at < old.at))
+                            || feed.journal_head().generation < old.generation)
                         {
                             return Err(Outcome::PolicyInputStale.into());
                         }
-                        match feed.finish_sync(&page.head, &sequencer, ctx.now) {
-                            Ok(()) => {}
-                            Err(rtk_retention::Error::Contradicted(reason)) => {
+                        match finish(ctx, &mut feed, &page.head) {
+                            Ok(report) => loss = report,
+                            Err(SdkError::Retention(rtk_retention::Error::Contradicted(
+                                reason,
+                            ))) => {
                                 ctx.tx.put("burn-head-conflict", space.as_bytes(), page)?;
                                 crate::space::contradict_with(ctx, space, reason)?;
                                 return Ok(Err(Outcome::PolicyDenied));
                             }
-                            Err(error) => return Err(error.into()),
+                            Err(error) => return Err(error),
                         }
                         ctx.tx
                             .delete("native-burn-anchor-floor", space.as_bytes())?;
@@ -505,10 +530,18 @@ impl BrokerClient {
                         return Err(Outcome::PolicyInputStale.into());
                     }
                     ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)?;
-                    Ok(Ok(complete))
+                    Ok(Ok((complete, loss)))
                 })
                 .await?
                 .map_err(SdkError::Outcome)?;
+            if let Some(loss) = loss {
+                crate::client::publish_regression(
+                    &self.endpoint,
+                    self.status_tx.upgrade().as_deref(),
+                    space,
+                    loss,
+                );
+            }
             if complete {
                 break;
             }
