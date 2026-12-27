@@ -924,8 +924,12 @@ where
     J: rtk_store::JournalStore + Clone + 'static,
 {
     use rtk_types::{HasOutcome, Outcome};
-    let [alice, bob] = world.members(7411).await;
-    let a = world.deployment.client(&alice).await;
+    let [mut alice, bob] = world.members(7411).await;
+    let lost = Arc::new(tokio::sync::Notify::new());
+    let a = world
+        .deployment
+        .client_losing_uses(&alice, Some(lost.clone()))
+        .await;
     let b = world.deployment.client(&bob).await;
     let space = world.space((&alice, &a), &[&bob]).await;
     world.join((&alice, &a), (&bob, &b), space).await;
@@ -934,6 +938,30 @@ where
         .acknowledge_membership(space, None)
         .await
         .unwrap();
+    // The upload alone will be old enough for deletion at the hold.
+    // Only the replayed acceptance can protect this ordinary file.
+    let plain = alice
+        .endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(b"plain".to_vec()),
+            "plain.txt".into(),
+            "text/plain".into(),
+            5,
+            a.as_ref(),
+        )
+        .await
+        .unwrap();
+    let blob = plain.info().ciphertext_hash;
+    world.clock.advance(DurationMs::from_secs(6));
+    let ordinary = say((&alice, &a), space, "ordinary", |compose| {
+        compose.attachments.push(plain)
+    })
+    .await;
+    tokio::time::timeout(WAIT, lost.notified()).await.unwrap();
+    close_broker_client(a).await;
+    alice.reopen(&world.deployment.pki).await;
+    let a = world.deployment.client(&alice).await;
     let start = world.clock.now();
     let mut files = vec![];
     for ms in [4999, 5001] {
@@ -1006,6 +1034,43 @@ where
     })
     .await;
     world.clock.advance(DurationMs::from_millis(1));
+    let delete = rtk_broker::blob::BlobDelete { space, blob };
+    let expire = rtk_broker::blob::BlobExpire {
+        space,
+        blob,
+        until: world.clock.now(),
+    };
+    assert_eq!(
+        a.request::<_, rtk_broker::wire::Accepted>(&delete, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    assert_eq!(
+        a.request::<_, rtk_broker::wire::Accepted>(&expire, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    let ordinary = bob
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.message.seq == ordinary)
+        .unwrap()
+        .message;
+    assert_eq!(
+        bob.endpoint
+            .read_attachment(ordinary, 0, 5, b.as_ref())
+            .await
+            .unwrap()
+            .as_slice(),
+        b"plain"
+    );
     for (member, client) in [(&alice, a.as_ref()), (&bob, b.as_ref())] {
         assert_eq!(
             member
@@ -1037,6 +1102,9 @@ where
         );
     }
     world.clock.advance(DurationMs::from_millis(4999));
+    a.request::<_, rtk_broker::wire::Accepted>(&delete, WAIT)
+        .await
+        .unwrap();
     for member in [&alice, &bob] {
         let body = member.endpoint.body(message).await.unwrap();
         assert!(body.attachments.iter().all(|file| file.erased));

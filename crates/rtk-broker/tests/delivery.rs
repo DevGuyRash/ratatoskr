@@ -42,6 +42,7 @@ on_both! {
     a_removed_device_learns_of_it_however_many_left_after_it => removed_before_many;
     what_recipients_report_waits_for_a_sender_that_is_away => reports_while_away;
     attachments_move_as_encrypted_chunks => attachments;
+    kept_files_survive_expiry_and_sweep_until_the_last_use => kept_uses;
     kept_files_count_from_upload_until_notified => upload_floor;
     timed_blob_holds_need_authority_and_a_live_file => timed_blob_holds;
     a_stalled_hold_leaves_other_spaces_timed_blobs_available => independent_deadlines;
@@ -4264,6 +4265,105 @@ async fn upload_file(a: &mut Client, space: rtk_types::SpaceId) -> [u8; 32] {
     )
     .unwrap();
     blob
+}
+
+async fn kept_uses(env: Env) {
+    use rtk_broker::blob::{BlobExpire, BlobUse};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let broker = env.start(start()).await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut b = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut a, &mut [&mut b]).await;
+    let blob = upload_file(&mut a, space).await;
+    let short = upload_file(&mut a, space).await;
+    let first = BlobUse {
+        space,
+        blob,
+        sent: clock.now(),
+        class: Default::default(),
+    };
+    let ceiling = BlobUse {
+        blob: short,
+        class: rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(2)))
+            .unwrap(),
+        ..first
+    };
+    open_or_refusal::<Accepted>(&a.call(&first).await).unwrap();
+    open_or_refusal::<Accepted>(&a.call(&ceiling).await).unwrap();
+    let expire = BlobExpire {
+        space,
+        blob,
+        until: clock.now().saturating_add(DurationMs::from_secs(5)),
+    };
+    open_or_refusal::<Accepted>(&a.call(&expire).await).unwrap();
+    clock.advance(DurationMs::from_secs(2));
+    let again = BlobUse {
+        sent: clock.now(),
+        ..first
+    };
+    open_or_refusal::<Accepted>(&a.call(&again).await).unwrap();
+    open_or_refusal::<Accepted>(&a.call(&first).await).unwrap();
+    let foreign = BlobUse {
+        class: rtk_types::RetentionClass::new(DurationMs::from_secs(90), None).unwrap(),
+        ..again
+    };
+    assert_eq!(refused(&b.call(&foreign).await), Outcome::NotFound);
+    assert_eq!(
+        refused(
+            &b.call(&BlobExpire {
+                until: clock.now(),
+                ..expire
+            })
+            .await
+        ),
+        Outcome::NotFound
+    );
+    b.close().await;
+    clock.advance(DurationMs::from_secs(1));
+    open_or_refusal::<AuthorityAck>(
+        &a.call_frame(floor_frame(&owner, space, DurationMs::from_secs(60)))
+            .await,
+    )
+    .unwrap();
+    a.close().await;
+    broker.stop().await;
+
+    // Startup sweeps the expired control, but the reshare lives past
+    // the explicit deadline and the first use's raised floor.
+    clock.advance(DurationMs::from_secs(58));
+    let broker = env.start(start()).await;
+    let swept = env
+        .path("state")
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&short));
+    tokio::time::timeout(WAIT, async {
+        while swept.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let read = BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    open_or_refusal::<BlobChunk>(&a.call(&read).await).unwrap();
+    assert_eq!(
+        refused(&a.call(&BlobDelete { space, blob }).await),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    clock.advance(DurationMs::from_secs(1));
+    assert_eq!(refused(&a.call(&read).await), Outcome::NotFound);
+    a.close().await;
+    broker.stop().await;
 }
 
 async fn upload_floor(env: Env) {

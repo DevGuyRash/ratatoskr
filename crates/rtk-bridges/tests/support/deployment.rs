@@ -35,6 +35,7 @@ pub struct Held {
 /// That waits, in order, until the space is let go, so a test decides when a member learns what
 /// became of its own change.
 pub struct Holding<C> {
+    lose_use: Option<Arc<tokio::sync::Notify>>,
     inner: C,
     held: tokio::sync::watch::Sender<Held>,
 }
@@ -43,6 +44,7 @@ impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Holding<C> {
     async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
         let (inner, exporter) = self.inner.connect().await?;
         let transport = HoldingTransport {
+            lose_use: self.lose_use.clone(),
             inner,
             held: self.held.subscribe(),
             committed: Default::default(),
@@ -52,6 +54,7 @@ impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Holding<C> {
     }
 }
 pub struct HoldingTransport<T> {
+    lose_use: Option<Arc<tokio::sync::Notify>>,
     inner: T,
     held: tokio::sync::watch::Receiver<Held>,
     /// The spaces whose group the client changed since anything was held.
@@ -75,6 +78,12 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for HoldingTranspor
     async fn send(&mut self, frame: rtk_proto::Frame) -> Result<(), rtk_proto::TransportError> {
         let batch = rtk_sdk::SessionBatch::open(&frame);
         for sent in batch.iter().flat_map(|batch| &batch.statement.frames) {
+            if sent.is::<rtk_broker::blob::BlobUse>()
+                && let Some(lost) = &self.lose_use
+            {
+                lost.notify_one();
+                return Ok(());
+            }
             if let Ok(commit) = sent.open::<rtk_broker::wire::MembershipCommit>() {
                 self.committed.insert(commit.header.statement.space);
             }
@@ -261,9 +270,19 @@ where
         )
     }
     pub async fn client(&self, member: &sdk::Member) -> Arc<BrokerClient> {
+        self.client_losing_uses(member, None).await
+    }
+
+    /// Simulate losing the batch that carries an accepted file use.
+    pub async fn client_losing_uses(
+        &self,
+        member: &sdk::Member,
+        lose_use: Option<Arc<tokio::sync::Notify>>,
+    ) -> Arc<BrokerClient> {
         let client = Arc::new(BrokerClient::start_bootstrap(
             member.endpoint.clone(),
             Holding {
+                lose_use,
                 inner: self.connector(),
                 held: self.held.clone(),
             },
