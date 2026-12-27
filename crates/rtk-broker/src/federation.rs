@@ -35,7 +35,7 @@
 //!   link comes up after a partition. Each carries the principal's credential, so a peer checks
 //!   under the org's pinned root that the principal belongs to an org the sender speaks for; it
 //!   then commits the revocation journal-first to its own authority journal, enforces it like
-//!   its own (§18.6), and relays it to its other peers along the same route rules, so a
+//!   its own (§18.6), and sends it from that journal to its other peers, so a
 //!   sequencer behind a forwarding broker gets it too. A link coming up carries every revocation
 //!   the broker holds for the orgs the peer does not speak for. One that no authority key held here
 //!   proves takes no effect and holds up none behind it: it is kept until those keys change
@@ -441,7 +441,6 @@ fn message_id(label: &str, parts: &[&[u8]]) -> [u8; 32] {
 #[derive(Clone)]
 struct Link {
     ready: Arc<LinkReady>,
-    priority: mpsc::Sender<PeerMessage>,
     normal: mpsc::Sender<PeerMessage>,
     epoch: u64,
     /// Ends the link. A revocation that cannot be handed over, or that the peer's side could
@@ -592,6 +591,7 @@ pub(crate) struct Federation {
     /// Serializes keeping peers' unproven revocations with judging the kept ones again.
     pub(crate) unproven: tokio::sync::Mutex<()>,
     /// Asks for the kept ones to be judged again.
+    pub(crate) revocations: tokio::sync::Notify,
     pub(crate) keys_changed: tokio::sync::Notify,
     /// The peers each homed device's session forwarded to, with that session.
     forwarded: Mutex<HashMap<DeviceAddress, BTreeMap<BrokerId, SessionId>>>,
@@ -771,6 +771,7 @@ impl Federation {
             homes: Mutex::new(HashMap::new()),
             creating: tokio::sync::Mutex::new(()),
             unproven: tokio::sync::Mutex::new(()),
+            revocations: tokio::sync::Notify::new(),
             keys_changed: tokio::sync::Notify::new(),
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
@@ -1225,52 +1226,6 @@ impl Federation {
         others
     }
 
-    /// Relay a peer's authority event to every other connected peer not on its route, on the
-    /// priority lane; a lane with no room resets its link, which replays every revocation when
-    /// it comes back up.
-    fn relay_authority(&self, route: &Route, message: impl Fn(Route) -> PeerMessage) {
-        if route.hops_left <= 1 {
-            return;
-        }
-        let mut path = route.path.clone();
-        path.push(self.id);
-        let onward = Route {
-            message: route.message,
-            path,
-            hops_left: route.hops_left - 1,
-        };
-        let links: Vec<(BrokerId, Link)> = self
-            .links
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(peer, _)| !route.path.contains(peer))
-            .map(|(peer, link)| (*peer, link.clone()))
-            .collect();
-        for (_, link) in links {
-            if let Err(mpsc::error::TrySendError::Full(_)) =
-                link.priority.try_send(message(onward.clone()))
-            {
-                tracing::warn!("federation priority lane full; link reset to replay revocations");
-                link.reset.cancel();
-            }
-        }
-    }
-
-    /// Relay a peer's revocation that is proven here, the first time.
-    fn pass_on(&self, entry: &ForeignRevocation) {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let first = seen.check(entry.route.message).is_none();
-        drop(seen);
-        if first {
-            self.relay_authority(&entry.route, |route| PeerMessage::Authority {
-                route,
-                credential: entry.credential.clone(),
-                event: entry.event.clone(),
-            });
-        }
-    }
-
     pub(crate) fn pinned(&self) -> impl Iterator<Item = BrokerId> + '_ {
         self.peers.keys().copied()
     }
@@ -1460,36 +1415,6 @@ impl Federation {
         {
             Ok(PeerMessage::Found { response, .. }) => Ok(response),
             _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
-        }
-    }
-
-    /// Send a homed principal's authority event to every connected peer, on the priority lane.
-    pub(crate) fn broadcast(
-        &self,
-        credential: &Signed<PrincipalCredential>,
-        event: &AuthorityEvent,
-    ) {
-        let Ok(key) = event.dedup_key() else { return };
-        let message = PeerMessage::Authority {
-            route: Route::new(self.id, key.0),
-            credential: Box::new(credential.clone()),
-            event: Box::new(event.clone()),
-        };
-        let links: Vec<Link> = self
-            .links
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for link in links {
-            if let Err(mpsc::error::TrySendError::Full(_)) = link.priority.try_send(message.clone())
-            {
-                // A full priority lane: reset the link, which replays every revocation when it
-                // comes back up.
-                tracing::warn!("federation priority lane full; link reset to replay revocations");
-                link.reset.cancel();
-            }
         }
     }
 }
@@ -1987,31 +1912,7 @@ where
             return Ok(Foreign::Ignored);
         }
     }
-    let judged = crate::authority::prove_foreign(shared, &entry.credential, &entry.event).await?;
-    if judged == Foreign::Applied {
-        federation.pass_on(entry);
-    }
-    Ok(judged)
-}
-
-/// Apply a proven revocation, whichever peer of this deployment it came from, and pass it on. `false`
-/// where another node has to.
-pub(crate) async fn apply<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    sessions: &Sessions,
-    entry: &ForeignRevocation,
-) -> BrokerResult<bool>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let applied =
-        crate::authority::apply_foreign(shared, sessions, &entry.credential, &entry.event).await;
-    // Also where another node applies it, which may not have this node's peers.
-    if let Some(federation) = &shared.federation {
-        federation.pass_on(entry);
-    }
-    applied
+    crate::authority::prove_foreign(shared, &entry.credential, &entry.event).await
 }
 
 /// Serve an authenticated link until it ends: the priority lane always first, then ordinary
@@ -2081,7 +1982,6 @@ where
             peer,
             Link {
                 ready: ready.clone(),
-                priority: priority.clone(),
                 normal,
                 epoch,
                 reset: reset.clone(),
@@ -2109,6 +2009,7 @@ where
         .map(|pinned| pinned.orgs.clone())
         .unwrap_or_default();
     let replay_reset = reset.clone();
+    let source = federation.clone();
     let worker_priority = priority.clone();
     shared.tracker.spawn(async move {
         let positions = tokio::select! {
@@ -2116,15 +2017,15 @@ where
             () = replay_reset.cancelled() => return,
         };
         let replayed = tokio::select! {
-            result = crate::authority::replay_revocations(&replay, &excluded, &positions, &priority) => result,
+            result = crate::authority::replay_revocations(&replay, &source.revocations, &excluded, &positions, &priority) => result,
             () = replay_reset.cancelled() => return,
         };
-        if replayed.is_err() || priority.send(PeerMessage::AuthoritySynced).await.is_err() {
+        if let Err(error) = replayed {
+            tracing::warn!(%error, ?peer, "revocation delivery interrupted; resuming on the next link");
             replay_reset.cancel();
         }
     });
-    // The peer's authority events are applied in order, one at a time, and each one applied is
-    // relayed to the other peers (the first time its route's message ID is seen).
+    // Checkpoints and changes from this peer are processed in wire order.
     let (authority, mut authority_rx) = mpsc::channel::<ForeignEvent>(LANE);
     let worker = shared.clone();
     let worker_federation = federation.clone();

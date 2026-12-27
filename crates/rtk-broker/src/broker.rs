@@ -650,6 +650,11 @@ where
             statement,
             inclusion,
         });
+        if shared.leases.renew_interval().is_some() {
+            shared
+                .tracker
+                .spawn(sessions.clone().watch_revocations(shared.clone()));
+        }
         if shared.enrollment.is_some() {
             shared
                 .tracker

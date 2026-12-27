@@ -511,7 +511,7 @@ where
     // members' MLS Removes land; then every peer hears of it ahead of other traffic (§18.6).
     enforce(shared, sessions, &submit.target);
     if let Some(federation) = &shared.federation {
-        federation.broadcast(credential, &event);
+        federation.revocations.notify_waiters();
     }
     tracing::info!(?scope, "revocation committed and enforced");
     Ok(ack(&outcome))
@@ -688,6 +688,9 @@ where
     };
     if applied {
         enforce(shared, sessions, target);
+        if let Some(federation) = &shared.federation {
+            federation.revocations.notify_waiters();
+        }
     }
     Ok(applied)
 }
@@ -759,11 +762,62 @@ where
     })
 }
 
+/// Translate exactly the journal record that was applied, for both replay and live delivery.
+async fn announcement<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    excluded: &std::collections::BTreeSet<rtk_types::OrgId>,
+    entry: &rtk_proto::JournalEntry,
+) -> BrokerResult<Option<crate::federation::PeerMessage>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let scope = entry.head().scope;
+    let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
+        return Ok(None);
+    };
+    // A journaled removal that has the credential with it is itself the revocation.
+    let event = if data.credential.is_some() {
+        crate::journal::identity_revocation(&event)?.unwrap_or(event)
+    } else {
+        event
+    };
+    let AuthorityEvent::Revocation { target, .. } = &event else {
+        return Ok(None);
+    };
+    if matches!(
+        target,
+        RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. }
+    ) {
+        return Ok(None);
+    }
+    let credential = match data.credential {
+        Some(credential) => credential,
+        None => {
+            let bytes = shared
+                .journals
+                .authority_state(scope, credential_key())
+                .await?
+                .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
+            decode(&bytes)?
+        }
+    };
+    if excluded.contains(&credential.statement.org) {
+        return Ok(None);
+    }
+    Ok(Some(crate::federation::PeerMessage::Authority {
+        route: crate::federation::Route::new(shared.broker_id(), event.dedup_key()?.0),
+        credential: Box::new(credential),
+        event: Box::new(event),
+    }))
+}
+
 /// Every revocation this broker holds (of its own principals, and those peers relayed to it)
 /// except those of a principal of one of `excluded`, the orgs the receiving peer speaks for,
 /// with the principal's credential, resuming each scope after the receiver's applied checkpoint.
 pub(crate) async fn replay_revocations<P, J>(
     shared: &Arc<Shared<P, J>>,
+    wake: &tokio::sync::Notify,
     excluded: &std::collections::BTreeSet<rtk_types::OrgId>,
     positions: &std::collections::BTreeMap<Scope, (u64, rtk_proto::EntryHash)>,
     lane: &tokio::sync::mpsc::Sender<crate::federation::PeerMessage>,
@@ -772,11 +826,26 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    // Establish the live cursor *before* taking the per-scope snapshot. An apply
+    // racing with replay can appear on both sides. Skip that overlap by position.
+    let primary = &shared.journals.primary;
+    let mut cursor = primary
+        .revocations(None, 1)
+        .await?
+        .first()
+        .map_or(0, |row| row.0);
+    let mut through = std::collections::BTreeMap::new();
     let mut checkpoints = std::collections::BTreeMap::new();
     let mut sent = 0;
     for scope in shared.journals.authority.scopes().await? {
+        let end = primary
+            .applied_head(rtk_store::JournalKind::Authority, scope)
+            .await?
+            .position;
         let mut position = 1;
-        if let Some(&(applied, hash)) = positions.get(&scope) {
+        if let Some(&(applied, hash)) = positions.get(&scope)
+            && applied <= end
+        {
             let entries = shared
                 .journals
                 .authority
@@ -791,53 +860,23 @@ where
                     .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;
             }
         }
-        loop {
+        while position <= end {
             let entries = shared
                 .journals
                 .authority
                 .read_from(scope, position, shared.limits.catch_up_page)
                 .await?;
             let Some(last) = entries.last().map(|entry| entry.position()) else {
-                break;
+                return Err(BrokerError::refused(Outcome::JournalUnavailable));
             };
-            for entry in entries {
-                let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
+            for entry in entries
+                .into_iter()
+                .take_while(|entry| entry.position() <= end)
+            {
+                let Some(message) = announcement(shared, excluded, &entry).await? else {
                     continue;
                 };
-                // A journaled removal that has the credential with it is itself the revocation.
-                let event = if data.credential.is_some() {
-                    crate::journal::identity_revocation(&event)?.unwrap_or(event)
-                } else {
-                    event
-                };
-                let AuthorityEvent::Revocation { target, .. } = &event else {
-                    continue;
-                };
-                if matches!(
-                    target,
-                    RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. }
-                ) {
-                    continue;
-                }
-                let credential = match data.credential {
-                    Some(credential) => credential,
-                    None => {
-                        let bytes = shared
-                            .journals
-                            .authority_state(scope, credential_key())
-                            .await?
-                            .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
-                        decode(&bytes)?
-                    }
-                };
-                if excluded.contains(&credential.statement.org) {
-                    continue;
-                }
-                let message = crate::federation::PeerMessage::Authority {
-                    route: crate::federation::Route::new(shared.broker_id(), event.dedup_key()?.0),
-                    credential: Box::new(credential),
-                    event: Box::new(event),
-                };
+                through.insert(scope, entry.position());
                 lane.send(message)
                     .await
                     .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
@@ -866,7 +905,50 @@ where
         .await
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
     }
-    Ok(())
+    use crate::federation::PeerMessage;
+    let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+    lane.send(PeerMessage::AuthoritySynced)
+        .await
+        .map_err(|_| unavailable())?;
+    loop {
+        let notified = wake.notified();
+        let page = primary
+            .revocations(Some(cursor), shared.limits.catch_up_page)
+            .await?;
+        if page.is_empty() {
+            through.clear();
+            tokio::select! {
+                () = notified => {},
+                () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+            }
+            continue;
+        }
+        let mut positions = std::collections::BTreeMap::new();
+        for (id, scope, position) in page {
+            cursor = id;
+            if through.get(&scope).is_some_and(|&sent| position <= sent) {
+                continue;
+            }
+            let records = shared
+                .journals
+                .authority
+                .read_from(scope, position, 1)
+                .await?;
+            let entry = records
+                .first()
+                .filter(|entry| entry.position() == position)
+                .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
+            if let Some(message) = announcement(shared, excluded, entry).await? {
+                // A saturated live lane restarts from the peer's last durable checkpoint.
+                lane.try_send(message).map_err(|_| unavailable())?;
+                positions.insert(scope, (position, entry.hash()));
+            }
+        }
+        if !positions.is_empty() {
+            lane.try_send(PeerMessage::AuthorityPosition { positions })
+                .map_err(|_| unavailable())?;
+        }
+    }
 }
 
 /// Publish (or replace) the caller's broker-enforced consent filter: the opted-in coarse rules

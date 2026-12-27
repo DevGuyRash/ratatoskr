@@ -757,6 +757,33 @@ impl Sessions {
         }
     }
 
+    /// Idle sessions, including proxies, learn of another writer's revocations from
+    /// the applied journal projection. Directory checks have an independent schedule.
+    pub(crate) async fn watch_revocations<P, J>(self: Arc<Self>, shared: Arc<Shared<P, J>>)
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        loop {
+            tokio::select! {
+                () = shared.cancel.cancelled() => return,
+                () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            }
+            for session in self.sessions() {
+                if session.ended(shared.now()).is_none()
+                    && matches!(
+                        shared
+                            .journal_revoked(None, session.caller.principal, session.caller.device)
+                            .await,
+                        Ok(true)
+                    )
+                {
+                    session.closer.close(Outcome::PolicyDenied);
+                }
+            }
+        }
+    }
+
     /// Action checks consult the authority directly. Idle connections also end
     /// on revocation, without waiting for the remote device to send another frame.
     pub(crate) async fn watch_authority<P, J>(self: Arc<Self>, shared: Arc<Shared<P, J>>)

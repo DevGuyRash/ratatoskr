@@ -780,13 +780,29 @@ async fn a_proven_revocation_reaches_a_node_that_does_not_know_its_peer() {
         name: "q.peers.test".into(),
         ..partner.pin.clone()
     };
+    let q = Org::new(false);
     let options = Start {
         node: true,
-        ..partner.options(&env, partner.org.anchor.clone())
+        trust: Some(vec![
+            env.org.anchor.clone(),
+            partner.org.anchor.clone(),
+            q.anchor.clone(),
+        ]),
+        ..Start::default()
     };
-    let peers = vec![partner.pin.clone(), pin.clone()];
-    let first = partner.site.start(&env, vec![pin], options.clone()).await;
-    let (other, ..) = counting::start_site(&env, &second, peers, options).await;
+    // The first node trusts this key for the sender's org. On the other node the
+    // downstream connection speaks for a different organization.
+    let peers = vec![
+        partner.pin.clone(),
+        Peer {
+            orgs: [q.id].into(),
+            kt: peer_kt([q.id]),
+            ..pin.clone()
+        },
+    ];
+    let (first, reads, _) =
+        counting::start_site(&env, &partner.site, vec![pin], options.clone()).await;
+    let (other, writes, _) = counting::start_site(&env, &second, peers, options).await;
 
     let known = partner.org.identity().credential;
     let [mut device, person] = partner.device_and_person(&known, &known);
@@ -799,22 +815,20 @@ async fn a_proven_revocation_reaches_a_node_that_does_not_know_its_peer() {
     to_first.send(&device.message).await;
     wait_revoked(&first, &device).await;
 
+    let list = place("proven-revocations", &[]);
+    let (paused, resume) = reads.hold_next_state(Scope::Deployment, list);
+    reached(paused, "owner before handoff").await;
     let mut neighbor = FakePeer::connect(&second, &partner.ca, &cert, key, None).await;
     wait_peered(&other, neighbor.id).await;
     let mut fake = partner.replay_to(&second, &other, &[]).await;
     fake.send(&person.message).await;
+    wait_kept(&writes, list, true).await;
+    assert!(!received(&mut neighbor, person.target(), Duration::from_secs(2)).await);
+    assert!(!in_force(&other, person.principal).await);
+    resume.send(()).unwrap();
     wait_in_force(&first, person.principal).await;
     assert!(other.running.peered(fake.id), "on the link it came over");
-    let whole = RevocationTarget::Principal(person.principal);
-    loop {
-        let message = neighbor.recv(Duration::from_secs(10)).await;
-        let message = message.expect("the other node passes it on");
-        if let PeerMessage::Authority { event, .. } = message
-            && matches!(*event, AuthorityEvent::Revocation { target, .. } if target == whole)
-        {
-            break;
-        }
-    }
+    assert!(received(&mut neighbor, person.target(), WAIT).await);
     drop((to_first, neighbor, fake));
     first.stop().await;
     other.stop().await;
@@ -1141,20 +1155,57 @@ async fn a_peer_joining_during_handoff_gets_the_committed_revocation() {
     resume.send(()).unwrap();
     wait_in_force(&owner, person.principal).await;
     wait_kept(&writes, list, false).await;
-    let target = person.target();
-    tokio::time::timeout(Duration::from_secs(18), async {
-        while let Some(message) = neighbor.recv(Duration::from_secs(17)).await {
+    assert!(received(&mut neighbor, person.target(), Duration::from_secs(18)).await);
+    drop((first, sender, neighbor));
+    owner.stop().await;
+    other.stop().await;
+}
+
+async fn received(peer: &mut FakePeer, target: RevocationTarget, wait: Duration) -> bool {
+    tokio::time::timeout(wait, async {
+        while let Some(message) = peer.recv(wait).await {
             if let PeerMessage::Authority { event, .. } = message
                 && matches!(*event, AuthorityEvent::Revocation { target: got, .. } if got == target)
             {
-                return;
+                return true;
             }
         }
-        panic!("the live downstream peer missed the committed revocation");
+        false
     })
     .await
-    .unwrap();
-    drop((first, sender, neighbor));
+    .unwrap_or(false)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_revocation_reaches_an_idle_device_and_a_live_peer_at_another_node() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let (owner, other, ..) = nodes(&env, &partner, &second).await;
+    let mut neighbor = partner.replay_to(&second, &other, &[]).await;
+    let local = env.org.identity();
+    let spare = env.org.device_of(local.principal);
+    let mut client = Client::connect(owner.addr, &env.ca, &local).await;
+    let mut idle = Client::connect(other.addr, &env.ca, &spare).await;
+    let target = RevocationTarget::Device {
+        principal: local.principal,
+        device: spare.device,
+    };
+    let revoke = rtk_broker::wire::RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: target.clone(),
+        compromised_since: None,
+        requested_at: now(),
+    };
+    open_or_refusal::<AuthorityAck>(&client.call(&revoke).await).unwrap();
+    assert!(received(&mut neighbor, target, WAIT).await);
+    assert_eq!(
+        idle.ended(Duration::from_secs(7)).await,
+        Some(Some(rtk_types::Outcome::PolicyDenied))
+    );
+    client.close().await;
+    drop((neighbor, idle));
     owner.stop().await;
     other.stop().await;
 }

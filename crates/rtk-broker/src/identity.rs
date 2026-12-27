@@ -1176,14 +1176,12 @@ where
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
-    if let Some(credential) = revokes {
+    if revokes.is_some() {
         if let Some(removal) = crate::journal::removal_in(event) {
             crate::authority::end_device(shared, principal, removal.statement.device);
         }
-        if let Some(federation) = &shared.federation
-            && let Some(revocation) = crate::journal::identity_revocation(event)?
-        {
-            federation.broadcast(&credential, &revocation);
+        if let Some(federation) = &shared.federation {
+            federation.revocations.notify_waiters();
         }
     }
     let (position, sequenced_at) = match outcome {

@@ -114,7 +114,13 @@ where
         Foreign::Applied | Foreign::Ignored => return Ok(true),
         Foreign::Proven => {}
     }
-    let applied = crate::federation::apply(shared, &federation.sessions, entry).await;
+    let applied = crate::authority::apply_foreign(
+        shared,
+        &federation.sessions,
+        &entry.credential,
+        &entry.event,
+    )
+    .await;
     if !matches!(applied, Ok(true)) {
         // Also after a failure: when it is tried again, the key that proved it may be gone.
         change(shared, proven(), |waiting| {
@@ -322,7 +328,9 @@ where
         if shared.cancel.is_cancelled() {
             break;
         }
-        match crate::federation::apply(shared, sessions, &entry).await {
+        match crate::authority::apply_foreign(shared, sessions, &entry.credential, &entry.event)
+            .await
+        {
             Ok(true) => settled.push(entry),
             Ok(false) => {}
             Err(error) => failed = Err(error),
