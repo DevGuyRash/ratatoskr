@@ -68,7 +68,28 @@ impl BrokerConfig {
     pub fn load(path: &Path) -> BrokerResult<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", path.display())))?;
-        Self::parse(&text)
+        let config = Self::parse(&text)?;
+        // A personal broker.toml travels with the installation. A separate
+        // authority/enrollment-broker.toml intentionally lives elsewhere.
+        if config.state.embedded && path.ends_with("broker.toml") {
+            let directory = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let named = &config.state.dir;
+            let reason = match crate::place::same_directory(directory, named) {
+                Ok(true) => return Ok(config),
+                Ok(false) => "different folder".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            return Err(BrokerError::Config(format!(
+                "{} names {} in [state] dir ({reason}). Set dir to the absolute path of {} before starting this installation.",
+                path.display(),
+                named.display(),
+                directory.display()
+            )));
+        }
+        Ok(config)
     }
 
     fn validate(&self) -> BrokerResult<()> {

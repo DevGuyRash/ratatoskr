@@ -275,9 +275,53 @@ fn at(path: &Path, error: impl std::fmt::Display) -> crate::BrokerError {
     ))
 }
 
-pub(crate) fn personal(
+/// Resolve symlinks and, on Unix, aliases such as bind mounts.
+pub(crate) fn same_directory(one: &Path, other: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = one.metadata()?;
+        let b = other.metadata()?;
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(one.canonicalize()? == other.canonicalize()?)
+    }
+}
+
+fn advice(directory: &Path) -> String {
+    format!(
+        "Stop the original. For a complete replacement, move the original away and start normally. If anything may be missing, check [state] dir and run rtkd broker --config '{}' --restored once. With local journals that permanently blocks authority changes and E2/E3 work.",
+        directory.join("broker.toml").display()
+    )
+}
+
+fn original_present(
+    original: &Path,
     directory: &Path,
     broker: rtk_proto::BrokerId,
+) -> io::Result<bool> {
+    if same_directory(original, directory)? {
+        return Ok(false);
+    }
+    Ok(crate::keys::existing_broker(original)? == broker)
+}
+
+impl Personal {
+    /// Called only after the durable restore declaration, while both locks are held.
+    pub(crate) fn remember(&self, directory: &Path) -> crate::BrokerResult<()> {
+        let directory = directory.canonicalize().map_err(|e| at(directory, e))?;
+        let bytes = serde_json::to_vec(&directory).map_err(|e| at(&directory, e))?;
+        for path in [directory.join("progress-owner"), self.records.join("owner")] {
+            crate::witnessing::persist(&path, &bytes).map_err(|e| at(&path, e))?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn personal(
+    directory: &Path,
     restored: bool,
     progress_dir: Option<&Path>,
 ) -> crate::BrokerResult<Personal> {
@@ -287,14 +331,12 @@ pub(crate) fn personal(
     } else {
         &directory
     };
+    let (broker, lock_name) = crate::keys::personal_identity(&directory)?;
     let name = format!(
         ".ratatoskr-progress-{}",
         data_encoding::HEXLOWER.encode(broker.as_bytes())
     );
-    let advice = format!(
-        "Stop the original first. For an intentional replacement run rtkd broker --config '{}' --restored once.",
-        directory.join("broker.toml").display()
-    );
+    let advice = advice(&directory);
     let busy = || {
         at(
             &directory,
@@ -308,7 +350,7 @@ pub(crate) fn personal(
             unix::net::{SocketAddr, UnixDatagram},
         };
         let addr =
-            SocketAddr::from_abstract_name(name.as_bytes()).map_err(|e| at(&directory, e))?;
+            SocketAddr::from_abstract_name(lock_name.as_slice()).map_err(|e| at(&directory, e))?;
         UnixDatagram::bind_addr(&addr).map_err(|e| {
             if e.kind() == io::ErrorKind::AddrInUse {
                 busy()
@@ -342,7 +384,7 @@ pub(crate) fn personal(
     };
     #[cfg(not(target_os = "linux"))]
     let identity = {
-        let lock = std::env::temp_dir().join(&name);
+        let lock = std::env::temp_dir().join(data_encoding::HEXLOWER.encode(lock_name.as_slice()));
         create(&lock).map_err(|e| at(&lock, e))?;
         hold(&lock).map_err(|e| at(&lock, e))?.ok_or_else(busy)?
     };
@@ -397,18 +439,26 @@ pub(crate) fn personal(
             Err(e) => Err(at(path, e)),
         }
     };
-    if !restored
-        && let Some(original) = read(&owner)?.or(read(&origin)?)
-        && original != directory
-        && original
-            .join("broker.seed")
-            .try_exists()
-            .map_err(|e| at(&original, e))?
-    {
-        return Err(at(
-            &directory,
-            format!("original still present at {}. {advice}", original.display()),
-        ));
+    if !restored && let Some(original) = read(&owner)?.or(read(&origin)?) {
+        match original_present(&original, &directory, broker) {
+            Ok(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(true) => {
+                return Err(at(
+                    &directory,
+                    format!("original still present at {}. {advice}", original.display()),
+                ));
+            }
+            Err(e) => {
+                return Err(at(
+                    &original,
+                    format!(
+                        "cannot verify original for {}: {e}. Restore access to the original and retry. {advice}",
+                        directory.display()
+                    ),
+                ));
+            }
+        }
     }
     if records == local && records != sibling && sibling.is_dir() {
         create(&sibling).map_err(|e| at(&sibling, e))?;
@@ -418,10 +468,6 @@ pub(crate) fn personal(
         && !records.join("primary").exists()
     {
         tracing::warn!(target:"rtk_service", "missing progress in {}. Cannot check for rollback. {advice}", records.display());
-    }
-    let bytes = serde_json::to_vec(&directory).map_err(|e| at(&directory, e))?;
-    for path in [&origin, &owner] {
-        crate::witnessing::persist(path, &bytes).map_err(|e| at(path, e))?;
     }
     Ok(Personal {
         records,

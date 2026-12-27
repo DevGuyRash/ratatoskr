@@ -271,10 +271,8 @@ async fn launch_with(
                 directory.display()
             )));
         }
-        let keys = BrokerKeys::load_or_create(directory, KT_KEY_NAME)?;
         Some(place::personal(
             directory,
-            keys.broker_id(),
             restored,
             config.state.progress_dir.as_deref(),
         )?)
@@ -282,6 +280,9 @@ async fn launch_with(
         None
     };
     let mut copied = standing(config, restored)?;
+    if let Some(personal) = &personal {
+        personal.remember(directory)?;
+    }
     let statement = operator_statement(&config.operator);
     if !statement.storage().qualified() {
         tracing::warn!(target: "rtk_service", "§19 storage: unqualified. Declare volume or storage-layer encryption and a backup retention bound.");
