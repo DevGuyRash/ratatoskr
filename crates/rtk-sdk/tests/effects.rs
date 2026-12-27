@@ -1052,6 +1052,71 @@ async fn a_replacement_reports_the_duplicate_when_the_provider_forgot_its_key() 
     takeover(CHARGE_E2, e2_target, ExternalMode::NonConforming).await;
 }
 
+/// §21.3. Two executors stop after their POSTs and the provider
+/// retains neither key. The third has no local log of either call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_third_executor_reports_both_possible_e2_duplicates() {
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3181, PrincipalKind::Agent).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, CHARGE_E2, 7).await;
+    for (member, client, generation) in [(&t.bob, &t.b, 1), (&t.carol, &t.c, 2)] {
+        if generation == 2 {
+            member.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+        }
+        let runner = EffectRunner::new(member.endpoint.clone());
+        runner
+            .claim(client, space, request, Generation(generation))
+            .await
+            .unwrap();
+        failpoints::set("executor.pb3", Action::Error);
+        let result = runner.run(client, space, request, &system).await;
+        failpoints::remove("executor.pb3");
+        assert!(result.is_err());
+        assert_eq!(fake.counts().performed, generation);
+        t.clock.advance(DurationMs::from_mins(11));
+    }
+    let endpoint = &t.alice.endpoint;
+    endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    let runner = EffectRunner::new(endpoint.clone());
+    runner
+        .claim(&t.a, space, request, Generation(3))
+        .await
+        .unwrap();
+    let EffectOutcome::Done { result, .. } =
+        runner.run(&t.a, space, request, &system).await.unwrap()
+    else {
+        panic!("the third executor completes the charge")
+    };
+    assert!(
+        matches!(fake.requests().as_slice(), [Send(Some(a)), Lookup(b), Send(Some(c)), Lookup(d), Send(Some(e))] if a == b && b == c && c == d && d == e)
+    );
+    assert_eq!(fake.counts().duplicates, 2);
+    let rtk_proto::Payload::Result(payload) =
+        endpoint.visible_message(result).await.unwrap().payload
+    else {
+        panic!("result missing")
+    };
+    assert_eq!(payload.possible_duplicates, 2);
+    let message = endpoint.request_trace_message(request).await.unwrap();
+    let report = endpoint
+        .explain_message(message, false, Some(request))
+        .await
+        .unwrap();
+    let Some(rtk_explain::explain::Item::Request(detail)) = report.detail() else {
+        panic!("request detail missing")
+    };
+    assert_eq!(detail.possible_duplicates, 2);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_executor_hands_an_unknown_e3_outcome_to_the_reconciler() {
     let _serial = FAILPOINTS.lock().await;

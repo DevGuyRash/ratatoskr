@@ -545,8 +545,10 @@ impl EffectRunner {
             return Ok(None);
         }
         if log.record.as_ref() != Some(&record) || log.extension.is_none() {
+            let known = self.attempt_copies(log.effect, true).await?;
             self.endpoint
                 .run(move |ctx| {
+                    inherit_duplicates(ctx, &mut log, &known)?;
                     log.disclosure = None;
                     log.approvals.clear();
                     journaled_elsewhere(ctx, &mut log, record)?;

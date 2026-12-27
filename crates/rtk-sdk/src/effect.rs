@@ -1264,7 +1264,19 @@ impl EffectRunner {
                 .await?;
         if complete {
             log.evidence_gap = false;
-            for record in self.attempt_copies(log.effect, true).await? {
+            let mut records = self.attempt_copies(log.effect, true).await?;
+            if classification.class() == EffectClass::E2 && records.len() > 1 {
+                // A third holder may have no local log at all. Count earlier
+                // attempts before deciding whether to look up, finish or retry.
+                (log, records) = self
+                    .endpoint
+                    .run(move |ctx| {
+                        inherit_duplicates(ctx, &mut log, &records)?;
+                        Ok((log, records))
+                    })
+                    .await?;
+            }
+            for record in records {
                 let attempt = record.statement.attempt_id;
                 let outcome: Option<Signed<OutcomeRecord>> = self
                     .endpoint
@@ -2768,6 +2780,48 @@ fn take_over_latest(
     Ok(true)
 }
 
+/// §10.4 and §21.3. Another executor cannot tell which journaled
+/// permits were unused. Within one key epoch, every attempt after the
+/// first may have duplicated an earlier send. Keep a local count when
+/// the latest attempt is still our own (we know our unused permits).
+fn inherit_duplicates(
+    ctx: &Ctx<'_>,
+    log: &mut AttemptLog,
+    records: &[Signed<AttemptRecord>],
+) -> Result<()> {
+    let Some(latest) = latest_of(ctx, log.space, log.request, records)? else {
+        return Ok(());
+    };
+    if latest.statement.effect_class != EffectClass::E2 || log.record.as_ref() == Some(latest) {
+        return Ok(());
+    }
+    let position = |attempt| {
+        ctx.tx.get::<Seq>(
+            "attempt-position",
+            &crate::evidence::outcome_key(log.space, attempt),
+        )
+    };
+    let mut last_closed = None;
+    for resolution in resolutions(ctx, log.space, log.request)? {
+        if resolution.resolution == Resolution::ConfirmedNotDone {
+            last_closed = last_closed.max(position(resolution.attempt_id)?);
+        }
+    }
+    let mut sends = 0_u64;
+    for record in records {
+        let attempt = &record.statement;
+        if attempt.request_id == log.request
+            && attempt.effect_id == log.effect
+            && attempt.effect_class == EffectClass::E2
+            && position(attempt.attempt_id)? > last_closed
+        {
+            sends += 1;
+        }
+    }
+    log.duplicates = log.duplicates.max(sends.saturating_sub(1));
+    Ok(())
+}
+
 /// Make `record` the current attempt of `log`: journaled, with the outcome the journal shows, and
 /// possibly called where it shows none.
 fn journaled_elsewhere(
@@ -2841,6 +2895,7 @@ pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>, only: Option<SpaceId>) -> 
             }
         }
         if !same {
+            inherit_duplicates(ctx, &mut log, &journaled)?;
             log.disclosure = None;
             log.approvals.clear();
         }
