@@ -166,7 +166,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **A log that cannot answer completely looks like a name that nobody has.** The server should answer `503`.
 - **Enrollment requests wait in the memory of one broker node** (`rtk-broker/src/enrollment_relay.rs`). With several nodes the operator's daemon may be attached to another one. *By hand:* carry the claim that `rtk enroll --ticket` prints with `rtk enroll --redeem` and `--accept`.
 - **A passkey for `localhost` belongs to the computer and to no website** (PRD §4.11; `rtkd-core/src/first_device.rs`). Another program of the same account can ask the browser to use it. What it signs names one enrollment, so whoever confirms only steps they started is safe, and the page says so. A name of the organization's own needs a website that the organization serves.
-- **Enrollment through the organization's own sign-in (OIDC)** is not built (PRD §4.2). An invitation or a device code takes its place.
 
 ## Broker and storage
 
