@@ -5938,7 +5938,11 @@ async fn relay_routes(env: Env) {
             id.into(),
             route(alternate.id, id),
             space,
-            if id == 63 { SessionId::from_bytes(random16()) } else { home },
+            if id == 63 {
+                SessionId::from_bytes(random16())
+            } else {
+                home
+            },
             &dave,
             Frame::wrap(7, &read(space)).unwrap(),
         );
@@ -5952,7 +5956,11 @@ async fn relay_routes(env: Env) {
         match id {
             61 => assert_eq!(refused(&frames[0]), Outcome::NotAdmitted),
             62 => {
-                let end = frames.last().unwrap().open::<rtk_proto::CursorEnd>().unwrap();
+                let end = frames
+                    .last()
+                    .unwrap()
+                    .open::<rtk_proto::CursorEnd>()
+                    .unwrap();
                 assert_eq!((end.space, end.through), (space, Seq(added)));
             }
             _ => assert_eq!(refused(&frames[0]), Outcome::TargetUnavailable),
