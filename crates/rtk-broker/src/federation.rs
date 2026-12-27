@@ -413,6 +413,8 @@ pub enum PeerMessage {
     },
     /// Authenticated owner fetching its own sealed journal on a recovery-only connection.
     FetchJournals(Signed<PeerHello>),
+    JournalCoverage(crate::mirror::Coverage),
+    FetchEntries,
     /// Ask for one committed successor, never beyond the advertised head.
     JournalNext {
         request_id: u64,
@@ -2303,7 +2305,10 @@ where
         return false;
     }
     match message {
-        PeerMessage::FetchJournals(_) | PeerMessage::AuthorityResume { .. } => return false,
+        PeerMessage::FetchJournals(_)
+        | PeerMessage::JournalCoverage(_)
+        | PeerMessage::FetchEntries
+        | PeerMessage::AuthorityResume { .. } => return false,
         PeerMessage::AuthorityPosition { positions } => {
             return authority
                 .send(ForeignEvent::Position(positions))
@@ -3450,7 +3455,7 @@ impl Fetch {
         config: &crate::BrokerConfig,
         name: &str,
         keys: &crate::BrokerKeys,
-    ) -> BrokerResult<(Self, crate::WitnessedHeads)> {
+    ) -> BrokerResult<(Self, crate::WitnessedHeads, crate::mirror::Coverage)> {
         use rtk_env::Clock;
         let mut settings = crate::launch::federation(config)?.ok_or_else(BrokerError::not_found)?;
         settings.peers.retain(|peer| peer.name == name);
@@ -3514,7 +3519,16 @@ impl Fetch {
         )?;
         let mut reader = Self(wire);
         let bytes = reader.parts(true).await?;
-        Ok((reader, crate::wire::decode(&bytes)?))
+        let Some(PeerMessage::JournalCoverage(coverage)) = reader.0.recv().await else {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        };
+        Ok((reader, crate::wire::decode(&bytes)?, coverage))
+    }
+
+    pub(crate) async fn ready(&mut self) -> BrokerResult<()> {
+        tokio::time::timeout(HEARTBEAT, self.0.send(&PeerMessage::FetchEntries))
+            .await
+            .map_err(|_| BrokerError::Failed("partner request deadline"))?
     }
 
     pub(crate) async fn parts(&mut self, heads: bool) -> BrokerResult<Vec<u8>> {
@@ -3544,9 +3558,12 @@ async fn serve_copy(
     mut wire: Wire,
 ) -> BrokerResult<()> {
     use crate::mirror;
-    let (heads, mut reader) = tokio::task::spawn_blocking(move || mirror::reader(&file))
-        .await
-        .map_err(|_| BrokerError::Failed("open partner copy"))??;
+    let (heads, coverage) = tokio::task::spawn_blocking({
+        let file = file.clone();
+        move || mirror::offer(&file)
+    })
+    .await
+    .map_err(|_| BrokerError::Failed("open partner copy"))??;
     let heads = Box::new(heads);
     let streams: Vec<_> = mirror::streams(&heads).collect();
 
@@ -3555,6 +3572,27 @@ async fn serve_copy(
             .await
             .map_err(|_| BrokerError::Failed("partner copy progress deadline"))??;
     }
+    let available = coverage.caught_up;
+    tokio::time::timeout(
+        HEARTBEAT,
+        wire.send(&PeerMessage::JournalCoverage(coverage)),
+    )
+    .await
+    .map_err(|_| BrokerError::Failed("partner offer deadline"))??;
+    // Do not start an entry write while the owner verifies the signed checkpoints.
+    // Budget one second per stream for current, independent and interrupted heads.
+    let preparation = HEARTBEAT + Duration::from_secs(streams.len() as u64);
+    if !available
+        || !matches!(
+            tokio::time::timeout(preparation, wire.recv()).await,
+            Ok(Some(PeerMessage::FetchEntries))
+        )
+    {
+        return Ok(());
+    }
+    let mut reader = tokio::task::spawn_blocking(move || mirror::Reader::open(&file))
+        .await
+        .map_err(|_| BrokerError::Failed("open partner copy"))??;
     for (kind, end) in streams {
         for position in 1..=end.position {
             federation.require_trust(peer)?;

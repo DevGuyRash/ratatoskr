@@ -1636,7 +1636,30 @@ async fn journal_return(env: Env, large: bool) {
             data_encoding::HEXLOWER.encode(home.id().as_bytes())
         ));
     // Stop between accepting a newer checkpoint and completing its entries.
-    std::fs::write(file.with_extension("complete"), first_complete.unwrap()).unwrap();
+    let complete = file.with_extension("complete");
+    let full = std::fs::read(&complete).unwrap();
+    std::fs::remove_file(&complete).unwrap();
+    let first = rtk_broker::mirror::status(&holder_config, &home.name).unwrap();
+    assert!(
+        !first.caught_up
+            && first.latest == counts
+            && first.to_string().contains("no complete copy")
+    );
+    std::fs::write(&complete, first_complete.unwrap()).unwrap();
+    let holder = remote
+        .start(&env, vec![source_pin.clone()], options())
+        .await;
+    let error = rtk_broker::mirror::recover(&config, Source::Partner(&remote.name))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("behind")
+            && error.contains(&format!("evidence={previous}"))
+            && error.contains(&remote.name),
+        "{error}"
+    );
+    holder.stop().await;
     let partial = independent.path().join("partial");
     let prefix = rtk_broker::mirror::export(&holder_config, &home.name, &partial).unwrap();
     assert!(prefix.verified[1] < counts[1]);
@@ -1684,6 +1707,7 @@ async fn journal_return(env: Env, large: bool) {
         .unwrap_err();
     assert!(error.to_string().contains("behind"), "{error}");
     std::fs::write(&latest_file, original).unwrap();
+    std::fs::write(&complete, full).unwrap();
     rusqlite::Connection::open(file)
         .unwrap()
         .execute("DELETE FROM entries WHERE pos=1", [])

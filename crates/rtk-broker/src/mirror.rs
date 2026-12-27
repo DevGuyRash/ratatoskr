@@ -156,7 +156,27 @@ pub fn export(config: &crate::BrokerConfig, name: &str, target: &Path) -> Broker
 
 /// The signature and chain check for the operator of the holding broker.
 pub fn status(config: &crate::BrokerConfig, name: &str) -> BrokerResult<Report> {
-    walk(&config.state.dir, &pinned(config, name)?, |_| Ok(()))
+    let key = pinned(config, name)?;
+    let file = path(
+        &config.state.dir.join("peer-heads"),
+        BrokerId::from_key(&key),
+    );
+    if !file
+        .with_extension("complete")
+        .try_exists()
+        .map_err(|_| invalid())?
+    {
+        use rtk_env::Clock;
+        let latest = read_heads(&file)?;
+        latest.check_extension(None, rtk_env::SystemClock.now())?;
+        return Ok(Report {
+            verified: [0; 2],
+            latest: totals(&latest)?,
+            caught_up: false,
+            has_copy: false,
+        });
+    }
+    walk(&config.state.dir, &key, |_| Ok(()))
 }
 
 /// A single view of both checkpoints, also used by the export writer.
@@ -165,10 +185,18 @@ pub struct Report {
     pub verified: [u64; 2],
     pub latest: [u64; 2],
     pub caught_up: bool,
+    pub has_copy: bool,
 }
 
 impl std::fmt::Display for Report {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.has_copy {
+            return write!(
+                f,
+                "no complete copy yet. Latest heads authority={} evidence={}.",
+                self.latest[0], self.latest[1]
+            );
+        }
         let state = if self.caught_up {
             "caught up"
         } else {
@@ -226,14 +254,10 @@ fn walk(
         let count = &mut counts[usize::from(evidence)];
         *count = count.checked_add(end.position).ok_or_else(invalid)?;
     }
-    let mut target = [0u64; 2];
-    for (kind, h) in streams(&latest) {
-        let n = &mut target[usize::from(kind)];
-        *n = n.checked_add(h.position).ok_or_else(invalid)?;
-    }
     Ok(Report {
         verified: counts,
-        latest: target,
+        latest: totals(&latest)?,
+        has_copy: true,
         caught_up: same_positions(&heads, &latest),
     })
 }
@@ -540,7 +564,7 @@ impl Parts {
 
 pub(crate) struct Reader(Connection);
 impl Reader {
-    fn open(file: &Path) -> BrokerResult<Self> {
+    pub(crate) fn open(file: &Path) -> BrokerResult<Self> {
         Connection::open_with_flags(
             file.with_extension("db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -552,9 +576,48 @@ impl Reader {
         lookup(&self.0, kind, scope, position)
     }
 }
-pub(crate) fn reader(file: &Path) -> BrokerResult<(WitnessedHeads, Reader)> {
-    let heads = read_heads(file)?;
-    Ok((heads, Reader::open(file)?))
+fn totals(latest: &WitnessedHeads) -> BrokerResult<[u64; 2]> {
+    let mut target = [0u64; 2];
+    for (kind, h) in streams(latest) {
+        let n = &mut target[usize::from(kind)];
+        *n = n.checked_add(h.position).ok_or_else(invalid)?;
+    }
+    Ok(target)
+}
+
+// This is a progress claim only. Recovery still verifies every entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Coverage {
+    pub complete: Option<[u64; 2]>,
+    pub caught_up: bool,
+}
+impl std::fmt::Display for Coverage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.complete {
+            None => write!(f, "no complete copy yet"),
+            Some([a, e]) => write!(
+                f,
+                "complete copy authority={a} evidence={e} ({})",
+                if self.caught_up {
+                    "caught up"
+                } else {
+                    "behind"
+                }
+            ),
+        }
+    }
+}
+
+pub(crate) fn offer(file: &Path) -> BrokerResult<(WitnessedHeads, Coverage)> {
+    let last = read_heads(&file.with_extension("complete")).ok();
+    let latest = read_heads(file)?;
+    let coverage = Coverage {
+        complete: last.as_ref().map(totals).transpose()?,
+        caught_up: last
+            .as_ref()
+            .is_some_and(|old| same_positions(old, &latest)),
+    };
+    Ok((latest, coverage))
 }
 
 fn opened(
@@ -650,12 +713,18 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     expected.check_extension(None, SystemClock.now())?;
     let (mut peer, heads) = match source {
         Source::Partner(name) => {
-            let (link, heads) = tokio::time::timeout(
+            let (link, heads, coverage) = tokio::time::timeout(
                 Duration::from_secs(60),
                 crate::federation::Fetch::connect(config, name, &keys),
             )
             .await
             .map_err(|_| invalid())??;
+            if !coverage.caught_up {
+                let [a, e] = totals(&heads)?;
+                return Err(BrokerError::Config(format!(
+                    "{name} reports {coverage}. Latest heads authority={a} evidence={e}. Stay offline and preserve both checkpoints"
+                )));
+            }
             (Transfer::Link(Box::new(link)), heads)
         }
         Source::File(path) => {
@@ -718,7 +787,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             if matches!(source, Source::Partner(name) if name==pin.name) {
                 continue;
             }
-            let Ok(Ok((_, other))) = tokio::time::timeout(
+            let Ok(Ok((_, other, coverage))) = tokio::time::timeout(
                 Duration::from_secs(15),
                 crate::federation::Fetch::connect(config, &pin.name, &keys),
             )
@@ -747,7 +816,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
                     .is_none_or(|pos| *pos < h.position)
             }) {
                 return Err(BrokerError::Config(format!(
-                    "{} is ahead. Preserve its copy and recover through {} {:?} position {}",
+                    "{} is ahead at {} {:?} position {}. It reports {coverage}. Preserve all copies and stay offline until one covers every verified position",
                     pin.name,
                     if kind { "evidence" } else { "authority" },
                     h.scope,
@@ -768,6 +837,10 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
         Ok::<_, BrokerError>(unchecked)
     };
     let download = async {
+        if let Transfer::Link(link) = &mut peer {
+            link.ready().await?;
+        }
+
         let mut counts = [0u64; 2];
         for (kind, end) in streams(&heads) {
             let mut before = JournalHead::genesis(end.scope);
