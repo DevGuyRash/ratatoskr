@@ -694,6 +694,15 @@ async fn a_certified_custodian_is_published_replaced_and_expected() {
 /// The independent witness paths already serve the new head when the endpoint asks.
 #[tokio::test]
 async fn monitoring_follows_one_consistent_append_but_never_retries_an_outage() {
+    monitor_during_append(false).await;
+}
+
+#[tokio::test]
+async fn monitoring_follows_an_append_between_checkpoint_and_consistency_proof() {
+    monitor_during_append(true).await;
+}
+
+async fn monitor_during_append(before_proof: bool) {
     use http_body_util::{BodyExt, Full};
     use hyper::{
         Request,
@@ -720,12 +729,35 @@ async fn monitoring_follows_one_consistent_append_but_never_retries_an_outage() 
     }
     let member = Member::enroll(&pki, 19128, PrincipalKind::Human).await;
     let original = member.facts.kt[0].clone();
-    let entry = original.lookup.entry;
+    let entry = original.lookup.entry.clone();
     member
         .endpoint
         .expect_kt_entry(entry.clone())
         .await
         .unwrap();
+    let first = if before_proof {
+        member
+            .endpoint
+            .monitor_transparency(
+                original.checkpoint.clone(),
+                vec![],
+                original.lookup,
+                direct(&original.checkpoint),
+            )
+            .await
+            .unwrap();
+        let known = member
+            .endpoint
+            .monitoring_inputs()
+            .await
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!(known.head(), original.checkpoint.head());
+        pki.kt_entry(entry.clone()).checkpoint
+    } else {
+        original.checkpoint.clone()
+    };
     let answer = pki.kt_answers();
     let checkpoints = AtomicUsize::new(0);
     let lookups = AtomicUsize::new(0);
@@ -741,7 +773,9 @@ async fn monitoring_follows_one_consistent_append_but_never_retries_an_outage() 
             rtk_sdk::KT_LOOKUP_PATH => match lookups.fetch_add(1, SeqCst) {
                 0 => {
                     assert_eq!(checkpoints.load(SeqCst), 1);
-                    pki.kt_entry(entry.clone());
+                    if !before_proof {
+                        pki.kt_entry(entry.clone());
+                    }
                     answer(path, &body)
                 }
                 2 => {
@@ -750,8 +784,23 @@ async fn monitoring_follows_one_consistent_append_but_never_retries_an_outage() 
                 }
                 _ => (503, Vec::new()),
             },
-            "/v1/kt/consistency" if lookups.load(SeqCst) == 1 => {
+            "/v1/kt/consistency" if before_proof && lookups.load(SeqCst) == 0 => {
+                assert_eq!(checkpoints.load(SeqCst), 1);
+                pki.kt_entry(entry.clone());
                 (200, pki.kt_consistency(original.checkpoint.head()))
+            }
+            "/v1/kt/consistency" if lookups.load(SeqCst) == 1 => {
+                let from = if parts
+                    .uri
+                    .query()
+                    .unwrap()
+                    .starts_with(&format!("size={}&", first.head().size))
+                {
+                    first.head()
+                } else {
+                    original.checkpoint.head()
+                };
+                (200, pki.kt_consistency(from))
             }
             "/v1/kt/consistency" => (200, Vec::new()),
             _ => answer(path, &body),
@@ -790,7 +839,7 @@ async fn monitoring_follows_one_consistent_append_but_never_retries_an_outage() 
             .unwrap()
             .2
             .unwrap();
-        assert_eq!(head.head().size, original.checkpoint.head().size + 1);
+        assert_eq!(head.head().size, first.head().size + 1);
         assert!(
             member
                 .endpoint
