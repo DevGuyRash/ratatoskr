@@ -10,7 +10,13 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 
 A binding ends at the earliest finite deadline in its signed key and signature expiration fields, regardless of their order. A zero value cannot cancel another signed limit. Existing version 4 and version 6 signing keys remain supported.
 
-The verifier now rejects malformed public subkeys, additional data after an armored certificate or detached signature, and multiple signatures in a single detached statement. The updated library applies strict Ed25519 verification, requires uncompressed elliptic-curve points and enforces ECDSA digest sizes. Version 4 primaries require version 4 subkeys. A mail recipient certificate must have a primary self-signature. The signing and mail encryption algorithm lists have not expanded.
+ECDSA signatures need at least 256 digest bits on P-256, 384 on P-384 and 512 on P-521. A short digest on a possible primary self-signature, binding or revocation now disqualifies the entire certificate. This prevents an older permission from taking effect again. The same explanation accompanies a standalone revocation. A missing issuer is treated as a possible match. An explicitly different issuer cannot revoke the primary. A short digest on a detached statement fails verification.
+
+The updated library verifies Ed25519 strictly and requires uncompressed SEC1 points for ECDSA and ECDH. A version 4 primary requires version 4 subkeys among the versions understood. Mail recipient certificates require a primary self-signature, which must be a direct key signature for version 6. The signing and mail encryption algorithm lists are unchanged.
+
+Supply one certificate per block and one signature per detached statement or standalone revocation. Two certificates in one armor block are refused even if the first is valid. Extra non-whitespace data after the armor is refused. Armor headers must start on a line of their own. Header and footer parsing is limited to 64 KiB each. Spaces and tabs within base64 data are now accepted.
+
+Marker packets, unknown non-critical packet types and unknown subkey versions are ignored. Unknown critical packet types invalidate the input. A damaged known subkey or signature, including an extra byte after its value, still invalidates the whole certificate.
 
 ### Should you use it?
 
