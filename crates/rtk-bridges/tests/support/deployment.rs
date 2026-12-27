@@ -260,6 +260,21 @@ impl Deployment {
         joiner: &sdk::Member,
         space: rtk_types::SpaceId,
     ) {
+        self.admit_member(owner, owner_client, joiner, space).await;
+        sdk::eventually(&joiner.endpoint, || async {
+            joiner.endpoint.create_space_locator(space).await.is_ok()
+        })
+        .await;
+    }
+
+    /// Commit the new roster and accept the welcome, before locator key delivery.
+    pub async fn admit_member(
+        &self,
+        owner: &sdk::Member,
+        owner_client: &BrokerClient,
+        joiner: &sdk::Member,
+        space: rtk_types::SpaceId,
+    ) {
         let invitation = owner
             .endpoint
             .invite(space, joiner.principal)
@@ -284,10 +299,6 @@ impl Deployment {
             .unwrap();
         let welcome = owner.endpoint.welcome(pending).await.unwrap();
         joiner.endpoint.accept_welcome(welcome).await.unwrap();
-        sdk::eventually(&joiner.endpoint, || async {
-            joiner.endpoint.create_space_locator(space).await.is_ok()
-        })
-        .await;
     }
 }
 

@@ -523,7 +523,25 @@ async fn a_bridges_local_credential_is_not_a_shared_gift() {
     let other = member(&world, 8022, PrincipalKind::Human).await;
     introduce(&bridge, &other).await;
     let other_client = world.client(&other).await;
-    world.join(&bridge, &client, &other, team).await;
+    // The exception ends at the membership commit, even before locator delivery.
+    world.admit_member(&bridge, &client, &other, team).await;
+    assert!(
+        endpoint
+            .space_info(team)
+            .await
+            .unwrap()
+            .members
+            .contains(&other.principal)
+    );
+    assert!(
+        other
+            .endpoint
+            .space_info(team)
+            .await
+            .unwrap()
+            .members
+            .contains(&bridge.principal)
+    );
     let (payload, _) = sealed(&bridge, team, 72, 1, &[&bridge]).await;
     let thread = endpoint.space_info(team).await.unwrap().main_thread;
     let compose = rtk_sdk::Compose::new(team, thread, rtk_proto::Payload::Secret(payload));
