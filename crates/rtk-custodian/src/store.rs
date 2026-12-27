@@ -122,7 +122,10 @@ impl Store {
     }
 
     /// Probe only the anchor. Full record verification is needed only when it changes.
-    pub(crate) async fn head(&self) -> Result<Option<HeadRecord>> {
+    pub(crate) async fn head(
+        &self,
+        #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] lock: bool,
+    ) -> Result<Option<HeadRecord>> {
         match self {
             Self::Sqlite(conn) => {
                 let conn = conn.clone();
@@ -138,7 +141,7 @@ impl Store {
                 .map_err(|_| Error::failed("store task"))?
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(pool) => crate::store_pg::head(pool).await,
+            Self::Postgres(pool) => crate::store_pg::head(pool, lock).await,
         }
     }
 

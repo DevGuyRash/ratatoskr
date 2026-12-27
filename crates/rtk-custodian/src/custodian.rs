@@ -784,10 +784,14 @@ impl Custodian {
         let Some(prepared) = prepared else {
             return Ok(());
         };
-        if let Err(error) = durable
-            .write(&self.inner.store, prepared.authorize(self).await?)
-            .await
-        {
+        let result = match prepared.authorize(self).await {
+            Ok(prepared) => durable.write(&self.inner.store, prepared).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            if matches!(error.outcome, Outcome::OutcomeUnknown { .. }) {
+                durable.uncertain = true;
+            }
             if error.reason == crate::store::HEAD_MOVED && !self.inner.keys.shared_deployment() {
                 durable.halted = Some(Outcome::Fenced);
                 return Err(Outcome::Fenced.into());
@@ -820,9 +824,6 @@ impl Custodian {
         for _ in 0..64 {
             let mut durable = self.inner.durable.clone().lock_owned().await;
             self.refresh_deployment(&mut durable).await?;
-            if let Some(outcome) = &durable.halted {
-                return Err(Error::new(outcome.clone(), "custodian halted"));
-            }
             let (result, changes) = {
                 let mut txn = Txn::new(&durable.state);
                 let result = decide(&mut txn, &durable);
@@ -857,9 +858,6 @@ impl Custodian {
         for _ in 0..64 {
             let mut durable = self.inner.durable.clone().lock_owned().await;
             self.refresh_deployment(&mut durable).await?;
-            if let Some(outcome) = &durable.halted {
-                return Err(Error::new(outcome.clone(), "custodian halted"));
-            }
             let mut verifier = durable.verifier.clone();
             // §7.11 E-INV. The clock proposes an hourly boundary. Only V can
             // advance the deployment epoch. Stage it with the protected write,
@@ -946,9 +944,6 @@ impl Custodian {
     pub(crate) async fn read<T>(&self, f: impl FnOnce(&State, &Durable) -> Result<T>) -> Result<T> {
         let mut durable = self.inner.durable.lock().await;
         self.refresh_deployment(&mut durable).await?;
-        if let Some(outcome) = &durable.halted {
-            return Err(Error::new(outcome.clone(), "custodian halted"));
-        }
         f(&durable.state, &durable)
     }
 
@@ -956,28 +951,20 @@ impl Custodian {
     /// A losing CAS published nothing and can be retried from the new head; a
     /// takeover or rollback still fences/halts the member permanently.
     pub(crate) async fn refresh_deployment(&self, durable: &mut Durable) -> Result<()> {
-        if !self.inner.keys.shared_deployment() && !self.installed() {
-            return Ok(());
+        if let Some(outcome) = &durable.halted {
+            return Err(Error::new(outcome.clone(), "custodian halted"));
         }
-        if durable
-            .halted
-            .as_ref()
-            .is_some_and(|o| *o != Outcome::Fenced)
-        {
-            return Err(Error::new(
-                durable.halted.clone().unwrap_or(Outcome::PolicyDenied),
-                "custodian halted",
-            ));
+        if !durable.uncertain && !self.inner.keys.shared_deployment() && !self.installed() {
+            return Ok(());
         }
         for _ in 0..64 {
             let counter = self.inner.key_store.state_counter();
-            let head = self
-                .inner
-                .store
-                .head()
-                .await?
-                .ok_or_else(|| Error::malformed("deployment head missing"))?;
-            if head.counter >= counter && head == durable.head_record() {
+            let head = self.inner.store.head(durable.uncertain).await?;
+            let Some(head) = head else {
+                durable.halted = Some(Outcome::Malformed);
+                return Err(Error::malformed("deployment head missing"));
+            };
+            if !durable.uncertain && head.counter >= counter && head == durable.head_record() {
                 return Ok(());
             }
             // Never authorize an intent against unchecked records, even if
@@ -998,10 +985,11 @@ impl Custodian {
                 Ok(()) => {}
                 Err(error) if matches!(error.outcome, Outcome::OutcomeUnknown { .. }) => {
                     // A peer may have completed it. A new snapshot is authoritative.
+                    durable.uncertain = true;
                     if self
                         .inner
                         .store
-                        .head()
+                        .head(true)
                         .await?
                         .is_none_or(|h| h.anchored == *durable.anchor.head())
                     {

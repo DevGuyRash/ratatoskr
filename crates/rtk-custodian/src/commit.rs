@@ -586,6 +586,8 @@ pub(crate) struct Durable {
     /// Why this custodian stopped committing, if it did: fenced off by a takeover, or a
     /// rollback or fork below its anchored head. A halted custodian refuses every operation.
     pub halted: Option<Outcome>,
+    /// COMMIT may still be in flight. Serialize with it before trusting a snapshot.
+    pub uncertain: bool,
 }
 
 pub(crate) fn verifier_set(keys: &CustodianKeys) -> Result<VerifierSet> {
@@ -727,6 +729,7 @@ impl Durable {
                 verifier,
                 counter,
                 halted: None,
+                uncertain: false,
             },
             head,
         ))
@@ -765,6 +768,7 @@ impl Durable {
             certificate: head.certificate,
             step: head.step,
             halted,
+            uncertain: false,
         })
     }
 
@@ -1014,9 +1018,9 @@ impl Durable {
         let step = write.head.step.clone();
         if let Err(e) = store.commit(write).await {
             // Never serve a possibly stale view if a lost COMMIT reply
-            // could not be resolved under the head lock. Reopen verifies it.
+            // could not be resolved under the head lock. The next call rechecks.
             if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) {
-                self.halted = Some(e.outcome.clone());
+                self.uncertain = true;
             }
             if e.outcome == Outcome::Fenced {
                 tracing::warn!("custodian fenced off: another custodian holds the anchored head");

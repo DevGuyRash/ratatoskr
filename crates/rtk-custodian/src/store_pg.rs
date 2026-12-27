@@ -178,8 +178,8 @@ pub async fn discard_aside(pool: &deadpool_postgres::Pool) -> Result<()> {
     replace(pool, |_| drop_tables("_before_restore")).await
 }
 
-pub(crate) async fn head(pool: &deadpool_postgres::Pool) -> Result<Option<HeadRecord>> {
-    bounded(read_head(pool, false)).await
+pub(crate) async fn head(pool: &deadpool_postgres::Pool, lock: bool) -> Result<Option<HeadRecord>> {
+    bounded(read_head(pool, lock)).await
 }
 
 async fn read_head(pool: &deadpool_postgres::Pool, lock: bool) -> Result<Option<HeadRecord>> {
