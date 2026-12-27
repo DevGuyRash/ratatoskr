@@ -8,15 +8,23 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 
 ### OpenPGP compatibility
 
-A binding ends at the earliest finite deadline in its signed key and signature expiration fields, regardless of their order. A zero value cannot cancel another signed limit. Existing version 4 and version 6 signing keys remain supported.
+When moving from `pgp` 0.21 to 0.23.1, check these files.
 
-ECDSA signatures need at least 256 digest bits on P-256, 384 on P-384 and 512 on P-521. A short digest on a possible primary self-signature, binding or revocation now disqualifies the entire certificate. This prevents an older permission from taking effect again. The same explanation accompanies a standalone revocation. A missing issuer is treated as a possible match. An explicitly different issuer cannot revoke the primary. A short digest on a detached statement fails verification.
+- Bindings with repeated key or signature expiration fields end at the earliest finite signed deadline. A zero cannot cancel another limit.
+- Certificates with a possible primary self-signature, binding or revocation below the ECDSA minimum are refused in full. The minimum is 256 digest bits for P-256, 384 for P-384 and 512 for P-521. An absent issuer counts as a possible match, an explicitly different issuer does not.
+- Standalone ECDSA revocations below that minimum receive the same explanation.
+- Detached ECDSA statements below that minimum fail verification.
+- Ed25519 signatures must pass strict verification.
+- ECDSA and ECDH keys must use uncompressed SEC1 points.
+- Version 4 certificates with a recognized subkey version other than 4 are refused.
+- Mail recipient certificates without a valid primary self-signature are refused. Version 6 requires a direct key signature.
+- Armor containing two certificates is refused even when the first certificate is valid.
+- Detached statements and standalone revocations containing multiple signatures are refused.
+- Armored certificates, statements and revocations with extra non-whitespace data after the block are refused.
+- Armor headers must start on their own line. Headers and footers each have a 64 KiB limit.
+- Armored base64 data can now contain spaces and tabs.
 
-The updated library verifies Ed25519 strictly and requires uncompressed SEC1 points for ECDSA and ECDH. A version 4 primary requires version 4 subkeys among the versions understood. Mail recipient certificates require a primary self-signature, which must be a direct key signature for version 6. The signing and mail encryption algorithm lists are unchanged.
-
-Supply one certificate per block and one signature per detached statement or standalone revocation. Two certificates in one armor block are refused even if the first is valid. Extra non-whitespace data after the armor is refused. Armor headers must start on a line of their own. Header and footer parsing is limited to 64 KiB each. Spaces and tabs within base64 data are now accepted.
-
-Marker packets, unknown non-critical packet types and unknown subkey versions are ignored. Unknown critical packet types invalidate the input. A damaged known subkey or signature, including an extra byte after its value, still invalidates the whole certificate.
+Marker packets and unknown non-critical packet types are ignored, as are unknown subkey versions in certificates. Revocations still apply. Unknown critical packet types and damaged known signatures or subkeys, including those with trailing bytes, invalidate the input. The signing and mail encryption algorithm lists are unchanged.
 
 ### Should you use it?
 
