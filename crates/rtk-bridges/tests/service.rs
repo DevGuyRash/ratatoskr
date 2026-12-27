@@ -849,7 +849,12 @@ async fn activity_before_the_attacher_resumes_counts_as_joining() {
     s.says(&s.member, &s.m, "here").await;
     s.a.read_through(s.space, sdk::WAIT).await.unwrap();
     let alice = &s.alice.endpoint;
-    assert!(alice.heard_bridge_this_stay(s.space, s.member.principal).await.unwrap());
+    assert!(
+        alice
+            .heard_bridge_this_stay(s.space, s.member.principal)
+            .await
+            .unwrap()
+    );
     assert!(drive(&s, &s.attacher).await.unwrap());
     s.settled().await;
     assert!(attach::has_come(alice, &s.attacher).await.unwrap());
