@@ -600,6 +600,13 @@ fn a_new_reader_uses_a_recertified_veto_only_at_its_receipt() {
                 }),
             },
         ];
+        // Decode the handover exactly as a broker reader would, under
+        // the bounded identity-record codec.
+        let wire = entries[2].event.to_authority().unwrap();
+        assert_eq!(
+            IdentityEvent::from_authority(&wire).unwrap().as_ref(),
+            Some(&entries[2].event)
+        );
         let current = recertified(&entries, p.id, |cert, time| {
             p.root.vouched(cert, time).is_ok()
         });

@@ -364,6 +364,7 @@ pub enum IdentityRecord {
         /// The owner of the original journal.
         principal: PrincipalId,
         /// A canonical carried decision including the original receipt fields.
+        #[serde(with = "serde_bytes")]
         decision: Vec<u8>,
     },
     /// A device of the principal vetoes a pending statement or recovery event.
