@@ -1,6 +1,10 @@
 # Changing the sequencer of a space
 
-PRD §§7.7, 18.2–5, 19 and C3. This procedure covers permanent loss of the server process and its signing key. A new server in the same organization gets exclusive use of the surviving live storage. It takes over a single conversation or group. The voters approve the same complete history. The old key can never regain that conversation.
+PRD §§7.7, 18.2–5, 19 and C3. A newly appointed server in the same organization gets exclusive use of the surviving live storage for one conversation or group. The old server can never take that space back. A takeover with complete history can proceed without a separate home service. **A fresh group after a missing or conflicting end requires the organizer’s original home service to be running independently.**
+
+If the organization lost its only server and disk, follow [Come back after the disk is lost](../operations.md#come-back-after-the-disk-is-lost). With independent object journals, a backup and the witnessed heads, the operator restores and resumes the organization without a succession vote. A backup without those journals is a copy for reading and cannot restore a working home service.
+
+If the restored service lost part of a group’s record, follow the loss acknowledgement steps there on each affected device. The old group cannot accept further messages. Members can read what their devices retained, subject to access, burn and retention rules. An eligible member can start another group with `rtk space create` and invite the others as usual. That is a new group with its own rules and history.
 
 ## Before losing the server
 
@@ -125,10 +129,6 @@ The confirmation for an intact move says that nothing is discarded. A longer his
 ### Appointing a fresh conversation
 
 **Arrange a living home service before voting.** The new group needs current directory and revocation information from the organizer’s original home authority. The appointed server can order the new space only. Keep the old writer stopped. The home operator supplies the organizer with a separate `succession-home.rce` in the daemon state directory. Use the same format, broker key and organization anchor as `remote-broker.rce`, with the independent home address and TLS trust. The daemon reads this route for the check without publishing messages or joining any space there.
-
-If the only server was lost, the organization first needs its home service back from a backup with its own key, directory and complete non-space journals. This procedure cannot split a combined backup for you. A second writable copy of the conversation would defeat retirement. The same state directory is also locked during offline inspection. If the operator cannot restore home independently while keeping the old writer stopped, stop here. Keep the original records and the agreed archive.
-
-When members are missing the end of the history or have conflicting records, compare the signed histories and appoint a new group on the replacement. Each person must also consent to joining. Confirming a vote uses up the voter's decision for the generation. When the complete history is available, use the ordinary procedure above.
 
 Use `rtk --json space recover --args @FILE` for each step. The input file is a JSON object. Supply the operator's signed `offer` string from the original inspection. Transfer the returned `reply.result.handovers[0].text` privately. It can include member identities, signed message metadata and journal hashes.
 
