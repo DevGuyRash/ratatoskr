@@ -643,6 +643,7 @@ impl SpacePolicy {
         self.permitted(principal, right)
             && self
                 .live_issuances(principal, now)
+                .filter(|issuance| self.allows_granted_wake(issuance, right, now))
                 .flat_map(|issuance| &issuance.grants)
                 .any(|grant| {
                     matches!(grant.target, rtk_policy::GrantTarget::Space(_))
@@ -650,6 +651,29 @@ impl SpacePolicy {
                         && grant.issued_at <= now
                         && now <= grant.expiry
                 })
+    }
+
+    /// Only a borrowed right is bounded by this issuer. An independent right
+    /// or a different grant can still authorize the same level (§12.2).
+    fn allows_granted_wake(
+        &self,
+        issuance: &crate::governance::GrantIssuance,
+        right: &str,
+        now: Timestamp,
+    ) -> bool {
+        use rtk_types::WakeLevel;
+        let level = match right {
+            "wake:normal" => WakeLevel::Normal,
+            "wake:urgent" => WakeLevel::Urgent,
+            "interrupt" | "wake:interrupt" => WakeLevel::Interrupt,
+            _ => return true,
+        };
+        let current = crate::authority::wake_limits(self, issuance.issuer, now);
+        current.ceiling.is_none_or(|cap| level <= cap)
+            && issuance
+                .constraints
+                .iter()
+                .all(|c| !matches!(c, rtk_policy::Constraint::WakeCeiling(cap) if level > *cap))
     }
 }
 

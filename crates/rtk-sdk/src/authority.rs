@@ -350,15 +350,14 @@ fn rules_of(
 /// Role restrictions apply to activation, never to ordinary delivery. Intersect
 /// every live role, including inherited roles, before projecting to the broker (§11.3).
 pub(crate) fn wake_limits(
-    record: &SpaceRecord,
+    policy: &crate::space::SpacePolicy,
     principal: PrincipalId,
     now: Timestamp,
 ) -> rtk_broker::policy::WakeLimits {
     let mut limits = rtk_broker::policy::WakeLimits::default();
-    let rules = rules_of(record, principal);
+    let rules = policy.rules(principal);
     let inherited = rules.iter().flat_map(|rules| rules.inherited.as_set());
-    let roles = record
-        .policy
+    let roles = policy
         .roles_of(principal, Some(now))
         .flat_map(|role| &role.constraints);
     for constraint in inherited.chain(roles) {
@@ -386,7 +385,7 @@ pub(crate) fn wake_schedule(
     principal: PrincipalId,
     now: Timestamp,
 ) -> BTreeMap<Timestamp, rtk_broker::policy::WakeLimits> {
-    let initial = wake_limits(record, principal, now);
+    let initial = wake_limits(&record.policy, principal, now);
     if initial == rtk_broker::policy::WakeLimits::default() {
         return BTreeMap::new();
     }
@@ -397,7 +396,7 @@ pub(crate) fn wake_schedule(
         .filter_map(|role| role.expires)
         .collect();
     for end in ends {
-        let limits = wake_limits(record, principal, end);
+        let limits = wake_limits(&record.policy, principal, end);
         if steps
             .last_key_value()
             .is_none_or(|(_, prior)| *prior != limits)

@@ -2747,6 +2747,12 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     let submitted = api::completed(b.call::<ops::RequestSubmit>(&request).await);
     assert_eq!(submitted.wake.as_ref().unwrap().granted, WakeLevel::Normal);
     let receiver = f.members[0].endpoint();
+    let message = bob
+        .request_snapshot(f.space, request.request)
+        .await
+        .unwrap()
+        .unwrap()
+        .message;
     until(async || {
         receiver
             .request_snapshot(f.space, request.request)
@@ -2755,6 +2761,10 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
             .is_some()
     })
     .await;
+    assert_eq!(
+        receiver.dispatch(message).await.unwrap().level,
+        WakeLevel::Normal
+    );
     tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
     assert_eq!(
         api::completed(b.call::<ops::RequestSubmit>(&request).await),
@@ -3357,5 +3367,110 @@ async fn role_wake_expiry_releases_only_the_temporary_limit_without_republicatio
     );
     b.close().await;
     c.close().await;
+    f.close().await;
+}
+
+/// A whole-space wake grant retains its issuer's ceiling and follows tightening (§11.3, §12.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
+    use rtk_types::WakeLevel;
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let alice = f.members[0].principal();
+    let bob = f.members[1].principal();
+    let set = async |version, capped| {
+        let write = RoleWriteRequest {
+            holders: vec![alice],
+            constraints: if capped {
+                vec![rtk_policy::Constraint::WakeCeiling(WakeLevel::Normal)]
+            } else {
+                vec![]
+            },
+            ..role(f.space, version, "wake:urgent")
+        };
+        let reply = if version == 0 {
+            a.call::<ops::RoleCreate>(&write).await
+        } else {
+            a.call::<ops::RoleEdit>(&write).await
+        };
+        reported(reply, Outcome::DurablyQueued);
+        for api in [&a, &b] {
+            until(async || matches!(
+                api.call::<ops::RoleGet>(&RoleRequest { space: f.space, role: write.role.clone() }).await.reply,
+                Reply::Completed { result } if result.version == Generation(version + 1)
+            )).await;
+        }
+    };
+    let issue = async || {
+        let grant = api::completed(
+            a.call::<ops::GrantIssue>(&GrantRequest {
+                space: f.space,
+                principal: bob,
+                rights: vec![rtk_policy::Right::new("wake:urgent").unwrap()],
+                expiry: f.members[0]
+                    .endpoint()
+                    .now()
+                    .saturating_add(DurationMs::from_mins(30)),
+                delegable: false,
+                thread: None,
+            })
+            .await,
+        );
+        until(async || {
+            api::completed(b.call::<ops::GrantList>(&page(f.space)).await)
+                .items
+                .contains(&grant)
+        })
+        .await;
+    };
+    let check = async |id, from_alice, expected| {
+        let (api, target, receiver) = if from_alice {
+            (&a, bob, &f.members[1])
+        } else {
+            (&b, alice, &f.members[0])
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+        let sent = api::completed(
+            api.call::<ops::MessageSend>(&MessageSendRequest {
+                wake: WakeLevel::Urgent,
+                wake_targets: vec![target],
+                idempotency_key: rtk_types::RequestId::from_bytes([id; 16]),
+                ..proposed_send(f.space, None)
+            })
+            .await,
+        );
+        assert_eq!(sent.granted, expected);
+        until(async || {
+            receiver
+                .endpoint()
+                .inbox_entry(sent.message)
+                .await
+                .unwrap()
+                .is_some()
+        })
+        .await;
+        assert_eq!(
+            receiver
+                .endpoint()
+                .dispatch(sent.message)
+                .await
+                .unwrap()
+                .level,
+            expected
+        );
+    };
+    set(0, true).await;
+    issue().await;
+    check(1, true, WakeLevel::Normal).await;
+    check(2, false, WakeLevel::Normal).await;
+    set(1, false).await;
+    check(3, false, WakeLevel::Normal).await;
+    issue().await;
+    check(4, false, WakeLevel::Urgent).await;
+    set(2, true).await;
+    check(5, false, WakeLevel::Normal).await;
+    a.close().await;
+    b.close().await;
     f.close().await;
 }

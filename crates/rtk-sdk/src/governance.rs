@@ -432,7 +432,7 @@ impl Endpoint {
                     authority_generation,
                 )?);
             }
-            let constraints = crate::authority::constraints_on(&record, issuer, ctx.now);
+            let constraints = grant_constraints(&record, issuer, &rights, ctx.now);
             let roster = space::roster(ctx, space)?;
             let (token, root) = crate::capability::mint(
                 ctx,
@@ -1226,13 +1226,32 @@ fn check_grant_issuance(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let own = crate::authority::constraints_on(record, issuance.issuer, ctx.now);
+    let own = grant_constraints(record, issuance.issuer, &rights, ctx.now);
     if !policy.stands_behind(issuance, ctx.now) || !own.is_subset(&issuance.constraints) {
         return Err(Outcome::PolicyDenied.into());
     }
     require_released(ctx, record.space, issuance.issuer)?;
     let conferred = newly(record, BTreeMap::from([(grantee, rights)]), ctx.now);
     crate::authority::check_floor(ctx, record, roster, &conferred, postures)
+}
+
+/// A ceiling attached to a wake right must survive loosening (§12.2). Keep it
+/// on the signed grant without turning it into a restriction on unrelated sends.
+fn grant_constraints(
+    record: &SpaceRecord,
+    issuer: PrincipalId,
+    rights: &BTreeSet<Right>,
+    now: Timestamp,
+) -> BTreeSet<Constraint> {
+    let mut constraints = crate::authority::constraints_on(record, issuer, now);
+    if ["wake:normal", "wake:urgent", "wake:interrupt", "interrupt"]
+        .iter()
+        .any(|name| covers(rights, name))
+        && let Some(level) = crate::authority::wake_limits(&record.policy, issuer, now).ceiling
+    {
+        constraints.insert(Constraint::WakeCeiling(level));
+    }
+    constraints
 }
 
 /// What a grant record must be wherever it is read: one grantee, one right per grant, one target

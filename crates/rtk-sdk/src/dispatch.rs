@@ -861,7 +861,7 @@ pub(crate) fn wake_rights(ctx: &Ctx<'_>, record: &SpaceRecord, sender: Principal
         valid_from: None,
         valid_until: None,
     };
-    crate::authority::wake_limits(record, sender, ctx.now).apply(&mut rights);
+    crate::authority::wake_limits(&record.policy, sender, ctx.now).apply(&mut rights);
     rights
 }
 
