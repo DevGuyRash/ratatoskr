@@ -55,6 +55,15 @@ async fn declare(config: &Path, infrastructure: &str) -> serde_json::Value {
     );
     serde_json::from_slice(&output.stdout).unwrap()
 }
+fn gateway_log(config: &Path) -> std::fs::File {
+    // Keep evidence across every restart, including the pre-custody session.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(config.with_extension("stderr"))
+        .unwrap()
+}
+
 async fn start_managed(path: &Path) -> tokio::process::Child {
     let device = declare(path, "gateway account").await["device"].clone();
     let config = rtk_gateway::launch::load(path).unwrap();
@@ -63,7 +72,7 @@ async fn start_managed(path: &Path) -> tokio::process::Child {
         .arg(path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
+        .stderr(gateway_log(path))
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -98,17 +107,11 @@ async fn start_with_class(
     config: &Path,
     expected: rtk_types::CustodianClass,
 ) -> tokio::process::Child {
-    // Keep evidence across every restart, including the pre-custody session.
-    let log = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(config.with_extension("stderr"))
-        .unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
         .arg("run")
         .arg(config)
         .stdout(std::process::Stdio::piped())
-        .stderr(log)
+        .stderr(gateway_log(config))
         .kill_on_drop(true)
         .spawn()
         .unwrap();
