@@ -40,7 +40,8 @@ enum DeviceStep {
         #[arg(long)]
         key: String,
     },
-    /// Answer `rtk enroll --add-device`: makes this device's keys and new controller keys.
+    /// Answer `rtk enroll --add-device`. For a system install, write down the recovery
+    /// sheet before carrying back the final answer and comparison code. Keep the sheet private.
     Join {
         /// A directory of its own for this device's keys.
         #[arg(long)]
@@ -169,7 +170,7 @@ enum RecoveryStep {
         sealed: SealedCode,
     },
     /// Type the code to say what backups are sealed to, so that it opens them: `rtk backup create
-    /// --recovery-key` takes what this prints, once for each code.
+    /// --recovery-key` takes what this prints where admission supplied no key.
     BackupKey {
         /// Your identity, as the sheet with the code names it.
         #[arg(long)]
@@ -774,8 +775,7 @@ struct InstallArgs {
     /// The partner organizations a service trusts, as `rtkd org-root partners` signed them.
     #[arg(long = "partner-orgs", value_name = "SERVICE=FILE")]
     partner_orgs: Vec<String>,
-    /// What `rtkd recovery backup-key` printed: the only key a service's custodian seals a backup of
-    /// its secrets to.
+    /// What `rtkd recovery backup-key` printed, for a service without a compared recovery signer.
     #[arg(long = "backup-key", value_name = "SERVICE=FILE")]
     backup_keys: Vec<String>,
 }

@@ -14,8 +14,8 @@ mod support;
 use org_daemons::{
     attach, blank, decided, done, enrolled, eventually, phone_of, reply, take_on, text,
 };
-use second_device::recovery_client::Client;
 use rtk_api::{dto::UpRequest, ops};
+use second_device::recovery_client::Client;
 use serde_json::{Value, json};
 use std::{
     io::Write,

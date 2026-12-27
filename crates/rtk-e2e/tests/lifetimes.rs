@@ -13,10 +13,10 @@ mod second_device;
 
 use moved_clock::MovedClock;
 use nix::sys::signal::Signal;
-use second_device::recovery_client::Client;
 use rtk_api::dto::Rce;
 use rtk_labels::inventory::CryptographicMembershipInventory;
 use second_device::SecondDevice;
+use second_device::recovery_client::Client;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Seek};

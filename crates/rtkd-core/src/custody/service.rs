@@ -162,7 +162,10 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         creator_uid: installation.operator_uid(),
         tokens,
         token,
-        installed: Some(super::administration::Administered { service, updating: Mutex::new(()) }),
+        installed: Some(super::administration::Administered {
+            service,
+            updating: Mutex::new(()),
+        }),
         cancellation: cancellation.clone(),
         sessions: TaskTracker::new(),
         failed,

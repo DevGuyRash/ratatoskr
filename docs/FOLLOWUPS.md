@@ -70,7 +70,6 @@ The PRD left these open, or a choice had to be made before the owner could be as
 - **What a call with a secret returns goes only to the tool or agent that made it.** The other members see that the call was made and how it ended, and nothing derived from the answer, because a digest would give short answers away. PRD §10.3 lets details go into the space, and §7.11 returns the answer to the caller; the stricter reading was chosen. *Price:* members cannot check an answer. *Change:* `rtkd-core/src/secret_run.rs`.
 - **A use policy may outlive one hour** (PRD §3.9, §7.11). Every token minted from it stays within the hour. *Change:* `rtk-secrets`.
 - **A deposit in a secret drop box belongs to the receiver once their custodian holds it** (PRD §13.5). *Change:* `rtk-broker/src/links/deposits.rs`.
-- **An installed custodian backs up only for the recovery code that root named** (PRD §7.9, §17.5), because the token that asks for it is the agents' too and the custodian does not take its daemon's word for whose code it is. *Price:* one more step as root for each new code. *Change:* `Administered` in `rtkd-core/src/custody/service.rs`.
 - **The broker derives webhook secrets from its own seed** (PRD §17.3), for pings and for ingest that ends at the host. It has no custodian. They are shown once and never stored. *Change:* `rtk-broker/src/keys.rs`.
 
 ### Trust, cryptography and releases
@@ -238,8 +237,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **No passkey opens a backup** (PRD §7.9, §4.2: "where available"). The library wraps a backup under a PRF key (`with_prf` in `rtk-sdk/src/backup.rs`), and no program asks a passkey for one.
 - **A recovery key that is no code opens no backup** (PRD §4.11). An OpenPGP card or an HSM signs and cannot derive the key, so such a person gets a refusal that names the passphrase.
 - **A backup at the authority behind a passphrase** (PRD §4.11, OPAQUE) works at the protocol only. No `rtk` command stores or fetches one.
-- **A backup of an installed custodian cannot go back into an installed one** (PRD §7.11, §17.5; `Restores` in `rtkd-core/src/custody.rs`). It goes into a daemon the person runs themself. Restoring it there would need root to bring the backup's key, because the operator's account, through which `rtk secret restore` runs, is the agents' too.
-- **A code made elsewhere has to be named once** to the computer that makes backups, and to an installed custodian: after a second device was linked, and after a code was replaced. The first backup is refused until then and says what to do. The answer of a second device could carry it, but that comes before anybody has seen the code (`rtkd-core/src/second_device.rs`).
+- **User installs still need a first backup key after an offline link.** The second device shows its code after sending its answer, so give the public `recovery_key` from `rtkd device finish` once to `rtk backup create --recovery-key`. Changes of code carry the new binding. [Installed custody](../crates/rtkd-core/README.md#installed-custody-backups) uses the administrator's comparison instead. The installed restore journey needs a Linux guest. Its macOS and Windows equivalents have not been demonstrated.
 
 ## Clocks and long absence
 

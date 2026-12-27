@@ -169,7 +169,9 @@ pub(super) async fn serve(mut stream: AuthenticatedStream, calls: &Calls) -> Res
 }
 
 pub(super) fn socket(service: Service) -> std::path::PathBuf {
-    service.custodian_socket().with_file_name("administrator.sock")
+    service
+        .custodian_socket()
+        .with_file_name("administrator.sock")
 }
 
 async fn ask(service: Service, request: Request, key: Option<&[u8]>) -> Result<Reply> {

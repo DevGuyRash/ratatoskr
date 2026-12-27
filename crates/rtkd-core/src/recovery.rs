@@ -340,7 +340,7 @@ fn said_of_backups(principal: PrincipalId, code: &RecoveryCode) -> Result<serde_
     Ok(serde_json::json!({
         "recovery_key": text(&binding)?,
         "name": backup_key_name(&binding.statement.key),
-        "note": "So that this code opens your backups, give `recovery_key` once to `rtk backup create --recovery-key`. It opens nothing. Whoever administers an installed service gives it this text in a file and compares the name.",
+        "note": "This public key opens nothing. A system install learns it during device admission, and code changes carry it automatically. Where it is missing, give `recovery_key` once to `rtk backup create --recovery-key`.",
     }))
 }
 
