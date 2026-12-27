@@ -961,21 +961,41 @@ impl Endpoint {
             .await?;
         let mut count = 0;
         for (key, (message, hash)) in pending {
+            let retry_key = key.clone();
             let shared = self
                 .run(move |ctx| {
-                    Ok(ctx
-                        .tx
-                        .scan::<(MessageRef, Vec<[u8; 32]>)>(REFS, message.space.as_bytes())?
-                        .iter()
-                        .any(|(_, (_, hashes))| hashes.contains(&hash)))
+                    if let Some((until, _)) =
+                        ctx.tx.get::<(Timestamp, u64)>(DELETE_RETRY, &retry_key)?
+                        && until > ctx.now
+                    {
+                        ctx.tx.put(DELETE_CURSOR, &[], &retry_key)?;
+                        return Ok(None);
+                    }
+                    Ok(Some(
+                        ctx.tx
+                            .scan::<(MessageRef, Vec<[u8; 32]>)>(REFS, message.space.as_bytes())?
+                            .iter()
+                            .any(|(_, (_, hashes))| hashes.contains(&hash)),
+                    ))
                 })
                 .await?;
+            let Some(shared) = shared else { continue };
             if !shared {
                 match blobs.delete(message.space, hash, message).await {
                     Ok(()) => count += 1,
                     Err(error) if error.outcome() == Outcome::BurnConflictsRetentionFloor => {
-                        self.run(move |ctx| ctx.tx.put(DELETE_CURSOR, &[], &key))
-                            .await?;
+                        self.run(move |ctx| {
+                            let seconds = ctx
+                                .tx
+                                .get::<(Timestamp, u64)>(DELETE_RETRY, &key)?
+                                .map_or(4, |(_, previous)| previous.saturating_mul(2).min(3600));
+                            let until = ctx
+                                .now
+                                .saturating_add(rtk_types::DurationMs::from_secs(seconds));
+                            ctx.tx.put(DELETE_RETRY, &key, &(until, seconds))?;
+                            ctx.tx.put(DELETE_CURSOR, &[], &key)
+                        })
+                        .await?;
                         continue;
                     }
                     Err(error)
@@ -984,13 +1004,18 @@ impl Endpoint {
                     Err(error) => return Err(error),
                 }
             }
-            self.run(move |ctx| ctx.tx.delete(DELETE, &key)).await?;
+            self.run(move |ctx| {
+                ctx.tx.delete(DELETE_RETRY, &key)?;
+                ctx.tx.delete(DELETE, &key)
+            })
+            .await?;
         }
         Ok(count)
     }
 }
 
 const REFS: &str = "attachment-refs";
+const DELETE_RETRY: &str = "attachment-delete-retry";
 const DELETE_CURSOR: &str = "attachment-delete-cursor";
 const DELETE: &str = "attachment-delete";
 pub(crate) fn record(
