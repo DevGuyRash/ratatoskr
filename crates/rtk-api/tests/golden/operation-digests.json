@@ -643,9 +643,9 @@
   },
   "enroll": {
     "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
-    "request": "f847dcefc2552295fd31e441b60911f811d2721313615f0ef80b705f45cfe4b5",
-    "response": "fbb7284fc18f3683fd7596c16ecf2a0d946abf047b59eddf38dcbf9a0ea8738d",
-    "schema": "cli.json.enroll/7"
+    "request": "e79f8d70aa78e0200aee321b43d66425b22d0b4b0821d8e48c31010befdd0c59",
+    "response": "1f2d3932ad745636ca8f562eeb3fb8313022d559dab4f21ec764f590bfec6bc8",
+    "schema": "cli.json.enroll/8"
   },
   "evidence": {
     "outcomes": "6a5b5c6899e6da5d5c9c280fa997db38cce02c9318fa1936ac65a68ac8fa26b3",

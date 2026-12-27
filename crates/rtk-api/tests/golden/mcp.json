@@ -31076,6 +31076,20 @@
           "oneOf": [
             {
               "additionalProperties": false,
+              "description": "Start organization sign-in for a human. Carry the signed handover to their native client.",
+              "properties": {
+                "step": {
+                  "const": "org-sign-in",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "Prove a fresh device key and show a short code for a human approver.",
               "properties": {
                 "step": {
@@ -31830,7 +31844,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.enroll/7:request",
+      "$id": "urn:ratatoskr:cli.json.enroll/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",

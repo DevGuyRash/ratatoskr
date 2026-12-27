@@ -1532,7 +1532,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.enroll/7"
+    "schema": "cli.json.enroll/8"
   },
   "evidence": {
     "operation": "evidence",

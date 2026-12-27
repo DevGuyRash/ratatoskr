@@ -1,7 +1,7 @@
 //! A person's first device (PRD §4.2, §4.6, §20.1): the native client that enrolls it, on a computer
 //! of theirs that hosts no agent.
 //!
-//! The invitation comes from the organization, by hand or behind a link (§13.5), and the device
+//! The invitation comes from the organization, after sign-in, by hand or behind a link (§13.5), and the device
 //! makes every key itself: its own, two controller keys and the recovery signer. The person reads
 //! in the terminal what that creates and confirms it, then authenticates with a passkey or a
 //! security key. A browser is the only program that reaches those on every platform, so this
@@ -46,6 +46,15 @@ const RECIPIENT: &str = "first-device-recovery";
 /// has to be connected to the organization's server (`rtk connect`) and unused otherwise. Run again
 /// after an interruption, it goes on where it stopped.
 pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
+    first(state,Some(invitation),None).await
+}
+
+/// Enroll through the organization's own sign-in, optionally started by a daemon.
+pub async fn org_sign_in(state:&Path, handover:Option<&str>) -> Result<()> {
+    first(state,None,handover).await
+}
+
+async fn first(state:&Path, invitation:Option<&str>, handover:Option<&str>) -> Result<()> {
     let runtime = EndpointRuntime::open(state).await?;
     let endpoint = runtime.endpoint();
     let keys = runtime.identity_keys()?;
@@ -61,6 +70,22 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
             None => Err(enrolled),
         };
     }
+    let recipient = match held {
+        Some(recipient) => recipient,
+        None => {
+            let recipient = X25519Secret::generate(&mut OsRng);
+            keys.put_agreement_key(RECIPIENT, &recipient).map_err(domain)?;
+            recipient
+        }
+    };
+    let signed_in;
+    let invitation = match invitation {
+        Some(text)=>text,
+        None=>{
+            signed_in = crate::oidc::sign_in(&runtime,handover,&recipient).await?;
+            signed_in.as_str()
+        }
+    };
     let (invited, ticket) = Invited::read(&runtime, invitation).await?;
     if ticket.mode != rtk_identity::EnrollmentMode::HumanFirstDevice {
         return Err(Error::refused(
@@ -69,15 +94,6 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
         ));
     }
     let controllers = crate::identity::controller_set(&keys)?;
-    let recipient = match held {
-        Some(recipient) => recipient,
-        None => {
-            let recipient = X25519Secret::generate(&mut OsRng);
-            keys.put_agreement_key(RECIPIENT, &recipient)
-                .map_err(domain)?;
-            recipient
-        }
-    };
     if invited.resumed(&runtime).await? {
         return show_code(&runtime, &recipient, state).await;
     }
@@ -189,6 +205,7 @@ async fn show_code(
         state.display(),
         principal = identity.certificate.statement.principal,
     );
+    crate::oidc::forget(state);
     runtime.identity_keys()?.remove(RECIPIENT).map_err(domain)?;
     Ok(())
 }

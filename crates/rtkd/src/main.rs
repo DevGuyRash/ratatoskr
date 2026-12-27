@@ -22,7 +22,7 @@ struct Cli {
 #[cfg(any(unix, windows))]
 #[derive(Subcommand)]
 enum DeviceStep {
-    /// Enroll this computer as your first device in an organization whose operator invited you.
+    /// Enroll this computer as your first device through organization sign-in or an invitation.
     /// Run `rtk connect` for the same state directory first, and only on a computer of your own
     /// where no agent runs.
     Enroll {
@@ -30,8 +30,14 @@ enum DeviceStep {
         state_dir: PathBuf,
         /// A file holding the invitation, or the enrollment link you were sent. Whoever has it can
         /// use it once, so delete it afterwards.
+        #[arg(long,required_unless_present="oidc",conflicts_with="oidc")]
+        invitation: Option<PathBuf>,
+        /// Sign in at your organization's provider, then confirm and use your passkey.
         #[arg(long)]
-        invitation: PathBuf,
+        oidc: bool,
+        /// Optional file holding the signed handover from the daemon's org-sign-in step.
+        #[arg(long, requires="oidc")]
+        handover: Option<PathBuf>,
     },
     /// Say whether the recovery code on your paper, which you type, is the one that a message names by
     /// its key. Only on a computer of your own where no agent runs. The code is kept nowhere, but what
@@ -933,10 +939,15 @@ fn execute(cli: Cli) -> Result<()> {
             match step {
                 DeviceStep::Enroll {
                     state_dir,
-                    invitation,
+                    invitation, handover, ..
                 } => {
-                    let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
-                    rtkd_core::first_device::enroll(&state_dir, &invitation).await
+                    if let Some(invitation)=invitation {
+                        let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
+                        rtkd_core::first_device::enroll(&state_dir, &invitation).await
+                    } else {
+                        let start = handover.map(std::fs::read_to_string).transpose()?;
+                        rtkd_core::first_device::org_sign_in(&state_dir,start.as_deref()).await
+                    }
                 }
                 DeviceStep::CheckCode { key } => rtkd_core::recovery::check_code(&key).await,
                 DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,

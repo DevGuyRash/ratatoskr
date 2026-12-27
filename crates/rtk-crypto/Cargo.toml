@@ -54,6 +54,7 @@ openpgp = ["dep:pgp", "dep:rsa"]
 # `rustls-webpki` with the key in the signer's certificate (§4.11, §17.6).
 smime = ["dep:cms", "dep:der", "dep:x509-cert", "dep:rustls-webpki", "dep:rustls-pki-types"]
 # Passkey (WebAuthn) assertion verification for a relying party (§4.2, §4.11).
+oidc = ["dep:rustls-webpki"]
 webauthn = ["dep:passkey-auth", "dep:data-encoding", "dep:url", "dep:ciborium"]
 
 [target.'cfg(unix)'.dependencies]

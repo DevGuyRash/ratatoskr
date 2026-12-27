@@ -932,7 +932,7 @@ catalogue! {
     BurnOwnCopy: "burn.own_copy", 2, BurnRequest => MessageRequest, Send, false, "Delete this endpoint's own copy of a message. Other members keep theirs.";
     Burn: "burn", 5, BurnRequest => BurnResult, Send, false, "Request an authorized burn without asserting third-party deletion.";
     Checkpoint: "checkpoint", 2, CheckpointRequest => CheckpointResult, Write, false, "Create a signed chain checkpoint.";
-    Enroll: "enroll", 7, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment, begin or poll a headless device code, link a new device out of band, or move the controllers to a person's second device.";
+    Enroll: "enroll", 8, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment, begin or poll a headless device code, link a new device out of band, or move the controllers to a person's second device.";
     DeviceList: "device.list", 2, PrincipalPageRequest => Page<DeviceView>, Read, false, "List canonical signed device certificates.";
     DeviceGet: "device.get", 2, DeviceRequest => DeviceView, Read, false, "Read a signed device certificate.";
     DeviceRevoke: "device.revoke", 2, DeviceRequest => Committed, Identity, false, "Revoke a device journal-first.";

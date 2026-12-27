@@ -41,6 +41,8 @@ mod error;
 pub mod extension;
 #[cfg(any(unix, windows))]
 pub mod first_device;
+#[cfg(any(unix, windows))]
+mod oidc;
 pub mod forms;
 #[cfg(any(unix, windows))]
 pub mod founded_root;

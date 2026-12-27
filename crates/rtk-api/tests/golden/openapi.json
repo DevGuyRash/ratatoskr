@@ -6664,6 +6664,20 @@
         "oneOf": [
           {
             "additionalProperties": false,
+            "description": "Start organization sign-in for a human. Carry the signed handover to their native client.",
+            "properties": {
+              "step": {
+                "const": "org-sign-in",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "Prove a fresh device key and show a short code for a human approver.",
             "properties": {
               "step": {
@@ -51806,7 +51820,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.enroll/7"
+                          "const": "cli.json.enroll/8"
                         }
                       }
                     }
@@ -51831,7 +51845,7 @@
         },
         "summary": "Prepare enrollment, begin or poll a headless device code, link a new device out of band, or move the controllers to a person's second device.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.enroll/7",
+        "x-rtk-json-capability": "cli.json.enroll/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
