@@ -229,12 +229,19 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
             env.now(),
         )
     };
+    assert_eq!(
+        refusal(&custodian.use_secret(run("veiled:IMPOSTOR")).await),
+        rtk_types::Outcome::CapabilityAbsent
+    );
+    assert_eq!(
+        custodian.explain(policy.handle).await.unwrap().spent_bits,
+        0.0
+    );
     for (name, expected) in [
         ("veiled:API_TOKEN", 2),
         ("veiled:-run-secret-token", 2),
         ("veiled:", 3),
         ("veiled:OUT_OF_ALPHABET", 1),
-        ("veiled:IMPOSTOR", 1),
     ] {
         let answer = custodian.use_secret(run(name)).await;
         let output = done(&answer);
@@ -283,8 +290,8 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
     );
     let explanation = custodian.explain(policy.handle).await.unwrap();
     assert_eq!(
-        explanation.spent_bits, 12.0,
-        "two bits for each of six runs"
+        explanation.spent_bits, 10.0,
+        "two bits for each of five runs"
     );
     assert!(matches!(explanation.t_cell, TCellStatus::Hypervisor { .. }));
     // No cell outlives its run.

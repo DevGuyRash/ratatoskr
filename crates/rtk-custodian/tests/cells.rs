@@ -140,3 +140,31 @@ async fn veiled_runs_stay_inside_the_alphabet_and_the_lineage_budget() {
     );
     assert_eq!(seen.lock().unwrap().len(), 2, "no third cell ran");
 }
+
+#[tokio::test]
+async fn unavailable_program_refuses_before_any_observation() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.cells = CellBackend::Test(Arc::default());
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let policy = veiled_policy(&creator, &custodian, &env);
+    import(&custodian, &creator, &policy, &random32(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let call = cell.call(
+        &creator,
+        &policy,
+        "veiled:check",
+        &params(&[]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    let answer = custodian.use_secret(call).await;
+    assert_eq!(refusal(&answer), Outcome::CapabilityAbsent);
+    assert!(answer.before_call);
+    assert_eq!(
+        custodian.explain(policy.handle).await.unwrap().spent_bits,
+        0.0
+    );
+}
