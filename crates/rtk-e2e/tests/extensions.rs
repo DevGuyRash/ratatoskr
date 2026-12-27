@@ -3629,7 +3629,7 @@ async fn interrupted_extension(
     drop(k.e.daemon.process.take());
     let (_replacement, _, _) =
         support::Process::broker(&config, &env.path("captures"), None, false).await;
-    k.e.daemon.restart().await;
+    k.e.daemon.restart_without_requests();
     let seen = tokio::time::timeout(Duration::from_secs(240), async {
         while k.fake.counts().lookups == 0 {
             tokio::time::sleep(Duration::from_millis(250)).await;

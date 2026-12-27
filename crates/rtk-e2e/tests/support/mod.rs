@@ -266,7 +266,7 @@ impl Daemon {
             failpoints,
         }
     }
-    async fn launch(
+    fn spawn_daemon(
         state: &Path,
         executable: &Path,
         failpoints: Option<&str>,
@@ -306,6 +306,32 @@ impl Daemon {
         let mut client =
             rtk_api::LocalClient::new(state.join("api/rtkd.sock"), nix::unistd::geteuid().as_raw());
         client.set_token(token.authorization_header());
+        (process, client, authorization)
+    }
+    /// PRD §18.4. A status request can start background work itself.
+    /// Leave the daemon entirely alone until an outside observer sees it act.
+    pub fn restart_without_requests(&mut self) {
+        drop(self.process.take());
+        let (process, client, authorization) = Self::spawn_daemon(
+            self.state.path(),
+            &self.executable,
+            self.failpoints.as_deref(),
+            false,
+            self.elapsed_ms,
+        );
+        self.process = Some(process);
+        self.client = client;
+        self.authorization = authorization;
+    }
+    async fn launch(
+        state: &Path,
+        executable: &Path,
+        failpoints: Option<&str>,
+        person: bool,
+        elapsed_ms: u64,
+    ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
+        let (mut process, client, authorization) =
+            Self::spawn_daemon(state, executable, failpoints, person, elapsed_ms);
         tokio::time::timeout(Duration::from_secs(180), async {
             loop {
                 if let Some(status) = process.child.try_wait().unwrap() {
