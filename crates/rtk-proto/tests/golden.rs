@@ -677,7 +677,7 @@ fn every_wire_and_journal_type_matches_its_golden_vector() {
         let golden = committed
             .iter()
             .find(|l| l.split(' ').next() == Some(name))
-            .unwrap_or_else(|| panic!("no golden vector for {line}"));
+            .unwrap_or_else(|| panic!("no golden vector for {name}"));
         assert_eq!(line, golden, "vector {name} changed");
     }
     assert_eq!(
