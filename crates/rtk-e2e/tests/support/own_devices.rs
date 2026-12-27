@@ -123,17 +123,25 @@ pub async fn joins(desk: &secret::Fixture, laptop: &mut Daemon) {
     .await;
     let installed = link(laptop, json!({"step": "install", "approval": approval})).await;
     assert_eq!(installed["status"], "completed", "{installed}");
-    let up = restarted(desk, laptop).await;
-    assert_eq!(up["principal"], json!(desk.up.principal), "{up}");
-
+    laptop.restart().await;
+    // The very first attachment is to a server that knows the new device. It can receive
+    // invitations but cannot yet write notes, even to a private space of its own.
+    let up = json!({"broker": desk.remote, "display_name": null}).to_string();
+    let waiting = rtk(laptop, &["up", "--args", &up]).await;
+    assert!(
+        matches!(
+            waiting["outcome"].as_str(),
+            Some("not-admitted" | "ceremony-required")
+        ),
+        "{waiting}"
+    );
+    assert!(
+        waiting["reason"].as_str().unwrap().contains("note-to-self"),
+        "{waiting}"
+    );
+    let list = done(laptop, &["space", "list"]).await;
+    assert_eq!(list["items"], json!([]), "{list}");
     let space = json!(desk.up.solo.space);
-    let own = json!({
-        "space": space, "target": {"kind": "id", "principal": desk.up.principal},
-    })
-    .to_string();
-    // The laptop made a note-to-self of its own at its first `rtk up`.
-    assert_ne!(up["solo"]["space"], space, "{up}");
-    done(&desk.daemon, &["space", "invite", "--args", &own]).await;
     let accepted = async || {
         let listed = done(&desk.daemon, &["airlock", "list"]).await;
         listed["sent"][0]["accepted"].clone()
@@ -152,6 +160,9 @@ pub async fn joins(desk: &secret::Fixture, laptop: &mut Daemon) {
     })
     .await;
     assert_eq!(accepted().await, false, "the laptop has not joined yet");
+    let asked = rtk(laptop, &["up", "--args", &up]).await;
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    assert_eq!(asked["proposal_id"], invitation);
     confirmed(desk, laptop, &invitation).await;
     let ask = json!({ "space": space }).to_string();
     eventually("the space on the laptop", async || {
@@ -175,6 +186,7 @@ pub async fn joins(desk: &secret::Fixture, laptop: &mut Daemon) {
     for device in [&desk.daemon, &*laptop] {
         let up = json!({"broker": desk.remote, "display_name": null}).to_string();
         let up = completes("the shared note-to-self", device, &["up", "--args", &up]).await;
+        assert_eq!(up["principal"], json!(desk.up.principal), "{up}");
         assert_eq!(up["solo"]["space"], space, "{up}");
     }
 }

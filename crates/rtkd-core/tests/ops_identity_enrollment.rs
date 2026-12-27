@@ -1530,6 +1530,21 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
         .await,
         Outcome::DurablyQueued,
     );
+    // Do not hand over an approval that the broker would refuse. This daemon cannot sign
+    // its organization's log. Retry the same request, without another ceremony.
+    let waiting = d.call::<ops::Enroll>(&approve).await;
+    assert!(
+        matches!(
+            &waiting.reply,
+            Reply::Reported {
+                outcome: Outcome::VerificationStale,
+                ..
+            }
+        ),
+        "{waiting:?}"
+    );
+    assert!(refusal(waiting).contains("authority"));
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
     let linked = api::completed(d.call::<ops::Enroll>(&approve).await)
         .approval
         .unwrap()
@@ -1537,10 +1552,6 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
         .unwrap()
         .certificate
         .statement;
-    assert!(!kt_devices(&f, principal).await.contains(&linked));
-
-    // The org's identity authority reads the principal's journal and publishes the change.
-    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
     assert!(kt_devices(&f, principal).await.contains(&linked));
 
     // The principal binds an external key to the controller role, changes its controller set
@@ -2336,12 +2347,12 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
     // before the daemon has said anything of itself: it states a machine of its own, which serves no
     // agent, and is declared CC-1 like every device whose controllers are elsewhere. It still
     // confirms nothing in the person's name.
-    let linked = api::completed(d.call::<ops::Enroll>(&approve).await)
-        .approval
-        .unwrap();
     // The authority publishes the grown device set, so that the new device can attach.
     rtkd_core::identity::maintain(&runtime).await.unwrap();
     rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    let linked = api::completed(d.call::<ops::Enroll>(&approve).await)
+        .approval
+        .unwrap();
     let (third, _e) = install(&f, &third_dir, e, third, linked).await;
     let lie = third
         .endpoint()

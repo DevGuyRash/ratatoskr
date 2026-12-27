@@ -356,3 +356,90 @@ async fn a_laptop_whose_clock_is_behind_answers_and_uses_a_credential() {
     drop(laptop);
     desk.stop().await;
 }
+
+/// The two guided commands, including the new computer's daemon restart. Only the person
+/// carries the lines, compares the code on the separate device and answers its two questions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guided_computer_link_reaches_the_same_notes_after_restart() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+    let state = laptop_state(&desk);
+    let config = rtkd_core::config::DaemonConfig::default()
+        .with_broker_endpoint(&desk.remote)
+        .unwrap();
+    std::fs::write(state.path().join("daemon.toml"), config.to_toml().unwrap()).unwrap();
+    let rtk = support::binary("rtk-cli", "rtk").await;
+    let start = |place: &Path, side: &str| {
+        let mut command = tokio::process::Command::new(&rtk);
+        command
+            .env_clear()
+            .env("RTKD_BIN", &desk.binary)
+            .current_dir(place);
+        if side == "add" {
+            command
+                .env("RTK_API_SOCKET", place.join("api/rtkd.sock"))
+                .env("RTK_API_TOKEN", desk.daemon.authorization.as_str());
+        } else {
+            command.arg("--state-dir").arg(place);
+        }
+        let mut child = command
+            .args(["computer", side])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        (child, input, lines)
+    };
+    let (mut first, mut here, mut from_first) = start(desk.daemon.state.path(), "add");
+    let (mut new, mut there, mut from_new) = start(state.path(), "join");
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let invitation = from_first.next_line().await.unwrap().expect("invitation");
+        there
+            .write_all(format!("{invitation}\n").as_bytes())
+            .await
+            .unwrap();
+        let code = from_new.next_line().await.unwrap().expect("comparison");
+        let offer = from_new.next_line().await.unwrap().expect("offer");
+        here.write_all(format!("{offer}\n").as_bytes())
+            .await
+            .unwrap();
+        let proposal = from_first
+            .next_line()
+            .await
+            .unwrap()
+            .expect("link proposal");
+        let (shown, answer) = desk.phone.confirm(&desk.binary, "confirm", &proposal);
+        assert!(!code.is_empty() && shown["rendered"].as_str().unwrap().contains(&code));
+        here.write_all(format!("{answer}\n").as_bytes())
+            .await
+            .unwrap();
+        let approval = from_first.next_line().await.unwrap().expect("approval");
+        assert!(first.wait().await.unwrap().success());
+        there
+            .write_all(format!("{approval}\n").as_bytes())
+            .await
+            .unwrap();
+        let proposal = from_new.next_line().await.unwrap().expect("space proposal");
+        let (_, answer) = desk.phone.confirm(&desk.binary, "confirm", &proposal);
+        there
+            .write_all(format!("{answer}\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(new.wait().await.unwrap().success());
+    })
+    .await
+    .expect("guided commands");
+    let laptop = Daemon::resume_binary_with_failpoints(state, desk.binary.clone(), None).await;
+    let up = own_devices::done(&laptop, &["up"]).await;
+    assert_eq!(up["principal"], json!(desk.up.principal));
+    assert_eq!(up["solo"]["space"], json!(desk.up.solo.space));
+    let spaces = own_devices::done(&laptop, &["space", "list"]).await;
+    assert_eq!(spaces["items"].as_array().unwrap().len(), 1, "{spaces}");
+    drop(laptop);
+    desk.stop().await;
+}
