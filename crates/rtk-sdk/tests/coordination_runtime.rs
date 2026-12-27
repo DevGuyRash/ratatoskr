@@ -354,6 +354,7 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
     let notice = rtk_broker::wire::Notice::Policy(Box::new(policy));
     let annotation = rtk_proto::Signed::sign(
         rtk_proto::DeliveryAnnotation {
+            claim_exhausted: false,
             space,
             seq: rtk_types::Seq(1),
             generation: Generation(1),
@@ -404,6 +405,7 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
         let seq = rtk_types::Seq(seq);
         let annotation = rtk_proto::Signed::sign(
             rtk_proto::DeliveryAnnotation {
+                claim_exhausted: false,
                 space,
                 seq,
                 generation: Generation(1),

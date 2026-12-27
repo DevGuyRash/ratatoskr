@@ -35,6 +35,10 @@ pub struct DeliveryAnnotation {
     pub wake_granted: WakeLevel,
     /// The header this annotation belongs to, so it cannot be moved to another message.
     pub header_digest: HeaderDigest,
+    /// This signed decline exhausted the coordinator's eligible pool (§6.6).
+    /// Readers need not have learned the same revocations as the sequencer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claim_exhausted: bool,
     /// The MLS epoch of the message, part of the franking context (§9.4).
     pub epoch: u64,
     /// The broker's franking tag `t` over the content commitment (§9.4).
@@ -60,6 +64,7 @@ impl DeliveryAnnotation {
         self.message_ref() == other.message_ref()
             && self.delivered_at == other.delivered_at
             && self.epoch == other.epoch
+            && self.claim_exhausted == other.claim_exhausted
     }
 }
 

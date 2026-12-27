@@ -1198,6 +1198,7 @@ where
     ) -> rtk_proto::SignedAnnotation {
         Signed::sign(
             DeliveryAnnotation {
+                claim_exhausted: false,
                 space,
                 seq,
                 generation: Generation(1),
@@ -2738,6 +2739,7 @@ where
                 .is_ok();
         let annotation = Signed::sign(
             DeliveryAnnotation {
+                claim_exhausted: false,
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,

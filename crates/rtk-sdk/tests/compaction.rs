@@ -1298,6 +1298,7 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
         let burn = rtk_broker::wire::Notice::Burn(tombstone.statement.notice().unwrap());
         let annotation = Signed::sign(
             rtk_proto::DeliveryAnnotation {
+                claim_exhausted: false,
                 space,
                 seq: rtk_types::Seq(info.cursor.0 + 1),
                 generation: delivered.annotation.statement.generation,

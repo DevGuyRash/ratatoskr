@@ -175,6 +175,7 @@ pub fn annotation(
 ) -> SignedAnnotation {
     Signed::sign(
         DeliveryAnnotation {
+            claim_exhausted: false,
             space: h.statement.space,
             seq,
             generation: Generation(1),

@@ -9,8 +9,7 @@ use rtk_proto::{HeaderBurnClass, PublicHeader, SignedAnnotation, SignedHeader, T
 use rtk_retention::integrity::RequestClosure;
 use rtk_retention::request::{Author, RequestParties, RequestTimeline};
 use rtk_types::{
-    BurnClass, BurnTrigger, DeviceId, HeaderDigest, Kind, PrincipalId, RequestId, Seq, SpaceId,
-    Timestamp,
+    BurnClass, BurnTrigger, HeaderDigest, Kind, PrincipalId, RequestId, Seq, SpaceId, Timestamp,
 };
 
 use crate::Result;
@@ -25,7 +24,6 @@ pub(crate) struct Pending {
     parent: Option<RequestId>,
     parties: RequestParties,
     timeline: RequestTimeline,
-    remaining: std::collections::BTreeSet<DeviceId>,
 }
 
 pub(crate) type Snapshot = std::collections::BTreeMap<RequestId, Pending>;
@@ -85,7 +83,6 @@ pub(crate) fn snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<Snapshot> {
             parent: tx.get(PARENT, &key)?,
             parties,
             timeline,
-            remaining: tx.get(REMAINING, &key)?.unwrap_or_default(),
         };
         let Some(left) = budget.checked_sub(16 + rtk_codec::to_vec(&pending)?.len()) else {
             break;
@@ -101,7 +98,6 @@ pub(crate) fn install(tx: &Tx<'_>, space: SpaceId, snapshot: &Snapshot) -> Resul
     for (request, pending) in snapshot {
         let key = crate::request::key(space, *request);
         tx.put(PARTIES, &key, &pending.parties)?;
-        tx.put(REMAINING, &key, &pending.remaining)?;
         tx.put(TIMELINE, &key, &pending.timeline)?;
         tx.put(ADMITTED, &key, &pending.timeline)?;
     }
@@ -121,7 +117,6 @@ fn child(tx: &Tx<'_>, space: SpaceId, parent: RequestId, id: RequestId) -> Resul
 const ADMITTED: &str = "admission-request-timeline";
 const TIMELINE: &str = "request-timeline";
 const STATEMENT: &str = "request-close-statement";
-const REMAINING: &str = "request-remaining-workers";
 const PARTIES: &str = "request-parties";
 /// The messages that burn with a request, by request and position.
 const DEPENDENT: &str = "request-dependent";
@@ -171,13 +166,6 @@ pub(crate) fn record(
             child(ctx.tx, space, parent, request)?;
         }
         ctx.tx.put(PARTIES, &key, &RequestParties::new(author))?;
-        let members = crate::space::shown_roster(ctx, space)?;
-        let pool = rtk_delivery::ClaimCoordinator::pool(
-            &statement.audience,
-            members.into_iter().map(|m| (m.device, m.principal)),
-            |principal| policy.holds_at(principal, "claim", at),
-        );
-        ctx.tx.put(REMAINING, &key, &pool)?;
     }
     let (Some(change), Some(mut parties)) = (statement.claimed_state_change, parties) else {
         return Ok(());
@@ -257,32 +245,11 @@ pub(crate) fn record(
         .unwrap_or_default();
     let mut timeline = before;
     if change == rtk_proto::StateChange::Decline {
-        // Header evidence survives erasure of the progress body and offline catch-up.
-        // An unsigned refusal before claiming is not a holder releasing a fence.
-        let Some(mut remaining) = ctx
-            .tx
-            .get::<std::collections::BTreeSet<DeviceId>>(REMAINING, &key)?
-        else {
+        // Only the coordinator sees every revocation at this position.
+        // Its signed verdict counts only after the holder's lease, signature
+        // and generation have passed take_in above.
+        if !annotated.claim_exhausted {
             return Ok(());
-        };
-        if !remaining.remove(&author.device) {
-            return Ok(());
-        }
-        ctx.tx.put(REMAINING, &key, &remaining)?;
-        if !remaining.is_empty() {
-            // This pool, its exhaustion and all later cuts must be reproducible
-            // from the ordered roster and policy alone, even on offline replay.
-            let roster = crate::space::shown_roster(ctx, space)?;
-            if roster.is_empty() {
-                return Ok(());
-            }
-            for member in roster {
-                if remaining.contains(&member.device)
-                    && policy.holds_at(member.principal, "claim", at)
-                {
-                    return Ok(());
-                }
-            }
         }
         timeline.exhausted(annotated.header_digest, at);
         crate::request::exhausted(ctx, statement, at)?;
@@ -564,7 +531,7 @@ fn a_cut_handoff_leaves_both_sides_the_same_cancellation_tree() {
     // The child sorts first and the parent last, behind the 1024 the handoff takes.
     let (kid, parent) = (id(0), id(u16::MAX));
     let author = Author {
-        device: DeviceId::from_bytes([2; 16]),
+        device: rtk_types::DeviceId::from_bytes([2; 16]),
         principal: PrincipalId::from_bytes([3; 16]),
         may_claim: true,
     };

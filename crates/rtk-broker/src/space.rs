@@ -2805,6 +2805,7 @@ where
             ));
         }
         let record = LogRecord::Message(MessageRecord {
+            claim_exhausted: exhaustion.is_some(),
             header: message.header,
             mls: message.mls,
             accepted_at,

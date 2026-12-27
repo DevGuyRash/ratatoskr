@@ -2215,6 +2215,9 @@ pub enum LogRecord {
 /// A sequenced application message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageRecord {
+    /// The coordinator's decision on this decline, retained for catch-up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claim_exhausted: bool,
     /// The sender-signed header.
     pub header: SignedHeader,
     /// The MLS ciphertext, or the clear message, as it was sent.
@@ -2462,6 +2465,7 @@ impl Signer<'_> {
             },
         );
         let annotation = DeliveryAnnotation {
+            claim_exhausted: matches!(record,LogRecord::Message(message) if message.claim_exhausted),
             space,
             seq,
             generation,

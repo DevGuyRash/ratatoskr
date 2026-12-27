@@ -80,6 +80,7 @@ impl Message {
         let header = Signed::sign(h, &sender)?;
         let annotation = Signed::sign(
             DeliveryAnnotation {
+                claim_exhausted: false,
                 space: space(),
                 seq: Seq(1),
                 generation: Generation(1),
