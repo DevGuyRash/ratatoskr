@@ -261,7 +261,6 @@ pub(crate) fn record(
             }
         }
     }
-    ctx.tx.put(PARTIES, &key, &parties)?;
     let before = ctx
         .tx
         .get::<RequestTimeline>(TIMELINE, &key)?
@@ -271,14 +270,17 @@ pub(crate) fn record(
         // Only the coordinator sees every revocation at this position.
         // Its signed verdict counts only after the holder's lease, signature
         // and generation have passed take_in above.
-        if !annotated.claim_exhausted {
-            return Ok(());
+        if annotated.claim_exhausted {
+            // The decline released the last lease. Close the fence too,
+            // so a later cancellation cannot restart the dispute window.
+            parties.cancel(at);
+            timeline.exhausted(annotated.header_digest, at);
+            crate::request::exhausted(ctx, statement, at)?;
         }
-        timeline.exhausted(annotated.header_digest, at);
-        crate::request::exhausted(ctx, statement, at)?;
     } else {
         timeline.record(transition, annotated.header_digest, at);
     }
+    ctx.tx.put(PARTIES, &key, &parties)?;
     if timeline == before {
         return Ok(());
     }
