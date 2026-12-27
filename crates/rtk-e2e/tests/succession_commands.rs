@@ -115,7 +115,7 @@ async fn wait_for_audit(state: &std::path::Path, space: rtk_types::SpaceId) {
 }
 
 async fn journey(env: Env) {
-    let (mut people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
+    let (mut people, mut old, remote) = provisioned::direct_pair(&env).await;
     let mut b = people.pop().unwrap();
     let mut a = people.pop().unwrap();
     let ka = provisioned::device_key(&mut a).await;
@@ -816,7 +816,7 @@ async fn group_journey(env: Env) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_saved_quorum_cannot_cut_off_later_work() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
+    let (people, mut old, remote) = provisioned::direct_pair(&env).await;
     let [mut a, other]: [Daemon; 2] = people.try_into().unwrap_or_else(|_| panic!("two members"));
     let key = provisioned::device_key(&mut a).await;
     let owner = up(&a, &remote).await;
@@ -922,17 +922,24 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
 /// the first person may select an earlier point, appoint alone or enrol the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_last_common_stretch_and_destination_survive_a_cut_after_each_vote() {
-    fresh_journey(false, false).await;
+    fresh_journey(Env::new(Backend::Sqlite).await.unwrap(), false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_restores_a_direct_conversation_after_a_missing_end() {
+    if let Some(env) = Env::new(Backend::Postgres).await {
+        fresh_journey(env, false, false).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_later_administrators_can_appoint_while_the_founder_is_offline() {
-    fresh_journey(true, false).await;
+    fresh_journey(Env::new(Backend::Sqlite).await.unwrap(), true, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_compare_the_two_saved_endings_and_keep_only_the_common_history() {
-    fresh_journey(true, true).await;
+    fresh_journey(Env::new(Backend::Sqlite).await.unwrap(), true, true).await;
 }
 
 /// The extra member kept the last item before a restore. Use the shipped
@@ -1004,23 +1011,36 @@ async fn earlier_ending(
     (broker, paths)
 }
 
-async fn fresh_journey(team: bool, different: bool) {
-    let env = Env::new(Backend::Sqlite).await.unwrap();
-    let configs = vec![""; if team { 4 } else { 2 }];
-    let (mut people, mut old, remote) = provisioned::moderated_team(&env, &configs, 0).await;
+async fn fresh_journey(env: Env, team: bool, different: bool) {
+    let (mut people, mut old, remote) = if team {
+        provisioned::moderated_team(&env, &[""; 4], 0).await
+    } else {
+        provisioned::direct_pair(&env).await
+    };
     let mut founder = team.then(|| people.remove(0));
     let mut absent = team.then(|| people.remove(0));
     let mut omitted_person = None;
     let mut survivors = Value::Null;
     let [mut a, mut b]: [Daemon; 2] = people.try_into().unwrap_or_else(|_| panic!("two voters"));
-    let ka = provisioned::device_key(&mut a).await;
-    let kb = provisioned::device_key(&mut b).await;
-    let (alice, bob) = (up(&a, &remote).await, up(&b, &remote).await);
+    let mut ka = provisioned::device_key(&mut a).await;
+    let mut kb = provisioned::device_key(&mut b).await;
+    let (mut alice, mut bob) = (up(&a, &remote).await, up(&b, &remote).await);
+    if different && alice.principal > bob.principal {
+        std::mem::swap(&mut alice, &mut bob);
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut ka, &mut kb);
+    }
+    let mut logical_creator = json!(alice.principal);
     let mut later = None;
     let space: rtk_types::SpaceId = if let Some(owner) = &mut founder {
         let key = provisioned::device_key(owner).await;
         let identity = up(owner, &remote).await;
-        survivors = json!([alice.principal, bob.principal, identity.principal]);
+        logical_creator = json!(identity.principal);
+        survivors = if different {
+            json!([alice.principal, bob.principal])
+        } else {
+            json!([alice.principal, bob.principal, identity.principal])
+        };
         later = Some((key, identity.device));
         let space = group(owner).await;
         done(
@@ -1121,6 +1141,10 @@ async fn fresh_journey(team: bool, different: bool) {
     if let Some(owner) = &mut founder {
         receives(owner, "agreed stretch").await;
         drop(owner.process.take());
+    }
+    if different {
+        // Both continuing administrators lack invite. The founder stays out.
+        drop(founder.take());
     }
     drop(b.process.take());
     let mut saved_end = Vec::new();
@@ -1366,7 +1390,7 @@ async fn fresh_journey(team: bool, different: bool) {
             "invitation only",
             "role limits",
             "old grants",
-            "original creator must",
+            "exactly once",
             "approval threshold",
         ] {
             assert!(words.contains(phrase), "{phrase}: {words}");
@@ -1425,14 +1449,7 @@ async fn fresh_journey(team: bool, different: bool) {
         let starting = &view["prepared"];
         assert_eq!(starting["invitation_only"], true);
         assert_eq!(starting["approval_threshold"], 1);
-        assert_eq!(
-            starting["creator"],
-            if team {
-                survivors[2].clone()
-            } else {
-                json!(alice.principal)
-            }
-        );
+        assert_eq!(starting["creator"], logical_creator);
         if team {
             let holders = starting["role_holders"]["deputies"].as_array().unwrap();
             assert_eq!(holders.len(), 2);
@@ -1535,7 +1552,7 @@ async fn fresh_journey(team: bool, different: bool) {
     issuer.restart().await;
     assert_eq!(issued, recovery_step(issuer, invitations.clone()).await);
     let letters = issued["result"]["handovers"].as_array().unwrap();
-    assert_eq!(letters.len(), if team { 2 } else { 1 });
+    assert_eq!(letters.len(), if founder.is_some() { 2 } else { 1 });
     let mut answers = Vec::new();
     for (member, principal) in [(&mut a, alice.principal), (&mut b, bob.principal)] {
         if creator == json!(principal) {
@@ -1562,7 +1579,10 @@ async fn fresh_journey(team: bool, different: bool) {
         let offer: rtk_sdk::JoinOffer = rtk_codec::from_slice(&bytes).unwrap();
         assert_eq!(offer.certificate.statement.principal, principal);
         assert_eq!(json!(offer.consent.statement.space), next);
-        assert_eq!(json!(offer.invitation.statement.policy.creator), creator);
+        assert_eq!(
+            json!(offer.invitation.statement.policy.creator),
+            logical_creator
+        );
         assert_eq!(
             offer.invitation.statement.policy.policy.join_mode,
             rtk_proto::JoinMode::InviteOnly
@@ -1579,7 +1599,7 @@ async fn fresh_journey(team: bool, different: bool) {
             team
         );
         assert!(offer.permission.is_some());
-        answers.push(returned["text"].clone());
+        answers.push((principal, returned["text"].clone()));
     }
     assert_eq!(answers.len(), letters.len());
     if let Some(former) = &mut absent {
@@ -1675,4 +1695,69 @@ async fn fresh_journey(team: bool, different: bool) {
         .cli(&["send", "--space", name, "--text", "retired"], None)
         .await;
     assert_eq!(blocked["reply"]["status"], "reported", "{blocked}");
+    let (_new, _, mode) = Process::broker(
+        std::path::Path::new(config),
+        &env.path("captures"),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(mode, "Serving");
+    let mut welcomes = Vec::new();
+    for (principal, answer) in answers {
+        let args = json!({"step":"admit","offer":answer});
+        let mut admitted = Value::Null;
+        until(
+            "the elected organizer commits the consenting member",
+            async || {
+                admitted = recovery_step(organizer, args.clone()).await;
+                admitted["status"] == "completed"
+            },
+        )
+        .await;
+        organizer.restart().await;
+        until("lost Welcome reply", async || {
+            recovery_step(organizer, args.clone()).await == admitted
+        })
+        .await;
+        let welcome = &admitted["result"]["handovers"][0];
+        assert_eq!(welcome["to"], json!(principal));
+        welcomes.push((principal, welcome["text"].clone()));
+    }
+    let dest = next.as_str().unwrap();
+    for (principal, welcome) in welcomes {
+        let who = if principal == alice.principal {
+            &mut a
+        } else {
+            &mut b
+        };
+        let enter = json!({"step":"enter","welcome":welcome,"receipt":ready["receipt"]});
+        let joined = recovery_step(who, enter.clone()).await;
+        assert_eq!(joined["result"]["space"], next, "{joined}");
+        who.restart().await;
+        assert_eq!(joined, recovery_step(who, enter).await);
+    }
+    done(
+        &a,
+        &["send", "--space", dest, "--text", "on the new writer"],
+    )
+    .await;
+    receives(&b, "on the new writer").await;
+    done(
+        &b,
+        &["send", "--space", dest, "--text", "answer in the new group"],
+    )
+    .await;
+    receives(&a, "answer in the new group").await;
+    if different {
+        let query = rtk_api::dto::AuthorityRequest {
+            space: dest.parse().unwrap(),
+            principal: alice.principal,
+            operation: None,
+            thread: None,
+        };
+        let rights = completed(a.call::<ops::AuthorityGet>(&query).await).rights;
+        assert!(!rights.iter().any(|r| r.as_str() == "invite"));
+        assert!(rights.iter().any(|r| r.as_str() == "space:admin"));
+    }
 }

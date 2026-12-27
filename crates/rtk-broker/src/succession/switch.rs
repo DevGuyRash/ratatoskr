@@ -320,7 +320,11 @@ where
         devices: cut.devices.clone(),
         ..Default::default()
     };
+    let issuer = cut.opening.statement.device;
+    let mut remaining = cut.devices.clone();
+    remaining.remove(&issuer);
     for (key, bytes) in [
+        (admissions_key(), encode(&Admissions { issuer, remaining })?),
         (origin_key(), id),
         (history_key(), encode(&history)?),
         (projection_key(), encode(&keys.projection_id(dest)?)?),
@@ -344,4 +348,47 @@ where
     tx.commit().await?;
     rtk_env::failpoint!("succession.fresh_roster").map_err(|_| fenced())?;
     Ok(())
+}
+
+/// One-use authority for the approved Add operations. Removal never
+/// replenishes this register. Its updates commit with the epoch and roster.
+#[derive(Serialize, Deserialize)]
+struct Admissions {
+    issuer: DeviceId,
+    remaining: Devices,
+}
+
+fn admissions_key() -> DedupKey {
+    state_key("succession.admissions", &[])
+}
+
+pub(crate) async fn admit<T: SequencedTxn>(
+    tx: &mut T,
+    device: DeviceId,
+    commit: &crate::wire::MembershipCommit,
+) -> BrokerResult<bool> {
+    let Some(bytes) = tx.get(StateTable::Registers, admissions_key()).await? else {
+        return Ok(false);
+    };
+    let mut waiting: Admissions = decode(&bytes)?;
+    let [cert] = commit.adds.as_slice() else {
+        return Err(denied());
+    };
+    let candidate = &cert.statement;
+    if !commit.removes.is_empty()
+        || commit.rotation.is_some()
+        || device != waiting.issuer
+        || commit.consents.len() != 1
+        || commit.permissions.len() != 1
+        || waiting.remaining.remove(&candidate.device)
+            != Some((candidate.principal, candidate.device_key))
+    {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    // The ordinary commit path verifies the consent, KeyPackage reference,
+    // journal permission, membership lock, removals and MLS epoch before
+    // this transaction can commit.
+    tx.put(StateTable::Registers, admissions_key(), encode(&waiting)?)
+        .await?;
+    Ok(true)
 }

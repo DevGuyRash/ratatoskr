@@ -164,7 +164,7 @@ pub enum SpaceRecoverRequest {
         certificate: String,
         agreements: Vec<String>,
     },
-    /// Issue the agreed group's invitations on the original creator's consenting device.
+    /// Issue the agreed group's invitations on the elected organizer's consenting device.
     Invitations {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,
@@ -176,6 +176,10 @@ pub enum SpaceRecoverRequest {
     },
     /// Install the operator receipt and open the group on the organizer's device.
     Activate { receipt: String },
+    /// Commit the consenting member once. Repeat to retrieve the same Welcome.
+    Admit { offer: String },
+    /// Join on the device that consented and retire the original space.
+    Enter { receipt: String, welcome: String },
     /// Answer just this member's invitation with an ordinary signed admission offer.
     Consent { invitation: String },
     /// Record that the human knows the space is contradicted. It stays stopped.

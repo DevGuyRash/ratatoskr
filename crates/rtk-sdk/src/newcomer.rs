@@ -459,6 +459,11 @@ pub(crate) fn epoch_started(
         removes.iter().map(|removed| removed.device),
     )?;
     crate::let_in::members_changed(ctx.tx, space, (committer.device, seq), adds, removes)?;
+    crate::succession::consume(
+        ctx.tx,
+        space,
+        adds.iter().copied().chain(removes.iter().map(|r| r.device)),
+    )?;
     let group = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         Ok(Group::from_space(space).info(p, v)?)
     })?;

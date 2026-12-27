@@ -1,6 +1,6 @@
 //! Ordinary join consent for an agreed successor (PRD §§4.3, 7.7, 18.4).
 //! Policy issuance, invitation and KeyPackage creation are separate durable
-//! transactions. None activates a space or permits a different sequencer.
+//! transactions. Only the appointed server’s receipt enables activation.
 use super::{ARCHIVE, Archive, Plan, prepared, rules};
 use crate::{
     AuthoritySnapshot, Endpoint, Invitation, JoinDecision, JoinOffer, PolicyStatement,
@@ -60,13 +60,12 @@ fn starting(
         return Err(Outcome::HeaderMismatch.into());
     }
     let mut policy = rules.base;
-    let creator = policy.creator;
-    if !plan.members.contains(&creator) || device != agreed_device(ctx, plan.destination, creator)?
-    {
+    let organizer = plan.organizer;
+    if device != agreed_device(ctx, plan.destination, organizer)? {
         return Err(Outcome::NotAdmitted.into());
     }
     policy.capability_root = root;
-    policy.rights.retain(|p, _| *p == creator);
+    policy.rights.retain(|p, _| *p == organizer);
     policy.recovery = Some(RecoveryMembership {
         source,
         checkpoint: plan.statement.anchor.seq,
@@ -82,7 +81,7 @@ fn starting(
     }
     for edit in rules.roles.values_mut() {
         edit.space = plan.destination;
-        edit.editor = creator;
+        edit.editor = organizer;
         edit.issuer = device;
         edit.issued_at = at;
         edit.version = Generation(1);
@@ -146,6 +145,7 @@ fn opening(ctx: &mut Ctx<'_>, plan: &Plan) -> Result<Opening> {
         },
         ctx.inner.keys().signing(),
     )?;
+    pin_limits(ctx, destination, &policy)?;
     space::verify_policy(ctx, destination, &policy, &statement)?;
     Ok(Opening {
         planned: ProposedSpace {
@@ -166,6 +166,9 @@ pub(crate) fn invited(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<bool> {
     if !ctx.tx.exists(ARCHIVE, invitation.space.as_bytes())? {
         return Ok(false);
     }
+    if ctx.inner.device == invitation.inviter_device {
+        return handover(ctx, invitation);
+    }
     if ctx
         .tx
         .get::<Invitation>(ANSWERED, invitation.space.as_bytes())?
@@ -185,7 +188,7 @@ fn check_letter(ctx: &Ctx<'_>, plan: &Plan, letter: &Invitation) -> Result<()> {
         || letter.sequencer != Some(plan.statement.new_broker)
         || letter.inviter_device != letter.policy_statement.statement.creator_device
         || letter.policy_statement.statement.generation != letter.policy.generation
-        || letter.broker_generation != Some(letter.policy.generation)
+        || letter.broker_generation != Some(Generation(1))
         || letter.join_intent.is_some()
         || letter.link.is_some()
         || letter.note.is_some()
@@ -217,7 +220,7 @@ fn check_letter(ctx: &Ctx<'_>, plan: &Plan, letter: &Invitation) -> Result<()> {
     let rights = space::expected_rights(&expected.policy, me);
     expected.policy.rights.insert(me, rights);
     if received != expected.policy
-        || received.creator != letter.inviter
+        || plan.organizer != letter.inviter
         || letter.group != expected.group
         || roles.len() != expected.roles.len()
         || limits.len() != expected.authority.len()
@@ -254,8 +257,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let plan = prepared(ctx, destination)?.ok_or(Outcome::NotFound)?;
             let me = ctx.principal()?;
-            let source = space::load(ctx.tx, plan.statement.space)?;
-            if me != source.policy.creator || !source.policy.exercises(me, "invite", ctx.now) {
+            if me != plan.organizer || agreed_device(ctx, destination, me)? != ctx.inner.device {
                 return Err(Outcome::PolicyDenied.into());
             }
             crate::identity_journal::require_high_risk(ctx)?;
@@ -264,10 +266,12 @@ impl Endpoint {
                 Some(saved) => saved,
                 None => opening(ctx, &plan)?,
             };
-            if !saved.planned.policy.exercises(me, "invite", ctx.now) {
-                return Err(Outcome::PolicyDenied.into());
-            }
+            let active = live(ctx.tx, destination)?.is_some();
             for &p in &plan.members {
+                if active && !agreed_add(ctx.tx, destination, ctx.inner.device, p, None)? {
+                    saved.letters.remove(&p);
+                    continue;
+                }
                 if p == me
                     || saved
                         .letters
@@ -296,6 +300,9 @@ impl Endpoint {
     pub async fn consent_fresh(&self, invitation: Signed<Invitation>) -> Result<JoinOffer> {
         self.run_changed(move |ctx| {
             let letter = &invitation.statement;
+            if live(ctx.tx, letter.space)?.is_some() {
+                return Err(Outcome::NotAdmitted.into());
+            }
             let destination = letter.space;
             let plan = prepared(ctx, destination)?.ok_or(Outcome::NotAdmitted)?;
             check_letter(ctx, &plan, letter)?;
@@ -307,6 +314,7 @@ impl Endpoint {
             {
                 return Err(Outcome::CasConflict.into());
             }
+            pin_limits(ctx, destination, &letter.policy)?;
             ctx.tx.put(ANSWERED, destination.as_bytes(), letter)?;
             space::verify_invitation(ctx, &invitation)?;
             crate::withdrawal::require_mandatory(ctx.tx)?;
@@ -388,10 +396,18 @@ use rtk_broker::succession::fresh::Receipt;
 /// The previous source and destination are changed together in a single
 /// endpoint transaction, including the routing decision. A saved receipt
 /// is the retry result even if roles have expired in the meantime.
-fn activate(ctx: &mut Ctx<'_>, receipt: Signed<Receipt>) -> Result<SpaceId> {
+fn activate(
+    ctx: &mut Ctx<'_>,
+    receipt: Signed<Receipt>,
+    welcome: Option<crate::Welcome>,
+) -> Result<SpaceId> {
+    let received = welcome
+        .as_ref()
+        .map(|w| rtk_proto::tagged_digest("ratatoskr.succession.welcome/1", w))
+        .transpose()?;
     let dest = receipt.statement.destination;
     if let Some(active) = live(ctx.tx, dest)? {
-        if active.receipt != receipt {
+        if active.receipt != receipt || active.welcome != received {
             return Err(Outcome::CasConflict.into());
         }
         return Ok(dest);
@@ -418,17 +434,54 @@ fn activate(ctx: &mut Ctx<'_>, receipt: Signed<Receipt>) -> Result<SpaceId> {
     {
         return Err(Outcome::Fenced.into());
     }
-    if ctx.principal()? != plan.organizer || device != ctx.inner.device {
+    let group = if let Some(w) = &welcome {
+        let letter = &w.invitation.statement;
+        if letter.space != dest
+            || !invited(ctx, letter)?
+            || letter.invitee != ctx.principal()?
+            || letter.inviter_device != device
+            || letter.inviter != plan.organizer
+            || agreed_device(ctx, dest, letter.invitee)? != ctx.inner.device
+            || binding(&letter.policy, &letter.group, letter.main_thread)? != opening.binding
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        None
+    } else {
+        if ctx.principal()? != plan.organizer || device != ctx.inner.device {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        let saved: Opening = ctx
+            .tx
+            .get(PLANNED, dest.as_bytes())?
+            .ok_or(Outcome::NotFound)?;
+        let group = saved.planned;
+        if binding(&group.policy, &group.group, group.main_thread)? != opening.binding {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        Some(group)
+    };
+    let mut pending = rtk_broker::succession::Devices::new();
+    for cert in space::shown_roster(ctx, source)? {
+        if cert.device != device
+            && saved.agreements.iter().any(|a| {
+                a.statement.principal == cert.principal && a.statement.device == cert.device
+            })
+        {
+            pending.insert(cert.device, (cert.principal, cert.device_key));
+        }
+    }
+    if pending.len() + 1 != plan.members.len() {
         return Err(Outcome::NotAdmitted.into());
     }
-    let saved: Opening = ctx
-        .tx
-        .get(PLANNED, dest.as_bytes())?
-        .ok_or(Outcome::NotFound)?;
-    let group = saved.planned;
-    if binding(&group.policy, &group.group, group.main_thread)? != opening.binding {
-        return Err(Outcome::HeaderMismatch.into());
-    }
+    ctx.tx.put(
+        PENDING,
+        dest.as_bytes(),
+        &Admissions {
+            organizer: device,
+            pending,
+        },
+    )?;
     let policy = ctx
         .tx
         .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, source.as_bytes())?
@@ -436,20 +489,48 @@ fn activate(ctx: &mut Ctx<'_>, receipt: Signed<Receipt>) -> Result<SpaceId> {
     let header = plan.initial_header(&policy).map_err(super::refused)?;
     let mut old = space::load(ctx.tx, source)?;
     let held = crate::andon::held(ctx.tx, source)?;
-    let sealed = group.policy.generation;
-    ctx.tx
-        .put(ACTIVE, dest.as_bytes(), &Active { plan, key, receipt })?;
+
+    ctx.tx.put(
+        ACTIVE,
+        dest.as_bytes(),
+        &Active {
+            plan,
+            key,
+            receipt,
+            welcome: received,
+        },
+    )?;
     ctx.tx.put(RETIRED, source.as_bytes(), &dest)?;
     old.state = crate::SpaceState::Closed;
     space::store(ctx.tx, &old)?;
     rtk_env::failpoint!("succession.endpoint_closed").map_err(|_| Outcome::Fenced)?;
-    space::materialize(ctx, group)?;
-    crate::andon::replace(ctx.tx, dest, &held)?;
-    space::begin_broker_generation(ctx.tx, dest, header.generation, sealed)?;
     ctx.tx
         .put(crate::join::BROKER_POLICY, dest.as_bytes(), &header)?;
-    ctx.tx
-        .put(crate::native_broker::PUBLISHED_SPACE, dest.as_bytes(), &())?;
+    match (group, welcome) {
+        (Some(group), None) => {
+            let sealed = group.policy.generation;
+            space::materialize(ctx, group)?;
+            crate::andon::replace(ctx.tx, dest, &held)?;
+            space::begin_broker_generation(ctx.tx, dest, header.generation, sealed)?;
+            ctx.tx
+                .put(crate::native_broker::PUBLISHED_SPACE, dest.as_bytes(), &())?;
+        }
+        (None, Some(w)) => {
+            space::accept_welcome(ctx, w)?;
+            let members = space::shown_roster(ctx, dest)?;
+            consume(ctx.tx, dest, members.iter().map(|m| m.device))?;
+            // A Welcome cannot drop a stop that was agreed at the cut.
+            let now = crate::andon::held(ctx.tx, dest)?;
+            if held.iter().any(|(scope, stop)| {
+                let current = now.get(scope).copied().unwrap_or_default();
+                (stop.pause_dispatch && !current.pause_dispatch)
+                    || (stop.stop_execution && !current.stop_execution)
+            }) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+        }
+        _ => return Err(Outcome::Malformed.into()),
+    }
     rtk_env::failpoint!("succession.endpoint_opened").map_err(|_| Outcome::Fenced)?;
     ctx.next_generation()?;
     Ok(dest)
@@ -457,9 +538,176 @@ fn activate(ctx: &mut Ctx<'_>, receipt: Signed<Receipt>) -> Result<SpaceId> {
 
 impl Endpoint {
     pub async fn activate_fresh(&self, receipt: Signed<Receipt>) -> Result<SpaceId> {
-        let dest = self.run_changed(move |ctx| activate(ctx, receipt)).await?;
+        let dest = self
+            .run_changed(move |ctx| activate(ctx, receipt, None))
+            .await?;
         self.inner.route_change.send_replace(());
         rtk_env::failpoint!("succession.endpoint_saved").map_err(|_| Outcome::Fenced)?;
+        Ok(dest)
+    }
+}
+
+const PENDING: &str = "succession-admissions";
+const LIMITS: &str = "succession-authority";
+
+/// Pin only the exact initial revisions derived from the checked archive.
+/// Subsequent revisions still require the logical creator's signature.
+fn pin_limits(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -> Result<()> {
+    for (person, revision) in &policy.authority {
+        let key = [space.as_bytes().as_slice(), person.as_bytes()].concat();
+        ctx.tx.put(LIMITS, &key, revision)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn agreed_snapshot(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    revision: &Signed<AuthoritySnapshot>,
+) -> Result<bool> {
+    let key = [
+        space.as_bytes().as_slice(),
+        revision.statement.principal.as_bytes(),
+    ]
+    .concat();
+    Ok(ctx
+        .tx
+        .get::<Signed<AuthoritySnapshot>>(LIMITS, &key)?
+        .as_ref()
+        == Some(revision))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Admissions {
+    organizer: DeviceId,
+    pending: rtk_broker::succession::Devices,
+}
+
+/// A quorum permission is for a particular Add. It is never returned by
+/// the space rights API, used for ordinary invitations or transferable.
+pub(crate) fn agreed_add(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    issuer: DeviceId,
+    person: PrincipalId,
+    cert: Option<&rtk_proto::DeviceCertificate>,
+) -> Result<bool> {
+    let Some(list) = tx.get::<Admissions>(PENDING, space.as_bytes())? else {
+        return Ok(false);
+    };
+    Ok(list.organizer == issuer
+        && match cert {
+            Some(c) => {
+                c.principal == person
+                    && list.pending.get(&c.device) == Some(&(person, c.device_key))
+            }
+            None => list.pending.values().any(|(p, _)| *p == person),
+        })
+}
+
+/// Never recreate a consumed permission on removal.
+pub(crate) fn consume(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    devices: impl Iterator<Item = DeviceId>,
+) -> Result<()> {
+    if let Some(mut list) = tx.get::<Admissions>(PENDING, space.as_bytes())? {
+        for device in devices {
+            list.pending.remove(&device);
+        }
+        tx.put(PENDING, space.as_bytes(), &list)?;
+    }
+    Ok(())
+}
+
+/// The old broker cannot vouch for this Welcome. Its replacement and the
+/// organizer both signed the commitment checked on entry.
+pub(crate) fn handover(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<bool> {
+    let Some(active) = live(ctx.tx, invitation.space)? else {
+        return Ok(false);
+    };
+    let opened = &active.receipt.statement.opening.statement;
+    if invitation.inviter != active.plan.organizer
+        || invitation.inviter_device != opened.device
+        || !active.plan.members.contains(&invitation.invitee)
+        || invitation.sequencer != Some(active.plan.statement.new_broker)
+        || binding(
+            &invitation.policy,
+            &invitation.group,
+            invitation.main_thread,
+        )? != opened.binding
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(true)
+}
+
+impl Endpoint {
+    /// A lost reply returns the exact Welcome saved by the ordinary native
+    /// Add. Never consume the one-time permission for a second commit.
+    pub async fn admit_fresh(
+        &self,
+        client: &crate::BrokerClient,
+        offer: JoinOffer,
+    ) -> Result<crate::Welcome> {
+        let dest = offer.invitation.statement.space;
+        if client.successor_space != Some(dest) {
+            return Err(Outcome::Fenced.into());
+        }
+        let check = offer.clone();
+        self.run(move |ctx| {
+            let letter = &check.invitation.statement;
+            if !handover(ctx, letter)?
+                || letter.inviter_device != ctx.inner.device
+                || letter.invitee != check.certificate.statement.principal
+                || agreed_device(ctx, dest, letter.invitee)? != check.certificate.statement.device
+            {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            check.invitation.verify(&ctx.inner.keys().verifying_key())?;
+            Ok(())
+        })
+        .await?;
+        let mut pending = self.native_admission(&offer.invitation).await?;
+        if let Some(prior) = pending {
+            if let Ok(w) = self.welcome(prior).await {
+                return Ok(w);
+            }
+            if matches!(
+                self.outbox_status(prior.commit).await?,
+                crate::OutboxStatus::Failed(_)
+            ) {
+                pending = None;
+            }
+        }
+        let admission = match pending {
+            Some(p) => p,
+            None => {
+                client.refresh_authority().await?;
+                let p = self.admit_native(offer).await?;
+                rtk_env::failpoint!("succession.admission_saved")?;
+                p
+            }
+        };
+        client.flush();
+        self.commit_native_change(client, admission.commit).await?;
+        rtk_env::failpoint!("succession.admission_applied")?;
+        self.welcome(admission).await
+    }
+
+    /// Deliver a Welcome and the operator receipt to the device that gave
+    /// consent. The original log closes only if both verify and the MLS join
+    /// succeeds in this transaction.
+    pub async fn enter_fresh(
+        &self,
+        receipt: Signed<Receipt>,
+        welcome: crate::Welcome,
+    ) -> Result<SpaceId> {
+        let dest = self
+            .run_changed(move |ctx| activate(ctx, receipt, Some(welcome)))
+            .await?;
+        self.inner.route_change.send_replace(());
+        rtk_env::failpoint!("succession.endpoint_saved")?;
         Ok(dest)
     }
 }

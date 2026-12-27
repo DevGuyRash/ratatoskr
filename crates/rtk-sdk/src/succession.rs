@@ -4,7 +4,9 @@
 
 mod fresh;
 pub use fresh::FreshArchive;
-pub(crate) use fresh::{ARCHIVE, invited, read_prefix};
+pub(crate) use fresh::{
+    ARCHIVE, agreed_add, agreed_snapshot, consume, handover, invited, read_prefix,
+};
 
 use rtk_broker::succession::{
     Appointment, Devices, HistoryGap, Installed, Proposal, require_intact_tip,

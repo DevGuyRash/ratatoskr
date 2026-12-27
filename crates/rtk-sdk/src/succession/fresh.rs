@@ -2,7 +2,7 @@
 //! Reports can travel in any order. Only a separated confirmation makes a
 //! vote. Neither a report nor a vote is consent to join the new group.
 mod admission;
-pub(crate) use admission::invited;
+pub(crate) use admission::{agreed_add, agreed_snapshot, consume, handover, invited};
 mod rules;
 use super::{INSPECTION_LIFETIME, VOTE, ballot_ready, membership, refused};
 use crate::endpoint::Ctx;
@@ -434,6 +434,7 @@ pub(super) struct Active {
     pub plan: Plan,
     pub key: rtk_crypto::VerifyingKey,
     pub receipt: Signed<rtk_broker::succession::fresh::Receipt>,
+    pub welcome: Option<[u8; 32]>,
 }
 
 pub(super) fn live(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Active>> {
@@ -442,6 +443,12 @@ pub(super) fn live(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Active>> {
 
 fn prepared(ctx: &mut Ctx<'_>, destination: SpaceId) -> Result<Option<Plan>> {
     if let Some(active) = live(ctx.tx, destination)? {
+        if !space::load(ctx.tx, active.plan.statement.space)?
+            .policy
+            .holds_at(ctx.principal()?, "read", ctx.now)
+        {
+            return Err(Outcome::NotVisible.into());
+        }
         return Ok(Some(active.plan));
     }
     let Some(saved) = ctx.tx.get::<Archive>(ARCHIVE, destination.as_bytes())? else {

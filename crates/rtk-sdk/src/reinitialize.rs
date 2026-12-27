@@ -169,6 +169,7 @@ fn found(ctx: &mut Ctx<'_>, source: SpaceId) -> Result<Found> {
 pub(crate) fn check_handover(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<()> {
     if let Some(plan) = &invitation.policy.recovery
         && plan.participants.contains(&invitation.invitee)
+        && !crate::succession::handover(ctx, invitation)?
     {
         crate::contradiction::require_consistent_broker(ctx, plan.source)?;
     }

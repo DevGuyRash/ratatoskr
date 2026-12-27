@@ -3313,7 +3313,16 @@ pub(crate) fn invite_planned_on(
         revoked_grants: Vec::new(),
         sequencer: Some(sequencer),
         // The space is published with this policy, and its sequencer counts on from there itself.
-        broker_generation: Some(planned.policy.generation),
+        broker_generation: Some(
+            if ctx
+                .tx
+                .exists(crate::succession::ARCHIVE, planned.space.as_bytes())?
+            {
+                Generation(1)
+            } else {
+                planned.policy.generation
+            },
+        ),
         join_intent: None,
         link: None,
     };
@@ -3421,6 +3430,7 @@ fn verify_invitation_signature(
             // A link's invitation shows no rights. The redeemer checked above that it answers its own
             // redemption, and every member checks that the link's creator may admit it.
             Err(_) if statement.link.is_some() => AdmissionRight::Invite,
+            Err(_) if crate::succession::invited(ctx, statement)? => AdmissionRight::Invite,
             Err(_)
                 if statement.invitee == ctx.principal()?
                     && authentic.holds_at(statement.invitee, "invite", at)
@@ -4347,6 +4357,18 @@ pub(crate) fn check_admission(
         record.policy.generation,
     )?
     .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    let mut policy = policy.clone();
+    if authorization.statement.right == AdmissionRight::Invite
+        && crate::succession::agreed_add(
+            tx,
+            record.space,
+            committer.device,
+            candidate.principal,
+            Some(candidate),
+        )?
+    {
+        policy.invite_holders.insert(committer.principal);
+    }
     let holders = match authorization.statement.right {
         AdmissionRight::Invite => Some(&policy.invite_holders),
         AdmissionRight::Admit => Some(&policy.admit_holders),
@@ -4435,7 +4457,6 @@ pub(crate) fn check_admission(
         &record.policy,
         at,
     )?;
-    let mut policy = policy.clone();
     if let Some(intent) = tx.get::<Signed<crate::JoinIntent>>(
         "approved-join-intent",
         &rtk_codec::to_vec(&(record.space, key_package_ref))?,
@@ -4626,14 +4647,26 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     let requested = offer.invitation.statement.join_intent.as_ref();
     let candidate = &offer.certificate.statement;
     crate::partner::require_two_orgs(ctx, space, candidate.principal)?;
+    let agreed = !readmission
+        && requested.is_none()
+        && offer.invitation.statement.link.is_none()
+        && crate::succession::agreed_add(
+            ctx.tx,
+            space,
+            me.device,
+            candidate.principal,
+            Some(candidate),
+        )?;
     let admission_right = if readmission {
         readmission_right(ctx, &record, candidate.principal)?
+    } else if agreed {
+        AdmissionRight::Invite
     } else {
         record
             .policy
             .invitation_right(me.principal, requested.is_some(), ctx.now)?
     };
-    if let Some(right) = right_name(admission_right) {
+    if !agreed && let Some(right) = right_name(admission_right) {
         outbox::require_lasting(ctx, &record, right)?;
     }
     let mut compared = None;
@@ -5907,6 +5940,14 @@ pub(crate) fn check_admission_data(
     } else if !held
         .policy
         .holds_at(claim.committer_principal, "space:admin", at)
+        && !(claim.right == AdmissionRight::Invite
+            && crate::succession::agreed_add(
+                ctx.tx,
+                space,
+                sender,
+                claim.candidate_principal,
+                Some(certificate),
+            )?)
     {
         held.policy
             .invitation_right(claim.committer_principal, false, at)?;

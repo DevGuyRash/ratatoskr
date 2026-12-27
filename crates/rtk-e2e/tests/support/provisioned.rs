@@ -230,6 +230,11 @@ pub async fn moderated_team(
     .await
 }
 
+/// Two people introduced by the broker's log through the ordinary DM workflow.
+pub async fn direct_pair(env: &Env) -> (Vec<Daemon>, Process, String) {
+    deployment(env, &["", ""], false, Some(0), &(EnrollAs::Person, true)).await
+}
+
 /// As [`team`], but no daemon was told who the others are.
 pub async fn strangers(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
     deployment(env, configs, false, None, &(EnrollAs::Agent, true)).await

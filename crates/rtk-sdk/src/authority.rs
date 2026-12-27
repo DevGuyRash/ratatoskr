@@ -143,7 +143,9 @@ pub(crate) fn verify(
     creator: PrincipalId,
     signed: &Signed<AuthoritySnapshot>,
 ) -> Result<()> {
-    if !crate::governance::signed_by(ctx, creator, |key| Ok(signed.verify(key).map(|_| ())?))? {
+    if !crate::governance::signed_by(ctx, creator, |key| Ok(signed.verify(key).map(|_| ())?))?
+        && !crate::succession::agreed_snapshot(ctx, space, signed)?
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     check(ctx, space, &signed.statement)

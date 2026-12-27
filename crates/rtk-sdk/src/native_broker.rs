@@ -149,10 +149,25 @@ pub(crate) fn apply_notice(
         && annotation.seq == rtk_types::Seq(1)
     {
         let record = crate::space::load(ctx.tx, annotation.space)?;
-        if record.cursor != rtk_types::Seq(0)
-            || record.policy.generation != rtk_types::Generation(1)
-            || **policy != crate::local_broker::initial_policy(ctx, &record)?
+        // For a fresh group the signed receipt installed the projection
+        // of the old header. A new creator template could grant more.
+        let expected = if ctx
+            .tx
+            .exists(crate::succession::ARCHIVE, annotation.space.as_bytes())?
         {
+            ctx.tx
+                .get::<rtk_broker::SpacePolicy>(
+                    crate::join::BROKER_POLICY,
+                    annotation.space.as_bytes(),
+                )?
+                .ok_or(Outcome::PolicyInputStale)?
+        } else {
+            if record.policy.generation != rtk_types::Generation(1) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            crate::local_broker::initial_policy(ctx, &record)?
+        };
+        if record.cursor != rtk_types::Seq(0) || **policy != expected {
             return Err(Outcome::PolicyDenied.into());
         }
         if annotation.epoch != crate::space::info(ctx, annotation.space)?.epoch {

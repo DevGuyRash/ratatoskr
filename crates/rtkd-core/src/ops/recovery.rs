@@ -413,8 +413,8 @@ async fn recover(
         SpaceRecoverRequest::Invitations { space } => {
             runtime.require_succession_route()?;
             let invitations=endpoint.fresh_invitations(space).await.map_err(|e|match e.outcome() {
-                Outcome::PolicyDenied|Outcome::NotAdmitted=>Error::refused(e.outcome(),"Ask the original creator on the device that agreed to this roster. It must still hold the right to invite. Nobody else can reissue the original authority in this version."),
-                Outcome::NotFound=>Error::refused(e.outcome(),"Collect every named person's agreement and run assemble on the creator's device first."),
+                Outcome::PolicyDenied|Outcome::NotAdmitted=>Error::refused(e.outcome(),"Ask the organizer named in the appointment. Only that member’s agreeing device can issue these invitations."),
+                Outcome::NotFound=>Error::refused(e.outcome(),"Collect every named person's agreement and run assemble on the organizer's device first."),
                 _=>fresh_error(e),
             })?;
             crate::api::completed(
@@ -423,6 +423,47 @@ async fn recover(
                     space,
                     proposal: None,
                     handovers: handovers(invitations)?,
+                },
+            )
+        }
+        SpaceRecoverRequest::Admit { offer } => {
+            runtime.require_succession_route()?;
+            let offer: rtk_sdk::JoinOffer =
+                parse(&offer, "Give the member's answer from consent.")?;
+            let space = offer.invitation.statement.space;
+            let person = offer.certificate.statement.principal;
+            let client = runtime.sequencer_for(space).await?;
+            let welcome=endpoint.admit_fresh(&client,offer).await.map_err(|e| match e.outcome(){
+                Outcome::PolicyInputStale => Error::refused(e.outcome(),"Ask the operator for current authority feeds and verified member records. Wait for the replacement to connect, then repeat admit."),
+                Outcome::NotAdmitted|Outcome::PolicyDenied=>Error::refused(e.outcome(),"Use a current consent from the exact device on the agreed list. A removed person cannot reuse this appointment."),
+                _=>domain(e)
+            })?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: handovers(vec![(person, welcome)])?,
+                },
+            )
+        }
+        SpaceRecoverRequest::Enter { receipt, welcome } => {
+            runtime.require_succession_route()?;
+            let receipt = parse(&receipt, "Give the appointed server's receipt from --open.")?;
+            let welcome = parse(
+                &welcome,
+                "Give the Welcome for your device returned by admit.",
+            )?;
+            let space = endpoint
+                .enter_fresh(receipt, welcome)
+                .await
+                .map_err(fresh_error)?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: Vec::new(),
                 },
             )
         }
@@ -470,7 +511,7 @@ async fn recover(
             let space = letter.statement.space;
             let who = letter.statement.inviter;
             let offer=endpoint.consent_fresh(letter).await.map_err(|e|match e.outcome(){
-                Outcome::NotAdmitted=>Error::refused(e.outcome(),"Assemble this appointment on the device that agreed. Ask the creator for a current invitation addressed to you."),
+                Outcome::NotAdmitted=>Error::refused(e.outcome(),"Assemble this appointment on the device that agreed. Ask the organizer for a current invitation addressed to you."),
                 Outcome::DeclinedByRecipientPolicy=>Error::refused(e.outcome(),"Your current consent rules decline this invitation. No join consent was issued."),
                 Outcome::CeremonyRequired=>Error::refused(e.outcome(),"Your approval has expired. Ask the appointed server for a fresh inspection of this same plan. Repeat agree with the renewed certificate on this device, then repeat consent. The other members need not agree again."),
                 _=>fresh_error(e)

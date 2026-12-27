@@ -4524,7 +4524,24 @@ where
         if !commit.adds.is_empty() {
             // A holder of `admit` alone admits whom it approved: a requester whose offer waits
             // for its Welcome (§12.2, §13.9). Anybody else takes `invite`.
+            let agreed = shared.appointed == Some(self.space)
+                && crate::succession::switch::admit(&mut txn, caller.device, &commit).await?;
+            if agreed {
+                for added in &commit.adds {
+                    if shared
+                        .journal_revoked(
+                            Some(&mut txn),
+                            added.statement.principal,
+                            added.statement.device,
+                        )
+                        .await?
+                    {
+                        return Err(BrokerError::refused(Outcome::NotAdmitted));
+                    }
+                }
+            }
             if invited
+                && !agreed
                 && !(holds(&role_rights, rights::ADMIT)
                     && self.approved(&mut txn, &caller, &commit.adds).await?)
             {
