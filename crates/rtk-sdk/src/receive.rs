@@ -2619,7 +2619,6 @@ fn foreign_delivery(
                 ctx,
                 space_id,
                 &summary,
-                header.statement.policy_generation,
                 seq,
                 annotation.statement.delivered_at,
             )?;

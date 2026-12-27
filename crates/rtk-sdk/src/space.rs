@@ -282,19 +282,6 @@ pub struct SpacePolicy {
     pub auto_admit: Option<crate::AutoAdmitRule>,
     /// Who was declared to receive reports (§9.4), once anybody or nobody was.
     pub reporting: Option<crate::ReportingPolicy>,
-    /// The ceiling before the last change that raised it (§8.3), once one did.
-    pub former_ceiling: Option<FormerCeiling>,
-}
-
-/// A ceiling that a sequenced change of the policy raised. A control sent just before that still has it
-/// in its header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FormerCeiling {
-    /// The sequencer's policy generation when the change was sequenced. Whoever names a later one in a
-    /// header has read the change.
-    pub until: Generation,
-    /// The ceiling until then.
-    pub ceiling: DurationMs,
 }
 
 /// Who may write a restricted register (§6.13): the holders of the named roles and the named
@@ -380,8 +367,6 @@ struct SpacePolicyFieldsV2 {
     auto_admit: Option<crate::AutoAdmitRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reporting: Option<crate::ReportingPolicy>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    former_ceiling: Option<FormerCeiling>,
 }
 #[derive(Serialize)]
 struct SpacePolicyRef<'a>(#[serde(with = "SpacePolicyFieldsV2")] &'a SpacePolicy);
@@ -454,7 +439,7 @@ impl<'de> Deserialize<'de> for SpacePolicy {
 
 impl SpacePolicy {
     /// Drop everything that changes only by its own sequenced controls and commits: who is a
-    /// member, authority, roles, grants, revocations, issuer keys, the moderator and the former ceiling.
+    /// member, authority, roles, grants, revocations, issuer keys and the moderator.
     pub(crate) fn clear_governance(&mut self) {
         self.rights.clear();
         self.authority.clear();
@@ -467,15 +452,6 @@ impl SpacePolicy {
         self.issuers.clear();
         self.join_links.clear();
         self.reporting = None;
-        self.former_ceiling = None;
-    }
-
-    /// The least ceiling that whoever signed a header naming `generation` can have taken for the
-    /// space's. None where that had none.
-    pub(crate) fn least_ceiling(&self, generation: Generation) -> Option<DurationMs> {
-        let former = self.former_ceiling.filter(|of| generation <= of.until);
-        let former = former.map(|of| of.ceiling);
-        self.retention_ceiling.into_iter().chain(former).min()
     }
 
     /// An agents-only space (`swarm`) admits no human principal (§6.15).
@@ -2650,7 +2626,6 @@ fn initial_policy(
         issuers: BTreeMap::new(),
         join_links: Default::default(),
         reporting: None,
-        former_ceiling: None,
     };
     crate::transparent::require(&policy, &mut group)?;
     for principal in principals {
@@ -5450,12 +5425,7 @@ pub(crate) fn commit_accepted(
         CommitPurpose::Rotate(_) => crate::device_rotation::rotated(ctx.tx, space)?,
     }
     let actual_group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.policy))?;
-    crate::space_management::commit_applied(
-        ctx,
-        &mut record,
-        me.device,
-        (&actual_group, header.statement.policy_generation),
-    )?;
+    crate::space_management::commit_applied(ctx, &mut record, me.device, &actual_group)?;
     store(ctx.tx, &record)?;
     if record.state != SpaceState::Removed {
         let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
@@ -5650,7 +5620,6 @@ pub(crate) fn record_commit(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     summary: &CommitSummary,
-    generation: Generation,
     seq: Seq,
     admitted_at: Timestamp,
 ) -> Result<()> {
@@ -5724,7 +5693,7 @@ pub(crate) fn record_commit(
         ctx,
         &mut record,
         summary.committer.device,
-        (&summary.policy, generation),
+        &summary.policy,
     )?;
     let adds: Vec<DeviceId> = summary.adds.iter().map(|a| a.certificate.device).collect();
     store(ctx.tx, &record)?;

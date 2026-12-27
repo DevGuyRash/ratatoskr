@@ -1161,8 +1161,8 @@ pub(crate) fn message_envelope(
     record: &SpaceRecord,
     header: &rtk_proto::PublicHeader,
 ) -> Result<rtk_retention::policy::Envelope> {
-    // A control has the ceiling of its thread in its header, unless all have to read it: then it lasts
-    // as long as the space lets ([`crate::state_control::lasts`]).
+    // A control has the ceiling of its thread in its header, unless all have to read it: then it names
+    // none and lasts as long as the space lets ([`crate::state_control::lasts`]).
     let mut envelope = match header.kind {
         rtk_types::Kind::Control => record.policy.envelope()?,
         _ => thread_envelope(tx, record, header.thread)?,
@@ -1275,7 +1275,7 @@ pub(crate) fn apply(
     space: SpaceId,
     author: &Author,
     body: &[u8],
-    header: &rtk_proto::PublicHeader,
+    claim: Option<rtk_proto::StateChange>,
 ) -> Result<()> {
     let change: Change = rtk_codec::from_slice(body)?;
     let mut record = space::load(ctx.tx, space)?;
@@ -1286,11 +1286,10 @@ pub(crate) fn apply(
     let device = change.statement.statement.creator_device;
     author.made(&change.statement, sender, device)?;
     check_change(ctx, space, &change)?;
-    if raised_floor(&record.policy, &change.policy)? != header.claimed_state_change {
+    if raised_floor(&record.policy, &change.policy)? != claim {
         return Err(Outcome::HeaderMismatch.into());
     }
-    let generation = header.policy_generation;
-    let next = keep_governance(&record.policy, change.policy.clone(), generation);
+    let next = keep_governance(&record.policy, change.policy.clone());
     require_author(&record, &next, &change.group, sender, ctx.now)?;
     if change.group == record.group {
         crate::transparent::policy_changed(ctx, space, (&record.policy, &next), device)?;
@@ -1394,12 +1393,9 @@ pub(crate) fn replace_pending(
 /// A policy change replaces the policy bundle, never what changes only by its own sequenced,
 /// signed controls (§12.2): who is a member, the authority snapshots, named roles, grants,
 /// revocations, replacement authority, issuer keys and the moderator. Its author's copy of those says nothing.
-/// Nor does it say what the ceiling was before: that follows from the change, which was sequenced under
-/// the sequencer's `generation`.
 fn keep_governance(
     current: &space::SpacePolicy,
     mut next: space::SpacePolicy,
-    generation: Generation,
 ) -> space::SpacePolicy {
     next.rights = current
         .rights
@@ -1415,17 +1411,6 @@ fn keep_governance(
     next.departed = current.departed.clone();
     next.issuers = current.issuers.clone();
     next.reporting = current.reporting.clone();
-    next.former_ceiling = current.former_ceiling;
-    if let Some(ceiling) = current.retention_ceiling
-        && next.retention_ceiling.is_none_or(|raised| raised > ceiling)
-    {
-        // Several changes can follow each other under one generation of the sequencer's.
-        let before = current.former_ceiling.filter(|of| of.until >= generation);
-        next.former_ceiling = Some(space::FormerCeiling {
-            until: generation,
-            ceiling: before.map_or(ceiling, |of| of.ceiling.min(ceiling)),
-        });
-    }
     next
 }
 pub(crate) fn check_commit(
@@ -1461,7 +1446,7 @@ pub(crate) fn commit_applied(
     ctx: &Ctx<'_>,
     record: &mut SpaceRecord,
     device: DeviceId,
-    (group, generation): (&GroupPolicy, Generation),
+    group: &GroupPolicy,
 ) -> Result<()> {
     let key = pending_key(record.space, device);
     if let Some(change) = ctx.tx.get::<Change>(PENDING, &key)?
@@ -1470,7 +1455,7 @@ pub(crate) fn commit_applied(
         if change.base != record.policy.generation {
             return Err(Outcome::PolicyInputStale.into());
         }
-        let next = keep_governance(&record.policy, change.policy, generation);
+        let next = keep_governance(&record.policy, change.policy);
         crate::transparent::policy_changed(ctx, record.space, (&record.policy, &next), device)?;
         record.policy = next;
         record.group = change.group;

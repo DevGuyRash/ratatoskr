@@ -876,7 +876,8 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             .filter(|held| held.reference() == *reference && held.has_content())
             .ok_or(Outcome::NotVisible)?;
         let per_principal = held.header.statement.burn_class.is_per_principal();
-        if per_principal || held.header.statement.kind == Kind::Secret {
+        // A control may name no ceiling although the space's ends it ([`crate::state_control`]).
+        if per_principal || matches!(held.header.statement.kind, Kind::Secret | Kind::Control) {
             return Err(Outcome::PolicyDenied.into());
         }
         crate::dispatch::retention_gate(ctx, *reference)?.map_err(SdkError::from)?;

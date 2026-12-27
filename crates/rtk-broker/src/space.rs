@@ -64,7 +64,7 @@ use crate::wire::{
 };
 #[path = "retention.rs"]
 mod retention;
-pub(crate) use retention::start as start_retention;
+pub(crate) use retention::{retention_envelope, start as start_retention};
 
 /// What a space actor is asked to do.
 pub(crate) enum Command {
@@ -2498,8 +2498,7 @@ where
         let before_send = state;
         let accepted_at = state.stamp(now);
         if let Some(deadline) = header.retention_class.attachment_deadline() {
-            let envelope =
-                retention::retention_envelope(&header, self.retention_policy, state.pending_floor)?;
+            let envelope = retention_envelope(&header, self.retention_policy, state.pending_floor)?;
             rtk_retention::policy::check_attachment_floor(
                 envelope.retention.with_attachment_deadline(Some(deadline)),
                 accepted_at,
@@ -5493,11 +5492,8 @@ where
                     .await?
                     .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
                     .transpose()?;
-                let envelope = retention::retention_envelope(
-                    &header.statement,
-                    current,
-                    self.state.pending_floor,
-                )?;
+                let envelope =
+                    retention_envelope(&header.statement, current, self.state.pending_floor)?;
                 if now
                     < envelope
                         .floor_at(record.accepted_at())

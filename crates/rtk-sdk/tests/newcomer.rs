@@ -1327,7 +1327,6 @@ async fn a_control_only_some_members_can_judge_applies_nowhere() {
             rtk_types::RetentionClass::default(),
             burning_after(DurationMs::from_hours(1)),
         ),
-        None,
     );
     let b = t.b.as_ref().unwrap();
     let refused = b.wait_accepted(sent.await.unwrap(), WAIT).await;
@@ -6786,10 +6785,7 @@ async fn a_control_that_goes_early_is_void_for_everybody() {
 
         let spare = t.alice_away(13_011 + round).await;
         let stop = domain(&t, &mallory, STOP, stop_body(true)).await;
-        let sent = mallory
-            .endpoint
-            .send_under(stop, (retention, burn), None)
-            .await;
+        let sent = mallory.endpoint.send_under(stop, (retention, burn)).await;
         let refused = m.wait_accepted(sent.unwrap(), WAIT).await.unwrap_err();
         assert_eq!(refused.outcome(), Outcome::HeaderMismatch);
         let gone = t.info_cursor(&mallory).await;
@@ -6820,70 +6816,81 @@ async fn a_control_that_goes_early_is_void_for_everybody() {
     t.close(vec![m]).await;
 }
 
-/// The space's own ceiling is no early end. A control is held to it as it was when its sender signed
-/// it: a stop under the lower one, signed just before Alice raised it, counts, and one below that does
-/// not. In a thread that keeps less than the space, a control lives as long as elsewhere.
+/// Alice lets the space keep everything for `hours` at most.
+async fn set_ceiling(t: &Team, hours: u64) -> Seq {
+    let base = t.alice.endpoint.space_info(t.space).await.unwrap();
+    let change = rtk_sdk::space_management::PolicyChange {
+        retention: Some(at_most(DurationMs::from_hours(hours))),
+        ..Default::default()
+    };
+    let set = t
+        .alice
+        .endpoint
+        .change_space_policy(t.space, base.policy_generation, change);
+    let (id, _) = set.await.unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap()
+}
+async fn stops_agents(t: &Team, member: &Member) -> bool {
+    let held = member.endpoint.andons(t.space).await.unwrap();
+    held.first().is_some_and(|(_, held)| held.stop_execution)
+}
+
+/// A control says nothing of when its content goes, be it as late as the space's ceiling or a year from
+/// now. Bob never read that Alice lowered the ceiling. Nevertheless a stop that names one is void for him
+/// as for the others, before he has the copy and after. A stop that names none counts for everybody,
+/// also from a thread that keeps less.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_control_lives_as_long_as_the_space_lets_it() {
-    let (_clock, t, mallory, m) = with_mallory(13_101, &["andon"]).await;
-    let all = [&t.alice, &t.bob, &mallory];
-    let ceiling = async |hours: u64| {
-        let base = t.alice.endpoint.space_info(t.space).await.unwrap();
-        let change = rtk_sdk::space_management::PolicyChange {
-            retention: Some(at_most(DurationMs::from_hours(hours))),
-            ..Default::default()
-        };
-        let set = t
-            .alice
-            .endpoint
-            .change_space_policy(t.space, base.policy_generation, change);
-        let (id, _) = set.await.unwrap();
-        t.a.wait_accepted(id, WAIT).await.unwrap();
-        t.caught_up(&all).await;
-    };
-    let stops = async |set: bool| {
-        t.caught_up(&all).await;
-        for member in all {
-            let held = member.endpoint.andons(t.space).await.unwrap();
-            assert_eq!(
-                held.first().is_some_and(|(_, held)| held.stop_execution),
-                set
-            );
-        }
-    };
-    let under = async |set: bool, kept: DurationMs, generation: Option<Generation>| {
-        let compose = domain(&t, &mallory, STOP, stop_body(set)).await;
-        let burn = rtk_proto::HeaderBurnClass::default();
+async fn a_control_that_names_any_ceiling_is_void_for_everybody() {
+    let (clock, mut t, mallory, m) = with_mallory(13_101, &["andon"]).await;
+    set_ceiling(&t, 4).await;
+    t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
+    t.away().await;
+    let lowered = set_ceiling(&t, 2).await;
+    t.caught_up(&[&mallory]).await;
+    for hours in [2, 4, 365 * 24] {
+        let kept = at_most(DurationMs::from_hours(hours));
+        let mut asked = domain(&t, &mallory, STOP, stop_body(true)).await;
+        asked.retention = Some(kept);
+        let refused = mallory.endpoint.send(asked).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied, "{hours} hours");
+        let stop = domain(&t, &mallory, STOP, stop_body(true)).await;
         let sent = mallory
             .endpoint
-            .send_under(compose, (at_most(kept), burn), generation);
-        let accepted = m.wait_accepted(sent.await.unwrap(), WAIT).await;
-        accepted.map(drop).map_err(|error| error.outcome())
-    };
-    ceiling(2).await;
-    let short = DurationMs::from_mins(119);
-    let void = Err(Outcome::HeaderMismatch);
-    assert_eq!(under(true, short, None).await, void);
-    let before = t.alice.endpoint.space_info(t.space).await.unwrap();
-    let before = Some(before.policy_generation);
-    ceiling(4).await;
-    assert_eq!(under(true, short, before).await, void);
-    let two = DurationMs::from_hours(2);
-    assert_eq!(under(true, two, None).await, void, "she read the change");
-    stops(false).await;
-    assert_eq!(under(true, two, before).await, Ok(()));
-    stops(true).await;
+            .send_under(stop, (kept, Default::default()));
+        let void = m.wait_accepted(sent.await.unwrap(), WAIT).await;
+        let void = void.unwrap_err().outcome();
+        assert_eq!(void, Outcome::HeaderMismatch, "{hours} hours");
+    }
+    t.caught_up(&[&t.alice]).await;
+    deliver_altered(&t, &t.bob, &[lowered], withhold).await;
+    assert!(t.held(&t.bob).await, "he lacks what Alice changed");
+    for member in [&t.alice, &t.bob, &mallory] {
+        assert!(!stops_agents(&t, member).await);
+    }
+    t.back().await;
+    let all = [&t.alice, &t.bob, &mallory];
+    t.works_it_out(&clock, &all, async || !t.held(&t.bob).await)
+        .await;
+    assert!(!stops_agents(&t, &t.bob).await, "the copy changes nothing");
 
     let brief =
         mallory
             .endpoint
             .create_retained_thread(t.space, "brief".into(), Some(at_most(MINUTE)));
     let brief = brief.await.unwrap();
-    let mut lift = domain(&t, &mallory, STOP, stop_body(false)).await;
-    lift.thread = brief;
-    let lift = mallory.endpoint.send(lift).await.unwrap();
-    m.wait_accepted(lift, WAIT).await.unwrap();
-    stops(false).await;
+    let mut stop = domain(&t, &mallory, STOP, stop_body(true)).await;
+    stop.thread = brief;
+    let stop = mallory.endpoint.send(stop).await.unwrap();
+    let stop = m.wait_accepted(stop, WAIT).await.unwrap();
+    t.caught_up(&all).await;
+    for member in all {
+        assert!(stops_agents(&t, member).await);
+    }
+    let log = t.broker.log(t.space).await;
+    let mut sent = log.iter();
+    let sent = sent.find(|item| item.annotation.statement.seq == stop);
+    let named = sent.unwrap().header.statement.retention_class;
+    assert_eq!(named.ceiling(), None);
     t.close(vec![m]).await;
 }
 
@@ -7160,7 +7167,7 @@ async fn what_a_commit_or_a_right_rests_on_does_not_go_early() {
         assert_eq!(refused.outcome(), Outcome::PolicyDenied);
         let brief = domain(&t, &t.alice, name, body).await;
         let under = (at_most(MINUTE), rtk_proto::HeaderBurnClass::default());
-        let sent = t.alice.endpoint.send_under(brief, under, None).await;
+        let sent = t.alice.endpoint.send_under(brief, under).await;
         let void = t.a.wait_accepted(sent.unwrap(), WAIT).await.unwrap_err();
         assert_eq!(void.outcome(), Outcome::HeaderMismatch, "{name}");
         let seq = t.info_cursor(&t.alice).await;
@@ -7177,41 +7184,92 @@ async fn what_a_commit_or_a_right_rests_on_does_not_go_early() {
 }
 
 /// Alice raised the space's ceiling, and the control in which she did never reached Bob. He knows that he
-/// lacks something. He stops everybody's agents, and names no ceiling, because the one he knows would
-/// make his stop void. It counts for everybody.
+/// lacks something. He stops everybody's agents, and that counts for everybody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_missed_that_the_ceiling_was_raised_can_still_stop_agents() {
     let mut t = team(13_801).await;
     let write = write("stopper", 0, &["andon"], &[t.bob.principal]);
     t.role(RoleMutation::Create, write, &[&t.alice, &t.bob])
         .await;
-    let ceiling = async |t: &Team, hours: u64| {
-        let base = t.alice.endpoint.space_info(t.space).await.unwrap();
-        let change = rtk_sdk::space_management::PolicyChange {
-            retention: Some(at_most(DurationMs::from_hours(hours))),
-            ..Default::default()
-        };
-        let set = t
-            .alice
-            .endpoint
-            .change_space_policy(t.space, base.policy_generation, change);
-        let (id, _) = set.await.unwrap();
-        t.a.wait_accepted(id, WAIT).await.unwrap()
-    };
-    ceiling(&t, 2).await;
+    set_ceiling(&t, 2).await;
     t.caught_up(&[&t.alice, &t.bob]).await;
     t.away().await;
-    let raised = ceiling(&t, 4).await;
+    let raised = set_ceiling(&t, 4).await;
     deliver_altered(&t, &t.bob, &[raised], withhold).await;
     assert!(t.held(&t.bob).await);
     t.back().await;
-    let stopped = stop(&t, &t.bob, t.b.as_ref().unwrap()).await;
-    let log = t.broker.log(t.space).await;
-    let mut sent = log.iter().map(|item| (item.annotation.statement.seq, item));
-    let (_, sent) = sent.find(|(seq, _)| *seq == stopped).unwrap();
-    assert_eq!(sent.header.statement.retention_class.ceiling(), None);
+    stop(&t, &t.bob, t.b.as_ref().unwrap()).await;
     t.caught_up(&[&t.alice]).await;
-    let stops = t.alice.endpoint.andons(t.space).await.unwrap();
-    assert!(stops[0].1.stop_execution);
+    assert!(stops_agents(&t, &t.alice).await);
     t.close(vec![]).await;
+}
+
+/// Alice's ceiling was four hours and is two, and she lets others copy what she writes. Bob never read
+/// that she lowered it.
+async fn bob_missed_that_the_ceiling_was_lowered(seed: u64) -> (Team, Seq) {
+    let mut t = team(seed).await;
+    decides_on_copies(&t, rtk_proto::DerivativeValue::Allow).await;
+    set_ceiling(&t, 4).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.away().await;
+    let lowered = set_ceiling(&t, 2).await;
+    (t, lowered)
+}
+async fn decides_on_copies(t: &Team, value: rtk_proto::DerivativeValue) {
+    let decided = t.alice.endpoint.publish_derivative_consent(t.space, value);
+    let decided = decided.await.unwrap();
+    t.a.wait_accepted(decided, WAIT).await.unwrap();
+}
+/// What `member` holds of Alice's decision on copies.
+async fn decision_of_alice(t: &Team, member: &Member) -> Option<rtk_proto::DerivativeValue> {
+    let author = t.alice.principal;
+    let held = member
+        .endpoint
+        .consent_projections(t.space, [author].into());
+    let held = held.await.unwrap();
+    let (now, day) = (member.endpoint.now(), DurationMs::from_days(1));
+    let held = held.fresh(author, t.space, now, day);
+    held.map(|held| held.value)
+}
+
+/// Bob missed that Alice lowered the ceiling, and nothing else. That she takes her consent back counts
+/// for him at once, and after he has the copy of the change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_missed_that_the_ceiling_was_lowered_obeys_a_withdrawn_consent() {
+    use rtk_proto::DerivativeValue::{Allow, WithinSpace};
+    let (t, lowered) = bob_missed_that_the_ceiling_was_lowered(14_001).await;
+    assert_eq!(decision_of_alice(&t, &t.bob).await, Some(Allow));
+    decides_on_copies(&t, WithinSpace).await;
+    assert_eq!(decision_of_alice(&t, &t.alice).await, Some(WithinSpace));
+    deliver_altered(&t, &t.bob, &[lowered], withhold).await;
+    assert!(t.held(&t.bob).await);
+    assert_eq!(decision_of_alice(&t, &t.bob).await, Some(WithinSpace));
+    t.close(vec![]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_consent_still_counts_once_the_missed_ceiling_is_known() {
+    use rtk_proto::DerivativeValue::WithinSpace;
+    let (mut t, lowered) = bob_missed_that_the_ceiling_was_lowered(14_011).await;
+    decides_on_copies(&t, WithinSpace).await;
+    deliver_altered(&t, &t.bob, &[lowered], withhold).await;
+    t.back().await;
+    t.ask(&[(&t.bob, t.b.as_ref().unwrap())]).await;
+    t.released(&t.bob).await;
+    assert_eq!(decision_of_alice(&t, &t.bob).await, Some(WithinSpace));
+    t.close(vec![]).await;
+}
+
+/// The same with the data that an Add is checked against. If Bob took that for void, he would hold
+/// Alice's honest commit against the space, and it would stop for him.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_missed_that_the_ceiling_was_lowered_follows_an_admission() {
+    let (t, lowered) = bob_missed_that_the_ceiling_was_lowered(14_021).await;
+    let (carol, c) = carol_of(&t, 14_023).await;
+    t.admit(&carol).await;
+    deliver_altered(&t, &t.bob, &[lowered], withhold).await;
+    let reasons = t.bob.endpoint.contradictions(t.space).await.unwrap();
+    assert!(reasons.is_empty(), "{reasons:?}");
+    assert_eq!(t.state(&t.bob).await, SpaceState::Active);
+    t.close(vec![c]).await;
 }

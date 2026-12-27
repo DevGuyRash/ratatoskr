@@ -7,9 +7,9 @@ use crate::{
     wire::{self, MemberHook, MemberHookAction, MemberHookStatus},
 };
 use rtk_crypto::OsRng;
-use rtk_proto::{RegistrationKind, Signed};
+use rtk_proto::{RegistrationKind, Scope, Signed};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencedTxn, StateTable};
-use rtk_types::{DeviceId, DurationMs, Generation, MessageRef, Outcome, SpaceId};
+use rtk_types::{DeviceId, DurationMs, Generation, MessageRef, OpClass, Outcome, SpaceId};
 use rtk_webhooks::{
     registration::{Kind, Registration, RegistrationChecks, Stance, State},
     workers::{WorkerLimits, Workers},
@@ -793,6 +793,14 @@ where
             }
             return Ok(());
         }
+        // A header may name no ceiling, or one from before the space's was lowered. While a legal hold is
+        // pending this may end too early: then the next visit delivers it.
+        let policy = shared
+            .journals
+            .authority_state(Scope::Space(space), crate::retention_policy::key())
+            .await?
+            .map(|bytes| wire::decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
+            .transpose()?;
         let mut frames = frames.into_iter().peekable();
         while frames.peek().is_some() {
             let mut page = Vec::new();
@@ -810,15 +818,16 @@ where
                 let (annotation, ceiling) = if frame.is::<rtk_proto::Deliver>() {
                     let message: rtk_proto::Deliver = frame.open()?;
                     let annotation = message.annotation.statement;
-                    let ceiling = message
-                        .header
-                        .statement
-                        .retention_class
-                        .ceiling()
-                        .map_or(cfg.expires, |t| {
-                            annotation.delivered_at.saturating_add(t).min(cfg.expires)
-                        });
-                    (annotation, ceiling)
+                    let header = &message.header.statement;
+                    // A commit stays: nobody could follow the group past it.
+                    let ceiling = if header.op_class == OpClass::Membership {
+                        None
+                    } else {
+                        crate::space::retention_envelope(header, policy, None)?
+                            .ceiling_at(annotation.delivered_at)
+                            .map_err(|error| BrokerError::from_outcome(&error))?
+                    };
+                    (annotation, ceiling.unwrap_or(cfg.expires).min(cfg.expires))
                 } else if frame.is::<wire::NoticeDeliver>() {
                     (
                         frame.open::<wire::NoticeDeliver>()?.annotation.statement,

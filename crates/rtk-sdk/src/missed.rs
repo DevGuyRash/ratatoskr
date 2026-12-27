@@ -10,8 +10,8 @@
 //!   nothing and it vouches for its state to nobody. What it lacks beside that holds nothing up.
 //!   People go on in either case. The header does not say whether a control belongs to the space's
 //!   state, so the device asks for a copy of everything it lacks.
-//! * **What its header lets go early is no gap.** It is void for everybody
-//!   ([`state_control::is_short_lived`]), so nobody can make a control that only some can read.
+//! * **What says in its header when it goes is no gap.** It is void for everybody
+//!   ([`state_control::names_its_end`]), so nobody can make a control that only some can read.
 //! * **A control it read and cannot judge counts as one it lacks.** That is a grant where it may lack
 //!   an earlier certificate of the issuing device ([`lacks_key_of`]): one from before that member could
 //!   restrict anybody is no hole. Everything else that rights follow from is one. So as long as there
@@ -109,7 +109,7 @@ struct Gap {
     /// and its sender restricts others, or got the right to by an earlier hole ([`settle`]).
     hole: bool,
     /// Whether its sender alone may have kept it from everybody: its content came and did not open or
-    /// could not be judged, or its header lets the content go early. Whoever may send can do either.
+    /// could not be judged. Whoever may send can do that.
     by_sender: bool,
     /// When this device noticed, by its own clock.
     since: Timestamp,
@@ -409,11 +409,8 @@ pub(crate) fn note(
     };
     // What an earlier hole changed may have given its sender the right.
     let behind = hole(ctx.tx, space)?.is_some();
-    // The header shows that it was void for everybody. By a ceiling, this device can tell only where it
-    // knows the space's.
-    let short =
-        sender.is_some() && state_control::is_short_lived(&record.policy, &header.statement);
-    if short && (!behind || header.statement.burn_class != Default::default()) {
+    // The header shows that it was void for everybody.
+    if sender.is_some() && state_control::names_its_end(&header.statement) {
         return Ok(());
     }
     let takes_away = sender.is_none() || header.statement.op_class == OpClass::Control;
@@ -423,16 +420,15 @@ pub(crate) fn note(
     {
         return Ok(());
     }
-    let restricts = restricts(&record, header, sender, at);
+    let restricts = restricts(&record, sender, at);
     let hole = takes_away && (behind || restricts);
-    let by_sender = received || short;
     let gap = Gap {
         epoch: with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?,
         sender,
         takes_away,
         restricts,
         hole,
-        by_sender,
+        by_sender: received,
         since: ctx.now,
         overtaken: false,
         agreed: false,
@@ -446,25 +442,17 @@ pub(crate) fn note(
     if hole && !behind {
         ctx.tx.put(HOLE, space.as_bytes(), &seq)?;
     }
-    if hole || !by_sender {
+    if hole || !received {
         // Something new to ask about.
         ctx.tx.delete(SEARCH, space.as_bytes())?;
     }
     Ok(())
 }
 
-/// Whether `sender` of `header`, sequenced `at`, could restrict others by the state in `record`. A
-/// header nobody signed counts as such a member's, and one that shows its control to be void as nobody's.
-fn restricts(
-    record: &SpaceRecord,
-    header: &SignedHeader,
-    sender: Option<PrincipalId>,
-    at: Timestamp,
-) -> bool {
-    sender.is_none_or(|sender| {
-        record.policy.may_restrict_others(sender, at)
-            && !state_control::is_short_lived(&record.policy, &header.statement)
-    })
+/// Whether `sender` of a control sequenced `at` could restrict others by the state in `record`. A header
+/// nobody signed counts as such a member's.
+fn restricts(record: &SpaceRecord, sender: Option<PrincipalId>, at: Timestamp) -> bool {
+    sender.is_none_or(|sender| record.policy.may_restrict_others(sender, at))
 }
 
 /// The gap at `seq` is closed.
@@ -920,7 +908,7 @@ fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64
         if let Some(mut gap) = ctx.tx.get::<Gap>(MISSED, &key)? {
             let record = space::load(ctx.tx, space)?;
             let at = held.annotation.statement.delivered_at;
-            gap.restricts = restricts(&record, &held.header, gap.sender, at);
+            gap.restricts = restricts(&record, gap.sender, at);
             ctx.tx.put(MISSED, &key, &gap)?;
         }
         if held.header.statement.kind != Kind::Control

@@ -151,9 +151,12 @@ impl Away {
     }
     async fn send(&self, compose: Compose) -> MessageRef {
         let id = self.endpoint(0).send(compose).await.unwrap();
-        let client = self.f.members[0].sequencer().await.unwrap();
-        client.wait_accepted(id, WAIT).await.unwrap();
-        self.endpoint(0).sent_ref(id).await.unwrap()
+        self.accepted(0, id).await
+    }
+    async fn accepted(&self, member: usize, sent: rtk_sdk::OutboxId) -> MessageRef {
+        let client = self.f.members[member].sequencer().await.unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+        self.endpoint(member).sent_ref(sent).await.unwrap()
     }
     /// The second member's daemon loses its connection for good.
     async fn leave(&self) {
@@ -887,7 +890,7 @@ impl Away {
         assert_eq!(refused.outcome(), Outcome::PolicyDenied);
         let under = (kept, rtk_proto::HeaderBurnClass::default());
         let compose = self.control(2, name, body).await;
-        let sent = self.endpoint(2).send_under(compose, under, None);
+        let sent = self.endpoint(2).send_under(compose, under);
         let sent = sent.await.unwrap();
         let client = self.f.members[2].sequencer().await.unwrap();
         let void = client.wait_accepted(sent, WAIT).await.unwrap_err();
@@ -1051,8 +1054,8 @@ async fn nobody_burns_a_request_to_leave_or_a_certificate() {
 }
 
 /// PRD §8.3: the space's ceiling is absolute from its creation on. Here nobody changes the space's rules
-/// afterwards. The second member missed a stop and so names no ceiling in its own, because it cannot know
-/// that it knows the space's. The others obey it, and the broker drops its content at the ceiling.
+/// afterwards. The others obey a stop that names no ceiling, and the broker drops its content at the
+/// space's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_ceiling_a_space_was_made_with_ends_a_control_that_names_none() {
     let mut away = Away::of_three().await;
@@ -1081,41 +1084,47 @@ async fn the_ceiling_a_space_was_made_with_ends_a_control_that_names_none() {
         support::admit(owner, &away.f.members[member], owner, space).await;
     }
     away.f.space = space;
-    // Each is a stop of its own, so that it shows whose counts.
-    let stop = async |member: usize, control, client: &BrokerClient| {
-        let endpoint = away.endpoint(member);
-        let sent = endpoint.andon(space, rtk_sdk::AndonScope::Space, control, true);
-        let sent = sent.await.unwrap();
-        client.wait_accepted(sent, WAIT).await.unwrap();
-        endpoint.sent_ref(sent).await.unwrap()
-    };
     let joined = away.endpoint(0).space_info(space).await.unwrap().cursor;
     away.reaches(1, joined).await;
-    away.leave().await;
-    let client = away.f.members[0].sequencer().await.unwrap();
-    let missed = stop(0, rtk_proto::AndonControl::PauseDispatch, &client).await;
-    until(async || {
-        let proofs = away.endpoint(2).message_tombstones(missed).await;
-        !proofs.unwrap().is_empty()
-    })
-    .await;
-    let back = away.come_back().await;
-    away.reaches(1, missed.seq).await;
-    let info = away.endpoint(1).space_info(space).await.unwrap();
-    assert!(info.agents_held);
-    let second = stop(1, rtk_proto::AndonControl::StopExecution, &back).await;
+    let (scope, stop) = (
+        rtk_sdk::AndonScope::Space,
+        rtk_proto::AndonControl::StopExecution,
+    );
+    let sent = away.endpoint(1).andon(space, scope, stop, true).await;
+    let sent = away.accepted(1, sent.unwrap()).await;
     for member in [0, 2] {
-        away.reaches(member, second.seq).await;
+        away.reaches(member, sent.seq).await;
         let held = away.endpoint(member).andons(space).await.unwrap();
         assert!(held[0].1.stop_execution, "member {member}");
     }
-    let generation = away.sent_under(second).await;
+    let generation = away.sent_under(sent).await;
     assert_eq!(
         generation,
         rtk_types::Generation(1),
         "nobody changed the rules"
     );
-    away.dropped(second).await;
-    back.close().await;
+    away.dropped(sent).await;
+    away.f.close().await;
+}
+
+/// The same after the ceiling was lowered, for what was sent before that and for what is sent after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowered_ceiling_ends_controls_that_name_none() {
+    use rtk_proto::DerivativeValue::{Allow, WithinSpace};
+    let away = Away::of_three().await;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    let decides = async |value| {
+        let endpoint = away.endpoint(2);
+        let sent = endpoint.publish_derivative_consent(away.f.space, value);
+        away.accepted(2, sent.await.unwrap()).await
+    };
+    away.ceiling(&owner, 3600, 0..3).await;
+    let before = decides(Allow).await;
+    away.ceiling(&owner, 20, 0..3).await;
+    let after = decides(WithinSpace).await;
+    for message in [before, after] {
+        away.dropped(message).await;
+    }
+    owner.close().await;
     away.f.close().await;
 }

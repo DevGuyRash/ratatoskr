@@ -827,12 +827,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     let (mut burn_class, lineage) = inherited_burn(ctx, &record, &compose)?;
     let mut envelope = if crate::state_control::lasts(&compose.payload) {
         let envelope = record.policy.envelope()?;
-        // Everybody would take it for void ([`crate::state_control::is_short_lived`]).
+        // Everybody would take it for void ([`crate::state_control::names_its_end`]).
         let asked = compose.retention.take().and_then(|asked| asked.ceiling());
-        let space = envelope.retention.ceiling();
-        if burn_class != HeaderBurnClass::default()
-            || asked.is_some_and(|asked| space.is_none_or(|space| asked < space))
-        {
+        if burn_class != HeaderBurnClass::default() || asked.is_some() {
             return Err(Outcome::PolicyDenied.into());
         }
         envelope
@@ -1717,9 +1714,8 @@ pub(crate) fn prepare_entry(
         prev_link: record.chain_link,
     };
     #[cfg(feature = "test-support")]
-    if let Some((retention, generation)) = ctx.tx.get(ALTERED_HEADER, &entry.id.0)? {
+    if let Some(retention) = ctx.tx.get(ALTERED_HEADER, &entry.id.0)? {
         header.retention_class = retention;
-        header.policy_generation = Option::unwrap_or(generation, header.policy_generation);
     }
     header.content_commitment =
         rtk_crypto::commit(&body.franking_key, &header.commitment_input()?, &encoded);
@@ -1742,14 +1738,9 @@ fn retention_class(
     (entry, payload): (&OutboxEntry, &Payload),
 ) -> Result<rtk_types::RetentionClass> {
     if crate::state_control::lasts(payload) {
-        let space = record.policy.envelope()?.retention;
-        // This device may have missed that the ceiling was raised, and everybody would take the
-        // control for void. It names none then: the space's holds all the same (§8.3).
-        let ceiling = match crate::missed::hole(tx, record.space)? {
-            Some(_) => None,
-            None => space.ceiling(),
-        };
-        return rtk_types::RetentionClass::new(space.floor(), ceiling)
+        // It names no ceiling: the space's ends it all the same (§8.3).
+        let floor = record.policy.envelope()?.retention.floor();
+        return rtk_types::RetentionClass::new(floor, None)
             .ok_or_else(|| crate::store::corrupt("space retention envelope"));
     }
     let own = tx.get::<rtk_types::RetentionClass>("outbox-retention", &entry.id.0)?;
@@ -2645,28 +2636,24 @@ impl Endpoint {
     }
 }
 
-/// What a test puts into the header of an outbox entry, by its ID: the retention class, and a policy
-/// generation if it is not the current one.
+/// The retention class that a test puts into the header of an outbox entry, by its ID.
 #[cfg(feature = "test-support")]
 const ALTERED_HEADER: &str = "test-altered-header";
 #[cfg(feature = "test-support")]
 impl crate::Endpoint {
     /// Test support: queue `compose` under a header with this retention and burn class, as a modified
-    /// client would, or naming `generation`, as one does that has not read the latest change of the
-    /// policy.
+    /// client would.
     pub async fn send_under(
         &self,
         compose: Compose,
         (retention, burn): (rtk_types::RetentionClass, HeaderBurnClass),
-        generation: Option<rtk_types::Generation>,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let id = queue(ctx, compose)?;
             let mut entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             entry.meta.burn_class = burn;
             store(ctx.tx, &entry)?;
-            ctx.tx
-                .put(ALTERED_HEADER, &id.0, &(retention, generation))?;
+            ctx.tx.put(ALTERED_HEADER, &id.0, &retention)?;
             Ok(id)
         })
         .await

@@ -511,12 +511,10 @@ pub(crate) fn apply_sequenced(
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
     let at = annotation.statement.delivered_at;
-    // Of the space's own state this is judged where that is. A copy that somebody handed over is of a
-    // control whose header was judged in its place.
+    // Of the space's own state this is judged where that is.
     if crate::state_control::lasts(&body.payload)
         && crate::state_control::of(&body.payload).is_none()
-        && !crate::missed::lacks(ctx.tx, record.space, message.seq)?
-        && crate::state_control::is_short_lived(&record.policy, &header.statement)
+        && crate::state_control::names_its_end(&header.statement)
     {
         return Ok(Some(Outcome::HeaderMismatch));
     }

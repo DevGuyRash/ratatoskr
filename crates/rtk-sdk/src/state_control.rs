@@ -120,18 +120,13 @@ pub(crate) fn lasts(payload: &Payload) -> bool {
         || matches!(payload, Payload::Control(ControlPayload::Domain { name, .. })
             if name == space::ADMISSION_CONTROL)
 }
-/// Whether `header` lets its content go before the space does, by a burn trigger or by a ceiling below
-/// the one that `policy` gives or gave when it was signed. A control that [`lasts`] is void then for
-/// everybody. Otherwise its sender could choose who reads it, and whoever came too late would hold
-/// another state, or have to assume so. They see by the header alone that it changed nothing.
-pub(crate) fn is_short_lived(
-    policy: &space::SpacePolicy,
-    header: &rtk_proto::PublicHeader,
-) -> bool {
-    let least = policy.least_ceiling(header.policy_generation);
-    let ceiling = header.retention_class.ceiling();
-    header.burn_class != HeaderBurnClass::default()
-        || ceiling.is_some_and(|ceiling| least.is_none_or(|least| ceiling < least))
+/// Whether `header` says itself when its content goes, by a burn trigger or a ceiling. A control that
+/// [`lasts`] is void then for everybody: the space's ceiling ends it (§8.3), and nothing else may.
+/// Otherwise its sender could choose who reads it, and whoever came too late would hold another state,
+/// or have to assume so. However long the ceiling is, this asks for nothing but the header, because
+/// members that missed a change of the space's ceiling would answer differently.
+pub(crate) fn names_its_end(header: &rtk_proto::PublicHeader) -> bool {
+    header.burn_class != HeaderBurnClass::default() || header.retention_class.ceiling().is_some()
 }
 /// Whether the state control `name` says only who confirms whose admission. No other one is judged by
 /// that, and it is not judged again ([`crate::missed`]).
@@ -229,7 +224,6 @@ pub(crate) fn is_for_all(audience: &Audience, roster: &[DeviceCertificate]) -> b
 /// Every member receives the control, for as long as the space keeps anything, and it says nothing
 /// beside itself that a member could judge by its own history.
 fn check_form(
-    policy: &space::SpacePolicy,
     header: &SignedHeader,
     body: &SealedBody,
     roster: &[DeviceCertificate],
@@ -238,7 +232,7 @@ fn check_form(
     if !is_for_all(&header.audience, roster) {
         return Err(Outcome::PolicyDenied.into());
     }
-    if is_short_lived(policy, header)
+    if names_its_end(header)
         || body.reply_to.is_some()
         || body.quote.is_some()
         || body.reply_depth != 0
@@ -264,8 +258,7 @@ pub(crate) fn apply(
     let space = header.statement.space;
     let (name, bytes) = of(&body.payload).ok_or(Outcome::Malformed)?;
     let roster = space::roster(ctx, space)?;
-    let policy = space::load(ctx.tx, space)?.policy;
-    check_form(&policy, header, body, &roster)?;
+    check_form(header, body, &roster)?;
     // The sequencer orders commits against these by their headers (`rtk_broker::wire::CommitBasis`), and
     // a member that never reads one learns from its header that it lacks it.
     if takes_away(&body.payload) && header.statement.op_class != rtk_types::OpClass::Control {
@@ -275,7 +268,10 @@ pub(crate) fn apply(
     // Of the space's own state a guest changes nothing but its own stay (§13.5). An anchor is
     // among what it does not send: whoever found a link's URL would otherwise settle what a
     // newcomer holds, or halt the space, with a digest nobody can check.
-    if policy.is_guest(author.principal) {
+    if space::load(ctx.tx, space)?
+        .policy
+        .is_guest(author.principal)
+    {
         crate::join_link::guest_says(&body.payload)?;
     }
     let changes_rights = match name {
@@ -335,7 +331,13 @@ pub(crate) fn apply(
             Effect::Bounded
         }
         crate::space_management::CONTROL => {
-            crate::space_management::apply(ctx, space, &author, bytes, &header.statement)?;
+            crate::space_management::apply(
+                ctx,
+                space,
+                &author,
+                bytes,
+                header.statement.claimed_state_change,
+            )?;
             Effect::Bounded
         }
         crate::join_link::CREATED_CONTROL => {
