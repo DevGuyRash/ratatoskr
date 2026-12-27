@@ -33,6 +33,7 @@ on_both! {
     an_authority_publishes_a_recovered_device_only_once_it_is_announced => published_after;
     a_device_heard_of_through_somebody_else_is_listed => relayed_first;
     a_busy_authority_ends_no_session => busy_authority;
+    the_feeds_state_the_head_of_the_log_people_pinned => log_of_the_authority;
     who_lost_their_standing_goes_though_a_journal_is_away => standing_apart;
     the_authority_is_handed_every_change_of_a_journal => handed_over;
     a_failed_expulsion_does_not_block_later_pages_after_restart => later_pages;
@@ -475,6 +476,8 @@ struct Beside {
     journals: Mutex<BTreeMap<PrincipalId, (u64, Vec<AuthorityEvent>)>>,
     /// Whom it revoked, with what it says of them.
     revoked: Mutex<Option<(rtk_kt::KtEntry, rtk_broker::Expelled)>>,
+    /// The checkpoint of its log, while it states one.
+    checkpoint: Mutex<Option<rtk_kt::CheckpointNote>>,
 }
 impl rtk_broker::DeviceCodeService for Beside {
     fn active(
@@ -558,6 +561,20 @@ impl rtk_broker::DeviceCodeService for Beside {
         });
         Box::pin(async move { Ok(followed) })
     }
+    fn transparency(
+        &self,
+        query: rtk_broker::TransparencyQuery,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<Option<Vec<u8>>>> {
+        let note = self.checkpoint.lock().unwrap().clone();
+        Box::pin(async move {
+            match (query, note) {
+                (rtk_broker::TransparencyQuery::Checkpoint, Some(note)) => {
+                    Ok(Some(note.as_bytes().to_vec()))
+                }
+                _ => Err(rtk_broker::BrokerError::refused(Outcome::TargetUnavailable)),
+            }
+        })
+    }
     fn revoked(
         &self,
         from: u64,
@@ -611,6 +628,33 @@ async fn started_beside(
         .unwrap();
     let address = broker.local_addr;
     (address, Box::pin(async { broker.shutdown().await }))
+}
+
+/// §5.1: people beside an authority pinned its log. The broker has another one of its own, whose head
+/// would look to them like a step back, so their feeds name that of the authority or none.
+async fn log_of_the_authority(env: Env) {
+    let state = env.path("beside");
+    broker_directory(&state);
+    private_file(&state.join("broker.seed"), &env.seed);
+    let key = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt").unwrap();
+    let (address, stop, beside) = with_authority(&env).await;
+    let mut client = Client::connect(address, &env.ca, &env.org.identity()).await;
+    let leaves = [b"one".to_vec(), b"two".to_vec()];
+    let note = cosigned_log("rtk.authority.test/kt/1", &leaves, &log_key(3)).note;
+    for stated in [Some(note), None] {
+        *beside.checkpoint.lock().unwrap() = stated.clone();
+        let read = feeds(&mut client, &key.verifying_key(), &[], &[])
+            .await
+            .unwrap();
+        let feeds = read.feeds.expect("everything was read").statement;
+        assert!(feeds.revocation_head.is_some() && feeds.burn_head.is_some());
+        let head = feeds.kt_head.map(|head| (head.tree_size, head.root_hash));
+        let pinned = stated.map(|note| (note.head().size, note.head().root));
+        assert_eq!(head, pinned);
+        assert_eq!(feeds.kt_at.is_some(), pinned.is_some());
+    }
+    drop(client);
+    stop.await;
 }
 
 /// The announcements in the journal of `client`'s principal, by device.
