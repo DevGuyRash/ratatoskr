@@ -77,13 +77,6 @@ pub(crate) struct ForeignRevocation {
     pub(crate) event: Box<AuthorityEvent>,
 }
 
-impl ForeignRevocation {
-    /// Whether both say the same, whichever way they came.
-    fn repeats(&self, other: &Self) -> bool {
-        self.credential == other.credential && self.event == other.event
-    }
-}
-
 /// Where the unproven ones of `peer` are kept.
 fn unproven(peer: BrokerId) -> DedupKey {
     crate::wire::state_key("unproven-revocations", peer.as_bytes())
@@ -203,7 +196,7 @@ where
     }
     let mut full = None;
     change(shared, unproven(peer), |kept| {
-        if kept.iter().any(|held| held.repeats(&entry)) {
+        if kept.contains(&entry) {
             return Ok(false);
         }
         kept.push(entry.clone());
@@ -312,7 +305,7 @@ where
     }
     change(shared, place, |kept| {
         let before = kept.len();
-        kept.retain(|held| !settled.iter().any(|one| one.repeats(held)));
+        kept.retain(|held| !settled.contains(held));
         Ok(kept.len() != before)
     })
     .await?;

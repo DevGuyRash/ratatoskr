@@ -443,6 +443,8 @@ struct Link {
     ready: Arc<LinkReady>,
     normal: mpsc::Sender<PeerMessage>,
     epoch: u64,
+    /// The old link has finished releasing this peer's sessions.
+    ended: tokio_util::sync::CancellationToken,
     /// Ends the link. A revocation that cannot be handed over, or that the peer's side could
     /// not apply for a passing reason, resets the link: when it comes up again, every
     /// revocation of a homed principal is sent again in full (§18.6), so none is lost while
@@ -1862,7 +1864,7 @@ where
     }
 }
 
-/// A peer's authority event and its route, waiting for this broker to apply it.
+/// Authority events and barriers, in order on one link.
 enum ForeignEvent {
     Change(ForeignRevocation),
     Synced,
@@ -1968,6 +1970,8 @@ where
     let epoch = federation.link_epoch.fetch_add(1, Ordering::Relaxed);
     let reset = shared.cancel.child_token();
     let ready = Arc::new(LinkReady::default());
+    let ended = tokio_util::sync::CancellationToken::new();
+    let _on_exit = ended.clone().drop_guard();
     let previous = federation
         .links
         .lock()
@@ -1978,11 +1982,15 @@ where
                 ready: ready.clone(),
                 normal,
                 epoch,
+                ended,
                 reset: reset.clone(),
             },
         );
     if let Some(previous) = previous {
         previous.reset.cancel();
+        // Session ownership is keyed by peer. Do not start any new sessions
+        // while the old link can still tear them down.
+        previous.ended.cancelled().await;
     }
     tracing::info!(?peer, "peer link up");
     if priority
@@ -2083,12 +2091,12 @@ where
             let taken = tokio::select! {
                 () = worker_reset.cancelled() => break,
                 result = crate::unproven::take(
-                &worker,
-                &worker_federation,
-                peer,
-                &worker_ready.turned_away,
-                entry,
-            ) => result,
+                    &worker,
+                    &worker_federation,
+                    peer,
+                    &worker_ready.turned_away,
+                    entry,
+                ) => result,
             };
             if let Err(error) = taken {
                 tracing::warn!(%error, ?peer, "a peer's revocation was not applied; link reset");
@@ -2129,6 +2137,9 @@ where
                 let handled = tokio::select! {
                     result = handle(&shared, &federation, peer, message, &budget, &authority, &ready) => result,
                     () = reset.cancelled() => break,
+                    // A full inbound queue can hide a disconnected socket
+                    // from the heartbeat loop. Limit only a single stalled send.
+                    () = tokio::time::sleep(HEARTBEAT * 4) => break,
                 };
                 if !handled {
                     tracing::warn!(?peer, "peer protocol refused; link reset");
@@ -2148,18 +2159,11 @@ where
     // The link is gone: forget it (unless a newer one replaced it), end the proxied sessions it
     // carried, and end the home sessions whose devices used it; those devices resume from their
     // cursors.
-    {
-        let mut links = federation.links.lock().unwrap_or_else(|e| e.into_inner());
-        if links.get(&peer).is_some_and(|link| link.epoch == epoch) {
-            links.remove(&peer);
-            // No answer can come over a link that is gone: its askers stop waiting now.
-            federation
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, (asked, _)| *asked != peer);
-        }
-    }
+    federation
+        .pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, (asked, _)| *asked != peer);
     let homes = federation
         .homes
         .lock()
@@ -2205,6 +2209,10 @@ where
     };
     for (other, device, session) in relays {
         federation.notify(other, PeerMessage::Ended { device, session });
+    }
+    let mut links = federation.links.lock().unwrap_or_else(|e| e.into_inner());
+    if links.get(&peer).is_some_and(|link| link.epoch == epoch) {
+        links.remove(&peer);
     }
     tracing::info!(?peer, "peer link down");
 }
