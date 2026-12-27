@@ -58011,7 +58011,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.create/5"
+                          "const": "cli.json.link.create/6"
                         }
                       }
                     }
@@ -58036,7 +58036,7 @@
         },
         "summary": "Create a declared link with an explicit level, verb and expiry.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.create/5",
+        "x-rtk-json-capability": "cli.json.link.create/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -58163,7 +58163,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.get/5"
+                          "const": "cli.json.link.get/6"
                         }
                       }
                     }
@@ -58188,7 +58188,7 @@
         },
         "summary": "Read public link metadata.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.get/5",
+        "x-rtk-json-capability": "cli.json.link.get/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -58307,7 +58307,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.list/5"
+                          "const": "cli.json.link.list/6"
                         }
                       }
                     }
@@ -58332,7 +58332,7 @@
         },
         "summary": "List links visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.list/5",
+        "x-rtk-json-capability": "cli.json.link.list/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -62770,7 +62770,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.paste/7"
+                          "const": "cli.json.paste/8"
                         }
                       }
                     }
@@ -62795,7 +62795,7 @@
         },
         "summary": "Create an authenticated transient-space paste; anonymous pastes do not exist.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.paste/7",
+        "x-rtk-json-capability": "cli.json.paste/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
