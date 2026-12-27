@@ -136,7 +136,7 @@ A bridge without a configured broker is an organization of its own. To enroll on
 
 ## Recovering after losing every device
 
-A person who loses every device comes back with their recovery code (PRD §4.6). Your [second device](#second-device) makes it and shows it once, when it is linked. The code is typed only in `rtkd recovery`, on a device of your own that hosts no agent. A device whose class the organization declared without `rtkd device join` receives the code the daemon made with `rtkd recovery save --state-dir <dir>`, `rtk enroll --recovery-setup <recipient>` and `rtk enroll --recovery-code <confirmation>`. Write down the principal and recovery code, then type `CONFIRM` and the short code under the sheet. Until you confirm, repeat all three steps on the same devices after an interruption. The same recipient gets the same sealed code after a fresh confirmation.
+A person who loses every device comes back with their recovery code (PRD §4.6). Your [second device](#second-device) makes it when it is linked and shows it until you confirm you wrote it down. The code is typed only in `rtkd recovery`, on a device of your own that hosts no agent. A device whose class the organization declared without `rtkd device join` receives the code the daemon made with `rtkd recovery save --state-dir <dir>`, `rtk enroll --recovery-setup <recipient>` and `rtk enroll --recovery-code <confirmation>`. Write down the principal and recovery code, then type `CONFIRM` and the short code under the sheet. Until you confirm, repeat all three steps on the same devices after an interruption. The same recipient gets the same sealed code after a fresh confirmation.
 
 After the loss:
 

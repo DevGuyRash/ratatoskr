@@ -43,27 +43,9 @@ const PAGE: &str = include_str!("first_device/passkey.html");
 /// that got lost costs the person nothing.
 const RECIPIENT: &str = "first-device-recovery";
 
-/// Enroll this computer as the first device of the person `invitation` invites. The state directory
-/// has to be connected to the organization's server (`rtk connect`) and unused otherwise. Run again
-/// after an interruption, it goes on where it stopped.
-pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
-    enroll_with(state, || Ok(zeroize::Zeroizing::new(invitation.to_owned()))).await
-}
-
-/// Read the invitation file only if enrollment still needs it.
+/// Enroll this computer as a person's first device. Read the invitation file only
+/// if enrollment still needs it. An installed device can finish transcription offline.
 pub async fn enroll_from_file(state: &Path, invitation: &Path) -> Result<()> {
-    enroll_with(state, || {
-        Ok(zeroize::Zeroizing::new(std::fs::read_to_string(
-            invitation,
-        )?))
-    })
-    .await
-}
-
-async fn enroll_with(
-    state: &Path,
-    read: impl FnOnce() -> Result<zeroize::Zeroizing<String>>,
-) -> Result<()> {
     let runtime = EndpointRuntime::open(state).await?;
     let endpoint = runtime.endpoint();
     let keys = runtime.identity_keys()?;
@@ -82,7 +64,7 @@ async fn enroll_with(
         Err(error) => return Err(domain(error)),
     }
     runtime.enrollment()?;
-    let invitation = read()?;
+    let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
     let invitation = invitation.as_str();
     let (invited, ticket) = Invited::read(&runtime, invitation).await?;
     if ticket.mode != rtk_identity::EnrollmentMode::HumanFirstDevice {
