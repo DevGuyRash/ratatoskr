@@ -1367,6 +1367,8 @@ pub struct AirlockItem {
     pub who: crate::Who,
     /// An introduction from a principal sharing no space with this one; otherwise an `ask`.
     pub introduction: bool,
+    /// Whether the membership lock is this principal's note-to-self (§6.11).
+    pub solo: bool,
     /// Whether it opens a direct space with the sender.
     pub direct: bool,
     /// What the inviter calls the space: untrusted.
@@ -1858,6 +1860,7 @@ impl Endpoint {
                     inviter: statement.inviter,
                     who: entry.who.clone(),
                     introduction: entry.introduction,
+                    solo: matches!(statement.group.membership, MembershipLock::Solo(_)),
                     direct: matches!(statement.group.membership, MembershipLock::Pair(..)),
                     name: statement.policy.name.clone(),
                     label: statement.policy.label,

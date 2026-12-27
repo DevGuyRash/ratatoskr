@@ -71,6 +71,24 @@ pub(super) async fn dispatch(
     // A bridge's own space is a general one, which its controllers' place can refuse (§25 F1).
     let (_space, info) = match endpoint.own_space().await {
         Ok(own) => own,
+        Err(error) if error.outcome() == Outcome::NotAdmitted => {
+            let held = endpoint.endpoint().airlock().await.map_err(domain)?;
+            if let Some(item) = held
+                .iter()
+                .find(|item| item.solo && item.inviter == endpoint.principal())
+            {
+                return crate::api::reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(item.proposal),
+                    Some(
+                        "Your note-to-self is waiting. Review this invitation on your separate device with `rtkd device confirm`, return its answer here with `rtk confirm`, then repeat `rtk up`.",
+                    ),
+                );
+            }
+            context.lifecycle.introductions.notify_one();
+            return crate::api::reported(operation, error.outcome(), None, error.reason());
+        }
         Err(error) => return super::space::guided(operation, Err(error), &endpoint).await,
     };
     let proposal = match crate::recovery::prepare_handoff(&endpoint).await {

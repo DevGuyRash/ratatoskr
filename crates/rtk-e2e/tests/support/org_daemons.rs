@@ -197,8 +197,46 @@ pub async fn another_daemon(
         text(&shown["rendered"]).contains(text(&offer["code"])),
         "the person compares the code the new daemon shows: {shown}"
     );
-    let approval = done(first, &approve).await;
-    take_on(&mut second, &approval["approval"], endpoint).await;
+    // Only the issuer can publish this person's device list. The new computer's first
+    // connection must work, even when its invitation is still on its way.
+    let approval = eventually("the issuer publishes the device", async || {
+        done(issuer, &["up"]).await;
+        let approved = reply(first, &approve).await;
+        if approved["status"] == "completed" {
+            Ok(approved["result"]["approval"].clone())
+        } else {
+            assert_eq!(approved["outcome"], "verification-stale", "{approved}");
+            Err(approved)
+        }
+    })
+    .await;
+    done(&second, &["enroll", "--accept", text(&approval)]).await;
+    second.restart().await;
+    let input = json!({"broker": endpoint, "display_name": null});
+    let up = input.to_string();
+    let proposal = eventually("invitation to the shared notes", async || {
+        let answer = reply(&second, &["up", "--args", &up]).await;
+        if answer["outcome"] == "ceremony-required" {
+            Ok(answer["proposal_id"].clone())
+        } else {
+            assert_eq!(answer["outcome"], "not-admitted", "{answer}");
+            Err(answer)
+        }
+    })
+    .await;
+    let ask = json!({"proposal": proposal}).to_string();
+    let held = done(&second, &["proposal", "get", "--args", &ask]).await;
+    let (_, confirmation) = phone.confirm(second.executable(), "confirm", &held.to_string());
+    let confirmed = reply(&second, &["confirm", "--args", &confirmation]).await;
+    assert!(
+        confirmed["status"] == "completed" || confirmed["outcome"] == "durably-queued",
+        "{confirmed}"
+    );
+    let joined = completes(&second, &["up"], &input).await;
+    assert_eq!(
+        joined["solo"]["space"],
+        json!(attach(first, endpoint).await.solo.space)
+    );
     second
 }
 

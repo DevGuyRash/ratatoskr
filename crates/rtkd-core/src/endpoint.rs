@@ -1911,7 +1911,8 @@ impl EndpointRuntime {
             }
         }
         if !self.is_service().await? {
-            self.ensure_solo().await?;
+            // A linked computer can receive the invitation only after it attaches.
+            self.bootstrap_solo().await?;
         }
         self.publish_broker_spaces(client).await?;
         rtk_env::failpoint!("daemon.after_space_publication").map_err(domain)?;
@@ -2082,13 +2083,16 @@ impl EndpointRuntime {
         load_display_name(&self.state_dir)
     }
 
-    /// Create the local solo space used by `rtk up`. This operation is idempotent after the
-    /// first successful bootstrap.
-    ///
-    /// Each computer of a person makes a solo space before it can be let into another one's, and a
-    /// paste is a solo space as well. The one that most of the person's devices share is their
-    /// note-to-self (§6.11), and every device that is in it comes to the same answer.
+    /// Get the person's note-to-self (§6.11). Only the founding computer or a recovery
+    /// creates one. Everything using this space, including backups, waits for admission.
     pub async fn ensure_solo(&self) -> Result<(rtk_types::SpaceId, SpaceInfo)> {
+        self.bootstrap_solo().await?.ok_or_else(|| Error::refused(
+            Outcome::NotAdmitted,
+            "This computer is linked and waiting to join your note-to-self. Keep both daemons running and check `rtk airlock list`. If the invitation ended, run `rtk invite SPACE PRINCIPAL` with the solo space and your own ID on the first computer.",
+        ))
+    }
+
+    async fn bootstrap_solo(&self) -> Result<Option<(rtk_types::SpaceId, SpaceInfo)>> {
         let mut solo = Vec::new();
         for space in self
             .endpoint
@@ -2102,7 +2106,9 @@ impl EndpointRuntime {
                 .await
                 .map_err(|error| assembly(error, "solo space read"))?;
             // One this restored device can no longer write to, or left, is replaced (§4.6).
+            // Pastes are named, transient solo spaces. Never send notes or invitations there.
             if info.kind == SpaceKind::Solo
+                && info.name == info.template.id()
                 && !matches!(
                     info.state,
                     rtk_sdk::SpaceState::Rejoining | rtk_sdk::SpaceState::Removed
@@ -2111,12 +2117,24 @@ impl EndpointRuntime {
                 solo.push((space, info));
             }
         }
-        let shared = solo.into_iter().min_by_key(|(space, info)| {
-            let named = info.name != info.template.id();
-            (std::cmp::Reverse(info.devices.len()), named, *space)
-        });
-        if let Some(shared) = shared {
-            return Ok(shared);
+        if let Some(shared) = solo
+            .into_iter()
+            .min_by_key(|(space, info)| (std::cmp::Reverse(info.devices.len()), *space))
+        {
+            return Ok(Some(shared));
+        }
+        // Look at the original admission. A rotated key names this device itself.
+        let facts = self
+            .endpoint
+            .identity_facts(self.principal())
+            .await
+            .map_err(domain)?;
+        if facts.chain.iter().any(|entry| {
+            let cert = &entry.certificate.statement;
+            cert.device == self.device()
+                && matches!(cert.admitted_by, rtk_proto::Admitter::Device(id) if id != cert.device)
+        }) {
+            return Ok(None);
         }
         let space = self
             .endpoint
@@ -2128,7 +2146,7 @@ impl EndpointRuntime {
             .space_info(space)
             .await
             .map_err(|error| assembly(error, "solo space read"))?;
-        Ok((space, info))
+        Ok(Some((space, info)))
     }
 }
 

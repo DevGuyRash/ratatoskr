@@ -709,6 +709,14 @@ pub(crate) async fn confirm(
     confirmation: Signed<rtk_proto::CeremonyConfirmation>,
 ) -> Result<Value> {
     let client = runtime.sequencer().await?;
+    if confirmation.statement.class == rtk_proto::CeremonyClass::DeviceLinking {
+        // A deciding device may have been removed since the last maintenance round.
+        runtime
+            .endpoint()
+            .sync_identity(&client)
+            .await
+            .map_err(domain)?;
+    }
     let outcome = runtime
         .endpoint()
         .confirm_identity(&client, proposal, confirmation)
@@ -735,8 +743,35 @@ pub(crate) async fn confirm(
         IdentityOutcome::Bound(ControllerWrite::Vetoed | ControllerWrite::Contested) => {
             reported(OperationId::Confirm, Outcome::PolicyDenied, None, None)
         }
-        IdentityOutcome::Linked(_)
-        | IdentityOutcome::RemovalDecided(_)
+        IdentityOutcome::Linked(approval) => {
+            // The signed link admits no MLS leaf. Ask the one computer, through the ordinary
+            // consent path. Failure cannot undo the identity change already committed.
+            let invited = async {
+                let (space, _) = runtime.ensure_solo().await?;
+                runtime
+                    .endpoint()
+                    .invite_linked_computer(space, approval.certificate.statement.device)
+                    .await
+                    .map_err(domain)
+            }
+            .await;
+            let next = match invited {
+                Ok(()) => {
+                    "The computer is linked. Repeat the approve step to collect its approval. Its note-to-self invitation needs separate consent."
+                }
+                Err(error) => {
+                    tracing::warn!(outcome = %error.outcome(), "could not invite the linked computer to the note-to-self");
+                    "The computer is linked. Repeat the approve step to collect its approval. The note-to-self invitation could not be sent. Check `rtk airlock list` and invite your own ID with `rtk invite SPACE PRINCIPAL`."
+                }
+            };
+            reported(
+                OperationId::Confirm,
+                Outcome::DurablyQueued,
+                None,
+                Some(next),
+            )
+        }
+        IdentityOutcome::RemovalDecided(_)
         | IdentityOutcome::ExpulsionDecided(_)
         | IdentityOutcome::Recovered { .. }
         | IdentityOutcome::Bound(ControllerWrite::Applied)
@@ -1692,6 +1727,61 @@ async fn take_on(
     artifact(&identity.credential, "credential")
 }
 
+/// Publication after confirmation is best effort. Before handing over an approval,
+/// check what the broker actually lists. This is a readiness check only. Every
+/// admission still needs its own verified and sufficiently witnessed KT lookup.
+async fn ready_for_link(
+    runtime: &EndpointRuntime,
+    certificate: &rtk_proto::DeviceCertificate,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let client = runtime.sequencer().await?;
+    let principal = runtime.principal();
+    let listed = async || -> Result<bool> {
+        let current: KtCurrent = client
+            .request(&KtRead { principal }, REQUEST_TIMEOUT)
+            .await
+            .map_err(domain)?;
+        Ok(current
+            .entry
+            .is_some_and(|entry| entry.devices.contains(certificate)))
+    };
+    endpoint.sync_identity(&client).await.map_err(domain)?;
+    if !endpoint
+        .identity_devices(principal)
+        .await
+        .map_err(domain)?
+        .iter()
+        .any(|entry| &entry.statement == certificate)
+    {
+        return Err(Error::refused(
+            Outcome::NotAdmitted,
+            "This certificate is no longer active. Check `rtk device list` before linking again.",
+        ));
+    }
+    if listed().await? {
+        return Ok(());
+    }
+    endpoint
+        .submit_device_set_changes(&client)
+        .await
+        .map_err(domain)?;
+    if let Some(key) = authority_key(runtime)? {
+        let identity = endpoint.identity().await.map_err(domain)?;
+        if key.verifying_key() == identity.authority.key {
+            endpoint.sync_identity(&client).await.map_err(domain)?;
+            publish_own(endpoint, &client, &key, identity).await?;
+        }
+    }
+    if listed().await? {
+        return Ok(());
+    }
+    Err(Error::refused(
+        Outcome::VerificationStale,
+        "The link is confirmed. The server is waiting for your organization's identity authority to publish the device. Keep both running and repeat the same approve step. No new comparison is needed.",
+    ))
+}
+
 /// One step of an out-of-band device link (§4.3), or of an enrollment by ticket or by link.
 pub(crate) async fn enroll_link(
     runtime: &EndpointRuntime,
@@ -1719,6 +1809,7 @@ pub(crate) async fn enroll_link(
                 operation,
                 EnrollmentResult {
                     invitation: Some(artifact(&invitation, "link invitation")?),
+                    note: Some("Carry invitation to the new computer over a channel outside this server. Use it there in the offer step within 15 minutes.".into()),
                     ..result(runtime)
                 },
             )
@@ -1822,6 +1913,7 @@ pub(crate) async fn enroll_link(
                 operation,
                 EnrollmentResult {
                     offer: Some(artifact(&offer, "link offer")?),
+                    note: Some("Keep this code in view. Carry offer back to the first computer for the approve step with the original invitation. Compare the code yourself on your separate device.".into()),
                     code: Some(code),
                     ..result(runtime)
                 },
@@ -1834,7 +1926,7 @@ pub(crate) async fn enroll_link(
             let offer = offer.decode().map_err(|_| Error::malformed("link offer"))?;
             crate::second_device::code_before_device(runtime).await?;
             let mut compare =
-                "PRD §4.3: compare the device-linking code in a separated ceremony".to_owned();
+                "PRD §4.3: take proposal.get to `rtkd device confirm` on your separate device. Confirm only if its linking code matches the new computer. Return its signed answer with confirm, then repeat approve".to_owned();
             if let Some(code) = endpoint.foreign_first_code().await.map_err(domain)? {
                 compare.push_str(". ");
                 compare.push_str(&crate::recovery::unconfirmed(&code));
@@ -1850,13 +1942,14 @@ pub(crate) async fn enroll_link(
                     Some(proposal),
                     Some(&compare),
                 ),
-                LinkProposal::Approved(approval) => completed(
-                    operation,
-                    EnrollmentResult {
+                LinkProposal::Approved(approval) => {
+                    ready_for_link(runtime, &approval.certificate.statement).await?;
+                    completed(operation, EnrollmentResult {
                         approval: Some(artifact(&*approval, "link approval")?),
+                        note: Some("Carry approval to the new computer for the install step. Keep this daemon running while it joins your note-to-self.".into()),
                         ..result(runtime)
-                    },
-                ),
+                    })
+                }
             }
         }
         EnrollLink::IssueTicket {
@@ -2325,10 +2418,12 @@ async fn install(
     shutdown: &CancellationToken,
     approval: rtk_identity::LinkApproval,
 ) -> Result<Value> {
+    let linked = matches!(approval.certificate.statement.admitted_by, rtk_proto::Admitter::Device(by) if by != runtime.device());
     let credential = take_on(runtime, shutdown, approval).await?;
     completed(
         OperationId::Enroll,
         EnrollmentResult {
+            note: linked.then(|| "Linked. This daemon stops. Restart it with `rtk daemon run`, then run `rtk up` for your note-to-self. Other spaces need their own invitations.".into()),
             credential: Some(credential),
             ..result(runtime)
         },
