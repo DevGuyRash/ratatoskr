@@ -2226,13 +2226,6 @@ fn rotated_root(pki: &sdk::Pki) -> rtk_sdk::OrgRootStatement {
 // The remote custodian runs on a worker, while the scenario runs on the
 // caller. Give both the stack used by the shipped programs, including in debug.
 fn run_process_scenario(backend: Backend, test: impl AsyncFnOnce(Env) + Send + 'static) {
-    // Each fixture starts its own broker, clients and custodian with live
-    // feed deadlines. Keep their workloads apart, including PostgreSQL
-    // cluster creation. All clients inside one fixture still run together.
-    static FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _fixture = FIXTURE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     std::thread::Builder::new()
         .name(
             std::thread::current()
