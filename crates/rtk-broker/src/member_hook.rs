@@ -637,9 +637,9 @@ where
                 }
             };
 
-            match result {
-                Ok(false) => break,
-                Ok(true) => {}
+            let online = match result {
+                Ok(None) => break,
+                Ok(Some(online)) => online,
                 Err(ref e)
                     if matches!(
                         e.outcome(),
@@ -649,13 +649,16 @@ where
                     tracing::debug!(%space,"member transport no longer authorized");
                     break;
                 }
-                Err(e) => tracing::warn!(%space,%e,"retrying member transport"),
-            }
+                Err(e) => {
+                    tracing::warn!(%space,%e,"retrying member transport");
+                    false
+                }
+            };
             tokio::select! {
                 ()=broker.cancel.cancelled()=>break,
                 ()=tokio::time::sleep(delay)=>{}
             }
-            if !broker.hub.is_online(device) {
+            if !online {
                 delay = (delay * 2).min(Duration::from_secs(3600));
             } else {
                 delay = Duration::from_secs(5);
@@ -676,7 +679,7 @@ async fn visit<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     device: DeviceId,
-) -> BrokerResult<bool>
+) -> BrokerResult<Option<bool>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -687,7 +690,7 @@ where
         .read_register(space, key(device))
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut binding: Binding = wire::decode(&bytes)?;
     let cfg = binding.registration.config();
@@ -702,9 +705,10 @@ where
         || shared.is_revoked(cfg.registrant, device).await?
     {
         binding.save(shared, Some(bytes), false, false).await?;
-        return Ok(false);
+        return Ok(None);
     }
     let now = shared.now();
+    let address = (cfg.registrant, device);
     if binding.registration.challenge_due(now)
         && binding.registration.pending_challenge(now).is_none()
     {
@@ -714,8 +718,8 @@ where
             .map_err(mapped)?;
         binding.save(shared, Some(bytes), true, false).await?;
     }
-    if shared.hub.is_online(device) {
-        return Ok(true);
+    if shared.hub.is_online(address) {
+        return Ok(Some(true));
     }
     live(shared, &binding).await?;
     let sessions = shared.member_hooks.sessions.upgrade().ok_or_else(denied)?;
@@ -732,7 +736,7 @@ where
         ()=shared.cancel.cancelled()=>Ok(())
     };
     sessions.end(shared, &session);
-    result.map(|()| true)
+    result.map(|()| Some(false))
 }
 
 async fn deliver<P, J>(

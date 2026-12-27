@@ -339,7 +339,38 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
             settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
         },
     );
-    let later = notice(&pki, space, 4, Notice::Policy(Box::new(policy)));
+    #[derive(serde::Serialize)]
+    enum FutureNotice {
+        NewKind(Vec<u8>),
+    }
+    #[derive(serde::Serialize)]
+    struct Envelope {
+        notice: FutureNotice,
+        annotation: rtk_proto::SignedAnnotation,
+        burn_proof: Option<()>,
+    }
+    let mut future = third.clone();
+    let payload = FutureNotice::NewKind(b"opaque payload".to_vec());
+    let mut statement = third.open::<NoticeDeliver>().unwrap().annotation.statement;
+    statement.seq = Seq(4);
+    statement.header_digest = rtk_types::HeaderDigest::from_bytes(
+        rtk_proto::tagged_digest("ratatoskr.broker.notice", &payload).unwrap(),
+    );
+    let mut envelope = Envelope {
+        notice: payload,
+        annotation: Signed::sign(statement, &pki.broker).unwrap(),
+        burn_proof: None,
+    };
+    future.body = rtk_codec::to_vec(&envelope).unwrap();
+    assert_eq!(
+        NoticeDeliver::unknown_position(&future),
+        Some(envelope.annotation.clone())
+    );
+    envelope.notice = FutureNotice::NewKind(vec![0]);
+    let mut damaged = future.clone();
+    damaged.body = rtk_codec::to_vec(&envelope).unwrap();
+    assert!(NoticeDeliver::unknown_position(&damaged).is_none());
+    let later = notice(&pki, space, 5, Notice::Policy(Box::new(policy)));
     // A notice past a gap cannot acknowledge missing deliveries.
     member
         .endpoint
@@ -351,10 +382,12 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
         Seq(1)
     );
     frames.send(later).await.unwrap();
+    frames.send(future.clone()).await.unwrap();
     frames.send(second).await.unwrap();
     frames.send(third).await.unwrap();
+    frames.send(future).await.unwrap();
     eventually(&member.endpoint, || async {
-        member.endpoint.space_info(space).await.unwrap().cursor == Seq(4)
+        member.endpoint.space_info(space).await.unwrap().cursor == Seq(5)
     })
     .await;
     assert!(

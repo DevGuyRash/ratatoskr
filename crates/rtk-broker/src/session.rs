@@ -491,7 +491,7 @@ impl Sessions {
         if !shared.limiter.allow(
             "sessions",
             &[(
-                crate::limits::Subject::Device(certificate.device),
+                crate::limits::Subject::Device((certificate.principal, certificate.device)),
                 shared.rates.sessions,
             )],
             now,
@@ -555,7 +555,7 @@ impl Sessions {
         shared
             .hub
             .register(
-                caller.device,
+                caller.address(),
                 SessionLink {
                     session: session.id,
                     tx,
@@ -623,37 +623,10 @@ impl Sessions {
         J: JournalStore + Clone + 'static,
     {
         let now = shared.now();
-        let verified = verify_credential(shared, &credential, now).await?;
+        let verified =
+            verify_origin(shared, &certificate, &credential, now, origin.is_some()).await?;
         let presented = credential.statement.clone();
         let statement = certificate.statement.clone();
-        if verified.principal_id != statement.principal {
-            return Err(BrokerError::refused(Outcome::NotAdmitted));
-        }
-        if origin.is_none()
-            && shared
-                .federation
-                .as_ref()
-                .is_some_and(|federation| federation.home_of(verified.org).is_some())
-        {
-            return Err(BrokerError::refused(Outcome::NotAdmitted));
-        }
-        // Whoever relays a request proves nothing of the device: the credential alone says whose it
-        // is, and a peer's org says so only of its own people (§18.1).
-        if origin.is_some()
-            && crate::identity::of_another_org(shared, verified.principal_id, verified.org).await?
-        {
-            return Err(BrokerError::refused(Outcome::NotAdmitted));
-        }
-        if origin.is_some() {
-            verified.require_home().map_err(BrokerError::refused)?;
-        }
-        verify_certificate(shared, &certificate, &verified, now, origin.is_some()).await?;
-        if shared
-            .is_revoked(statement.principal, statement.device)
-            .await?
-        {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
         let probationary = home_probationary
             || shared
                 .probationary(verified.org, verified.principal_id)
@@ -707,8 +680,8 @@ impl Sessions {
             liveness,
         };
         match origin {
-            Some(_) => shared.hub.register(caller.device, link).await,
-            None => shared.hub.register_passive(caller.device, link),
+            Some(_) => shared.hub.register(caller.address(), link).await,
+            None => shared.hub.register_passive(caller.address(), link),
         }
         .map_err(BrokerError::refused)?;
         self.live
@@ -769,11 +742,11 @@ impl Sessions {
                 }
             });
         }
-        shared.hub.unregister(session.caller.device, session.id);
+        shared.hub.unregister(session.caller.address(), session.id);
         if session.origin.is_none()
             && let Some(federation) = &shared.federation
         {
-            federation.session_ended(session.caller.device, session.id);
+            federation.session_ended(session.caller.address(), session.id);
         }
     }
 
@@ -891,13 +864,13 @@ impl Sessions {
     }
 
     /// The live sessions of `principal`'s devices.
-    pub(crate) fn devices_of(&self, principal: PrincipalId) -> Vec<DeviceId> {
+    pub(crate) fn devices_of(&self, principal: PrincipalId) -> Vec<crate::DeviceAddress> {
         self.live
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|s| s.caller.principal == principal)
-            .map(|s| s.caller.device)
+            .map(|s| s.caller.address())
             .collect()
     }
 }
@@ -927,6 +900,52 @@ fn certified_until(
     } else {
         verified.expiry.min(now.saturating_add(RENEWAL_SESSION))
     }
+}
+
+/// A forwarding broker checks the same binding as the final sequencer before
+/// recording any return route. A local socketless device instead uses our KT.
+pub(crate) async fn verify_origin<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    certificate: &Signed<rtk_proto::DeviceCertificate>,
+    credential: &Signed<rtk_proto::PrincipalCredential>,
+    now: Timestamp,
+    remote: bool,
+) -> BrokerResult<rtk_proto::PrincipalCredential>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let verified = verify_credential(shared, credential, now).await?;
+    let statement = &certificate.statement;
+    if verified.principal_id != statement.principal {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    if !remote
+        && shared
+            .federation
+            .as_ref()
+            .is_some_and(|federation| federation.home_of(verified.org).is_some())
+    {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    // Whoever relays a request proves nothing of the device: the credential alone says whose it
+    // is, and a peer's org says so only of its own people (§18.1).
+    if remote
+        && crate::identity::of_another_org(shared, verified.principal_id, verified.org).await?
+    {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    if remote {
+        verified.require_home().map_err(BrokerError::refused)?;
+    }
+    verify_certificate(shared, certificate, &verified, now, remote).await?;
+    if shared
+        .is_revoked(statement.principal, statement.device)
+        .await?
+    {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    Ok(verified)
 }
 
 /// Verify a credential under the pinned root of its org and a currently certified authority key.
@@ -3048,13 +3067,7 @@ where
                     crate::introduction::from_peer(shared, &caller, across.request).await?;
                 return Ok(vec![answer]);
             }
-            let peer = shared
-                .federation
-                .as_ref()
-                .ok_or_else(BrokerError::not_found)?
-                .route_to_home(across.org)?;
-            let nowhere = crate::introduction::NO_SPACE;
-            forward(shared, peer, nowhere, session, frame, caller.probationary).await
+            across_homes(shared, session, frame, across, caller.probationary).await
         }
         (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
             let input: wire::BridgeHandoffSubmit = frame.open()?;
@@ -3142,16 +3155,16 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
             if register.token.is_empty() {
-                shared.push_registrations.remove(caller.device);
-                shared.push.withdraw(caller.device, register.platform);
+                shared.push_registrations.remove(caller.address());
+                shared.push.withdraw(caller.address(), register.platform);
             } else {
                 shared
                     .push
-                    .register(caller.device, register.platform, &register.token)
+                    .register(caller.address(), register.platform, &register.token)
                     .map_err(BrokerError::refused)?;
                 shared
                     .push_registrations
-                    .insert(caller.device, register.platform);
+                    .insert(caller.address(), register.platform);
             }
             Ok(vec![Frame::wrap(
                 0,
@@ -3858,6 +3871,101 @@ where
         }
         _ => Err(BrokerError::refused(Outcome::Malformed)),
     }
+}
+
+/// Reads may use any matching home. A change is sent once, after exactly
+/// one destination has answered for the recipient or the existing exchange.
+async fn across_homes<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Session,
+    frame: Frame,
+    across: wire::IntroductionAcross,
+    probationary: bool,
+) -> BrokerResult<Vec<Frame>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    use wire::AcrossRequest;
+    let federation = shared
+        .federation
+        .as_ref()
+        .ok_or_else(BrokerError::not_found)?;
+    let peers: Vec<_> = federation.homes(across.org).collect();
+    let nowhere = crate::introduction::NO_SPACE;
+    match peers.as_slice() {
+        [] => return Err(BrokerError::not_found()),
+        [peer] => return forward(shared, *peer, nowhere, session, frame, probationary).await,
+        _ => {}
+    }
+    let submit = matches!(&across.request, AcrossRequest::Submit(_));
+    let request = match across.request {
+        AcrossRequest::Submit(change) => match change.step {
+            wire::IntroductionStep::Introduce(_) => {
+                AcrossRequest::Cards(wire::IntroductionCardRead {
+                    principal: change.recipient,
+                })
+            }
+            _ => AcrossRequest::Read(wire::IntroductionRead {
+                recipient: change.recipient,
+                id: change.id,
+            }),
+        },
+        query => query,
+    };
+    let cards = matches!(&request, AcrossRequest::Cards(_));
+    let probe = Frame::wrap(
+        frame.corr,
+        &wire::IntroductionAcross {
+            org: across.org,
+            request,
+        },
+    )?;
+    let mut answers: futures::stream::FuturesUnordered<_> = peers
+        .into_iter()
+        .map(|peer| {
+            let request = forward(shared, peer, nowhere, session, probe.clone(), probationary);
+            async move { (peer, request.await) }
+        })
+        .collect();
+    let mut destination = None;
+    let mut uncertain = false;
+    let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+    while let Some((peer, answer)) = answers.next().await {
+        let Ok(frames) = answer else {
+            uncertain = true;
+            continue;
+        };
+        let [reply] = frames.as_slice() else {
+            uncertain = true;
+            continue;
+        };
+        if reply
+            .open::<Refused>()
+            .is_ok_and(|r| r.outcome == Outcome::NotFound)
+        {
+            continue;
+        }
+        let found = if cards {
+            reply
+                .open::<wire::IntroductionCards>()
+                .is_ok_and(|c| !c.cards.is_empty())
+        } else {
+            reply.open::<wire::IntroductionContent>().is_ok()
+        };
+        if !found {
+            uncertain = true;
+        } else if !submit {
+            return Ok(frames);
+        } else if destination.replace(peer).is_some() {
+            return Err(unavailable());
+        }
+    }
+    if uncertain {
+        return Err(unavailable());
+    }
+    let peer = destination.ok_or_else(BrokerError::not_found)?;
+    forward(shared, peer, nowhere, session, frame, probationary).await
 }
 
 /// Forward `frame` of `session`'s device for `space` to `peer`, the next broker toward the

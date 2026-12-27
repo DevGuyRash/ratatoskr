@@ -2986,8 +2986,12 @@ where
             // conservative, and cannot turn an accepted message into a refusal.
             let _ = self.observe_closure(lease, request).await;
         }
-        if let Some((sender, denial)) = exhaustion {
-            self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
+        if let Some((sender, denial)) = exhaustion
+            && let Some(owner) = self.roster.members.get(&sender)
+        {
+            self.shared
+                .hub
+                .send((owner.principal, sender), &Frame::wrap(0, &denial)?);
         }
         self.retention_next = retention_next;
         if closure.is_some() {
@@ -4106,7 +4110,8 @@ where
             if *level == WakeLevel::None {
                 continue;
             }
-            for device in self.roster.devices_of(*principal) {
+            for id in self.roster.devices_of(*principal) {
+                let device = (*principal, id);
                 if self.shared.hub.is_online(device) {
                     continue;
                 }
@@ -4970,7 +4975,9 @@ where
                 if let Report::Receipt(receipt) = report {
                     let receipts = vec![receipt];
                     let frame = Frame::wrap(0, &Receipts { receipts })?;
-                    self.shared.hub.send(sender, &frame);
+                    if let Some(owner) = self.roster.members.get(&sender) {
+                        self.shared.hub.send((owner.principal, sender), &frame);
+                    }
                 }
             }
         }
@@ -4994,7 +5001,11 @@ where
             .ok_or_else(BrokerError::not_found)?;
         crate::reports::keep(&mut txn, sender, &[denial.clone().into()]).await?;
         txn.commit().await?;
-        self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
+        if let Some(owner) = self.roster.members.get(&sender) {
+            self.shared
+                .hub
+                .send((owner.principal, sender), &Frame::wrap(0, &denial)?);
+        }
         Ok(())
     }
 

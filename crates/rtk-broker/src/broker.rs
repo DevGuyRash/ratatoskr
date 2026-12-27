@@ -734,7 +734,7 @@ async fn push_worker<P, J>(
             () = shared.cancel.cancelled() => return,
         };
         if let Err(outcome) = sent {
-            tracing::debug!(device = %ping.device, %outcome, "push ping not sent");
+            tracing::debug!(device = ?ping.device, %outcome, "push ping not sent");
         }
     }
 }
