@@ -15,12 +15,12 @@ use rtk_store::{
 use rtk_types::*;
 use std::sync::{Arc, LazyLock};
 
-pub type Store<'a> = LinkStore<'a, SqlitePrimaryStore, SqliteJournalStore>;
+pub type Store<'a, P = SqlitePrimaryStore, J = SqliteJournalStore> = LinkStore<'a, P, J>;
 
 /// What a store of tickets stands on.
-pub struct World {
-    pub primary: SqlitePrimaryStore,
-    journal: SqliteJournalStore,
+pub struct World<P = SqlitePrimaryStore, J = SqliteJournalStore> {
+    pub primary: P,
+    journal: J,
     lease: SequencerLease,
     pub clock: ManualClock,
 }
@@ -29,12 +29,10 @@ impl World {
         let primary = SqlitePrimaryStore::in_memory().unwrap();
         Self::open(primary, SqliteJournalStore::in_memory().unwrap(), 1).await
     }
+}
+impl<P: PrimaryStore + JournalApplier, J: JournalStore> World<P, J> {
     /// The broker's `start`-th start with these stores.
-    pub async fn open(
-        primary: SqlitePrimaryStore,
-        journal: SqliteJournalStore,
-        start: u64,
-    ) -> Self {
+    pub async fn open(primary: P, journal: J, start: u64) -> Self {
         let holder = rtk_proto::BrokerId::from_bytes([1; 32]);
         let lease = SequencerLease::new(Generation(start), holder);
         let scope = rtk_proto::Scope::Space(space());
@@ -50,7 +48,7 @@ impl World {
             clock,
         }
     }
-    pub fn store(&self) -> Store<'_> {
+    pub fn store(&self) -> Store<'_, P, J> {
         LinkStore {
             primary: &self.primary,
             authority: &self.journal,
@@ -58,7 +56,7 @@ impl World {
             lease: self.lease,
             restore: &rtk_store::RestoreDecision::Serve,
             clock: &self.clock,
-            apply: apply_authority::<<SqlitePrimaryStore as JournalApplier>::ApplyTxn>,
+            apply: apply_authority::<P::ApplyTxn>,
         }
     }
     pub fn now(&self) -> Timestamp {
@@ -122,12 +120,19 @@ impl Guest {
 }
 /// The link of a test and what its box holds.
 pub struct Ticket(pub Declaration, pub ticket::TicketCredential);
-pub async fn ticket(store: &Store<'_>, n: u8, verb: LinkVerb) -> Ticket {
+pub async fn ticket<P: PrimaryStore + JournalApplier, J: JournalStore>(
+    store: &Store<'_, P, J>,
+    n: u8,
+    verb: LinkVerb,
+) -> Ticket {
     let mut spec = spec(n, LinkLevel::L1, verb);
     spec.expiry = Some(NOW.saturating_add(DurationMs::from_days(3)));
     issue(store, spec).await
 }
-pub async fn issue(store: &Store<'_>, spec: CreateSpec) -> Ticket {
+pub async fn issue<P: PrimaryStore + JournalApplier, J: JournalStore>(
+    store: &Store<'_, P, J>,
+    spec: CreateSpec,
+) -> Ticket {
     let n = spec.id.as_bytes()[0];
     let (link, _) = activate(spec);
     let declaration = link.declaration().clone();
@@ -153,9 +158,9 @@ pub async fn issue(store: &Store<'_>, spec: CreateSpec) -> Ticket {
     Ticket(declaration, credential)
 }
 impl Ticket {
-    pub async fn reserve(
+    pub async fn reserve<P: PrimaryStore + JournalApplier, J: JournalStore>(
         &self,
-        store: &Store<'_>,
+        store: &Store<'_, P, J>,
         redemption: &Signed<ticket::Redemption>,
     ) -> Result<tickets::Reservation, Outcome> {
         let submission =
@@ -165,9 +170,9 @@ impl Ticket {
         answer.await.map_err(|error| error.outcome())
     }
     /// The answer to `from`, which asks for the use `redemption` holds.
-    pub async fn consume(
+    pub async fn consume<P: PrimaryStore + JournalApplier, J: JournalStore>(
         &self,
-        store: &Store<'_>,
+        store: &Store<'_, P, J>,
         redemption: &Signed<ticket::Redemption>,
         from: (DeviceId, &SigningKey),
     ) -> Result<(), Outcome> {
@@ -175,9 +180,9 @@ impl Ticket {
             .await
     }
     /// The answer to the creator, whose request is about the reservation `turn` of `redemption`.
-    pub async fn use_turn(
+    pub async fn use_turn<P: PrimaryStore + JournalApplier, J: JournalStore>(
         &self,
-        store: &Store<'_>,
+        store: &Store<'_, P, J>,
         redemption: &Signed<ticket::Redemption>,
         turn: u64,
     ) -> Result<(), Outcome> {
@@ -185,9 +190,9 @@ impl Ticket {
         self.consume_while(store, (redemption, turn), from, facts())
             .await
     }
-    pub async fn consume_while(
+    pub async fn consume_while<P: PrimaryStore + JournalApplier, J: JournalStore>(
         &self,
-        store: &Store<'_>,
+        store: &Store<'_, P, J>,
         (redemption, turn): (&Signed<ticket::Redemption>, u64),
         from: (DeviceId, &SigningKey),
         facts: ActionFacts,

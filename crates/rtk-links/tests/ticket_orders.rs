@@ -6,6 +6,8 @@
 //! reads three records one after the other, so each step that changes something also happens while
 //! looks are held between their reads.
 mod common;
+#[path = "../../rtk-store-pg/tests/support/mod.rs"]
+mod pg_tls;
 
 use common::{redeemers::*, *};
 use rtk_env::failpoints::{Pause, pause};
@@ -13,6 +15,7 @@ use rtk_links::{
     LinkLevel, LinkVerb, RetrievalMode, machine::ActionFacts, ticket::Redemption, tickets,
 };
 use rtk_proto::Signed;
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::*;
 use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 
@@ -42,7 +45,15 @@ impl Look {
     }
 }
 /// Begin a look of `redemption`'s device, and return when it is held at `point` or has its answer.
-async fn hold(world: &World, redemption: &Signed<Redemption>, point: &'static str) -> Look {
+async fn hold<P, J>(
+    world: &World<P, J>,
+    redemption: &Signed<Redemption>,
+    point: &'static str,
+) -> Look
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore,
+{
     let pause = pause(point);
     let primary = world.primary.clone();
     let exchange = redemption.statement.exchange().unwrap();
@@ -69,9 +80,15 @@ async fn hold(world: &World, redemption: &Signed<Redemption>, point: &'static st
 /// A guest looks whether its reservation is over while the creator takes the last use of the link
 /// for it. Before the reservation's end it is not told that it is over, wherever its look is at that
 /// moment, and also when the link is revoked before the look goes on.
-async fn polling_while_the_last_use_is_taken(point: &'static str, then_revoked: bool) {
+async fn polling_while_the_last_use_is_taken<P, J>(
+    world: World<P, J>,
+    point: &'static str,
+    then_revoked: bool,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore,
+{
     let _alone = POINTS_IN_USE.lock().await;
-    let world = World::in_memory().await;
     let looks = async {
         let store = world.store();
         let link = ticket(&store, 70, LinkVerb::JoinGuest).await;
@@ -92,17 +109,38 @@ async fn polling_while_the_last_use_is_taken(point: &'static str, then_revoked: 
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn polling_across_the_last_use_is_not_a_decline() {
-    polling_while_the_last_use_is_taken(POINTS[0], false).await;
+    polling_while_the_last_use_is_taken(World::in_memory().await, POINTS[0], false).await;
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn polling_across_the_last_use_after_the_links_row_is_not_a_decline() {
-    polling_while_the_last_use_is_taken(POINTS[1], false).await;
+    polling_while_the_last_use_is_taken(World::in_memory().await, POINTS[1], false).await;
 }
 /// The walk below holds a look across one step. This one is held across two.
 #[tokio::test(flavor = "multi_thread")]
 async fn polling_across_the_last_use_and_the_links_revocation_is_not_a_decline() {
     for point in POINTS {
-        polling_while_the_last_use_is_taken(point, true).await;
+        polling_while_the_last_use_is_taken(World::in_memory().await, point, true).await;
+    }
+}
+
+/// The same orders where every read takes a connection of its own: across the last use, and across the
+/// last use and the link's revocation.
+#[tokio::test(flavor = "multi_thread")]
+async fn polling_across_the_last_use_is_not_a_decline_on_postgresql() {
+    let mut cluster = rtk_testkit::PgCluster::start()
+        .await
+        .expect("PostgreSQL is required");
+    let tls = pg_tls::TlsPools::configure(&mut cluster).await;
+    for point in POINTS {
+        for then_revoked in [false, true] {
+            let database = cluster.create_database().await;
+            let pool = || tls.pool(cluster.config(&database), 4);
+            let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool()).await;
+            let primary = primary.unwrap();
+            let journal = rtk_store_pg::PostgresJournalStore::from_pool(pool(), &primary).await;
+            let world = World::open(primary, journal.unwrap(), 1).await;
+            polling_while_the_last_use_is_taken(world, point, then_revoked).await;
+        }
     }
 }
 
