@@ -529,7 +529,9 @@ async fn run(
             Some(Outcome::OutcomeUnknown { reason }),
             Zeroizing::new(Vec::new()),
         ),
-        EffectOutcome::Recovered { .. } | EffectOutcome::Abandoned => (
+        // The journal confirms the effect, but there is no response to pass to the guest.
+        EffectOutcome::Recovered { .. } => return Err(Outcome::TargetUnavailable),
+        EffectOutcome::Abandoned => (
             OutcomeStatus::Unknown,
             Some(Outcome::OutcomeUnknown { reason: None }),
             Zeroizing::new(Vec::new()),

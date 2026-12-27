@@ -472,6 +472,10 @@ async fn journey(backend: Backend, pb: u8) {
         if matches!(pb, 2 | 3) {
             assert_eq!(outcome_of(reply), Outcome::OutcomeUnknown { reason: None });
             assert!(reconcile(&b, request, pb == 3, false).await.is_none());
+        } else if pb == 5 {
+            // Restoring the pre-call primary lost the sealed details. The
+            // journal below confirms Done, but no guest can read an answer.
+            assert_eq!(outcome_of(reply), Outcome::TargetUnavailable);
         } else {
             completed_invocation(reply);
             check_result(&b, request, performed.saturating_sub(1)).await;

@@ -83,10 +83,19 @@ impl Journals {
         );
         // The same scope carries unrelated authority changes. RCE encodes
         // the event field name immediately followed by the enum variant.
-        let tag = [rtk_codec::to_vec("event").unwrap(),rtk_codec::to_vec("deletion-claim").unwrap()].concat();
-        self.store.objects.lock().unwrap().iter()
-            .filter(|(name,(sealed,_))| {
-                name.strip_prefix(&prefix).is_some_and(|entry| entry.contains('-'))
+        let tag = [
+            rtk_codec::to_vec("event").unwrap(),
+            rtk_codec::to_vec("deletion-claim").unwrap(),
+        ]
+        .concat();
+        self.store
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, (sealed, _))| {
+                name.strip_prefix(&prefix)
+                    .is_some_and(|entry| entry.contains('-'))
                     && sealed.windows(tag.len()).any(|bytes| bytes == tag)
             })
             .count()
