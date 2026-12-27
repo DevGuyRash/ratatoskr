@@ -2508,7 +2508,7 @@ impl BrokerClient {
                 {
                     match participating(ctx.tx, files.header.statement.space) {
                         Ok(true) => active.push((key, files)),
-                        Ok(false) => ctx.tx.delete(REMOVE, &key)?,
+                        Ok(false) => continue,
                         Err(error) => tracing::warn!(outcome=%error.outcome(),"projection file cleanup deferred"),
                     }
                 }
