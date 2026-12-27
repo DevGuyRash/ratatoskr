@@ -199,17 +199,27 @@ where
             .primary
             .begin_apply(JournalKind::Evidence, Scope::Space(query.space), None)
             .await?;
-        let claims = relevant_claims(tx.claims().await?, caller.device);
-        for request in claims.keys() {
-            if tx
-                .get(rtk_store::evidence_gap_id(*request))
-                .await?
-                .is_some()
-            {
-                gaps.insert(*request);
+        // A reader can reconcile another holder's request. Include the same
+        // outstanding decisions for everyone allowed to replay this space,
+        // but keep the claim proof specific to the requesting device.
+        let all = tx.claims().await?;
+        let candidates: Vec<_> =
+            rtk_store::evidence_gap_requests(&all, rtk_types::Timestamp::UNIX_EPOCH)
+                .into_iter()
+                .collect();
+        for batch in candidates.chunks(512) {
+            let keys: Vec<_> = batch
+                .iter()
+                .copied()
+                .map(rtk_store::evidence_gap_id)
+                .collect();
+            for (request, value) in batch.iter().zip(tx.get_many(&keys).await?) {
+                if value.is_some() {
+                    gaps.insert(*request);
+                }
             }
         }
-        claims
+        relevant_claims(all, caller.device)
     } else {
         std::collections::BTreeMap::new()
     };

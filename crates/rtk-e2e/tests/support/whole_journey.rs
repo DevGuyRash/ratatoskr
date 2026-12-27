@@ -134,6 +134,24 @@ async fn journey(backend: Backend, pb: u8) {
         thread,
         principal: a_id.principal,
     };
+    if lost {
+        completed(
+            b.daemon
+                .call::<ops::RoleCreate>(&RoleWriteRequest {
+                    space,
+                    role: "settler".into(),
+                    if_generation: Generation(0),
+                    rights: vec!["reconcile".parse().unwrap()],
+                    constraints: vec![],
+                    holders: vec![a.principal],
+                    parents: vec![],
+                    expires: None,
+                    reason: "inspect the restored claims from another device".into(),
+                    stop: vec![],
+                })
+                .await,
+        );
+    }
     for principal in [b.principal, a.principal] {
         completed(
             b.daemon
@@ -326,6 +344,14 @@ async fn journey(backend: Backend, pb: u8) {
                 reason: Some(rtk_types::UnknownReason::EvidenceGap)
             }
         );
+        // The former executor can inspect all outstanding decisions, even
+        // though only B appears in the active claims for this request.
+        a.daemon.restart().await;
+        attach(&a.daemon, &remote).await;
+        let other = pending(&a, request)
+            .await
+            .expect("separate reader sees the gap");
+        assert!(other.may_reconcile && other.evidence_gap, "{other:?}");
         let proposal = reconcile(&b, request, true, true).await.unwrap();
         Box::pin(settle_gap(
             &b,
@@ -333,6 +359,10 @@ async fn journey(backend: Backend, pb: u8) {
             proposal,
             controller.as_ref().unwrap(),
         ))
+        .await;
+        until("the other reader sees the decision", || async {
+            pending(&a, request).await.is_none()
+        })
         .await;
         eprintln!("PB4: restart B and check the proposal and reconciliation inbox");
         b.daemon.restart().await;
