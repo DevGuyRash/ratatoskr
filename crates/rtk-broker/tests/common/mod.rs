@@ -513,6 +513,8 @@ pub struct Start {
     pub restored: bool,
     /// Inside a member's own daemon, and not a server for others.
     pub embedded: bool,
+    /// One node of several over the same PostgreSQL stores, with the leases they share.
+    pub node: bool,
     pub push: Option<Arc<dyn PushDispatcher>>,
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
@@ -550,6 +552,7 @@ impl Default for Start {
             rates: RateLimits::default(),
             restored: false,
             embedded: false,
+            node: false,
             push: None,
             trust: None,
             clock: None,
@@ -946,7 +949,17 @@ impl Env {
         J: JournalStore + Clone + 'static,
     {
         let keys = BrokerKeys::from_seed(&seed, "rtk.broker.kt").unwrap();
-        let leases = Leases::single(keys.broker_id());
+        let clock = match &options.clock {
+            Some(clock) => clock.clone() as Arc<dyn rtk_env::Clock>,
+            None => Arc::new(rtk_env::SystemClock),
+        };
+        let leases = if options.node {
+            let pg = self.pg.as_ref().unwrap();
+            let ttl = rtk_types::DurationMs::from_millis(10_000);
+            Leases::postgres(keys.broker_id(), clock.clone(), pg.pool(&pg.leases, 4), ttl).await?
+        } else {
+            Leases::single(keys.broker_id())
+        };
         let push: Arc<dyn PushDispatcher> = match &options.push {
             Some(push) => push.clone(),
             None => Arc::new(rtk_broker::ProviderPush::new(None, None)),
@@ -957,10 +970,7 @@ impl Env {
             evidence,
             keys,
             leases,
-            match &options.clock {
-                Some(clock) => clock.clone() as Arc<dyn rtk_env::Clock>,
-                None => Arc::new(rtk_env::SystemClock),
-            },
+            clock,
             self.tls(),
             options
                 .listen

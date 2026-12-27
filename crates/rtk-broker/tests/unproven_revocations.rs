@@ -395,6 +395,108 @@ async fn fetched_by_its_key(env: Env) {
     broker.stop().await;
 }
 
+/// A partner of a deployment with two nodes, and the second of them. The partner dials both.
+async fn beside(env: &Env) -> (Partner, Site) {
+    let mut partner = Partner::new(env);
+    let mut second = Site::other(env, &partner.ca, "b.peers.test", env.org.id, "a.example").await;
+    second.stores = Stores {
+        state: second.stores.state,
+        ..Stores::main(env)
+    };
+    partner.key = FakePeer::key_below(partner.site.id().min(second.id()));
+    partner.pin.key = partner.key.verifying_key();
+    (partner, second)
+}
+
+/// One node keeps a revocation and holds the lease of the person. The other takes the key in, and
+/// may not apply it. The first does, with the link it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_taken_by_another_node_proves_what_this_one_keeps() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let options = Start {
+        node: true,
+        ..partner.options(&env, partner.org.anchor.clone())
+    };
+    let peers = vec![partner.pin.clone()];
+    let first = partner
+        .site
+        .start(&env, peers.clone(), options.clone())
+        .await;
+    let other = second.start(&env, peers, options).await;
+
+    // The device's revocation is in force, which gives the first node the lease.
+    let entries = partner.unproven();
+    let unproven = entries[0].principal;
+    let mut fake = partner.replay(&first, &entries).await;
+    wait_revoked(&first, &entries[0]).await;
+    assert!(!in_force(&first, unproven).await, "nothing proves it");
+    let holder = "SELECT holder FROM broker_leases WHERE scope = $1";
+    let scope = rtk_codec::to_vec(&Scope::Principal(unproven)).unwrap();
+    let pg = env.pg.as_ref().unwrap();
+    let leases = pg.cluster.connect(&pg.leases).await;
+    let held_by_first = || async {
+        let row = leases.query_one(holder, &[&scope]).await.unwrap();
+        row.get::<_, Vec<u8>>(0) == partner.site.id().as_bytes()
+    };
+    assert!(held_by_first().await);
+
+    let mut alice = Client::connect(other.addr, &env.ca, &env.org.identity()).await;
+    partner.rotate(&mut alice).await;
+    alice.close().await;
+    wait_in_force(&first, unproven).await;
+    assert!(held_by_first().await, "the other node could not apply it");
+    fake.send(&PeerMessage::Ping).await;
+    assert!(first.running.peered(fake.id), "on the link it came over");
+    drop(fake);
+    first.stop().await;
+    other.stop().await;
+}
+
+/// While the keys stay the same, what is kept is judged with every link and not in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_kept_is_not_judged_over_and_over() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let settings = FederationSettings {
+        listen: partner.site.address(),
+        identity: partner.site.cert.identity(),
+        peers: vec![partner.pin.clone()],
+    };
+    let options = partner.options(&env, partner.org.anchor.clone());
+    let (broker, _, authority) = counting::start_with(&env, options, Some(settings)).await;
+    let entries = partner.unproven();
+    drop(partner.replay(&broker, &entries).await);
+
+    // Without a proof, a judgement looks from the start of the person's journal whether the
+    // revocation is in force already.
+    let judged = (Scope::Principal(entries[0].principal), 1);
+    authority.take_reads();
+    let mut fake = partner.replay(&broker, &[]).await;
+    tokio::time::timeout(WAIT, async {
+        while !authority.take_reads().contains(&judged) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the new link has it judged");
+    // Longer than the time between two looks at the keys.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    authority.take_reads();
+    for _ in 0..12 {
+        fake.send(&PeerMessage::Ping).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(broker.running.peered(fake.id));
+    assert!(!authority.take_reads().contains(&judged));
+    drop(fake);
+    broker.stop().await;
+}
+
 /// Two nodes of one deployment each take an entry when there is room for one, and both have come as
 /// far as the transaction before either writes. One is kept. The other is asked for again, also when
 /// the key comes in at the node that did not turn it away.
@@ -403,15 +505,7 @@ async fn two_nodes_do_not_both_fill_the_last_place() {
     let Some(env) = Env::new(Backend::Postgres).await else {
         return;
     };
-    let mut partner = Partner::new(&env);
-    let mut second = Site::other(&env, &partner.ca, "b.peers.test", env.org.id, "a.example").await;
-    second.stores = Stores {
-        state: second.stores.state,
-        ..Stores::main(&env)
-    };
-    // The partner dials both.
-    partner.key = FakePeer::key_below(partner.site.id().min(second.id()));
-    partner.pin.key = partner.key.verifying_key();
+    let (partner, second) = beside(&env).await;
     let anchor = &partner.org.anchor;
     let first = partner.start(&env, anchor.clone()).await;
     let options = partner.options(&env, anchor.clone());
