@@ -492,10 +492,13 @@ pub(crate) fn observe(
             .roster
             .iter()
             .all(|m| m.admission.path != crate::label_state::MISSING_ADMISSION);
+    let sequencer = crate::sequencer::key(ctx, record.space)?;
     if open(FraudulentDevice)
         || (admission_known
             && (open(HostSatisfiableAdmission)
-                || !crate::operator_labels::observations(ctx, record.space)?.is_empty()))
+                || crate::operator_labels::observations(ctx, record.space)?
+                    .iter()
+                    .any(|statement| statement.verify(&sequencer).is_ok())))
     {
         conditions.insert(
             "host-independent admission".into(),
