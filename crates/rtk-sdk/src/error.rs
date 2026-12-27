@@ -18,6 +18,11 @@ pub enum SdkError {
     /// A typed refusal or uncertainty, reported exactly as the PRD names it.
     #[error("{0}")]
     Outcome(Outcome),
+    /// The grant was accepted but its broker projection still needs publication.
+    #[error(
+        "Grant accepted. Broker update pending ({0}). Looser wake limits require an administrator."
+    )]
+    GrantPublicationPending(Outcome),
     /// Endpoint storage failed. `outcome-unknown` may have committed; the checkpoint-pending
     /// variant proves the write committed and only its WAL cleanup remains.
     #[error("endpoint storage: {0}")]
@@ -191,7 +196,9 @@ impl HasOutcome for SdkError {
     fn outcome(&self) -> Outcome {
         match self {
             SdkError::Kt(error) => error.outcome(),
-            SdkError::Outcome(outcome) => outcome.clone(),
+            SdkError::Outcome(outcome) | SdkError::GrantPublicationPending(outcome) => {
+                outcome.clone()
+            }
             SdkError::Store(error) => error.outcome(),
             SdkError::Mls(error) => error.outcome(),
             SdkError::Proto(error) => error.outcome(),

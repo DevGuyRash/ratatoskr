@@ -2308,7 +2308,12 @@ impl crate::BrokerClient {
             self.wait_accepted(queued, std::time::Duration::from_secs(20))
                 .await?;
             // Maintenance retries if this member cannot publish or the broker disconnects.
-            let _ = self.endpoint.align_broker_rights(self, space).await;
+            self.endpoint
+                .align_broker_rights(self, space)
+                .await
+                .map_err(|error| {
+                    SdkError::GrantPublicationPending(rtk_types::HasOutcome::outcome(&error))
+                })?;
         }
         Ok(capability)
     }

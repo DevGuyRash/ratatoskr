@@ -451,7 +451,7 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(domain)?
             };
-            let capability = endpoint
+            let capability = match endpoint
                 .sequencer()
                 .await?
                 .issue_grant(
@@ -463,7 +463,20 @@ pub(super) async fn dispatch(
                     input.thread,
                 )
                 .await
-                .map_err(domain)?;
+            {
+                Ok(capability) => capability,
+                Err(rtk_sdk::SdkError::GrantPublicationPending(outcome)) => {
+                    return crate::api::reported(
+                        operation,
+                        outcome,
+                        None,
+                        Some(
+                            "Grant accepted. Broker update pending. Looser wake limits need an administrator.",
+                        ),
+                    );
+                }
+                Err(error) => return Err(domain(error)),
+            };
             crate::api::completed(
                 operation,
                 rtk_api::dto::GrantView {
@@ -892,10 +905,20 @@ pub(super) async fn change_answer(
     let stands = endpoint.endpoint().outbox_status(queued).await;
     match (sent, stands.map_err(domain)?) {
         (_, rtk_sdk::OutboxStatus::Accepted { seq }) => {
-            let _ = endpoint
+            if let Err(error) = endpoint
                 .endpoint()
                 .align_broker_rights(&client, space)
-                .await;
+                .await
+            {
+                return crate::api::reported(
+                    operation,
+                    rtk_types::HasOutcome::outcome(&error),
+                    None,
+                    Some(
+                        "The space accepted the change. A broker update is pending. Looser wake limits need an administrator.",
+                    ),
+                );
+            }
             waiting(
                 operation,
                 &format!("In effect since position {} of the space.", seq.0),

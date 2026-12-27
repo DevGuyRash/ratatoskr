@@ -515,7 +515,7 @@ impl Endpoint {
                     .tx
                     .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
                 else {
-                    return Ok(None);
+                    return Ok((None, false));
                 };
                 let mut policy = project_rights(ctx, &record, &held)?;
                 let mine = held.rights_of(ctx.principal()?);
@@ -523,17 +523,28 @@ impl Endpoint {
                     || !record.is_operational()
                     || !(holds(&mine, rights::ADMIN) || holds(&mine, rights::ROLE_EDIT))
                 {
-                    return Ok(None);
+                    return Ok((None, false));
+                }
+                let pending =
+                    !holds(&mine, rights::ADMIN) && policy.retain_wake_limits(&held, ctx.now);
+                if policy == held {
+                    return Ok((None, pending));
                 }
                 policy.generation = held.generation.next().ok_or(Outcome::PolicyDenied)?;
-                Ok(Some(rtk_broker::wire::PolicyChange { space, policy }))
+                Ok((
+                    Some(rtk_broker::wire::PolicyChange { space, policy }),
+                    pending,
+                ))
             })
             .await?;
-        let Some(change) = change else {
-            return Ok(false);
-        };
-        let _: rtk_broker::wire::AuthorityAck =
-            client.request(&change, Duration::from_secs(10)).await?;
-        Ok(true)
+        let (change, pending) = change;
+        if let Some(change) = &change {
+            let _: rtk_broker::wire::AuthorityAck =
+                client.request(change, Duration::from_secs(10)).await?;
+        }
+        if pending {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(change.is_some())
     }
 }

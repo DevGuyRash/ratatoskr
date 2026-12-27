@@ -312,7 +312,9 @@ pub async fn maintain_with(
     let _ = endpoint.publish_finished_changes(client).await;
     // Rights that a role, a grant or its expiry changed since the sequencer was last told (§11.3).
     for space in endpoint.spaces().await.unwrap_or_default() {
-        let _ = endpoint.align_broker_rights(client, space).await;
+        if let Err(error) = endpoint.align_broker_rights(client, space).await {
+            tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "broker rights update pending; loosening wake limits requires an administrator");
+        }
     }
     published
 }

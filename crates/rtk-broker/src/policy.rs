@@ -371,6 +371,87 @@ impl SpacePolicy {
         policy
     }
 
+    /// Keep only the part of an editor's projection that does not relax a live limit.
+    /// Return true if the rest needs an administrator (§11.3). Check both schedules
+    /// so moving an expiry cannot arrange a future relaxation.
+    pub fn retain_wake_limits(&mut self, current: &SpacePolicy, at: Timestamp) -> bool {
+        let mut pending = false;
+        for (&principal, before) in &current.wake_limits {
+            let proposed = self.wake_limits.get(&principal);
+            let times: BTreeSet<_> = std::iter::once(at)
+                .chain(before.keys().copied())
+                .chain(proposed.into_iter().flat_map(|steps| steps.keys().copied()))
+                .filter(|time| *time >= at)
+                .collect();
+            let mut steps = BTreeMap::new();
+            let mut changed = false;
+            for time in times {
+                let mut limits = self
+                    .wake_limits_at(principal, time)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(old) = current.wake_limits_at(principal, time) {
+                    if !limits.direct.tightens(&old.direct) {
+                        limits.direct.intersect(&old.direct);
+                        changed = true;
+                    }
+                    let rights = wake_rights(&self.rights_at(principal, time), false);
+                    for (&level, sources) in &old.borrowed {
+                        let available = match level {
+                            WakeLevel::Interrupt => rights.interrupt,
+                            _ => rights.ceiling >= level,
+                        };
+                        if !available {
+                            continue;
+                        }
+                        match limits.borrowed.get_mut(&level) {
+                            None => {
+                                limits.borrowed.insert(level, sources.clone());
+                                changed = true;
+                            }
+                            Some(new) => {
+                                let mut safe = Vec::new();
+                                for source in new.iter() {
+                                    if sources.iter().any(|prior| source.tightens(prior)) {
+                                        safe.push(source.clone());
+                                    } else {
+                                        changed = true;
+                                        for prior in sources {
+                                            let mut bound = source.clone();
+                                            bound.intersect(prior);
+                                            if !safe.contains(&bound) {
+                                                safe.push(bound);
+                                            }
+                                        }
+                                    }
+                                }
+                                *new = safe;
+                            }
+                        }
+                    }
+                }
+                if steps
+                    .last_key_value()
+                    .is_none_or(|(_, last)| *last != limits)
+                {
+                    steps.insert(
+                        if time == at {
+                            Timestamp::from_millis(0)
+                        } else {
+                            time
+                        },
+                        limits,
+                    );
+                }
+            }
+            if changed {
+                pending = true;
+                self.wake_limits.insert(principal, steps);
+            }
+        }
+        pending
+    }
+
     /// Whether this policy differs from `current` only in departures a publisher holding `held` may
     /// vouch for. The sealed roles that justify a departure are not visible here, so the publisher
     /// adds only rights it holds itself. It may withdraw prior additions and tighten
@@ -381,28 +462,7 @@ impl SpacePolicy {
         unchanged.generation = self.generation;
         // Extending a deadline confers authority just as adding the right does.
         self.assigned() == unchanged
-            && current.wake_limits.iter().all(|(principal, before)| {
-                // An editor cannot schedule a loosening by moving a restriction's expiry.
-                let later = self
-                    .wake_limits
-                    .get(principal)
-                    .into_iter()
-                    .flat_map(|steps| steps.keys());
-                std::iter::once(&at)
-                    .chain(before.keys())
-                    .chain(later)
-                    .filter(|time| **time >= at)
-                    .all(|time| {
-                        let unrestricted = WakeLimits::default();
-                        self.wake_limits_at(*principal, *time)
-                            .unwrap_or(&unrestricted)
-                            .tightens(
-                                current
-                                    .wake_limits_at(*principal, *time)
-                                    .unwrap_or(&unrestricted),
-                            )
-                    })
-            })
+            && !self.clone().retain_wake_limits(current, at)
             && current.expires.iter().all(|(principal, ends)| {
                 ends.iter().all(|(right, end)| {
                     self.expires
@@ -417,6 +477,12 @@ impl SpacePolicy {
                 ends.iter().all(|(right, end)| {
                     current.expires.get(principal).and_then(|e| e.get(right)) == Some(end)
                         || !holds(&assigned.rights_of(*principal), right.as_str())
+                        // An assigned wake may actually be withheld or temporary.
+                        // The preceding check guards every extension of an existing end.
+                        || (matches!(right.as_str(), rights::WAKE_NORMAL | rights::WAKE_URGENT | rights::WAKE_INTERRUPT)
+                            && (current.expires.get(principal).is_some_and(|prior| prior.contains_key(right))
+                                || (!holds(&current.rights_of(*principal), right.as_str())
+                                    && holds(held, right.as_str()))))
                 })
             })
             && self
@@ -647,16 +713,6 @@ impl WakeLimits {
         }
         rights.sender_limit = self.direct.maximum;
         rights.borrowed.clone_from(&self.borrowed);
-    }
-
-    fn tightens(&self, prior: &Self) -> bool {
-        self.direct.tightens(&prior.direct)
-            && prior.borrowed.iter().all(|(level, old)| {
-                self.borrowed.get(level).is_some_and(|new| {
-                    new.iter()
-                        .all(|source| old.iter().any(|before| source.tightens(before)))
-                })
-            })
     }
 }
 
