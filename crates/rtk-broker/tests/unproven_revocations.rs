@@ -19,9 +19,10 @@ use rtk_identity::{
     SignedOrgRootRotation,
 };
 use rtk_proto::{
-    AuthorityEvent, BrokerId, EntryHash, PrincipalCredential, RevocationId, RevocationTarget,
-    Scope, Signed,
+    AuthorityEvent, BrokerId, DedupKey, EntryHash, PrincipalCredential, RevocationId,
+    RevocationTarget, Scope, Signed,
 };
+use rtk_store::{JournalApplier, JournalKind};
 use rtk_types::{DeviceId, PrincipalId, Timestamp};
 
 on_both! {
@@ -477,6 +478,31 @@ async fn nodes(
     (first, other, primary, journal)
 }
 
+/// The key under which a deployment keeps what `label` and `id` name.
+fn place(label: &str, id: &[u8]) -> DedupKey {
+    let mut input = Vec::new();
+    rtk_codec::write_bytes(&mut input, label.as_bytes());
+    rtk_codec::write_bytes(&mut input, id);
+    DedupKey(rtk_crypto::sha256(&input))
+}
+
+/// Wait until something is stored at `place` in the deployment, or nothing any more.
+async fn wait_kept(primary: &impl JournalApplier, place: DedupKey, kept: bool) {
+    tokio::time::timeout(WAIT, async {
+        while primary
+            .state(JournalKind::Authority, Scope::Deployment, place)
+            .await
+            .unwrap()
+            .is_some()
+            != kept
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the store changes");
+}
+
 /// Whether the node at `site` has the lease of `principal`.
 async fn has_lease(env: &Env, site: &Site, principal: PrincipalId) -> bool {
     let pg = env.pg.as_ref().unwrap();
@@ -550,15 +576,22 @@ async fn a_revocation_at_the_node_without_the_lease_takes_effect() {
     other.stop().await;
 }
 
-/// The node with the lease stops before it has looked at the proven revocation that the other one put
-/// into the list. The other applies it, without hearing of it again.
+/// The node with the lease stops when the other one has put a proven revocation into the list and before
+/// it has read that. The other takes the lease over and applies it, without hearing of it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_proven_revocation_outlasts_the_node_with_the_lease() {
     let Some(env) = Env::new(Backend::Postgres).await else {
         return;
     };
     let (partner, second) = beside(&env).await;
-    let (first, other, primary, _) = nodes(&env, &partner, &second).await;
+    let options = Start {
+        node: true,
+        ..partner.options(&env, partner.org.anchor.clone())
+    };
+    let peers = vec![partner.pin.clone()];
+    let (first, reads, _) =
+        counting::start_site(&env, &partner.site, peers.clone(), options.clone()).await;
+    let (other, writes, _) = counting::start_site(&env, &second, peers, options).await;
     let known = partner.org.identity().credential;
     let [device, person] = partner.device_and_person(&known, &known);
     let mut to_first = partner.replay(&first, &[]).await;
@@ -566,19 +599,26 @@ async fn a_proven_revocation_outlasts_the_node_with_the_lease() {
     wait_revoked(&first, &device).await;
     assert!(has_lease(&env, &partner.site, person.principal).await);
 
+    let list = place("proven-revocations", &[]);
+    let (about_to_read, read) = reads.hold_next_state(Scope::Deployment, list);
+    about_to_read.await.expect("it looks at the list");
     let mut fake = partner.replay_to(&second, &other, &[]).await;
-    let before = primary.apply_calls(Scope::Deployment);
     fake.send(&person.message).await;
-    tokio::time::timeout(WAIT, async {
-        while primary.apply_calls(Scope::Deployment) == before {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("it goes into the list");
+    wait_kept(&writes, list, true).await;
     drop(to_first);
-    first.stop().await;
+    // The first poll of the stop comes first, so what is read after it is not applied any more.
+    tokio::join!(first.stop(), async { read.send(()).unwrap() });
+    assert!(!in_force(&other, person.principal).await);
+
     wait_in_force(&other, person.principal).await;
+    assert!(has_lease(&env, &second, person.principal).await);
+    let pg = env.pg.as_ref().unwrap();
+    let journal = pg.cluster.connect(&pg.authority).await;
+    let scope = rtk_codec::to_vec(&Scope::Principal(person.principal)).unwrap();
+    let generations = "SELECT generation FROM journal_entries WHERE scope = $1 ORDER BY position";
+    let rows = journal.query(generations, &[&scope]).await.unwrap();
+    let rows: Vec<i64> = rows.iter().map(|row| row.get(0)).collect();
+    assert!(matches!(rows[..], [device, person] if device < person));
     assert!(other.running.peered(fake.id), "on the link it came over");
     drop(fake);
     other.stop().await;
@@ -976,15 +1016,12 @@ async fn a_stop_between_two_writes_loses_no_unproven_revocation() {
     partner.rotate(&mut alice).await;
     alice.close().await;
     failed.await.expect("forgetting it failed");
-    let before = primary.apply_calls(Scope::Deployment);
     assert!(in_force(&broker, unproven).await, "applied before that");
-    tokio::time::timeout(WAIT, async {
-        while primary.apply_calls(Scope::Deployment) == before {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("it is tried again");
+    let kept = place(
+        "unproven-revocations",
+        BrokerId::from_key(&partner.key.verifying_key()).as_bytes(),
+    );
+    wait_kept(&primary, kept, false).await;
     broker.stop().await;
     let entries_of_scope = "SELECT count(*) FROM journal_entries WHERE scope = $1";
     let encoded = [SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap())];

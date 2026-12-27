@@ -74,6 +74,7 @@ pub struct Counting<S> {
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     begin_stall: Arc<Mutex<Option<ScopeStall>>>,
+    state_stall: Arc<Mutex<Option<(DedupKey, ScopeStall)>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
 }
 
@@ -95,6 +96,7 @@ impl<S> Counting<S> {
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             begin_stall: Arc::default(),
+            state_stall: Arc::default(),
             register_failure: Arc::default(),
         }
     }
@@ -232,6 +234,21 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Sender<()>,
     ) {
         hold_scope(&self.begin_stall, scope)
+    }
+
+    /// Pause before the next read of what `scope` keeps under `key`.
+    pub fn hold_next_state(
+        &self,
+        scope: Scope,
+        key: DedupKey,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let next = Mutex::default();
+        let pair = hold_scope(&next, scope);
+        *self.state_stall.lock().unwrap() = next.into_inner().unwrap().map(|stall| (key, stall));
+        pair
     }
 
     pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
@@ -566,13 +583,22 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         Ok(found)
     }
 
-    fn state(
+    async fn state(
         &self,
         kind: JournalKind,
         scope: Scope,
         key: DedupKey,
-    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send {
-        self.inner.state(kind, scope, key)
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let stall = self
+            .state_stall
+            .lock()
+            .unwrap()
+            .take_if(|(held, pending)| *held == key && pending.scope == scope);
+        if let Some((_, stall)) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        self.inner.state(kind, scope, key).await
     }
 }
 
