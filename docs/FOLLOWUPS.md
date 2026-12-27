@@ -162,9 +162,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **An expulsion or a removal that is cut off** goes on by itself in the next maintenance round of the daemon that began it (PRD §4.7; `resume_expulsions` in `rtkd-core/src/identity.rs`). If that daemon never starts again, nothing finishes it: the server may keep the member or device out while the other members do not put it out of their spaces. *By hand:* `rtk space remove` in each space.
 - **Every start of an existing installation takes about five seconds.** `rtk daemon run` with its own broker took 4.5 to 5.1 s on a quiet machine, the first `rtk up` 1.4 s, and a daemon joined to a server 1.2 s. That looks like a fixed wait, and nobody has looked for it.
 - **A space made after the backup that was restored** comes back without its members and its messages, because rosters are not journaled.
-- **No command lists the members of an organization.** *By hand:* keep a list of whom you invited.
 - **A log that cannot answer completely looks like a name that nobody has.** The server should answer `503`.
-- **Enrollment requests wait in the memory of one broker node** (`rtk-broker/src/enrollment_relay.rs`). With several nodes the operator's daemon may be attached to another one. *By hand:* carry the claim that `rtk enroll --ticket` prints with `rtk enroll --redeem` and `--accept`.
 - **A passkey for `localhost` belongs to the computer and to no website** (PRD §4.11; `rtkd-core/src/first_device.rs`). Another program of the same account can ask the browser to use it. What it signs names one enrollment, so whoever confirms only steps they started is safe, and the page says so. A name of the organization's own needs a website that the organization serves.
 - **Enrollment through the organization's own sign-in (OIDC)** is not built (PRD §4.2). An invitation or a device code takes its place.
 
