@@ -14,7 +14,7 @@ pub enum BrokerError {
     IncompatiblePrimary,
     /// An embedded sequencer must not run as another computer's copy (§4.4, §5.1).
     #[error(
-        "This personal broker belongs to another machine. Running both copies can create conflicting histories. Keep the original and enroll a separate device in a fresh directory."
+        "This personal broker belongs to another machine. Running both copies can create conflicting histories. Restore the original machine identity or enroll a separate device in a fresh directory. --restored cannot transfer device keys."
     )]
     OtherMachine,
     /// A typed refusal from a decision (policy, wake, sequencing, journal, storage).

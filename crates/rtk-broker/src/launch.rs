@@ -50,6 +50,7 @@ pub struct Launched {
     stop: Stop,
     /// Released once everything stopped.
     held: Option<place::Held>,
+    personal: Option<place::Personal>,
 }
 
 impl Launched {
@@ -248,18 +249,46 @@ async fn launch_with(
     let created = rtk_crypto::private_fs::directory(directory);
     #[cfg(not(windows))]
     let created = std::fs::create_dir_all(directory);
-    created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
+    created.map_err(|e| {
+        BrokerError::Config(format!(
+            "cannot create state directory {}: {e}",
+            directory.display()
+        ))
+    })?;
     let held = hold(directory).await?;
     config.check_primary_layout().await?;
-    if config.state.embedded {
+    let personal = if config.state.embedded {
         place::embedded_machine(directory, true)?;
-    }
+        if (restored
+            || matches!(
+                place::standing(directory).map_err(unusable)?,
+                place::Standing::Copy(_)
+            ))
+            && !crate::keys::has_seed(directory)
+        {
+            return Err(BrokerError::Config(format!(
+                "restore the original broker.seed in {}",
+                directory.display()
+            )));
+        }
+        let keys = BrokerKeys::load_or_create(directory, KT_KEY_NAME)?;
+        Some(place::personal(directory, keys.broker_id(), restored)?)
+    } else {
+        None
+    };
     let mut copied = standing(config, restored)?;
     let statement = operator_statement(&config.operator);
     if !statement.storage().qualified() {
         tracing::warn!(target: "rtk_service", "§19 storage: unqualified. Declare volume or storage-layer encryption and a backup retention bound.");
     }
-    let mut launched = launch_stores(config, &mut copied, enrollment, metadata).await?;
+    let mut launched = launch_stores(
+        config,
+        &mut copied,
+        enrollment,
+        metadata,
+        personal.as_ref().map(|p| p.records.as_path()),
+    )
+    .await?;
     if copied.is_some() && launched.mode() == ServingMode::Serving {
         // Nothing is missing from it, so it is the server.
         if config.state.embedded {
@@ -270,6 +299,7 @@ async fn launch_with(
     }
     launched.copied = copied;
     launched.held = Some(held);
+    launched.personal = personal;
     Ok(launched)
 }
 
@@ -281,7 +311,9 @@ fn unusable(error: std::io::Error) -> BrokerError {
 async fn hold(directory: &std::path::Path) -> BrokerResult<place::Held> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        if let Some(held) = place::hold(directory).map_err(unusable)? {
+        if let Some(held) = place::hold(directory)
+            .map_err(|e| BrokerError::Config(format!("cannot lock {}: {e}", directory.display())))?
+        {
             return Ok(held);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -377,6 +409,7 @@ async fn launch_stores(
     copied: &mut Option<place::Copied>,
     enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    records: Option<&std::path::Path>,
 ) -> BrokerResult<Launched> {
     if enrollment.is_some() && config.server.proxy_ca.is_some() {
         return Err(BrokerError::Config(
@@ -392,20 +425,9 @@ async fn launch_stores(
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
 
-    let records = if config.state.embedded {
-        if copied.is_some() && !crate::keys::has_seed(&config.state.dir) {
-            return Err(BrokerError::Config(
-                "a restored embedded broker needs its original broker.seed".into(),
-            ));
-        }
-        let keys = BrokerKeys::load_or_create(&config.state.dir, KT_KEY_NAME)?;
-        Some(place::records(&config.state.dir, keys.broker_id()).map_err(unusable)?)
-    } else {
-        None
-    };
     match (&config.store, config.journal.targets()?) {
         (StoreConfig::Sqlite { path, spaces }, targets) => {
-            let primary = sqlite_primary(config, path, spaces, records.as_deref(), copied).await?;
+            let primary = sqlite_primary(config, path, spaces, records, copied).await?;
             let restored = copied.is_some();
             match targets {
                 JournalTargets::ObjectStore(store) => {
@@ -426,7 +448,7 @@ async fn launch_stores(
                     evidence: JournalTarget::Sqlite { path: e },
                 } => {
                     let [authority, evidence] =
-                        sqlite_journals(config, a, e, records.as_deref(), copied).await?;
+                        sqlite_journals(config, a, e, records, copied).await?;
                     let restored = copied.is_some();
                     start(
                         config, primary, authority, evidence, false, restored, enrollment, metadata,
@@ -475,7 +497,7 @@ async fn launch_stores(
                     evidence: JournalTarget::Sqlite { path: e },
                 } => {
                     let [authority, evidence] =
-                        sqlite_journals(config, a, e, records.as_deref(), copied).await?;
+                        sqlite_journals(config, a, e, records, copied).await?;
                     let restored = copied.is_some();
                     start(
                         config, primary, authority, evidence, true, restored, enrollment, metadata,
@@ -590,9 +612,12 @@ async fn open_sqlite<T>(
     };
     #[cfg(target_os = "linux")]
     let lock_path = &path;
-    let lock = options
-        .open(lock_path)
-        .map_err(|_| BrokerError::Failed("open SQLite database"))?;
+    let lock = options.open(lock_path).map_err(|e| {
+        BrokerError::Config(format!(
+            "cannot open SQLite database {}: {e}",
+            path.display()
+        ))
+    })?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match lock.try_lock() {
@@ -954,6 +979,7 @@ where
         report,
         copied: None,
         held: None,
+        personal: None,
         stop: Box::new(move || Box::pin(async move { broker.shutdown().await })),
     })
 }

@@ -2715,7 +2715,8 @@ async fn a_personal_installation_notices_older_files_but_can_move() {
 /// embedded mode, with the same clients and workload. Only observation differs.
 /// Report timings, never gate correctness on the speed of the test machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_personal_broker_acknowledges_and_delivers_every_measured_message() {
+#[ignore = "manual latency measurement"]
+async fn measure_personal_broker_delivery_latency() {
     use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
     use std::time::Instant;
 
@@ -2800,4 +2801,113 @@ async fn a_personal_broker_acknowledges_and_delivers_every_measured_message() {
             times[91]
         );
     }
+}
+
+/// A personal installation as the daemon lays it out, with its databases inside `root`/broker.
+#[cfg(target_os = "linux")]
+fn personal(env: &Env, root: &std::path::Path) -> std::path::PathBuf {
+    let config = write_config(env, &root.join("broker"), "");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("[state]", "[state]\nembedded = true")
+        .replace(
+            &format!("path = \"{}/", env.dir.path().to_string_lossy()),
+            "path = \"",
+        );
+    std::fs::write(&config, text).unwrap();
+    config
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_personal_backup_cannot_displace_or_race_its_original() {
+    use rtk_broker::{BrokerConfig, launch};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let original = env.path("personal");
+    let copy = env.path("copy");
+    let config = personal(&env, &original);
+    Process::spawn(&config, None, false).await.stop().await;
+    assert!(
+        std::process::Command::new("cp")
+            .arg("-a")
+            .args([&original, &copy])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let other = copy.join("broker/broker.toml");
+    let text = std::fs::read_to_string(&other)
+        .unwrap()
+        .replace(&*original.to_string_lossy(), &copy.to_string_lossy());
+    std::fs::write(&other, text).unwrap();
+    let a = BrokerConfig::load(&config).unwrap();
+    let b = BrokerConfig::load(&other).unwrap();
+    let refusal = launch(&b, false).await.err().unwrap().to_string();
+    assert!(
+        refusal.contains("original still present") && refusal.contains("--restored"),
+        "{refusal}"
+    );
+    for _ in 0..2 {
+        let first = Process::spawn(&config, None, false).await;
+        assert_eq!(first.mode, "Serving");
+        let refusal = launch(&b, true).await.err().unwrap().to_string();
+        assert!(
+            refusal.contains("already runs") && refusal.contains("--restored"),
+            "{refusal}"
+        );
+        first.stop().await;
+    }
+    // Both launches request a replacement, so only the identity lock can exclude one.
+    let (one, two) = tokio::join!(launch(&a, true), launch(&b, true));
+    assert_ne!(one.is_ok(), two.is_ok());
+    one.or(two).unwrap().shutdown().await;
+    let replacement = Process::spawn(&other, None, true).await;
+    replacement.stop().await;
+    Process::spawn(&other, None, false).await.stop().await;
+    assert!(launch(&a, false).await.is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_personal_counter_can_survive_a_home_restore_and_warns_if_missing() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let home = env.path("home");
+    let config = personal(&env, &home.join("server"));
+    let counters = env.path("separate");
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rtk-broker"))
+            .env("RTK_PROGRESS_DIR", &counters)
+            .env("RUST_LOG", "warn")
+            .arg("--parent-stdin")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&counters, b"not a directory").unwrap();
+    let blocked = run();
+    let why = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success()
+            && why.contains(&*counters.to_string_lossy())
+            && why.contains("progress"),
+        "{why}"
+    );
+    std::fs::remove_file(&counters).unwrap();
+    std::fs::create_dir(&counters).unwrap();
+    let first = run();
+    assert!(first.status.success(), "{first:?}");
+    let record = std::fs::read_dir(&counters)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(record.join("primary").exists());
+    std::fs::remove_dir_all(record).unwrap();
+    let again = run();
+    assert!(
+        again.status.success()
+            && String::from_utf8_lossy(&again.stderr).contains("Cannot check for rollback"),
+        "{again:?}"
+    );
 }

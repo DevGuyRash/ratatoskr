@@ -93,7 +93,9 @@ impl Database {
         record: &Path,
     ) -> StoreResult<(Self, bool)> {
         let connection = Connection::open(path).map_err(error)?;
-        let progress = Progress::load(record)?;
+        let progress = Progress::load(record).map_err(|error| {
+            StoreError::Backend(format!("progress record {}: {error}", record.display()))
+        })?;
         let current = version(&connection)?;
         let older = current < progress.seen;
         if current > progress.seen {

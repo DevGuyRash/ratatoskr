@@ -758,6 +758,30 @@ async fn base(report: &mut Report) {
     );
     let endpoint_state = Service::Endpoint.state();
     let slack = Service::parse("bridge-slack").unwrap();
+    // Before provisioning a remote broker, exercise the real ProtectSystem=strict mount.
+    for service in [Service::Endpoint, slack] {
+        let name = service.name();
+        eventually("the installed personal broker", || {
+            let up = rtk(OPERATOR, &["--service", &name, "up"], b"");
+            let state = service.state();
+            let listening = fs::read_to_string(state.join("broker/port"))
+                .ok()
+                .and_then(|port| port.trim().parse::<u16>().ok())
+                .is_some_and(|port| {
+                    std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
+                });
+            let observed = fs::read_dir(state).unwrap().flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".ratatoskr-progress-")
+                    && entry.path().join("primary").is_file()
+            });
+            (listening && observed)
+                .then_some(())
+                .ok_or_else(|| format!("{name}: {up}"))
+        });
+    }
     let bootstrap = |directory: &Path| -> rtkd_core::endpoint::PublicBootstrap {
         rtk_codec::from_slice(&fs::read(directory.join("endpoint-bootstrap.rce")).unwrap()).unwrap()
     };

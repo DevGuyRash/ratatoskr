@@ -256,10 +256,31 @@ pub(crate) fn embedded_machine(directory: &Path, bind: bool) -> crate::BrokerRes
     Ok(())
 }
 
-/// §5.1. Keep the observations alongside the installation, outside DIR/broker and DIR itself.
-/// Use the broker identity so renaming DIR or making a fresh installation is harmless.
-pub(crate) fn records(directory: &Path, broker: rtk_proto::BrokerId) -> io::Result<PathBuf> {
-    let directory = directory.canonicalize()?;
+/// §5.1. The identity lock also covers two installations with disjoint writable volumes.
+/// Linux abstract sockets need no writable host directory. The record lock also protects
+/// shared volumes across network namespaces.
+pub(crate) struct Personal {
+    pub records: PathBuf,
+    _held: Held,
+    #[cfg(target_os = "linux")]
+    _identity: std::os::unix::net::UnixDatagram,
+    #[cfg(not(target_os = "linux"))]
+    _identity: Held,
+}
+
+fn at(path: &Path, error: impl std::fmt::Display) -> crate::BrokerError {
+    crate::BrokerError::Config(format!(
+        "personal broker progress in {}: {error}",
+        path.display()
+    ))
+}
+
+pub(crate) fn personal(
+    directory: &Path,
+    broker: rtk_proto::BrokerId,
+    restored: bool,
+) -> crate::BrokerResult<Personal> {
+    let directory = directory.canonicalize().map_err(|e| at(directory, e))?;
     let installation = if directory.ends_with("broker") {
         directory.parent().unwrap_or(&directory)
     } else {
@@ -269,8 +290,32 @@ pub(crate) fn records(directory: &Path, broker: rtk_proto::BrokerId) -> io::Resu
         ".ratatoskr-progress-{}",
         data_encoding::HEXLOWER.encode(broker.as_bytes())
     );
-    let parent = installation.parent().unwrap_or(installation);
-    let records = parent.join(&name);
+    let advice = format!(
+        "Stop the original first. For an intentional replacement run rtkd broker --config '{}' --restored once.",
+        directory.join("broker.toml").display()
+    );
+    let busy = || {
+        at(
+            &directory,
+            format!("this broker already runs on this machine. {advice}"),
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let identity = {
+        use std::os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixDatagram},
+        };
+        let addr =
+            SocketAddr::from_abstract_name(name.as_bytes()).map_err(|e| at(&directory, e))?;
+        UnixDatagram::bind_addr(&addr).map_err(|e| {
+            if e.kind() == io::ErrorKind::AddrInUse {
+                busy()
+            } else {
+                at(&directory, e)
+            }
+        })?
+    };
     let create = |path: &Path| -> io::Result<()> {
         #[cfg(windows)]
         rtk_crypto::private_fs::directory(path)?;
@@ -287,18 +332,95 @@ pub(crate) fn records(directory: &Path, broker: rtk_proto::BrokerId) -> io::Resu
                 || meta.mode() & 0o077 != 0
                 || meta.uid() != directory.metadata()?.uid()
             {
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(io::Error::other(
+                    "expected a private directory owned by the broker user",
+                ));
             }
         }
         Ok(())
     };
-    // A service may own only its state directory. Still cover replacement of its broker files.
-    match create(&records) {
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !records.try_exists()? => {
-            let local = installation.join(name);
-            create(&local)?;
-            Ok(local)
+    #[cfg(not(target_os = "linux"))]
+    let identity = {
+        let lock = std::env::temp_dir().join(&name);
+        create(&lock).map_err(|e| at(&lock, e))?;
+        hold(&lock).map_err(|e| at(&lock, e))?.ok_or_else(busy)?
+    };
+    let local = installation.join(&name);
+    let parent = installation.parent().unwrap_or(installation);
+    let sibling = parent.join(&name);
+    let acquire = |path: &Path| {
+        create(path)?;
+        hold(path)
+    };
+    let (records, held) = if let Some(root) = std::env::var_os("RTK_PROGRESS_DIR") {
+        let records = PathBuf::from(root).join(&name);
+        if !records.is_absolute() {
+            return Err(at(&records, "RTK_PROGRESS_DIR must be absolute"));
         }
-        result => result.map(|()| records),
+        let held = acquire(&records).map_err(|e| at(&records, e))?;
+        (records, held)
+    } else {
+        let local_records = || {
+            acquire(&local)
+                .map(|held| (local.clone(), held))
+                .map_err(|e| at(&local, e))
+        };
+        if local.try_exists().map_err(|e| at(&local, e))? {
+            local_records()?
+        } else {
+            match acquire(&sibling) {
+                Ok(held) => (sibling, held),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    local_records()?
+                }
+                Err(e) => return Err(at(&sibling, e)),
+            }
+        }
+    };
+    let held = held.ok_or_else(busy)?;
+    // The shared owner survives an in-place rollback. The local one accompanies a copy
+    // even if the copy is tried under an entirely different parent.
+    let owner = records.join("owner");
+    let origin = directory.join("progress-owner");
+    let read = |path: &Path| -> crate::BrokerResult<Option<PathBuf>> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| at(path, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(at(path, e)),
+        }
+    };
+    if !restored
+        && let Some(original) = read(&owner)?.or(read(&origin)?)
+        && original != directory
+        && original
+            .join("broker.seed")
+            .try_exists()
+            .map_err(|e| at(&original, e))?
+    {
+        return Err(at(
+            &directory,
+            format!("original still present at {}. {advice}", original.display()),
+        ));
     }
+    if (origin.exists() || directory.join("generation").exists())
+        && !records.join("primary").exists()
+    {
+        tracing::warn!(target:"rtk_service", "missing progress in {}. Cannot check for rollback. {advice}", records.display());
+    }
+    let bytes = serde_json::to_vec(&directory).map_err(|e| at(&directory, e))?;
+    for path in [&origin, &owner] {
+        crate::witnessing::persist(path, &bytes).map_err(|e| at(path, e))?;
+    }
+    Ok(Personal {
+        records,
+        _held: held,
+        _identity: identity,
+    })
 }
