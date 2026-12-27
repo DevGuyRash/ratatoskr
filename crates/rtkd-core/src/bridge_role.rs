@@ -804,7 +804,7 @@ async fn round<G: Gate + 'static>(
         Ok(adoptions) => {
             for adoption in adoptions {
                 if let rtk_bridges::bridge::Adoption::Rejected(registration, outcome) = adoption {
-                    tracing::warn!(%registration, %outcome, "bridge attachment rejected");
+                    tracing::warn!(target: "rtk_service", %registration, %outcome, "bridge attachment rejected");
                 }
             }
         }
