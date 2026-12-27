@@ -11658,6 +11658,7 @@
                 "wake-downgraded: not-in-space",
                 "secret-use-denied",
                 "secret-use-denied: outside adapter",
+                "secret-use-denied: rate-limit",
                 "outcome-unknown",
                 "outcome-unknown: evidence-gap",
                 "bound-violated:kt-max-staleness",
@@ -13017,6 +13018,7 @@
                 "wake-downgraded: not-in-space",
                 "secret-use-denied",
                 "secret-use-denied: outside adapter",
+                "secret-use-denied: rate-limit",
                 "outcome-unknown",
                 "outcome-unknown: evidence-gap",
                 "bound-violated:kt-max-staleness",
@@ -14234,6 +14236,38 @@
                 },
                 "kind": {
                   "const": "secret",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Continue the local secret history at this inclusive ledger sequence.",
+              "properties": {
+                "id": {
+                  "properties": {
+                    "after": {
+                      "format": "uint64",
+                      "maximum": 18446744073709551615,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "handle": {
+                      "$ref": "#/$defs/SecretHandleId"
+                    }
+                  },
+                  "required": [
+                    "handle",
+                    "after"
+                  ],
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "secret-ledger",
                   "type": "string"
                 }
               },
@@ -28828,7 +28862,7 @@
             },
             "secrets": {
               "default": [],
-              "description": "Handles of secrets of this space that the delegate may have used for it, with\n`secret.use` or `run`. The caller holds `secret:use` itself. The delegate is\nnot given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. Not for `GD`.",
+              "description": "Handles of secrets of this space that the delegate may have used for it, with\n`secret.use` or `run`. The caller holds `secret:use` itself. The delegate is\nnot given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. A `GD` can request bound uses only, through a separated gateway custodian.",
               "items": {
                 "$ref": "#/$defs/SecretHandleId"
               },
@@ -29024,7 +29058,7 @@
         },
         "secrets": {
           "default": [],
-          "description": "Handles of secrets of this space that the delegate may have used for it, with\n`secret.use` or `run`. The caller holds `secret:use` itself. The delegate is\nnot given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. Not for `GD`.",
+          "description": "Handles of secrets of this space that the delegate may have used for it, with\n`secret.use` or `run`. The caller holds `secret:use` itself. The delegate is\nnot given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. A `GD` can request bound uses only, through a separated gateway custodian.",
           "items": {
             "$ref": "#/$defs/SecretHandleId"
           },
