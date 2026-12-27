@@ -3565,6 +3565,40 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         .accept(payload, creator.facts(rtk_proto::IngestOrigin::Generate))
         .await
         .unwrap();
+    // Both credentials are provisioned locally. Once serving remotely,
+    // this installation requires independent evidence for another principal.
+    let mac = random32();
+    let mut verify = bound(
+        "webhook-verify",
+        "verify",
+        "standard-webhooks-hmac",
+        executable(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    verify.charged = true;
+    verify.response_alphabet = rtk_secrets::ledger::Charge::bits(2).unwrap();
+    verify.parameters = BTreeMap::from([
+        ("msg_id".into(), fixed("event1")),
+        (
+            "timestamp".into(),
+            ParameterRule::Integer {
+                min: 0,
+                max: 17179869184,
+            },
+        ),
+        ("signature".into(), ParameterRule::Text { max_bytes: 2048 }),
+    ]);
+    content_rule(&mut verify);
+    let p2 = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::MacKey,
+        vec![verify.clone()],
+        Some(1),
+        env.now(),
+    );
+    import(&custodian, &creator, &p2, &mac, env.now()).await;
     let cell = Cell::register(&custodian, env.now()).await;
     let ca = rtk_testkit::TestCa::new();
     let server_cert = ca.issue_localhost();
@@ -3711,38 +3745,6 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     );
     // A charged operation deliberately takes a 20-second slot; the remote transport must
     // allow the full slot instead of inheriting a short ordinary HTTP request deadline.
-    let mac = random32();
-    let mut verify = bound(
-        "webhook-verify",
-        "verify",
-        "standard-webhooks-hmac",
-        executable(),
-        MraClass::Mra3,
-        EffectClass::E1,
-    );
-    verify.charged = true;
-    verify.response_alphabet = rtk_secrets::ledger::Charge::bits(2).unwrap();
-    verify.parameters = BTreeMap::from([
-        ("msg_id".into(), fixed("event1")),
-        (
-            "timestamp".into(),
-            ParameterRule::Integer {
-                min: 0,
-                max: 17179869184,
-            },
-        ),
-        ("signature".into(), ParameterRule::Text { max_bytes: 2048 }),
-    ]);
-    content_rule(&mut verify);
-    let p2 = policy(
-        &creator,
-        custodian.identity().custodian_key,
-        SecretKind::MacKey,
-        vec![verify.clone()],
-        Some(1),
-        env.now(),
-    );
-    import(&custodian, &creator, &p2, &mac, env.now()).await;
     fixture_feed(&custodian, p2.handle, &broker, env.now()).await;
     let signature = format!(
         "v1,{}",
@@ -3810,7 +3812,20 @@ async fn a_custodian_served_to_another_machine_lets_no_value_out() {
         let origin = rtk_proto::IngestOrigin::Generate;
         let request = creator.request(&policy, origin, named, 0, env.now());
         let spec = rtk_custodian::protocol::GenerateSpec::Ed25519SigningKey;
-        custodian.generate(&creator.context(), request, spec).await
+        let phone = device_key();
+        let mut confirmed = creator
+            .confirm_with_grants(&phone, &policy, &[], env.now())
+            .statement;
+        confirmed.class = rtk_proto::CeremonyClass::SecretActivation;
+        let approval = rtk_custodian::ingest::CreationApproval {
+            confirmation: rtk_proto::Signed::sign(confirmed, &phone).unwrap(),
+            device_key: phone.verifying_key(),
+            grants: vec![],
+            delivery: Default::default(),
+        };
+        custodian
+            .generate_confirmed(&creator.context(), request, spec, Some(&approval))
+            .await
     };
     let before = generated().await;
     assert!(matches!(before, IngestAnswer::Sealed { .. }), "{before:?}");
