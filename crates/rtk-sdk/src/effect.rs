@@ -2991,8 +2991,12 @@ fn inherit_attempt_history(
             log.key_started.map_or(at, |prior| prior.min(at))
         });
     }
-    if log.record.as_ref() != Some(latest) {
-        log.duplicates = sends.saturating_sub(1);
+    // PB1 already counted the reservation, which has no journal position yet.
+    let inherited = sends.saturating_sub(1);
+    if log.record.is_none() || (log.record_acked && log.record.as_ref() != Some(latest)) {
+        log.duplicates = inherited;
+    } else if last_closed.is_some() && log.record_acked {
+        log.duplicates = log.duplicates.min(inherited);
     }
     Ok(())
 }

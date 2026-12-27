@@ -191,6 +191,7 @@ pub(super) fn reopen_reservation(ctx: &Ctx<'_>, space: SpaceId, request: Request
     log.attempts.retain(|attempt| *attempt != id);
     log.disclosure = None;
     log.approvals.clear();
+    log.record = None;
     inherit_attempt_history(ctx, &mut log, &records)?;
     let contract = log.extension.take();
     journaled_elsewhere(ctx, &mut log, prior.clone())?;
