@@ -294,8 +294,9 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     // ---- Every step can be cut off, and the next round goes on from there ----
     // A rotation that cannot be sent: its end of the old value is published once, not at every
     // try, or it would use up what a real revocation needs.
-    let position = async || {
-        let other = SecretHandleId::from_bytes([99; 16]);
+    // A second revocation of the same target returns its original position.
+    let position = async |probe| {
+        let other = SecretHandleId::from_bytes([probe; 16]);
         match agent
             .client
             .revoke_secret(space, other, None)
@@ -308,7 +309,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     };
     let stuck = given(&desk).await;
     eventually("one to rotate", || has(&laptop, stuck)).await;
-    let before = position().await;
+    let before = position(97).await;
     let next = credential(space, VALUE_LEN, &[(me, 5)], &[]);
     let plan = replace(&desk, next, Some(stuck)).await.unwrap();
     staged(&plan, &fresh()).await;
@@ -321,12 +322,12 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         !has(&laptop, stuck).await
     })
     .await;
-    assert_eq!(position().await, before + 1, "only this question's own");
+    assert_eq!(position(98).await, before + 1, "only this question's own");
     cut("secret.sent.before");
     failpoints::remove("secret.replaced.before_publication");
     tokio::time::sleep(Duration::from_secs(35)).await;
     assert_eq!(
-        position().await,
+        position(99).await,
         before + 3,
         "one entry for the rotation, and one for each of these questions"
     );
