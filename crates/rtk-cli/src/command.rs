@@ -2624,7 +2624,7 @@ async fn seal_deposit(
     invocation: &mut Invocation,
     deposit: crate::Deposit,
     state_dir: Option<&Path>,
-) -> Result<(), (Outcome, String)> {
+) -> Result<(), NativeRefusal> {
     let malformed = |what: &str| (Outcome::Malformed, what.to_owned());
     let passphrase = deposit
         .passphrase
@@ -3035,10 +3035,34 @@ async fn native_kt_checkpoint(
     })
 }
 
+/// Why a link was not opened, and after how long trying again may help.
+struct NativeRefusal {
+    outcome: Outcome,
+    reason: String,
+    retry_after: Option<rtk_types::DurationMs>,
+}
+impl NativeRefusal {
+    fn emit(self, operation: OperationId, json_mode: bool) -> i32 {
+        let mut value = reported(operation, self.outcome, Some(&self.reason));
+        value["reply"]["retry_after"] = serde_json::json!(self.retry_after);
+        emit_line(render(&value, json_mode));
+        response_exit_code(&value)
+    }
+}
+impl From<(Outcome, String)> for NativeRefusal {
+    fn from((outcome, reason): (Outcome, String)) -> Self {
+        Self {
+            outcome,
+            reason,
+            retry_after: None,
+        }
+    }
+}
+
 async fn native_open(
     native: NativeOpen,
     state_dir: Option<&Path>,
-) -> Result<rtk_links::linkbox::OpenedBox, (Outcome, String)> {
+) -> Result<rtk_links::linkbox::OpenedBox, NativeRefusal> {
     let state = state_dir
         .map(Path::to_owned)
         .unwrap_or_else(crate::default_state_dir);
@@ -3073,7 +3097,13 @@ async fn native_open(
         },
     )
     .await
-    .map_err(|error| (error.outcome(), "link box fetch".to_owned()))?;
+    .map_err(|error| NativeRefusal {
+        outcome: error.outcome(),
+        reason: error
+            .explanation()
+            .unwrap_or_else(|| "link box fetch".to_owned()),
+        retry_after: error.retry_after(),
+    })?;
     let link = rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
         .map_err(|error| (error.outcome(), "link public URL".to_owned()))?
         .id();
@@ -3093,10 +3123,10 @@ async fn native_open(
     let lookup = native_kt_lookup(&fetcher, &origin, creator).await?;
     let checkpoint = native_kt_checkpoint(&fetcher, &origin).await?;
     if checkpoint.head().origin != trust.origin {
-        return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()));
+        return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()).into());
     }
     let now = rtk_env::SystemClock.now();
-    compute
+    let opened = compute
         .submit(move || {
             let freshness = rtk_kt::evaluate_freshness(
                 &checkpoint,
@@ -3113,7 +3143,8 @@ async fn native_open(
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
         .await
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
-        .map_err(|error| (error.outcome(), "link provenance".to_owned()))
+        .map_err(|error| (error.outcome(), "link provenance".to_owned()))?;
+    Ok(opened)
 }
 
 fn emit_native_open(
@@ -4938,21 +4969,14 @@ where
         .clone()
         .or_else(|| daemon_state_for_socket(&socket, None, explicit_socket).ok());
     if let Some(deposit) = invocation.deposit.take()
-        && let Err((outcome, reason)) =
-            seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
+        && let Err(refusal) = seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
     {
-        let value = reported(operation, outcome, Some(&reason));
-        emit_line(render(&value, cli.json));
-        return response_exit_code(&value);
+        return refusal.emit(operation, cli.json);
     }
     if let Some(native) = invocation.native_open.take() {
         return match native_open(native, trusting.as_deref()).await {
             Ok(opened) => emit_native_open(operation, opened, cli.json),
-            Err((outcome, reason)) => {
-                let value = reported(operation, outcome, Some(&reason));
-                emit_line(render(&value, cli.json));
-                response_exit_code(&value)
-            }
+            Err(refusal) => refusal.emit(operation, cli.json),
         };
     }
     let authorization = if let Some(installed) = &installed {

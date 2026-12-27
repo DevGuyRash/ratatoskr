@@ -2188,7 +2188,7 @@ pub(crate) fn reported_with_retry(
         "operation": operation, "schema": operation.spec().schema_id(),
         "reply": { "status": "reported", "outcome": outcome,
             "result": null, "proposal_id": proposal,
-            "retry_after": if outcome == Outcome::Overloaded { Some(retry.unwrap_or(rtk_types::DurationMs::from_millis(100))) } else { None },
+            "retry_after": retry.or_else(|| (outcome == Outcome::Overloaded).then(|| rtk_types::DurationMs::from_millis(100))),
             "reason": reason }
     });
     if let Err(error) = validate(operation, &value) {
@@ -2260,7 +2260,13 @@ async fn execute<E: ApiExecutor>(
     let result = tokio::time::timeout(deadline, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.reason())?,
+        Ok(Err(error)) => reported_with_retry(
+            id,
+            error.outcome(),
+            error.proposal(),
+            error.reason(),
+            error.retry_after(),
+        )?,
         Err(_) if id == OperationId::Enroll => {
             reported(id, Outcome::TimedOut, None, Some(ENROLL_TIMEOUT))?
         }

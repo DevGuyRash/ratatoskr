@@ -71,9 +71,7 @@ pub(crate) async fn fetch(
     mut open: OpenUrl,
     network: &rtk_net::Network,
 ) -> Result<(Zeroizing<Vec<u8>>, rtk_links::urls::Fragment)> {
-    let boxed = rtk_links::client::fetch_box(network, &mut open, true)
-        .await
-        .map_err(mapped)?;
+    let boxed = rtk_links::client::fetch_box(network, &mut open, true).await?;
     Ok((boxed, open.fragment))
 }
 
