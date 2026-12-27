@@ -185,11 +185,17 @@ async fn close_during_pause(https: &Https, pause: &failpoints::SleepHandle) {
     // The serial driver runs on the test thread, outside the worker pool.
     // Wait here before doing any database I/O on the paused runtime.
     assert!(pause.wait_until_held(WAIT));
+    // Wake another worker in case the one held was next to drive sockets.
+    tokio::spawn(async {}).await.unwrap();
     https
         .frames(vec![
             Frame::wrap(2, &rtk_proto::SessionClose { reason: None }).unwrap(),
         ])
         .await;
+    // A successful POST alone could carry a refused close. A new
+    // authenticated poll must no longer find this session.
+    let poll = https.authed("GET", "/v1/poll?wait_ms=1", Vec::new()).await;
+    assert_eq!(poll.status, 401, "the session must be gone before release");
     assert!(pause.is_held(), "the session closed during the pause");
 }
 
