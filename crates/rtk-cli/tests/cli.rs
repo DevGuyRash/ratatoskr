@@ -206,3 +206,20 @@ fn inbox_and_watch_start_with_an_immediate_bounded_page() {
         assert_eq!(body["replied_to"], false);
     }
 }
+
+#[test]
+fn open_guest_link_warns_about_the_redeemers_server() {
+    let help = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"))
+        .args(["invite", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let text = String::from_utf8_lossy(&help.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("redeemer's server sees the ticket in cleartext"),
+        "{text}"
+    );
+}
