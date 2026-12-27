@@ -290,7 +290,7 @@ pub(crate) fn same_directory(one: &Path, other: &Path) -> io::Result<bool> {
     }
 }
 
-fn advice(directory: &Path) -> String {
+pub(crate) fn advice(directory: &Path) -> String {
     format!(
         "Stop the original. For a complete replacement, move the original away and start normally. If anything may be missing, check [state] dir and run rtkd broker --config '{}' --restored once. With local journals that permanently blocks authority changes and E2/E3 work.",
         directory.join("broker.toml").display()
@@ -305,7 +305,7 @@ pub(crate) fn progress_error(
     at(
         path,
         format!(
-            "{error}. Check free space and quota. Restore private access for the broker user or repair the counters. If they are lost, set the damaged folder aside before declaring a restore. {}",
+            "{error}. Check free space and quota. Restore private access for the broker user or repair the counters. If they are lost, set only the damaged counter folder aside before declaring a restore. {}",
             advice(directory)
         ),
     )
@@ -320,6 +320,49 @@ fn original_present(
         return Ok(false);
     }
     Ok(crate::keys::existing_broker(original)? == broker)
+}
+
+/// Each path is independent evidence. The last address in this parent may
+/// point back here even when the copy remembers another installation.
+fn check_owner(
+    path: &Path,
+    directory: &Path,
+    broker: rtk_proto::BrokerId,
+) -> crate::BrokerResult<()> {
+    let original: PathBuf = match std::fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| progress_error(directory, path, e))?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(progress_error(directory, path, e)),
+    };
+    match original_present(&original, directory, broker) {
+        Ok(false) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(())
+        }
+        Ok(true) => Err(at(
+            directory,
+            format!(
+                "original still present at {}. {}",
+                original.display(),
+                advice(directory)
+            ),
+        )),
+        Err(e) => Err(at(
+            &original,
+            format!(
+                "cannot verify original for {}: {e}. Restore access to the original and retry. {}",
+                directory.display(),
+                advice(directory)
+            ),
+        )),
+    }
 }
 
 impl Personal {
@@ -462,37 +505,10 @@ pub(crate) fn personal(
     if let Some(path) = previous {
         create(path).map_err(|e| failed(path, e))?;
     }
-    let owner = records.join("owner");
     let origin = directory.join("progress-owner");
-    let read = |path: &Path| -> crate::BrokerResult<Option<PathBuf>> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| progress_error(&directory, path, e)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(failed(path, e)),
-        }
-    };
-    if !restored && let Some(original) = read(&owner)?.or(read(&origin)?) {
-        match original_present(&original, &directory, broker) {
-            Ok(false) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Ok(true) => {
-                return Err(at(
-                    &directory,
-                    format!("original still present at {}. {advice}", original.display()),
-                ));
-            }
-            Err(e) => {
-                return Err(at(
-                    &original,
-                    format!(
-                        "cannot verify original for {}: {e}. Restore access to the original and retry. {advice}",
-                        directory.display()
-                    ),
-                ));
-            }
-        }
+    if !restored {
+        check_owner(&records.join("owner"), &directory, broker)?;
+        check_owner(&origin, &directory, broker)?;
     }
     if let Some(path) = previous {
         rtk_store::inherit_progress(path, &records)

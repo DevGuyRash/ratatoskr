@@ -259,12 +259,12 @@ async fn launch_with(
     config.check_primary_layout().await?;
     let personal = if config.state.embedded {
         place::embedded_machine(directory, true)?;
-        if (restored
-            || matches!(
-                place::standing(directory).map_err(unusable)?,
-                place::Standing::Copy(_)
-            ))
-            && !crate::keys::has_seed(directory)
+        if !crate::keys::has_seed(directory)
+            && (restored
+                || matches!(
+                    place::standing(directory).map_err(unusable)?,
+                    place::Standing::Copy(_)
+                ))
         {
             return Err(BrokerError::Config(format!(
                 "restore the original broker.seed in {}",
@@ -324,7 +324,7 @@ async fn hold(directory: &std::path::Path) -> BrokerResult<place::Held> {
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(BrokerError::Config(format!(
-                "a broker already runs on {}",
+                "a broker already runs on {}. Stop it before trying to start another.",
                 directory.display()
             )));
         }
@@ -372,13 +372,24 @@ impl BrokerConfig {
 fn standing(config: &BrokerConfig, restored: bool) -> BrokerResult<Option<place::Copied>> {
     use place::{Copied, Standing};
     let directory = config.state.dir.as_path();
-    match place::standing(directory).map_err(unusable)? {
+    let claim_error = |error: std::io::Error| {
+        if config.state.embedded {
+            BrokerError::Config(format!(
+                "cannot access the restore marker in {}: {error}. Check permissions and free space before retrying. {}",
+                directory.display(),
+                place::advice(directory)
+            ))
+        } else {
+            unusable(error)
+        }
+    };
+    match place::standing(directory).map_err(claim_error)? {
         Standing::Moved(moved) => Err(BrokerError::Config(format!(
             "this server was moved into {} by a final backup; run it where that was restored",
             moved.to.display()
         ))),
         _ if restored => {
-            place::declare_copy(directory).map_err(unusable)?;
+            place::declare_copy(directory).map_err(claim_error)?;
             Ok(Some(Copied::Declared))
         }
         Standing::Here => Ok(None),
