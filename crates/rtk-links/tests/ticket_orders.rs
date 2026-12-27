@@ -68,8 +68,8 @@ async fn hold(world: &World, redemption: &Signed<Redemption>, point: &'static st
 
 /// A guest looks whether its reservation is over while the creator takes the last use of the link
 /// for it. Before the reservation's end it is not told that it is over, wherever its look is at that
-/// moment.
-async fn polling_while_the_last_use_is_taken(point: &'static str) {
+/// moment, and also when the link is revoked before the look goes on.
+async fn polling_while_the_last_use_is_taken(point: &'static str, then_revoked: bool) {
     let _alone = POINTS_IN_USE.lock().await;
     let world = World::in_memory().await;
     let looks = async {
@@ -81,6 +81,9 @@ async fn polling_while_the_last_use_is_taken(point: &'static str) {
         let look = hold(&world, &guest, point).await;
         assert!(look.held());
         link.use_turn(&store, &guest, 0).await.unwrap();
+        if then_revoked {
+            world.revoke(id(70)).await;
+        }
         assert!(!look.go_on().await, "declined while its use was taken");
         let after = hold(&world, &guest, point).await;
         assert!(!after.go_on().await, "declined after its use was taken");
@@ -89,11 +92,18 @@ async fn polling_while_the_last_use_is_taken(point: &'static str) {
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn polling_across_the_last_use_is_not_a_decline() {
-    polling_while_the_last_use_is_taken(POINTS[0]).await;
+    polling_while_the_last_use_is_taken(POINTS[0], false).await;
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn polling_across_the_last_use_after_the_links_row_is_not_a_decline() {
-    polling_while_the_last_use_is_taken(POINTS[1]).await;
+    polling_while_the_last_use_is_taken(POINTS[1], false).await;
+}
+/// The walk below holds a look across one step. This one is held across two.
+#[tokio::test(flavor = "multi_thread")]
+async fn polling_across_the_last_use_and_the_links_revocation_is_not_a_decline() {
+    for point in POINTS {
+        polling_while_the_last_use_is_taken(point, true).await;
+    }
 }
 
 /// What can happen next. The number is a place in [`REDEEMERS`].
