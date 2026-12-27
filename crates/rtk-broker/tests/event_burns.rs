@@ -15,6 +15,7 @@ use rtk_types::{
 use std::sync::Arc;
 
 on_both! {
+    replay_reserves_the_deleted_message_number => restored_burn;
     a_restore_cannot_skip_a_lost_predecessor_to_close => lost_before_close;
     idle_feed_time_and_claims_survive_clock_rollback => idle_feed;
     editors_cannot_extend_a_projected_right => editor;
@@ -920,6 +921,15 @@ async fn feed_time(
     key: &rtk_crypto::VerifyingKey,
     space: SpaceId,
 ) -> Timestamp {
+    feed_page(client, key, space)
+        .await
+        .head
+        .verify(key)
+        .unwrap()
+        .at
+}
+
+async fn feed_page(client: &mut Client, key: &rtk_crypto::VerifyingKey, space: SpaceId) -> Page {
     let query = Query {
         space,
         after: 0,
@@ -933,7 +943,8 @@ async fn feed_time(
     });
     let response = client.call_frame(frame).await;
     let page: Signed<Page> = rtk_codec::from_slice(&response.body).unwrap();
-    page.verify(key).unwrap().head.verify(key).unwrap().at
+    page.verify(key).unwrap();
+    page.statement
 }
 
 async fn idle_feed(env: Env) {
@@ -1032,5 +1043,68 @@ async fn lost_before_close(env: Env) {
         .await,
         0
     );
+    broker.stop().await;
+}
+
+async fn restored_burn(env: Env) {
+    use rtk_broker::wire::{AuthorityAck, BurnSubmit};
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    send_text(&mut owner, space, 0, b"before backup").await;
+    owner.close().await;
+    broker.stop().await;
+    let restored = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let sent = send_text(&mut owner, space, 0, b"ordinary message").await;
+    let target = sequenced(&sent).0;
+    let burn = BurnSubmit {
+        request: Signed::sign(
+            rtk_proto::BurnRequest {
+                target,
+                requester: id.device,
+                requested_at: now(),
+            },
+            &id.key,
+        )
+        .unwrap(),
+    };
+    open_or_refusal::<AuthorityAck>(&owner.call(&burn).await).unwrap();
+    owner.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let page = feed_page(&mut owner, &broker.key, space).await;
+    assert!(page.entries.iter().any(|entry| {
+        entry
+            .verify(&broker.key)
+            .unwrap()
+            .proof
+            .as_ref()
+            .is_some_and(|(t, _)| t.statement.seq == target.seq)
+    }));
+    let notice = target.seq.0 + 1;
+    assert_eq!(page.head.verify(&broker.key).unwrap().through.0, notice);
+    assert_eq!(
+        env.query_count_in(
+            &restored,
+            Db::Primary,
+            "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Int(notice.try_into().unwrap())
+            ]
+        )
+        .await,
+        1
+    );
+    let next = send_text(&mut owner, space, 0, b"after restore").await;
+    assert_eq!(sequenced(&next).0.seq.0, notice + 1);
+    owner.close().await;
     broker.stop().await;
 }
