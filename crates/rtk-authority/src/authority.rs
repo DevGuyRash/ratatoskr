@@ -252,9 +252,10 @@ impl PrincipalRecord {
 
     /// The recovery signer the device set began with.
     pub fn first_recovery_key(&self) -> Option<VerifyingKey> {
-        self.recoveries
-            .first()
-            .map(|recovery| recovery.signer)
+        self.recovery_binding
+            .as_ref()
+            .map(|binding| binding.statement.key)
+            .or_else(|| self.recoveries.first().map(|recovery| recovery.signer))
             .or(self.recovery_key)
     }
 
@@ -2048,6 +2049,23 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         admission: rtk_identity::RecoveryAdmission,
     ) -> Result<PrincipalRecord> {
+        self.recover(admission, false).await
+    }
+
+    /// Separate authority (§4.6). Its driver has read the whole journal and
+    /// must have seen the same first signer as the owner registered.
+    pub async fn recover_journaled(
+        &self,
+        admission: rtk_identity::RecoveryAdmission,
+    ) -> Result<PrincipalRecord> {
+        self.recover(admission, true).await
+    }
+
+    async fn recover(
+        &self,
+        admission: rtk_identity::RecoveryAdmission,
+        require_journal: bool,
+    ) -> Result<PrincipalRecord> {
         let c = &admission.certificate.statement;
         let pk = key("principal", &c.principal)?;
         let mut tx = self.begin_kt().await?;
@@ -2055,6 +2073,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let now = self.clock.now();
         if record.revoked || now >= record.enrollment.credential.statement.expiry {
             return Err(missing());
+        }
+        let history = self.device_history(c.principal).await?;
+        let registered = history.first_code.or(record.first_recovery_key());
+        match &history.journal_binding {
+            Some(binding) if Some(binding.statement.key) != registered => return Err(missing()),
+            None if require_journal => return Err(missing()),
+            _ => {}
         }
         admission.check(now)?;
         if record.recoveries.iter().any(|recovery| {
@@ -2123,7 +2148,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             controllers: admission.controllers.clone(),
         });
         // The chain checks both signatures of the rotation, and that no earlier code comes back.
-        if self.device_set(&record).await?.is_none() {
+        if self.rebuild_device_set(&record, &history).await?.is_none() {
             return Err(denied());
         }
         tx.changes.push(self.db.change(pk, &record).await?);

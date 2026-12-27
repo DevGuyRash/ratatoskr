@@ -321,13 +321,7 @@ async fn recover<P: JournalApplier, J: JournalStore>(
         crate::recovery::offered()?;
     }
     let certificate = admission.certificate.clone();
-    // The new device can check its principal's first signer only by the first device's own word.
-    // Refused before the code is spent.
-    let known = service.principal(certificate.statement.principal).await?;
-    if known.recovery_binding.is_none() {
-        return Err(denied());
-    }
-    let record = service.recover_device(admission).await?;
+    let record = service.recover_journaled(admission).await?;
     let history = service
         .device_history(certificate.statement.principal)
         .await?;
@@ -455,7 +449,7 @@ async fn recover<P: JournalApplier, J: JournalStore>(
         authority: authority.clone(),
         chain,
         recovery_key,
-        recovery_binding: record.recovery_binding,
+        recovery_binding: history.journal_binding,
         recovery_changes,
         kt: vec![rtk_sdk::KtProof {
             checkpoint,

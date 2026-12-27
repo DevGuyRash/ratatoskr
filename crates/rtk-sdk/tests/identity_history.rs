@@ -1506,6 +1506,8 @@ async fn a_first_code_that_somebody_else_made_is_shown_to_the_person() {
     let mut met = Met::new([9_591, 9_592]).await;
     let (key, since) = met.first_device();
     with_code(&mut met.alice).await;
+    let owned = met.alice.facts.recovery_binding.clone();
+    assert!(owned.is_some());
     let foreign = other_code(9_593);
     met.bind(&foreign, &key, since).await;
     let journaled = met.alice.endpoint.journal_first_code(&met.a).await;
@@ -1515,6 +1517,7 @@ async fn a_first_code_that_somebody_else_made_is_shown_to_the_person() {
     assert_eq!(held.recovery_key, Some(foreign.verifying_key()));
 
     let alice = &met.alice;
+    assert_eq!(alice.endpoint.recovery_binding_owed().await.unwrap(), owned);
     let handoff = alice.endpoint.prepare_recovery_handoff().await;
     assert_eq!(handoff.unwrap(), None);
     let next = other_code(9_594).verifying_key();

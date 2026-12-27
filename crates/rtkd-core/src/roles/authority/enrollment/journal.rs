@@ -159,9 +159,7 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
     let due = held
         .judged
         .is_none_or(|at| at > now || now.saturating_since(at) >= AGAIN);
-    if held.through >= head {
-        held.complete = Some(now);
-    }
+    held.complete = (held.through >= head).then_some(now);
     let news = if held.through >= head && (due || !record.revoked_devices.is_empty()) {
         let news = judged(service, principal, held, now).await?;
         held.judged = Some(now);

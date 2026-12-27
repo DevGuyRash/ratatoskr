@@ -612,14 +612,12 @@ async fn only_an_operator_can_page_current_members() {
     );
 }
 
-/// §4.6. The same first binding decides for the authority and the people who read the journal.
-#[tokio::test]
-async fn the_first_journaled_code_supersedes_a_private_one() {
-    let mut f = Fixture::new();
-    let a = open(&f).await;
-    let (mut person, _) = Person::new(&mut f, &a, 2).await;
-    let code = RecoveryCode::generate(&mut f.rng);
-    let binding = Signed::sign(
+fn first_binding(
+    person: &Person,
+    code: &RecoveryCode,
+    f: &Fixture,
+) -> Signed<rtk_identity::RecoveryBinding> {
+    Signed::sign(
         rtk_identity::RecoveryBinding {
             principal: person.principal,
             key: code.verifying_key(),
@@ -627,18 +625,98 @@ async fn the_first_journaled_code_supersedes_a_private_one() {
         },
         &person.key,
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// §4.6. Keep both pieces of evidence while ordinary changes continue.
+#[tokio::test]
+async fn a_different_first_code_holds_back_only_recovery() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, registered) = Person::new(&mut f, &a, 2).await;
+    let owned = first_binding(&person, &registered, &f);
+    a.bind_recovery_signer(owned.clone()).await.unwrap();
+    let other = RecoveryCode::generate(&mut f.rng);
+    let binding = first_binding(&person, &other, &f);
     person.changes(
         &f,
         DeviceSetChange::RecoveryBound {
             binding: binding.clone(),
         },
     );
-    for _ in 0..2 {
-        let record = person.read_by(&a).await.record;
-        assert_eq!(record.recovery_key, Some(code.verifying_key()));
-        assert_eq!(record.recovery_binding.as_ref(), Some(&binding));
+    let key = person.key.clone();
+    let phone = device_key(&mut f);
+    person.links(&f, (person.device(), &key), 80, &phone);
+    let standing = person.read_by(&a).await;
+    assert!(standing.active.contains(&device(80)));
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: person.principal,
+        device: device(80),
+        removed_at: f.clock.now(),
+    };
+    person.changes(
+        &f,
+        DeviceSetChange::Removed {
+            removal: Signed::sign(removal, &key).unwrap(),
+            signer: key.verifying_key(),
+        },
+    );
+    let next = RecoveryCode::generate(&mut f.rng);
+    let new = device_key(&mut f);
+    for code in [&registered, &other] {
+        let standing = person.read_by(&a).await;
+        assert_eq!(standing.active, [person.device()].into());
+        assert_eq!(standing.record.recovery_binding.as_ref(), Some(&owned));
+        let history = a.device_history(person.principal).await.unwrap();
+        assert_eq!(history.journal_binding.as_ref(), Some(&binding));
+        let admission = person.recovers(&f, (code, &next), 81, &new);
+        assert_eq!(
+            a.recover_journaled(admission).await.unwrap_err().outcome(),
+            Outcome::NotAdmitted
+        );
+        assert_eq!(
+            a.principal(person.principal).await.unwrap(),
+            standing.record
+        );
     }
+}
+
+#[tokio::test]
+async fn a_second_recovery_after_an_ordinary_rotation_uses_the_original_registration() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, registered) = Person::new(&mut f, &a, 2).await;
+    let owned = first_binding(&person, &registered, &f);
+    a.bind_recovery_signer(owned.clone()).await.unwrap();
+    let [second, third, fourth] = [(); 3].map(|()| RecoveryCode::generate(&mut f.rng));
+    let first_device = device_key(&mut f);
+    let admission = person.recovers(&f, (&registered, &second), 80, &first_device);
+    person.read_by(&a).await;
+    assert_eq!(
+        a.recover_journaled(admission.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    f.clock.advance(DurationMs::from_millis(1));
+    let binding = first_binding(&person, &registered, &f);
+    person.changes(&f, DeviceSetChange::RecoveryBound { binding });
+    person.read_by(&a).await;
+    a.recover_journaled(admission.clone()).await.unwrap();
+    person.announces(&f, &admission, &registered);
+    person.replaces_code(&f, &second, &third);
+    let rotated = person.read_by(&a).await;
+    assert_eq!(rotated.record.recovery_key, Some(third.verifying_key()));
+    assert_eq!(rotated.record.recovery_binding.as_ref(), Some(&owned));
+    let second_device = device_key(&mut f);
+    let later = person.recovers(&f, (&third, &fourth), 81, &second_device);
+    a.recover_journaled(later.clone()).await.unwrap();
+    person.announces(&f, &later, &third);
+    let after = person.read_by(&a).await;
+    assert_eq!(after.record.recoveries.len(), 2);
+    assert_eq!(after.record.recovery_key, Some(fourth.verifying_key()));
+    assert_eq!(after.record.recovery_binding, Some(owned));
 }
 
 /// §4.3, §4.6: a stolen phone links more devices than an identity holds. The authority leaves out those

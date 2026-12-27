@@ -32,7 +32,9 @@ use std::collections::BTreeSet;
 /// [`PrincipalRecord`]: what an authority needs to build the set again.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceHistory {
-    /// The recovery signer the set began with, where the [`PrincipalRecord`] no longer says it.
+    /// First eligible journal evidence, independent of the registration and the current signer.
+    pub journal_binding: Option<Signed<rtk_identity::RecoveryBinding>>,
+    /// The independent signer the authority started with, even across ordinary rotations.
     pub first_code: Option<VerifyingKey>,
     /// Removals, key rotations and changes of the recovery code, in order.
     pub changes: Vec<PlacedChange>,
@@ -306,12 +308,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(missing());
         }
         let history = self.device_history(principal).await?;
-        let binding =
-            rtk_identity::history::first_binding(entries, &held.enrollment.certificate.statement);
-        let first_code = match binding {
-            Some((_, binding, alone)) => alone.then_some(binding.statement.key),
-            None => history.first_code.or(held.first_recovery_key()),
-        };
+        // Never start the authority's chain from a journal assertion. A conflicting
+        // or absent binding cannot displace the owner's registration.
+        let first_code = history.first_code.or(held.first_recovery_key());
+        let journal_binding =
+            rtk_identity::history::first_binding(entries, &held.enrollment.certificate.statement)
+                .and_then(|(_, binding, alone)| alone.then(|| binding.clone()));
         let Some(initial) = self.initial_set(&held, first_code).await? else {
             return Ok(None);
         };
@@ -354,9 +356,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .transpose()?;
 
         let mut record = held.clone();
-        if let Some((_, binding, alone)) = binding {
-            record.recovery_binding = alone.then(|| binding.clone());
-        }
         // A code that the controllers in force ended admits nobody any more.
         record.recovery_key = walked.set.recovery_key().filter(|code| {
             state
@@ -385,7 +384,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         record.proofs = walked.proofs;
         record.recoveries = walked.recoveries;
         let next = DeviceHistory {
-            first_code: first_code.filter(|_| record.first_recovery_key() != first_code),
+            first_code,
+            journal_binding,
             changes: walked.changes,
             removed,
         };
