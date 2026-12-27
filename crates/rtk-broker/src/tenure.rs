@@ -140,7 +140,12 @@ pub(crate) fn watch<P, J>(
             };
             // An outage says nothing about who goes on.
             let Ok(head) = head else { continue };
-            if let Err(error) = require_last(&owner.state_directory, head.generation) {
+            // A restored copy may have no generation file, or an older one.
+            // While it waits for its first quorum it still needs the same
+            // explicit takeover that claim permits at startup.
+            if (begun || !restored)
+                && let Err(error) = require_last(&owner.state_directory, head.generation)
+            {
                 tracing::error!(%error, "this broker accepts nothing any more");
                 owner.journals.close(Outcome::Fenced);
                 sessions.end_all(&owner);
