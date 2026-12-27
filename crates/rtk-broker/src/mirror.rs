@@ -199,6 +199,15 @@ fn walk(
     Ok(counts)
 }
 
+/// Why a partner stopped advancing the copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Problem {
+    Checkpoint,
+    Storage,
+    MissingEntry,
+    Limit,
+}
+
 pub(crate) struct Replica {
     file: PathBuf,
     key: VerifyingKey,

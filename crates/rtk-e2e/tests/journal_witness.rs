@@ -733,18 +733,28 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     substituted.authority[0].journal_head.hash = rtk_proto::EntryHash([195; 32]);
     let mut regressed = witnessed(&[rtk_proto::JournalHead::genesis(scope)], &log_key(7));
     regressed.policy = snapshot.policy.clone();
+    let mut late = FakePeer::connect(&site, &ca, &certificate, key.clone(), None).await;
+    wait_peered(&receiver, late.id).await;
     for rejected in [regressed, switched.clone(), substituted] {
-        let mut peer = FakePeer::connect(&site, &ca, &certificate, key.clone(), None).await;
-        wait_peered(&receiver, peer.id).await;
-        peer.send(&PeerMessage::JournalHeads(Box::new(rejected)))
+        late.send(&PeerMessage::JournalHeads(Box::new(rejected)))
             .await;
-        tokio::time::timeout(WAIT, async {
-            while receiver.running.peered(peer.id) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        while !matches!(
+            late.recv(WAIT).await.unwrap(),
+            PeerMessage::MirrorStatus {
+                problem: Some(_),
+                ..
             }
+        ) {}
+        late.send(&PeerMessage::Locate {
+            id: 770,
+            space: rtk_types::SpaceId::from_bytes(random16()),
+            path: vec![late.id],
         })
-        .await
-        .expect("an invalid mirror closes the authenticated peer link");
+        .await;
+        while !matches!(
+            late.recv(WAIT).await.unwrap(),
+            PeerMessage::Located { id: 770, .. }
+        ) {}
         assert_eq!(
             std::fs::read(&path).unwrap(),
             retained,
@@ -771,8 +781,6 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
         .await
         .unwrap();
     };
-    let mut late = FakePeer::connect(&site, &ca, &certificate, key.clone(), None).await;
-    wait_peered(&receiver, late.id).await;
     late.send(&PeerMessage::JournalHeads(Box::new(snapshot.clone())))
         .await;
     wait_paused(&pause).await;

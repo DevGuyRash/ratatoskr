@@ -405,6 +405,12 @@ pub enum PeerMessage {
     Ping,
     /// The retained checkpoint is durable. This does not acknowledge any entries.
     JournalStored([u8; 32]),
+    /// Passive feedback from the holder. Never used as recovery evidence.
+    MirrorStatus {
+        stored: u64,
+        target: u64,
+        problem: Option<crate::mirror::Problem>,
+    },
     /// Authenticated owner fetching its own sealed journal on a recovery-only connection.
     FetchJournals(Signed<PeerHello>),
     /// Ask for one committed successor, never beyond the advertised head.
@@ -2107,8 +2113,7 @@ where
         tokio::select! {
             result = mirror_link(broker, links, peer, gate, mirror_rx, out) => {
                 if let Err(error) = result {
-                    tracing::warn!(?peer, %error, "peer journal protocol refused");
-                    stop.cancel();
+                    tracing::warn!(?peer, %error, "peer journal mirror stopped");
                 }
             }
             () = stop.cancelled() => {}
@@ -2151,11 +2156,11 @@ where
                             });
                         }
                         Ok(None) => {},
-                        Err(_) => break,
+                        Err(_) => tracing::warn!(?peer,"discarded invalid journal fragment"),
                     }
                     continue;
                 }
-                if matches!(message, PeerMessage::JournalHeads(_) | PeerMessage::JournalStored(_) | PeerMessage::JournalNext{..}) {
+                if matches!(message, PeerMessage::MirrorStatus {..} | PeerMessage::JournalHeads(_) | PeerMessage::JournalStored(_) | PeerMessage::JournalNext{..}) {
                     // Saturation loses only an offer or a pull. Both are retried until durable.
                     let _ = mirror_tx.try_send(message);
                     continue;
@@ -2316,6 +2321,7 @@ where
             });
         }
         PeerMessage::JournalHeads(_)
+        | PeerMessage::MirrorStatus { .. }
         | PeerMessage::JournalStored(_)
         | PeerMessage::JournalNext { .. }
         | PeerMessage::JournalPart { .. } => return false,
@@ -3208,13 +3214,20 @@ where
                 .await
                 .map_err(|_| BrokerError::Failed("mirror checkpoint worker"))?;
                 replica = state;
-                match result {
-                    Ok(()) => {}
-                    Err(error @ BrokerError::Config(_)) | Err(error @ BrokerError::Failed(_)) => {
-                        tracing::warn!(?peer,%error,"mirror checkpoint unavailable");
-                        continue;
-                    }
-                    Err(error) => return Err(error),
+                if let Err(error) = result {
+                    let reason = match error {
+                        BrokerError::Config(_) | BrokerError::Failed(_) => mirror::Problem::Storage,
+                        _ => mirror::Problem::Checkpoint,
+                    };
+                    tracing::warn!(?peer,%error,"mirror checkpoint unavailable");
+                    let _ = out
+                        .send(PeerMessage::MirrorStatus {
+                            stored: 0,
+                            target: 0,
+                            problem: Some(reason),
+                        })
+                        .await;
+                    continue;
                 }
                 if out.send(PeerMessage::JournalStored(digest)).await.is_err() {
                     return Ok(());
