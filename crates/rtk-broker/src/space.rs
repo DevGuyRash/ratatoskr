@@ -285,6 +285,15 @@ pub(crate) struct Subscribed {
     pub(crate) burns: Arc<crate::hub::Burns>,
 }
 
+/// What either side of an exchange is handed when the other one ended it, or the broker did.
+const DECLINED: &[u8] = b"ratatoskr.join.declined";
+fn declined() -> Accepted {
+    Accepted {
+        seq: None,
+        data: Some(DECLINED.to_vec()),
+    }
+}
+
 /// A handle to a running space actor.
 #[derive(Clone)]
 pub(crate) struct SpaceHandle {
@@ -6138,6 +6147,39 @@ where
         Ok(())
     }
 
+    async fn reservation_ended(
+        &self,
+        caller: &Caller,
+        request: RequestId,
+        now: Timestamp,
+    ) -> BrokerResult<bool> {
+        rtk_links::tickets::reservation_ended(
+            &self.shared.journals.primary,
+            self.space,
+            request,
+            caller.device,
+            now,
+        )
+        .await
+        .map_err(|error| BrokerError::from_outcome(&error))
+    }
+
+    /// The answer about an exchange that is not open. The device whose redemption opened it hears
+    /// that it is over, however long it was away: it may never have learned its deadline. Everybody
+    /// else hears the same as about one that never was.
+    async fn without_exchange(
+        &self,
+        caller: &Caller,
+        request: RequestId,
+        polls: bool,
+        now: Timestamp,
+    ) -> BrokerResult<Accepted> {
+        if polls && self.reservation_ended(caller, request, now).await? {
+            return Ok(declined());
+        }
+        Err(BrokerError::not_found())
+    }
+
     /// A join request into a Listed or Unlisted space (§13.9), rate-limited per requester and
     /// per org (§13.3). It lands in the space's admission airlock as a notice; members never
     /// receive it as an instruction.
@@ -6162,7 +6204,8 @@ where
         // A private space answers an outsider as one that does not exist, whatever it asks
         // (§13.9), unless the outsider has a request open here.
         let hidden = self.policy.visibility == Discoverability::Private && !rejoining;
-        let open = if hidden || (response.is_none() && sealed.is_empty()) {
+        let polls = response.is_none() && sealed.is_empty();
+        let open = if hidden || polls {
             self.shared
                 .journals
                 .primary
@@ -6178,9 +6221,9 @@ where
                 .as_ref()
                 .is_none_or(|open| !open.asked_by(&caller) || !self.exchange_open(open, now))
         {
-            return Err(BrokerError::not_found());
+            return self.without_exchange(&caller, request, polls, now).await;
         }
-        if response.is_none() && sealed.is_empty() {
+        if polls {
             if self
                 .shared
                 .is_revoked(caller.principal, caller.device)
@@ -6189,7 +6232,7 @@ where
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let Some(value) = open.filter(|open| self.exchange_open(open, now)) else {
-                return Err(BrokerError::not_found());
+                return self.without_exchange(&caller, request, polls, now).await;
             };
             if !value.asked_by(&caller) && !value.approved_by(&caller) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -6198,19 +6241,9 @@ where
                 && value.phase == JoinPhase::AwaitApproval
                 && value.sealed.is_empty()
                 && !value.readmission
-                && rtk_links::tickets::reservation_ended(
-                    &self.shared.journals.primary,
-                    self.space,
-                    request,
-                    now,
-                )
-                .await
-                .map_err(|error| BrokerError::from_outcome(&error))?
+                && self.reservation_ended(&caller, request, now).await?
             {
-                return Ok(Accepted {
-                    seq: None,
-                    data: Some(b"ratatoskr.join.declined".to_vec()),
-                });
+                return Ok(declined());
             }
             return Ok(Accepted {
                 seq: None,
@@ -6246,7 +6279,7 @@ where
                     data: None,
                 });
             }
-            let decline = response == b"ratatoskr.join.declined";
+            let decline = response == DECLINED;
             value
                 .handoffs
                 .insert(caller.device, (recipient, response.clone()));

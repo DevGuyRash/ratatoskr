@@ -291,6 +291,27 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
             .unwrap_err(),
         Outcome::NotFound
     );
+    // Whoever still has its URL hears what can be known of it: gone, or its server was too slow.
+    let handoff = TransferId([72; 16]);
+    stage(&api, handoff, url.as_bytes()).await;
+    let gone = api
+        .call::<ops::LinkOpen>(&LinkOpenRequest {
+            credential_transfer: Some(handoff),
+            passphrase_transfer: None,
+            link: created.link,
+            capability_ref: None,
+        })
+        .await;
+    let rtk_api::dto::Reply::Reported {
+        outcome: Outcome::NotFound,
+        retry_after: Some(_),
+        reason: Some(why),
+        ..
+    } = gone.reply
+    else {
+        panic!("a link that is not found, and that it may be tried again")
+    };
+    assert!(why.contains("too slow") && why.contains("Trying again is safe"));
     let view = completed(
         api.call::<ops::LinkGet>(&LinkRequest { link: created.link })
             .await,
