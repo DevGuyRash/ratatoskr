@@ -736,15 +736,7 @@ impl Federation {
             clock.clone(),
         )
         .map_err(|_| config("unusable TLS identity or peer CA"))?;
-        let room = |peer: &BrokerId| {
-            let room = Room {
-                all: Semaphore::new(IN_FLIGHT),
-                others: Semaphore::new(OTHERS),
-                additions: Semaphore::new(ADDITIONS),
-            };
-            (*peer, room)
-        };
-        let rooms = peers.keys().map(room).collect();
+        let rooms = peers.keys().map(|peer| (*peer, Room::new())).collect();
         Ok(Self {
             id,
             clock,
@@ -1397,11 +1389,23 @@ impl Federation {
 /// What this broker may have open at one peer: as much as the peer works on at once, for past that it
 /// answers nothing. Further questions wait for room, so a silent peer holds up only its own.
 struct Room {
+    fetch: Semaphore,
     all: Semaphore,
     /// All but [`PeerMessage::Locate`] ([`OTHERS`]).
     others: Semaphore,
     /// Of those, [`PeerMessage::ValidateAdmission`] ([`ADDITIONS`]).
     additions: Semaphore,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self {
+            fetch: Semaphore::new(1),
+            all: Semaphore::new(IN_FLIGHT),
+            others: Semaphore::new(OTHERS),
+            additions: Semaphore::new(ADDITIONS),
+        }
+    }
 }
 
 /// Why a peer's answer to a question is missing.
@@ -1714,15 +1718,30 @@ where
     };
     let peer = hello.statement.from;
     check_hello(&shared, &federation, &hello, exporter)?;
-    wire.send(&PeerMessage::Hello(sign_hello(&shared, peer, exporter)?))
-        .await?;
+    let reply = PeerMessage::Hello(sign_hello(&shared, peer, exporter)?);
     if fetch {
+        let room = federation
+            .rooms
+            .get(&peer)
+            .ok_or_else(BrokerError::not_found)?;
+        let _slot = room
+            .fetch
+            .try_acquire()
+            .map_err(|_| BrokerError::Failed("partner fetch in progress"))?;
+        within(
+            cancel,
+            HEARTBEAT,
+            "partner reply deadline",
+            wire.send(&reply),
+        )
+        .await??;
         let file = crate::mirror::path(&shared.mirror_directory, peer);
         return tokio::select! {
             result=serve_copy(&federation,peer,file,wire)=>result,
             ()=cancel.cancelled()=>Ok(()),
         };
     }
+    wire.send(&reply).await?;
     run_link(shared, peer, wire).await;
     Ok(())
 }
@@ -3379,28 +3398,45 @@ async fn serve_copy(
         .map_err(|_| BrokerError::Failed("open partner copy"))??;
     let heads = Box::new(heads);
     let streams: Vec<_> = mirror::streams(&heads).collect();
-    let send = async {
-        for part in mirror::fragments(&crate::wire::encode(&heads)?, true) {
-            wire.send(&part).await?;
-        }
-        for (kind, end) in streams {
-            for position in 1..=end.position {
-                federation.require_trust(peer)?;
-                let bytes;
-                (reader, bytes) = tokio::task::spawn_blocking(move || {
-                    let bytes = reader.read(kind, end.scope, position)?;
-                    Ok::<_, BrokerError>((reader, bytes))
-                })
-                .await
-                .map_err(|_| BrokerError::Failed("read partner copy"))??;
-                for part in mirror::fragments(&bytes, false) {
-                    wire.send(&part).await?;
-                }
+
+    for part in mirror::fragments(&crate::wire::encode(&heads)?, true) {
+        tokio::time::timeout(HEARTBEAT, wire.send(&part))
+            .await
+            .map_err(|_| BrokerError::Failed("partner copy progress deadline"))??;
+    }
+    for (kind, end) in streams {
+        for position in 1..=end.position {
+            federation.require_trust(peer)?;
+            let bytes;
+            (reader, bytes) = tokio::task::spawn_blocking(move || {
+                let bytes = reader.read(kind, end.scope, position)?;
+                Ok::<_, BrokerError>((reader, bytes))
+            })
+            .await
+            .map_err(|_| BrokerError::Failed("read partner copy"))??;
+            for part in mirror::fragments(&bytes, false) {
+                tokio::time::timeout(HEARTBEAT, wire.send(&part))
+                    .await
+                    .map_err(|_| BrokerError::Failed("partner copy progress deadline"))??;
             }
         }
-        Ok(())
-    };
-    tokio::time::timeout(Duration::from_secs(3600), send)
-        .await
-        .map_err(|_| BrokerError::Failed("partner copy deadline"))?
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+
+    #[test]
+    fn mirror_fetch_places_are_per_partner_and_released_on_drop() {
+        let a = Room::new();
+        let b = Room::new();
+        let held = a.fetch.try_acquire().unwrap();
+        assert!(a.fetch.try_acquire().is_err());
+        assert!(b.fetch.try_acquire().is_ok());
+        assert_eq!(a.all.available_permits(), IN_FLIGHT);
+        drop(held);
+        assert!(a.fetch.try_acquire().is_ok());
+    }
 }
