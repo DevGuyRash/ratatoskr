@@ -40,6 +40,20 @@ impl Held {
         failpoints::set(place, failpoints::Action::Sleep(millis));
         Self(place)
     }
+    /// Every device hears nothing until [`Self::order`].
+    fn unheard() -> Self {
+        Self::until(Self::UNHEARD, 20_000)
+    }
+    /// Give `order` while nothing is heard yet. Then the notices come one after the other, all of
+    /// them well within the five seconds for which the daemon tries.
+    async fn order(&self, by: &api::Api, order: &RemoveRequest) -> Response<Removal> {
+        let heard = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            failpoints::set(self.0, failpoints::Action::Sleep(500));
+        };
+        let answer = by.client.call::<ops::SpaceRemove>(order, WAIT * 3);
+        tokio::join!(answer, heard).0.unwrap()
+    }
     /// The broker takes no commit that a device makes in a space.
     fn failing() -> Self {
         Self::failing_at(Self::UNTAKEN)
@@ -354,8 +368,7 @@ async fn a_device_that_was_let_in_again_after_the_order_to_remove_it_stays() {
         info.devices.contains(&device)
     };
     until(async || has(bob, first.device()).await).await;
-    // Bob hears of two commits one after the other, and tries for five seconds.
-    let unheard = Held::until(Held::UNHEARD, 1500);
+    let unheard = Held::unheard();
     removed_and_let_in_again(&f.members[0], first, f.space).await;
     assert!(has(bob, first.device()).await);
     let order = RemoveRequest {
@@ -363,8 +376,8 @@ async fn a_device_that_was_let_in_again_after_the_order_to_remove_it_stays() {
         principal: f.members[0].principal(),
         device: None,
     };
-    let removed = b.client.call::<ops::SpaceRemove>(&order, WAIT * 3).await;
-    reported(removed.unwrap(), Outcome::CasConflict);
+    let removed = unheard.order(&b, &order).await;
+    reported(removed, Outcome::CasConflict);
     drop(unheard);
     assert!(!has(bob, f.members[0].device()).await);
     assert!(has(bob, first.device()).await);
@@ -417,10 +430,10 @@ async fn whoever_was_let_in_again_unheard_is_not_said_to_be_out() {
         principal: carol.principal(),
         device: None,
     };
-    let unheard = Held::until(Held::UNHEARD, 1500);
+    let unheard = Held::unheard();
     removed_and_let_in_again(bob, carol, f.space).await;
-    let answer = a.client.call::<ops::SpaceRemove>(&order, WAIT * 3).await;
-    reported(answer.unwrap(), Outcome::CasConflict);
+    let answer = unheard.order(&a, &order).await;
+    reported(answer, Outcome::CasConflict);
     drop(unheard);
     // Now that she has heard of both, the order is about Carol's new membership.
     api::completed(a.call::<ops::SpaceRemove>(&order).await);
