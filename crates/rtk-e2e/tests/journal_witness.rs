@@ -1884,7 +1884,10 @@ async fn journal_return(env: Env, large: bool) {
     let error = rtk_broker::mirror::recover(&config, Source::File(&switched))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("behind"), "{error}");
+    assert!(
+        error.to_string().contains("different journal log"),
+        "{error}"
+    );
     std::fs::write(&latest_file, original).unwrap();
     std::fs::write(&complete, full).unwrap();
     rusqlite::Connection::open(file)

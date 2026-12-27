@@ -728,6 +728,14 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
         return Err(invalid());
     }
     expected.check_extension(None, SystemClock.now())?;
+    let check_log = |source: &str, heads: &WitnessedHeads| {
+        if heads.origin != expected.origin {
+            return Err(BrokerError::Config(format!(
+                "{source} offers a different journal log from this backup. Stay offline and use a backup and independent heads for that log, or find a compatible copy covering all verified positions"
+            )));
+        }
+        Ok(())
+    };
     let (mut peer, heads) = match source {
         Source::Partner(name) => {
             let (link, heads, coverage) = tokio::time::timeout(
@@ -736,11 +744,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             )
             .await
             .map_err(|_| invalid())??;
-            if heads.origin != expected.origin {
-                return Err(BrokerError::Config(format!(
-                    "{name} offers a different journal log from this backup. Stay offline and use a backup and independent heads for that log, or find a compatible copy covering all verified positions"
-                )));
-            }
+            check_log(name, &heads)?;
             if !coverage.caught_up || coverage.complete != Some(totals(&heads)?) {
                 let [a, e] = totals(&heads)?;
                 return Err(BrokerError::Config(format!(
@@ -753,6 +757,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             let mut input = std::fs::File::open(path).map_err(|_| invalid())?;
             let latest: WitnessedHeads = decode(&record(&mut input, MAX_HEADS)?)?;
             let heads: WitnessedHeads = decode(&record(&mut input, MAX_HEADS)?)?;
+            check_log("The exported file", &latest)?;
             latest.check_after_succession(&heads, SystemClock.now())?;
             if !same_positions(&heads, &latest) {
                 return Err(BrokerError::Config("the exported prefix is behind the partner's latest witnessed positions. Preserve this file and obtain the remaining entries".into()));
@@ -856,16 +861,20 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
                 unchecked.push(pin.name.clone());
             }
             if let Some((kind, h)) = streams(&other).find(|(kind, h)| {
-                positions
-                    .get(&(*kind, h.scope))
-                    .is_none_or(|end| end.position < h.position)
+                positions.get(&(*kind, h.scope)).is_none_or(|end| {
+                    end.position < h.position
+                        || (end.position == h.position
+                            && end.hash == h.hash
+                            && end.generation < h.generation)
+                })
             }) {
                 return Err(BrokerError::Config(format!(
-                    "{} is ahead at {} {:?} position {}. It reports {coverage}. Preserve all copies and stay offline until one covers every verified position",
+                    "{} is ahead at {} {:?} position {} generation {}. It reports {coverage}. Preserve all copies and stay offline until one covers every verified position and generation",
                     pin.name,
                     if kind { "evidence" } else { "authority" },
                     h.scope,
-                    h.position
+                    h.position,
+                    h.generation.0
                 )));
             }
             let contradicts = |_| {

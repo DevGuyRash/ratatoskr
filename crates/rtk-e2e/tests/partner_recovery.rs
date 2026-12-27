@@ -452,7 +452,7 @@ async fn journey(case: Return) {
 /// §19. A backup can predate the change of log name. A partial copy still
 /// proves the existence of a later entry even though it cannot supply it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn later_heads_under_a_newer_log_name() {
+async fn later_heads_under_a_newer_log_name_and_relabelled_or_refenced_heads() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let ca = PeerCa::new();
     let other = Org::new(false);
@@ -563,5 +563,58 @@ async fn later_heads_under_a_newer_log_name() {
             && error.contains("backup"),
         "{error}"
     );
+    let export = rtk_codec::to_vec(&offered).unwrap();
+    let record = [&(export.len() as u32).to_be_bytes()[..], &export].concat();
+    std::fs::write(&file, record.repeat(2)).unwrap();
+    let error = recover(&config, Source::File(&file))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("different journal log") && error.contains("backup"),
+        "{error}"
+    );
+
+    // A file missing its first entry gets through comparison unless another
+    // partner has a genuinely later head or contradicts it.
+    let known = witnessed_pair(&[first], &[later], &key);
+    let bytes = rtk_codec::to_vec(&known).unwrap();
+    std::fs::write(&pins.retained_heads, &bytes).unwrap();
+    let record = [&(bytes.len() as u32).to_be_bytes()[..], &bytes].concat();
+    std::fs::write(&file, record.repeat(2)).unwrap();
+    let mut swapped = known.clone();
+    std::mem::swap(&mut swapped.authority, &mut swapped.evidence);
+    let mut fenced = first;
+    fenced.generation = Generation(1);
+    let refenced = witnessed_pair(&[fenced], &[later], &key);
+    for heads in [&known, &swapped, &refenced] {
+        std::fs::write(
+            folder.join(format!("{name}.rce")),
+            rtk_codec::to_vec(heads).unwrap(),
+        )
+        .unwrap();
+        let error = recover(&config, Source::File(&file)).await.unwrap_err();
+        if heads == &refenced {
+            let error = error.to_string();
+            assert!(
+                error.contains(&remote.name)
+                    && error.contains("ahead")
+                    && error.contains("generation 1"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    error,
+                    rtk_broker::BrokerError::MirrorGap {
+                        kind: "evidence",
+                        position: 1,
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+        }
+    }
     holder.stop().await;
 }
