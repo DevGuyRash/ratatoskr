@@ -278,6 +278,7 @@ async fn controller_key_bound_and_private_target_explanations_have_authorized_co
         ExplainTarget::Controller(runtime.principal()),
         ExplainTarget::Key(key.into()),
         ExplainTarget::Bound(rtk_types::Param::KtMaxStaleness),
+        ExplainTarget::Bound(rtk_types::Param::VQuorum),
     ] {
         let result = completed(
             api.call::<ops::Explain>(&ExplainRequest {
@@ -304,6 +305,15 @@ async fn controller_key_bound_and_private_target_explanations_have_authorized_co
                 assert_eq!(
                     result.detail.unwrap()["key"]["roles"],
                     serde_json::json!(["controller"])
+                );
+            }
+            ExplainTarget::Bound(rtk_types::Param::VQuorum) => {
+                // This runtime has no custodian. There is no measurement to report.
+                assert!(result.bounds.is_empty());
+                let detail = result.detail.unwrap();
+                assert_eq!(
+                    detail["bound"]["observations"].get(space.to_string()),
+                    Some(&serde_json::Value::Null)
                 );
             }
             ExplainTarget::Bound(_) => {

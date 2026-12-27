@@ -96,7 +96,8 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
         }
         SecurityQuestion::Guarantee { space, guarantee } => {
             let evidence = context.config.verified_evidence(&context.state_dir).await?;
-            guarantees(&runtime, space, guarantee, evidence.as_ref()).await?
+            let observed = super::diagnostics::diagnostic_endpoint(context, endpoint).await;
+            guarantees(&observed, space, guarantee, evidence.as_ref()).await?
         }
     })
 }
@@ -919,24 +920,20 @@ async fn recovery_loss(
 }
 
 async fn guarantees(
-    runtime: &EndpointRuntime,
+    endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
     selected: Option<String>,
     evidence: Option<&rtk_labels::VerifiedManifest>,
 ) -> Result<SecurityAnswer> {
     use rtk_labels::guarantees::{catalog, lookup};
-    let facts = runtime
-        .endpoint()
-        .checked_conditions(space)
-        .await
-        .map_err(domain)?;
+    let facts = endpoint.checked_conditions(space).await.map_err(domain)?;
 
     let entries = match &selected {
         Some(id) => vec![lookup(id).ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?],
         None => catalog().collect(),
     };
     let mut views = Vec::new();
-    let withdrawn = runtime.endpoint().withdrawals().await.map_err(domain)?;
+    let withdrawn = endpoint.withdrawals().await.map_err(domain)?;
     for entry in entries {
         let id = entry.id;
         let mut view = facts.view(id, evidence).map_err(domain)?;

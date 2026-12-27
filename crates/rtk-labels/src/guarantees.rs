@@ -337,6 +337,9 @@ pub struct CatalogEntry {
     pub capabilities: &'static [&'static str],
 }
 
+const ROLLBACK_ANCHOR: &str = "the V or hardware rollback anchor is available";
+const INDEPENDENT_QUORUM: &str = "the independent V quorum or hardware counter is available";
+
 pub const GUARANTEES: &[CatalogEntry] = &[
     CatalogEntry {
         id: "confidentiality",
@@ -515,7 +518,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the custodian leak ledger",
         failure_mode: "charged output exceeds the lineage bound",
         component: "the no-egress cell and atomic lineage ledger",
-        conditions: &["the V or hardware rollback anchor is available"],
+        conditions: &[ROLLBACK_ANCHOR],
         detector: "the custodian and independent verifier",
         procedure: "verify reserve-before-release and the signed monotone ledger",
         detection_latency: "before each release",
@@ -643,7 +646,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the custodian and independent spend register",
         failure_mode: "concurrent or rolled-back custodians overspend",
         component: "the atomic reserve and sequenced spend ledger",
-        conditions: &["the independent V quorum or hardware counter is available"],
+        conditions: &[INDEPENDENT_QUORUM],
         detector: "the spend register and checkpoints",
         procedure: "replay the anchored ledger and compare total reservations",
         detection_latency: "at each reservation and restore",
@@ -862,7 +865,7 @@ fn condition_id(name: &str) -> ConditionId {
     match name {
         "fresh KT head" => ConditionId::Parameter(Param::KtMaxStaleness),
         "k independent witnesses" => ConditionId::Parameter(Param::KtWitnessK),
-        "the V or hardware rollback anchor is available" => ConditionId::Parameter(Param::VQuorum),
+        ROLLBACK_ANCHOR => ConditionId::Parameter(Param::VQuorum),
         "endpoints sync within the configured freshness bound" => {
             ConditionId::Parameter(Param::BurnSyncMaxStaleness)
         }
@@ -1066,6 +1069,14 @@ impl GuaranteeView {
 }
 
 impl Observations {
+    /// The custodian checks both the independent verifier and hardware alternatives (§3.9).
+    pub fn record_v_quorum(&mut self, holds: bool) {
+        self.parameters.insert(Param::VQuorum, holds);
+        for condition in [ROLLBACK_ANCHOR, INDEPENDENT_QUORUM] {
+            self.conditions.insert(condition.into(), holds);
+        }
+    }
+
     pub fn bounds(&self) -> Bounds {
         Bounds::violated(
             self.parameters

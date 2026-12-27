@@ -444,6 +444,9 @@ pub(crate) fn observe(
     use rtk_types::{Param, defaults};
     let marks = crate::facts::marks_in(ctx, record.space)?;
     let mut facts = CheckedConditions::default();
+    if let Some(holds) = ctx.v_quorum {
+        facts.record_v_quorum(holds);
+    }
     let parameters = &mut facts.parameters;
     let conditions = &mut facts.conditions;
     if labels.kt.head_at.is_some() {

@@ -117,6 +117,21 @@ pub(super) async fn dispatch(
     }
 }
 
+/// Scope the observation to this read. An absent or unreachable custodian gives no evidence.
+pub(super) async fn diagnostic_endpoint(
+    context: &DispatchContext,
+    endpoint: &rtk_sdk::Endpoint,
+) -> rtk_sdk::Endpoint {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let mut quorum = None;
+    if let Some(peer) = &context.custodian
+        && let Ok(GateAnswer::VQuorum(holds)) = peer.gate(GateCall::VQuorum).await
+    {
+        quorum = Some(holds);
+    }
+    endpoint.with_v_quorum(quorum)
+}
+
 async fn preflight(
     operation: OperationId,
     input: rtk_api::dto::PreflightRequest,
@@ -207,8 +222,8 @@ async fn preflight_endpoint(
         return replay();
     };
     let copying = !draft.copies.is_empty();
-    let Some((preview, evaluated)) = runtime
-        .endpoint()
+    let Some((preview, evaluated)) = diagnostic_endpoint(context, runtime.endpoint())
+        .await
         .preview_submission(
             draft.compose,
             draft.copies,
@@ -592,6 +607,10 @@ async fn explain(
                 );
             }
             crate::api::completed(operation, result)?
+        }
+        rtk_api::dto::ExplainTarget::Bound(rtk_types::Param::VQuorum) => {
+            let observed = diagnostic_endpoint(context, endpoint).await;
+            explain_endpoint(operation, input.clone(), &observed, evidence).await?
         }
         _ => explain_endpoint(operation, input.clone(), endpoint, evidence).await?,
     };
@@ -2261,6 +2280,7 @@ async fn preflight_other(
     } else {
         (kind, None)
     };
+    let endpoint = diagnostic_endpoint(context, endpoint).await;
     let evaluated = if let PreflightAction::Notify(notify) = &input.action {
         let platform = super::notify::notify_platform(notify.platform).ok_or_else(|| {
             Error::refused(Outcome::CapabilityAbsent, "notify platform milestone")
@@ -2377,11 +2397,9 @@ fn secret_item(
 ) -> Result<rtk_explain::explain::Item> {
     use rtk_explain::explain::*;
     let policy = &panel.policy;
-    let guarantee = |id| {
-        rtk_labels::guarantees::Observations::default()
-            .view(id, None)
-            .map_err(domain)
-    };
+    let mut facts = rtk_labels::guarantees::Observations::default();
+    facts.record_v_quorum(panel.v_quorum);
+    let guarantee = |id| facts.view(id, None).map_err(domain);
     let mut spent = std::collections::BTreeMap::new();
     let mut uses = Vec::new();
     let mut echoes = Vec::new();
