@@ -2782,15 +2782,17 @@ impl crate::Endpoint {
     /// Test support: give up this device's commit in `space` before it is sent, as a client that
     /// stops then does.
     pub async fn abandon_commit(&self, space: SpaceId) -> Result<()> {
+        self.refuse_commit(space, Outcome::EpochStale).await
+    }
+
+    /// Test support: the pending commit received a definite refusal before it was sent.
+    pub async fn refuse_commit(&self, space: SpaceId, outcome: Outcome) -> Result<()> {
         self.run_changed(move |ctx| {
             let id = space::load(ctx.tx, space)?
                 .pending_commit
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let mut entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            unlink_refused(ctx, &entry)?;
-            space::commit_refused(ctx, &entry)?;
-            entry.state = EntryState::Failed(Outcome::EpochStale);
-            store(ctx.tx, &entry)
+            let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            fail_refused(ctx, entry, outcome)
         })
         .await
     }
