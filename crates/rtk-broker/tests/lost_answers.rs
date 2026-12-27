@@ -8,9 +8,9 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use rtk_broker::config::Limits;
+use rtk_broker::{config::Limits, wire::AuthorityAck};
 use rtk_env::failpoints::{self, Action};
-use rtk_proto::{Frame, SendAccepted, SessionClose};
+use rtk_proto::{Frame, SendAccepted, SessionClose, Signed};
 use rtk_types::{DurationMs, Generation, Outcome, RetentionClass, SpaceId};
 
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -264,7 +264,7 @@ async fn an_interrupted_creation_keeps_the_ceiling_of_the_space() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_view_grant_is_unknown_and_retry_recovers_the_same_view() {
     use rtk_broker::read_claim::{READ_CLAIM, ReadClaimGrant, ReadClaimRequest};
-    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Signed};
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject};
     use rtk_types::{BurnClass, BurnTrigger};
     let _alone = ONE_AT_A_TIME.lock().await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
@@ -368,5 +368,126 @@ async fn a_lost_hook_declaration_is_unknown_and_the_registration_exists() {
     assert_eq!(stored.sink_url, sink.url());
     reader.close().await;
     owner.close().await;
+    broker.stop().await;
+}
+
+/// The ceiling of a space is lowered to a minute after a message was sent that names none. It ends while
+/// a member's webhook is about to be handed the message, and the broker cannot say so yet. The webhook
+/// gets the burn instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_webhook_gets_nothing_past_a_ceiling_that_was_lowered() {
+    use rtk_broker::wire::{MemberHook, MemberHookAction, MemberHookStatus, Notice};
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let sink = rtk_testkit::WebhookSink::start(&env.ca).await;
+    let origin = sink.url().trim_end_matches("/hook").to_owned();
+    let network = rtk_net::Network::https(
+        &[sink.url()],
+        &[env.ca.cert_der().to_vec()],
+        &[(origin, vec!["127.0.0.1".parse().unwrap()])],
+        clock.clone(),
+    )
+    .unwrap();
+    let options = |member_network| Start {
+        clock: Some(clock.clone()),
+        member_network,
+        ..Start::default()
+    };
+    let (owner, member) = (env.org.identity(), env.org.identity());
+
+    let broker = env.start(options(Some(network.clone()))).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &member).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let request = |action| MemberHook { space, action };
+    let declare = request(MemberHookAction::Declare {
+        sink_url: sink.url(),
+        expires: clock.now().saturating_add(DurationMs::from_hours(1)),
+    });
+    let declared: MemberHookStatus = open_or_refusal(&bob.call(&declare).await).unwrap();
+    let id = declared.registration;
+    let proof = declared.challenge.unwrap();
+    sink.install_challenge(format!("/.well-known/ratatoskr-sink/{id}"), proof.token);
+    let verify = request(MemberHookAction::Verify(id));
+    open_or_refusal::<MemberHookStatus>(&bob.call(&verify).await).unwrap();
+    broker.stop().await;
+    alice.abort();
+    bob.abort();
+
+    // Without a network, the broker hands the webhook nothing yet.
+    let broker = env.start(options(None)).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let sent = send_text(&mut alice, space, 1, b"from before the ceiling").await;
+    let sent = sent.annotation.statement;
+    let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+    policy.generation = Generation(2);
+    let change = rtk_broker::retention_policy::Change {
+        policy: rtk_broker::wire::PolicyChange { space, policy },
+        retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_mins(1))).unwrap(),
+    };
+    let lower = alice.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "retention.policy".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(change, &owner.key).unwrap()).unwrap(),
+    });
+    open_or_refusal::<AuthorityAck>(&alice.call_frame(lower).await).unwrap();
+    broker.stop().await;
+    alice.abort();
+
+    // It writes down whom it hands a message before it asks whether the message is still there.
+    let mut key = Vec::new();
+    rtk_codec::write_bytes(&mut key, b"delivery-history");
+    rtk_codec::write_bytes(&mut key, &sent.seq.0.to_be_bytes());
+    let history = [
+        SqlParam::Bytes(space.as_bytes().to_vec()),
+        SqlParam::Bytes(rtk_crypto::sha256(&key).to_vec()),
+    ];
+    let handed = async || {
+        let length = "SELECT COALESCE(MAX(LENGTH(value)), 0) FROM registers WHERE space_id = $1 AND key = $2";
+        env.query_count(Db::Primary, length, &history).await
+    };
+    let before = handed().await;
+    let gap = Held::at("broker.before_member_transport_reply", 3_000);
+    let broker = env.start(options(Some(network))).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while handed().await == before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing was handed over"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // By now the broker has found the message and holds its answer back.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    clock.advance(DurationMs::from_secs(61));
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    drop(gap);
+
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let read = rtk_proto::CursorRead {
+        space,
+        after: rtk_types::Seq(sent.seq.0 - 1),
+        max: 1,
+    };
+    let _ = alice.call(&read).await;
+    let mut count = 1;
+    'burned: loop {
+        let got = sink.wait_for(count, WAIT).await;
+        let batch: rtk_proto::FrameBatch = rtk_codec::from_slice(&got[count - 1].body).unwrap();
+        for frame in batch.frames {
+            match Item::from_frame(&frame).unwrap() {
+                Item::Message(message) => {
+                    let seq = message.annotation.statement.seq;
+                    assert_ne!(seq, sent.seq, "the space's ceiling had passed");
+                }
+                Item::Notice(note) if matches!(note.notice, Notice::Burn(_)) => break 'burned,
+                _ => {}
+            }
+        }
+        count += 1;
+    }
+    alice.close().await;
     broker.stop().await;
 }
