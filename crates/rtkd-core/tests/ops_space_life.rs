@@ -1982,26 +1982,7 @@ async fn a_cut_parent_still_stops_its_claimed_child() {
         life.accepted(0, id).await;
     }
     life.admit_newcomer().await;
-    let changes = worker.membership_changes(space).await.unwrap();
-    if let Some(proposal) = changes.proposal {
-        let confirmation = rtk_proto::Signed::sign(
-            rtk_proto::CeremonyConfirmation {
-                proposal: proposal.id,
-                class: proposal.class,
-                decision: rtk_proto::CeremonyDecision::Confirm,
-                rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
-                channel: rtk_proto::CeremonyChannel::SeparateDevice,
-                device: worker.device(),
-                confirmed_at: worker.now(),
-            },
-            &life.f.devices[1],
-        )
-        .unwrap();
-        worker
-            .acknowledge_membership(space, Some(confirmation))
-            .await
-            .unwrap();
-    }
+    worker.acknowledge_membership(space, None).await.unwrap();
     assert!(!worker.automation_paused(space).await.unwrap());
     let args = worker
         .encode_arguments("send", &serde_json::json!({"input":233}))
