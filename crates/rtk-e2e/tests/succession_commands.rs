@@ -1046,7 +1046,23 @@ async fn a_named_agent_follows_after_its_installation_loses_home() {
     })
     .await;
     succession::send_once(&a, &name, "saved for courier").await;
-    host.restart().await;
+    let message = dropbox::search(&a, space, "saved for courier").await[0].message;
+    let explain = rtk_api::dto::ExplainRequest {
+        target: rtk_api::dto::ExplainTarget::Message(message),
+        diagram: false,
+    };
+    // Even a status or inbox request can start the agent's workers.
+    // The sender must see a receipt from that very device first.
+    host.restart_without_requests();
+    until("the named agent receives while unattended", async || {
+        completed(a.call::<ops::Explain>(&explain).await)
+            .receipts
+            .iter()
+            .any(|receipt| {
+                receipt.kind == "delivered-to-endpoint" && json!(receipt.device) == agent["device"]
+            })
+    })
+    .await;
     hears(&host, "saved for courier").await;
     assert_eq!(done(&host, &list).await["current"], id);
     let sent = host
