@@ -151,10 +151,22 @@ impl DispatchContext {
     /// Keep the join exchanges of `endpoint` moving while this daemon runs.
     pub(crate) async fn resume_joins_of(&self, endpoint: Arc<EndpointRuntime>) {
         let mut drivers = self.join_driver.lock().await;
-        if drivers.contains_key(&endpoint.device()) || endpoint.sequencer().await.is_err() {
+        let device = endpoint.device();
+        if drivers.contains_key(&device) {
             return;
         }
-        let device = endpoint.device();
+        // The home service can be gone at startup (§18.4). A durable
+        // appointment also needs the reconciler and link duties. Each
+        // operation still obtains its own live client, including joins.
+        if endpoint.sequencer().await.is_err()
+            && !endpoint
+                .endpoint()
+                .succession_routes()
+                .await
+                .is_ok_and(|routes| !routes.is_empty())
+        {
+            return;
+        }
         // Whoever asks, the duties are those of `endpoint`, with its own records.
         let duties = Arc::new(match self.agents.runtime_of(endpoint.principal()).await {
             Some((agent, state_dir)) => self.for_owned_task().acting_as(agent, state_dir),

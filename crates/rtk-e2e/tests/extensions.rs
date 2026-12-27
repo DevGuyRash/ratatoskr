@@ -3623,25 +3623,21 @@ async fn interrupted_extension(
             )
             .await;
     assert_eq!(installed["installed"], true, "{installed}");
+    // A stopped daemon must start its own reconciler when only the
+    // appointed route survives. No command or manual retry after startup
+    // may be needed to make the first lookup.
+    drop(k.e.daemon.process.take());
     let (_replacement, _, _) =
         support::Process::broker(&config, &env.path("captures"), None, false).await;
-    succession::until("the executor verifies the installed signer", async || {
-        k.e.daemon
-            .cli(&["space", "successors", &name], None)
-            .await
-            .1["reply"]["result"]["current"]
-            == broker
-    })
-    .await;
-    // The old route can already have put the reconciler into backoff
-    // during voting. Distinguish the first positive lookup from publishing
-    // its fenced result. The test service must still have seen one send.
+    k.e.daemon.restart().await;
     let seen = tokio::time::timeout(Duration::from_secs(240), async {
         while k.fake.counts().lookups == 0 {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     })
     .await;
+    let (_, route) = k.e.daemon.cli(&["space", "successors", &name], None).await;
+    assert_eq!(route["reply"]["result"]["current"], broker, "{route}");
     if seen.is_err() {
         let inbox = k.unknown().await;
         let detail = completed(
