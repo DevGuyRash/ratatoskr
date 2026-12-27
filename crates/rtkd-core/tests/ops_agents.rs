@@ -707,6 +707,10 @@ async fn a_confined_agent_sees_nested_mounts() {
         panic!("a second name for daemon state entered the workspace");
     };
     assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    assert_eq!(
+        error.context(),
+        Some("a mount under the runtime or workspace could not be isolated")
+    );
     umount2(&input, MntFlags::MNT_DETACH).unwrap();
     fs::write(scratch.join("passed"), "").unwrap();
 }
