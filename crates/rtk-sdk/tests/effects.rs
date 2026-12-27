@@ -160,8 +160,9 @@ async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_
     let (entered, lookup_entered) = tokio::sync::oneshot::channel();
     let (release_lookup, release) = tokio::sync::oneshot::channel();
     *system.lookup.lock().unwrap() = Some((entered, release));
+    let running = system.clone();
     let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        let result = runner.run(&b, space, request, &*system).await;
+        let result = runner.run(&b, space, request, &*running).await;
         b.close().await;
         result
     }));
@@ -197,7 +198,20 @@ async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_
         })
         .expect("the public transport sees the final result");
     let registered_generation = send.device_generation;
+    // Stop after the final effect write, before processing the delivery can advance
+    // the generation again for unrelated outbound messages.
+    failpoints::set("executor.pb5", Action::Error);
     release.try_send(()).unwrap();
+    let stopped = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    failpoints::remove("executor.pb5");
+    assert!(stopped.is_err());
+    let committed_generation = bob
+        .endpoint
+        .device_state()
+        .await
+        .unwrap()
+        .statement
+        .generation;
     let accepted: rtk_proto::SendAccepted = broker
         .sequence_raw(bob.device, send.clone())
         .await
@@ -211,24 +225,19 @@ async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_
         })
         .await
         .unwrap();
-    let result = tokio::time::timeout(WAIT, task)
+    let b = BrokerClient::start_bootstrap(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let result = EffectRunner::new(bob.endpoint.clone())
+        .run(&b, space, request, &*system)
         .await
-        .unwrap()
-        .unwrap()
         .unwrap();
+    b.close().await;
     assert!(matches!(result, rtk_sdk::EffectOutcome::Done { .. }));
     assert_eq!(
         fake.counts().requests,
         1,
         "resuming never repeats the effect"
     );
-    let committed_generation = bob
-        .endpoint
-        .device_state()
-        .await
-        .unwrap()
-        .statement
-        .generation;
     a.close().await;
     drop(broker);
     assert_eq!(
@@ -2074,7 +2083,7 @@ async fn reconcile(
 
 struct Team {
     broker: common::SqliteBroker,
-    clock: ManualClock,
+    clock: common::OffClock,
     pki: Pki,
     alice: Member,
     bob: Member,
@@ -2086,8 +2095,9 @@ struct Team {
 }
 
 async fn team(seed: u64, carol_kind: PrincipalKind) -> Team {
-    let start = SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis();
-    let clock = ManualClock::new(Timestamp::from_millis(start));
+    // It runs: the members change the space's epoch at the same time, and a send that this refuses
+    // goes again a moment later. A test can still pass time, and stay behind the system's.
+    let clock = common::OffClock::new(-1_800_000);
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
@@ -4568,8 +4578,8 @@ async fn a_clock_set_back_hides_no_second_unknown() {
             .is_none()
     })
     .await;
-    t.clock
-        .set(Timestamp::from_millis(first.time.as_millis() - 1));
+    // A minute behind the first attempt, which is moments ago.
+    t.clock.set(-1_860_000);
     let second = attempt().await;
     assert!(second.time < first.time && second.attempt_id != first.attempt_id);
     // Carol has only sealed copies. She must see the second attempt even
@@ -5430,6 +5440,10 @@ async fn extension_handover(end: End) {
     finisher.reopen(&t.pki).await;
     let c = BrokerClient::start(finisher.endpoint.clone(), t.broker.connector());
     c.connected(WAIT).await.unwrap();
+    // Restart invalidates replay completeness. Restore it before the result
+    // worker looks for settled attempts, as the daemon does after connecting.
+    c.synchronize_evidence(space).await.unwrap();
+    finisher.endpoint.complete_resync().await.unwrap();
     let replacement = EffectRunner::new(finisher.endpoint.clone());
     if returning {
         eventually(&finisher.endpoint, || async {
@@ -5463,8 +5477,7 @@ async fn extension_handover(end: End) {
         finisher.endpoint.apply_feeds(t.pki.feeds(4)).await.unwrap();
     }
     if end != End::Interrupted {
-        // The restart discards replay completeness. Rediscovery refreshes it
-        // without asking the external system for the same response again.
+        // Rediscovery must not ask the external system for the response again.
         if !finisher
             .endpoint
             .extension_questions()

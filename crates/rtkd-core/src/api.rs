@@ -581,6 +581,46 @@ impl AgentDirectory {
             }
         }
     }
+    /// Give every agent without a broker session one as soon as the installation has its own, until
+    /// `stop`. An installation that starts while its broker cannot be reached gets its session
+    /// later, and nobody runs `rtk up` for its agents then.
+    pub async fn keep_attached(self, stop: CancellationToken) {
+        const SOON: std::time::Duration = std::time::Duration::from_secs(5);
+        let mut wait = SOON;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            // One that is refused, as a revoked one is, is not asked about every few seconds.
+            wait = match self.attach_waiting(&stop).await {
+                true => SOON,
+                false => (wait * 2).min(std::time::Duration::from_secs(60)),
+            };
+        }
+    }
+    /// One round of [`Self::keep_attached`]: `false` when an agent could not be attached.
+    async fn attach_waiting(&self, stop: &CancellationToken) -> bool {
+        let Some(owner) = self.0.lock().await.installation.clone() else {
+            return true;
+        };
+        if owner.sequencer().await.is_err() {
+            return true;
+        }
+        let mut attached = true;
+        for agent in self.endpoints().await {
+            if stop.is_cancelled() {
+                break;
+            }
+            if agent.sequencer().await.is_err()
+                && let Err(error) = agent.attach_with(&owner).await
+            {
+                tracing::debug!(principal = %agent.principal(), outcome = %error.outcome(), "agent remains offline");
+                attached = false;
+            }
+        }
+        attached
+    }
     pub async fn shutdown(&self) {
         for agent in self.endpoints().await {
             agent.shutdown().await;

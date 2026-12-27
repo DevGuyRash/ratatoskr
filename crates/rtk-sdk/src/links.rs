@@ -15,6 +15,7 @@
 //! sealed. The creator's endpoint ends serving (a signed `link.invalidate`) when it learns of a
 //! burn of an included message, a tightening by an included author, or the loss of its own
 //! authority, and revokes on request; neither recalls what a holder already acquired (§13.6).
+use crate::admission_key::Step;
 use crate::endpoint::Ctx;
 use crate::{BrokerClient, Compose, Endpoint, Result, SdkError};
 use rtk_links::{
@@ -1904,22 +1905,32 @@ fn box_content(
 impl BrokerClient {
     /// A space handle advertises the space's current admission key (§13.9). A space that has
     /// none yet (or whose holders changed since it was made) gets its creator's receiving key
-    /// published and the key rotated, both sequenced, before the handle is planned; a rotation
-    /// that cannot complete fails closed with the key's own outcome.
+    /// published, the key rotated and the card brought in line before the handle is planned. These
+    /// are the steps of [`Endpoint::maintain_admission_keys`], which may be under way already. A
+    /// rotation that cannot complete fails closed with the key's own outcome.
     pub async fn ensure_admission_key(&self, space: SpaceId) -> Result<()> {
         self.endpoint.require_visible_space(space).await?;
-        match self.endpoint.admission_public_key(space).await {
-            Ok(_) => {}
-            Err(error) if error.outcome() == Outcome::PolicyInputStale => {
-                let receiver = self.endpoint.publish_admission_receiver(space).await?;
-                self.wait_accepted(receiver, WAIT).await?;
-                let rotation = self.endpoint.rotate_admission_key(space).await?;
-                self.wait_accepted(rotation, WAIT).await?;
-                self.endpoint.admission_public_key(space).await?;
+        let steps = async {
+            let mut changes = self.endpoint.changes();
+            loop {
+                changes.borrow_and_update();
+                match self.endpoint.maintain_admission_key(self, space).await? {
+                    Step::Idle => return Ok(()),
+                    Step::Receiver | Step::Rotate | Step::Card => continue,
+                    Step::Applied(control) => {
+                        self.wait_accepted(control, WAIT).await?;
+                    }
+                    Step::Unheard => self.flush(),
+                }
+                // What it waits for counts once this endpoint has read it.
+                let read = changes.changed();
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(200), read).await;
             }
-            Err(error) => return Err(error),
-        }
-        self.endpoint.maintain_admission_key(self, space).await
+        };
+        tokio::time::timeout(WAIT, steps)
+            .await
+            .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)))?;
+        self.endpoint.admission_public_key(space).await.map(drop)
     }
 
     /// Create a prepared link: wait for its typed request to be accepted, claim and run it

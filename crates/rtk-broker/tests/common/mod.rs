@@ -74,14 +74,14 @@ macro_rules! on_both {
                 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
                 async fn sqlite() {
                     if let Some(env) = $crate::common::Env::new($crate::common::Backend::Sqlite).await {
-                        super::$scenario(env).await;
+                        rtk_testkit::boxed(|| super::$scenario(env)).await;
                     }
                 }
 
                 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
                 async fn postgres() {
                     if let Some(env) = $crate::common::Env::new($crate::common::Backend::Postgres).await {
-                        super::$scenario(env).await;
+                        rtk_testkit::boxed(|| super::$scenario(env)).await;
                     }
                 }
             }
@@ -497,6 +497,8 @@ pub struct Start {
     pub restored: bool,
     /// Inside a member's own daemon, and not a server for others.
     pub embedded: bool,
+    /// The operator dates checkpoints for a log without independent witnesses.
+    pub member_operated_log: bool,
     pub push: Option<Arc<dyn PushDispatcher>>,
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
@@ -535,6 +537,7 @@ impl Default for Start {
             rates: RateLimits::default(),
             restored: false,
             embedded: false,
+            member_operated_log: false,
             push: None,
             trust: None,
             clock: None,
@@ -930,7 +933,7 @@ impl Env {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let keys = BrokerKeys::from_seed(&seed, "rtk.broker.kt").unwrap();
+        let keys = BrokerKeys::from_seed(&seed, rtk_broker::KT_KEY_NAME).unwrap();
         let leases = match options.lease_pool {
             Some((pool, ttl)) => {
                 Leases::postgres(keys.broker_id(), options.clock.clone().unwrap(), pool, ttl)
@@ -973,6 +976,13 @@ impl Env {
         .restored(options.restored)
         .embedded(options.embedded)
         .postgres(postgres);
+        let broker = if options.member_operated_log {
+            broker
+                .member_operated_log(true)
+                .kt_origin(rtk_broker::KT_ORIGIN)
+        } else {
+            broker
+        };
         let broker = match options.metadata {
             Some(policy) => broker.metadata_extension(policy),
             None => broker,
@@ -2213,7 +2223,9 @@ impl Spec {
 type Heads = BTreeMap<(SpaceId, DeviceId), (u64, ChainLink)>;
 static HEADS: std::sync::Mutex<Heads> = std::sync::Mutex::new(BTreeMap::new());
 
-fn accepted_header(frame: &Frame, reply: &Frame) {
+/// Remember the message or commit in `frame` as the last of its sender if `reply` accepted it. The
+/// next [`header`] of that sender follows it.
+pub fn accepted_header(frame: &Frame, reply: &Frame) {
     if reply.open::<SendAccepted>().is_err() {
         return;
     }
@@ -2673,6 +2685,18 @@ pub async fn space_with(owner: &mut Client, members: &mut [&mut Client]) -> (Spa
         );
     }
     (space, added)
+}
+
+/// Wait until somebody reached `pause`, which blocks a thread of the runtime there. That may be the
+/// thread that would have watched the timers and sockets next. So this waits without either, on the
+/// test's own thread, and then wakes another one to watch them.
+pub async fn paused(pause: &rtk_env::failpoints::Pause) {
+    let deadline = std::time::Instant::now() + WAIT;
+    while !pause.entered() {
+        assert!(std::time::Instant::now() < deadline, "nobody paused");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    tokio::spawn(async {}).await.unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------

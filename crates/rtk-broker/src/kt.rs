@@ -134,6 +134,8 @@ pub struct KtLog {
     standing: RwLock<Standing>,
     /// Set from before a journal append until the log holds it.
     behind: AtomicBool,
+    /// Told of every entry the log takes on: no witness has signed the head it has then.
+    grown: tokio::sync::Notify,
     /// Whether this start loaded a backup.
     restored: bool,
 }
@@ -160,6 +162,7 @@ impl KtLog {
             cosigned: Mutex::new(None),
             standing: RwLock::new(Standing::Incomplete),
             behind: AtomicBool::new(true),
+            grown: tokio::sync::Notify::new(),
             restored,
         })
     }
@@ -252,6 +255,10 @@ impl KtLog {
             return Ok(cosigned.clone());
         }
         Ok(CheckpointNote::sign(head, signer)?)
+    }
+    /// Waits until the log took on an entry since this was last asked.
+    pub(crate) async fn grown(&self) {
+        self.grown.notified().await;
     }
     pub(crate) fn set_cosigned(&self, note: CheckpointNote) {
         *self.cosigned.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
@@ -479,6 +486,7 @@ where
             }
             Ok(log.append(update.identifier, update.entry, update.recorded_at)?)
         })
+        .inspect(|_| kt.grown.notify_one())
     })
     .await
 }
