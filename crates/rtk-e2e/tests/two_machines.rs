@@ -1602,15 +1602,26 @@ fn send_file(sender: &Machine, space: &str, name: &str, bytes: &[u8]) {
             "source": {"kind": "inline", "data": data_encoding::BASE64.encode(bytes)}
         }]
     });
-    let sent = sender.rtk(&["send", "--args", &send.to_string()]);
-    assert!(
-        sent["reply"]["status"] == "completed"
+    // A restarted peer can still be reconnecting. Keep one submission key and
+    // stop immediately on acceptance. The receiver checks for duplicate messages.
+    let send = send.to_string();
+    let deadline = Instant::now() + INTRODUCED;
+    loop {
+        let sent = sender.rtk(&["send", "--args", &send]);
+        if sent["reply"]["status"] == "completed"
             || matches!(
                 sent["reply"]["outcome"].as_str(),
                 Some("durably-queued" | "verification-stale")
-            ),
-        "{sent}"
-    );
+            )
+        {
+            return;
+        }
+        assert!(
+            sent["reply"]["outcome"] == "target-unavailable" && Instant::now() < deadline,
+            "sending {name}: {sent}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 fn read_file(receiver: &Machine, space: &str, name: &str, bytes: &[u8]) {
