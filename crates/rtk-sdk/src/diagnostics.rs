@@ -313,7 +313,9 @@ impl Endpoint {
                                     SdkError::Outcome(rtk_types::HasOutcome::outcome(&e))
                                 })?;
                             states.insert(entry.id.into(), view.states());
-                            if view.failed_bound().is_some() {
+                            if view.failed_bound().is_some_and(|failed| {
+                                parameter.is_none_or(|requested| failed == requested)
+                            }) {
                                 if let Some(reason) = &mut view.unavailable {
                                     reason.reason = format!("{}: {}", record.space, reason.reason);
                                 }
