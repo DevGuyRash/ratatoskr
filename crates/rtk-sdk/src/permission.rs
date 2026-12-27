@@ -287,17 +287,9 @@ pub(crate) fn exchange_open(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -
         .iter()
         .any(|(_, held)| held.is_of(request) && ctx.now < held.until))
 }
-/// Whether that yes ran out by itself: whoever takes one back leaves none.
-pub(crate) fn exchange_lapsed(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
-    let held = ctx.tx.scan::<Permission>(PERMISSION, space.as_bytes())?;
-    Ok(held
-        .iter()
-        .any(|(_, held)| held.is_of(request) && held.until <= ctx.now))
-}
-
 /// Which yes ends.
 pub(crate) enum Which<'a> {
-    /// The one given in this exchange.
+    /// Cleanup by the exchange itself, which owns the decision about its guest.
     Exchange(RequestId),
     /// The one that is this invitation.
     Invitation(PrincipalId, &'a InvitationDigest),
@@ -342,20 +334,45 @@ pub(crate) fn end(ctx: &Ctx<'_>, space: SpaceId, which: Which<'_>) -> Result<()>
             Which::Exchange(request) => held.is_of(request),
             Which::Invitation(..) | Which::Person(_) => true,
         })
-        .map(|(key, _)| key)
         .collect();
     if ended.is_empty() {
         return Ok(());
     }
     let under_way = under_way(ctx, space)?;
-    for key in ended {
+    for (key, held) in ended {
         if under_way == Some(named(&key)?.1) {
             return Err(Outcome::CasConflict.into());
         }
-        ctx.tx.delete(PERMISSION, &key)?;
+        match which {
+            Which::Exchange(_) => ctx.tx.delete(PERMISSION, &key)?,
+            _ => withdraw(ctx, &key, held)?,
+        }
     }
     Ok(())
 }
+
+/// A person or a rule took this yes back. Record the no before another collection or the
+/// reservation deadline can turn it into a lapse.
+fn withdraw(ctx: &Ctx<'_>, key: &[u8], held: Permission) -> Result<()> {
+    if ctx.now < held.until
+        && let Some(Exchange {
+            link: Some(link),
+            request,
+            ..
+        }) = held.exchange
+    {
+        crate::join_flow::invitation_withdrawn(ctx, link, request)?;
+    }
+    ctx.tx.delete(PERMISSION, key)
+}
+
+fn withdraw_all(ctx: &Ctx<'_>, prefix: &[u8]) -> Result<()> {
+    for (key, held) in ctx.tx.scan::<Permission>(PERMISSION, prefix)? {
+        withdraw(ctx, &key, held)?;
+    }
+    Ok(())
+}
+
 /// The invitation by which this device is letting somebody in right now.
 fn under_way(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<InvitationDigest>> {
     let Some(commit) = space::find(ctx.tx, space)?.and_then(|record| record.pending_commit) else {
@@ -372,16 +389,10 @@ fn under_way(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<InvitationDigest>> 
     }
 }
 
-/// Every yes to `person`, or to everybody, ended by something that was sequenced, or that happened
-/// while this device was away. An Add of this device's that is under way was made without it, and
-/// the broker refuses that one.
-pub(crate) fn ended_for(ctx: &Ctx<'_>, space: SpaceId, person: Option<PrincipalId>) -> Result<()> {
-    let prefix = person.map_or_else(
-        || space.as_bytes().to_vec(),
-        |person| of_person(space, person),
-    );
-    ctx.tx.delete_prefix(PERMISSION, &prefix)?;
-    crate::join_flow::end_requests(ctx, space, person)
+/// End every invitation and request when this device rejoins after an absence.
+pub(crate) fn ended_for(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    withdraw_all(ctx, space.as_bytes())?;
+    crate::join_flow::end_requests(ctx, space, None)
 }
 
 /// The sequenced control that ends what other devices permitted a person. The broker orders every Add
@@ -431,8 +442,7 @@ pub(crate) fn apply_ended(
         || policy.holds_at(author.principal, "space:admin", ctx.now)
     {
         crate::contact::note_ended(ctx, space, person, author.principal)?;
-        ctx.tx
-            .delete_prefix(PERMISSION, &of_person(space, person))?;
+        withdraw_all(ctx, &of_person(space, person))?;
     }
     Ok(())
 }
@@ -473,12 +483,15 @@ pub(crate) fn follow_roster(
         let held = ctx
             .tx
             .scan::<Permission>(PERMISSION, &of_person(space, person))?;
-        ended_for(ctx, space, Some(person))?;
+        crate::join_flow::end_requests(ctx, space, Some(person))?;
         for (key, held) in held {
             let ordered = match held.ordered() {
                 Some(Ordered::Commit(commit)) if own == Some(commit) => None,
                 Some(Ordered::Leave) if left => remaining.then_some(Ordered::Leave),
-                _ => continue,
+                _ => {
+                    withdraw(ctx, &key, held)?;
+                    continue;
+                }
             };
             ctx.tx.put(PERMISSION, &key, &held.after(ordered))?;
         }
@@ -501,7 +514,7 @@ pub(crate) fn follow(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         match verdict(judged)? {
             // What this device does not know yet is asked again when somebody answers.
             Ok(()) | Err(Outcome::PolicyInputStale) => {}
-            Err(_) => ctx.tx.delete(PERMISSION, &key)?,
+            Err(_) => withdraw(ctx, &key, held)?,
         }
     }
     Ok(())

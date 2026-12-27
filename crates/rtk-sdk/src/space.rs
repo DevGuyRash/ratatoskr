@@ -5121,7 +5121,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
             crate::links::abandon_deposits(ctx, statement.space)?;
         }
         // Whoever left meanwhile did so without this device seeing it.
-        permission::ended_for(ctx, statement.space, None)?;
+        permission::ended_for(ctx, statement.space)?;
     }
     // Epochs only grow. A Welcome into one this device was in or past already is of another history
     // of the space, which a broker's lost record made possible. What this device signed of that

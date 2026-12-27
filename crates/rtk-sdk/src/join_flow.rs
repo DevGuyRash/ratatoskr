@@ -424,19 +424,15 @@ fn follow_ending(ctx: &mut Ctx<'_>, request: RequestId) -> Result<()> {
     if !yes_ended(ctx, &flow)? {
         return Ok(());
     }
-    if flow.link.is_none() && !flow.told {
+    if flow.link.is_some() {
+        // Withdrawals already changed the phase. An invitation that ran out bars nobody.
+        return give_up(ctx, &mut flow);
+    }
+    if !flow.told {
         // Best said, and nothing rests on it: this device may not be able to say anything there.
         crate::receive::verdict(announce(ctx, flow.progress.space, request, false))?.ok();
         flow.told = true;
         store(ctx, &flow)?;
-    }
-    if let Some(link) = flow.link {
-        // The broker tells the redeemer, whether or not it holds the invitation. Before its time a
-        // yes ends because somebody or a rule took it back.
-        let lapsed = flow.progress.expires <= ctx.now
-            || permission::exchange_lapsed(ctx, flow.progress.space, request)?;
-        crate::link_join::end_yes(ctx, link, request, !lapsed)?;
-        return give_up(ctx, &mut flow);
     }
     if flow.sent {
         return Ok(());
@@ -538,6 +534,18 @@ pub(crate) fn invite(
     let exchange = (link, space, request, expires);
     start(ctx, exchange, redeemer, phase)
 }
+/// An invitation ended by a person or a rule. A sequenced change can also invalidate an
+/// outstanding Add, whose result the commit phase must still collect.
+pub(crate) fn invitation_withdrawn(ctx: &Ctx<'_>, link: LinkId, request: RequestId) -> Result<()> {
+    if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?
+        && flow.awaits_guest()
+    {
+        crate::link_join::end_yes(ctx, link, request, true)?;
+        let_go_of(ctx, link, &mut flow)?;
+    }
+    Ok(())
+}
+
 /// This device's person took back their yes to whoever redeemed `link` in the exchange `request`.
 /// Once this device made the Add, only removing the guest helps. An Add that failed made nobody a
 /// guest: that one is still told, and does not come by the link again.
@@ -1014,17 +1022,11 @@ impl Endpoint {
                     let ended = self.run_changed(move |ctx| {
                         if untouched(ctx, &began)? {
                             let mut flow = began;
-                            // The yes ended while the step was under way, and whatever ended it says
-                            // whether that bars.
-                            if flow.link.is_some() && yes_ended(ctx, &flow)? {
-                                return follow_ending(ctx, request);
-                            }
-                            if outcome == Outcome::NotFound
-                                && flow.link.is_some()
+                            if flow.link.is_some()
                                 && flow.awaits_guest()
+                                && (outcome == Outcome::NotFound || yes_ended(ctx, &flow)?)
                             {
-                                // Its time ran out between the last look at the clock and the
-                                // answer, which is nobody's decision.
+                                // The invitation or the reservation expired during the step.
                                 return give_up(ctx, &mut flow);
                             }
                             let status = if outcome == Outcome::NotFound
