@@ -554,18 +554,19 @@ async fn after_restart_a_push_reads_only_the_pinging_servers_spaces() {
         BrokerClient::start_successor(member.endpoint.clone(), other.connector(), moved);
     local.connected(WAIT).await.unwrap();
     successor.connected(WAIT).await.unwrap();
-    // Force the first explicit cursor read on each responsible server to
-    // fail. A path that silently skips either fetch cannot pass.
-    home.refuse_reads(stayed, 1);
-    other.refuse_reads(moved, 1);
-    for client in [&local, &successor] {
-        assert_eq!(
-            client.receive_push_ping(WAIT).await.unwrap_err().outcome(),
-            Outcome::TargetUnavailable
-        );
+    // Automatic resume can consume a one-shot refusal. Observe the actual
+    // cursor requests on each connection, after outstanding reads finish.
+    local.read_through(stayed, WAIT).await.unwrap();
+    successor.read_through(moved, WAIT).await.unwrap();
+    for (client, broker, expected) in [(&local, &home, stayed), (&successor, &other, moved)] {
+        let _ = broker.take_cursor_reads(member.device).await;
         assert_eq!(
             client.receive_push_ping(WAIT).await.unwrap(),
             rtk_sdk::PingDecision::Fetch
+        );
+        assert_eq!(
+            broker.take_cursor_reads(member.device).await,
+            [expected].into()
         );
     }
     local.close().await;
