@@ -12,45 +12,6 @@ fn golden(name: &str, value: &impl serde::Serialize) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, serde_json::to_string_pretty(value).unwrap() + "\n").unwrap();
     }
-    // Print the differing schema entries when regenerating on a remote builder.
-    fn changes(name: &str, path: &mut Vec<String>, old: &Value, new: &Value) {
-        if old == new {
-            return;
-        }
-        if let (Some(before), Some(after)) = (old.as_object(), new.as_object()) {
-            for (key, value) in after {
-                path.push(key.clone());
-                if let Some(prior) = before.get(key) {
-                    changes(name, path, prior, value);
-                } else {
-                    println!("SCHEMACHANGE {}", json!([name, path, value]));
-                }
-                path.pop();
-            }
-            for key in before.keys().filter(|key| !after.contains_key(*key)) {
-                path.push(key.clone());
-                println!("SCHEMACHANGE {}", json!([name, path]));
-                path.pop();
-            }
-        } else {
-            println!("SCHEMACHANGE {}", json!([name, path, new]));
-        }
-    }
-    let old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    if name == "mcp.json" {
-        for (index, item) in actual.as_array().unwrap().iter().enumerate() {
-            let before = old
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|prior| prior["name"] == item["name"]);
-            if before != Some(item) {
-                println!("SCHEMATOOL {}", json!([index, item]));
-            }
-        }
-    } else {
-        changes(name, &mut Vec::new(), &old, &actual);
-    }
     assert!(
         std::fs::read(&path).is_ok_and(|expected| {
             serde_json::from_slice::<Value>(&expected).is_ok_and(|expected| expected == actual)
@@ -63,6 +24,7 @@ fn golden(name: &str, value: &impl serde::Serialize) {
 #[test]
 fn openapi_and_mcp_golden() {
     golden("openapi.json", &openapi());
+    golden("mcp.json", &mcp_tools());
     golden("exit-codes.json", &rtk_api::outcomes::exit_code_table());
     assert_eq!(openapi(), openapi());
     assert_eq!(mcp_tools(), mcp_tools());
@@ -579,9 +541,4 @@ fn governance_mutations_can_report_their_durable_queue_status() {
     ] {
         assert!(operation.spec().allows(&Outcome::DurablyQueued));
     }
-}
-
-#[test]
-fn mcp_schema_golden() {
-    golden("mcp.json", &mcp_tools());
 }

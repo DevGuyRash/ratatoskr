@@ -1284,7 +1284,11 @@
     "register": "",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
-  "state.list": {"space":null,"cursor":null,"limit":1},
+  "state.list": {
+    "space": null,
+    "cursor": null,
+    "limit": 1
+  },
   "state.read": {
     "after": null,
     "limit": 1,
