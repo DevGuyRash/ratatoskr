@@ -571,38 +571,71 @@ async fn joins(alice: &Seat, bob: &Seat, space: SpaceId) {
 /// existing session. Exercise this below operator provisioning (§13.8, §18.7).
 #[test]
 fn a_guest_ticket_reaches_the_partner_that_issued_it() {
+    on_stack(guest_ticket);
+}
+
+fn on_stack<F: std::future::Future<Output = ()> + 'static>(test: fn() -> F) {
     std::thread::Builder::new()
         .stack_size(rtk_env::STACK)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .thread_stack_size(rtk_env::STACK)
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(guest_ticket());
+                .block_on(test());
         })
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-async fn guest_ticket() {
+async fn seat_in(world: &World, of_b: bool, seed: u64) -> Seat {
+    let kind = rtk_proto::PrincipalKind::Human;
+    let custody = rtk_types::KeyCustody::PrincipalHeld;
+    let (pki, broker) = match of_b {
+        true => (&world.b_pki, world.bobs()),
+        false => (&world.a_pki, world.alices()),
+    };
+    let member = match of_b {
+        true => {
+            let feeds = pki.feeds_without_kt(1);
+            sdk::Member::enroll_with_custody(pki, seed, kind, feeds, custody).await
+        }
+        false => {
+            let feeds = pki.feeds(1);
+            sdk::Member::enroll_undecided(pki, seed, kind, feeds, custody, false).await
+        }
+    };
+    let identity = member.endpoint.identity().await.unwrap();
+    {
+        broker
+            .running
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(member.principal),
+                rtk_kt::KtEntry {
+                    principal: member.principal,
+                    devices: vec![identity.certificate.statement.clone()],
+                    custodian_keys: vec![],
+                    credentials: vec![identity.credential.statement.clone()],
+                    controller_set: identity.credential.statement.controller_set.clone(),
+                    attributes: vec![],
+                },
+            )
+            .await;
+    }
+    let client = client(&world.env, pki, &member, broker.addr);
+    client.connected(sdk::WAIT).await.unwrap();
+    if of_b {
+        client.refresh_authority().await.unwrap();
+    }
+    Seat { member, client }
+}
+
+async fn guest_link(world: &World, alice: &Seat, space: SpaceId) -> (rtk_types::LinkId, String) {
     use rtk_sdk::links::{JoinSpec, LinkCreate, LinkCredential};
-    let world = World::peered().await;
-    let (alice, bob) = seated(&world).await;
-    let (host, visitor) = (&alice.member.endpoint, &bob.member.endpoint);
-    let [a, b] = world.partners();
-    host.trust_partners(Some(a)).await.unwrap();
-    visitor.trust_partners(Some(b)).await.unwrap();
-    let space = opened(
-        &world,
-        &alice,
-        rtk_policy::SpaceTemplate::Team,
-        SpaceKind::Group,
-    )
-    .await;
-    alice.client.register_endpoint_state().await.unwrap();
+    let host = &alice.member.endpoint;
     let main = host.space_info(space).await.unwrap().main_thread;
     let input = LinkCreate {
         space,
@@ -625,13 +658,141 @@ async fn guest_ticket() {
         }),
         enroll: None,
     };
-    let port = world.alices().addr.port();
-    let origin = format!("https://127.0.0.1:{port}");
+    let origin = format!("https://127.0.0.1:{}", world.alices().addr.port());
     let prepared = host.prepare_link(input, origin, None).await.unwrap();
     let created = alice.client.create_link(prepared.link).await.unwrap();
-    let link = created.summary.declaration.link;
     let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
-    let url = credential.share_url().unwrap().to_string();
+    (
+        created.summary.declaration.link,
+        credential.share_url().unwrap().to_string(),
+    )
+}
+
+async fn settled(seat: &Seat, request: rtk_types::RequestId) -> rtk_sdk::JoinStatus {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let endpoint = &seat.member.endpoint;
+        endpoint.drive_pending_joins(&seat.client).await.unwrap();
+        let status = endpoint
+            .join_progress(request)
+            .await
+            .unwrap()
+            .unwrap()
+            .status;
+        if status != rtk_sdk::JoinStatus::Pending || tokio::time::Instant::now() > deadline {
+            return status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// The issuer is away when the guest redeems, and comes back. A second device that opened the box
+/// before, and one whose link was revoked meanwhile, are refused by the issuer over the peer link.
+#[test]
+fn interrupted_redemption_resumes_once_and_used_and_revoked_tickets_are_refused() {
+    on_stack(redemption_after_restart);
+}
+
+async fn redemption_after_restart() {
+    logged();
+    let mut world = World::peered().await;
+    let (alice, bob) = seated(&world).await;
+    let carol = seat_in(&world, true, 9103).await;
+    let [a, b] = world.partners();
+    alice.member.endpoint.trust_partners(Some(a)).await.unwrap();
+    for seat in [&bob, &carol] {
+        seat.member
+            .endpoint
+            .trust_partners(Some(b.clone()))
+            .await
+            .unwrap();
+    }
+    let team = rtk_policy::SpaceTemplate::Team;
+    let space = opened(&world, &alice, team, SpaceKind::Group).await;
+    alice.client.register_endpoint_state().await.unwrap();
+    let port = world.alices().addr.port();
+    let network = sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[port]);
+    let (link, url) = guest_link(&world, &alice, space).await;
+    let (dead, dead_url) = guest_link(&world, &alice, space).await;
+    let (visitor, other) = (&bob.member.endpoint, &carol.member.endpoint);
+    let first = visitor
+        .open_join_ticket(&url, None, &network)
+        .await
+        .unwrap();
+    let second = other.open_join_ticket(&url, None, &network).await.unwrap();
+    let third = other
+        .open_join_ticket(&dead_url, None, &network)
+        .await
+        .unwrap();
+
+    alice.client.revoke_link(space, dead).await.unwrap();
+    let (_, late) = other.redeem_join_ticket(third).await.unwrap();
+    let status = settled(&carol, late.request).await;
+    assert_eq!(status, rtk_sdk::JoinStatus::NotAdmitted);
+
+    let (_, seen) = visitor.redeem_join_ticket(first).await.unwrap();
+    let stopped = world.a.take().unwrap();
+    let address = stopped.addr;
+    stopped.stop().await;
+    for _ in 0..3 {
+        visitor.drive_pending_joins(&bob.client).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let progress = visitor.join_progress(seen.request).await.unwrap().unwrap();
+    assert_eq!(progress.status, rtk_sdk::JoinStatus::Pending);
+    bob.client.close().await;
+    let (bob, state) = starts_again(&world, bob.member).await;
+    assert_eq!(state, rtk_sdk::StartupState::Normal);
+    let visitor = &bob.member.endpoint;
+    assert_eq!(
+        visitor
+            .join_progress(seen.request)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        rtk_sdk::JoinStatus::Pending
+    );
+    world.starts(0, address).await;
+    alice.client.connected(sdk::WAIT).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        visitor.drive_pending_joins(&bob.client).await.unwrap();
+        let host = &alice.member.endpoint;
+        host.drive_pending_joins(&alice.client).await.unwrap();
+        if !host.link_redeemers(link).await.unwrap().is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never reserved");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (_, taken) = other.redeem_join_ticket(second).await.unwrap();
+    let status = settled(&carol, taken.request).await;
+    assert_eq!(status, rtk_sdk::JoinStatus::NotAdmitted);
+    let waiting = alice.member.endpoint.link_redeemers(link).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].device, bob.member.device);
+    world.close([alice, bob, carol]).await;
+}
+
+async fn guest_ticket() {
+    let world = World::peered().await;
+    let (alice, bob) = seated(&world).await;
+    let (host, visitor) = (&alice.member.endpoint, &bob.member.endpoint);
+    let [a, b] = world.partners();
+    host.trust_partners(Some(a)).await.unwrap();
+    visitor.trust_partners(Some(b)).await.unwrap();
+    let space = opened(
+        &world,
+        &alice,
+        rtk_policy::SpaceTemplate::Team,
+        SpaceKind::Group,
+    )
+    .await;
+    alice.client.register_endpoint_state().await.unwrap();
+    let (link, url) = guest_link(&world, &alice, space).await;
+    let port = world.alices().addr.port();
     let network = sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[port]);
     let ticket = visitor
         .open_join_ticket(&url, None, &network)
