@@ -107,6 +107,8 @@ In `rtk role create` or `rtk role edit`, include `{"WakeTargets":["principal:…
 
 All active roles, including parent roles, apply together. A recipient must be on every applicable list, and the lowest cap wins. An empty list or a zero budget permits no new wakes. Omitting a restriction removes it from that role on edit. Already granted wakes count until the window expires. The sender sees `wake-denied: no-right` for an excluded recipient and `wake-downgraded: rate-limit` for an exhausted budget. Both leave ordinary delivery intact.
 
+A wake right granted for the whole space keeps the issuer’s limits, including later tightenings. Issue a new grant after loosening a role. If Bob can wake anyone normally and Alice grants him urgent wakes only for Carol, Bob’s urgent request to Carol can wake her urgently. The same request to another member can still wake them normally under Bob’s own right.
+
 ### Running the worker
 
 With `confined = true` the command runs in the platform's sandbox: it sees `/usr`, its workspace and the local API, and has no other network. Where the host cannot build the sandbox the agent is not started. An agent that needs its provider's network, such as `claude -p` or `codex exec`, runs with `confined = false`. Ratatoskr then controls none of its tools, and its enforcement class is X0.

@@ -101,6 +101,7 @@ pub fn snapshot() -> PolicySnapshot {
                 multicast: true,
                 targets: rtk_wake::WakeTargetScope::Any,
                 sender_limit: None,
+                borrowed: Default::default(),
                 valid_from: None,
                 valid_until: None,
             },

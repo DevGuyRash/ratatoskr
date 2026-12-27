@@ -3375,18 +3375,17 @@ async fn role_wake_expiry_releases_only_the_temporary_limit_without_republicatio
 async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
     use rtk_types::WakeLevel;
     let f = Fixture::new().await;
+    support::admit(&f.members[0], &f.members[2], &f.members[1], f.space).await;
+    let carol = f.members[2].principal();
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let alice = f.members[0].principal();
     let bob = f.members[1].principal();
-    let set = async |version, capped| {
+    let set = async |version, constraints: Vec<rtk_policy::Constraint>| {
         let write = RoleWriteRequest {
             holders: vec![alice],
-            constraints: if capped {
-                vec![rtk_policy::Constraint::WakeCeiling(WakeLevel::Normal)]
-            } else {
-                vec![]
-            },
+            constraints,
             ..role(f.space, version, "wake:urgent")
         };
         let reply = if version == 0 {
@@ -3395,7 +3394,7 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
             a.call::<ops::RoleEdit>(&write).await
         };
         reported(reply, Outcome::DurablyQueued);
-        for api in [&a, &b] {
+        for api in [&a, &b, &c] {
             until(async || matches!(
                 api.call::<ops::RoleGet>(&RoleRequest { space: f.space, role: write.role.clone() }).await.reply,
                 Reply::Completed { result } if result.version == Generation(version + 1)
@@ -3424,9 +3423,11 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
         })
         .await;
     };
-    let check = async |id, from_alice, expected| {
-        let (api, target, receiver) = if from_alice {
+    let check = async |id, to: usize, expected| {
+        let (api, target, receiver) = if to == 1 {
             (&a, bob, &f.members[1])
+        } else if to == 2 {
+            (&b, carol, &f.members[2])
         } else {
             (&b, alice, &f.members[0])
         };
@@ -3460,16 +3461,29 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
             expected
         );
     };
-    set(0, true).await;
+    use rtk_policy::Constraint::{WakeBudget, WakeCeiling, WakeTargets};
+    set(0, vec![WakeCeiling(WakeLevel::Normal)]).await;
     issue().await;
-    check(1, true, WakeLevel::Normal).await;
-    check(2, false, WakeLevel::Normal).await;
-    set(1, false).await;
-    check(3, false, WakeLevel::Normal).await;
+    check(1, 1, WakeLevel::Normal).await;
+    check(2, 0, WakeLevel::Normal).await;
+    set(1, vec![]).await;
+    check(3, 0, WakeLevel::Normal).await;
     issue().await;
-    check(4, false, WakeLevel::Urgent).await;
-    set(2, true).await;
-    check(5, false, WakeLevel::Normal).await;
+    check(4, 0, WakeLevel::Urgent).await;
+    set(2, vec![WakeCeiling(WakeLevel::Normal)]).await;
+    check(5, 0, WakeLevel::Normal).await;
+    set(3, vec![]).await;
+    check(6, 0, WakeLevel::Normal).await;
+    issue().await;
+    check(7, 0, WakeLevel::Urgent).await;
+    set(4, vec![WakeTargets([carol].into())]).await;
+    check(8, 0, WakeLevel::Normal).await;
+    check(9, 2, WakeLevel::Urgent).await;
+    set(5, vec![WakeBudget(0)]).await;
+    check(10, 2, WakeLevel::Normal).await;
+    set(6, vec![]).await;
+    check(11, 2, WakeLevel::Normal).await;
+    c.close().await;
     a.close().await;
     b.close().await;
     f.close().await;

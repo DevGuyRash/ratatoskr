@@ -230,6 +230,43 @@ impl WakeTargetScope {
     }
 }
 
+/// Bounds on a single source of wake authority (§11.3, §12.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeBounds {
+    pub ceiling: Option<WakeLevel>,
+    pub targets: Option<BTreeSet<PrincipalId>>,
+    pub maximum: Option<u32>,
+}
+
+impl WakeBounds {
+    pub fn intersect(&mut self, other: &Self) {
+        if let Some(level) = other.ceiling {
+            self.ceiling = Some(self.ceiling.map_or(level, |old| old.min(level)));
+        }
+        if let Some(maximum) = other.maximum {
+            self.maximum = Some(self.maximum.map_or(maximum, |old| old.min(maximum)));
+        }
+        if let Some(allowed) = &other.targets {
+            match &mut self.targets {
+                None => self.targets = Some(allowed.clone()),
+                Some(current) => current.retain(|p| allowed.contains(p)),
+            }
+        }
+    }
+
+    pub fn tightens(&self, prior: &Self) -> bool {
+        self.ceiling.unwrap_or(WakeLevel::Interrupt)
+            <= prior.ceiling.unwrap_or(WakeLevel::Interrupt)
+            && prior
+                .maximum
+                .is_none_or(|old| self.maximum.is_some_and(|new| new <= old))
+            && prior
+                .targets
+                .as_ref()
+                .is_none_or(|old| self.targets.as_ref().is_some_and(|new| new.is_subset(old)))
+    }
+}
+
 /// Effective role-derived wake rights. The caller computes this from roles and passes it to
 /// both the broker and endpoint; this crate never interprets role or capability tokens. Validity
 /// intervals must come from the caller's authenticated, sequenced role history, including every
@@ -247,6 +284,9 @@ pub struct WakeRights {
     /// Per-holder cap in the existing sender window (§11.3). Never increases the operator budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_limit: Option<u32>,
+    /// Alternatives for levels supported only by whole-space grants.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub borrowed: BTreeMap<WakeLevel, Vec<WakeBounds>>,
     /// First sequence at which this proof is valid, inclusive.
     pub valid_from: Option<Seq>,
     /// Last sequence at which this proof is valid, inclusive.
@@ -262,6 +302,7 @@ impl WakeRights {
             multicast: false,
             targets: WakeTargetScope::default(),
             sender_limit: None,
+            borrowed: Default::default(),
             valid_from: None,
             valid_until: None,
         }
@@ -283,13 +324,38 @@ impl WakeRights {
         if requested == WakeLevel::None || !self.targets.allows(target) {
             return WakeLevel::None;
         }
-        let ordinary_ceiling = self.ceiling.min(WakeLevel::Urgent);
-        let ceiling = if requested == WakeLevel::Interrupt && self.interrupt {
-            WakeLevel::Interrupt
-        } else {
-            ordinary_ceiling
-        };
-        requested.min(ceiling)
+        self.under_budget(requested, target, None)
+    }
+
+    fn under_budget(
+        &self,
+        requested: WakeLevel,
+        target: PrincipalId,
+        used: Option<u32>,
+    ) -> WakeLevel {
+        [WakeLevel::Interrupt, WakeLevel::Urgent, WakeLevel::Normal]
+            .into_iter()
+            .find(|level| {
+                *level <= requested
+                    && (if *level == WakeLevel::Interrupt {
+                        self.interrupt
+                    } else {
+                        *level <= self.ceiling
+                    })
+                    && self.borrowed.get(level).is_none_or(|sources| {
+                        sources.iter().any(|source| {
+                            source.ceiling.is_none_or(|cap| *level <= cap)
+                                && source
+                                    .targets
+                                    .as_ref()
+                                    .is_none_or(|allowed| allowed.contains(&target))
+                                && used.is_none_or(|count| {
+                                    source.maximum.is_none_or(|max| count < max)
+                                })
+                        })
+                    })
+            })
+            .unwrap_or(WakeLevel::None)
     }
 }
 
@@ -477,6 +543,26 @@ impl WakeBudgetLedger {
         role: Option<&RoleId>,
     ) -> bool {
         self.try_consume_limited(now, sender, recipient, group, role, None)
+    }
+
+    fn used(&mut self, now: Timestamp, key: BudgetKey) -> u32 {
+        self.buckets.get_mut(&key).map_or(0, |bucket| {
+            bucket.reset_if_expired(now);
+            bucket.used
+        })
+    }
+
+    /// Apply the same grant-specific caps at dispatch using this space's own charges.
+    pub fn dispatch_ceiling(
+        &mut self,
+        now: Timestamp,
+        space: SpaceId,
+        sender: PrincipalId,
+        target: PrincipalId,
+        rights: &WakeRights,
+    ) -> WakeLevel {
+        let used = self.used(now, BudgetKey::LocalSender(space, sender));
+        rights.under_budget(WakeLevel::Interrupt, target, Some(used))
     }
 
     /// One endpoint shares its operator budgets across spaces. A role in one
@@ -691,8 +777,13 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
         });
     }
 
-    let mut granted = authorized;
-    let mut reason = (granted < requested).then_some(WakeReason::NoRight);
+    let used = budgets.used(now, BudgetKey::Sender(sender));
+    let mut granted = rights.under_budget(authorized, recipient, Some(used));
+    let mut reason = if granted < authorized {
+        Some(WakeReason::RateLimit)
+    } else {
+        (granted < requested).then_some(WakeReason::NoRight)
+    };
     if consent_ceiling < granted {
         granted = consent_ceiling;
         reason = Some(WakeReason::RecipientPolicy);

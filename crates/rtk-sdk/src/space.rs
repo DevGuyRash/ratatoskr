@@ -261,6 +261,8 @@ pub struct SpacePolicy {
     pub roles: BTreeMap<String, Signed<crate::governance::RoleEdit>>,
     /// Sequenced scoped grants (§12.3) that could still count when they were last applied.
     pub grants: Vec<Signed<crate::governance::GrantIssuance>>,
+    /// Tightenings since each signed wake grant, indexed by its first revocation ID (§12.2).
+    pub grant_wake_bounds: BTreeMap<Vec<u8>, rtk_wake::WakeBounds>,
     /// The replacement authority in force (§12.2), once an emergency loosening issued one.
     pub replacement: Option<crate::governance::Replacement>,
     /// Identifiers of sequenced grants that ended early (§4.10, §12.3), each kept until the grant
@@ -345,6 +347,8 @@ struct SpacePolicyFieldsV2 {
     roles: BTreeMap<String, Signed<crate::governance::RoleEdit>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     grants: Vec<Signed<crate::governance::GrantIssuance>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    grant_wake_bounds: BTreeMap<Vec<u8>, rtk_wake::WakeBounds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacement: Option<crate::governance::Replacement>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -445,6 +449,7 @@ impl SpacePolicy {
         self.authority.clear();
         self.roles.clear();
         self.grants.clear();
+        self.grant_wake_bounds.clear();
         self.replacement = None;
         self.revoked.clear();
         self.unsequenced.clear();
@@ -643,7 +648,6 @@ impl SpacePolicy {
         self.permitted(principal, right)
             && self
                 .live_issuances(principal, now)
-                .filter(|issuance| self.allows_granted_wake(issuance, right, now))
                 .flat_map(|issuance| &issuance.grants)
                 .any(|grant| {
                     matches!(grant.target, rtk_policy::GrantTarget::Space(_))
@@ -651,29 +655,6 @@ impl SpacePolicy {
                         && grant.issued_at <= now
                         && now <= grant.expiry
                 })
-    }
-
-    /// Only a borrowed right is bounded by this issuer. An independent right
-    /// or a different grant can still authorize the same level (§12.2).
-    fn allows_granted_wake(
-        &self,
-        issuance: &crate::governance::GrantIssuance,
-        right: &str,
-        now: Timestamp,
-    ) -> bool {
-        use rtk_types::WakeLevel;
-        let level = match right {
-            "wake:normal" => WakeLevel::Normal,
-            "wake:urgent" => WakeLevel::Urgent,
-            "interrupt" | "wake:interrupt" => WakeLevel::Interrupt,
-            _ => return true,
-        };
-        let current = crate::authority::wake_limits(self, issuance.issuer, now);
-        current.ceiling.is_none_or(|cap| level <= cap)
-            && issuance
-                .constraints
-                .iter()
-                .all(|c| !matches!(c, rtk_policy::Constraint::WakeCeiling(cap) if level > *cap))
     }
 }
 
@@ -2625,6 +2606,7 @@ fn initial_policy(
         roles: BTreeMap::new(),
         register_writers: BTreeMap::new(),
         grants: Vec::new(),
+        grant_wake_bounds: BTreeMap::new(),
         replacement: None,
         revoked: BTreeMap::new(),
         unsequenced: BTreeMap::new(),

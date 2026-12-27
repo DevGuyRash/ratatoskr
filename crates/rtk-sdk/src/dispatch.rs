@@ -858,6 +858,7 @@ pub(crate) fn wake_rights(ctx: &Ctx<'_>, record: &SpaceRecord, sender: Principal
         multicast: holds("wake:multicast"),
         targets: WakeTargetScope::Any,
         sender_limit: None,
+        borrowed: Default::default(),
         valid_from: None,
         valid_until: None,
     };
@@ -1088,7 +1089,13 @@ fn gate(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = &mut *wake;
-    let local_ceiling = local_ceiling.min(runtime.ceiling);
+    let local_ceiling = local_ceiling
+        .min(runtime.ceiling)
+        .min(
+            runtime
+                .budgets
+                .dispatch_ceiling(ctx.now, message.space, entry.sender, me, &rights),
+        );
     let asked = if request.wake_targets().contains(&me) {
         request.wake_requested()
     } else {

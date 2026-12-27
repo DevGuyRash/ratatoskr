@@ -632,33 +632,31 @@ pub fn authorize(
 /// The intersection of a member's live role restrictions (§11.3).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeLimits {
-    pub ceiling: Option<WakeLevel>,
-    pub targets: Option<BTreeSet<PrincipalId>>,
-    pub maximum: Option<u32>,
+    pub direct: rtk_wake::WakeBounds,
+    pub borrowed: BTreeMap<WakeLevel, Vec<rtk_wake::WakeBounds>>,
 }
 
 impl WakeLimits {
     pub fn apply(&self, rights: &mut WakeRights) {
-        if let Some(ceiling) = self.ceiling {
+        if let Some(ceiling) = self.direct.ceiling {
             rights.ceiling = rights.ceiling.min(ceiling);
             rights.interrupt &= ceiling == WakeLevel::Interrupt;
         }
-        if let Some(allowed) = &self.targets {
+        if let Some(allowed) = &self.direct.targets {
             rights.targets = WakeTargetScope::AllowList(allowed.clone());
         }
-        rights.sender_limit = self.maximum;
+        rights.sender_limit = self.direct.maximum;
+        rights.borrowed.clone_from(&self.borrowed);
     }
 
     fn tightens(&self, prior: &Self) -> bool {
-        self.ceiling.unwrap_or(WakeLevel::Interrupt)
-            <= prior.ceiling.unwrap_or(WakeLevel::Interrupt)
-            && prior
-                .maximum
-                .is_none_or(|old| self.maximum.is_some_and(|new| new <= old))
-            && prior
-                .targets
-                .as_ref()
-                .is_none_or(|old| self.targets.as_ref().is_some_and(|new| new.is_subset(old)))
+        self.direct.tightens(&prior.direct)
+            && prior.borrowed.iter().all(|(level, old)| {
+                self.borrowed.get(level).is_some_and(|new| {
+                    new.iter()
+                        .all(|source| old.iter().any(|before| source.tightens(before)))
+                })
+            })
     }
 }
 
@@ -679,6 +677,7 @@ pub fn wake_rights(role_rights: &BTreeSet<Right>, probationary: bool) -> WakeRig
         multicast: !probationary && holds(role_rights, rights::WAKE_MULTICAST),
         targets: WakeTargetScope::Any,
         sender_limit: None,
+        borrowed: Default::default(),
         valid_from: None,
         valid_until: None,
     }

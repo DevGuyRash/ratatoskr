@@ -1190,7 +1190,35 @@ pub(crate) fn prune_grants(ctx: &Ctx<'_>, policy: &mut SpacePolicy, at: Timestam
         }
     }
     policy.grants = kept;
+    remember_wake_bounds(policy, at);
     retire(ctx, policy, ended, at)
+}
+
+/// A later role edit cannot undo an earlier tightening of an outstanding
+/// grant (§12.2). Keep only the intersection for grants that still exist.
+fn remember_wake_bounds(policy: &mut SpacePolicy, at: Timestamp) {
+    let mut retained = BTreeMap::new();
+    for signed in &policy.grants {
+        let grant = &signed.statement;
+        let Some(id) = grant.revocation.first() else {
+            continue;
+        };
+        if !grant
+            .grants
+            .iter()
+            .any(|g| g.right.as_str().starts_with("wake:") || g.right.as_str() == "interrupt")
+        {
+            continue;
+        }
+        let mut limits = crate::authority::role_limits(policy, grant.issuer, at);
+        if let Some(previous) = policy.grant_wake_bounds.get(id) {
+            limits.intersect(previous);
+        }
+        if limits != Default::default() {
+            retained.insert(id.clone(), limits);
+        }
+    }
+    policy.grant_wake_bounds = retained;
 }
 
 /// Every check a grant issuance must pass, at its issuer before it is queued and at every member
@@ -1247,9 +1275,11 @@ fn grant_constraints(
     if ["wake:normal", "wake:urgent", "wake:interrupt", "interrupt"]
         .iter()
         .any(|name| covers(rights, name))
-        && let Some(level) = crate::authority::wake_limits(&record.policy, issuer, now).ceiling
     {
-        constraints.insert(Constraint::WakeCeiling(level));
+        let limits = crate::authority::role_limits(&record.policy, issuer, now);
+        constraints.extend(limits.ceiling.map(Constraint::WakeCeiling));
+        constraints.extend(limits.targets.map(Constraint::WakeTargets));
+        constraints.extend(limits.maximum.map(Constraint::WakeBudget));
     }
     constraints
 }

@@ -349,30 +349,82 @@ fn rules_of(
 
 /// Role restrictions apply to activation, never to ordinary delivery. Intersect
 /// every live role, including inherited roles, before projecting to the broker (§11.3).
-pub(crate) fn wake_limits(
+pub(crate) fn role_limits(
     policy: &crate::space::SpacePolicy,
     principal: PrincipalId,
     now: Timestamp,
-) -> rtk_broker::policy::WakeLimits {
-    let mut limits = rtk_broker::policy::WakeLimits::default();
+) -> rtk_wake::WakeBounds {
     let rules = policy.rules(principal);
     let inherited = rules.iter().flat_map(|rules| rules.inherited.as_set());
     let roles = policy
         .roles_of(principal, Some(now))
         .flat_map(|role| &role.constraints);
-    for constraint in inherited.chain(roles) {
+    bounds(inherited.chain(roles))
+}
+
+fn bounds<'a>(constraints: impl Iterator<Item = &'a Constraint>) -> rtk_wake::WakeBounds {
+    let mut result = rtk_wake::WakeBounds::default();
+    for constraint in constraints {
+        let mut limit = rtk_wake::WakeBounds::default();
         match constraint {
-            Constraint::WakeCeiling(level) => {
-                limits.ceiling = Some(limits.ceiling.map_or(*level, |old| old.min(*level)));
+            Constraint::WakeCeiling(level) => limit.ceiling = Some(*level),
+            Constraint::WakeTargets(allowed) => limit.targets = Some(allowed.clone()),
+            Constraint::WakeBudget(maximum) => limit.maximum = Some(*maximum),
+            _ => continue,
+        }
+        result.intersect(&limit);
+    }
+    result
+}
+
+/// A borrowed level can be justified by any one grant. Each is bounded by its
+/// signed terms, subsequent tightening and the issuer's current restrictions.
+pub(crate) fn wake_limits(
+    policy: &crate::space::SpacePolicy,
+    principal: PrincipalId,
+    now: Timestamp,
+) -> rtk_broker::policy::WakeLimits {
+    use rtk_types::WakeLevel;
+    let mut limits = rtk_broker::policy::WakeLimits {
+        direct: role_limits(policy, principal, now),
+        ..Default::default()
+    };
+    if policy.grants.is_empty() {
+        return limits;
+    }
+    for (level, names) in [
+        (WakeLevel::Normal, &["wake:normal", "wake:urgent"][..]),
+        (WakeLevel::Urgent, &["wake:urgent"]),
+        (WakeLevel::Interrupt, &["interrupt", "wake:interrupt"]),
+    ] {
+        if names
+            .iter()
+            .any(|name| policy.exercises(principal, name, now))
+        {
+            continue;
+        }
+        for issuance in policy.live_issuances(principal, now) {
+            if !issuance.grants.iter().any(|g| {
+                matches!(g.target, rtk_policy::GrantTarget::Space(_))
+                    && g.issued_at <= now
+                    && now <= g.expiry
+                    && names.iter().any(|name| {
+                        policy.permitted(principal, name)
+                            && Right::new(*name).is_ok_and(|right| g.right.covers(&right))
+                    })
+            }) {
+                continue;
             }
-            Constraint::WakeTargets(allowed) => match &mut limits.targets {
-                None => limits.targets = Some(allowed.clone()),
-                Some(current) => current.retain(|p| allowed.contains(p)),
-            },
-            Constraint::WakeBudget(maximum) => {
-                limits.maximum = Some(limits.maximum.unwrap_or(u32::MAX).min(*maximum));
+            let mut source = role_limits(policy, issuance.issuer, now);
+            source.intersect(&bounds(issuance.constraints.iter()));
+            if let Some(kept) = issuance
+                .revocation
+                .first()
+                .and_then(|id| policy.grant_wake_bounds.get(id))
+            {
+                source.intersect(kept);
             }
-            _ => {}
+            limits.borrowed.entry(level).or_default().push(source);
         }
     }
     limits
@@ -386,15 +438,33 @@ pub(crate) fn wake_schedule(
     now: Timestamp,
 ) -> BTreeMap<Timestamp, rtk_broker::policy::WakeLimits> {
     let initial = wake_limits(&record.policy, principal, now);
-    if initial == rtk_broker::policy::WakeLimits::default() {
+    if initial == rtk_broker::policy::WakeLimits::default() && record.policy.grants.is_empty() {
         return BTreeMap::new();
     }
     let mut steps = BTreeMap::from([(Timestamp::from_millis(0), initial)]);
-    let ends: BTreeSet<_> = record
+    let mut ends: BTreeSet<_> = record
         .policy
         .roles_of(principal, Some(now))
         .filter_map(|role| role.expires)
         .collect();
+    for issuance in record.policy.live_issuances(principal, now) {
+        ends.extend(
+            issuance
+                .grants
+                .iter()
+                .map(|g| {
+                    g.expiry
+                        .saturating_add(rtk_types::DurationMs::from_millis(1))
+                })
+                .filter(|end| *end > now),
+        );
+        ends.extend(
+            record
+                .policy
+                .roles_of(issuance.issuer, Some(now))
+                .filter_map(|role| role.expires),
+        );
+    }
     for end in ends {
         let limits = wake_limits(&record.policy, principal, end);
         if steps
@@ -403,6 +473,9 @@ pub(crate) fn wake_schedule(
         {
             steps.insert(end, limits);
         }
+    }
+    if steps.len() == 1 && steps.values().all(|v| v == &Default::default()) {
+        steps.clear();
     }
     steps
 }
