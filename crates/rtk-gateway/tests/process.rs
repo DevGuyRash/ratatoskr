@@ -2165,29 +2165,61 @@ fn rotated_root(pki: &sdk::Pki) -> rtk_sdk::OrgRootStatement {
     rtk_sdk::OrgRootStatement::Rotation { rotation }
 }
 
-async fn run_process_scenario(env: Env) {
-    // The complete process scenario overflows libtest's default stack on debug MSVC.
-    let runtime = tokio::runtime::Handle::current();
+// The remote custodian runs on a worker, while the scenario runs on the
+// caller. Give both the stack used by the shipped programs, including in debug.
+fn run_process_scenario(backend: Backend, test: impl AsyncFnOnce(Env) + Send + 'static) {
     std::thread::Builder::new()
         .name(
             std::thread::current()
                 .name()
-                .unwrap_or("standalone_gateway_with_handle")
+                .unwrap_or("gateway")
                 .to_owned(),
         )
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || runtime.block_on(scenario(env)))
+        .stack_size(rtk_env::STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(rtk_env::STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    if let Some(env) = Env::new(backend).await {
+                        Box::pin(test(env)).await;
+                    }
+                });
+        })
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-async fn retirement_scenario(env: Env) {
-    Box::pin(gateway_use::retirement(env)).await;
+mod standalone_gateway_with_handle {
+    use super::*;
+
+    #[test]
+    fn sqlite() {
+        run_process_scenario(Backend::Sqlite, scenario);
+    }
+
+    #[test]
+    fn postgres() {
+        run_process_scenario(Backend::Postgres, scenario);
+    }
 }
-on_both! {
-    standalone_gateway_with_handle => run_process_scenario;
-    refused_retirement_does_not_block_reception => retirement_scenario;
+
+mod refused_retirement_does_not_block_reception {
+    use super::*;
+
+    #[test]
+    fn sqlite() {
+        run_process_scenario(Backend::Sqlite, gateway_use::retirement);
+    }
+
+    #[test]
+    fn postgres() {
+        run_process_scenario(Backend::Postgres, gateway_use::retirement);
+    }
 }
 
 #[test]
