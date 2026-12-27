@@ -314,6 +314,30 @@ After every update of `rtkd` on the custodian's machine, give it the record of t
 
 Keep the clocks of both machines right. The custodian counts what the daemon knows of revocations for five minutes by its own clock, and refuses it when it is dated more than a minute ahead. If the clocks are further apart than that, a use can answer `policy-input-stale`, and its reason then names the clocks.
 
+### Unlock the remote custodian with an HSM or credential service
+
+On a **separate Linux machine**, choose one source when you run `init` in a fresh state directory. Without either option, the key store uses a local machine key. Keep the daemon's machine out of the custodian account, its service manager, token, session bus and keyring. Give the daemon only the authenticated use API. The CLI and the daemon's `secret.use` operation use the same handles and policy as below.
+
+**PKCS#11** requires OpenSC's `/usr/bin/pkcs11-tool`, a trusted module and a token with a unique label. On the token, provision a dedicated, private, sensitive, non-extractable 256-bit generic secret key with signing permission for `CKM_SHA256_HMAC` and a unique ID. Give its ID in hex. Pass the user PIN as one line through a private pipe to both `init` and every `serve`. For example, with a service manager supplying a protected PIN file, use the following commands at the corresponding steps above. Substitute the absolute path of the installed module.
+
+```sh
+rtkd remote-custodian init --state-dir /srv/custodian --url https://custodian.example:8443 --address 192.0.2.7 --release-trust release-trust.rce --conformance conformance.rce --pkcs11-module /usr/lib/vendor/pkcs11.so --pkcs11-token custody --pkcs11-id 01 < "$CREDENTIALS_DIRECTORY/pin"
+rtkd remote-custodian serve --state-dir /srv/custodian < "$CREDENTIALS_DIRECTORY/pin"
+```
+
+OpenSC reads the PIN directly. Disable automatic retries on failed login to avoid locking the token. At startup the token computes a MAC over a fixed purpose and the digest of this installation's TLS authority certificate. The custodian uses the MAC to unlock its machine-bound key store. No caller can choose the input. Keep the module and state directory protected against modification.
+
+**Secret Service** uses `/usr/bin/secret-tool` from libsecret and the custodian's own session bus. Create a unique item in an unlocked collection, storing exactly 32 random bytes as 64 lowercase hex characters without a newline. The name is public. Use the same account and session bus for `init` and `serve`. Run the ordinary `serve` command above.
+
+```sh
+openssl rand -hex 32 | tr -d '\n' | secret-tool store --label=custody ratatoskr-custodian signing
+rtkd remote-custodian init --state-dir /srv/custodian --url https://custodian.example:8443 --address 192.0.2.7 --release-trust release-trust.rce --conformance conformance.rce --secret-service signing
+```
+
+`rtkd remote-custodian status --state-dir /srv/custodian` reports the configured `key_source` and `declared` basis. It does not try the PIN or check service availability. A missing tool or unsupported platform gives `capability-absent`. A failed login, lookup or 30-second timeout gives `target-unavailable`. A malformed item gives `malformed`. A different valid key gives `decrypt-failed`. Restore the original source before restarting. There is no fallback to a local key.
+
+**What this protects.** Copying the custodian directory alone leaves the store locked. The running process has the decrypted custodian keys and performs the uses in software. TLS server keys remain files. Stop the process to cut off use immediately. Removing the token or locking the keyring affects the next start. Neither source raises the custody class by itself. The remote construction still requires the checks above. Software tests cannot establish hardware non-extractability, PIN retry limits, vendor attestation or the independence of the two machines.
+
 ### Put a secret into it
 
 You never type the value on the daemon's machine. You put it there from **another computer of yours**, sealed to the remote custodian ([link a second computer](../../docs/operations.md#a-second-computer-for-the-same-person) first). That computer runs a daemon with its own custodian and is in the same space. It can be the custodian's machine, with a state directory of its own for the daemon. For an Ed25519 key that signs JWTs, write this to `key.json`:
