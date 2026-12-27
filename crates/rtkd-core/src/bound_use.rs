@@ -89,6 +89,7 @@ pub(crate) async fn require_member(
 }
 
 struct Cell {
+    id: rtk_secrets::CellId,
     key: SigningKey,
     attestation: Vec<u8>,
     valid_until: Timestamp,
@@ -171,7 +172,7 @@ impl BoundUses {
             })
             .await
             .map_err(|error| Error::refused(error.outcome(), "execution cell"))?;
-        let GateAnswer::Cell { attestation, .. } = answer else {
+        let GateAnswer::Cell { attestation, cell } = answer else {
             return Err(match answer {
                 GateAnswer::Refused(outcome) => Error::refused(outcome, "execution cell"),
                 _ => Error::malformed("execution cell reply"),
@@ -180,12 +181,27 @@ impl BoundUses {
         cells.insert(
             principal,
             Cell {
+                id: cell,
                 key: key.clone(),
                 attestation: attestation.clone(),
                 valid_until,
             },
         );
         Ok((key, attestation))
+    }
+
+    /// A direct use owns these cells until its last possible release. Their
+    /// keys are never reused, even if the custodian is no longer reachable.
+    pub(crate) async fn finish(&self, gate: &impl UseGate) {
+        let cells = std::mem::take(&mut *self.cells.lock().await);
+        for cell in cells.into_values() {
+            if !matches!(
+                gate.ask(GateCall::DestroyCell { cell: cell.id }).await,
+                Ok(GateAnswer::Done)
+            ) {
+                tracing::warn!("secret execution cell cleanup was not confirmed");
+            }
+        }
     }
 
     /// The signed call for one use of the clause `name` of the secret `handle`, with the
