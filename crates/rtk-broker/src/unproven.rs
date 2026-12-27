@@ -8,11 +8,13 @@
 //!
 //! What is kept for a peer is bounded, and nothing kept gives way: that could drop a genuine one.
 //! Past the bound an entry is turned away, and from then on the link moves no checkpoint, so the
-//! peer, whose journal has it for good, sends it again with every new link. Once a later judgement
-//! made room, the link is reset to fetch it. The price of the bound is a longer replay.
+//! peer, whose journal has it for good, sends it again with every new link. The link is reset to
+//! fetch it once a later judgement made room, and once the authority keys known here are others than
+//! those it was turned away under, which may prove it whatever is kept. The price of the bound is a
+//! longer replay.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rtk_proto::{AuthorityEvent, BrokerId, DedupKey, PrincipalCredential, Scope, Signed};
@@ -29,8 +31,12 @@ use crate::wire::{decode, encode};
 const KEPT: usize = 256;
 /// The most bytes they take together.
 const KEPT_BYTES: usize = 512 * 1024;
-/// When to judge again after a passing failure.
+/// When to judge again after a passing failure, and how often to compare the keys while something is
+/// turned away: another node of this deployment may take new ones.
 const RETRY: Duration = Duration::from_secs(10);
+
+/// The certificates of the authority keys that count here for the orgs a peer speaks for.
+pub(crate) type Keys = BTreeSet<Vec<u8>>;
 
 /// A revocation as a peer sent it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -58,7 +64,7 @@ pub(crate) async fn take<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
-    turned_away: &AtomicBool,
+    turned_away: &OnceLock<Keys>,
     entry: ForeignRevocation,
 ) -> BrokerResult<()>
 where
@@ -71,23 +77,57 @@ where
     // Again under the lock: keys that changed in between are seen here, and those that change from
     // now on have a judgement of what is kept after them.
     let _serial = federation.unproven.lock().await;
+    // Read before the judgement, so that keys which change during it differ from these.
+    let known = keys(shared, federation, peer).await?;
     if crate::federation::judge(shared, federation, peer, &entry).await? != Foreign::Unproven {
         return Ok(());
     }
-    let claimed = &entry.credential.statement;
-    let held = waiting(shared, peer).await?;
-    if held.iter().any(|held| held.repeats(&entry)) {
-        return Ok(());
-    }
-    let bytes = encode(&held)?.len() + encode(&entry)?.len();
-    if held.len() >= KEPT || bytes > KEPT_BYTES {
-        if !turned_away.swap(true, Ordering::AcqRel) {
-            tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation is not in force: no authority key this server holds for the organization proves it, and too many wait already; it is asked for again with every link");
+    let mut full = false;
+    change(shared, peer, |kept| {
+        if kept.iter().any(|held| held.repeats(&entry)) {
+            return Ok(false);
         }
-        return Ok(());
+        let bytes = encode(kept)?.len() + encode(&entry)?.len();
+        full = kept.len() >= KEPT || bytes > KEPT_BYTES;
+        if !full {
+            let claimed = &entry.credential.statement;
+            tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, waiting = kept.len() + 1, "a peer's revocation is not in force: no authority key this server holds for the organization proves it; kept until those keys change");
+            kept.push(entry.clone());
+        }
+        Ok(!full)
+    })
+    .await?;
+    if !full {
+        // Another node may have taken new keys, and judged what was kept, just before this was.
+        if known != keys(shared, federation, peer).await? {
+            federation.judge_unproven();
+        }
+    } else if turned_away.set(known).is_ok() {
+        let claimed = &entry.credential.statement;
+        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation is not in force: no authority key this server holds for the organization proves it, and too many wait already; it is asked for again with every link and when those keys change");
     }
-    tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, waiting = held.len() + 1, "a peer's revocation is not in force: no authority key this server holds for the organization proves it; kept until those keys change");
-    change(shared, peer, |kept| kept.push(entry)).await
+    Ok(())
+}
+
+async fn keys<P, J>(
+    shared: &Shared<P, J>,
+    federation: &Federation,
+    peer: BrokerId,
+) -> BrokerResult<Keys>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut keys = Keys::new();
+    for org in federation.orgs_of(peer) {
+        // An org without an anchor has none.
+        if shared.anchor(org).is_some() {
+            for certificate in crate::org_root::trust(shared, org).await?.authorities() {
+                keys.insert(encode(certificate)?);
+            }
+        }
+    }
+    Ok(keys)
 }
 
 /// What is kept for `peer`.
@@ -108,11 +148,11 @@ where
 }
 
 /// Change what is kept for `peer` in one transaction, because other nodes of this deployment may
-/// change it too.
+/// change it too. `edit` decides on what is kept at that moment, and says whether it changed it.
 async fn change<P, J>(
     shared: &Shared<P, J>,
     peer: BrokerId,
-    edit: impl FnOnce(&mut Vec<ForeignRevocation>) + Send,
+    edit: impl FnOnce(&mut Vec<ForeignRevocation>) -> BrokerResult<bool> + Send,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -127,7 +167,9 @@ where
         Some(bytes) => decode(&bytes)?,
         None => Vec::new(),
     };
-    edit(&mut kept);
+    if !edit(&mut kept)? {
+        return Ok(());
+    }
     if kept.is_empty() {
         tx.delete(key(peer)).await?;
     } else {
@@ -170,6 +212,7 @@ where
     let count = settled.len();
     change(shared, peer, |kept| {
         kept.retain(|held| !settled.contains(held));
+        Ok(true)
     })
     .await?;
     tracing::info!(
@@ -181,24 +224,51 @@ where
     failed
 }
 
-/// Judge what is kept at the start and whenever [`Federation::judge_unproven`] asks for it.
+/// Have what was turned away sent again if other authority keys count now than did then. The new link
+/// remembers these, so one change asks once.
+async fn fetch_provable<P, J>(
+    shared: &Shared<P, J>,
+    federation: &Federation,
+    peer: BrokerId,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if let Some(before) = federation.turned_away(peer)
+        && before != keys(shared, federation, peer).await?
+    {
+        federation.fetch_turned_away(peer);
+    }
+    Ok(())
+}
+
+/// Judge what is kept at the start and whenever [`Federation::judge_unproven`] asks for it, and ask
+/// again for what was turned away when the authority keys change.
 pub(crate) async fn run<P, J>(shared: Arc<Shared<P, J>>, federation: Arc<Federation>)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let mut judge = true;
     loop {
-        let mut again = false;
+        let mut failed = false;
         for peer in federation.pinned() {
-            if let Err(error) = retry(&shared, &federation, peer).await {
-                tracing::warn!(%error, ?peer, "revocations kept for a peer could not be judged; tried again soon");
-                again = true;
+            let judged = if judge {
+                retry(&shared, &federation, peer).await
+            } else {
+                Ok(())
+            };
+            let fetched = fetch_provable(&shared, &federation, peer).await;
+            if let Err(error) = judged.and(fetched) {
+                tracing::warn!(%error, ?peer, "revocations of a peer that wait for a proof could not be judged; tried again soon");
+                failed = true;
             }
         }
-        tokio::select! {
+        judge = tokio::select! {
             () = shared.cancel.cancelled() => return,
-            () = federation.keys_changed.notified() => {}
-            () = tokio::time::sleep(RETRY), if again => {}
-        }
+            () = federation.keys_changed.notified() => true,
+            () = tokio::time::sleep(RETRY) => failed,
+        };
     }
 }

@@ -6,6 +6,8 @@ use rtk_types::{DeviceId, Generation, Outcome, Seq, SpaceId, Timestamp};
 use std::sync::{Arc, Mutex};
 
 struct ApplyFailure {
+    /// Nothing fails before a transaction of this scope began.
+    after: Option<Scope>,
     scope: Scope,
     outcome: Outcome,
     remaining: usize,
@@ -223,6 +225,17 @@ impl<S> Counting<S> {
         self.fail_applies(scope, Outcome::JournalUnavailable, 1)
     }
 
+    /// Fail the next transaction of `scope` that begins after one of `first` did.
+    pub fn fail_apply_after(
+        &self,
+        first: Scope,
+        scope: Scope,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let observed = self.fail_next_apply(scope);
+        self.apply_failure.lock().unwrap().as_mut().unwrap().after = Some(first);
+        observed
+    }
+
     pub fn apply_calls(&self, scope: Scope) -> usize {
         self.apply_calls
             .lock()
@@ -241,6 +254,7 @@ impl<S> Counting<S> {
         assert!(remaining > 0);
         let (sent, observed) = tokio::sync::oneshot::channel();
         *self.apply_failure.lock().unwrap() = Some(ApplyFailure {
+            after: None,
             scope,
             outcome,
             remaining,
@@ -424,7 +438,15 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         *self.apply_calls.lock().unwrap().entry(scope).or_default() += 1;
         let failed = {
             let mut failure = self.apply_failure.lock().unwrap();
-            if let Some(target) = failure.as_mut().filter(|target| target.scope == scope) {
+            if let Some(target) = failure.as_mut()
+                && target.after == Some(scope)
+            {
+                target.after = None;
+                None
+            } else if let Some(target) = failure
+                .as_mut()
+                .filter(|target| target.after.is_none() && target.scope == scope)
+            {
                 let result = (target.outcome.clone(), target.observed.take());
                 target.remaining -= 1;
                 if target.remaining == 0 {

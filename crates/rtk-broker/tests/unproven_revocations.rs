@@ -27,6 +27,7 @@ use rtk_types::{DeviceId, PrincipalId, Timestamp};
 on_both! {
     an_unproven_revocation_waits_through_restarts_for_the_key => waits_for_the_key;
     revocations_past_the_bound_are_asked_for_again => past_the_bound;
+    a_new_key_fetches_what_was_turned_away => fetched_by_its_key;
 }
 
 /// How many unproven revocations a broker keeps for one peer.
@@ -154,11 +155,16 @@ impl Partner {
     /// What the partner's journal has of a new person: one of their devices revoked, with a credential
     /// the known key signed, and then the person, with one the unknown key signed.
     fn unproven(&self) -> [Entry; 2] {
+        self.signed_by(&self.unknown)
+    }
+
+    /// The same, with `key` for the unknown one.
+    fn signed_by(&self, key: &SigningKey) -> [Entry; 2] {
         let person = self.org.identity();
         let principal = person.principal;
         let device = DeviceId::from_bytes(random16());
         let device = RevocationTarget::Device { principal, device };
-        let unknown = Signed::sign(person.credential.statement.clone(), &self.unknown).unwrap();
+        let unknown = Signed::sign(person.credential.statement.clone(), key).unwrap();
         [
             self.entry(1, device, &person.credential),
             self.entry(2, RevocationTarget::Principal(principal), &unknown),
@@ -201,10 +207,15 @@ impl Partner {
 
     /// Link up and replay `entries`, with a checkpoint behind each batch, as a broker does.
     async fn replay(&self, broker: &TestBroker, entries: &[Entry]) -> FakePeer {
+        self.replay_to(&self.site, broker, entries).await
+    }
+
+    /// The same with `broker` at `site`.
+    async fn replay_to(&self, site: &Site, broker: &TestBroker, entries: &[Entry]) -> FakePeer {
         // The link before this one must not pass for it.
         wait_unpeered(broker, BrokerId::from_key(&self.key.verifying_key())).await;
         let mut fake =
-            FakePeer::connect_unsynced(&self.site, &self.ca, &self.cert, self.key.clone()).await;
+            FakePeer::connect_unsynced(site, &self.ca, &self.cert, self.key.clone()).await;
         for batch in entries.chunks(128) {
             let mut positions = BTreeMap::new();
             for entry in batch {
@@ -225,7 +236,7 @@ impl Partner {
 
 /// Wait until the link to `peer` is down, for less time than a broker waits for a silent peer.
 async fn wait_unpeered(broker: &TestBroker, peer: BrokerId) {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(25), async {
         while broker.running.peered(peer) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -241,6 +252,24 @@ async fn in_force(broker: &TestBroker, principal: PrincipalId) -> bool {
         .revoked(RevocationTarget::Principal(principal))
         .await
         .unwrap()
+}
+
+/// Wait until what `entry` revokes is.
+async fn wait_revoked(broker: &TestBroker, entry: &Entry) {
+    let PeerMessage::Authority { event, .. } = &entry.message else {
+        unreachable!("an entry is an authority event");
+    };
+    let AuthorityEvent::Revocation { target, .. } = &**event else {
+        unreachable!("an entry is a revocation");
+    };
+    tokio::time::timeout(WAIT, async {
+        let authority = broker.running.authority();
+        while !authority.revoked(target.clone()).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the revocation takes effect");
 }
 
 async fn wait_in_force(broker: &TestBroker, principal: PrincipalId) {
@@ -329,6 +358,142 @@ async fn past_the_bound(env: Env) {
     broker.stop().await;
 }
 
+/// As many as are kept wait for a key that never comes, so nothing makes room. The key of one that was
+/// turned away comes, while the link stands: the partner is asked again, once.
+async fn fetched_by_its_key(env: Env) {
+    let partner = Partner::new(&env);
+    let lost = SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority);
+    let mut entries: Vec<_> = (0..KEPT).flat_map(|_| partner.signed_by(&lost)).collect();
+    entries.extend(partner.unproven());
+    entries.extend(partner.signed_by(&lost));
+    let rest = &entries[2 * KEPT..];
+    let (kept, provable, over) = (entries[0].principal, rest[0].principal, rest[2].principal);
+
+    let broker = partner.start(&env, partner.org.anchor.clone()).await;
+    let fake = partner.replay(&broker, &entries).await;
+    assert!(!in_force(&broker, provable).await, "nothing proves it");
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    partner.rotate(&mut alice).await;
+    alice.close().await;
+    wait_unpeered(&broker, fake.id).await;
+    drop(fake);
+
+    let mut fake = partner.replay(&broker, rest).await;
+    assert_eq!(has(&fake, provable), None);
+    wait_in_force(&broker, provable).await;
+    // The other one is turned away once more, and that alone asks for nothing: not at once, and not
+    // when the keys are compared again.
+    for _ in 0..12 {
+        fake.send(&PeerMessage::Ping).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(broker.running.peered(fake.id), "the keys are the same");
+    }
+    for principal in [kept, over] {
+        assert!(!in_force(&broker, principal).await, "nothing proves it");
+    }
+    drop(fake);
+    broker.stop().await;
+}
+
+/// Two nodes of one deployment each take an entry when there is room for one, and both have come as
+/// far as the transaction before either writes. One is kept. The other is asked for again, also when
+/// the key comes in at the node that did not turn it away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_nodes_do_not_both_fill_the_last_place() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let mut partner = Partner::new(&env);
+    let mut second = Site::other(&env, &partner.ca, "b.peers.test", env.org.id, "a.example").await;
+    second.stores = Stores {
+        state: second.stores.state,
+        ..Stores::main(&env)
+    };
+    // The partner dials both.
+    partner.key = FakePeer::key_below(partner.site.id().min(second.id()));
+    partner.pin.key = partner.key.verifying_key();
+    let anchor = &partner.org.anchor;
+    let first = partner.start(&env, anchor.clone()).await;
+    let options = partner.options(&env, anchor.clone());
+    let peers = vec![partner.pin.clone()];
+    let nodes = [
+        (&partner.site, first),
+        (&second, second.start(&env, peers, options).await),
+    ];
+    let entries: Vec<_> = (1..KEPT).flat_map(|_| partner.unproven()).collect();
+    drop(partner.replay(&nodes[0].1, &entries).await);
+
+    let last = [partner.unproven(), partner.unproven()];
+    let mut links = Vec::new();
+    for ((site, broker), [device, person]) in nodes.iter().zip(&last) {
+        let mut fake = partner.replay_to(site, broker, &[]).await;
+        fake.send(&device.message).await;
+        wait_revoked(broker, device).await;
+        links.push((fake, person));
+    }
+    let pg = env.pg.as_ref().unwrap();
+    let mut blocker = pg.cluster.connect(&pg.primary).await;
+    let observer = pg.cluster.connect(&pg.primary).await;
+    let tx = blocker.transaction().await.unwrap();
+    tx.query(
+        "SELECT * FROM journal_progress WHERE scope = $1 FOR UPDATE",
+        &[&rtk_codec::to_vec(&Scope::Deployment).unwrap()],
+    )
+    .await
+    .unwrap();
+    for (fake, person) in &mut links {
+        fake.send(&person.message).await;
+    }
+    tokio::time::timeout(WAIT, async {
+        let blocked = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                       AND wait_event_type = 'Lock' AND query LIKE '%journal_progress%'";
+        while observer
+            .query_one(blocked, &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both nodes are about to write");
+    tx.commit().await.unwrap();
+
+    let mut turned_away = Vec::new();
+    for ((mut fake, person), (site, broker)) in links.into_iter().zip(&nodes) {
+        let positions = [(Scope::Principal(person.principal), (2, EntryHash([1; 32])))];
+        fake.send(&PeerMessage::AuthorityPosition {
+            positions: positions.into(),
+        })
+        .await;
+        // The broker takes this one after the checkpoint.
+        let behind = partner.proven();
+        fake.send(&behind.message).await;
+        wait_in_force(broker, behind.principal).await;
+        drop(fake);
+        let fake = partner.replay_to(site, broker, &[]).await;
+        turned_away.push(has(&fake, person.principal).is_none());
+    }
+    assert_ne!(turned_away[0], turned_away[1], "one place was left");
+
+    let away = usize::from(turned_away[1]);
+    let ((site, broker), (_, other)) = (&nodes[away], &nodes[1 - away]);
+    let fake = partner.replay_to(site, broker, &last[away]).await;
+    let mut alice = Client::connect(other.addr, &env.ca, &env.org.identity()).await;
+    partner.rotate(&mut alice).await;
+    alice.close().await;
+    wait_unpeered(broker, fake.id).await;
+    drop(fake);
+    let fake = partner.replay_to(site, broker, &last[away]).await;
+    wait_in_force(broker, last[away][0].principal).await;
+    drop(fake);
+    for (_, broker) in nodes {
+        broker.stop().await;
+    }
+}
+
 /// The store fails at each of the two writes about a kept entry: when it is put aside, which ends the
 /// link before any checkpoint, and when it is forgotten, after it took effect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -365,21 +530,22 @@ async fn a_stop_between_two_writes_loses_no_unproven_revocation() {
     assert_eq!(has(&fake, unproven), None, "it is asked for again");
     drop(fake);
 
-    // It is judged again after the failure, and is in force already.
+    // Registering the organization's scope is a write of the deployment too, and comes before. It is
+    // judged again after the failure, and is in force already.
     let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
-    let before = primary.apply_calls(Scope::Deployment);
-    let failed = primary.fail_next_apply(Scope::Deployment);
+    let failed = primary.fail_apply_after(scope, Scope::Deployment);
     partner.rotate(&mut alice).await;
+    alice.close().await;
     failed.await.expect("forgetting it failed");
+    let before = primary.apply_calls(Scope::Deployment);
     assert!(in_force(&broker, unproven).await, "applied before that");
     tokio::time::timeout(WAIT, async {
-        while primary.apply_calls(Scope::Deployment) < before + 2 {
+        while primary.apply_calls(Scope::Deployment) == before {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("it is tried again");
-    alice.close().await;
     broker.stop().await;
     let entries_of_scope = "SELECT count(*) FROM journal_entries WHERE scope = $1";
     let encoded = [SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap())];

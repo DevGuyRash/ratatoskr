@@ -455,9 +455,9 @@ struct Link {
 struct LinkReady {
     incoming: std::sync::atomic::AtomicBool,
     outgoing: std::sync::atomic::AtomicBool,
-    /// One of the peer's revocations could neither be proven nor kept. For the rest of this link no
-    /// checkpoint moves, so the next one brings it again.
-    turned_away: std::sync::atomic::AtomicBool,
+    /// One of the peer's revocations could neither be proven, under these keys, nor kept. For the
+    /// rest of this link no checkpoint moves, so the next one brings it again.
+    turned_away: OnceLock<crate::unproven::Keys>,
 }
 
 impl LinkReady {
@@ -1267,15 +1267,29 @@ impl Federation {
         self.keys_changed.notify_one();
     }
 
-    /// There is room again: a link that turned revocations away starts over, which brings them.
+    /// The keys under which the link to `peer` turned revocations away, if it did.
+    pub(crate) fn turned_away(&self, peer: BrokerId) -> Option<crate::unproven::Keys> {
+        // Also of a link that still takes the replay, which `link` leaves out.
+        let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        links.get(&peer)?.ready.turned_away.get().cloned()
+    }
+
+    /// A link that turned revocations away starts over, which brings them again.
     pub(crate) fn fetch_turned_away(&self, peer: BrokerId) {
-        // Also one that still takes the replay, which `link` leaves out.
         let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(link) = links.get(&peer)
-            && link.ready.turned_away.load(Ordering::Acquire)
+            && link.ready.turned_away.get().is_some()
         {
             link.reset.cancel();
         }
+    }
+
+    /// The orgs that `peer` speaks for.
+    pub(crate) fn orgs_of(&self, peer: BrokerId) -> impl Iterator<Item = OrgId> + '_ {
+        let pinned = self.peers.get(&peer);
+        pinned
+            .into_iter()
+            .flat_map(|peer| peer.orgs.iter().copied())
     }
 
     /// A homed device's session ended: its proxied sessions at peers end too.
@@ -2109,7 +2123,7 @@ where
                     // checkpoint may replay a batch; it can never skip an unapplied event. One that
                     // cannot be proven yet was kept before; one that found no room there must come
                     // again, so nothing behind it is checkpointed.
-                    if worker_ready.turned_away.load(Ordering::Acquire) {
+                    if worker_ready.turned_away.get().is_some() {
                         continue;
                     }
                     let persisted: BrokerResult<()> = async {
