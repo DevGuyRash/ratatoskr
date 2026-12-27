@@ -81,9 +81,9 @@ enum Admitted {
     /// Proceed with the use.
     Use(Box<AdmittedUse>, Option<Bound>),
     /// Resume a bound E2/E3 use without a new spend.
-    Resume(Bound, AttemptBinding),
+    Resume(Bound, Box<AttemptBinding>),
     /// Answer from the stored result of a finished attempt.
-    Answer(UseAnswer, bool),
+    Answer(Box<UseAnswer>, bool),
     /// A sequenced preflight passed: reserve at the space's register first.
     Reserve(ReserveRequest),
 }
@@ -439,7 +439,7 @@ impl Custodian {
                 ) {
                     tokio::time::sleep(std::time::Duration::from_millis(predicate.delay_ms)).await;
                 }
-                Ok(Some(answer))
+                Ok(Some(*answer))
             }
             Admitted::Reserve(reserve) => Ok(Some(UseAnswer {
                 result: UseResult::Refused(Outcome::SecretBudgetUnreachable),
@@ -449,7 +449,7 @@ impl Custodian {
             })),
             // An earlier call of this attempt may have reached the destination.
             Admitted::Resume(bound, binding) => self
-                .resume_attempt(&record, &request, prepared, cell_id, bound, binding, now)
+                .resume_attempt(&record, &request, prepared, cell_id, bound, *binding, now)
                 .await
                 .map(Some)
                 .map_err(|error| Error::unknown(error.reason)),
@@ -1001,7 +1001,7 @@ impl Custodian {
                         },
                     )?;
                     return Ok(Admitted::Answer(
-                        refused(error.outcome, Some(signed)),
+                        Box::new(refused(error.outcome, Some(signed))),
                         false,
                     ));
                 }
@@ -1070,8 +1070,8 @@ impl Custodian {
                 };
                 txn.put_attempt(bound.key, binding.clone());
                 return Ok(match answer {
-                    Some(answer) => Admitted::Answer(answer, binding.release.is_some()),
-                    None => Admitted::Resume(bound, binding),
+                    Some(answer) => Admitted::Answer(Box::new(answer), binding.release.is_some()),
+                    None => Admitted::Resume(bound, Box::new(binding)),
                 });
             }
 
@@ -1248,10 +1248,10 @@ impl Custodian {
                     // A fresh admission refusal: no attempt was bound to this key, and
                     // nothing was sent for it.
                     Ok(Admitted::Answer(
-                        UseAnswer {
+                        Box::new(UseAnswer {
                             before_call: true,
                             ..refused(e.outcome, Some(signed))
-                        },
+                        }),
                         false,
                     ))
                 }

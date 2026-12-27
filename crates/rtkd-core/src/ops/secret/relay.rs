@@ -471,7 +471,7 @@ pub(super) async fn relay(
         .send(rtk_sdk::Compose::new(
             held.space,
             info.main_thread,
-            rtk_proto::Payload::Secret(relayed),
+            rtk_proto::Payload::Secret(*relayed),
         ))
         .await
         .map_err(domain)?;
