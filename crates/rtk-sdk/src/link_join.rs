@@ -864,8 +864,8 @@ impl BrokerClient {
         Ok(())
     }
 
-    /// Let the redeemer go, and with `bar` keep its device out from now on. A link that turned too
-    /// many away for that has leaked, so it ends, which keeps out everybody.
+    /// Let the redeemer go, and with `bar` keep its device out from now on. If the broker
+    /// cannot hold another refusal, ask it to revoke the link.
     pub(crate) async fn refuse_ticket(
         &self,
         space: SpaceId,

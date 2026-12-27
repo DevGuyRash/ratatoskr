@@ -732,8 +732,7 @@ async fn a_made_up_redeemer_leaves_nothing_behind() {
     shutdown(world).await;
 }
 
-/// A link keeps 64 devices out. One that has to turn away another has leaked: the no holds, because
-/// the creator's device ends the link, and its creator reads why.
+/// When a link would have to bar a 65th device, its creator revokes it and records why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_that_turned_too_many_away_ends() {
     let world = world().await;
