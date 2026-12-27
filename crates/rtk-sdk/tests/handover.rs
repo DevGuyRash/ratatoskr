@@ -637,8 +637,14 @@ async fn queued_cancel(action: WorkerAction) {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
         &rtk_env::SystemClock,
     )));
+    let expiry_clock = std::sync::Arc::new(common::OffClock::default());
     let w = if expires || renewing {
-        let pki = world::broker_pki_at(clock.clone());
+        // Freeze the short lease only when the holder must beat it.
+        let pki = world::broker_pki_at(if expires {
+            expiry_clock.clone()
+        } else {
+            clock.clone()
+        });
         let alice = common::Member::enroll(&pki, 311, rtk_proto::PrincipalKind::Human).await;
         world::connect_world(pki, alice).await
     } else {
@@ -715,7 +721,7 @@ async fn queued_cancel(action: WorkerAction) {
             .unwrap();
         w.client.wait_accepted(id, WAIT).await.unwrap();
         if expires {
-            clock.advance(lease);
+            expiry_clock.advance(lease);
         }
     } else if claim_first {
         let id = worker
@@ -999,9 +1005,7 @@ async fn send_input(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dispute_outlasts_the_lapse_even_when_the_appointment_burned() {
-    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
-        &rtk_env::SystemClock,
-    )));
+    let clock = std::sync::Arc::new(common::OffClock::default());
     let pki = world::broker_pki_at(clock.clone());
     let alice = common::Member::enroll(&pki, 311, rtk_proto::PrincipalKind::Human).await;
     let w = world::connect_world(pki, alice).await;
