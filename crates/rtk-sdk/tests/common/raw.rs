@@ -240,6 +240,7 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            ordinary_blobs: Vec::new(),
             timed_blobs: if signed
                 .statement
                 .retention_class
@@ -300,6 +301,7 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            ordinary_blobs: Vec::new(),
             timed_blobs: Vec::new(),
             header: signed,
             mls,
@@ -322,6 +324,7 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            ordinary_blobs: Vec::new(),
             timed_blobs: Vec::new(),
             header: signed,
             mls,

@@ -100,24 +100,6 @@ pub struct BlobExpire {
     pub until: Timestamp,
 }
 
-/// One accepted use of an ordinary upload (§8.3). No message identifier,
-/// order, list of siblings or timed-file deadline crosses this interface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobUse {
-    pub space: SpaceId,
-    pub blob: BlobName,
-    /// Sequencer acceptance time, independent of notice arrival or retry.
-    pub sent: Timestamp,
-    pub class: rtk_types::RetentionClass,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct Uses {
-    uploaded: Timestamp,
-    owner_used: bool,
-    accepted: Vec<(Timestamp, rtk_types::RetentionClass)>,
-}
-
 macro_rules! frame_body {
     ($ty:ty, $op:expr) => {
         impl FrameBody for $ty {
@@ -132,7 +114,6 @@ frame_body!(BlobSeal, ops::BLOB_SEAL);
 frame_body!(BlobGet, ops::BLOB_GET);
 frame_body!(BlobChunk, ops::BLOB_CHUNK);
 frame_body!(BlobDelete, ops::BLOB_DELETE);
-frame_body!(BlobUse, ops::BLOB_USE);
 frame_body!(BlobExpire, ops::BLOB_EXPIRE);
 
 /// Chunk files under a directory.
@@ -141,7 +122,7 @@ pub(crate) struct BlobStore {
     deadlines: Mutex<HashMap<SpaceId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
-const USES: &str = "uses";
+const UPLOADED: &str = "uploaded";
 const OWNER: &str = "owner";
 const SEALED: &str = "sealed";
 const UNTIL: &str = "until";
@@ -170,16 +151,33 @@ async fn read_optional(path: &Path) -> BrokerResult<Option<Vec<u8>>> {
     }
 }
 
-/// Written in the same fenced transaction as the accepted message. There
-/// is no key, filename or reference to untimed uploads in this index.
+/// Committed with acceptance. For equal classes only the newest use
+/// matters. A later use with a lower floor cannot replace a stronger one.
 #[derive(Serialize, Deserialize)]
 struct Binding {
-    message: rtk_types::MessageRef,
-    sent: Timestamp,
-    class: rtk_types::RetentionClass,
+    timed: bool,
+    uses: Vec<(Timestamp, rtk_types::RetentionClass)>,
 }
+
+impl Binding {
+    fn lifetime(
+        &self,
+        changes: &AttachmentFloors,
+        original: Option<Timestamp>,
+    ) -> (Timestamp, Timestamp) {
+        let mut end = Timestamp::UNIX_EPOCH;
+        let mut floor = Timestamp::UNIX_EPOCH;
+        for &(sent, class) in &self.uses {
+            let (until, earliest) = changes.file_lifetime(sent, class, original);
+            end = end.max(until);
+            floor = floor.max(earliest);
+        }
+        (end, floor)
+    }
+}
+
 fn binding_key(blob: &BlobName) -> rtk_proto::DedupKey {
-    state_key("timed-blob", blob)
+    state_key("blob-uses", blob)
 }
 pub(crate) fn floors_key() -> rtk_proto::DedupKey {
     state_key("timed-blob-floors", b"")
@@ -308,12 +306,7 @@ impl BlobStore {
         tokio::fs::create_dir_all(&dir).await.map_err(io)?;
         match self.owner(put.space, &put.blob).await? {
             None => {
-                let uses = Uses {
-                    uploaded: now,
-                    owner_used: false,
-                    accepted: Vec::new(),
-                };
-                write_atomic(&dir.join(USES), &encode(&uses)?).await?;
+                write_atomic(&dir.join(UPLOADED), &encode(&now)?).await?;
                 write_atomic(&dir.join(OWNER), device.as_bytes()).await?;
             }
             Some(owner) if owner == device => {}
@@ -366,129 +359,80 @@ impl BlobStore {
         write_atomic(&dir.join(SEALED), &seal.chunks.to_be_bytes()).await
     }
 
-    /// Validate every declared upload against the authenticated sender and
-    /// bind it once. The first deadline is also in the signed public header.
+    /// Bind uploads only in the transaction accepting their message (§7.9,
+    /// §8.3). A same-space copy may name another sender's ordinary file.
     pub(crate) async fn bind(
         &self,
         tx: &mut impl SequencedTxn,
-        message: rtk_types::MessageRef,
-        header: &rtk_proto::PublicHeader,
-        blobs: &[BlobName],
+        message: &rtk_proto::SendMessage,
         sent: Timestamp,
     ) -> BrokerResult<()> {
+        let header = &message.header.statement;
+        let space = header.space;
+        let changes: AttachmentFloors = tx
+            .get(StateTable::Registers, floors_key())
+            .await?
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
         let mut first = None;
         let mut unique = std::collections::BTreeSet::new();
-        for blob in blobs {
-            if !unique.insert(blob)
-                || self.owner(message.space, blob).await? != Some(header.sender_device)
-                || self.sealed(message.space, blob).await?.is_none()
-            {
-                return Err(BrokerError::not_found());
+        for (blobs, timed) in [
+            (&message.timed_blobs, true),
+            (&message.ordinary_blobs, false),
+        ] {
+            for blob in blobs {
+                if !unique.insert(blob) || self.sealed(space, blob).await?.is_none() {
+                    return Err(BrokerError::not_found());
+                }
+                let original = deadline(&self.path(space, blob)).await?;
+                let key = binding_key(blob);
+                let previous = tx.get(StateTable::Registers, key).await?;
+                let mut binding = match previous {
+                    Some(bytes) => {
+                        let existing: Binding = decode(&bytes)?;
+                        if timed || existing.timed {
+                            return Err(BrokerError::refused(Outcome::CasConflict));
+                        }
+                        if existing.lifetime(&changes, original).0 <= sent {
+                            return Err(BrokerError::refused(Outcome::TargetBurned));
+                        }
+                        existing
+                    }
+                    None => {
+                        // A sender may reuse a shared file, but cannot
+                        // impose a first ceiling on another member's draft.
+                        if self.owner(space, blob).await? != Some(header.sender_device) {
+                            return Err(BrokerError::not_found());
+                        }
+                        if original.is_some_and(|at| at <= sent) {
+                            return Err(BrokerError::refused(Outcome::TargetBurned));
+                        }
+                        Binding {
+                            timed,
+                            uses: Vec::new(),
+                        }
+                    }
+                };
+                if timed {
+                    let until = original.ok_or_else(BrokerError::not_found)?;
+                    first = Some(first.map_or(until, |at: Timestamp| at.min(until)));
+                }
+                let class = header.retention_class.with_attachment_deadline(None);
+                if let Some((last, _)) = binding.uses.iter_mut().find(|(_, old)| *old == class) {
+                    *last = sent;
+                } else {
+                    binding.uses.push((sent, class));
+                }
+                tx.put(StateTable::Registers, key, encode(&binding)?)
+                    .await?;
             }
-            // A later timed send cannot replace an ordinary use's protections.
-            if !Self::uses(&self.path(message.space, blob))
-                .await?
-                .accepted
-                .is_empty()
-            {
-                return Err(BrokerError::refused(Outcome::CasConflict));
-            }
-            let until = deadline(&self.path(message.space, blob))
-                .await?
-                .ok_or_else(BrokerError::not_found)?;
-            if until <= sent {
-                return Err(BrokerError::refused(Outcome::TargetBurned));
-            }
-            first = Some(first.map_or(until, |at: Timestamp| at.min(until)));
-            let key = binding_key(blob);
-            if tx.get(StateTable::Registers, key).await?.is_some() {
-                return Err(BrokerError::refused(Outcome::CasConflict));
-            }
-            let binding = Binding {
-                message,
-                sent,
-                class: header.retention_class,
-            };
-            tx.put(StateTable::Registers, key, encode(&binding)?)
-                .await?;
         }
         if first != header.retention_class.attachment_deadline() {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
         Ok(())
-    }
-
-    async fn uses(dir: &Path) -> BrokerResult<Uses> {
-        read_optional(&dir.join(USES))
-            .await?
-            .as_deref()
-            .map(decode)
-            .transpose()
-            .map(Option::unwrap_or_default)
-    }
-
-    /// Acknowledge only after replacing the durable record. A delayed retry
-    /// cannot displace a later use of the same class.
-    pub(crate) async fn note_use(
-        &self,
-        primary: &impl PrimaryStore,
-        device: DeviceId,
-        notice: BlobUse,
-        now: Timestamp,
-    ) -> BrokerResult<()> {
-        let BlobUse {
-            space,
-            blob,
-            sent,
-            class,
-        } = notice;
-        let _guard = self.deadlines(space).lock_owned().await;
-        let owner = self
-            .owner(space, &blob)
-            .await?
-            .ok_or_else(BrokerError::not_found)?;
-        if self.sealed(space, &blob).await?.is_none() {
-            return Err(BrokerError::not_found());
-        }
-        let dir = self.path(space, &blob);
-        if primary
-            .read_register(space, binding_key(&blob))
-            .await?
-            .is_some()
-        {
-            return Err(BrokerError::refused(Outcome::CasConflict));
-        }
-        let mut uses = Self::uses(&dir).await?;
-        if sent < uses.uploaded || class.attachment_deadline().is_some() {
-            return Err(BrokerError::refused(Outcome::Malformed));
-        }
-        if sent > now {
-            // A clock setback cannot invalidate the sequencer's own stamp.
-            let state = primary
-                .read_register(space, crate::journal::space_state_key())
-                .await?
-                .ok_or_else(BrokerError::not_found)?;
-            let state: crate::journal::SpaceState = decode(&state)?;
-            if sent > state.time(now) {
-                return Err(BrokerError::refused(Outcome::Malformed));
-            }
-        }
-        // A late notice is judged at acceptance. A use that began
-        // after the last one ended cannot resurrect unswept bytes.
-        if self.ended(primary, space, &blob, sent).await? {
-            return Err(BrokerError::refused(Outcome::TargetBurned));
-        }
-        let first_owner = device == owner && !uses.owner_used;
-        uses.owner_used |= first_owner;
-        if let Some((last, _)) = uses.accepted.iter_mut().find(|(_, old)| *old == class) {
-            if *last >= sent && !first_owner {
-                return Ok(());
-            }
-            *last = sent.max(*last);
-        } else {
-            uses.accepted.push((sent, class));
-        }
-        write_atomic(&dir.join(USES), &encode(&uses)?).await
     }
 
     /// Effective read/sweep end and earliest permitted explicit deletion.
@@ -500,7 +444,6 @@ impl BlobStore {
     ) -> BrokerResult<(Option<Timestamp>, Timestamp)> {
         let dir = self.path(space, blob);
         let original = deadline(&dir).await?;
-        let uses = Self::uses(&dir).await?;
         let changes: AttachmentFloors = primary
             .read_register(space, floors_key())
             .await?
@@ -508,32 +451,21 @@ impl BlobStore {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        if let Some(until) = original
-            && let Some(bytes) = primary.read_register(space, binding_key(blob)).await?
-        {
+        if let Some(bytes) = primary.read_register(space, binding_key(blob)).await? {
             let binding: Binding = decode(&bytes)?;
-            let (end, floor) = changes.file_lifetime(binding.sent, binding.class, Some(until));
+            let (end, floor) = binding.lifetime(&changes, original);
             return Ok((Some(end), floor));
         }
-        // A sharer cannot give an unrelated upload a ceiling or
-        // shorten the protection it has while awaiting its owner.
-        let mut end = Timestamp::UNIX_EPOCH;
-        let mut floor = Timestamp::UNIX_EPOCH;
-        if !uses.owner_used {
-            floor = changes
-                .file_lifetime(uses.uploaded, Default::default(), None)
-                .1;
-            if uses.accepted.is_empty() {
-                return Ok((original, floor));
-            }
-            end = original.unwrap_or(Timestamp::from_millis(u64::MAX));
-        }
-        for (sent, class) in uses.accepted {
-            let (until, earliest) = changes.file_lifetime(sent, class, original);
-            end = end.max(until);
-            floor = floor.max(earliest);
-        }
-        Ok((Some(end), floor))
+        // An unaccepted upload has no message ceiling. Its explicit
+        // deadline still runs, and its age guards owner actions.
+        let uploaded = read_optional(&dir.join(UPLOADED))
+            .await?
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        let (_, floor) = changes.file_lifetime(uploaded, Default::default(), None);
+        Ok((original, floor))
     }
 
     async fn ended(
@@ -598,12 +530,12 @@ impl BlobStore {
         {
             return Ok(());
         }
-        // Once sequenced, the original end is immutable. A second request
+        // Once sequenced, a signed timer is immutable. A second request
         // must not shorten it underneath the space's legal hold.
-        if primary
+        if let Some(bytes) = primary
             .read_register(expire.space, binding_key(&expire.blob))
             .await?
-            .is_some()
+            && decode::<Binding>(&bytes)?.timed
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }

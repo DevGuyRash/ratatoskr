@@ -159,6 +159,10 @@ pub mod ops {
 /// state generation rides along, signed with the frame batch (§4.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessage {
+    /// Ordinary ciphertext uploads protected by this send (§7.9, §8.3).
+    /// Authenticated by the session and omitted on delivery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ordinary_blobs: Vec<[u8; 32]>,
     /// Session-authenticated association of timed ciphertext uploads with
     /// this send (§7.9, §8.3). Omitted for ordinary messages and on delivery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -109,7 +109,6 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::BLOB_GET
                 | wire::ops::BLOB_CHUNK
                 | wire::ops::BLOB_DELETE
-                | wire::ops::BLOB_USE
                 | wire::ops::BLOB_EXPIRE
                 | wire::ops::BUDGET_SETTLE
                 | wire::ops::BUDGET_SETTLED
@@ -3196,29 +3195,6 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &chunk)?])
         }
-        (caps::SIGNATURE_BINDING, wire::ops::BLOB_USE) => {
-            let notice: crate::blob::BlobUse = frame.open()?;
-            let rights = member_of(shared, &caller, notice.space).await?;
-            if !crate::policy::holds(&rights, crate::policy::rights::SEND) {
-                return Err(BrokerError::refused(Outcome::PolicyDenied));
-            }
-            shared
-                .blobs
-                .note_use(
-                    &shared.journals.primary,
-                    caller.device,
-                    notice,
-                    shared.now(),
-                )
-                .await?;
-            Ok(vec![Frame::wrap(
-                0,
-                &wire::Accepted {
-                    seq: None,
-                    data: None,
-                },
-            )?])
-        }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
             let expire: crate::blob::BlobExpire = frame.open()?;
             member_of(shared, &caller, expire.space).await?;
@@ -4414,9 +4390,6 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_DELETE) => {
             frame.open::<crate::blob::BlobDelete>().ok()?.space
-        }
-        (caps::SIGNATURE_BINDING, wire::ops::BLOB_USE) => {
-            frame.open::<crate::blob::BlobUse>().ok()?.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
             frame.open::<crate::blob::BlobExpire>().ok()?.space

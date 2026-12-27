@@ -1096,6 +1096,7 @@ pub fn bundle_items(keys: &Keys) -> Vec<BundleItem> {
         },
         BundleItem::Secret(secret_payload()),
         BundleItem::Outbound(SendMessage {
+            ordinary_blobs: Vec::new(),
             timed_blobs: Vec::new(),
             header: sent.deliver.header,
             mls: vec![56; 16],

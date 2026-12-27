@@ -76,6 +76,7 @@ pub(super) async fn run(
         header.sender_device = device;
         header.effect_class = Some(class);
         let request = SendMessage {
+            ordinary_blobs: Vec::new(),
             timed_blobs: Vec::new(),
             header: Signed::sign(header, &key)?,
             mls: vec![1, 2, 3],

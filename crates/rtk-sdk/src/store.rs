@@ -89,7 +89,6 @@ pub(crate) mod kind {
     pub const LOCATOR_CURRENT: &str = "locator-current";
     pub const AUTO_REPLY: &str = "auto-reply";
     pub const IMPORT_PROGRESS: &str = "import-progress";
-    pub const BLOB_USE_OUT: &str = "blob-use-out";
     pub const DENIAL_OUT: &str = "denial-out";
     pub const NOTICE: &str = "notice";
     /// Messages whose alarm or cancellation this endpoint applied when they were sequenced, by

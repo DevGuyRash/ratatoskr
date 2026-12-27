@@ -1866,6 +1866,7 @@ pub(crate) fn for_release(
     {
         return Ok(None);
     }
+    let mut ordinary_blobs = Vec::new();
     let mut timed_blobs = Vec::new();
     let mut refusal = match burn_refusal(ctx.tx, &entry)? {
         Some(outcome) => Some(outcome),
@@ -1877,12 +1878,16 @@ pub(crate) fn for_release(
     {
         let body = crate::store::stored_body(&bytes)?;
         // The broker needs the set, not the order of files in the body.
-        timed_blobs.extend(
-            body.attachments
-                .iter()
-                .filter(|file| file.expires_at.is_some())
-                .map(|file| file.sealed.ciphertext_hash),
-        );
+        for file in &body.attachments {
+            let uploads = if file.expires_at.is_some() {
+                &mut timed_blobs
+            } else {
+                &mut ordinary_blobs
+            };
+            uploads.push(file.sealed.ciphertext_hash);
+        }
+        ordinary_blobs.sort_unstable();
+        ordinary_blobs.dedup();
         timed_blobs.sort_unstable();
         let record = space::load(ctx.tx, entry.space)?;
         for source in crate::derivation::source_spaces(ctx, &body)? {
@@ -1929,6 +1934,7 @@ pub(crate) fn for_release(
         crate::transparent::epoch(&record, &header.statement.kind, &mls)?;
     }
     Ok(Some(SendMessage {
+        ordinary_blobs,
         timed_blobs,
         header,
         mls,

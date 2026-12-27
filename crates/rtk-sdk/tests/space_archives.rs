@@ -933,11 +933,7 @@ where
 {
     use rtk_types::{HasOutcome, Outcome};
     let [mut alice, bob, carol] = world.members(7411).await;
-    let lost = Arc::new(tokio::sync::Notify::new());
-    let a = world
-        .deployment
-        .client_losing_uses(&alice, Some(lost.clone()))
-        .await;
+    let a = world.deployment.client(&alice).await;
     let b = world.deployment.client(&bob).await;
     let c = world.deployment.client(&carol).await;
     let space = world
@@ -964,7 +960,7 @@ where
         .await
         .unwrap();
     // The upload alone will be old enough for deletion at the hold.
-    // Only the replayed acceptance can protect this ordinary file.
+    // Only the accepted send can protect this ordinary file.
     let mut uploads = vec![];
     for _ in 0..2 {
         uploads.push(
@@ -993,7 +989,6 @@ where
         compose.attachments.push(plain)
     })
     .await;
-    tokio::time::timeout(WAIT, lost.notified()).await.unwrap();
     close_broker_client(a).await;
     alice.reopen(&world.deployment.pki).await;
     let a = world.deployment.client(&alice).await;

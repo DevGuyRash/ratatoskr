@@ -2576,8 +2576,9 @@ where
         let dedup = send_dedup_key(&key)?;
         // Serialize the cut with physical deletion, including the interval
         // between assigning the sequencing time and committing the change.
+        let has_files = !message.ordinary_blobs.is_empty() || !message.timed_blobs.is_empty();
         let blob_guard = if decision.is_some()
-            && (!message.timed_blobs.is_empty()
+            && (has_files
                 || matches!(
                     header.claimed_state_change,
                     Some(StateChange::RaiseRetentionFloor(_))
@@ -2803,25 +2804,11 @@ where
         advance_sender(&mut txn, state.next_seq, &message.header).await?;
         let mut next = state;
         next.retention_changed()?;
-        if !message.timed_blobs.is_empty() {
+        if has_files {
             if closing {
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
-            let reference = MessageRef {
-                space: self.space,
-                seq: acceptance.seq,
-                header_digest: digest,
-            };
-            shared
-                .blobs
-                .bind(
-                    &mut txn,
-                    reference,
-                    &header,
-                    &message.timed_blobs,
-                    accepted_at,
-                )
-                .await?;
+            shared.blobs.bind(&mut txn, &message, accepted_at).await?;
         }
         if let Some(StateChange::RaiseRetentionFloor(floor)) = header.claimed_state_change {
             let key = crate::blob::floors_key();

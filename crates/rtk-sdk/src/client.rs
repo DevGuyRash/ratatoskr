@@ -2505,13 +2505,13 @@ async fn flush_reports<T: FrameTransport>(
 ) -> Result<bool> {
     const PAGE: usize = 64;
     let busy = inflight.unreported();
-    let (receipts, denials, uses) = endpoint
+    let (receipts, denials) = endpoint
         .run(move |ctx| crate::dispatch::pending_reports(ctx.tx, PAGE, &busy))
         .await?;
-    if receipts.is_empty() && denials.is_empty() && uses.is_empty() {
+    if receipts.is_empty() && denials.is_empty() {
         return Ok(false);
     }
-    let more = receipts.len() == PAGE || denials.len() == PAGE || uses.len() == PAGE;
+    let more = receipts.len() == PAGE || denials.len() == PAGE;
     let mut by_space: BTreeMap<_, (Vec<ReportKey>, Vec<_>)> = BTreeMap::new();
     for (key, receipt) in receipts {
         let of = by_space.entry(crate::dispatch::receipt_space(&receipt));
@@ -2529,12 +2529,6 @@ async fn flush_reports<T: FrameTransport>(
         let corr = session.corr();
         frames.push(Frame::wrap(corr, &denial)?);
         let about = (Some(denial.message.space), vec![(kind::DENIAL_OUT, key)]);
-        inflight.reports.insert(corr, about, endpoint.now());
-    }
-    for (key, notice) in uses {
-        let corr = session.corr();
-        frames.push(Frame::wrap(corr, &notice)?);
-        let about = (Some(notice.space), vec![(kind::BLOB_USE_OUT, key)]);
         inflight.reports.insert(corr, about, endpoint.now());
     }
     session.send(frames).await?;

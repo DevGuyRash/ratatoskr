@@ -78,6 +78,7 @@ fn all_vectors() -> Vectors {
     v.add(
         "timed-send-v2",
         &SendMessage {
+            ordinary_blobs: Vec::new(),
             timed_blobs: vec![timed.attachments[0].sealed.ciphertext_hash],
             header: timed_send.deliver.header,
             mls: vec![0xee; 8],
@@ -355,6 +356,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 2,
                 &SendMessage {
+                    ordinary_blobs: Vec::new(),
                     timed_blobs: Vec::new(),
                     header: sent.deliver.header.clone(),
                     mls: vec![0xee; 8],

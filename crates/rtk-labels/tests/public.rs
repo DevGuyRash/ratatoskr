@@ -2022,9 +2022,8 @@ fn normative_catalogs_and_status_registries_are_complete() {
     );
     assert!(rtk_labels::HOST_VISIBLE_METADATA.iter().any(
         |entry| entry.contains("ordinary uploads")
-            && entry.contains("exact acceptance time")
-            && entry.contains("retention class")
-            && entry.contains("identify a message")
+            && entry.contains("which stored files belong to which message")
+            && entry.contains("same-space copies")
     ));
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());

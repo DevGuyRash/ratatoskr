@@ -193,13 +193,13 @@ pub fn trigger_deadline(
     }
 }
 
+type FileLimits = (DurationMs, Option<DurationMs>);
+
 /// Ordered changes to the space envelope for still-live files (§8.3).
 /// A change is effective at its sequencing time, even if the first read or
 /// physical sweep happens much later. Replaying a publication is idempotent.
 #[derive(Default, Serialize, Deserialize)]
-pub struct AttachmentFloors(
-    std::collections::BTreeMap<Timestamp, (DurationMs, Option<DurationMs>)>,
-);
+pub struct AttachmentFloors(std::collections::BTreeMap<Timestamp, Vec<FileLimits>>);
 
 impl AttachmentFloors {
     pub fn record(&mut self, at: Timestamp, floor: DurationMs) {
@@ -207,14 +207,23 @@ impl AttachmentFloors {
             .0
             .range(..=at)
             .next_back()
-            .and_then(|(_, (_, cap))| *cap);
-        self.0
-            .insert(at, (floor, ceiling.map(|cap| cap.max(floor))));
+            .and_then(|(_, changes)| changes.last())
+            .and_then(|(_, cap)| *cap);
+        self.append(at, (floor, ceiling.map(|cap| cap.max(floor))));
     }
 
     /// The published space envelope, including any change to the absolute ceiling.
     pub fn publish(&mut self, at: Timestamp, policy: RetentionClass) {
-        self.0.insert(at, (policy.floor(), policy.ceiling()));
+        self.append(at, (policy.floor(), policy.ceiling()));
+    }
+
+    fn append(&mut self, at: Timestamp, limits: FileLimits) {
+        // The sequencer can stamp successive publications identically.
+        // An intervening ceiling can end a file even within one tick.
+        let changes = self.0.entry(at).or_default();
+        if changes.last() != Some(&limits) {
+            changes.push(limits);
+        }
     }
 
     /// A file may carry a deadline or acquire one after acceptance. Apply every
@@ -259,13 +268,22 @@ impl AttachmentFloors {
             (deadline.unwrap_or(ceiling).max(floor).min(ceiling), floor)
         };
         let mut lifetime = bounds(DurationMs::ZERO, None);
-        let initial = self.0.range(..sent).next_back();
-        for (&at, &(minimum, limit)) in initial.into_iter().chain(self.0.range(sent..)) {
-            if at >= lifetime.0 && at > sent {
-                break;
-            }
+        if let Some(&(minimum, limit)) = self
+            .0
+            .range(..sent)
+            .next_back()
+            .and_then(|(_, changes)| changes.last())
+        {
             lifetime = bounds(minimum, limit);
-            lifetime.0 = lifetime.0.max(at);
+        }
+        for (&at, changes) in self.0.range(sent..) {
+            for &(minimum, limit) in changes {
+                if at >= lifetime.0 && at > sent {
+                    return lifetime;
+                }
+                lifetime = bounds(minimum, limit);
+                lifetime.0 = lifetime.0.max(at);
+            }
         }
         lifetime
     }

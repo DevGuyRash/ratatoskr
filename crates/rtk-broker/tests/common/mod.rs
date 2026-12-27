@@ -2285,6 +2285,7 @@ pub fn message(id: &Identity, space: SpaceId, epoch: u64, spec: &Spec, body: &[u
     let header = header(id, space, spec, body);
     let mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
     SendMessage {
+        ordinary_blobs: Vec::new(),
         timed_blobs: Vec::new(),
         header,
         mls,
@@ -2318,6 +2319,7 @@ pub fn clear_message(
         .encode()
         .unwrap();
     SendMessage {
+        ordinary_blobs: Vec::new(),
         timed_blobs: Vec::new(),
         header,
         mls,
@@ -2329,6 +2331,7 @@ pub fn clear_message(
 pub fn message_with(header: SignedHeader, space: SpaceId, epoch: u64, body: &[u8]) -> SendMessage {
     let mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
     SendMessage {
+        ordinary_blobs: Vec::new(),
         timed_blobs: Vec::new(),
         header,
         mls,
