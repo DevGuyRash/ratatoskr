@@ -5305,7 +5305,7 @@ async fn extension_replay_ends_when_a_replacement_reserves_the_last_send() {
     extension_handover(End::ReservedLast).await;
 }
 
-fn replay_rows(member: &Member) -> usize {
+fn replay_rows(member: &Member) -> i64 {
     rusqlite::Connection::open(&member.db)
         .unwrap()
         .query_row(
