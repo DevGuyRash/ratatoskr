@@ -25,7 +25,7 @@ use crate::store::{Tx, kind, seq_key};
 /// One quoting reply of a target: `(reply, quoted target, excerpt digest)`.
 type QuoteEntry = (MessageRef, MessageRef, [u8; 32]);
 
-fn quote_key(target: MessageRef, reply: MessageRef) -> Vec<u8> {
+pub(crate) fn reply_key(target: MessageRef, reply: MessageRef) -> Vec<u8> {
     let mut key = seq_key(target.space, target.seq);
     key.extend_from_slice(&reply.seq.0.to_be_bytes());
     key
@@ -144,7 +144,8 @@ pub(crate) fn derived(
     if let Some(target) = body.and_then(|b| b.reply_to).or(evidence.flatten())
         && target.space == message.space
     {
-        tx.delete(kind::QUOTE, &quote_key(target, message))?;
+        tx.delete(kind::QUOTE, &reply_key(target, message))?;
+        tx.delete(kind::REPLIED_TO, &reply_key(target, message))?;
     }
     tx.delete(kind::REDACTION, &key)?;
     tx.delete(crate::attachment::ERASED, &key)?;
@@ -179,7 +180,7 @@ pub(crate) fn discard_timed_evidence(tx: &Tx<'_>) -> Result<()> {
                     if let Some(target) =
                         target.filter(|target| target.space == held.reference().space)
                     {
-                        tx.delete(kind::QUOTE, &quote_key(target, held.reference()))?;
+                        tx.delete(kind::QUOTE, &reply_key(target, held.reference()))?;
                     }
                     if matches!(held.status, MessageStatus::Denied(_))
                         && rtk_proto::ClearMessage::decode(&held.mls).is_ok()
@@ -205,7 +206,7 @@ pub(crate) fn track_quote(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> 
         return Ok(());
     }
     let entry: QuoteEntry = (reply, target, quote.excerpt_digest);
-    tx.put(kind::QUOTE, &quote_key(target, reply), &entry)?;
+    tx.put(kind::QUOTE, &reply_key(target, reply), &entry)?;
     let burned_globally = crate::facts::burn_notice(tx, target.space, target.seq)?
         .is_some_and(|notice| notice.header_digest == target.header_digest);
     let burned_here = crate::receive::message(tx, target.space, target.seq)?
@@ -326,7 +327,7 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
             .is_empty()
         || tx.exists(kind::REGISTER_INDEX, &key)?
         || tx.exists(kind::NOTICE, &key)?
-        || tx.exists(kind::REPLIED_TO, &key)?
+        || crate::dispatch::replied_to(tx, message)?
         || tx.exists(kind::ANSWERED, &key)?
         || !tx
             .scan::<crate::ops::MentionResult>(kind::MENTION_RESULT, &key)?

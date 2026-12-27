@@ -1923,11 +1923,8 @@ impl Endpoint {
     /// Whether a reply's verified target is this one of this principal's own messages: the
     /// author's `replied-to` flag (§6.7), gone when the message burns.
     pub async fn replied_to(&self, message: MessageRef) -> Result<bool> {
-        self.run(move |ctx| {
-            ctx.tx
-                .exists(kind::REPLIED_TO, &seq_key(message.space, message.seq))
-        })
-        .await
+        self.run(move |ctx| crate::dispatch::replied_to(ctx.tx, message))
+            .await
     }
 
     /// Send text that mentions principals at the given byte ranges (§6.8). Mentions are sealed

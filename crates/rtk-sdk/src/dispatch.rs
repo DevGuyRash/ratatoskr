@@ -330,7 +330,7 @@ pub(crate) fn enqueue(
             if consented {
                 ctx.tx.put(
                     kind::REPLIED_TO,
-                    &seq_key(target.space, target.seq),
+                    &crate::burn::reply_key(target, message),
                     &message,
                 )?;
             }
@@ -508,12 +508,41 @@ fn mention_flag(
     Ok(notified)
 }
 
+pub(crate) fn replied_to(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    Ok(!tx
+        .scan_after::<MessageRef>(
+            kind::REPLIED_TO,
+            &seq_key(message.space, message.seq),
+            None,
+            1,
+        )?
+        .is_empty())
+}
+
 /// A burn removed this message: its entry and flags go with it.
 pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let key = seq_key(space, seq);
     ctx.tx.delete(PENDING_LOCAL, &key)?;
     ctx.tx.delete(VIEW_PARTS, &key)?;
-    ctx.tx.delete(kind::REPLIED_TO, &key)?;
+    // More than one outstanding notification can point to this target.
+    // Keep each independent reply and clear only its notification flag.
+    loop {
+        let rows = ctx
+            .tx
+            .scan_after::<MessageRef>(kind::REPLIED_TO, &key, None, 64)?;
+        if rows.is_empty() {
+            break;
+        }
+        for (index, reply) in rows {
+            if let Some(mut entry) = inbox_entry(ctx.tx, reply)?
+                && entry.replied_to
+            {
+                entry.replied_to = false;
+                store_entry(ctx.tx, &entry)?;
+            }
+            ctx.tx.delete(kind::REPLIED_TO, &index)?;
+        }
+    }
     ctx.tx.delete(kind::ANSWERED, &key)?;
     crate::activation::clear_unread(ctx.tx, space, seq)?;
     crate::handling::activation_settled_at(ctx.tx, space, seq)?;
