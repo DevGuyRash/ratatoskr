@@ -1581,9 +1581,79 @@ impl Endpoint {
         Ok(())
     }
 
-    /// This principal's identity journal as this device holds it, for a device of the same
-    /// principal that reads no broker: which controller set is in force follows from it. The
-    /// authority's declarations are left out, because each is about a device that has it already.
+    /// Read a complete journal for an offline device (§4.6, §12.9). It needs the sequencer's
+    /// proof of coverage as well as the individual receipts. Include the last, stationary page:
+    /// a prefix ending at a page boundary is not a completed read.
+    pub async fn identity_handover(
+        &self,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        authority: Option<AuthorityAccess>,
+    ) -> Result<Vec<IdentityLog>> {
+        let key = self.run(move |ctx| journal_key(ctx, principal)).await?;
+        let mut pages = Vec::new();
+        let mut after = 0;
+        for _ in 0..MAX_LOG_PAGES {
+            let read = IdentityLogRead {
+                principal,
+                after,
+                authority: authority.clone(),
+                space: None,
+                org: None,
+            };
+            let page: IdentityLog = client.request(&read, SUBMIT_TIMEOUT).await?;
+            let (through, _) = checked(&key, principal, after, page.clone())?;
+            pages.push(page);
+            if through == after {
+                self.run(move |ctx| {
+                    if journal_key(ctx, principal)? != key
+                        || read_through(ctx, principal)? > through
+                    {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
+                    Ok(())
+                })
+                .await?;
+                return Ok(pages);
+            }
+            after = through;
+        }
+        Err(Outcome::CapabilityAbsent.into())
+    }
+
+    /// Install a signed reading from the beginning, in one transaction, using the same
+    /// principal, broker, range and receipt checks as a connected device.
+    pub async fn take_identity_handover(&self, pages: Vec<IdentityLog>) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let principal = ctx.principal()?;
+            let mut reading = Reading::begin(ctx, principal)?;
+            let held = reading.after;
+            reading.after = 0;
+            reading.through = 0;
+            let count = pages.len();
+            if count == 0 || count > MAX_LOG_PAGES {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            for (index, page) in pages.into_iter().enumerate() {
+                let (through, notices) = checked(&reading.key, principal, reading.through, page)?;
+                if (through == reading.through) != (index + 1 == count) {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                reading.through = through;
+                reading.notices.extend(notices);
+            }
+            if reading.through < held {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            crate::identity_recovery::announced_elsewhere(ctx, &reading.notices)?;
+            reading.finish(ctx)?;
+            settle(ctx).map(drop)
+        })
+        .await
+    }
+
+    /// The notices held here, apart from the devices' posture declarations. Individual
+    /// receipts do not prove coverage. Use [`Self::identity_handover`] for offline installation.
     pub async fn identity_notices(&self) -> Result<Vec<IdentityNotice>> {
         let principal = self.run(|ctx| ctx.principal()).await?;
         self.identity_notices_of(principal).await

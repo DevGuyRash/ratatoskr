@@ -195,7 +195,7 @@ pub struct Handover {
     /// The answer it belongs to.
     pub answer: [u8; 32],
     pub approval: LinkApproval,
-    pub journal: Vec<rtk_sdk::IdentityNotice>,
+    pub journal: Vec<rtk_broker::wire::IdentityLog>,
     /// While the change of the set waits out its objection window: when that ends.
     pub pending: Option<rtk_types::Timestamp>,
     /// The first recovery code that counts and that nobody confirmed, for the person to decide about
@@ -652,7 +652,7 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     let client = runtime.sequencer().await?;
     endpoint.sync_identity(&client).await.map_err(domain)?;
     crate::device_handover::check_room(
-        endpoint,
+        runtime,
         runtime.principal(),
         answer.offer.statement.device,
         false,
@@ -721,7 +721,7 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     let handover = Handover {
         answer: answer.digest()?,
         approval,
-        journal: endpoint.identity_notices().await.map_err(domain)?,
+        journal: crate::device_handover::journal(runtime, runtime.principal()).await?,
         pending,
         unconfirmed,
     };
@@ -955,7 +955,7 @@ pub async fn take_on(
     };
     runtime.save_bootstrap(identity)?;
     endpoint
-        .take_identity_notices(handover.journal)
+        .take_identity_handover(handover.journal)
         .await
         .map_err(domain)?;
     if answered.changes.is_empty() {

@@ -17,16 +17,40 @@ fn too_large() -> Error {
     )
 }
 
+/// Include the sequencer's signed ranges, including declarations previously left out of
+/// the notice list. Measure the same wire form before granting admission.
+pub(crate) async fn journal(
+    runtime: &crate::endpoint::EndpointRuntime,
+    principal: PrincipalId,
+) -> Result<Vec<rtk_broker::wire::IdentityLog>> {
+    let client = runtime.sequencer().await?;
+    let endpoint = runtime.endpoint();
+    let access = if principal == runtime.principal() {
+        None
+    } else {
+        let authority = crate::identity::org_authority(runtime).await?;
+        Some(crate::identity::authority_access(endpoint, &authority, principal).await?)
+    };
+    endpoint
+        .identity_handover(&client, principal, access)
+        .await
+        .map_err(domain)
+}
+
 /// Before a new admission reserve space within the API reply for the steps that follow:
 /// the certificate, standing, controller changes, rotation, receipts and accompanying text.
 /// A recovery reply also carries a separate copy of the approval. A retry can use the reserve.
 pub(crate) async fn check_room(
-    endpoint: &rtk_sdk::Endpoint,
+    runtime: &crate::endpoint::EndpointRuntime,
     principal: PrincipalId,
     device: DeviceId,
     recovery: bool,
 ) -> Result<()> {
-    let facts = endpoint.identity_facts(principal).await.map_err(domain)?;
+    let facts = runtime
+        .endpoint()
+        .identity_facts(principal)
+        .await
+        .map_err(domain)?;
     if facts
         .chain
         .iter()
@@ -34,11 +58,8 @@ pub(crate) async fn check_room(
     {
         return Ok(());
     }
-    let notices = endpoint
-        .identity_notices_of(principal)
-        .await
-        .map_err(domain)?;
-    let journal = rtk_codec::to_vec(&notices).map_err(domain)?.len();
+    let pages = journal(runtime, principal).await?;
+    let journal = rtk_codec::to_vec(&pages).map_err(domain)?.len();
     let approval = rtk_codec::to_vec(&(&facts, &facts.credential, &facts.authority))
         .map_err(domain)?
         .len();

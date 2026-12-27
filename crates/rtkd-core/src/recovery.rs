@@ -42,7 +42,7 @@ use rtk_identity::{
     RecoveryProof, RecoveryRequest, RecoveryState, SettlementProof, SettlementRequest,
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, Signed};
-use rtk_sdk::{IdentityNotice, RecoverySetupDecision, TypedDecision};
+use rtk_sdk::{RecoverySetupDecision, TypedDecision};
 use rtk_types::{ClientClass, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{path::Path, time::Duration};
@@ -788,7 +788,7 @@ struct Replacement {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Recovered {
     approval: LinkApproval,
-    journal: Vec<IdentityNotice>,
+    journal: Vec<rtk_broker::wire::IdentityLog>,
 }
 
 /// On the daemon: the text to carry to the device that takes the place of the person's lost one.
@@ -814,10 +814,7 @@ pub(crate) async fn admitted(
 ) -> Result<(String, String)> {
     let certificate = &approval.certificate.statement;
     let endpoint = runtime.endpoint();
-    let journal = endpoint
-        .identity_notices_of(certificate.principal)
-        .await
-        .map_err(domain)?;
+    let journal = crate::device_handover::journal(runtime, certificate.principal).await?;
     let state = endpoint
         .identity_events(certificate.principal)
         .await
@@ -922,7 +919,7 @@ pub async fn finish(state: &Path) -> Result<()> {
     };
     runtime.save_bootstrap(identity)?;
     endpoint
-        .take_identity_notices(recovered.journal)
+        .take_identity_handover(recovered.journal)
         .await
         .map_err(domain)?;
     let set = endpoint.controller_set().await.map_err(domain)?;

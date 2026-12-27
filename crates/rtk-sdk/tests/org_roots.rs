@@ -572,6 +572,35 @@ async fn replacing_both_keys_keeps_the_original_recovery_windows() {
         );
         let notices = person.endpoint.identity_notices().await.unwrap();
         late.endpoint.take_identity_notices(notices).await.unwrap();
+        assert_eq!(late.endpoint.identity_journal_through().await.unwrap(), 0);
+        let pages = person
+            .endpoint
+            .identity_handover(&client, principal, None)
+            .await
+            .unwrap();
+        let mut incomplete = pages.clone();
+        incomplete[0].entries.remove(0);
+        assert!(
+            late.endpoint
+                .take_identity_handover(incomplete)
+                .await
+                .is_err()
+        );
+        assert!(
+            late.endpoint
+                .take_identity_handover(pages[..pages.len() - 1].to_vec())
+                .await
+                .is_err()
+        );
+        assert_eq!(late.endpoint.identity_journal_through().await.unwrap(), 0);
+        let end = pages.last().unwrap().through;
+        assert!(end > receipt.position);
+        late.endpoint
+            .take_identity_handover(pages.clone())
+            .await
+            .unwrap();
+        late.endpoint.take_identity_handover(pages).await.unwrap();
+        assert_eq!(late.endpoint.identity_journal_through().await.unwrap(), end);
         let replay = late.endpoint.identity_events(principal).await.unwrap();
         assert_eq!(replay.recoveries.len(), 1);
         assert_eq!(replay.recoveries[0].position, receipt.position);

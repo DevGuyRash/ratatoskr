@@ -681,7 +681,7 @@ async fn reissued(
 
 /// This org identity authority's access to `principal`'s identity journal, signed now with
 /// `authority`, the key that certifies this daemon's own credential.
-async fn authority_access(
+pub(crate) async fn authority_access(
     endpoint: &Endpoint,
     authority: &SigningKey,
     principal: rtk_types::PrincipalId,
@@ -2125,7 +2125,7 @@ pub(crate) async fn enroll_link(
             let check_room = async || {
                 if own_device {
                     crate::device_handover::check_room(
-                        endpoint,
+                        runtime,
                         principal,
                         admission.certificate.statement.device,
                         true,
