@@ -430,13 +430,15 @@ async fn the_author_holds_the_replied_to_flag_until_its_message_burns() {
     }
     t.alice.endpoint.burn_local(original).await.unwrap();
     assert!(!t.alice.endpoint.replied_to(original).await.unwrap());
-    for item in [reply, later] {
+    for (item, expected) in [(reply, "shipped"), (later, "delivered")] {
         let after = t.alice.endpoint.inbox_entry(item).await.unwrap().unwrap();
         assert!(
             !after.replied_to,
             "the inbox must not advertise a deleted target"
         );
-        assert!(t.alice.endpoint.body(item).await.is_ok());
+        assert!(
+            matches!(t.alice.endpoint.body(item).await.unwrap().payload,Payload::Text(text) if text.text == expected)
+        );
     }
 
     // Under consent that refuses Bob's reply notifications, a reply sets nothing.
