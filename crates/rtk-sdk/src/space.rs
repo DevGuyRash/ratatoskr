@@ -3525,6 +3525,27 @@ pub(crate) fn consent_withdrawn(
         || linked_refusal(ctx, &record.policy, &held, &world, ctx.now)?)
 }
 
+/// Rights can outlive the last MLS leaf. Only an authenticated current roster
+/// of an operational space establishes that the principals still share it (§6.11).
+pub(crate) fn shared_space(
+    ctx: &mut Ctx<'_>,
+    peer: PrincipalId,
+    eligible: impl Fn(SpaceId) -> Result<bool>,
+) -> Result<Option<SpaceId>> {
+    let me = ctx.principal()?;
+    for record in all(ctx.tx)?.into_iter().filter(SpaceRecord::is_operational) {
+        if eligible(record.space)? && crate::endpoint::with_mls_read(ctx, |p, v| {
+            let snapshot = Group::from_space(record.space).info(p, v)?;
+            Ok(snapshot.active
+                && snapshot.members.iter().any(|member| member.principal == peer)
+                && snapshot.members.iter().any(|member| member.principal == me))
+        })? {
+            return Ok(Some(record.space));
+        }
+    }
+    Ok(None)
+}
+
 /// The invitee's consent to an invitation, and whether it is an introduction. Opening a direct
 /// space is `contact` (§6.11): with a principal sharing a space, the manifest's `allow`, `ask`
 /// or `deny` decides it; with one sharing none it is an introduction, which lands in the
@@ -3569,26 +3590,8 @@ fn admission_consent_at(
     {
         return Ok((rtk_proto::ConsentDecision::Allow, false));
     }
-    // Rights can outlive the last MLS leaf. Only an authenticated current roster of an
-    // operational space establishes that both principals still share a space (§6.11).
-    let mut shares_a_space = false;
-    for record in all(ctx.tx)?.into_iter().filter(SpaceRecord::is_operational) {
-        shares_a_space = crate::endpoint::with_mls_read(ctx, |p, v| {
-            let snapshot = Group::from_space(record.space).info(p, v)?;
-            Ok(snapshot.active
-                && snapshot
-                    .members
-                    .iter()
-                    .any(|member| member.principal == invitation.inviter)
-                && snapshot
-                    .members
-                    .iter()
-                    .any(|member| member.principal == identity.certificate.statement.principal))
-        })?;
-        if shares_a_space {
-            break;
-        }
-    }
+    let shares_a_space = invitation.inviter == ctx.principal()?
+        || shared_space(ctx, invitation.inviter, |_| Ok(true))?.is_some();
     let direct = matches!(invitation.group.membership, MembershipLock::Pair(..));
     let (action, mut world) = admission_world(
         ctx,

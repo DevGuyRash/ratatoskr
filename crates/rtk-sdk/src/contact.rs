@@ -1722,7 +1722,24 @@ impl Endpoint {
                 }
             }
             Phase::Submit(bytes) => {
-                match submit(IntroductionStep::Introduce(bytes.clone())).await {
+                let mut submitted = submit(IntroductionStep::Introduce(bytes.clone())).await;
+                // Only disclose a common roster to its own sequencer, and only
+                // if needed. The invitation itself stays sealed. A new direct
+                // conversation still requires contact consent (§6.11).
+                if matches!(&submitted, Err(e) if e.outcome() == Outcome::DeclinedByRecipientPolicy)
+                    && let Some(shared_space) = self.run(move |ctx| {
+                        if !space::find(ctx.tx, space)?.is_some_and(|record| record.policy.kind == crate::SpaceKind::Group) {
+                            return Ok(None);
+                        }
+                        let tx = ctx.tx;
+                        space::shared_space(ctx, recipient, |id| {
+                            Ok(crate::sequencer::partner(tx, id)?.map(|p| p.org) == org)
+                        })
+                    }).await?
+                {
+                    submitted = submit(IntroductionStep::FromMember { shared_space, sealed: bytes.clone() }).await;
+                }
+                match submitted {
                     // The recipient ended it before this device heard that it had arrived.
                     Err(error) if error.outcome() == Outcome::CasConflict => Phase::Answer,
                     submitted => {
