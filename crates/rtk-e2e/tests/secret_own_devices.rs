@@ -294,8 +294,9 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     // ---- Every step can be cut off, and the next round goes on from there ----
     // A rotation that cannot be sent: its end of the old value is published once, not at every
     // try, or it would use up what a real revocation needs.
-    let position = async || {
-        let other = SecretHandleId::from_bytes([99; 16]);
+    // A second revocation of the same target returns its original position.
+    let position = async |probe| {
+        let other = SecretHandleId::from_bytes([probe; 16]);
         match agent
             .client
             .revoke_secret(space, other, None)
@@ -308,7 +309,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     };
     let stuck = given(&desk).await;
     eventually("one to rotate", || has(&laptop, stuck)).await;
-    let before = position().await;
+    let before = position(97).await;
     let next = credential(space, VALUE_LEN, &[(me, 5)], &[]);
     let plan = replace(&desk, next, Some(stuck)).await.unwrap();
     staged(&plan, &fresh()).await;
@@ -321,12 +322,12 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         !has(&laptop, stuck).await
     })
     .await;
-    assert_eq!(position().await, before + 1, "only this question's own");
+    assert_eq!(position(98).await, before + 1, "only this question's own");
     cut("secret.sent.before");
     failpoints::remove("secret.replaced.before_publication");
     tokio::time::sleep(Duration::from_secs(35)).await;
     assert_eq!(
-        position().await,
+        position(99).await,
         before + 3,
         "one entry for the rotation, and one for each of these questions"
     );
@@ -358,9 +359,10 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     }
     assert_eq!(sent, 1);
 
-    // A burn whose end is not published burns nothing yet, and says so.
+    // The broker has committed the burn before the daemon publishes the revocation.
+    assert!(desk.endpoint().visible_message(message).await.is_ok());
     cut("secret.end.before_publication");
-    let refused = desk
+    let pending = desk
         .daemon
         .call::<ops::Burn>(&BurnRequest {
             message,
@@ -368,17 +370,44 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         })
         .await
         .reply;
-    assert!(matches!(refused, Reply::Reported { .. }), "{refused:?}");
-    assert!(desk.endpoint().visible_message(message).await.is_ok());
-    // The journal has nothing of it, and the desk's own word in the space ends it all the same.
-    eventually("the end the desk says in the space", || async {
-        !has(&laptop, late).await
+    assert!(matches!(
+        pending,
+        Reply::Reported {
+            outcome: Outcome::DurablyQueued,
+            reason: Some(reason),
+            ..
+        } if reason.contains("The message is burned")
+    ));
+    assert!(matches!(
+        desk.endpoint().visible_message(message).await,
+        Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
+    ));
+    // A failed read is no evidence that the laptop has stopped using it.
+    let end_reason = async |device: &Party| match device
+        .daemon
+        .call::<ops::SecretGet>(&SecretRequest { handle: late })
+        .await
+        .reply
+    {
+        Reply::Reported {
+            outcome: Outcome::SecretUseDenied { .. },
+            reason,
+            ..
+        } => reason,
+        _ => None,
+    };
+    eventually("the burn on the laptop", || async {
+        end_reason(&laptop).await.is_some_and(|why| {
+            why.contains("its message was burned") || why.contains("its creator revoked it")
+        })
     })
     .await;
     failpoints::remove("secret.end.before_publication");
-    burn_by_daemon(&desk, message).await;
-    eventually("the burn on the laptop", || async {
-        !has(&laptop, late).await
+    // The next round must publish the end without a second burn request.
+    eventually("the server's confirmation of the end", || async {
+        end_reason(&desk)
+            .await
+            .is_some_and(|why| why.contains("published by the server"))
     })
     .await;
 
