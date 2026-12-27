@@ -535,6 +535,36 @@ async fn a_late_envelope_changes_only_its_seal_and_missing_custody_is_final() {
                     .payload(),
                 &payload
             );
+            #[cfg(feature = "test-support")]
+            {
+                let given = user
+                    .endpoint
+                    .secret_given(gift.handle)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let fault = "secret.receipt.before_queue";
+                rtk_env::failpoints::set(fault, rtk_env::failpoints::Action::Error);
+                let result = user.endpoint.secret_accepted(given).await;
+                rtk_env::failpoints::remove(fault);
+                assert_eq!(result.unwrap_err().outcome(), Outcome::Failed);
+                assert!(user.endpoint.received_secrets().await.unwrap().is_empty());
+                eventually(&maker.endpoint, || async {
+                    maker
+                        .endpoint
+                        .secret_delivery_requests()
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|r| r.gift == gift && r.receipt.is_some())
+                })
+                .await;
+                maker
+                    .endpoint
+                    .forget_secret_delivery(requests[0].id)
+                    .await
+                    .unwrap();
+            }
         } else {
             assert_eq!(
                 user.endpoint

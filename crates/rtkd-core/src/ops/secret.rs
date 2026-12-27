@@ -125,10 +125,17 @@ pub(super) async fn dispatch(
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
         },
-        Request::SecretForward(input) => match forward(input, context).await {
-            Ok(value) => Ok(value),
-            Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
-        },
+        Request::SecretForward(_) => {
+            context.endpoint()?;
+            crate::api::reported(
+                operation,
+                Outcome::UnsupportedForRecipient,
+                None,
+                Some(
+                    "forwarding is unavailable because a recipient outside the creating space cannot independently verify revocation",
+                ),
+            )
+        }
         // A spend register is written only by the secret's recipient custodians, each reserving
         // the next slot before its own use (§6.13, §7.11 `sequenced`): the custodian signs its
         // reservation for a use that passed every check, and `rtk run` publishes it. A
@@ -186,51 +193,6 @@ pub(super) async fn use_secret(
             Some("bound uses through the local API are not built into this daemon"),
         )
     }
-}
-
-/// `secret.forward` (§7.11 S1 carry): the carrier, holding `secret:share` under fresh authority
-/// where the message is (the library's forwarding enforces it, for every surface), forwards its
-/// envelopes and the creator-signed policy unchanged into a space with the final recipient.
-/// Neither the endpoint nor any custodian opens anything: the final custodian verifies the
-/// creator's policy signature and its own key on acceptance.
-async fn forward(
-    input: rtk_api::dto::SecretForwardRequest,
-    context: Arc<DispatchContext>,
-) -> Result<Value> {
-    let endpoint = context.endpoint()?;
-    endpoint
-        .sequencer()
-        .await?
-        .refresh_secret_authority(input.space)
-        .await
-        .map_err(crate::secret_reception::feed_error)?;
-    let thread = match input.thread {
-        Some(thread) => thread,
-        None => {
-            endpoint
-                .endpoint()
-                .space_info(input.space)
-                .await
-                .map_err(domain)?
-                .main_thread
-        }
-    };
-    let outbox = endpoint
-        .endpoint()
-        .forward_sealed_secret(input.message, input.space, thread)
-        .await
-        .map_err(domain)?;
-    endpoint
-        .sequencer()
-        .await?
-        .wait_accepted(outbox, std::time::Duration::from_secs(30))
-        .await
-        .map_err(domain)?;
-    let message = endpoint.endpoint().sent_ref(outbox).await.map_err(domain)?;
-    crate::api::completed(
-        OperationId::SecretForward,
-        rtk_api::dto::SecretForwardResult { message },
-    )
 }
 
 /// `secret.backup` (§7.9 "Endpoint backups", §7.11 "Backups"): on the user's opt-in, the

@@ -1084,11 +1084,31 @@ async fn an_in_flight_relay_keeps_one_slice_across_rotation_and_late_copies() {
     let mut child = child_of(&parent, &user, 2);
     let target = user.target();
     child.recipients[0].device = Some(target.device);
-    let (original, _, _) = carrier
-        .custodian
-        .relay(carrier.relay(&parent, &child, &user))
-        .await
-        .unwrap();
+    use rtk_custodian::protocol::{GateAnswer, GateCall, RelayLookup};
+    use rtk_custodian::serve::answer_gate;
+    let call = carrier.relay(&parent, &child, &user);
+    let principal = call.caller;
+    let request = call.request.request_id;
+    let (original, _, entry) = carrier.custodian.relay(call.clone()).await.unwrap();
+    let lookup = || GateCall::RelayCopy {
+        principal,
+        lookup: RelayLookup::Request(request),
+    };
+    assert!(matches!(
+        answer_gate(
+            &carrier.custodian,
+            GateCall::Queued {
+                principal,
+                sequences: vec![entry.statement.seq],
+            }
+        )
+        .await,
+        GateAnswer::Done
+    ));
+    assert!(matches!(
+        answer_gate(&carrier.custodian, lookup()).await,
+        GateAnswer::RelayCopy(Some(copy)) if copy.payload.as_ref() == Some(&original)
+    ));
     let id = original.envelopes[0].delivery_id().unwrap();
     let key = device_key();
     user.custodian
@@ -1138,6 +1158,22 @@ async fn an_in_flight_relay_keeps_one_slice_across_rotation_and_late_copies() {
         assert_eq!(remaining(&carrier, &parent).await, Some(3));
     }
     carrier.custodian.burn(parent.handle).await.unwrap();
+    assert!(matches!(
+        answer_gate(
+            &carrier.custodian,
+            GateCall::Unposted {
+                principal,
+                after: 0
+            }
+        )
+        .await,
+        GateAnswer::Ledger(_)
+    ));
+    assert!(matches!(
+        answer_gate(&carrier.custodian, lookup()).await,
+        GateAnswer::RelayCopy(None)
+    ));
+    assert!(carrier.custodian.relay(call).await.is_err());
     assert_eq!(
         carrier
             .custodian

@@ -32,7 +32,7 @@ pub(crate) const ANSWER_CONTROL: &str = "rtk.secret.offer-answer/2";
 const CONSENT: &str = "secret-consent";
 const ANSWERED: &str = "secret-consent-answered";
 /// Secrets sealed to this device's custodian that its driver has not handed over yet.
-const RECEIVED: &str = "received-secret";
+pub(crate) const RECEIVED: &str = "received-secret";
 /// An offer read later than this is history: whoever sent it no longer waits.
 const OFFER_AGE: DurationMs = DurationMs::from_mins(5);
 /// One sender's repeated offer of the same uses is answered at most this often.
@@ -216,12 +216,6 @@ pub(crate) fn hold(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
     if let Some(given) = crate::secret_standing::delivery_in(ctx, message)?
         && given.recipients.contains(&ctx.inner.device)
     {
-        let gift = given.gift;
-        ctx.tx.put(
-            TAKEN,
-            &rtk_codec::to_vec(&(gift.handle, gift.generation))?,
-            &(),
-        )?;
         ctx.tx
             .put(RECEIVED, &seq_key(message.space, message.seq), &message)?;
     }
@@ -711,18 +705,39 @@ impl Endpoint {
     /// The secrets sealed to this device's custodian that were not handed over yet, in the order
     /// they were sequenced.
     pub async fn received_secrets(&self) -> Result<Vec<crate::GivenSecret>> {
-        self.run(|ctx| {
-            let mut waiting = Vec::new();
-            let pending = crate::secret_delivery::outstanding(ctx)?;
-            for (_, message) in ctx.tx.scan::<MessageRef>(RECEIVED, &[])? {
-                if pending.contains(&message) {
-                    continue;
+        let (waiting, receipts) = self
+            .run(|ctx| {
+                let mut waiting = Vec::new();
+                let mut receipts = Vec::new();
+                let pending = crate::secret_delivery::outstanding(ctx)?;
+                for (key, message) in ctx.tx.scan::<MessageRef>(RECEIVED, &[])? {
+                    let Some(given) = crate::secret_standing::delivery_in(ctx, message)? else {
+                        ctx.tx.delete(RECEIVED, &key)?;
+                        continue;
+                    };
+                    let gift = given.gift;
+                    let slot = rtk_codec::to_vec(&(gift.handle, gift.generation))?;
+                    if ctx.tx.get::<MessageRef>(TAKEN, &slot)? == Some(message) {
+                        // Acceptance survived a crash or a failed enqueue. Never
+                        // ask custody to accept this message a second time.
+                        if gift.expires <= ctx.now {
+                            ctx.tx.delete(RECEIVED, &key)?;
+                        } else {
+                            receipts.push(message);
+                        }
+                    } else if !pending.contains(&message) {
+                        waiting.push(given);
+                    }
                 }
-                waiting.extend(crate::secret_standing::delivery_in(ctx, message)?);
+                Ok((waiting, receipts))
+            })
+            .await?;
+        for message in receipts {
+            if let Err(error) = self.acknowledge_secret_delivery(message).await {
+                tracing::warn!(target:"rtk_sdk", %error, "secret receipt waits");
             }
-            Ok(waiting)
-        })
-        .await
+        }
+        Ok(waiting)
     }
 
     /// The whole sealed payload of `message`, which every member holds: what a member that keeps
@@ -775,6 +790,22 @@ impl Endpoint {
             consents(ctx, &record, creator, None, true, shared, &uses)
         })
         .await
+    }
+
+    /// Only a custodian acceptance occupies the slot permanently. An
+    /// offer reservation still protects the handover while it is pending.
+    pub async fn secret_accepted(&self, given: crate::GivenSecret) -> Result<()> {
+        let gift = given.gift;
+        let message = given.message;
+        self.run(move |ctx| {
+            ctx.tx.put(
+                TAKEN,
+                &rtk_codec::to_vec(&(gift.handle, gift.generation))?,
+                &message,
+            )
+        })
+        .await?;
+        self.acknowledge_secret_delivery(message).await
     }
 
     /// Record that the custodian took `message`'s secret, or definitely refused it.

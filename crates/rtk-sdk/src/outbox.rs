@@ -56,6 +56,18 @@ pub(crate) fn replay_idempotent(
     key: RequestId,
     intent: [u8; 32],
 ) -> Result<Option<OutboxId>> {
+    submission(ctx, space, key, intent, false)
+}
+
+// Only a saved relay can replace a definitively refused submission. The
+// custodian has already bound its ciphertext and debit to this request.
+pub(crate) fn submission(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    key: RequestId,
+    intent: [u8; 32],
+    retry_relay: bool,
+) -> Result<Option<OutboxId>> {
     let Some(previous) = ctx
         .tx
         .get::<Submission>(SUBMISSIONS, &submission_key(ctx, space, key))?
@@ -68,6 +80,9 @@ pub(crate) fn replay_idempotent(
     let entry = load(ctx.tx, previous.outbox)?
         .ok_or_else(|| crate::store::missing("submitted outbox entry"))?;
     if let EntryState::Failed(outcome) = entry.state {
+        if retry_relay && !matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+            return Ok(None);
+        }
         return Err(outcome.into());
     }
     Ok(Some(previous.outbox))
@@ -1844,6 +1859,10 @@ fn secret_refusal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>>
     let Payload::Secret(secret) = &body.payload else {
         return Ok(None);
     };
+    #[cfg(feature = "test-support")]
+    if rtk_env::failpoint!("secret.message.before_release").is_err() {
+        return Ok(Some(Outcome::PolicyDenied));
+    }
     Ok(crate::secret_standing::over_unsent(ctx, secret)?
         .then_some(Outcome::SecretUseDenied { reason: None }))
 }
@@ -2563,6 +2582,27 @@ impl Endpoint {
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             submit_idempotent(ctx, compose.space, key, intent, |ctx| queue(ctx, compose))
+        })
+        .await
+    }
+
+    #[cfg(feature = "secret-driver")]
+    pub(crate) async fn requeue_relay(
+        &self,
+        compose: Compose,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let space = compose.space;
+            if let Some(id) = submission(ctx, space, key, intent, true)? {
+                return Ok(id);
+            }
+            // Rebind in the queue transaction. A queue failure rolls back
+            // the deletion and concurrent recovery sees the new entry.
+            ctx.tx
+                .delete(SUBMISSIONS, &submission_key(ctx, space, key))?;
+            submit_idempotent(ctx, space, key, intent, |ctx| queue(ctx, compose))
         })
         .await
     }

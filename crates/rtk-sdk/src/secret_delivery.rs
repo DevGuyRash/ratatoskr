@@ -17,6 +17,7 @@ const REQUESTS: &str = "secret-delivery-requests";
 const WAITING: &str = "secret-delivery-waiting";
 const RETRY: DurationMs = DurationMs::from_mins(2);
 const GONE: &str = "secret-delivery-gone";
+const REFUSED: &str = "secret-relay-refused";
 const NOTICE: &str = "secret-delivery-notice";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +56,7 @@ impl rtk_proto::Statement for Reply {
 enum Control {
     Ask(Signed<SecretDeliveryRequest>),
     Answer(Signed<Reply>),
+    Refused(MessageRef),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,6 +67,8 @@ struct Waiting {
     message: MessageRef,
     reply: Option<Reply>,
 }
+
+type Sent = (MessageRef, SecretGift, DeviceId, X25519Public);
 
 pub(crate) fn sent(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) -> Result<()> {
     let Some(authority) = &payload.authority else {
@@ -116,6 +120,26 @@ pub(crate) fn receive(
         return Ok(());
     };
     match control {
+        Control::Refused(message) => {
+            // The sealed control authenticates its sender. Bind the report
+            // to the exact destination device and message, never the handle
+            // alone. It is advisory and cannot authorize a refund.
+            if message.space == space
+                && ctx
+                    .tx
+                    .scan::<Sent>(SENT, &[])?
+                    .into_iter()
+                    .any(|(_, (sent, gift, to, _))| {
+                        sent == message
+                            && device == to
+                            && gift.space == space
+                            && gift.device != ctx.inner.device
+                    })
+            {
+                ctx.tx.put(REFUSED, &rtk_codec::to_vec(&message)?, &())?;
+                tracing::warn!(target:"rtk_sdk", %device, ?message, "recipient refused the relay; transferred uses remain spent");
+            }
+        }
         Control::Ask(signed) => {
             let r = &signed.statement;
             let original = ctx
@@ -382,6 +406,13 @@ impl Endpoint {
                 } else {
                     ctx.tx.delete(WAITING, &id)?;
                     ctx.tx.delete(NOTICE, gift.handle.as_bytes())?;
+                    ctx.tx.delete(
+                        crate::secret_consent::RECEIVED,
+                        &crate::store::seq_key(message.space, message.seq),
+                    )?;
+                    #[cfg(feature = "test-support")]
+                    rtk_env::failpoint!("secret.receipt.before_queue")
+                        .map_err(|_| SdkError::Outcome(Outcome::Failed))?;
                 }
                 let signed = Signed::sign(request, ctx.inner.keys().signing())?;
                 queue(ctx, message.space, to, Control::Ask(signed))?;
@@ -399,13 +430,26 @@ impl Endpoint {
             .await
     }
 
+    /// A refusal is evidence of a failed handover, never proof of erasure.
+    pub async fn relay_refused(&self, message: MessageRef) -> Result<bool> {
+        self.inspect(move |ctx| ctx.tx.exists(REFUSED, &rtk_codec::to_vec(&message)?))
+            .await
+    }
+
     /// Preserve the typed outcome for the person inspecting this delivery.
     pub async fn record_secret_refusal(&self, message: MessageRef, outcome: Outcome) -> Result<()> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
             if let Some(row) = crate::secret_standing::delivery_in(ctx, message)?
                 && row.recipients.contains(&ctx.inner.device)
             {
                 ctx.tx.put(NOTICE, row.gift.handle.as_bytes(), &outcome)?;
+                if row.onward
+                    && message.space == row.gift.space
+                    && let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)?
+                    && held.header.statement.sender_device != row.gift.device
+                {
+                    queue(ctx, message.space, held.sender, Control::Refused(message))?;
+                }
             }
             Ok(())
         })
@@ -421,13 +465,33 @@ impl Endpoint {
     ) -> Result<crate::SecretRecipient> {
         let id = request.id;
         let via = self.run(move |ctx| ctx.tx.exists(VIA, &id)).await?;
-        self.resolve_recipient(
-            (!via).then_some(request.gift.space),
-            request.recipient,
-            Some(request.device),
-            source,
-        )
-        .await
+        let recipient = self
+            .resolve_recipient(
+                (!via).then_some(request.gift.space),
+                request.recipient,
+                Some(request.device),
+                source,
+            )
+            .await?;
+        #[cfg(feature = "test-support")]
+        let recipient = {
+            // One stale observation per repair round. Keep the actual
+            // identity and keys so all other delivery checks still run.
+            let mut recipient = recipient;
+            for fault in ["repair.posture", "repair.class", "repair.no_custodian"] {
+                if rtk_env::failpoint!(fault).is_err() {
+                    rtk_env::failpoints::remove(fault);
+                    match fault {
+                        "repair.posture" => recipient.enforcement = rtk_types::EnforcementClass::X0,
+                        "repair.class" => recipient.class = rtk_types::CustodianClass::Sc3,
+                        _ => return Err(Outcome::UnsupportedForRecipient.into()),
+                    }
+                    break;
+                }
+            }
+            recipient
+        };
+        Ok(recipient)
     }
     /// Read the original signed policy to repeat the custody floor check.
     pub async fn outgoing_secret(&self, request: &SecretDeliveryRequest) -> Result<SecretPayload> {
@@ -449,6 +513,21 @@ impl Endpoint {
     }
     pub async fn secret_delivery_requests(&self) -> Result<Vec<SecretDeliveryRequest>> {
         self.run(|ctx| {
+            for (id, (message, gift, _, _)) in ctx.tx.scan::<Sent>(SENT, &[])? {
+                // Keep the route until a pending request has been answered.
+                if gift.expires <= ctx.now
+                    || (!ctx.tx.exists(REQUESTS, &id)?
+                        && matches!(
+                            crate::secret_standing::standing(ctx, &gift)?,
+                            crate::SecretStanding::Ended(_)
+                        ))
+                {
+                    ctx.tx.delete(REFUSED, &rtk_codec::to_vec(&message)?)?;
+                    ctx.tx.delete(VIA, &id)?;
+                    ctx.tx.delete(SENT, &id)?;
+                    ctx.tx.delete(REQUESTS, &id)?;
+                }
+            }
             Ok(ctx
                 .tx
                 .scan::<SecretDeliveryRequest>(REQUESTS, &[])?

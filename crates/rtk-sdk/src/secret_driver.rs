@@ -378,8 +378,9 @@ pub async fn queue_copy(
     space: rtk_types::SpaceId,
     copy: &rtk_custodian::protocol::RelayCopy,
 ) -> Result<Option<crate::OutboxId>> {
+    let (request, intent) = (copy.request, copy.intent);
     if let Some(id) = sdk
-        .message_submission(space, copy.request, copy.intent)
+        .inspect(move |ctx| crate::outbox::submission(ctx, space, request, intent, true))
         .await?
     {
         return Ok(Some(id));
@@ -398,9 +399,7 @@ pub async fn queue_copy(
         rtk_proto::Payload::Secret(payload.clone()),
     );
     compose.burn = Some(sdk.secret_burn(space, payload.handle.expiry()).await?);
-    sdk.send_idempotent(compose, copy.request, copy.intent)
-        .await
-        .map(Some)
+    sdk.requeue_relay(compose, request, intent).await.map(Some)
 }
 
 /// Retry signed posts left by a lost use reply. Acknowledge only durable outbox entries.

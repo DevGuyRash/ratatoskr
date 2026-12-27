@@ -9,8 +9,8 @@
 //! answers to that name. So a partitioned slice keeps its identifier and its spent counter, a
 //! lineage keeps its spent bits, and nothing is spent twice or minted again.
 //!
-//! An envelope sealed to the old key that was still under way is never opened: `decrypt-failed`
-//! tells its sender to read this custodian's key again and seal anew.
+//! A late envelope for the retired key stays closed. The receiver requests a replacement
+//! from the sender's saved delivery and acknowledges it after acceptance.
 use crate::custodian::Custodian;
 use crate::envelope::{PolicyBundle, reseal};
 use crate::error::{Error, Result};

@@ -315,6 +315,9 @@ impl Custodian {
         let binding = rtk_proto::tagged_digest("ratatoskr.secret.relay-retry", &call.request)?;
         let result = self
             .transact(|txn, durable| {
+                if durable.state.issuance.retired_relays.contains(&id) {
+                    return Err(unknown());
+                }
                 if let Some(saved) = durable.state.issuance.relays.get(&id) {
                     if saved.binding != binding || saved.intent != call.intent {
                         return Err(Error::policy("relay request changed"));

@@ -359,6 +359,12 @@ pub(super) async fn relay(
                 .map_err(domain)?
                 .ok_or_else(|| denied("relay ended"))?;
             client.wait_accepted(id, ACCEPTANCE).await.map_err(domain)?;
+            let message = sdk.sent_ref(id).await.map_err(domain)?;
+            if sdk.relay_refused(message).await.map_err(domain)? {
+                return Err(denied(
+                    "the recipient refused this relay. Transferred uses remain spent because the recipient may still have a usable copy",
+                ));
+            }
             return crate::api::completed(OperationId::SecretRelay, view(None, &copy.handle)?);
         }
         GateAnswer::RelayCopy(None) => {}
