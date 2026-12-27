@@ -364,17 +364,39 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     assert_eq!(up["status"], "completed", "{up}");
     assert_eq!(prompt.root().await["root"], second["root"]);
     assert_eq!(home(prompt.daemon.state.path()), prompt_home);
-    // Whoever was expelled before stays out under the new root, signed with its key.
-    let view = done(&prompt.daemon, &get).await;
-    let leaving = &view["leaving"];
-    assert_eq!(leaving[0]["principal"], *leaver.principal, "{leaving}");
-    assert_eq!(leaving[0]["reason"], "expelled", "{leaving}");
-    // So does whoever the operator left out by name: they have to leave as well.
-    let get = json!({ "space": with_intruder }).to_string();
-    let view = done(&prompt.daemon, &["space", "get", "--args", &get]).await;
-    let leaving = &view["leaving"];
-    assert_eq!(leaving[0]["principal"], *intruder.principal, "{leaving}");
-    assert_eq!(leaving[0]["reason"], "expelled", "{leaving}");
+    // The daemon may already have committed the departure before space
+    // get runs. Check any pending reason and the final readers in both DMs.
+    for (space, removed) in [
+        (&shared, &leaver.principal),
+        (&with_intruder, &intruder.principal),
+    ] {
+        let get = json!({"space": space}).to_string();
+        let view = done(&prompt.daemon, &["space", "get", "--args", &get]).await;
+        for pending in view["leaving"].as_array().unwrap() {
+            assert_eq!(pending["principal"], *removed, "{view}");
+            assert_eq!(pending["reason"], "expelled", "{view}");
+        }
+        let question = rtk_api::dto::SecurityQuestion::Readers {
+            space: space.parse().unwrap(),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let answer = completed(prompt.daemon.call::<ops::SecurityAnswer>(&question).await);
+            let rtk_labels::TypedAnswer::Confidentiality(view) = answer.answer() else {
+                panic!("expected reader roster");
+            };
+            if view.roster.len() == 1 {
+                assert_eq!(view.roster[0].principal.to_string(), prompt.principal);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{removed} still reads {space}: {:?}",
+                view.roster
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
     let _ = leaver.repin(&rtkd, pin, told).await;
     let up = leaver.up().await;
     assert_ne!(up["status"], "completed", "{up}");
