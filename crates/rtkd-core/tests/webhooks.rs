@@ -2398,7 +2398,17 @@ async fn hidden() {
     r.base.pass_time(&r.clock, DurationMs::from_secs(10)).await;
     r.becomes(id, refused, WebhookUndeliveredState::OutcomeUnknown)
         .await;
-    // Or the next attempt, still in the same request, never leaves, and then there is none.
+    r.close().await;
+}
+
+#[test]
+fn a_later_attempt_that_never_left_does_not_hide_one_that_may_have_arrived() {
+    world::on_large_stack(unsent_retry);
+}
+async fn unsent_retry() {
+    let _serial = SERIAL.lock().await;
+    let (r, id) = repeatable().await;
+    // The next attempt, still in the same request, never leaves, and then there is none.
     let unsent = r.unanswered(id, "the seventh secret plan").await;
     r.road.is(CLOSED);
     r.base.pass_time(&r.clock, DurationMs::from_secs(10)).await;
@@ -2424,7 +2434,7 @@ async fn hidden() {
     let row = r
         .becomes(id, unsent, WebhookUndeliveredState::OutcomeUnknown)
         .await;
-    // A reconciler's word settles both, as it does any other.
+    // A reconciler's word settles the earlier attempt.
     r.reconciles(&row, rtk_proto::Resolution::ConfirmedDone)
         .await;
     awaited("it to be settled", || async {
