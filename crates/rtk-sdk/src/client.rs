@@ -1984,11 +1984,21 @@ async fn run_session<T: FrameTransport>(
                             .exists(crate::native_broker::PUBLISHED_SPACE, space.as_bytes())?)
                 })
                 .await?;
-        let fresh = endpoint
-            .run(move |ctx| crate::succession::is_fresh_group(ctx.tx, space))
+        let pending = crate::succession::pending(endpoint, space).await?;
+        let adopting = pending.is_some();
+        let compare_group = endpoint
+            .run(move |ctx| {
+                Ok(crate::succession::is_fresh_group(ctx.tx, space)?
+                    || (adopting
+                        && ctx
+                            .tx
+                            .any_with_prefix(crate::store::kind::AHEAD, space.as_bytes())?))
+            })
             .await?;
         if !unpublished
-            && (pair || fresh || endpoint.startup_state() == crate::StartupState::Synchronizing)
+            && (pair
+                || compare_group
+                || endpoint.startup_state() == crate::StartupState::Synchronizing)
         {
             let (nonce, query) = endpoint
                 .run(move |ctx| {
@@ -2017,7 +2027,7 @@ async fn run_session<T: FrameTransport>(
             )
             .await?;
         }
-        if let Some(proposal) = crate::succession::pending(endpoint, space).await? {
+        if let Some(proposal) = pending {
             if proposal.successor != broker_key {
                 return Err(Outcome::Fenced.into());
             }

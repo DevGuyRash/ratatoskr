@@ -287,6 +287,24 @@ pub(crate) fn retry_notices(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// A generation authenticates at most one policy (§7.7, §12.2). Use
+/// the same check when comparing a carried tail without applying it.
+pub(crate) fn check_policy_notice(
+    space: rtk_types::SpaceId,
+    old: Option<&rtk_broker::SpacePolicy>,
+    policy: &rtk_broker::SpacePolicy,
+) -> Result<()> {
+    policy
+        .validate(space)
+        .map_err(|_| SdkError::from(Outcome::Malformed))?;
+    if old.is_some_and(|old| {
+        policy.generation < old.generation || (policy.generation == old.generation && policy != old)
+    }) {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(())
+}
+
 fn apply_notice_payload(
     ctx: &mut crate::endpoint::Ctx<'_>,
     notice: &rtk_broker::wire::NoticeDeliver,
@@ -314,19 +332,11 @@ fn apply_notice_payload(
         }
         rtk_broker::wire::Notice::Policy(policy)
         | rtk_broker::wire::Notice::Floor { policy, .. } => {
-            policy
-                .validate(annotation.space)
-                .map_err(|_| SdkError::from(Outcome::Malformed))?;
-            // Policy changes require a new generation (§12.2); one generation cannot
-            // authenticate two different policies (§7.7).
-            if let Some(old) = ctx.tx.get::<rtk_broker::SpacePolicy>(
+            let old = ctx.tx.get::<rtk_broker::SpacePolicy>(
                 "native-broker-policy",
                 annotation.space.as_bytes(),
-            )? && (policy.generation < old.generation
-                || (policy.generation == old.generation && **policy != old))
-            {
-                return Err(Outcome::PolicyInputStale.into());
-            }
+            )?;
+            check_policy_notice(annotation.space, old.as_ref(), policy)?;
             ctx.tx
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
             let sealed = crate::space::load(ctx.tx, annotation.space)?

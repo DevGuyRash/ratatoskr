@@ -659,8 +659,11 @@ async fn group_journey(env: Env) {
         .to_string();
     drop(c.process.take());
     drop(d.process.take());
-    // No MLS traffic follows. Only the old broker's final two notices
-    // are missing. Repeating Disable waits for B to apply that generation.
+    // The returning member must hold both the encrypted tail and the
+    // original notices. Import cannot resume its ratchet on its own.
+    succession::send_once(&a, space, "while offline").await;
+    receives(&b, "while offline").await;
+    // Repeating Disable waits for B to apply that generation.
     use rtk_delivery::FloorAction::{Disable, Enable};
     for (member, action) in [(&a, Enable), (&a, Disable), (&b, Disable)] {
         completed(
@@ -809,13 +812,26 @@ async fn group_journey(env: Env) {
     // Acknowledgments may follow the message too. The broker's signed
     // tip and the last message this member read bound the missing range.
     let missing = offer["through"].as_u64().unwrap() - after.parse::<u64>().unwrap();
-    assert!(missing >= 2);
+    assert!(missing >= 3);
     for _ in 0..2 {
         let imported = done(&d, &import).await;
         assert_eq!(imported["rejected"], 0, "{imported}");
-        assert_eq!(imported["accepted"], missing, "{imported}");
+        let waiting: u64 = imported["waiting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["count"].as_u64().unwrap())
+            .sum();
+        assert!(waiting > 0, "{imported}");
+        assert_eq!(
+            imported["accepted"].as_u64().unwrap() + waiting,
+            missing,
+            "{imported}"
+        );
     }
     d.restart().await;
+    let (_, short) = d.cli(&follow[..follow.len() - 2], None).await;
+    assert_eq!(short["reply"]["outcome"], "policy-denied", "{short}");
     let checked = done(&d, &["space", "successors", space]).await;
     assert!(
         checked["guidance"].as_str().unwrap().contains("2 of the 3"),
@@ -828,6 +844,7 @@ async fn group_journey(env: Env) {
         d.cli(&["space", "successors", space], None).await.1["reply"]["result"]["current"] == id
     })
     .await;
+    receives(&d, "while offline").await;
     succession::send_after_growth(&d, &kd, ordinary.device, space, "moved together").await;
     receives(&a, "moved together").await;
     receives(&b, "moved together").await;

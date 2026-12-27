@@ -1153,6 +1153,50 @@ impl Sequenced {
     }
 }
 
+/// Only original, authenticated items already buffered on import can
+/// complete a follower's comparison. Membership changes require the
+/// ordinary startup and rejoin path, not a carried same-epoch tail.
+pub(crate) fn carried_at(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    policy: &mut rtk_broker::SpacePolicy,
+) -> Result<Option<SignedAnnotation>> {
+    use rtk_broker::wire::Notice;
+    let item = ctx.tx.get::<Sequenced>(kind::AHEAD, &seq_key(space, seq))?;
+    Ok(match item {
+        Some(Sequenced::Delivery {
+            deliver,
+            bundled: true,
+            freshness: None,
+            ..
+        }) if deliver.header.statement.op_class != OpClass::Membership => Some(deliver.annotation),
+        Some(Sequenced::BrokerNotice(notice)) => {
+            crate::native_broker::verify_notice(ctx, &notice)?;
+            // Votes bind the final policy, including floor generations.
+            // Never learn a new electorate or admission lock this way.
+            if let Notice::Policy(next) | Notice::Floor { policy: next, .. } = notice.notice {
+                crate::native_broker::check_policy_notice(space, Some(policy), &next)?;
+                if next.succession != policy.succession || next.lock != policy.lock {
+                    return Err(Outcome::Fenced.into());
+                }
+                *policy = *next;
+            }
+            Some(notice.annotation)
+        }
+        _ => None,
+    })
+}
+
+/// Retry only the space whose quorum and live comparison were checked.
+/// The caller rechecks the applied history before this transaction commits.
+pub(crate) fn apply_carried(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    ctx.recovery_start = Some(space);
+    let result = drain_space(ctx, space, &mut Vec::new());
+    ctx.recovery_start = None;
+    result.map(drop)
+}
+
 /// What taking one sequenced item did.
 pub(crate) enum Taken {
     /// Applied, followed by any held items it unblocked; the item's own report comes first

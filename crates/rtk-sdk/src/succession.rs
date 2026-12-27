@@ -128,20 +128,41 @@ fn membership(
     {
         return Err(Outcome::NotAdmitted.into());
     }
+    let statement = statement_for(proposal, &policy, &devices, decided_at.unwrap_or(ctx.now))?;
+    Ok((policy, devices, statement))
+}
+
+fn statement_for(
+    proposal: &Proposal,
+    policy: &rtk_broker::SpacePolicy,
+    devices: &Devices,
+    at: rtk_types::Timestamp,
+) -> Result<SuccessionStatement> {
     policy
         .succession
         .as_ref()
         .ok_or(Outcome::PolicyDenied)?
-        .check_administrators(&policy, &devices, decided_at.unwrap_or(ctx.now))
+        .check_administrators(policy, devices, at)
         .map_err(refused)?;
-    let statement = proposal.statement(&policy, &devices).map_err(refused)?;
-    Ok((policy, devices, statement))
+    proposal.statement(policy, devices).map_err(refused)
 }
 
 fn check(
     ctx: &mut Ctx<'_>,
     proposal: &Proposal,
     decided_at: Option<rtk_types::Timestamp>,
+) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
+    check_history(ctx, proposal, decided_at, false)
+}
+
+/// A non-voting follower can schedule a live comparison when the whole
+/// signed remainder is in the import buffer. Nobody votes on buffered
+/// messages, and installation still requires the applied tip.
+fn check_history(
+    ctx: &mut Ctx<'_>,
+    proposal: &Proposal,
+    decided_at: Option<rtk_types::Timestamp>,
+    allow_carried: bool,
 ) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
     let space = proposal.space;
     crate::contradiction::require_consistent_broker(ctx, space)?;
@@ -150,7 +171,7 @@ fn check(
     if !record.is_operational() {
         return Err(Outcome::Fenced.into());
     }
-    let (policy, devices, statement) = membership(ctx, proposal, &record, decided_at)?;
+    let (mut policy, devices, mut statement) = membership(ctx, proposal, &record, decided_at)?;
     fresh::require_uncommitted(ctx.tx, space, statement.generation)?;
     // Check the entire overlap first. A difference early in it must not
     // be hidden by a matching last item or by unequal advertised lengths.
@@ -163,7 +184,42 @@ fn check(
             return Err(HistoryGap::Different { position: n }.into());
         }
     }
-    require_complete(ctx.tx, &record, statement.anchor.seq)?;
+    let tip = statement.anchor.seq;
+    if allow_carried
+        && record.cursor < tip
+        && policy
+            .succession
+            .as_ref()
+            .is_some_and(|s| s.group.is_some())
+    {
+        for n in record.cursor.0 + 1..=tip.0 {
+            let annotation = receive::carried_at(ctx, space, Seq(n), &mut policy)?.ok_or(
+                HistoryGap::Behind {
+                    first: n,
+                    last: tip.0,
+                },
+            )?;
+            let seen = sequencer::verify_item(ctx, &annotation)?;
+            if seen.seq != Seq(n) || !proposal.contains(seen).map_err(refused)? {
+                return Err(HistoryGap::Different { position: n }.into());
+            }
+        }
+        if !ctx
+            .tx
+            .scan_after::<receive::Sequenced>(
+                kind::AHEAD,
+                space.as_bytes(),
+                Some(&crate::store::seq_key(space, tip)),
+                1,
+            )?
+            .is_empty()
+        {
+            return Err(HistoryGap::Buffered.into());
+        }
+        statement = statement_for(proposal, &policy, &devices, decided_at.unwrap_or(ctx.now))?;
+    } else {
+        require_complete(ctx.tx, &record, tip)?;
+    }
     crate::evidence::check_appointment(ctx.tx, space, proposal.evidence)?;
     if crate::facts::sequencer_generation(ctx.tx, space)?
         .is_some_and(|g| g > proposal.authority.generation)
@@ -239,7 +295,8 @@ impl Endpoint {
             let proposal = &inspected.proposal;
             // This only schedules the challenge. Adoption verifies the
             // installation instant separately, even for a late follower.
-            let (policy, devices, statement) = check(ctx, proposal, Some(inspected.checked_at))?;
+            let (policy, devices, statement) =
+                check_history(ctx, proposal, Some(inspected.checked_at), true)?;
             if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. }) {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -447,7 +504,7 @@ impl Endpoint {
                 return Ok(());
             }
             let proof = installed.verify(&proposal.successor)?;
-            let (policy, devices, statement) = check(ctx, &proposal, Some(proof.1))?;
+            let (policy, devices, statement) = check_history(ctx, &proposal, Some(proof.1), true)?;
             proposal
                 .verify(&policy, &devices, &decision)
                 .map_err(refused)?;
@@ -471,6 +528,18 @@ impl Endpoint {
                 && !compared(ctx, space, proposal.successor)
             {
                 return Err(Outcome::PolicyInputStale.into());
+            }
+            if space::load(ctx.tx, space)?.cursor < statement.anchor.seq {
+                if !compared(ctx, space, proposal.successor)
+                    || crate::rejoin::restore_unresolved(ctx.tx, space)?
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                receive::apply_carried(ctx, space)?;
+                let (applied, roster, checked) = check(ctx, &proposal, Some(proof.1))?;
+                if checked != statement || roster != devices || applied != policy {
+                    return Err(Outcome::Fenced.into());
+                }
             }
             let previous = sequencer::key(ctx, space)?;
             moves.push(Move {
