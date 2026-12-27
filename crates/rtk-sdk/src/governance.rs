@@ -137,6 +137,9 @@ pub struct GrantIssuance {
     /// The issuer's own restrictions when it issued the grant. They stay on the grant when the
     /// issuer's are loosened later: a loosening never changes a signed delegation (§12.2).
     pub constraints: BTreeSet<Constraint>,
+    /// Only the wake rights of this signed grant are subject to these limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_bounds: Option<rtk_wake::WakeBounds>,
 }
 
 /// What members that left held by name in the space (§12.2). A role or an authority snapshot is a
@@ -432,7 +435,7 @@ impl Endpoint {
                     authority_generation,
                 )?);
             }
-            let constraints = grant_constraints(&record, issuer, &rights, ctx.now);
+            let constraints = crate::authority::constraints_on(&record, issuer, ctx.now);
             let roster = space::roster(ctx, space)?;
             let (token, root) = crate::capability::mint(
                 ctx,
@@ -450,6 +453,7 @@ impl Endpoint {
                 space,
                 issuer,
                 device: ctx.inner.device,
+                wake_bounds: grant_bounds(&record, issuer, &rights, ctx.now),
                 grants,
                 revocation: token.revocation_ids(root)?,
                 capability: capability.clone(),
@@ -1254,7 +1258,15 @@ fn check_grant_issuance(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let own = grant_constraints(record, issuance.issuer, &rights, ctx.now);
+    let own = crate::authority::constraints_on(record, issuance.issuer, ctx.now);
+    if let Some(required) = grant_bounds(record, issuance.issuer, &rights, ctx.now)
+        && !issuance
+            .wake_bounds
+            .as_ref()
+            .is_some_and(|held| held.tightens(&required))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if !policy.stands_behind(issuance, ctx.now) || !own.is_subset(&issuance.constraints) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -1265,23 +1277,20 @@ fn check_grant_issuance(
 
 /// A ceiling attached to a wake right must survive loosening (§12.2). Keep it
 /// on the signed grant without turning it into a restriction on unrelated sends.
-fn grant_constraints(
+fn grant_bounds(
     record: &SpaceRecord,
     issuer: PrincipalId,
     rights: &BTreeSet<Right>,
     now: Timestamp,
-) -> BTreeSet<Constraint> {
-    let mut constraints = crate::authority::constraints_on(record, issuer, now);
-    if ["wake:normal", "wake:urgent", "wake:interrupt", "interrupt"]
+) -> Option<rtk_wake::WakeBounds> {
+    if !["wake:normal", "wake:urgent", "wake:interrupt", "interrupt"]
         .iter()
         .any(|name| covers(rights, name))
     {
-        let limits = crate::authority::role_limits(&record.policy, issuer, now);
-        constraints.extend(limits.ceiling.map(Constraint::WakeCeiling));
-        constraints.extend(limits.targets.map(Constraint::WakeTargets));
-        constraints.extend(limits.maximum.map(Constraint::WakeBudget));
+        return None;
     }
-    constraints
+    let limits = crate::authority::role_limits(&record.policy, issuer, now);
+    (limits != Default::default()).then_some(limits)
 }
 
 /// What a grant record must be wherever it is read: one grantee, one right per grant, one target

@@ -843,3 +843,46 @@ fn role_limits_at_dispatch_are_local_to_a_space_and_cannot_raise_operator_limits
     assert!(dispatch(2, Some(1)));
     assert!(!dispatch(2, Some(10)));
 }
+
+#[test]
+fn independent_interrupt_does_not_raise_a_budget_limited_urgent_join() {
+    let mut budgets = WakeBudgetLedger::new(budget(5), budget(5));
+    let mut coalescer = WakeCoalescer::new(DurationMs::from_secs(2));
+    let urgent = WakeRequest::new(WakeLevel::Urgent, [principal(2)]).unwrap();
+    let mut role = rights(WakeLevel::Interrupt);
+    let mut first = grant_input(&urgent, &role, &mut budgets, &mut coalescer);
+    first.sender = principal(3);
+    assert_eq!(grant_wake(first).unwrap().granted, WakeLevel::Urgent);
+    role.borrowed.insert(
+        WakeLevel::Urgent,
+        vec![WakeBounds {
+            maximum: Some(0),
+            ..Default::default()
+        }],
+    );
+    let joined = grant_wake(grant_input(&urgent, &role, &mut budgets, &mut coalescer)).unwrap();
+    assert_eq!(joined.coalesced_level, Some(WakeLevel::Normal));
+    let space = rtk_types::SpaceId::from_bytes([4; 16]);
+    assert_eq!(
+        budgets.dispatch_ceiling(
+            time(1),
+            space,
+            principal(1),
+            principal(2),
+            &role,
+            WakeLevel::Urgent
+        ),
+        WakeLevel::Normal
+    );
+    assert_eq!(
+        budgets.dispatch_ceiling(
+            time(1),
+            space,
+            principal(1),
+            principal(2),
+            &role,
+            WakeLevel::Interrupt
+        ),
+        WakeLevel::Interrupt
+    );
+}

@@ -1091,11 +1091,14 @@ fn gate(
     let runtime = &mut *wake;
     let local_ceiling = local_ceiling
         .min(runtime.ceiling)
-        .min(
-            runtime
-                .budgets
-                .dispatch_ceiling(ctx.now, message.space, entry.sender, me, &rights),
-        );
+        .min(runtime.budgets.dispatch_ceiling(
+            ctx.now,
+            message.space,
+            entry.sender,
+            me,
+            &rights,
+            header.wake_requested,
+        ));
     let asked = if request.wake_targets().contains(&me) {
         request.wake_requested()
     } else {

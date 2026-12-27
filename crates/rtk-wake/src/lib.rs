@@ -372,7 +372,7 @@ pub struct WakeGrant {
     /// Whether this message joined an existing coalesced wake window. Its own grant is `none`,
     /// so it cannot launch a second run; its inbox entry joins the covering wake's briefing.
     pub coalesced: bool,
-    /// The wake already covering a coalesced message, when there is one.
+    /// The covering wake reduced to the level allowed for this join.
     pub coalesced_level: Option<WakeLevel>,
 }
 
@@ -560,9 +560,10 @@ impl WakeBudgetLedger {
         sender: PrincipalId,
         target: PrincipalId,
         rights: &WakeRights,
+        requested: WakeLevel,
     ) -> WakeLevel {
         let used = self.used(now, BudgetKey::LocalSender(space, sender));
-        rights.under_budget(WakeLevel::Interrupt, target, Some(used))
+        rights.under_budget(requested, target, Some(used))
     }
 
     /// One endpoint shares its operator budgets across spaces. A role in one
@@ -812,7 +813,7 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
             granted: WakeLevel::None,
             reason: reason.or(Some(WakeReason::RateLimit)),
             coalesced: true,
-            coalesced_level: Some(covering_level),
+            coalesced_level: Some(covering_level.min(granted)),
         });
     }
     if !budgets.try_consume_limited(now, sender, recipient, group, role, rights.sender_limit) {

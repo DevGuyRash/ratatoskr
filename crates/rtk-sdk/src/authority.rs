@@ -416,7 +416,9 @@ pub(crate) fn wake_limits(
                 continue;
             }
             let mut source = role_limits(policy, issuance.issuer, now);
-            source.intersect(&bounds(issuance.constraints.iter()));
+            if let Some(issued) = &issuance.wake_bounds {
+                source.intersect(issued);
+            }
             if let Some(kept) = issuance
                 .revocation
                 .first()

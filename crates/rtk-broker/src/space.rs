@@ -3831,15 +3831,8 @@ where
                     now,
                 ));
             }
-            if let Some(covering) = grant.coalesced_level {
-                // The covering grant may be higher than this sender or recipient allows.
-                joins.insert(
-                    *target,
-                    covering
-                        .min(rights.authorized_level(grant.requested, *target))
-                        .min(consent_ceiling)
-                        .min(quiet),
-                );
+            if let Some(level) = grant.coalesced_level {
+                joins.insert(*target, level);
             }
             if grant.granted != WakeLevel::None {
                 grants.insert(*target, grant.granted);

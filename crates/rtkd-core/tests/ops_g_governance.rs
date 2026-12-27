@@ -3384,6 +3384,10 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
     let bob = f.members[1].principal();
     let set = async |version, constraints: Vec<rtk_policy::Constraint>| {
         let write = RoleWriteRequest {
+            rights: vec![
+                rtk_policy::Right::new("wake:urgent").unwrap(),
+                rtk_policy::Right::new("call:join").unwrap(),
+            ],
             holders: vec![alice],
             constraints,
             ..role(f.space, version, "wake:urgent")
@@ -3401,12 +3405,16 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
             )).await;
         }
     };
-    let issue = async || {
+    let issue = async |mixed| {
+        let mut rights = vec![rtk_policy::Right::new("wake:urgent").unwrap()];
+        if mixed {
+            rights.push(rtk_policy::Right::new("call:join").unwrap());
+        }
         let grant = api::completed(
             a.call::<ops::GrantIssue>(&GrantRequest {
                 space: f.space,
                 principal: bob,
-                rights: vec![rtk_policy::Right::new("wake:urgent").unwrap()],
+                rights,
                 expiry: f.members[0]
                     .endpoint()
                     .now()
@@ -3463,23 +3471,34 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
     };
     use rtk_policy::Constraint::{WakeBudget, WakeCeiling, WakeTargets};
     set(0, vec![WakeCeiling(WakeLevel::Normal)]).await;
-    issue().await;
+    issue(false).await;
     check(1, 1, WakeLevel::Normal).await;
     check(2, 0, WakeLevel::Normal).await;
     set(1, vec![]).await;
     check(3, 0, WakeLevel::Normal).await;
-    issue().await;
+    issue(false).await;
     check(4, 0, WakeLevel::Urgent).await;
     set(2, vec![WakeCeiling(WakeLevel::Normal)]).await;
     check(5, 0, WakeLevel::Normal).await;
     set(3, vec![]).await;
     check(6, 0, WakeLevel::Normal).await;
-    issue().await;
+    issue(false).await;
     check(7, 0, WakeLevel::Urgent).await;
     set(4, vec![WakeTargets([carol].into())]).await;
     check(8, 0, WakeLevel::Normal).await;
     check(9, 2, WakeLevel::Urgent).await;
     set(5, vec![WakeBudget(0)]).await;
+    issue(true).await;
+    let authority = api::completed(
+        b.call::<ops::AuthorityGet>(&AuthorityRequest {
+            space: f.space,
+            principal: bob,
+            operation: Some("call:join".into()),
+            thread: None,
+        })
+        .await,
+    );
+    assert!(authority.decision.unwrap().allowed);
     check(10, 2, WakeLevel::Normal).await;
     set(6, vec![]).await;
     check(11, 2, WakeLevel::Normal).await;
