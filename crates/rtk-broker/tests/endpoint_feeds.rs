@@ -20,6 +20,7 @@ on_both! {
 }
 
 async fn same_number(env: Env) {
+    let _others = PAUSES.read().await;
     let broker = env.start(Start::default()).await;
     let owner = env.org.identity();
     let mut other = env.org.identity();
