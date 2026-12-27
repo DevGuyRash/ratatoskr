@@ -16,7 +16,7 @@ pub struct RestartPolicy {
     pub max_backoff: Duration,
     /// Maximum initialization time before readiness, in (0, 24h].
     pub start_timeout: Duration,
-    /// Maximum admitted application exchange time, in (0, 24h]. A timeout discards the stream.
+    /// Maximum admitted application exchange time, in (0, 24h]. Late replies are drained before reuse.
     pub call_timeout: Duration,
 }
 impl Default for RestartPolicy {
@@ -26,7 +26,9 @@ impl Default for RestartPolicy {
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(5),
             start_timeout: Duration::from_secs(3),
-            call_timeout: Duration::from_secs(10),
+            // Leave room for admission, the network attempt and durable settlement.
+            call_timeout: Duration::from_millis(rtk_net::Limits::default().absolute.as_millis())
+                * 3,
         }
     }
 }
@@ -318,12 +320,20 @@ mod local {
             _=monitor.recv()=>{tokens.revoke(token.id());cancellation.cancel();return work.await;}
         }
         monitor.send(READY).await?;
-        tokio::select! {result=&mut work=>result,_=monitor.recv()=>{tokens.revoke(token.id());cancellation.cancel();work.await}}
+        let heartbeat = async {
+            while let Ok(frame) = monitor.recv().await {
+                if frame != READY || monitor.send(READY).await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {result=&mut work=>result,_=heartbeat=>{tokens.revoke(token.id());cancellation.cancel();work.await}}
     }
 
+    type Reply = oneshot::Sender<Result<Zeroizing<Vec<u8>>>>;
     struct Call {
         payload: Zeroizing<Vec<u8>>,
-        reply: oneshot::Sender<Result<Zeroizing<Vec<u8>>>>,
+        reply: Reply,
     }
     #[derive(Clone)]
     pub struct RoleHandle {
@@ -453,11 +463,7 @@ mod local {
             }
             received.await.map_err(|_| {
                 Error::refused(
-                    if destination.is_some() {
-                        Outcome::OutcomeUnknown { reason: None }
-                    } else {
-                        Outcome::TargetUnavailable
-                    },
+                    Outcome::OutcomeUnknown { reason: None },
                     "role disconnected",
                 )
             })?
@@ -811,8 +817,55 @@ mod local {
             _ => "a process of the daemon does not start or keeps ending",
         }
     }
-    // One exchange per authenticated stream. A lost frame discards the incarnation,
-    // including any partially read replies. Nothing is resubmitted to its successor.
+    // Check the process independently of any particular worker. A slow
+    // destination must never be evidence of an unresponsive child.
+    async fn watchdog(monitor: &mut AuthenticatedStream, deadline: Duration) -> Result<()> {
+        loop {
+            tokio::time::sleep(deadline).await;
+            tokio::time::timeout(deadline, async {
+                monitor.send(READY).await?;
+                if monitor.recv().await? != READY {
+                    return Err(Error::denied("role heartbeat"));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| Error::refused(Outcome::TimedOut, "role stopped answering"))??;
+        }
+    }
+
+    // A caller deadline does not cancel a write or start a second read in
+    // the middle of a frame. Keep ownership of this stream and destination
+    // until the late reply is drained. Never retry an admitted operation.
+    async fn exchange(
+        stream: &mut AuthenticatedStream,
+        payload: &[u8],
+        reply: &mut Option<Reply>,
+        deadline: Duration,
+    ) -> Result<()> {
+        let io = async {
+            stream.send(payload).await?;
+            stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await
+        };
+        tokio::pin!(io);
+        let lost = || Error::refused(Outcome::OutcomeUnknown { reason: None }, "role reply lost");
+        match tokio::time::timeout(deadline, &mut io).await {
+            Ok(Ok(frame)) => {
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(Ok(frame));
+                }
+                Ok(())
+            }
+            Ok(Err(_)) => Err(lost()),
+            Err(_) => {
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(Err(lost()));
+                }
+                io.await.map(drop).map_err(|_| lost())
+            }
+        }
+    }
+
     async fn platform_calls(
         mut idle: Vec<AuthenticatedStream>,
         rx: &mut mpsc::Receiver<([u8; 32], Call)>,
@@ -836,28 +889,16 @@ mod local {
                 let Some(mut stream) = idle.pop() else { break };
                 busy.insert(key);
                 running.push(async move {
-                    let exchange = async {
-                        stream.send(&call.payload).await?;
-                        stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await
-                    };
-                    let result = match tokio::time::timeout(deadline, exchange).await {
-                        Ok(Ok(frame)) => Ok(frame),
-                        Ok(Err(_)) => Err(Error::refused(
-                            Outcome::OutcomeUnknown { reason: None },
-                            "platform reply lost",
-                        )),
-                        Err(_) => Err(Error::refused(Outcome::TimedOut, "platform call deadline")),
-                    };
-                    (key, stream, call.reply, result)
+                    let result =
+                        exchange(&mut stream, &call.payload, &mut Some(call.reply), deadline).await;
+                    (key, stream, result)
                 });
             }
             tokio::select! {
-                Some((key,stream,reply,result)) = running.next(), if !running.is_empty() => {
+                Some((key, stream, result)) = running.next(), if !running.is_empty() => {
+                    if let Err(error) = result { return error; }
                     busy.remove(&key);
                     idle.push(stream);
-                    let failed = result.as_ref().err().map(rtk_types::HasOutcome::outcome);
-                    let _ = reply.send(result);
-                    if let Some(outcome) = failed { return Error::refused(outcome,"platform stream lost"); }
                 }
                 Some(item) = rx.recv(), if waiting.len() < 8 => waiting.push_back(item),
                 else => return std::future::pending().await,
@@ -924,7 +965,7 @@ mod local {
                 });
                 // Monitor stays pinned across application requests. Framing futures canceled by
                 // a child exit, timeout or shutdown are discarded together with their stream.
-                let monitor = session.monitor.recv();
+                let monitor = watchdog(&mut session.monitor, restart.call_timeout);
                 tokio::pin!(monitor);
                 if let Some(authority) = &authority {
                     // The enrollment broker initiates requests on its authenticated
@@ -948,25 +989,40 @@ mod local {
                         restart.call_timeout,
                     );
                     tokio::pin!(platforms);
-                    loop {
-                        tokio::select! {biased;
-                            _=cancel.cancelled()=>break,
-                            changed = enabled.changed() => { if changed.is_err() || !*enabled.borrow() { break; } },
-                            _=session.child.0.wait()=>break,
-                            _=&mut monitor=>break,
-                            error = &mut platforms => { last_outcome = rtk_types::HasOutcome::outcome(&error); break; },
-                            call=calls.recv()=>{
-                                let Some(call)=call else {break};
-                                let request=async {
-                                    let exchange=async {session.application.send(&call.payload).await?;session.application.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await};
-                                    exchange.await.map_err(|_|Error::refused(Outcome::OutcomeUnknown {reason:None},"role request lost its reply"))
-                                };
-                                let result=tokio::select! {biased;_=&mut platforms=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"platform stream lost during request")),_=cancel.cancelled()=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role stopped during request")),_= &mut monitor=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role monitor lost during request")),r=tokio::time::timeout(restart.call_timeout,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};
-                                if let Err(error) = &result { last_outcome = rtk_types::HasOutcome::outcome(error); }
-                                let failed=result.is_err();if failed {publish.send_replace(RoleState::Backoff {attempt,at:clock.now()});}
-                                let _=call.reply.send(result);if failed {break}
-                            }
+                    let mut active = None;
+                    let application = async {
+                        while let Some(call) = calls.recv().await {
+                            active = Some(call.reply);
+                            exchange(
+                                &mut session.application,
+                                &call.payload,
+                                &mut active,
+                                restart.call_timeout,
+                            )
+                            .await?;
                         }
+                        Ok(())
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Ok(()),
+                        _ = enabled.wait_for(|on| !*on) => Ok(()),
+                        result = &mut monitor => result,
+                        _ = session.child.0.wait() => Ok(()),
+                        error = &mut platforms => Err(error),
+                        result = application => result,
+                    };
+                    if let Err(error) = result {
+                        last_outcome = rtk_types::HasOutcome::outcome(&error);
+                    }
+                    if active.is_some() {
+                        if last_outcome != Outcome::TimedOut {
+                            last_outcome = Outcome::OutcomeUnknown { reason: None };
+                        }
+                        publish.send_replace(RoleState::Backoff {
+                            attempt,
+                            at: clock.now(),
+                        });
                     }
                 }
                 if Duration::from_millis(clock.now().saturating_since(running_at).as_millis())

@@ -1316,6 +1316,12 @@ impl CustodianPeer {
             }
             return remote.call(request).await;
         }
+        // Uses never occupy the control stream needed by cancellation,
+        // burn or revoke. Platform posts already use their destination key.
+        if let (Self::Local(role), GateCall::Use(call)) = (self, &request) {
+            let key = rtk_crypto::sha256(call.passport.statement.handle.as_bytes());
+            return decode(&role.platform_call(key, encode(&request)?).await?);
+        }
         match decode(
             &self
                 .command(encode(&Command::Gate(Box::new(request)))?)
