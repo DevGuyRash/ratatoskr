@@ -312,6 +312,24 @@ pub(crate) fn root_behind(
     Ok(behind.unwrap_or_else(|| live.root.for_history()))
 }
 
+/// A signed document can predate a later certificate for the same authority key.
+/// Prefer the root which signed the certificate carried with the document.
+pub(crate) fn issuing_root(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    org: OrgId,
+    authority: &IdentityAuthorityKeyCertificate,
+) -> Result<OrgRoot> {
+    let live = live(tx, trust, org)?;
+    if live.root.is_compromised() {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    let made = live
+        .succession()
+        .find(|root| authority.verify(root, authority.issued_at).is_ok());
+    Ok(made.unwrap_or(live.root))
+}
+
 /// Verify the credential of somebody who left, for reading what they signed: at the last moment it
 /// and the certificate of its authority were both valid, under whichever root of the org's
 /// succession made that certificate. It admits nobody.
@@ -325,16 +343,7 @@ pub(crate) fn verify_departed(
     authority: &IdentityAuthorityKeyCertificate,
     now: Timestamp,
 ) -> Result<rtk_proto::PrincipalCredential> {
-    let live = live(tx, trust, credential.statement.org)?;
-    if live.root.is_compromised() {
-        return Err(Outcome::PolicyInputStale.into());
-    }
-    // The certificate as it came, before one the key was given again later: that may begin only
-    // after the credential ran out.
-    let made = live
-        .succession()
-        .find(|root| authority.verify(root, authority.issued_at).is_ok());
-    let root = made.unwrap_or_else(|| live.root.clone());
+    let root = issuing_root(tx, trust, credential.statement.org, authority)?;
     let authority = root.certified(authority);
     let ends = credential.statement.expiry.as_millis().saturating_sub(1);
     let at = now

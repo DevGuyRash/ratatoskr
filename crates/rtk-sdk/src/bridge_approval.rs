@@ -1521,7 +1521,12 @@ fn verify_posture(
         // A newcomer can receive the announcement before its first journal page.
         // The authority names exactly the keys this device held apart from agents.
         // Bind that statement to the signer and the declaration it accompanied.
-        let root = crate::trust::root(ctx, issued.authority.org)?;
+        let root = crate::trust::issuing_root(
+            ctx.tx,
+            &ctx.inner.trust,
+            issued.authority.org,
+            &issued.authority,
+        )?;
         let named = rtk_identity::NamedDevice::verify(
             issued.named.as_ref().ok_or(Outcome::SeparationRequired)?,
             &issued.authority,
