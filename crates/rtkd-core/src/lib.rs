@@ -41,8 +41,6 @@ mod error;
 pub mod extension;
 #[cfg(any(unix, windows))]
 pub mod first_device;
-#[cfg(any(unix, windows))]
-mod oidc;
 pub mod forms;
 #[cfg(any(unix, windows))]
 pub mod founded_root;
@@ -60,6 +58,8 @@ pub mod link_duties;
 pub mod monitoring;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod notify_worker;
+#[cfg(any(unix, windows))]
+mod oidc;
 #[cfg(any(unix, windows))]
 pub mod operator_files;
 #[cfg(any(unix, windows))]

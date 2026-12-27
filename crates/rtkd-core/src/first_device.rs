@@ -46,15 +46,15 @@ const RECIPIENT: &str = "first-device-recovery";
 /// has to be connected to the organization's server (`rtk connect`) and unused otherwise. Run again
 /// after an interruption, it goes on where it stopped.
 pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
-    first(state,Some(invitation),None).await
+    first(state, Some(invitation), None).await
 }
 
 /// Enroll through the organization's own sign-in, optionally started by a daemon.
-pub async fn org_sign_in(state:&Path, handover:Option<&str>) -> Result<()> {
-    first(state,None,handover).await
+pub async fn org_sign_in(state: &Path, handover: Option<&str>) -> Result<()> {
+    first(state, None, handover).await
 }
 
-async fn first(state:&Path, invitation:Option<&str>, handover:Option<&str>) -> Result<()> {
+async fn first(state: &Path, invitation: Option<&str>, handover: Option<&str>) -> Result<()> {
     let runtime = EndpointRuntime::open(state).await?;
     let endpoint = runtime.endpoint();
     let keys = runtime.identity_keys()?;
@@ -70,19 +70,28 @@ async fn first(state:&Path, invitation:Option<&str>, handover:Option<&str>) -> R
             None => Err(enrolled),
         };
     }
+    if invitation.is_none() && endpoint.identity().await.is_ok() {
+        return match held {
+            Some(recipient) => show_code(&runtime, &recipient, state).await,
+            None => Err(Error::denied(
+                "this device already has an identity. Use a fresh state directory for a first device",
+            )),
+        };
+    }
     let recipient = match held {
         Some(recipient) => recipient,
         None => {
             let recipient = X25519Secret::generate(&mut OsRng);
-            keys.put_agreement_key(RECIPIENT, &recipient).map_err(domain)?;
+            keys.put_agreement_key(RECIPIENT, &recipient)
+                .map_err(domain)?;
             recipient
         }
     };
     let signed_in;
     let invitation = match invitation {
-        Some(text)=>text,
-        None=>{
-            signed_in = crate::oidc::sign_in(&runtime,handover,&recipient).await?;
+        Some(text) => text,
+        None => {
+            signed_in = crate::oidc::sign_in(&runtime, handover, &recipient).await?;
             signed_in.as_str()
         }
     };

@@ -1353,7 +1353,10 @@ pub const ENROLL_TLS: &str = "The secure connection to the enrollment server fai
 
 /// Ask this device's org authority, before it has an identity to open a session with (§4.2, §4.6):
 /// the broker relays the request and its answer, which prove themselves.
-pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &impl serde::Serialize) -> Result<Value> {
+pub(crate) async fn ask_authority(
+    runtime: &EndpointRuntime,
+    step: &impl serde::Serialize,
+) -> Result<Value> {
     let unavailable = || {
         Error::refused(
             Outcome::TargetUnavailable,
@@ -1429,7 +1432,7 @@ pub async fn serve_enrollment(
         };
         for request in requests {
             let answer = match serde_json::from_slice::<crate::oidc::Request>(&request.body) {
-                Ok(step) => sign_ins.answer(&runtime,step).await,
+                Ok(step) => sign_ins.answer(&runtime, step).await,
                 Err(_) => answer_enrollment(&runtime, &context, &request.body).await,
             };
             if let Ok(body) = serde_json::to_vec(&answer) {
