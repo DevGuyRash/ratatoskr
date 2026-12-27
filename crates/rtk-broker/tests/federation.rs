@@ -6105,6 +6105,28 @@ async fn relay_routes(env: Env) {
             "nothing for a pairing that ended: {message:?}"
         );
     }
+
+    // A learns that the root of Dave's org is declared stolen, so it cannot check him for now. That is
+    // no word about his request.
+    let declared = rtk_identity::RootCompromiseStatement {
+        org: f_org.id,
+        root: f_org.root.verifying_key(),
+        compromised_since: rtk_types::Timestamp::UNIX_EPOCH,
+    };
+    let declared = Signed::sign(declared, &f_org.root).unwrap();
+    let statement = rtk_identity::OrgRootStatement::Compromise(declared);
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let taken = alice.call(&OrgRootSubmit { statement }).await;
+    let _: AuthorityAck = open_or_refusal(&taken).unwrap();
+    let later = SessionId::from_bytes(random16());
+    let frame = Frame::wrap(15, &read(space)).unwrap();
+    fake.send(&forwarded(6, route(fake.id, 6), space, later, &dave, frame))
+        .await;
+    assert_eq!(
+        refused(&response_keeping(&mut fake, 6, &mut deliveries).await[0]),
+        Outcome::TargetUnavailable
+    );
+    alice.close().await;
     bob.close().await;
     drop(fake);
     a.stop().await;

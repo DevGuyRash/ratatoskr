@@ -480,6 +480,8 @@ In a space that your own server runs, the partner's people stay members until so
 
 When a partner changes its root, its witnesses or its address, repeat steps 3 to 5 with its new files.
 
+A server that passes requests on between two others checks each sender itself, so it needs the root of the sender's organization too, pinned as in step 3. Without it, it answers `not-admitted`.
+
 Your server believes a partner's word that somebody lost their standing only if the partner's identity authority proves it. If the log says `a peer's revocation is not in force`, your server does not hold the key that signed that person's credential. It names the person, keeps the revocation, takes in whatever follows, and tries again when it starts and when the partner's keys change. Get the partner's present files and repeat steps 3 to 5. Until then, remove the person from your spaces with `rtk space remove` if you must be sure.
 
 **A space holds people of at most two organizations.** Whoever runs a space's server sees who is in it, who writes and when, as in a space of your own organization. `rtk` does not say yet that this is another organization's server.

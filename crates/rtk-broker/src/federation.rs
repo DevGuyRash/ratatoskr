@@ -2771,6 +2771,18 @@ where
     true
 }
 
+/// What a peer's device hears when its request was refused with `error` before anything began. What
+/// is only for now is no word about the request (§10.1).
+fn unless_passing(error: BrokerError) -> BrokerError {
+    match rtk_types::HasOutcome::outcome(&error) {
+        Outcome::PolicyInputStale
+        | Outcome::Failed
+        | Outcome::TimedOut
+        | Outcome::JournalUnavailable => BrokerError::refused(Outcome::TargetUnavailable),
+        _ => error,
+    }
+}
+
 /// Relay a device's request for a space this broker does not sequence to the next broker
 /// toward its sequencer, which must not be on the request's route, with the route extended and
 /// a hop spent; the answer that comes back. The sender must be pinned to speak for the device's
@@ -2806,7 +2818,7 @@ where
     }
     for authority in &origin.authorities {
         if let Err(error) = shared.renew_authority(authority.clone()).await {
-            return refused(error);
+            return refused(unless_passing(error));
         }
     }
     if let Err(error) = crate::session::verify_origin(
@@ -2818,7 +2830,7 @@ where
     )
     .await
     {
-        return refused(error);
+        return refused(unless_passing(error));
     }
     // The next broker, and each forwarding broker beyond it, must get a hop to spend.
     if route.hops_left <= 1 {
@@ -2940,18 +2952,7 @@ where
     let session = match proxied_session(shared, federation, peer, home, over, origin).await {
         Ok(session) => session,
         Err(error) => {
-            // Nothing began. What is only for now is no word about the request (§10.1).
-            let passing = matches!(
-                rtk_types::HasOutcome::outcome(&error),
-                Outcome::PolicyInputStale
-                    | Outcome::Failed
-                    | Outcome::TimedOut
-                    | Outcome::JournalUnavailable
-            );
-            let error = match passing {
-                true => BrokerError::refused(Outcome::TargetUnavailable),
-                false => error,
-            };
+            let error = unless_passing(error);
             let error = match space {
                 Some(space) => to_members(shared, space, origin, error).await,
                 None => error,
