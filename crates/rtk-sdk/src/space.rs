@@ -5398,6 +5398,10 @@ pub(crate) fn commit_refused(ctx: &mut Ctx<'_>, entry: &outbox::OutboxEntry) -> 
     let space = entry.space;
     with_mls(ctx, |p, _| Ok(Group::from_space(space).discard_pending(p)?))?;
     crate::identity_card::take_held(ctx, entry.id)?;
+    if matches!(&entry.kind, outbox::EntryKind::Commit(purpose) if matches!(**purpose, CommitPurpose::Remove { .. }))
+    {
+        permission::removal_refused(ctx.tx, space, entry.id)?;
+    }
     record.pending_commit = None;
     if matches!(&entry.kind, outbox::EntryKind::Commit(purpose) if matches!(&**purpose, CommitPurpose::Update))
     {

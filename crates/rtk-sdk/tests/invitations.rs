@@ -1350,6 +1350,65 @@ async fn whoever_joined_unnoticed_stays_when_a_later_invitation_is_withdrawn() {
     team.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_stops_waiting_for_a_definitively_failed_removal() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7521, 4).await;
+    for who in [BOB, CAROL, DAVE] {
+        team.invite(ALICE, who).await;
+        team.until("join", async || team.is_in(who).await).await;
+        team.settled(ALICE, who).await;
+    }
+    team.pass(ALICE).await.unwrap();
+    team.give(CAROL, &["read", "send", "invite", "remove", "space:admin"])
+        .await;
+    let alice = &team.members[ALICE].endpoint;
+    let carol = &team.members[CAROL].endpoint;
+    sdk::eventually(carol, || async {
+        team.at(CAROL).await == team.at(ALICE).await
+    })
+    .await;
+    let remove = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.invite(ALICE, BOB).await;
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    // An inconclusive attempt keeps both the commit and the wait.
+    let unavailable = Held::failing();
+    let attempt = alice
+        .commit_native_change(&team.clients[ALICE], remove)
+        .await;
+    drop(unavailable);
+    assert_eq!(attempt.unwrap_err().outcome(), Outcome::Failed);
+    assert!(alice.is_undecided(remove).await.unwrap());
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    // A different change wins. No other device is trying to remove Bob.
+    let late = Held::unheard();
+    team.remove(CAROL, DAVE).await;
+    let refused = alice
+        .commit_native_change(&team.clients[ALICE], remove)
+        .await;
+    drop(late);
+    assert!(refused.is_err());
+    sdk::eventually(alice, || async {
+        matches!(
+            alice.outbox_status(remove).await.unwrap(),
+            rtk_sdk::OutboxStatus::Failed(_)
+        ) && team.size(ALICE).await == 3
+    })
+    .await;
+    assert!(team.is_in(BOB).await);
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.close().await;
+}
+
 /// Alice removes Bob, and invites him again before that removal left her device: the invitation is
 /// what she decided last, so the removal does not end it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

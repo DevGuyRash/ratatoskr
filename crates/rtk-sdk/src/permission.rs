@@ -122,6 +122,21 @@ pub(crate) fn order(
     ctx.tx.put(PERMISSION, &key, &held.after(ordered))
 }
 
+/// A definitive refusal ends the wait for this removal alone. The person
+/// stayed in the space, so the invitation may still reach their other devices.
+pub(crate) fn removal_refused(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    commit: OutboxId,
+) -> Result<()> {
+    for (key, held) in tx.scan::<Permission>(PERMISSION, space.as_bytes())? {
+        if held.ordered == Some(commit) {
+            tx.put(PERMISSION, &key, &held.after(None))?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether this device could give the yes now, by what the space is and by what it knows: asked
 /// when it is given, when somebody answers it, and after each change of the space.
 pub(crate) fn stands(
