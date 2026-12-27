@@ -359,6 +359,13 @@ async fn journey(backend: Backend, pb: u8) {
             .await
             .expect("separate reader sees the gap");
         assert!(other.may_reconcile && other.evidence_gap, "{other:?}");
+        // The restored PB4 journal contains A's one original attempt,
+        // independently of what the inbox and the proposal say about it.
+        check_attempts(&recovered, request, Some(stance));
+        assert_eq!(recovered.attempts.len(), 1);
+        let original_attempt = recovered.attempts[0].record.decode().unwrap();
+        assert_eq!(original_attempt.executor, a_id.device);
+        assert_eq!(other.attempt, Some(original_attempt.attempt_id));
         eprintln!("PB4: request confirmation on the separate device");
         let proposal = reconcile(&b, request, true, true).await.unwrap();
         let approved_attempt = Box::pin(settle_gap(
@@ -368,6 +375,7 @@ async fn journey(backend: Backend, pb: u8) {
             controller.as_ref().unwrap(),
         ))
         .await;
+        assert_eq!(approved_attempt, Some(original_attempt.attempt_id));
         until("the other reader sees the decision", || async {
             pending(&a, request).await.is_none()
         })
