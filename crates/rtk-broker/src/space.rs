@@ -702,35 +702,36 @@ struct RequestRecord {
     requester: DeviceId,
 }
 
-/// Evidence replay cannot roll back membership/policy progress already restored from authority.
-pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> BrokerResult<Vec<u8>> {
-    let mut restored: SpaceState = decode(&restored)?;
-    // E1 replay restores no wake checkpoint. Keep the version belonging
-    // to the actual primary, even when the evidence journal is ahead.
-    restored.wake_seq = None;
-    if let Some(current) = current {
-        let current: SpaceState = decode(&current)?;
-        restored.next_seq = restored.next_seq.max(current.next_seq);
-        restored.epoch = restored.epoch.max(current.epoch);
-        restored.roster_version = restored.roster_version.max(current.roster_version);
-        restored.retention_revision = restored.retention_revision.max(current.retention_revision);
-        restored.pending_floor = match restored.policy_generation.cmp(&current.policy_generation) {
-            std::cmp::Ordering::Less => current.pending_floor,
-            std::cmp::Ordering::Equal => restored.pending_floor.max(current.pending_floor),
-            std::cmp::Ordering::Greater => restored.pending_floor,
-        };
-        restored.policy_generation = restored.policy_generation.max(current.policy_generation);
-        restored.noticed_through = restored.noticed_through.max(current.noticed_through);
-
-        restored.last_at = restored.last_at.max(current.last_at);
-        restored.wake_seq = current.wake_seq;
-        let latest = |changes: &AuthorityChanges| changes.last.0;
-        restored.changes = [restored.changes, current.changes]
-            .into_iter()
-            .flatten()
-            .max_by_key(latest);
+/// A replayed close or settlement must match its assigned slot. Preserve
+/// progress from the other journal and the primary's own wake checkpoint.
+pub(crate) fn merge_replay_state(
+    current: SpaceState,
+    mut restored: SpaceState,
+    seq: Seq,
+) -> rtk_store::StoreResult<Vec<u8>> {
+    if seq.0.checked_add(1) != Some(restored.next_seq.0) {
+        return Err(rtk_store::StoreError::EvidenceGap);
     }
-    encode(&restored)
+    restored.next_seq = restored.next_seq.max(current.next_seq);
+    restored.epoch = restored.epoch.max(current.epoch);
+    restored.roster_version = restored.roster_version.max(current.roster_version);
+    restored.retention_revision = restored.retention_revision.max(current.retention_revision);
+    restored.pending_floor = match restored.policy_generation.cmp(&current.policy_generation) {
+        std::cmp::Ordering::Less => current.pending_floor,
+        std::cmp::Ordering::Equal => restored.pending_floor.max(current.pending_floor),
+        std::cmp::Ordering::Greater => restored.pending_floor,
+    };
+    restored.policy_generation = restored.policy_generation.max(current.policy_generation);
+    restored.noticed_through = restored.noticed_through.max(current.noticed_through);
+
+    restored.last_at = restored.last_at.max(current.last_at);
+    restored.wake_seq = current.wake_seq;
+    let latest = |changes: &AuthorityChanges| changes.last.0;
+    restored.changes = [restored.changes, current.changes]
+        .into_iter()
+        .flatten()
+        .max_by_key(latest);
+    crate::journal::store_encode(&restored)
 }
 
 enum Accepting<'a> {

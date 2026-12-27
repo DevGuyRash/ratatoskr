@@ -1708,6 +1708,44 @@ pub(crate) fn store_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreErro
     rtk_codec::to_vec(value).map_err(store_invalid)
 }
 
+/// An assigned number is no proof of what occupied earlier slots (§19).
+pub(crate) async fn replay_state(
+    tx: &mut impl ApplyTxn,
+    seq: rtk_types::Seq,
+) -> rtk_store::StoreResult<SpaceState> {
+    let bytes = tx
+        .get_sequenced(StateTable::Registers, space_state_key())
+        .await?
+        .ok_or(StoreError::EvidenceGap)?;
+    let state: SpaceState = rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+    if seq.0 == 0 || seq > state.next_seq {
+        tracing::warn!(scope = ?tx.head().scope, expected = state.next_seq.0, found = seq.0,
+            "missing space history during replay, restore a primary covering the missing positions");
+        return Err(StoreError::EvidenceGap);
+    }
+    Ok(state)
+}
+
+/// Advance once for a journaled message absent from the backup. Older stores
+/// without sender heads rebuild from the log and signed burn notices (§9.1).
+pub(crate) async fn replay_sender(
+    tx: &mut impl ApplyTxn,
+    header: &rtk_proto::SignedHeader,
+) -> rtk_store::StoreResult<()> {
+    use StateTable::Registers;
+    if tx
+        .get_sequenced(Registers, state_key("sender-heads-ready", &[]))
+        .await?
+        .is_some()
+    {
+        let head = state_key("sender-head", header.statement.sender_device.as_bytes());
+        let prior = tx.get_sequenced(Registers, head).await?;
+        let next = crate::space::next_sender(prior, header).map_err(store_invalid)?;
+        tx.put_sequenced(Registers, head, next).await?;
+    }
+    Ok(())
+}
+
 /// The authority apply handler: derive the primary's view from one committed entry.
 pub(crate) fn apply_authority<'a, T: ApplyTxn>(
     tx: &'a mut T,
@@ -1830,13 +1868,25 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 crate::closure::apply(tx, *space, record).await
             }
             AuthorityEvent::Burn(notice) => {
-                if let Some(proof) = &data.burn_proof
-                    && let Some(bytes) = tx
-                        .get_sequenced(StateTable::Registers, space_state_key())
-                        .await?
-                {
-                    let mut state: SpaceState =
-                        rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+                let mut state = replay_state(tx, notice.seq).await?;
+                // A backup can predate the message itself. Only the next missing
+                // slot can be restored, and only from its matching signed header.
+                // Older targets already contributed to the sender's chain.
+                if notice.seq == state.next_seq {
+                    let proof = data.burn_proof.as_ref().ok_or(StoreError::EvidenceGap)?;
+                    let tombstone = &proof.0.statement;
+                    if tombstone.notice().map_err(store_invalid)? != *notice
+                        || proof.1.statement.message_ref()
+                            != tombstone.message_ref().map_err(store_invalid)?
+                        || proof.1.statement.epoch != state.epoch
+                    {
+                        return Err(StoreError::EvidenceGap);
+                    }
+                    replay_sender(tx, &tombstone.signed_header).await?;
+                    state.next_seq.0 =
+                        notice.seq.0.checked_add(1).ok_or(StoreError::EvidenceGap)?;
+                }
+                if let Some(proof) = &data.burn_proof {
                     state.stamp(proof.0.statement.time);
                     tx.put_sequenced(
                         StateTable::Registers,

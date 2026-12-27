@@ -15,6 +15,8 @@ use rtk_types::{
 use std::sync::Arc;
 
 on_both! {
+    replay_counts_each_missing_message_once_across_restart => several_burns;
+    replay_cannot_burn_past_a_missing_membership_commit => lost_before_burn;
     replay_reserves_the_deleted_message_number => restored_burn;
     a_restore_cannot_skip_a_lost_predecessor_to_close => lost_before_close;
     idle_feed_time_and_claims_survive_clock_rollback => idle_feed;
@@ -995,6 +997,14 @@ async fn idle_feed(env: Env) {
 }
 
 async fn lost_before_close(env: Env) {
+    missing_predecessor(env, false).await;
+}
+
+async fn lost_before_burn(env: Env) {
+    missing_predecessor(env, true).await;
+}
+
+async fn missing_predecessor(env: Env, burn: bool) {
     let id = env.org.identity();
     let broker = env.start(Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
@@ -1005,11 +1015,21 @@ async fn lost_before_close(env: Env) {
     let restored = older_primary(&env).await;
     let broker = env.start(Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
-    let lost = send_text(&mut owner, space, 0, b"ordinary message").await;
-    let closed = post(&mut owner, space, 0, &close_statement(), |_| {})
-        .await
-        .unwrap();
-    assert_eq!(sequenced(&closed).0.seq.0, sequenced(&lost).0.seq.0 + 1);
+    let lost = if burn {
+        let lost = add_members(&mut owner, space, 0, &[&env.org.identity()]).await;
+        let sent = send_text(&mut owner, space, 1, b"after admission").await;
+        assert_eq!(sequenced(&sent).0.seq.0, lost + 1);
+        delete_message(&mut owner, &id, &sent).await;
+        lost
+    } else {
+        let sent = send_text(&mut owner, space, 0, b"ordinary message").await;
+        let lost = sequenced(&sent).0.seq.0;
+        let closed = post(&mut owner, space, 0, &close_statement(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(sequenced(&closed).0.seq.0, lost + 1);
+        lost
+    };
     owner.close().await;
     broker.stop().await;
     let broker = env
@@ -1037,7 +1057,7 @@ async fn lost_before_close(env: Env) {
             "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq>=$2",
             &[
                 SqlParam::Bytes(space.as_bytes().to_vec()),
-                SqlParam::Int(sequenced(&lost).0.seq.0.try_into().unwrap())
+                SqlParam::Int(lost.try_into().unwrap())
             ]
         )
         .await,
@@ -1047,12 +1067,19 @@ async fn lost_before_close(env: Env) {
 }
 
 async fn restored_burn(env: Env) {
-    use rtk_broker::wire::{AuthorityAck, BurnSubmit};
+    restore_burns(env, false).await;
+}
+
+async fn several_burns(env: Env) {
+    restore_burns(env, true).await;
+}
+
+async fn restore_burns(env: Env, several: bool) {
     let id = env.org.identity();
     let broker = env.start(Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
     let space = create_space(&mut owner).await;
-    send_text(&mut owner, space, 0, b"before backup").await;
+    let old = send_text(&mut owner, space, 0, b"before backup").await;
     owner.close().await;
     broker.stop().await;
     let restored = older_primary(&env).await;
@@ -1060,18 +1087,23 @@ async fn restored_burn(env: Env) {
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
     let sent = send_text(&mut owner, space, 0, b"ordinary message").await;
     let target = sequenced(&sent).0;
-    let burn = BurnSubmit {
-        request: Signed::sign(
-            rtk_proto::BurnRequest {
-                target,
-                requester: id.device,
-                requested_at: now(),
-            },
-            &id.key,
-        )
-        .unwrap(),
+    let second = if several {
+        Some(send_text(&mut owner, space, 0, b"another message").await)
+    } else {
+        None
     };
-    open_or_refusal::<AuthorityAck>(&owner.call(&burn).await).unwrap();
+    let first = delete_message(&mut owner, &id, &sent).await;
+    let notice = if let Some(second) = second {
+        let repeated = delete_message(&mut owner, &id, &sent).await;
+        assert!(repeated.deduplicated);
+        assert_eq!(repeated.position, first.position);
+        delete_message(&mut owner, &id, &second).await;
+        delete_message(&mut owner, &id, &old).await;
+        // Two missing messages, then three distinct notices.
+        target.seq.0 + 4
+    } else {
+        target.seq.0 + 1
+    };
     owner.close().await;
     broker.stop().await;
 
@@ -1088,7 +1120,6 @@ async fn restored_burn(env: Env) {
             .as_ref()
             .is_some_and(|(t, _)| t.statement.seq == target.seq)
     }));
-    let notice = target.seq.0 + 1;
     assert_eq!(page.head.verify(&broker.key).unwrap().through.0, notice);
     assert_eq!(
         env.query_count_in(
@@ -1103,8 +1134,35 @@ async fn restored_burn(env: Env) {
         .await,
         1
     );
+    owner.close().await;
+    broker.stop().await;
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
     let next = send_text(&mut owner, space, 0, b"after restore").await;
     assert_eq!(sequenced(&next).0.seq.0, notice + 1);
     owner.close().await;
     broker.stop().await;
+}
+
+async fn delete_message(
+    owner: &mut Client,
+    id: &Identity,
+    sent: &SendAccepted,
+) -> rtk_broker::wire::AuthorityAck {
+    use rtk_broker::wire::BurnSubmit;
+    let target = sequenced(sent).0;
+    let burn = BurnSubmit {
+        request: Signed::sign(
+            rtk_proto::BurnRequest {
+                target,
+                requester: id.device,
+                requested_at: now(),
+            },
+            &id.key,
+        )
+        .unwrap(),
+    };
+    open_or_refusal(&owner.call(&burn).await).unwrap()
 }

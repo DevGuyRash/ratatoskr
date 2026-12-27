@@ -36,17 +36,18 @@ pub(crate) async fn apply<T: ApplyTxn>(tx: &mut T, record: Record) -> StoreResul
     let encode = |value: &BTreeSet<ApprovalDigest>| {
         rtk_codec::to_vec(value).map_err(|e| StoreError::Invalid(e.to_string()))
     };
+    if record.state_key != crate::journal::space_state_key() {
+        return Err(StoreError::EvidenceGap);
+    }
+    let current = crate::journal::replay_state(tx, record.item.seq).await?;
+    let restored = rtk_codec::from_slice(&record.state).map_err(crate::journal::store_invalid)?;
+    let state = crate::space::merge_replay_state(current, restored, record.item.seq)?;
     tx.apply_sequenced(
         record.item.clone(),
         record.recipients,
         record.acknowledgement,
     )
     .await?;
-    let current = tx
-        .get_sequenced(StateTable::Registers, record.state_key)
-        .await?;
-    let state = crate::space::merge_e1_state(current, record.state)
-        .map_err(|e| StoreError::Invalid(e.to_string()))?;
     tx.put_sequenced(StateTable::Registers, record.state_key, state)
         .await?;
     tx.put_sequenced(
