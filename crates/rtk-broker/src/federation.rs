@@ -1400,7 +1400,8 @@ impl Federation {
 struct Room {
     fetch: Semaphore,
     page: Arc<Semaphore>,
-    bundle: Arc<Semaphore>,
+    checkpoint: Arc<Semaphore>,
+    reply: Arc<Semaphore>,
     all: Semaphore,
     /// All but [`PeerMessage::Locate`] ([`OTHERS`]).
     others: Semaphore,
@@ -1413,7 +1414,8 @@ impl Room {
         Self {
             fetch: Semaphore::new(1),
             page: Arc::new(Semaphore::new(1)),
-            bundle: Arc::new(Semaphore::new(1)),
+            checkpoint: Arc::new(Semaphore::new(1)),
+            reply: Arc::new(Semaphore::new(1)),
             all: Semaphore::new(IN_FLIGHT),
             others: Semaphore::new(OTHERS),
             additions: Semaphore::new(ADDITIONS),
@@ -2107,8 +2109,8 @@ where
         }
     });
     // Two control messages, plus one slot each for the permit-limited page
-    // request and assembled bundle. The wire reader is the only producer.
-    const RESERVED: usize = 2;
+    // request, checkpoint and reply. The wire reader is the only producer.
+    const RESERVED: usize = 3;
     let (mirror_tx, mirror_rx) = mpsc::channel(2 + RESERVED);
     let mut parts = crate::mirror::Parts::default();
     let mut assembling = None;
@@ -2163,7 +2165,8 @@ where
                     if first {
                         parts = crate::mirror::Parts::default();
                         drop(assembling.take());
-                        assembling = room.bundle.clone().try_acquire_owned().ok().map(|slot|(checkpoint,slot));
+                        let limit = if checkpoint { &room.checkpoint } else { &room.reply };
+                        assembling = limit.clone().try_acquire_owned().ok().map(|slot| (checkpoint, slot));
                     }
                     if let Some((kind,slot)) = assembling.take() {
                         if kind!=checkpoint {continue;}

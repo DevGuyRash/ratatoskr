@@ -776,16 +776,13 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
         Vec::<rtk_proto::Signed<rtk_broker::mirror::Succession>>::new(),
     ))
     .unwrap();
-    let held = hold_checkpoint(
-        &mut peer,
-        PeerMessage::JournalPart {
-            checkpoint: true,
-            first: true,
-            last: true,
-            bytes: bundle,
-        },
-    )
-    .await;
+    let offer = || PeerMessage::JournalPart {
+        checkpoint: true,
+        first: true,
+        last: true,
+        bytes: bundle.clone(),
+    };
+    let held = hold_checkpoint(&mut peer, offer()).await;
     peer.send(&PeerMessage::JournalPart {
         checkpoint: true,
         first: true,
@@ -814,6 +811,13 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     // A stale answer must not consume the current request. Only the damaged
     // response to the current request should be reported.
     for tag in [id.wrapping_sub(1), id] {
+        // The requested page must survive even when a repeated checkpoint
+        // holds its permit until the wire reader has passed the page.
+        let held = if tag == id {
+            Some(hold_checkpoint(&mut peer, offer()).await)
+        } else {
+            None
+        };
         peer.send(&PeerMessage::JournalPart {
             checkpoint: false,
             first: true,
@@ -821,7 +825,10 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
             bytes: [&tag.to_be_bytes()[..], &[255]].concat(),
         })
         .await;
-        if tag != id {
+        if let Some(held) = held {
+            wire_barrier(&mut peer).await;
+            drop(held);
+        } else {
             peer.send(&PeerMessage::JournalHeads(Box::new(snapshot.clone())))
                 .await;
             loop {

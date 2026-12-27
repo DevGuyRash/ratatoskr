@@ -377,7 +377,10 @@ where
                 BrokerError::Config("cannot read partner-recovery.rce. Restore the intact recovery note or repeat the return on a fresh backup copy".into())
             })?;
             let old = self.witnessed.as_ref().ok_or_else(|| {
-                BrokerError::Config("restore the independent witnessed heads before continuing the partner return".into())
+                BrokerError::Config(
+                    "restore the independent witnessed heads before continuing the partner return"
+                        .into(),
+                )
             })?;
             recovered.check_extension(Some(old), self.clock.now()).map_err(|_| {
                 BrokerError::Config("partner-recovery.rce conflicts with retained heads. Preserve both and retry from a fresh backup copy with journals covering both checkpoints".into())
