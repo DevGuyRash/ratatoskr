@@ -36,10 +36,20 @@ impl User {
             std::fs::Permissions::from_mode(0o700),
         )
         .unwrap();
+        // A release carries no debug information, and with it this build is over a package's limit.
+        let rtkd = home.path().join("rtkd");
+        let stripped = Command::new("strip")
+            .arg("--strip-debug")
+            .arg("-o")
+            .arg(&rtkd)
+            .arg(rtk_testkit::bin_path("rtkd", "rtkd"))
+            .status()
+            .unwrap();
+        assert!(stripped.success(), "strip: {stripped}");
         let mut user = Self {
             home,
             rtk: rtk_testkit::bin_path("rtk-cli", "rtk"),
-            rtkd: rtk_testkit::bin_path("rtkd", "rtkd"),
+            rtkd,
             session: None,
         };
         user.log_in();

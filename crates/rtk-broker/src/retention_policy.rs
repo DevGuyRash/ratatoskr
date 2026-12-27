@@ -20,3 +20,30 @@ pub(crate) fn key() -> rtk_proto::DedupKey {
 pub(crate) fn deadline_key() -> rtk_proto::DedupKey {
     crate::wire::state_key("retention-next", b"")
 }
+
+/// Read the policy and retention envelope together from the space actor (§8.3).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Read {
+    pub space: rtk_types::SpaceId,
+}
+
+impl rtk_proto::FrameBody for Read {
+    const CAP: &'static str = rtk_proto::caps::SIGNATURE_BINDING;
+    const OP: &'static str = READ;
+}
+
+pub(crate) const READ: &str = "retention.read";
+
+/// The broker's current settings. Before the first envelope publication only
+/// the retention carried with each message applies.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Current {
+    pub space: rtk_types::SpaceId,
+    pub policy: crate::SpacePolicy,
+    pub retention: Option<rtk_types::RetentionClass>,
+}
+
+impl rtk_proto::FrameBody for Current {
+    const CAP: &'static str = rtk_proto::caps::SIGNATURE_BINDING;
+    const OP: &'static str = "retention.current";
+}

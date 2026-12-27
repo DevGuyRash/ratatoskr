@@ -288,7 +288,7 @@ pub async fn mark_evidence_gaps<P: crate::JournalApplier>(
 }
 
 /// Register written under the space fence when a request becomes terminal.
-/// Its value is the evidence journal position then observed, as big-endian u64.
+/// Its value is the evidence journal position observed at or after closure, as big-endian u64.
 pub fn closed_after_id(request: RequestId) -> crate::DedupKey {
     let mut bytes = b"ratatoskr.store.closed-after".to_vec();
     bytes.extend_from_slice(request.as_bytes());
@@ -296,7 +296,7 @@ pub fn closed_after_id(request: RequestId) -> crate::DedupKey {
 }
 
 /// A late cosignature does not move a journal boundary. Only exclude a
-/// terminal request when the fence ordered its closure before a verified entry.
+/// terminal request when closure is known to precede a verified entry.
 pub async fn mark_witnessed_gaps<P: crate::JournalApplier>(
     primary: &P,
     space: rtk_types::SpaceId,

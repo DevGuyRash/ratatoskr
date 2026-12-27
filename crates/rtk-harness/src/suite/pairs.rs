@@ -33,9 +33,14 @@ pub(super) fn session(
 ) -> Result<BTreeSet<CapabilityId>, Error> {
     let broker = SigningKey::generate(rng, KeyClass::Broker);
     let ephemeral = SigningKey::generate(rng, KeyClass::Session);
-    let ids = mandatory()
-        .map(|def| def.capability_id())
-        .chain([pair.first.clone(), pair.second.clone()]);
+    let controls = rtk_types::capabilities::SPACE_CONTROLS
+        .parse::<CapabilityId>()
+        .map_err(|_| Error::Malformed)?;
+    let ids = mandatory().map(|def| def.capability_id()).chain([
+        controls,
+        pair.first.clone(),
+        pair.second.clone(),
+    ]);
     let hello = ClientHello {
         device: d(2),
         session_key: ephemeral.verifying_key(),
@@ -190,7 +195,11 @@ pub(super) fn dispatch(
         .find(|c| c.device == d(2))
         .ok_or(Error::Malformed)?;
     let request: [(CapabilityId, String); 2] = rtk_codec::from_slice(payload)?;
-    if !group.active || group.policy.required != [request[0].0.clone(), request[1].0.clone()].into()
+    let controls = rtk_types::capabilities::SPACE_CONTROLS
+        .parse()
+        .map_err(|_| Error::Malformed)?;
+    if !group.active
+        || group.policy.required != [controls, request[0].0.clone(), request[1].0.clone()].into()
     {
         return Err(Error::Malformed);
     }
@@ -507,6 +516,20 @@ pub(super) fn dispatch(
                     || said.open(&header, &key).is_err()
                     || other.open(&header, &key).is_ok()
                     || hidden.open(&control, &key).is_ok()
+                {
+                    return Err(Error::Malformed);
+                }
+                None
+            }
+            rtk_types::capabilities::SPACE_CONTROLS => {
+                // Even the same principal's second device must reject a stripped policy.
+                let kind = rtk_sdk::SpaceKind::Solo;
+                let (mut solo, _) = kind.initial_group(member.principal, true)?;
+                if !solo.required.remove(&id)
+                    || !refused(
+                        kind.verify_membership(member.principal, &solo),
+                        Outcome::UnsupportedRequirement { id },
+                    )
                 {
                     return Err(Error::Malformed);
                 }

@@ -13,6 +13,7 @@ default = []
 object-journal = ["dep:http", "dep:time", "dep:data-encoding", "dep:zeroize"]
 
 [dependencies]
+tempfile = { workspace = true }
 rtk-types = { workspace = true }
 rtk-codec = { workspace = true }
 rtk-env = { workspace = true }
@@ -32,7 +33,6 @@ zeroize = { workspace = true, optional = true }
 workspace = true
 
 [dev-dependencies]
-tempfile = { workspace = true }
 rand_chacha = { workspace = true }
 rand_core = { workspace = true }
 zeroize = { workspace = true }

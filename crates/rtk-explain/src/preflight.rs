@@ -431,11 +431,26 @@ pub fn evaluate_operation(
         .external_retention_window
         .unwrap_or(rtk_types::DurationMs::ZERO);
     declaration.synchronous_durability = e1_available == Some(true);
+    if descriptor.keyed_lookup {
+        declaration.durable_external_keys = true;
+        declaration.external_lookup = true;
+    }
     let classification =
         if descriptor.effect_class == rtk_types::EffectClass::E1 && e1_available.is_none() {
             Err(Outcome::Unknown)
         } else {
-            rtk_delivery::classify_operation(Some(declaration)).map_err(|e| e.outcome())
+            rtk_delivery::classify_operation(Some(declaration))
+                .map_err(|e| e.outcome())
+                .and_then(|classified| {
+                    // A keyed extension rejects a weaker guarantee at the effect boundary.
+                    if descriptor.keyed_lookup && classified.class() != descriptor.effect_class {
+                        Err(Outcome::BoundViolated {
+                            parameter: rtk_types::Param::DedupRetention,
+                        })
+                    } else {
+                        Ok(classified)
+                    }
+                })
         };
     let requirement = rtk_policy::ApprovalRequirement::for_operation(descriptor);
     let required_approvers =

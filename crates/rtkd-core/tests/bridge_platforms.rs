@@ -2943,6 +2943,19 @@ async fn notices(terms: &'static Terms) {
             .collect()
     };
     awaited("a notice", || async { !notices().is_empty() }).await;
+    awaited("the recipient's confirmed notice", || async {
+        let report = completed(
+            bob.call::<ops::Explain>(&rtk_api::dto::ExplainRequest {
+                target: rtk_api::dto::ExplainTarget::Notify(plain.registration),
+                diagram: false,
+            })
+            .await
+            .reply,
+        );
+        let trace = report.registration.unwrap();
+        trace.notices.len() == 1 && trace.notices == trace.deliveries
+    })
+    .await;
     let first = &notices()[0];
     assert_eq!(first["event"], "new-message");
     assert_eq!(first["space_alias"], "work");

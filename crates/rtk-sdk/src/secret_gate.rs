@@ -522,6 +522,13 @@ fn apply_feed_snapshot(
     {
         return Err(Outcome::SignatureInvalid.into());
     }
+    if let Some((_, at)) = snapshot
+        .feeds
+        .as_ref()
+        .and_then(|feeds| feeds.statement.revocation_head.as_ref())
+    {
+        ctx.inner.observe_clock(&sequencer, *at);
+    }
     let mut stored = ctx
         .tx
         .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(at))?

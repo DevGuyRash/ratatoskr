@@ -49,6 +49,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
@@ -547,6 +548,9 @@ where
             let binding = server.binding(browser, exporter);
             session_prove(server, request, ip, binding).await
         }
+        (Method::POST, "/v1/frames") if rtk_env::failpoint!("broker.block_frames").is_err() => {
+            not_found()
+        }
         (Method::POST, "/v1/frames") => frames(server, request).await,
         (Method::GET, "/v1/poll") => poll(server, request).await,
         (Method::GET, "/v1/events") => events(server, request).await,
@@ -738,14 +742,10 @@ where
     let budget = server.shared.limits.max_body_bytes;
     let retry_after = rtk_types::DurationMs::from_millis(server.shared.limits.retry_after_ms);
     let mut size = 0usize;
-    // A signed opt-in preserves synchronous answers for request-only clients.
-    let lanes = ((server.shared.federation.is_some() || server.shared.metadata.is_some())
-        && query_value(&parts.uri, "live") == Some("1"))
-    .then(|| {
-        session
-            .http_lanes
-            .get_or_init(|| crate::lanes::HttpLanes::start(&server, &session))
-    });
+    // The signed opt-in selects the return path only. Recovery suppresses
+    // the live channel, so keep its cursor answers in the POST.
+    let live = server.shared.journals.mode() != crate::journal::ServingMode::FailClosed
+        && query_value(&parts.uri, "live") == Some("1");
     let mut responses = Vec::new();
     for frame in requests {
         // A request in the batch after the session ended (a `session.close` earlier in the
@@ -760,27 +760,21 @@ where
             responses.push(answer);
             continue;
         }
-        let frame = if let Some(lanes) = lanes {
-            match lanes.place(&server.shared.limits, frame).await {
-                Placed::Here(frame) => frame,
-                Placed::Waits => continue,
-                Placed::Full(reply) => {
-                    responses.push(reply);
-                    continue;
-                }
+        let answers = match crate::lanes::HttpLanes::place(&server, &session, frame, live).await {
+            Placed::Here(frame) => {
+                dispatch(
+                    &server.shared,
+                    &server.sessions,
+                    &server.router,
+                    &session,
+                    frame,
+                )
+                .await
             }
-        } else {
-            frame
+            Placed::Waits => continue,
+            Placed::Answer(answers) => answers,
         };
-        for response in dispatch(
-            &server.shared,
-            &server.sessions,
-            &server.router,
-            &session,
-            frame,
-        )
-        .await
-        {
+        for response in answers {
             size = size.saturating_add(response.body.len());
             responses.push(response);
         }
@@ -1668,6 +1662,9 @@ fn is_private_address(ip: IpAddr) -> bool {
     }
 }
 
+/// One budget for queueing, actor startup and fenced storage (§13.4).
+pub(crate) const LINK_LOOKUP: Duration = Duration::from_millis(250);
+
 /// A link fetch, `GET` or `POST` on `/l/<id>` (§13.4), answered by the link service in the
 /// links worker pool. The broker owns the URL rules (a short URL-safe ID; no query, since a
 /// link URL never carries a credential), the per-address rate limit, the response headers
@@ -1764,16 +1761,29 @@ where
     let place = format!("{ip}/{id}");
     // A stalled link service, or an answer that is long in coming, never holds the request past
     // shutdown. What a `POST` brought may have been taken by then.
+    let deadline = tokio::time::Instant::now() + LINK_LOOKUP;
+    let job = shared.pools.get(crate::pool::PoolClass::Links).run_before(
+        place.as_bytes(),
+        Some(deadline),
+        service.serve(fetch),
+    );
     let mut answer = tokio::select! {
-        answer = shared
-            .pools
-            .get(crate::pool::PoolClass::Links)
-            .run(place.as_bytes(), service.serve(fetch)) => answer,
+        answer = async {
+            if post {
+                // Only the service knows when it handed off an irreversible POST.
+                job.await
+            } else {
+                tokio::time::timeout_at(deadline, job).await.unwrap_or(Ok(LinkAnswer::NotFound))
+            }
+        } => answer,
         () = shared.cancel.cancelled() => Ok(match posted {
             true => service.interrupted(),
             false => LinkAnswer::NotFound,
         }),
     };
+    if matches!(answer, Ok(LinkAnswer::NotFound | LinkAnswer::Busy)) {
+        crate::session::hold_refusal(deadline).await;
+    }
     while let Ok(LinkAnswer::Later {
         answer: later,
         meanwhile,
@@ -2067,21 +2077,14 @@ where
     let idle = Duration::from_millis(limits.idle_timeout_ms);
     let mut last_heard = tokio::time::Instant::now();
     let mut probes: Probes = Vec::new();
-    let mut delivery_changed = session.delivery_changed.subscribe();
     let mut lanes = Lanes::default();
+    // Keep a partially consumed page across socket and request wins, even
+    // when delivery is waiting for a space actor.
+    let mut delivery = next_page(&shared, session);
     loop {
         if session.ended(shared.now()).is_some() {
             return Ok(());
         }
-        delivery_changed.borrow_and_update();
-        let frames = session.ready_frames(&shared, limits.catch_up_page).await?;
-        let empty = frames.is_empty();
-        for frame in frames {
-            ws_send(ws, &frame, write_timeout).await?;
-        }
-        // Drain buffered pages before accepting more live items. When
-        // standing is unavailable the retry must still respect idle expiry.
-        let pending = session.delivery_pending().await;
         let expires_in =
             Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
         tokio::select! {
@@ -2095,17 +2098,13 @@ where
                     ws_send(ws, &answer, write_timeout).await?;
                 }
             }
-            _ = delivery_changed.changed() => {}
-            () = async {
-                if empty {
-                    tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
+            page = &mut delivery => {
+                let page = page.map_err(|_| BrokerError::Failed("a delivery's task"))?;
+                let Some(frames) = page? else { return Ok(()) };
+                for frame in frames {
+                    ws_send(ws, &frame, write_timeout).await?;
                 }
-            }, if pending => {}
-            live = session.next_live(), if !pending => {
-                match live {
-                    Some(live) => session.absorb(live).await,
-                    None => return Ok(()),
-                }
+                delivery = next_page(&shared, session);
             }
             Some(probe) = probe_rx.recv() => {
                 ping(ws, &mut probes, probe, write_timeout).await?;
@@ -2119,6 +2118,51 @@ where
                 return Ok(());
             }
             () = shared.cancel.cancelled() => return Ok(()),
+        }
+    }
+}
+
+type Page = BrokerResult<Option<Vec<Frame>>>;
+
+/// Only the connection ending cancels a delivery in progress. It goes on in a task of its own while
+/// the connection reads, writes or answers a request: it can hold the store's only writer, which the
+/// request may be waiting for.
+fn next_page<P, J>(shared: &Arc<Shared<P, J>>, session: &Arc<Session>) -> AbortOnDropHandle<Page>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (owner, session) = (shared.clone(), session.clone());
+    let page = async move { wait_for_page(&owner, &session).await };
+    AbortOnDropHandle::new(shared.tracker.spawn(page))
+}
+
+async fn wait_for_page<P, J>(shared: &Arc<Shared<P, J>>, session: &Session) -> Page
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut delivery_changed = session.delivery_changed.subscribe();
+    loop {
+        delivery_changed.borrow_and_update();
+        // Ask whether the device still has standing only when there is something to send.
+        let mut pending = session.delivery_pending().await;
+        if pending {
+            let frames = session
+                .ready_frames(shared, shared.limits.catch_up_page)
+                .await?;
+            if !frames.is_empty() {
+                return Ok(Some(frames));
+            }
+            pending = session.delivery_pending().await;
+        }
+        tokio::select! {
+            _ = delivery_changed.changed() => {}
+            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
+            live = session.next_live(), if !pending => {
+                let Some(live) = live else { return Ok(None) };
+                session.absorb(live).await;
+            }
         }
     }
 }
@@ -2182,12 +2226,12 @@ where
                 if session.ended(shared.now()).is_some() {
                     return Ok(());
                 }
-                let responses = match lanes.place(server, session, frame).await {
+                let responses = match lanes.place(server, session, frame) {
                     Placed::Here(frame) => {
                         dispatch(shared, &server.sessions, &server.router, session, frame).await
                     }
                     Placed::Waits => Vec::new(),
-                    Placed::Full(answer) => vec![answer],
+                    Placed::Answer(answers) => answers,
                 };
                 for response in responses {
                     ws_send(ws, &response, write_timeout).await?;

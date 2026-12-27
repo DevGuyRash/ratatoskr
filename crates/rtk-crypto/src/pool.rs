@@ -73,6 +73,7 @@ impl ComputePool {
             let receiver = Arc::clone(&receiver);
             let worker = std::thread::Builder::new()
                 .name(format!("rtk-compute-{index}"))
+                .stack_size(rtk_env::STACK)
                 .spawn(move || work(&receiver))
                 .map_err(|_| PoolError::Spawn)?;
             pool.workers.push(worker);

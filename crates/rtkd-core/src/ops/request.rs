@@ -350,6 +350,19 @@ pub(super) async fn dispatch(
                 .command
                 .decode()
                 .map_err(|_| Error::malformed("budget command"))?;
+            if matches!(
+                command,
+                rtk_delivery::BudgetCommand::ConfirmGenerationEnded { .. }
+            ) {
+                let caller = context
+                    .caller
+                    .ok_or_else(|| Error::denied("budget operator required"))?;
+                if !context.agents.is_owner(caller.token).await {
+                    return Err(Error::denied(
+                        "only the installation owner can confirm generation ended",
+                    ));
+                }
+            }
             let view = endpoint
                 .endpoint()
                 .monetary_budget(command)
@@ -428,6 +441,15 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::RequestCancel, Request::RequestCancel(input)) => {
+            // Whoever redeemed a join link is no member yet, and its request is this device's alone.
+            if let Some(ended) = endpoint
+                .endpoint()
+                .cancel_redemption(input.space, input.request)
+                .await
+                .map_err(domain)?
+            {
+                return crate::api::completed(operation, super::governance::exchange_view(ended));
+            }
             let id = endpoint
                 .endpoint()
                 .safety_control(

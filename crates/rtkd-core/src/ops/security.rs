@@ -312,29 +312,18 @@ async fn live_handles(
     space: rtk_types::SpaceId,
 ) -> (Vec<rtk_types::LinkId>, Vec<String>) {
     let mut handles = Vec::new();
-    let mut after = None;
     let read = async {
-        let client = runtime.sequencer().await?;
-        loop {
-            let page = client
-                .link_list(space, after, 256, "https://locator.invalid".into())
-                .await
-                .map_err(domain)?;
-            let Some(last) = page.last() else {
-                return Ok::<_, Error>(());
-            };
-            after = Some(last.declaration.link);
-            let now = runtime.endpoint().now();
-            handles.extend(
-                page.iter()
-                    .filter(|link| {
-                        link.declaration.level == rtk_types::LinkLevel::L0
-                            && link.declaration.expiry > now
-                            && link.state == rtk_links::machine::State::Live
-                    })
-                    .map(|link| link.declaration.link),
-            );
-        }
+        let live = runtime
+            .sequencer()
+            .await?
+            .link_inventory(space)
+            .await
+            .map_err(domain)?;
+        handles.extend(
+            live.into_iter()
+                .filter_map(|(id, link)| (link.level == rtk_types::LinkLevel::L0).then_some(id)),
+        );
+        Ok::<_, Error>(())
     }
     .await;
     let unknown = read
@@ -376,7 +365,13 @@ async fn link_panel(runtime: &EndpointRuntime, link: rtk_types::LinkId) -> Resul
         verb: kebab(&declaration.verb)?,
         retrieval_mode: kebab(&declaration.mode)?,
         expiry: declaration.expiry,
-        live: !observed.revoked && declaration.expiry > runtime.endpoint().now(),
+        live: runtime
+            .sequencer()
+            .await?
+            .link_inventory(declaration.space)
+            .await
+            .map_err(|_| Error::refused(Outcome::PolicyInputStale, "current link status unknown"))?
+            .contains_key(&link),
         uses_allowed: declaration.uses,
         redemptions: observed.redemptions,
         fetches: observed.fetches,

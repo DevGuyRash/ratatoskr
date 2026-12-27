@@ -283,6 +283,13 @@ pub(crate) fn exchange_open(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -
         .iter()
         .any(|(_, held)| held.is_of(request) && ctx.now < held.until))
 }
+/// Whether that yes ran out by itself: whoever takes one back leaves none.
+pub(crate) fn exchange_lapsed(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
+    let held = ctx.tx.scan::<Permission>(PERMISSION, space.as_bytes())?;
+    Ok(held
+        .iter()
+        .any(|(_, held)| held.is_of(request) && held.until <= ctx.now))
+}
 
 /// Which yes ends.
 pub(crate) enum Which<'a> {

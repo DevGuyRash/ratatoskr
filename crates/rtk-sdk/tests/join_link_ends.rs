@@ -6,6 +6,11 @@
 //! And an enrollment link whose use the broker took while the creator's endpoint lost the answer and
 //! stopped: it goes on from what it stored.
 //!
+//! And a server that is too slow to look a link up, which it answers like a link that ended (§13.4).
+//! No number of such answers ends anything: whoever redeemed the link goes on until its exchange is
+//! over or its person cancels, and its creator asks about the use of the ticket until the server says
+//! what became of it, also after the link's end.
+//!
 //! A failpoint counts for the whole process, so the tests here run one after the other.
 
 mod common;
@@ -20,15 +25,32 @@ use rtk_env::failpoints::{self, Action};
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_proto::{CeremonyDecision, PrincipalKind};
 use rtk_sdk::{ClientStatus, JoinStatus, SpaceState};
-use rtk_types::{DurationMs, Outcome};
+use rtk_types::{DurationMs, HasOutcome, LinkId, Outcome};
 use world::*;
 
 const HOLD: &str = "outbox.before_commit";
+const YES_LOST: &str = "link.after_use";
+const RESERVED: &str = "link.after_redeem";
+const LET_GO: &str = "link.after_refusal";
+const NO_EXCHANGE_YET: &str = "broker.before_open_exchange";
+/// Longer than the broker looks a link up.
+const SLOW: (&str, Action) = ("broker.link_facts", Action::Sleep(400));
+/// How long the broker does.
+const LOOKED_UP: std::time::Duration = std::time::Duration::from_millis(250);
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// This test's turn, with nothing left of one that failed before it.
+async fn turn() -> tokio::sync::MutexGuard<'static, ()> {
+    let turn = ONE_AT_A_TIME.lock().await;
+    for name in [HOLD, SLOW.0, YES_LOST, RESERVED, LET_GO, NO_EXCHANGE_YET] {
+        failpoints::remove(name);
+    }
+    turn
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nobody() {
-    let _turn = ONE_AT_A_TIME.lock().await;
+    let _turn = turn().await;
     for expires in [false, true] {
         let clock = common::OffClock::default();
         let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
@@ -84,6 +106,19 @@ async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nob
             client.stop().await.ok();
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
+        if !expires {
+            // The creator says no as soon as its Add failed. The guest hears of it all the same.
+            let deadline = tokio::time::Instant::now() + WAIT;
+            loop {
+                alice.drive_pending_joins(&client).await.unwrap();
+                match alice.decide_redemption(seen.request, false).await {
+                    Ok(said) => break assert!(said),
+                    Err(error) => assert_eq!(error.outcome(), Outcome::CasConflict),
+                }
+                assert!(tokio::time::Instant::now() < deadline, "the Add fails");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
         let parties = [(&carol.endpoint, &carol_client), (alice, &client)];
         drive(&parties, "the guest is turned away", || async {
             status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
@@ -116,15 +151,22 @@ async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nob
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_enrollment_goes_on_after_the_brokers_yes_was_lost_and_the_endpoint_stopped() {
-    let _turn = ONE_AT_A_TIME.lock().await;
-    let clock = ManualClock::new(SystemClock.now());
-    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
-    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
-    let mut world = connect_world(pki, alice).await;
-    let space = bare_space(&world).await;
-    let mut input = request(&world, space, &[], false);
+/// A link of Alice's, and the new device whose enrollment by it waits for the use of the ticket.
+struct Enrolling {
+    link: LinkId,
+    device: rtk_sdk::Endpoint,
+    principal: rtk_types::PrincipalId,
+    ticket: rtk_identity::EnrollmentTicketId,
+}
+/// The server is slow twice for the device before it takes the redemption.
+async fn enrolling(world: &World) -> Enrolling {
+    enrolling_for_days(world, 0).await
+}
+/// The same by a link that stands for `days` more.
+async fn enrolling_for_days(world: &World, days: u64) -> Enrolling {
+    let space = bare_space(world).await;
+    let mut input = request(world, space, &[], false);
+    input.expiry = input.expiry.saturating_add(DurationMs::from_days(days));
     input.verb = rtk_links::LinkVerb::Enroll;
     input.join = None;
     input.enroll = Some(rtk_sdk::EnrollSpec {
@@ -132,7 +174,7 @@ async fn an_enrollment_goes_on_after_the_brokers_yes_was_lost_and_the_endpoint_s
         approve_on_redeem: false,
         org_ticket: None,
     });
-    let (link, url) = create(&world, input).await;
+    let (link, url) = create(world, input).await;
     let device = {
         let keystore = std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new());
         let store = rtk_store::EndpointStore::in_memory().unwrap();
@@ -155,25 +197,78 @@ async fn an_enrollment_goes_on_after_the_brokers_yes_was_lost_and_the_endpoint_s
         .redeem_enrollment_link(link, *presentation)
         .await
         .unwrap();
+    failpoints::set(SLOW.0, SLOW.1);
+    for _ in 0..4 {
+        let answer = device.enrollment_link_answer(link, &network).await;
+        let error = answer.map(drop).unwrap_err();
+        assert_eq!(error.outcome(), Outcome::TargetUnavailable);
+        assert!(error.explanation().unwrap().contains("too slow"));
+        assert!(error.retry_after().is_some());
+    }
+    failpoints::remove(SLOW.0);
     let answer = device.enrollment_link_answer(link, &network).await;
     assert!(answer.unwrap().is_none());
     let alice = &world.alice.endpoint;
     alice.drive_pending_joins(&world.client).await.unwrap();
+    Enrolling {
+        link,
+        device,
+        principal,
+        ticket: issued,
+    }
+}
+/// Alice's program stops and starts again.
+async fn restart(world: &mut World) {
+    common::stopped(&world.client).await;
+    world.alice.reopen(&world.pki).await;
+    world.client = connect(world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+}
+/// Alice asks for the use of the ticket `times` times and hears each time that it is not found.
+async fn asks_in_vain(world: &World, link: LinkId, clock: &ManualClock, times: u32) {
+    failpoints::set(SLOW.0, SLOW.1);
+    for _ in 0..times {
+        let asked = std::time::Instant::now();
+        let taken = world.client.approved_enrollments(&world.pki.authority);
+        assert!(taken.await.unwrap().is_empty() && asked.elapsed() >= LOOKED_UP);
+        // It does not ask again at once, not even when the link is over.
+        let asked = std::time::Instant::now();
+        let taken = world.client.approved_enrollments(&world.pki.authority);
+        assert!(taken.await.unwrap().is_empty() && asked.elapsed() < LOOKED_UP);
+        let why = world.alice.endpoint.enrollment_link_problem(link).await;
+        assert_eq!(why.unwrap(), Some(Outcome::TargetUnavailable));
+        clock.advance(DurationMs::from_mins(1));
+    }
+    failpoints::remove(SLOW.0);
+}
 
-    failpoints::set("enrollment.after_use", Action::Error);
+/// The server took the use, and its yes was lost. The enrollment goes on, though the server is slow
+/// again and again before and after the link's end, and the creator's program starts again in each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enrollment_whose_yes_was_lost_goes_on_after_the_links_end() {
+    let _turn = turn().await;
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let mut world = connect_world(pki, alice).await;
+    let enrolling = enrolling(&world).await;
+    let link = enrolling.link;
+
+    failpoints::set(YES_LOST, Action::Error);
     let authority = world.pki.authority.clone();
     let taken = world.client.approved_enrollments(&authority).await.unwrap();
     assert!(taken.is_empty(), "the broker's yes is lost");
-    failpoints::remove("enrollment.after_use");
+    failpoints::remove(YES_LOST);
     // The ticket cannot be cancelled any more: the link is used up for it.
-    let cancelled = alice.cancel_enrollment_ticket(issued).await;
+    let alice = &world.alice.endpoint;
+    let cancelled = alice.cancel_enrollment_ticket(enrolling.ticket).await;
     assert_eq!(refused(cancelled), Outcome::CasConflict);
 
-    common::stopped(&world.client).await;
-    world.alice.reopen(&world.pki).await;
+    restart(&mut world).await;
+    asks_in_vain(&world, link, &clock, 4).await;
     clock.advance(DurationMs::from_mins(31));
-    world.client = connect(&world, &world.alice);
-    world.client.connected(WAIT).await.unwrap();
+    asks_in_vain(&world, link, &clock, 4).await;
+    restart(&mut world).await;
     let alice = &world.alice.endpoint;
     alice.drive_pending_joins(&world.client).await.unwrap();
     let taken = world.client.approved_enrollments(&authority).await.unwrap();
@@ -184,11 +279,1183 @@ async fn an_enrollment_goes_on_after_the_brokers_yes_was_lost_and_the_endpoint_s
         .answer_enrollment(link, approval)
         .await
         .unwrap();
-    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
-    let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer else {
+    let network = world.holder();
+    let answer = enrolling
+        .device
+        .enrollment_link_answer(link, &network)
+        .await;
+    let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer.unwrap() else {
         panic!("the identity its creator made")
     };
-    let identity = device.install_link(*approval).await.unwrap();
-    assert_eq!(identity.credential.statement.principal_id, principal);
+    let identity = enrolling.device.install_link(*approval).await.unwrap();
+    assert_eq!(
+        identity.credential.statement.principal_id,
+        enrolling.principal
+    );
     shutdown(world).await;
+}
+
+/// The server never took the use, and the link ended meanwhile. The creator hears so once, and
+/// nobody is enrolled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enrollment_whose_use_was_never_taken_ends_after_the_links_end() {
+    let _turn = turn().await;
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let mut world = connect_world(pki, alice).await;
+    let enrolling = enrolling(&world).await;
+    let link = enrolling.link;
+    asks_in_vain(&world, link, &clock, 1).await;
+    clock.advance(DurationMs::from_mins(31));
+    asks_in_vain(&world, link, &clock, 3).await;
+    restart(&mut world).await;
+    for _ in 0..3 {
+        let alice = &world.alice.endpoint;
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        let taken = world.client.approved_enrollments(&world.pki.authority);
+        assert!(taken.await.unwrap().is_empty());
+        let why = alice.enrollment_link_problem(link).await.unwrap();
+        assert_eq!(why, Some(Outcome::NotAdmitted));
+        let waiting = alice.enrollment_link_redeemer(link).await.unwrap();
+        assert!(waiting.is_none(), "it is settled");
+        clock.advance(DurationMs::from_mins(1));
+    }
+    let alice = &world.alice.endpoint;
+    assert!(alice.identity_facts(enrolling.principal).await.is_err());
+    let network = world.holder();
+    let answer = enrolling
+        .device
+        .enrollment_link_answer(link, &network)
+        .await;
+    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+    shutdown(world).await;
+}
+
+/// The server took the use, its yes was lost, and the creator's program was away for weeks. While the
+/// server is slow again the creator hears that the outcome is unknown, and nothing ends by that: once
+/// the server answers, the enrollment goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_use_that_was_taken_is_asked_for_however_long_ago() {
+    let _turn = turn().await;
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let mut world = connect_world(pki, alice).await;
+    let link = enrolling(&world).await.link;
+    let authority = world.pki.authority.clone();
+    failpoints::set(YES_LOST, Action::Error);
+    let taken = world.client.approved_enrollments(&authority).await.unwrap();
+    failpoints::remove(YES_LOST);
+    assert!(taken.is_empty(), "the broker's yes is lost");
+    clock.advance(rtk_links::tickets::SETTLED_FOR);
+    clock.advance(DurationMs::from_hours(1));
+    for _ in 0..4 {
+        restart(&mut world).await;
+        failpoints::set(SLOW.0, SLOW.1);
+        let taken = world.client.approved_enrollments(&authority).await.unwrap();
+        failpoints::remove(SLOW.0);
+        assert!(taken.is_empty());
+        let alice = &world.alice.endpoint;
+        let why = alice.enrollment_link_problem(link).await.unwrap();
+        assert_eq!(why, Some(Outcome::OutcomeUnknown { reason: None }));
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        clock.advance(DurationMs::from_mins(1));
+    }
+    let taken = world.client.approved_enrollments(&authority).await.unwrap();
+    assert_eq!(taken.len(), 1, "the broker took the use weeks ago");
+    assert_eq!(taken[0].link, link);
+    let alice = &world.alice.endpoint;
+    let why = alice.enrollment_link_problem(link).await.unwrap();
+    assert_eq!(why, None);
+    shutdown(world).await;
+}
+
+/// The creator said no and its program stopped before the server heard it. The server hears it after
+/// the reservation was over too, so that the device stays out for as long as the link stands. So it
+/// does when the no comes while the server is told that the reservation ran out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_no_to_an_enrollment_stays_a_no_after_the_reservation() {
+    let _turn = turn().await;
+    for before in [true, false] {
+        let clock = ManualClock::new(SystemClock.now());
+        let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+        let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+        let mut world = connect_world(pki, alice).await;
+        let Enrolling { link, device, .. } = enrolling_for_days(&world, 3).await;
+        let seen = device.enrollment_link_redemption(link).await.unwrap();
+        let request = seen.unwrap().request;
+        if before {
+            let alice = &world.alice.endpoint;
+            assert!(alice.decide_redemption(request, false).await.unwrap());
+        }
+        clock.advance(DurationMs::from_hours(25));
+        restart(&mut world).await;
+        if !before {
+            let alice = &world.alice.endpoint;
+            let mut pause = Some(failpoints::pause(LET_GO));
+            let no = async {
+                assert!(alice.decide_redemption(request, false).await.unwrap());
+            };
+            assert!(held_pass(alice, &world.client, &mut pause, no));
+            restart(&mut world).await;
+        }
+        let alice = &world.alice.endpoint;
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        let waiting = alice.enrollment_link_redeemer(link).await.unwrap();
+        assert!(waiting.is_none(), "the server heard it");
+        assert!(ticket_gone(&device, link, &world.holder()).await);
+        shutdown(world).await;
+    }
+}
+
+/// What the exchange of `seen` waits for at `who`.
+async fn waits_for(who: &rtk_sdk::Endpoint, seen: &rtk_sdk::LinkRedemption) -> Option<String> {
+    let progress = who.join_progress(seen.request).await.unwrap();
+    progress.and_then(|progress| progress.waiting)
+}
+
+/// A world whose clock the test moves, with a room of Alice's.
+async fn clocked_world(clock: &common::OffClock) -> World {
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    connect_world(pki, alice).await
+}
+
+/// The creator says yes to the device that redeemed `link`, and asks for the use of its ticket until
+/// it waits because of `what`.
+async fn use_asked(
+    world: &World,
+    (link, seen): (LinkId, &rtk_sdk::LinkRedemption),
+    (carol, client): (&Member, &rtk_sdk::BrokerClient),
+    what: &str,
+) {
+    let alice = &world.alice.endpoint;
+    let parties = [(&carol.endpoint, client), (alice, &world.client)];
+    drive(&parties, "the use is asked for", || async {
+        for held in carol.endpoint.airlock().await.unwrap() {
+            common::accept_from_airlock(carol, held.space).await;
+        }
+        if !alice.link_redeemers(link).await.unwrap().is_empty() {
+            decide(world, link, seen, CeremonyDecision::Confirm).await;
+        }
+        let waits = waits_for(alice, seen).await;
+        waits.is_some_and(|why| why.contains(what))
+    })
+    .await;
+}
+
+/// The store is slow twice for the redeemer. For the creator the broker's yes to the use of the
+/// ticket is lost, its program starts again, and the store is slow more than three times. The guest
+/// comes in, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_goes_on_through_slow_answers_to_either_side() {
+    let _turn = turn().await;
+    let clock = common::OffClock::default();
+    let mut world = clocked_world(&clock).await;
+    let (space, thread, bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 421).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+
+    failpoints::set(SLOW.0, SLOW.1);
+    for _ in 0..2 {
+        let driven = carol.endpoint.drive_pending_joins(&carol_client).await;
+        driven.unwrap();
+        let now = status(&carol.endpoint, &seen).await;
+        assert_eq!(now, JoinStatus::Pending);
+        let waits = waits_for(&carol.endpoint, &seen).await.expect("why");
+        assert!(waits.contains("too slow"), "{waits}");
+    }
+    failpoints::remove(SLOW.0);
+
+    failpoints::set(YES_LOST, Action::Error);
+    use_asked(&world, (link, &seen), (&carol, &carol_client), "failed").await;
+    failpoints::remove(YES_LOST);
+    common::stopped(&world.client).await;
+    world.alice.reopen(&world.pki).await;
+    world.client = connect(&world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+    let alice = &world.alice.endpoint;
+    failpoints::set(SLOW.0, SLOW.1);
+    for _ in 0..4 {
+        let asked = std::time::Instant::now();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        assert!(asked.elapsed() >= LOOKED_UP, "it asked again");
+        let waits = waits_for(alice, &seen).await.expect("why");
+        assert!(waits.contains("too slow"), "{waits}");
+        // It does not ask again at once.
+        let asked = std::time::Instant::now();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        assert!(asked.elapsed() < LOOKED_UP, "it waits longer each time");
+        let driven = carol.endpoint.drive_pending_joins(&carol_client).await;
+        driven.unwrap();
+        for side in [alice, &carol.endpoint] {
+            assert_eq!(status(side, &seen).await, JoinStatus::Pending);
+        }
+        let waits = waits_for(&carol.endpoint, &seen).await.expect("why");
+        assert!(waits.contains("once the server has confirmed"), "{waits}");
+        let late = carol.endpoint.cancel_redemption(space, seen.request).await;
+        assert_eq!(
+            refused(late),
+            Outcome::CasConflict,
+            "it may be let in already"
+        );
+        clock.advance(DurationMs::from_mins(1));
+    }
+    failpoints::remove(SLOW.0);
+    let parties = [(&carol.endpoint, &carol_client), (alice, &world.client)];
+    drive(&parties, "both sides are done", || async {
+        status(alice, &seen).await == JoinStatus::Admitted
+            && status(&carol.endpoint, &seen).await == JoinStatus::Admitted
+    })
+    .await;
+    assert_eq!(waits_for(&carol.endpoint, &seen).await, None);
+    let guests = alice.link_guests(space, link).await.unwrap();
+    assert_eq!(guests, [carol.principal]);
+    hears(&bob, &carol, &carol_client, text(space, thread, "here")).await;
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// The link is withdrawn while its creator still waits for the use of its ticket: both sides end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_link_ends_a_use_that_waits() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 424).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    // The ticket is redeemed before the store gets slow.
+    let parties = [(&carol.endpoint, &carol_client), (alice, &world.client)];
+    drive(&parties, "the redemption", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    failpoints::set(SLOW.0, SLOW.1);
+    use_asked(&world, (link, &seen), (&carol, &carol_client), "too slow").await;
+    failpoints::remove(SLOW.0);
+    world.client.revoke_link(space, link).await.unwrap();
+    // The server tells the guest, whatever becomes of the creator.
+    let answered = [(&carol.endpoint, &carol_client)];
+    drive(&answered, "the guest hears of it", || async {
+        status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    drive(&parties, "both sides end it", || async {
+        status(alice, &seen).await == JoinStatus::NotAdmitted
+            && status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    let members = alice.space_info(space).await.unwrap().members;
+    assert!(!members.contains(&carol.principal));
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// The server does not find the ticket, over and over, also after the device started again. The
+/// person hears that the link may be gone, and the device goes on until the person cancels or the
+/// link would have expired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ticket_that_is_not_found_is_asked_for_until_the_end_or_a_cancel() {
+    let _turn = turn().await;
+    for (seed, cancelled) in [(422, true), (423, false)] {
+        let clock = common::OffClock::default();
+        let world = clocked_world(&clock).await;
+        let (space, thread, _bob, bob_client) = room(&world).await;
+        let (mut carol, mut client) = stranger(&world, seed).await;
+        let mut asked = request(&world, space, &[thread], true);
+        asked.expiry = asked.expiry.saturating_add(DurationMs::from_days(3));
+        let (link, url) = create(&world, asked).await;
+        let seen = redeem(&world, &carol, &url).await.unwrap();
+        world.client.revoke_link(space, link).await.unwrap();
+        for tries in 1..=5 {
+            carol.endpoint.drive_pending_joins(&client).await.unwrap();
+            let now = status(&carol.endpoint, &seen).await;
+            assert_eq!(now, JoinStatus::Pending, "try {tries}");
+            let why = waits_for(&carol.endpoint, &seen).await.expect("why");
+            assert!(why.contains("slow"), "{why}");
+            assert_eq!(why.contains("ask for a new one"), tries >= 3, "{why}");
+            common::stopped(&client).await;
+            carol.reopen(&world.pki).await;
+            clock.advance(DurationMs::from_mins(1));
+            client = connect(&world, &carol);
+            client.connected(WAIT).await.unwrap();
+        }
+        if cancelled {
+            let elsewhere = rtk_types::SpaceId::from_bytes([9; 16]);
+            let (carol, request) = (&carol.endpoint, seen.request);
+            assert!(
+                carol
+                    .cancel_redemption(elsewhere, request)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let ended = carol.cancel_redemption(space, request).await.unwrap();
+            assert_eq!(ended.unwrap().status, JoinStatus::NotAdmitted);
+        } else {
+            // It never heard that its ticket was reserved, so its day has not begun.
+            clock.advance(DurationMs::from_hours(24));
+            carol.endpoint.drive_pending_joins(&client).await.unwrap();
+            let now = status(&carol.endpoint, &seen).await;
+            assert_eq!(now, JoinStatus::Pending);
+            clock.advance(DurationMs::from_hours(49));
+            carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        }
+        let now = status(&carol.endpoint, &seen).await;
+        assert_eq!(now, JoinStatus::NotAdmitted);
+        client.stop().await.ok();
+        bob_client.stop().await.ok();
+        shutdown(world).await;
+    }
+}
+
+/// A server that stays slow ends nothing. The person opens the link again, and the same redemption
+/// goes on at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_server_keeps_a_device_waiting_and_then_admits_it() {
+    let _turn = turn().await;
+    let clock = common::OffClock::default();
+    let world = clocked_world(&clock).await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 424).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let first = redeem(&world, &carol, &url).await.unwrap();
+    failpoints::set(SLOW.0, SLOW.1);
+    for _ in 0..4 {
+        let driven = carol.endpoint.drive_pending_joins(&carol_client).await;
+        driven.unwrap();
+        clock.advance(DurationMs::from_mins(1));
+    }
+    let driven = carol.endpoint.drive_pending_joins(&carol_client).await;
+    driven.unwrap();
+    failpoints::remove(SLOW.0);
+    let again = redeem(&world, &carol, &url).await.unwrap();
+    assert_eq!((again.request, &again.code), (first.request, &first.code));
+    let driven = carol.endpoint.drive_pending_joins(&carol_client).await;
+    driven.unwrap();
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let waiting = alice.link_redeemers(link).await.unwrap();
+    assert_eq!(waiting.len(), 1, "it waited no longer");
+    admit(&world, link, &url, &carol, &carol_client).await;
+    assert_eq!(status(&carol.endpoint, &first).await, JoinStatus::Admitted);
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// The broker reserves the one use of a link, its answer is lost, and then the store is slow again
+/// and again. The creator says yes meanwhile, and the guest gets in without opening the link again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approved_guest_gets_in_by_itself_after_slow_answers_and_a_restart() {
+    let _turn = turn().await;
+    let clock = common::OffClock::default();
+    let world = clocked_world(&clock).await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (mut carol, mut client) = stranger(&world, 425).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let first = redeem(&world, &carol, &url).await.unwrap();
+
+    failpoints::set(RESERVED, Action::Error);
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    failpoints::remove(RESERVED);
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    assert_eq!(alice.link_redeemers(link).await.unwrap().len(), 1);
+    failpoints::set(SLOW.0, SLOW.1);
+    for _ in 0..4 {
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        let now = status(&carol.endpoint, &first).await;
+        assert_eq!(now, JoinStatus::Pending);
+        clock.advance(DurationMs::from_mins(1));
+    }
+    failpoints::remove(SLOW.0);
+    decide(&world, link, &first, CeremonyDecision::Confirm).await;
+    alice.drive_pending_joins(&world.client).await.unwrap();
+
+    common::stopped(&client).await;
+    carol.reopen(&world.pki).await;
+    client = connect(&world, &carol);
+    client.connected(WAIT).await.unwrap();
+    let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+    drive(&parties, "the guest joins", || async {
+        for held in carol.endpoint.airlock().await.unwrap() {
+            common::accept_from_airlock(&carol, held.space).await;
+        }
+        status(alice, &first).await == JoinStatus::Admitted
+            && status(&carol.endpoint, &first).await == JoinStatus::Admitted
+    })
+    .await;
+    let guests = alice.link_guests(space, link).await.unwrap();
+    assert_eq!(guests, [carol.principal]);
+    hears(&world.alice, &carol, &client, text(space, thread, "here")).await;
+    client.stop().await.ok();
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// The answer to a redemption is lost and both sides are away for a day. The server tells the device
+/// that its reservation is over, which it could not know. The one use of the link is free again, so
+/// the device that opens the link anew is let in, though its creator had not decided about the first
+/// redemption.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reservation_whose_day_is_over_gives_the_place_back() {
+    let _turn = turn().await;
+    let away = DurationMs::from_hours(25);
+    // See `a_yes_that_ran_out_bars_nobody`: the time away lies before now.
+    let clock = common::OffClock::new(-i64::try_from(away.as_millis()).unwrap());
+    let mut world = clocked_world(&clock).await;
+    let (space, thread, bob, bob_client) = room(&world).await;
+    let (carol, mut client) = stranger(&world, 426).await;
+    let mut asked = request(&world, space, &[thread], true);
+    asked.expiry = asked.expiry.saturating_add(DurationMs::from_days(3));
+    let (link, url) = create(&world, asked).await;
+    let first = redeem(&world, &carol, &url).await.unwrap();
+    failpoints::set(RESERVED, Action::Error);
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    failpoints::remove(RESERVED);
+    let alice = &world.alice.endpoint;
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    assert_eq!(alice.link_redeemers(link).await.unwrap().len(), 1);
+
+    away_for(&mut world, &clock, &bob, (&carol, &mut client), away).await;
+    let parties = [(&carol.endpoint, &client)];
+    drive(&parties, "its reservation is over", || async {
+        status(&carol.endpoint, &first).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    let again = redeem(&world, &carol, &url).await.unwrap();
+    assert_ne!(again.request, first.request);
+    // Alice's device first hears of the new redemption, and not that the first one is over.
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    let alice = &world.alice.endpoint;
+    drive(&[(alice, &world.client)], "the new redemption", || async {
+        let waiting = alice.link_redeemers(link).await.unwrap();
+        waiting.iter().any(|seen| seen.request == again.request)
+    })
+    .await;
+    admit(&world, link, &url, &carol, &client).await;
+    let now = status(&carol.endpoint, &again).await;
+    assert_eq!(now, JoinStatus::Admitted);
+    let guests = alice.link_guests(space, link).await.unwrap();
+    assert_eq!(guests, [carol.principal]);
+    client.stop().await.ok();
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// One pass of the join driver of `who`. When it reaches `pause`, `meanwhile` happens before it goes
+/// on. Whether it reached it.
+fn held_pass(
+    who: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    pause: &mut Option<failpoints::Pause>,
+    meanwhile: impl Future<Output = ()>,
+) -> bool {
+    let runtime = tokio::runtime::Handle::current();
+    let pass = || runtime.block_on(who.drive_pending_joins(client));
+    let reached =
+        |pause: &Option<failpoints::Pause>| pause.as_ref().is_some_and(failpoints::Pause::entered);
+    tokio::task::block_in_place(|| {
+        std::thread::scope(|scope| {
+            let pass = scope.spawn(pass);
+            while !pass.is_finished() && !reached(pause) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let held = reached(pause);
+            if held {
+                // Also a failure in here lets the pass go on, which the scope waits for.
+                let _pause = pause.take();
+                runtime.block_on(meanwhile);
+                assert!(!pass.is_finished());
+            }
+            pass.join().unwrap().unwrap();
+            held
+        })
+    })
+}
+
+/// The person cancels while the server's answer to the redemption is under way. The cancel holds: the
+/// answer does not undo it, nor a restart, nor an invitation of the creator, who knows of no cancel.
+/// Opening the link anew is a new redemption, and it comes in although the creator still says yes to
+/// the first one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_holds_against_an_answer_that_is_under_way() {
+    let _turn = turn().await;
+    let clock = common::OffClock::new(-60_000);
+    let world = clocked_world(&clock).await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (mut carol, client) = stranger(&world, 430).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    clock.set(0);
+    let first = redeem(&world, &carol, &url).await.unwrap();
+
+    let mut pause = Some(failpoints::pause(RESERVED));
+    let cancel = async {
+        let cancelled = carol.endpoint.cancel_redemption(space, first.request).await;
+        let cancelled = cancelled.unwrap().expect("a redemption of its own");
+        assert_eq!(cancelled.status, JoinStatus::NotAdmitted);
+    };
+    assert!(held_pass(&carol.endpoint, &client, &mut pause, cancel));
+    assert_eq!(
+        status(&carol.endpoint, &first).await,
+        JoinStatus::NotAdmitted
+    );
+
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    decide(&world, link, &first, CeremonyDecision::Confirm).await;
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    common::stopped(&client).await;
+    carol.reopen(&world.pki).await;
+    let client = connect(&world, &carol);
+    client.connected(WAIT).await.unwrap();
+    for _ in 0..3 {
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        assert!(carol.endpoint.airlock().await.unwrap().is_empty());
+        let now = status(&carol.endpoint, &first).await;
+        assert_eq!(now, JoinStatus::NotAdmitted);
+    }
+    assert_eq!(status(alice, &first).await, JoinStatus::Pending);
+
+    // Set back, so that this one would look like the earlier one.
+    clock.set(-30_000);
+    let again = redeem(&world, &carol, &url).await.unwrap();
+    assert_ne!(again.request, first.request);
+    admit(&world, link, &url, &carol, &client).await;
+    let now = status(&carol.endpoint, &again).await;
+    assert_eq!(now, JoinStatus::Admitted);
+    assert_eq!(status(alice, &first).await, JoinStatus::NotAdmitted);
+    client.stop().await.ok();
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// The same for the creator: it takes its yes back while the server's answer about the use of the
+/// ticket is under way. The use is spent, and nobody comes in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_no_holds_against_a_use_that_is_under_way() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, client) = stranger(&world, 431).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+    drive(&parties, "the redemption", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+
+    let mut pause = Some(failpoints::pause(YES_LOST));
+    let deadline = tokio::time::Instant::now() + WAIT * 2;
+    loop {
+        assert!(tokio::time::Instant::now() < deadline, "the use is asked");
+        let no = async {
+            let declined = alice.decide_redemption(seen.request, false).await;
+            assert!(declined.unwrap());
+        };
+        if held_pass(alice, &world.client, &mut pause, no) {
+            break;
+        }
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        for held in carol.endpoint.airlock().await.unwrap() {
+            common::accept_from_airlock(&carol, held.space).await;
+        }
+    }
+    drive(&parties, "both sides end it", || async {
+        status(alice, &seen).await == JoinStatus::NotAdmitted
+            && status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    let members = alice.space_info(space).await.unwrap().members;
+    assert!(!members.contains(&carol.principal));
+    for client in [client, bob_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// The first request gets through after six hours, and the yes comes six hours later. The server's
+/// day counts for all three: both sides end at the same time, and the place is free from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_sides_and_the_server_stop_at_the_same_time() {
+    let _turn = turn().await;
+    let quarter = DurationMs::from_hours(6);
+    // See `a_yes_that_ran_out_bars_nobody`: the time away lies before now.
+    let clock = common::OffClock::new(-DurationMs::from_hours(31).as_millis().cast_signed());
+    let mut world = clocked_world(&clock).await;
+    let (space, thread, bob, bob_client) = room(&world).await;
+    let (carol, mut client) = stranger(&world, 432).await;
+    let mut asked = request(&world, space, &[thread], true);
+    asked.expiry = asked.expiry.saturating_add(DurationMs::from_days(3));
+    let (link, url) = create(&world, asked).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let expires = async |who: &rtk_sdk::Endpoint| {
+        let progress = who.join_progress(seen.request).await.unwrap();
+        progress.expect("a stored exchange").expires
+    };
+    failpoints::set(SLOW.0, SLOW.1);
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    failpoints::remove(SLOW.0);
+
+    away_for(&mut world, &clock, &bob, (&carol, &mut client), quarter).await;
+    let before = clock.now();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    let day = rtk_links::tickets::PATIENCE;
+    let until = expires(&carol.endpoint).await;
+    assert!(until >= before.saturating_add(day) && until <= clock.now().saturating_add(day));
+    let alice = &world.alice.endpoint;
+    alice.drive_pending_joins(&world.client).await.unwrap();
+
+    away_for(&mut world, &clock, &bob, (&carol, &mut client), quarter).await;
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+    assert_eq!(expires(&world.alice.endpoint).await, until);
+    // Somebody else waits for the place.
+    let (dave, mut waiting) = stranger(&world, 433).await;
+    let next = redeem(&world, &dave, &url).await.unwrap();
+
+    let left = until.saturating_since(clock.now());
+    let nearly = left.saturating_sub(DurationMs::from_mins(1));
+    common::stopped(&waiting).await;
+    away_for(&mut world, &clock, &bob, (&carol, &mut client), nearly).await;
+    waiting = connect(&world, &dave);
+    waiting.connected(WAIT).await.unwrap();
+    let alice = &world.alice.endpoint;
+    dave.endpoint.drive_pending_joins(&waiting).await.unwrap();
+    for (who, seen) in [
+        (alice, &seen),
+        (&carol.endpoint, &seen),
+        (&dave.endpoint, &next),
+    ] {
+        assert_eq!(status(who, seen).await, JoinStatus::Pending);
+    }
+    let full = waits_for(&dave.endpoint, &next).await.expect("why");
+    assert!(full.contains("too slow"), "{full}");
+
+    clock.advance(DurationMs::from_mins(1));
+    let now = status(&carol.endpoint, &seen).await;
+    assert_eq!(now, JoinStatus::NotAdmitted);
+    dave.endpoint.drive_pending_joins(&waiting).await.unwrap();
+    let reserved = dave.endpoint.join_progress(next.request).await.unwrap();
+    let reserved = reserved.unwrap().expires;
+    assert!(reserved >= until.saturating_add(day), "the place was free");
+    drive(&[(alice, &world.client)], "the yes is over", || async {
+        status(alice, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    // Dave's reservation is none of it.
+    dave.endpoint.drive_pending_joins(&waiting).await.unwrap();
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let seen = alice.link_redeemers(link).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].request, next.request);
+    for client in [client, bob_client, waiting] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// Alice and Carol are away for so long, and come back to a log that went on.
+async fn away_for(
+    world: &mut World,
+    clock: &common::OffClock,
+    bob: &Member,
+    (carol, client): (&Member, &mut rtk_sdk::BrokerClient),
+    away: DurationMs,
+) {
+    common::stopped(client).await;
+    common::stopped(&world.client).await;
+    clock.advance(away);
+    world.client = connect(world, &world.alice);
+    *client = connect(world, carol);
+    for client in [&world.client, &*client] {
+        client.connected(WAIT).await.unwrap();
+    }
+    // A daemon asks the log anew by itself; these passes have none to ask.
+    for subject in [&world.alice, bob, carol] {
+        let mut facts = subject.facts.clone();
+        facts.kt.push(world.pki.kt_current(subject.principal));
+        for reader in [&world.alice, carol] {
+            let endpoint = &reader.endpoint;
+            endpoint.record_principal(facts.clone()).await.unwrap();
+        }
+    }
+}
+
+/// The creator said yes, and then a side was away until the exchange was over. Nobody decided against
+/// the guest, so the link that still stands admits it by a new exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yes_that_ran_out_bars_nobody() {
+    let _turn = turn().await;
+    // The guest never hears the broker's answer and is away for a day. Or it answers, and its creator
+    // is away until the guest's consent of an hour ran out, or until the invitation did.
+    for (seed, answered, away, window) in [
+        (427, false, DurationMs::from_hours(25), None),
+        (428, true, DurationMs::from_hours(2), None),
+        (
+            429,
+            true,
+            DurationMs::from_mins(45),
+            Some(DurationMs::from_mins(30)),
+        ),
+    ] {
+        // The MLS library asks the machine's own clock whether a KeyPackage is valid yet, so the time
+        // away lies before now.
+        let clock = common::OffClock::new(-i64::try_from(away.as_millis()).unwrap());
+        let mut world = clocked_world(&clock).await;
+        let (space, thread, bob, bob_client) = room(&world).await;
+        let (carol, mut client) = stranger(&world, seed).await;
+        if let Some(window) = window {
+            let alice = &world.alice.endpoint;
+            let mut settings = alice.operational_defaults().await.unwrap();
+            settings.airlock_window = window;
+            alice
+                .configure_operational_defaults(settings)
+                .await
+                .unwrap();
+        }
+        let mut asked = request(&world, space, &[thread], true);
+        asked.expiry = asked.expiry.saturating_add(DurationMs::from_days(3));
+        let (link, url) = create(&world, asked).await;
+        let first = redeem(&world, &carol, &url).await.unwrap();
+
+        if !answered {
+            failpoints::set(RESERVED, Action::Error);
+        }
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        failpoints::remove(RESERVED);
+        let alice = &world.alice.endpoint;
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        decide(&world, link, &first, CeremonyDecision::Confirm).await;
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        if answered {
+            drive(
+                &[(&carol.endpoint, &client)],
+                "the guest answers",
+                || async {
+                    for held in carol.endpoint.airlock().await.unwrap() {
+                        common::accept_from_airlock(&carol, held.space).await;
+                    }
+                    let waits = waits_for(&carol.endpoint, &first).await;
+                    waits.is_some_and(|why| why.contains("once the server has confirmed"))
+                },
+            )
+            .await;
+        }
+
+        away_for(&mut world, &clock, &bob, (&carol, &mut client), away).await;
+        let alice = &world.alice.endpoint;
+        let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+        drive(&parties, "the first exchange ends", || async {
+            status(alice, &first).await == JoinStatus::NotAdmitted
+                && status(&carol.endpoint, &first).await == JoinStatus::NotAdmitted
+        })
+        .await;
+        let again = redeem(&world, &carol, &url).await.unwrap();
+        assert_ne!(again.request, first.request);
+        admit(&world, link, &url, &carol, &client).await;
+        let now = status(&carol.endpoint, &again).await;
+        assert_eq!(now, JoinStatus::Admitted);
+        let guests = alice.link_guests(space, link).await.unwrap();
+        assert_eq!(guests, [carol.principal]);
+        client.stop().await.ok();
+        bob_client.stop().await.ok();
+        shutdown(world).await;
+    }
+}
+
+/// The creator looks after its links between the server's reservation of the ticket and the exchange
+/// that the guest's next try opens. Its yes waits for that exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yes_waits_for_the_exchange_of_its_guest() {
+    let _turn = turn().await;
+    let clock = common::OffClock::default();
+    let world = clocked_world(&clock).await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, client) = stranger(&world, 434).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    failpoints::set(NO_EXCHANGE_YET, Action::Error);
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    failpoints::remove(NO_EXCHANGE_YET);
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+    for _ in 0..3 {
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        assert_eq!(status(alice, &seen).await, JoinStatus::Pending);
+    }
+    clock.advance(DurationMs::from_mins(1));
+    let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+    drive(&parties, "the guest joins", || async {
+        for held in carol.endpoint.airlock().await.unwrap() {
+            common::accept_from_airlock(&carol, held.space).await;
+        }
+        status(&carol.endpoint, &seen).await == JoinStatus::Admitted
+    })
+    .await;
+    let guests = alice.link_guests(space, link).await.unwrap();
+    assert_eq!(guests, [carol.principal]);
+    client.stop().await.ok();
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// The creator takes its yes back before the guest has the invitation. The guest hears that it is
+/// over at its next look, and nobody asks its person about an invitation that lets nobody in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_hears_a_no_that_overtook_its_invitation() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, client) = stranger(&world, 435).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    assert!(alice.decide_redemption(seen.request, false).await.unwrap());
+    drive(&[(alice, &world.client)], "the no is told", || async {
+        status(alice, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    let now = status(&carol.endpoint, &seen).await;
+    assert_eq!(now, JoinStatus::NotAdmitted);
+    assert!(carol.endpoint.airlock().await.unwrap().is_empty());
+    client.stop().await.ok();
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// What becomes of an invitation while the guest's person thinks it over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Thinking {
+    /// They no longer want what they asked for.
+    Cancels,
+    /// They decline the invitation itself.
+    Declines,
+    /// They do, and the creator's person says no while the server is told that nobody came.
+    DeclinesAndIsRefused,
+    /// The creator takes its yes back.
+    IsRefused,
+}
+
+/// The guest's person is asked before it joins. Until they accepted, they can cancel, decline or be
+/// refused: the exchange is over for the guest, and the question goes with it. The place is free for
+/// the same device too, unless the creator said no.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_can_end_until_it_is_accepted() {
+    let _turn = turn().await;
+    for (seed, thinking) in [
+        (436, Thinking::Cancels),
+        (437, Thinking::Declines),
+        (438, Thinking::DeclinesAndIsRefused),
+        (439, Thinking::IsRefused),
+    ] {
+        let world = world().await;
+        let (space, thread, _bob, bob_client) = room(&world).await;
+        let (carol, client) = stranger(&world, seed).await;
+        asks_before_joining(&world, &carol).await;
+        let alice = &world.alice.endpoint;
+        let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+        let seen = redeem(&world, &carol, &url).await.unwrap();
+        let guest = (&carol.endpoint, &client);
+        let parties = [guest, (alice, &world.client)];
+        drive(&parties, "the redemption", || async {
+            !alice.link_redeemers(link).await.unwrap().is_empty()
+        })
+        .await;
+        decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+        drive(&parties, "the person is asked", || async {
+            !carol.endpoint.airlock().await.unwrap().is_empty()
+        })
+        .await;
+        let refuse = async || {
+            let refused = alice.decide_redemption(seen.request, false).await;
+            assert!(refused.unwrap());
+        };
+        match thinking {
+            Thinking::Cancels => {
+                let cancelled = carol.endpoint.cancel_redemption(space, seen.request).await;
+                let cancelled = cancelled.unwrap().expect("a redemption of its own");
+                assert_eq!(cancelled.status, JoinStatus::NotAdmitted);
+            }
+            Thinking::Declines => {
+                carol.endpoint.decline_from_airlock(space).await.unwrap();
+                drive(&parties, "both sides end it", || async {
+                    status(alice, &seen).await == JoinStatus::NotAdmitted
+                })
+                .await;
+            }
+            Thinking::DeclinesAndIsRefused => {
+                carol.endpoint.decline_from_airlock(space).await.unwrap();
+                let mut pause = Some(failpoints::pause(LET_GO));
+                let deadline = tokio::time::Instant::now() + WAIT * 2;
+                while !held_pass(alice, &world.client, &mut pause, refuse()) {
+                    assert!(tokio::time::Instant::now() < deadline, "it is let go");
+                    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+                }
+            }
+            Thinking::IsRefused => refuse().await,
+        }
+        drive(&parties, "the guest's side is over", || async {
+            status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+        })
+        .await;
+        let asked = carol.endpoint.airlock().await.unwrap();
+        assert!(asked.is_empty(), "{thinking:?}");
+        if !matches!(thinking, Thinking::Cancels) {
+            drive(&parties, "the creator's side is over", || async {
+                status(alice, &seen).await == JoinStatus::NotAdmitted
+            })
+            .await;
+        }
+
+        let again = redeem(&world, &carol, &url).await.unwrap();
+        assert_ne!(again.request, seen.request);
+        if matches!(thinking, Thinking::Cancels | Thinking::Declines) {
+            admit(&world, link, &url, &carol, &client).await;
+            let now = status(&carol.endpoint, &again).await;
+            assert_eq!(now, JoinStatus::Admitted);
+        } else {
+            for _ in 0..3 {
+                carol.endpoint.drive_pending_joins(&client).await.unwrap();
+                alice.drive_pending_joins(&world.client).await.unwrap();
+                assert!(alice.link_redeemers(link).await.unwrap().is_empty());
+            }
+            let why = waits_for(&carol.endpoint, &again).await.expect("why");
+            assert!(why.contains("did not find the link"), "{why}");
+        }
+        client.stop().await.ok();
+        bob_client.stop().await.ok();
+        shutdown(world).await;
+    }
+}
+
+/// The use of the ticket is taken, and then the guest's consent runs out: while the Add waits to be
+/// sent, or before it was made. Nobody said no to the guest, so it comes in by the link's other use.
+/// From then on a no is too late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_whose_add_came_too_late_may_come_again() {
+    let _turn = turn().await;
+    let away = DurationMs::from_hours(2);
+    for (seed, made) in [(440, true), (441, false)] {
+        // See `a_yes_that_ran_out_bars_nobody`: the time away lies before now.
+        let clock = common::OffClock::new(-away.as_millis().cast_signed());
+        let mut world = clocked_world(&clock).await;
+        let (space, thread, bob, bob_client) = room(&world).await;
+        let (carol, mut client) = stranger(&world, seed).await;
+        let mut asked = request(&world, space, &[thread], true);
+        asked.expiry = asked.expiry.saturating_add(DurationMs::from_days(3));
+        asked.mode = rtk_links::RetrievalMode::Repeatable;
+        asked.join.as_mut().unwrap().uses = 2;
+        let (link, url) = create(&world, asked).await;
+        let seen = redeem(&world, &carol, &url).await.unwrap();
+        let alice = &world.alice.endpoint;
+        let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+        drive(&parties, "the redemption", || async {
+            !alice.link_redeemers(link).await.unwrap().is_empty()
+        })
+        .await;
+        decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+        let accepts = async || {
+            for held in carol.endpoint.airlock().await.unwrap() {
+                common::accept_from_airlock(&carol, held.space).await;
+            }
+        };
+        if made {
+            failpoints::set(HOLD, Action::Error);
+            let session = world.client.status();
+            drive(&parties, "the Add is held", || async {
+                accepts().await;
+                !matches!(*session.borrow(), ClientStatus::Connected { .. })
+            })
+            .await;
+            away_for(&mut world, &clock, &bob, (&carol, &mut client), away).await;
+            failpoints::remove(HOLD);
+        } else {
+            alice.drive_pending_joins(&world.client).await.unwrap();
+            drive(&[parties[0]], "the guest answers", || async {
+                accepts().await;
+                let waits = waits_for(&carol.endpoint, &seen).await;
+                waits.is_some_and(|why| why.contains("once the server has confirmed"))
+            })
+            .await;
+            // The hour of the consent is over in the moment between the use and the Add. Whatever else
+            // the Add needs is still fresh.
+            let first = DurationMs::from_mins(58);
+            away_for(&mut world, &clock, &bob, (&carol, &mut client), first).await;
+            let mut pause = Some(failpoints::pause(YES_LOST));
+            let rest = async || {
+                clock.advance(DurationMs::from_mins(3));
+            };
+            let deadline = tokio::time::Instant::now() + WAIT * 2;
+            let alice = &world.alice.endpoint;
+            while !held_pass(alice, &world.client, &mut pause, rest()) {
+                assert!(tokio::time::Instant::now() < deadline, "the use is taken");
+                carol.endpoint.drive_pending_joins(&client).await.unwrap();
+            }
+        }
+
+        let alice = &world.alice.endpoint;
+        let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+        drive(&parties, "both sides end it", || async {
+            status(alice, &seen).await == JoinStatus::NotAdmitted
+                && status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+        })
+        .await;
+        let again = redeem(&world, &carol, &url).await.unwrap();
+        admit(&world, link, &url, &carol, &client).await;
+        let now = status(&carol.endpoint, &again).await;
+        assert_eq!(now, JoinStatus::Admitted);
+        let late = alice.decide_redemption(again.request, false).await;
+        assert_eq!(late.unwrap_err().outcome(), Outcome::CasConflict);
+        client.stop().await.ok();
+        bob_client.stop().await.ok();
+        shutdown(world).await;
+    }
+}
+
+/// While somebody can object to a recovery of the creator's identity, no device of the creator's may
+/// invite (§4.6). That is nobody's no to the guest, whose answer waits. The guest comes in once the
+/// right is back, or by a new exchange if the reservation was over before that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_waits_while_its_creator_may_not_invite() {
+    use common::recovery;
+    let _turn = turn().await;
+    let away = DurationMs::from_hours(25);
+    // She reads of the recovery before the guest's answer, or once the use of the ticket is taken.
+    for (seed, used, outlasts) in [(442, false, false), (443, false, true), (444, true, false)] {
+        // See `a_yes_that_ran_out_bars_nobody`: the time away lies before now.
+        let clock = common::OffClock::new(-away.as_millis().cast_signed());
+        let mut world = clocked_world(&clock).await;
+        let code = recovery::with_code(&mut world.alice).await;
+        let (space, thread, bob, bob_client) = room(&world).await;
+        let (carol, mut client) = stranger(&world, seed).await;
+        let mut asked = request(&world, space, &[thread], true);
+        asked.expiry = asked.expiry.saturating_add(DurationMs::from_days(3));
+        let (link, url) = create(&world, asked).await;
+        let mut seen = redeem(&world, &carol, &url).await.unwrap();
+        let alice = world.alice.endpoint.clone();
+        let parties = [(&carol.endpoint, &client), (&alice, &world.client)];
+        drive(&parties, "the redemption", || async {
+            !alice.link_redeemers(link).await.unwrap().is_empty()
+        })
+        .await;
+        decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+
+        // Somebody else recovers her identity.
+        let (principal, device) = (world.alice.principal, world.alice.device);
+        let other = recovery::Device::new(77);
+        let at = world.pki.now();
+        let certificate = other.recovered(principal, &code, at);
+        let recovered = other.announcement(&certificate, &code);
+        let notice = recovery::journaled(&world.pki, 1, at, recovered);
+        let accepts = async || {
+            for held in carol.endpoint.airlock().await.unwrap() {
+                common::accept_from_airlock(&carol, held.space).await;
+            }
+        };
+        let reads = async |notice| alice.take_identity_notices(vec![notice]).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        if used {
+            let mut pause = Some(failpoints::pause(YES_LOST));
+            let deadline = tokio::time::Instant::now() + WAIT * 2;
+            while !held_pass(&alice, &world.client, &mut pause, async {
+                reads(notice.clone()).await;
+            }) {
+                assert!(tokio::time::Instant::now() < deadline, "the use is taken");
+                carol.endpoint.drive_pending_joins(&client).await.unwrap();
+                accepts().await;
+            }
+        } else {
+            reads(notice).await;
+        }
+        assert!(alice.high_risk_withheld(principal, device).await.unwrap());
+        drive(&parties, "the creator waits", || async {
+            accepts().await;
+            let waits = waits_for(&alice, &seen).await;
+            waits.is_some_and(|why| why.contains("right to invite"))
+        })
+        .await;
+        for _ in 0..3 {
+            for (who, client) in parties {
+                who.drive_pending_joins(client).await.unwrap();
+                assert_eq!(status(who, &seen).await, JoinStatus::Pending);
+            }
+        }
+
+        if outlasts {
+            world.alice.facts = alice.identity_facts(principal).await.unwrap();
+            away_for(&mut world, &clock, &bob, (&carol, &mut client), away).await;
+            let parties = [(&carol.endpoint, &client), (&alice, &world.client)];
+            drive(&parties, "the reservation is over", || async {
+                status(&alice, &seen).await == JoinStatus::NotAdmitted
+                    && status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+            })
+            .await;
+        }
+        let key = rtk_crypto::KeyStore::signing_key(&*world.alice.keystore, rtk_sdk::DEVICE_KEY);
+        let objection = recovery::objection(&certificate, at, &key.unwrap().unwrap());
+        let notice = recovery::journaled(&world.pki, 2, world.pki.now(), objection);
+        reads(notice).await;
+        assert!(!alice.high_risk_withheld(principal, device).await.unwrap());
+        if outlasts {
+            seen = redeem(&world, &carol, &url).await.unwrap();
+            admit(&world, link, &url, &carol, &client).await;
+        }
+        let parties = [(&carol.endpoint, &client), (&alice, &world.client)];
+        drive(&parties, "the guest comes in", || async {
+            status(&carol.endpoint, &seen).await == JoinStatus::Admitted
+        })
+        .await;
+        client.stop().await.ok();
+        bob_client.stop().await.ok();
+        shutdown(world).await;
+    }
+}
+
+/// `guest` lets its person decide about every invitation.
+async fn asks_before_joining(world: &World, guest: &Member) {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let ask = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Admission,
+        ConsentDecision::Ask,
+        None,
+        ConsentScope::Global,
+        Some(
+            guest
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_days(29)),
+        ),
+        false,
+        None,
+        None,
+    );
+    let kept = [
+        ConsentAction::Contact,
+        ConsentAction::Dispatch,
+        ConsentAction::Wake,
+    ];
+    guest
+        .narrow_consent(&world.pki, vec![ask.unwrap()], &kept)
+        .await;
 }

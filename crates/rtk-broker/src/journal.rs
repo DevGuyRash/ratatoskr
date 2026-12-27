@@ -28,7 +28,7 @@
 //! and `journal.after_apply` (in `rtk-store`), plus `broker.after_authority_commit` before the
 //! broker acts on a committed authority event.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::RwLock;
 
@@ -36,9 +36,9 @@ use rtk_crypto::ComputePool;
 use rtk_proto::{AuthorityEvent, EvidenceEvent, JournalEntry, RevocationTarget, Scope};
 use rtk_store::{
     AppendOutcome, ApplyFuture, ApplyTxn, EvidenceGap, JournalApplier, JournalHealth, JournalKind,
-    JournalStore, PrimaryStore, Qualification, RestoreDecision, RestoreFailure, SequencerLease,
-    StateTable, StoreError, decide_restore, evidence_gap_id, inspect_journal, mark_witnessed_gaps,
-    replay_journal,
+    JournalStore, PrimaryStore, Qualification, RestoreDecision, RestoreFailure, SequencedTxn,
+    SequencerLease, StateTable, StoreError, decide_restore, evidence_gap_id, inspect_journal,
+    mark_witnessed_gaps, replay_journal,
 };
 use rtk_types::{DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -364,8 +364,10 @@ pub struct RestoreReport {
 /// Track completed principal writes as well as still-blocked scopes.
 #[derive(Default)]
 struct Repairs {
-    blocked: BTreeSet<Scope>,
-    applied: std::collections::BTreeMap<PrincipalId, u64>,
+    // One gate per outstanding scope. Wait here before checking out a
+    // primary connection, never on the same PostgreSQL progress row.
+    blocked: BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>,
+    applied: BTreeMap<PrincipalId, u64>,
 }
 
 impl Repairs {
@@ -612,11 +614,7 @@ where
         // Keep the scope blocked from before the first possibly durable write until its
         // application is known complete. Dropping this future at any await must not leave a
         // committed suffix invisible to the next operation.
-        self.unrepaired
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .blocked
-            .insert(scope);
+        let writer = self.block_for_commit(scope).await?;
         let outcome = match rtk_store::commit_journal_first(
             &self.primary,
             &self.authority,
@@ -629,14 +627,13 @@ where
         .await
         {
             Ok(outcome) => {
-                self.unrepaired
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .complete(scope);
+                self.repairs().complete(scope);
+                drop(writer);
                 outcome
             }
             Err(error) => {
-                self.repair(scope).await?;
+                self.replay_authority(scope).await?;
+                drop(writer);
                 match self.appended(scope, before, key).await? {
                     // Durable in the journal and now applied: committed.
                     Some(entry) => AppendOutcome::Committed(entry.head()),
@@ -649,13 +646,38 @@ where
         Ok(outcome)
     }
 
+    fn repairs(&self) -> std::sync::MutexGuard<'_, Repairs> {
+        self.unrepaired.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Own the gate before publishing it. If the committing future is dropped,
+    /// the marker survives but the next waiter can immediately take over replay.
+    async fn block_for_commit(
+        &self,
+        scope: Scope,
+    ) -> BrokerResult<tokio::sync::OwnedMutexGuard<()>> {
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let owner = gate.clone().lock_owned().await;
+        loop {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                self.repairs().blocked.entry(scope)
+            {
+                slot.insert(gate);
+                return Ok(owner);
+            }
+            // Another event started since this caller's first settle.
+            self.settle(scope).await?;
+        }
+    }
+
+    /// Fast path for a sequencer deciding whether to discover repair dependencies.
+    pub(crate) fn has_blocked_scope(&self) -> bool {
+        !self.repairs().blocked.is_empty()
+    }
+
     /// Whether `scope`'s derived state may be behind its authority journal.
     pub(crate) fn needs_repair(&self, scope: Scope) -> bool {
-        self.unrepaired
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .blocked
-            .contains(&scope)
+        self.repairs().blocked.contains_key(&scope)
     }
 
     /// Recovery reads must honor burns at their durable commit point even when the primary
@@ -690,22 +712,34 @@ where
         Ok(burns)
     }
 
-    /// Repair `scope` if it needs it; `journal-unavailable` while it cannot be.
+    /// Share successful repair among waiters. A completed event may already
+    /// have been replaced by another one when a waiter wakes up.
     pub(crate) async fn settle(&self, scope: Scope) -> BrokerResult<()> {
-        if self.needs_repair(scope) {
-            self.repair(scope).await?;
+        loop {
+            let Some(gate) = self.repairs().blocked.get(&scope).cloned() else {
+                return Ok(());
+            };
+            let _owner = gate.lock().await;
+            if self
+                .repairs()
+                .blocked
+                .get(&scope)
+                .is_some_and(|current| Arc::ptr_eq(current, &gate))
+            {
+                return self.replay_authority(scope).await;
+            }
         }
-        Ok(())
     }
 
-    /// Apply every authority-journal entry of `scope` past the primary's `applied_through`
-    /// (§19). The scope stays blocked while this fails.
+    /// Request a replay even if no failed local commit marked the scope.
     pub(crate) async fn repair(&self, scope: Scope) -> BrokerResult<()> {
-        self.unrepaired
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .blocked
-            .insert(scope);
+        self.repairs().blocked.entry(scope).or_default();
+        self.settle(scope).await
+    }
+
+    /// Called only by the gate owner. Apply every authority entry past the
+    /// primary's applied position (§19). Failure or cancellation leaves it blocked.
+    async fn replay_authority(&self, scope: Scope) -> BrokerResult<()> {
         let replayed = replay_journal(
             &self.primary,
             &self.authority,
@@ -714,12 +748,10 @@ where
             &apply_authority::<P::ApplyTxn>,
         )
         .await;
-        let mut unrepaired = self.unrepaired.lock().unwrap_or_else(|e| e.into_inner());
         if replayed.is_ok() {
-            unrepaired.complete(scope);
+            self.repairs().complete(scope);
             Ok(())
         } else {
-            unrepaired.blocked.insert(scope);
             tracing::warn!(
                 ?scope,
                 "the authority journal could not be applied; scope blocked"
@@ -979,12 +1011,49 @@ where
             .await?)
     }
 
+    /// Inside a space write, read on its existing connection. The caller has settled
+    /// the dependencies before taking the fence. If a new repair starts meanwhile,
+    /// refuse this attempt instead of queuing a second writer behind ourselves.
+    pub(crate) async fn authority_at(
+        &self,
+        tx: Option<&mut P::Txn>,
+        scope: Scope,
+        key: rtk_proto::DedupKey,
+    ) -> BrokerResult<Option<Vec<u8>>> {
+        let Some(tx) = tx else {
+            return self.authority_state(scope, key).await;
+        };
+        self.require_settled(scope)?;
+        let mut values = tx
+            .journal_values(JournalKind::Authority, scope, &[key])
+            .await?;
+        self.require_settled(scope)?;
+        values
+            .pop()
+            .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))
+    }
+
+    fn require_settled(&self, scope: Scope) -> BrokerResult<()> {
+        if self.needs_repair(scope) {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
+        Ok(())
+    }
+
     /// The quiet hours a principal last chose, and when.
     pub(crate) async fn quiet_hours(
         &self,
         principal: PrincipalId,
     ) -> BrokerResult<Option<(Timestamp, Option<rtk_types::QuietHours>)>> {
-        self.authority_state(Scope::Principal(principal), quiet_hours_key())
+        self.quiet_hours_at(None, principal).await
+    }
+
+    pub(crate) async fn quiet_hours_at(
+        &self,
+        tx: Option<&mut P::Txn>,
+        principal: PrincipalId,
+    ) -> BrokerResult<Option<(Timestamp, Option<rtk_types::QuietHours>)>> {
+        self.authority_at(tx, Scope::Principal(principal), quiet_hours_key())
             .await?
             .map(|bytes| crate::wire::decode(&bytes))
             .transpose()
@@ -997,24 +1066,42 @@ where
         principal: PrincipalId,
         device: DeviceId,
     ) -> BrokerResult<bool> {
+        self.is_revoked_at(None, principal, device).await
+    }
+
+    pub(crate) async fn is_revoked_at(
+        &self,
+        mut tx: Option<&mut P::Txn>,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> BrokerResult<bool> {
         let scope = Scope::Principal(principal);
-        let repairs = || self.unrepaired.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [revoked_device_key(device), revoked_principal_key()];
         loop {
-            self.settle(scope).await?;
-            let version = repairs().version(principal);
-            if self
-                .primary
-                .contains_either(
-                    JournalKind::Authority,
-                    scope,
-                    [revoked_device_key(device), revoked_principal_key()],
-                )
-                .await?
-            {
+            if tx.is_some() {
+                self.require_settled(scope)?;
+            } else {
+                self.settle(scope).await?;
+            }
+            let version = self.repairs().version(principal);
+            let revoked = if let Some(tx) = tx.as_deref_mut() {
+                let values = tx
+                    .journal_values(JournalKind::Authority, scope, &keys)
+                    .await?;
+                if values.len() != keys.len() {
+                    return Err(BrokerError::refused(Outcome::JournalUnavailable));
+                }
+                values.iter().any(Option::is_some)
+            } else {
+                self.primary
+                    .contains_either(JournalKind::Authority, scope, keys)
+                    .await?
+            };
+            if revoked {
                 return Ok(true);
             }
-            let state = repairs();
-            if !state.blocked.contains(&scope) && state.version(principal) == version {
+            let state = self.repairs();
+            if !state.blocked.contains_key(&scope) && state.version(principal) == version {
                 return Ok(false);
             }
         }
@@ -1426,6 +1513,9 @@ pub(crate) fn space_state_key() -> rtk_proto::DedupKey {
 pub(crate) struct SpaceState {
     /// The next sequence number (mirrors the store's own counter; checked on every append).
     pub(crate) next_seq: rtk_types::Seq,
+    /// Sequence of the last wake checkpoint, changed atomically with its contents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) wake_seq: Option<rtk_types::Seq>,
     /// The space's current MLS epoch.
     pub(crate) epoch: u64,
     /// The roster version: bumped by every membership commit.
@@ -1442,6 +1532,9 @@ pub(crate) struct SpaceState {
     /// ([`Self::stamp`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_at: Option<Timestamp>,
+    /// Higher floor ordered by a signed control, until its envelope is published (§8.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_floor: Option<(rtk_types::Generation, rtk_types::DurationMs)>,
 }
 
 impl SpaceState {
@@ -1468,6 +1561,11 @@ impl<'de> Deserialize<'de> for SpaceState {
             changes: crate::wire::compat::Newer<Option<AuthorityChanges>>,
             #[serde(default)]
             last_at: crate::wire::compat::Newer<Option<Timestamp>>,
+            #[serde(default)]
+            wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
+            #[serde(default)]
+            pending_floor:
+                crate::wire::compat::Newer<Option<(rtk_types::Generation, rtk_types::DurationMs)>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
         Ok(Self {
@@ -1478,6 +1576,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             noticed_through: fields.noticed_through,
             changes: fields.changes.0,
             last_at: fields.last_at.0,
+            wake_seq: fields.wake_seq.0,
+            pending_floor: fields.pending_floor.0,
         })
     }
 }
@@ -1525,6 +1625,8 @@ impl Default for SpaceState {
             noticed_through: 0,
             changes: None,
             last_at: None,
+            wake_seq: None,
+            pending_floor: None,
         }
     }
 }
@@ -1661,6 +1763,12 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             AuthorityEvent::Revocation { target, at, .. } => {
                 let (_, key) = revocation_state(target);
                 tx.put(key, store_encode(at)?).await
+            }
+            AuthorityEvent::ViewConsumed { space, counter } => {
+                crate::read_claim::apply(tx, *space, counter).await
+            }
+            AuthorityEvent::SpaceClosed { space, record } => {
+                crate::closure::apply(tx, *space, record).await
             }
             AuthorityEvent::Burn(notice) => {
                 tx.burn_ciphertext(notice.seq).await?;
@@ -1814,6 +1922,76 @@ async fn record_export<T: ApplyTxn>(
     Ok(())
 }
 
+/// A token can settle only a known, undecided attempt. Check while holding the
+/// append fence so two submissions cannot both observe an undecided attempt.
+pub(crate) async fn check_reconciliation<T: ApplyTxn>(
+    tx: &mut T,
+    record: &rtk_proto::ReconciliationRecord,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let attempt = record.attempt_id.as_bytes();
+    let refused = || StoreError::Refused(Outcome::PolicyDenied);
+    let previous = tx
+        .get(reconciliation_key(record))
+        .await?
+        .map(|bytes| rtk_codec::from_slice::<rtk_proto::Resolution>(&bytes))
+        .transpose()
+        .map_err(store_invalid)?;
+    let original = tx
+        .get(state_key("attempt", attempt))
+        .await?
+        .map(|bytes| rtk_codec::from_slice::<AttemptSummary>(&bytes))
+        .transpose()
+        .map_err(store_invalid)?;
+    if let Some(original) = &original
+        && (original.request != record.request_id || original.effect_id != record.effect_id)
+    {
+        return Err(refused());
+    }
+    if let Some(proof) = &record.ceremony {
+        if proof.previous != previous || now >= proof.expiry {
+            return Err(StoreError::Refused(Outcome::PolicyInputStale));
+        }
+        let used = state_key(
+            "reconciliation-confirmation",
+            &store_encode(&proof.confirmation)?,
+        );
+        if tx.get(used).await?.is_some() {
+            return Err(refused());
+        }
+        return Ok(());
+    }
+    if original.is_none()
+        || previous.is_some()
+        || tx.get(evidence_gap_id(record.request_id)).await?.is_some()
+        || tx
+            .get(state_key(
+                "reconciliation-ended",
+                record.request_id.as_bytes(),
+            ))
+            .await?
+            .is_some()
+    {
+        return Err(refused());
+    }
+    if let Some(bytes) = tx.get(state_key("outcome", attempt)).await? {
+        let (status, _): (rtk_proto::OutcomeStatus, Option<rtk_types::Seq>) =
+            rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+        if status != rtk_proto::OutcomeStatus::Unknown {
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
+fn reconciliation_key(record: &rtk_proto::ReconciliationRecord) -> rtk_proto::DedupKey {
+    if record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16]) {
+        state_key("reconciliation-whole", record.request_id.as_bytes())
+    } else {
+        state_key("reconciliation", record.attempt_id.as_bytes())
+    }
+}
+
 /// The evidence apply handler: record broker-visible attempt metadata, outcomes, reconciler
 /// resolutions (which clear an evidence-gap mark) and approval consumptions.
 fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
@@ -1877,8 +2055,27 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
             }
             EvidenceEvent::Reconciliation(resolution) => {
                 let record = &resolution.statement;
+                if let Some(proof) = &record.ceremony {
+                    tx.put(
+                        state_key(
+                            "reconciliation-confirmation",
+                            &store_encode(&proof.confirmation)?,
+                        ),
+                        Vec::new(),
+                    )
+                    .await?;
+                }
+                if record.resolution != rtk_proto::Resolution::ConfirmedNotDone
+                    || record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
+                {
+                    tx.put(
+                        state_key("reconciliation-ended", record.request_id.as_bytes()),
+                        Vec::new(),
+                    )
+                    .await?;
+                }
                 tx.put(
-                    state_key("reconciliation", record.attempt_id.as_bytes()),
+                    reconciliation_key(record),
                     store_encode(&record.resolution)?,
                 )
                 .await?;

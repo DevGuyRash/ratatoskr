@@ -220,6 +220,18 @@ pub fn refused<T>(result: Result<T, SdkError>) -> Outcome {
     result.err().expect("refused").outcome()
 }
 
+/// Whether `device` hears nothing of the ticket of `link`, however often it asks: a link that ended,
+/// a no and a slow server are one answer to it (§13.4). Whoever holds the ticket hears that it does.
+pub async fn ticket_gone(device: &Endpoint, link: LinkId, network: &rtk_net::Network) -> bool {
+    for _ in 0..4 {
+        let answer = device.enrollment_link_answer(link, network).await;
+        if answer.map(drop).err().map(|e| e.outcome()) != Some(Outcome::TargetUnavailable) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The space's owner gives `who` the rights `names` on top of its own, at the broker too.
 pub async fn empower(world: &World, space: SpaceId, who: &Member, names: &[&str]) {
     let alice = &world.alice.endpoint;

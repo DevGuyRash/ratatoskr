@@ -94,7 +94,8 @@ impl PreparedAttachment {
 }
 pub use rtk_delivery::AttachmentInfo;
 
-fn validate_metadata(name: &str, media_type: &str) -> Result<()> {
+/// Check a proposed attachment without preparing a ciphertext upload.
+pub fn validate_metadata(name: &str, media_type: &str) -> Result<()> {
     if name.len() > 255
         || media_type.len() > 255
         || name.chars().any(char::is_control)
@@ -287,6 +288,34 @@ fn read_gate(
         return Ok(Err(Outcome::NotVisible));
     }
     crate::dispatch::retention_gate(ctx, message)
+}
+
+pub(crate) fn copy_source(
+    ctx: &mut Ctx<'_>,
+    source: MessageRef,
+    index: usize,
+    destination: SpaceId,
+    max_bytes: u64,
+) -> Result<std::result::Result<(Attachment, bool), Outcome>> {
+    if source.space != destination {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let (original, once) = match attachment(ctx, source, index)? {
+        Ok(original) => original,
+        Err(outcome) => return Ok(Err(outcome)),
+    };
+    if original.expires_at.is_some() {
+        return Ok(Err(Outcome::PolicyDenied));
+    }
+    if original.size > max_bytes {
+        return Ok(Err(Outcome::Overloaded));
+    }
+    // An in-space copy is a quote of the attachment: the author's quote policy and
+    // any published narrowing apply (§6.7, §12.9).
+    let held = crate::receive::held(ctx.tx, source)?;
+    let body = crate::receive::held_body(ctx.tx, &held)?;
+    crate::derivation::quote_consent(ctx, source, held.sender, &body)?;
+    Ok(Ok((original, once)))
 }
 
 fn attachment(
@@ -616,26 +645,13 @@ impl Endpoint {
         blobs: &B,
     ) -> Result<PreparedAttachment> {
         validate_metadata(&name, &media_type)?;
-        if source.space != destination {
-            return Err(Outcome::PolicyDenied.into());
-        }
         let (original, once, sealer, buckets) = self
             .run_changed(move |ctx| {
-                let (original, once) = match attachment(ctx, source, index)? {
-                    Ok(original) => original,
-                    Err(outcome) => return Ok(Err(outcome)),
-                };
-                if original.expires_at.is_some() {
-                    return Ok(Err(Outcome::PolicyDenied));
-                }
-                if original.size > max_bytes {
-                    return Ok(Err(Outcome::Overloaded));
-                }
-                // An in-space copy is a quote of the attachment: the author's quote policy and
-                // any published narrowing apply (§6.7, §12.9).
-                let held = crate::receive::held(ctx.tx, source)?;
-                let body = crate::receive::held_body(ctx.tx, &held)?;
-                crate::derivation::quote_consent(ctx, source, held.sender, &body)?;
+                let (original, once) =
+                    match copy_source(ctx, source, index, destination, max_bytes)? {
+                        Ok(original) => original,
+                        Err(outcome) => return Ok(Err(outcome)),
+                    };
                 let record = crate::space::load(ctx.tx, destination)?;
                 crate::space::require_sendable(&record)?;
                 Ok(Ok((

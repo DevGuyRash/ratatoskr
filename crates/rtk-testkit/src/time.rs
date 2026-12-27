@@ -1,6 +1,7 @@
 //! Controlled Tokio time for tests that also exercise real sockets and worker threads.
 
 use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::mpsc;
 use std::task::Poll;
 use std::time::Duration;
@@ -57,4 +58,11 @@ pub async fn assert_pending(future: impl Future) {
         Poll::Ready(())
     })
     .await;
+}
+
+/// Builds a large scenario in a frame of its own and hands it back behind a pointer. A test that
+/// awaits several of them in a row otherwise keeps room for each on its thread's stack, all at once.
+#[inline(never)]
+pub fn boxed<F: Future>(scenario: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(scenario())
 }

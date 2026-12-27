@@ -17,6 +17,8 @@ mod enrollment {
         Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
     }
 }
+#[path = "common/join_links.rs"]
+mod parties;
 #[path = "common/world.rs"]
 mod world;
 
@@ -914,12 +916,51 @@ async fn a_requester_that_was_away_comes_in_after_its_request_lapsed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "adds 300 members one by one; run with --ignored"]
 async fn a_stranger_joins_300_members() {
-    let world = world().await;
-    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+    // Admission capacity is independent of the host's speed. Keep the
+    // signed authority feeds fresh throughout the 299 individual commits.
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
     let alice = &world.alice;
+    // The default community stops at 100 probationary members. This
+    // community admits 299 invitees, then Carol and one link guest.
+    let template = world.pki.template(SpaceTemplate::Community);
+    let mut policy = template.policy.clone();
+    policy.probationary_member_limit = Some(301);
+    let space = alice
+        .endpoint
+        .create_named_space(
+            template,
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "Large community".into(),
+                policy: Some(policy),
+                discoverability: rtk_types::Discoverability::Listed,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                retention: None,
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .publish_space(&world.client, space)
+        .await
+        .unwrap();
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
     let mut principals = std::collections::BTreeSet::from([alice.principal]);
     for seed in 0..299 {
+        clock.advance(rtk_types::DurationMs::from_millis(500));
         let member = Member::enroll(&world.pki, 20_000 + seed, PrincipalKind::Human).await;
+        // With a KT entry the broker can verify each joiner's permission
+        // and charge that principal instead of the inviter's fallback quota.
+        publish_member(&world, &member).await;
         introduce(alice, &member).await;
         let invitation = alice
             .endpoint
@@ -940,12 +981,16 @@ async fn a_stranger_joins_300_members() {
             .prepare_introductions(&world.client, None, space, member.principal)
             .await
             .unwrap();
-        let pending = alice.endpoint.admit(offer).await.unwrap();
+        let pending = alice
+            .endpoint
+            .admit(offer)
+            .await
+            .unwrap_or_else(|err| panic!("admission {}: {err:?}", seed + 1));
         world
             .client
             .wait_accepted(pending.commit, WAIT)
             .await
-            .unwrap();
+            .unwrap_or_else(|err| panic!("commit {}: {err:?}", seed + 1));
         principals.insert(member.principal);
     }
     let carol = Member::enroll(&world.pki, 9771, PrincipalKind::Human).await;
@@ -992,6 +1037,32 @@ async fn a_stranger_joins_300_members() {
     assert_eq!(joined.members.len(), 301);
     says(&carol, &client, space, alice, "hello").await;
     says(alice, &world.client, space, &carol, "hello, Carol").await;
+    // The link path checks capacity before consuming the ticket. The guest
+    // has never met even the creator.
+    let thread = alice
+        .endpoint
+        .create_thread(space, "guests".into())
+        .await
+        .unwrap();
+    world.client.flush();
+    eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .threads(space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == thread)
+    })
+    .await;
+    let (guest, guest_client) = parties::stranger(&world, 9772).await;
+    let (link, url) =
+        parties::create(&world, parties::request(&world, space, &[thread], true)).await;
+    parties::admit(&world, link, &url, &guest, &guest_client).await;
+    let joined = guest.endpoint.space_info(space).await.unwrap();
+    assert!(principals.is_subset(&joined.members));
+    assert_eq!(joined.members.len(), 302);
+    guest_client.stop().await.ok();
     client.stop().await.ok();
     shutdown(world).await;
 }

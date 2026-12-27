@@ -65,6 +65,12 @@ pub enum SpaceKind {
     },
 }
 
+pub(crate) fn control_requirement() -> Result<rtk_types::CapabilityId> {
+    rtk_types::capabilities::SPACE_CONTROLS
+        .parse()
+        .map_err(|_| SdkError::Invalid("capability id"))
+}
+
 impl SpaceKind {
     /// Derive MLS membership, mandatory capabilities and initial principals from the
     /// authenticated space kind (§6.11). Space options may add more capabilities.
@@ -73,7 +79,7 @@ impl SpaceKind {
         me: PrincipalId,
         history_none: bool,
     ) -> Result<(GroupPolicy, Vec<PrincipalId>)> {
-        let (membership, required, principals) = match self.clone() {
+        let (membership, mut required, principals) = match self.clone() {
             SpaceKind::Group => (MembershipLock::Unlocked, BTreeSet::new(), vec![me]),
             SpaceKind::Direct { peer } => {
                 let direct = "space.direct"
@@ -121,6 +127,7 @@ impl SpaceKind {
                 )
             }
         };
+        required.insert(control_requirement()?);
         let group = GroupPolicy {
             required,
             membership,
@@ -139,6 +146,10 @@ impl SpaceKind {
     /// Check the invitation's membership and mandatory capabilities before
     /// using its group policy to select contact or admission consent.
     pub fn verify_membership(&self, creator: PrincipalId, group: &GroupPolicy) -> Result<()> {
+        let controls = control_requirement()?;
+        if !group.required.contains(&controls) {
+            return Err(Outcome::UnsupportedRequirement { id: controls }.into());
+        }
         let (expected, _) = self.initial_group(creator, false)?;
         if group.membership != expected.membership || !expected.required.is_subset(&group.required)
         {
@@ -597,16 +608,15 @@ impl SpacePolicy {
             .values()
             .filter_map(|role| role.statement.expires);
         let grants = self.grants.iter().flat_map(|grant| &grant.statement.grants);
+        // Roles end at their timestamp. A grant includes its last millisecond.
         let mut ends: Vec<_> = roles
-            .chain(grants.map(|grant| grant.expiry))
+            .chain(grants.map(|grant| grant.expiry.saturating_add(DurationMs::from_millis(1))))
             .filter(|end| *end > now)
             .collect();
         ends.sort_unstable();
-        ends.into_iter().find(|end| {
-            // A grant still counts at the instant it ends.
-            let after = end.saturating_add(DurationMs::from_millis(1));
-            !self.holds_at(principal, right, after)
-        })
+        ends.dedup();
+        ends.into_iter()
+            .find(|end| !self.holds_at(principal, right, *end))
     }
 
     pub(crate) fn permitted(&self, principal: PrincipalId, right: &str) -> bool {
@@ -790,9 +800,11 @@ pub(crate) struct SpaceRecord {
     pub erasure_pending: bool,
     /// The newest invitation used to admit this device, for its policy.
     pub invitation: Option<Signed<Invitation>>,
-    /// When this endpoint created or joined the space: `rtk dm` reuses the pair's most
-    /// recent direct space.
+    /// Local start of the wait for newcomer state confirmation.
     pub opened_at: Timestamp,
+    /// Sequencer time of the Add that brought the pair together (§6.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_at: Option<Timestamp>,
     /// The creator's statement of the policy, passed on in every invitation.
     pub policy_statement: Signed<PolicyStatement>,
 }
@@ -808,6 +820,11 @@ pub(crate) fn direct_peer(record: &SpaceRecord, me: PrincipalId) -> Option<Princ
 }
 
 impl SpaceRecord {
+    /// Both peers see the sequenced join time, even when Welcomes arrive out of order.
+    pub(crate) fn direct_order(&self) -> (Option<Timestamp>, SpaceId) {
+        (self.paired_at, self.space)
+    }
+
     /// The name its members gave it, or what kind of space it is.
     pub fn shown_name(&self) -> String {
         match self.policy.name.as_str() {
@@ -1063,7 +1080,7 @@ pub(crate) fn check_policy(
 /// consent manifest is evaluated against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invitation {
-    /// Inviter-authenticated prior ranges and admission facts; expiry never erases them.
+    /// Legacy invitation-time inputs. New invitations hand them over only with the Welcome.
     pub label_snapshot: crate::LabelStateSnapshot,
     /// The space.
     pub space: SpaceId,
@@ -1792,7 +1809,9 @@ impl Endpoint {
                     record.state == SpaceState::Active && direct_peer(record, me) == Some(peer)
                 })
                 .collect();
-            open.sort_by_key(|record| (record.opened_at, record.space));
+            // Arrival order differs across devices. Tied and legacy conversations
+            // without a shared timestamp have the same ID ordering everywhere.
+            open.sort_by_key(SpaceRecord::direct_order);
             let Some(facts) = facts::load(ctx.tx, peer)? else {
                 return Ok(open.pop().map(|record| record.space));
             };
@@ -2520,19 +2539,29 @@ fn create_space(
 /// Whether the creator may hold what the space's policy gives it (F1). It is asked once the policy
 /// is final: a creator may choose a floor of its own (§6.15).
 pub(crate) fn require_creator_floor(ctx: &Ctx<'_>, policy: &SpacePolicy) -> Result<()> {
+    own_floor(ctx, policy, &expected_rights(policy, ctx.principal()?))
+}
+/// Whether this device is at the floor a space with `policy` sets for `rights` (§25 F1).
+fn own_floor(ctx: &Ctx<'_>, policy: &SpacePolicy, rights: &BTreeSet<Right>) -> Result<()> {
     if policy.kind != SpaceKind::Group {
         return Ok(());
     }
-    let me = ctx.principal()?;
     crate::posture::floor(
         ctx.tx,
         ctx.now,
         &ctx.inner.trust,
         &policy.policy,
-        me,
+        ctx.principal()?,
         ctx.inner.device,
-        &expected_rights(policy, me),
+        rights,
     )
+}
+/// Whether this device may use its `invite` in `space` at the moment, whoever comes by it: its
+/// principal's recovery window withholds that right (§4.6), and so does the floor for it. Without
+/// the right itself no link of this device stands ([`SpacePolicy::stands`]).
+pub(crate) fn require_own_invite(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    crate::identity_journal::require_high_risk(ctx)?;
+    own_floor(ctx, &load(ctx.tx, space)?.policy, &rights(&["invite"]))
 }
 
 /// What every member and invitee reads where the space lowered F1's floor.
@@ -2719,6 +2748,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
         erasure_pending: false,
         invitation: None,
         opened_at: ctx.now,
+        paired_at: None,
         policy_statement: planned.statement,
     };
     store(ctx.tx, &record)?;
@@ -2811,6 +2841,10 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         "{label_text}\n{}",
         crate::reporting::label_line(&record.policy)
     );
+    for line in crate::operator_labels::Route::current(ctx, space, Some(&roster))?.disclosure() {
+        label_text.push('\n');
+        label_text.push_str(&line);
+    }
     if record.policy.kind == SpaceKind::Group && record.policy.policy.floor.without_separation() {
         label_text = format!("{label_text}\n{WITHOUT_SEPARATION}");
     }
@@ -3118,7 +3152,6 @@ fn invite_by(
     }
     check_note(note.as_deref())?;
     let mut policy = record.policy.clone();
-    let mut label_snapshot = Default::default();
     if link.is_some() {
         // Whoever redeemed a link is a stranger until it joins, and a roster is for members
         // (§13.9). It gets the space's own terms, which their author signed without any member's
@@ -3134,10 +3167,9 @@ fn invite_by(
             .rights
             .entry(invitee)
             .or_insert_with(|| expected_rights(&record.policy, invitee));
-        label_snapshot = crate::label_state::snapshot(ctx, space)?;
     }
     let invitation = Invitation {
-        label_snapshot,
+        label_snapshot: Default::default(),
         space,
         inviter: me,
         inviter_device: ctx.inner.device,
@@ -3262,6 +3294,9 @@ fn verify_invitation_signature(
         &statement.policy,
         &statement.policy_statement,
     )?;
+    // Name the peer's missing requirement before checking for omissions from
+    // our own minimum. Check before answering the invitation or accepting a Welcome.
+    rtk_proto::check_requirements(&ctx.inner.supported, &statement.group.required)?;
     statement
         .policy
         .kind
@@ -3670,9 +3705,12 @@ fn consider_by(
             let statement = &invitation.statement;
             let direct = matches!(statement.group.membership, MembershipLock::Pair(..));
             let who = crate::Who::of(ctx, statement.inviter)?;
+            let foreign_sequencer = crate::sequencer::named(ctx, statement.sequencer)?
+                .map(|partner| rtk_proto::BrokerId::from_key(&partner.key));
             let decision = if introduction && direct {
                 crate::ceremony::TypedDecision::IntroductionAccept(
                     crate::ceremony::IntroductionDecision {
+                        foreign_sequencer,
                         sender: who.clone(),
                         invitation_digest: invitation_digest(&invitation)?,
                         space: statement.space,
@@ -3681,6 +3719,7 @@ fn consider_by(
             } else {
                 crate::ceremony::TypedDecision::AirlockAsk(Box::new(
                     crate::ceremony::AirlockDecision {
+                        foreign_sequencer,
                         space: statement.space,
                         inviter: who.clone(),
                         direct,
@@ -4536,15 +4575,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     if record.policy.kind == SpaceKind::Group
         && let Some(right) = right_name(admission_right)
     {
-        crate::posture::floor(
-            ctx.tx,
-            ctx.now,
-            &ctx.inner.trust,
-            &record.policy.policy,
-            me.principal,
-            me.device,
-            &rights(&[right]),
-        )?;
+        own_floor(ctx, &record.policy, &rights(&[right]))?;
         let conferred = BTreeMap::from([(me.principal, rights(&[right]))]);
         let own = std::slice::from_ref(&me);
         admitter = crate::authority::postures(ctx, &record, own, &conferred)?.pop();
@@ -4655,7 +4686,7 @@ pub(crate) fn link_grant(
     crate::identity_card::require_carried(
         ctx,
         staged.record.space,
-        &offer.invitation,
+        offer,
         mls,
         &staged.introduced,
     )?;
@@ -4791,7 +4822,7 @@ fn admit_device(
             replaces,
         },
     )?;
-    crate::identity_card::hold(ctx, space, commit, &offer.invitation, mls, &introduced)?;
+    crate::identity_card::hold(ctx, space, commit, &offer, mls, &introduced)?;
     let right = right_name(admission.committer.statement.right);
     outbox::commit_rests_on(ctx, &record, commit, right, Some(until))?;
     record.pending_commit = Some(commit);
@@ -5155,6 +5186,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         policy_statement: invitation.statement.policy_statement.clone(),
         invitation: Some(invitation),
         opened_at: ctx.now,
+        paired_at: None,
     };
     store(ctx.tx, &record)?;
     crate::let_in::joined(ctx, space, rejoined && !returns)?;
@@ -5170,7 +5202,17 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         &welcome.state,
     );
     ctx.now = local_now;
-    let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());
+    let labels = accepted?;
+    if labels.is_some() && !statement.label_snapshot.declarations.is_empty() {
+        // A newer snapshot supersedes the invitation but cannot excuse a forged declaration.
+        crate::label_state::check_snapshot(
+            ctx,
+            space,
+            &statement.label_snapshot,
+            commit.delivered_at,
+        )?;
+    }
+    let labels = labels.as_ref().unwrap_or(&statement.label_snapshot);
     crate::secret_standing::joined(ctx, space, commit_seq)?;
     let record = load(ctx.tx, space)?;
     crate::transparent::joined(ctx, space, known.as_ref(), &record.policy)?;
@@ -5179,10 +5221,10 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         // Whether its right went and came back meanwhile, the state it was handed does not say.
         crate::links::left(ctx, space)?;
     }
-    crate::label_state::accept_snapshot(ctx, space, &labels, commit.delivered_at)?;
     let members = crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space).info(p, v)?.members)
     })?;
+    crate::label_state::accept_snapshot(ctx, space, labels, commit.delivered_at, &members)?;
     if right == AdmissionRight::StandIn
         && !admission_policy(&record, &members, commit.delivered_at).stands_in(statement.invitee)
     {
@@ -5372,8 +5414,7 @@ pub(crate) fn commit_accepted(
             &removes,
         )?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
-            let by_link = welcome.invitation.statement.link.is_some();
-            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, by_link)?;
+            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, &welcome)?;
             ctx.tx.put(kind::WELCOME, &entry.id.0, &welcome)?;
         }
     }
@@ -5609,7 +5650,9 @@ pub(crate) fn record_commit(
         let removes: Vec<DeviceId> = summary.removes.iter().map(|r| r.device).collect();
         crate::calls::commit_applied(ctx, space, summary.to_epoch, admitted_at, &adds, &removes)?;
     }
-    if record.state != SpaceState::Removed {
+    if record.state == SpaceState::Removed {
+        outbox::removed(ctx, space)?;
+    } else {
         let at = (seq, admitted_at);
         let removes = &summary.removes;
         crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;

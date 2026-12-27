@@ -24,6 +24,19 @@ fn endpoint_clock_behind_sequencer_does_not_refuse_live_delivery() {
 fn envelope_defaults_prohibited_infinite_ceiling_and_default_trigger() {
     let e = Envelope::new(DurationMs::ZERO, Ceiling::Default, true, Generation(1)).unwrap();
     assert_eq!(e.retention.ceiling(), Some(defaults::BURN_CEILING));
+    let held = Envelope::new(
+        DurationMs::from_days(91),
+        Ceiling::Default,
+        true,
+        Generation(1),
+    )
+    .unwrap();
+    assert_eq!(held.retention.floor(), DurationMs::from_days(91));
+    assert_eq!(held.retention.ceiling(), None);
+    assert_eq!(
+        default_ceiling(DurationMs::from_days(12), DurationMs::from_days(12)),
+        Some(DurationMs::from_days(12))
+    );
     assert_eq!(
         Envelope::new(DurationMs::ZERO, Ceiling::Default, false, Generation(1))
             .unwrap()

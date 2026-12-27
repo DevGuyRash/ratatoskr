@@ -11,8 +11,8 @@
 //!   ([`hand_over`]).
 use super::{
     CUSTODIAN_USER, RUNTIME, Service, custody_root,
-    install::{mkdir, remove_tree, replace},
-    installation::{Stamp, credential_file, read_root_owned, stamp},
+    install::{mkdir, remove, replace},
+    installation::{Stamp, check_path, credential_file, read_root_owned, stamp},
     launchd::{HANDED, LOGS, handed, log},
 };
 use crate::{Error, Result};
@@ -345,49 +345,86 @@ fn create_log(label: &str, (uid, gid): (u32, u32)) -> Result<()> {
     owned(&file, uid, gid)
 }
 
-/// Give each service and each custodian the seeds it uses, readable by it alone. Only root can
-/// change them or put others there.
-pub(super) fn hand_over(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
-    let give = |label: &str, user: &str, service: Service, names: &[&str]| {
-        let (uid, _) = account(user)?;
-        let directory = handed(label);
-        mkdir(&directory, 0o755)?;
-        for name in names {
-            let seed =
-                zeroize::Zeroizing::new(read_root_owned(&credential_file(service, name), 32)?);
-            replace(&directory.join(name), &seed, 0o400, uid)?;
-        }
-        Ok::<_, Error>(())
-    };
-    for service in services {
-        give(
-            &service.launchd_label(),
-            &service.user(),
-            *service,
-            &["link", "api"],
-        )?;
-        give(
-            &service.custodian_launchd_label(),
-            CUSTODIAN_USER,
-            *service,
+/// The two launchd jobs and the credentials each receives.
+fn jobs(service: Service) -> [(String, String, &'static [&'static str]); 2] {
+    [
+        (service.launchd_label(), service.user(), &["link", "api"]),
+        (
+            service.custodian_launchd_label(),
+            CUSTODIAN_USER.to_owned(),
             &["link"],
-        )?;
+        ),
+    ]
+}
+
+/// Give each service and each custodian the seeds it uses, readable by it alone.
+pub(super) fn hand_over(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
+    for &service in services {
+        for (label, user, names) in jobs(service) {
+            let (uid, _) = account(&user)?;
+            let directory = handed(&label);
+            mkdir(&directory, 0o755)?;
+            for name in names {
+                let seed =
+                    zeroize::Zeroizing::new(read_root_owned(&credential_file(service, name), 32)?);
+                replace(&directory.join(name), &seed, 0o400, uid)?;
+            }
+        }
     }
     Ok(())
 }
 
-/// Remove the seeds that `service` and its custodian were handed.
+/// The shared directories can contain unrelated files, even after installation.
+fn remove_if_empty(directory: &Path) -> Result<()> {
+    match fs::remove_dir(directory) {
+        Err(e)
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Err(e.into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Do not adopt an existing log or credential directory for a new service.
+pub(super) fn check_new_service(service: Service) -> Result<()> {
+    for (label, _, _) in jobs(service) {
+        for path in [log(&label), handed(&label)] {
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    return Err(Error::denied(
+                        "service log or credential directory already exists",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove only the logs and seeds this service and its custodian received.
 pub(super) fn take_back(_root: &Path, service: Service) -> Result<()> {
-    for label in [service.launchd_label(), service.custodian_launchd_label()] {
-        remove_tree(&handed(&label))?;
+    check_path(Path::new(LOGS))?;
+    for (label, _, names) in jobs(service) {
+        let directory = handed(&label);
+        check_path(&directory)?;
+        for name in names {
+            remove(&directory.join(name))?;
+        }
+        remove_if_empty(&directory)?;
+        remove(&log(&label))?;
     }
     Ok(())
 }
 
-/// Remove what the services share beside their files.
 pub(super) fn clear(_root: &Path) -> Result<()> {
     for directory in [HANDED, RUNTIME, LOGS] {
-        remove_tree(Path::new(directory))?;
+        remove_if_empty(Path::new(directory))?;
     }
     Ok(())
 }

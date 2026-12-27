@@ -46,13 +46,21 @@ pub fn live_retention(
     } else {
         ceiling
     };
-    RetentionClass::new(floor, ceiling).ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
+    RetentionClass::new(floor, ceiling)
+        .map(|class| class.with_attachment_deadline(sent.attachment_deadline()))
+        .ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     pub retention: RetentionClass,
     pub generation: Generation,
+}
+
+/// A configured default cannot shorten a mandatory retention floor (§8.3).
+/// Explicit finite ceilings are validated separately and never discarded.
+pub fn default_ceiling(floor: DurationMs, configured: DurationMs) -> Option<DurationMs> {
+    (configured >= floor).then_some(configured)
 }
 
 impl Envelope {
@@ -63,7 +71,7 @@ impl Envelope {
         generation: Generation,
     ) -> Result<Self, Error> {
         let ceiling = match ceiling {
-            Ceiling::Default if burn_enabled => Some(defaults::BURN_CEILING),
+            Ceiling::Default if burn_enabled => default_ceiling(floor, defaults::BURN_CEILING),
             Ceiling::Default | Ceiling::Infinite => None,
             Ceiling::Finite(c) => Some(c),
         };
@@ -297,8 +305,12 @@ impl AcceptanceContract {
         let end = self.retain_until()?;
         let conflict = || Error::Refused(Outcome::BurnConflictsAcceptanceContract);
         if envelope
-            .ceiling_at(sequenced_at)?
+            .retention
+            .attachment_deadline()
             .is_some_and(|at| at < end)
+            || envelope
+                .ceiling_at(sequenced_at)?
+                .is_some_and(|at| at < end)
         {
             return Err(conflict());
         }

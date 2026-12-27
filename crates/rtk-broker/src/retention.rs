@@ -147,7 +147,7 @@ where
                 continue;
             };
             if let Some(at) = rtk_retention::policy::next_deadline(
-                &retention_envelope(&message.header.statement, policy)?,
+                &retention_envelope(&message.header.statement, policy, None)?,
                 &message.header.statement.burn_class,
                 message.accepted_at,
                 None,
@@ -198,8 +198,9 @@ where
 pub(super) fn retention_envelope(
     header: &rtk_proto::PublicHeader,
     policy: Option<(Generation, rtk_types::RetentionClass)>,
+    pending: Option<(Generation, DurationMs)>,
 ) -> BrokerResult<Envelope> {
-    Ok(match policy {
+    let mut envelope = match policy {
         Some((generation, retention)) => Envelope {
             retention: rtk_retention::policy::live_retention(retention, header.retention_class)
                 .map_err(|e| BrokerError::from_outcome(&e))?,
@@ -209,7 +210,18 @@ pub(super) fn retention_envelope(
             retention: header.retention_class,
             generation: header.policy_generation,
         },
-    })
+    };
+    // A role or listing change can advance the broker generation without
+    // publishing an envelope. Only a newer retention publication lifts this fence.
+    if let Some((generation, floor)) = pending
+        && policy.is_none_or(|(published, _)| published <= generation)
+    {
+        let hold = rtk_types::RetentionClass::new(floor, None)
+            .ok_or(BrokerError::refused(Outcome::Malformed))?;
+        envelope.retention = rtk_retention::policy::live_retention(hold, envelope.retention)
+            .map_err(|e| BrokerError::from_outcome(&e))?;
+    }
+    Ok(envelope)
 }
 
 /// What the event triggers of one message have come to.
@@ -240,7 +252,7 @@ where
         sequenced_at: Timestamp,
     ) -> BrokerResult<Option<Timestamp>> {
         let deadline = rtk_retention::policy::next_deadline(
-            &retention_envelope(header, self.retention_policy)?,
+            &retention_envelope(header, self.retention_policy, self.state.pending_floor)?,
             &header.burn_class,
             sequenced_at,
             None,
@@ -372,6 +384,7 @@ where
         }
         let shared = self.shared.clone();
         let now = self.now();
+        let now = self.state.last_at.map_or(now, |last| last.max(now));
         let full_scan = targets.is_none();
         if full_scan && self.retention_next.is_none_or(|at| at > now) {
             return Ok(());
@@ -450,7 +463,8 @@ where
                     seq: item.seq,
                     header_digest: message.header.digest()?,
                 };
-                let envelope = retention_envelope(header, self.retention_policy)?;
+                let envelope =
+                    retention_envelope(header, self.retention_policy, self.state.pending_floor)?;
                 let mut copy = RecipientCopy::new(
                     target,
                     self.roster
@@ -471,7 +485,9 @@ where
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 let authorization = match (decision.burn, fired.event) {
                     (BurnDecision::Delete(BurnCause::Ceiling), _) => BurnAuthorization::Ceiling {
-                        policy_generation: envelope.generation,
+                        // A rights-only publication carries the same envelope forward.
+                        // A newcomer can verify the generation it joined under.
+                        policy_generation: self.policy.generation,
                     },
                     (
                         BurnDecision::Delete(BurnCause::Trigger(
@@ -522,7 +538,7 @@ where
                 let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice()?);
                 let mut tx = self.begin(lease).await?;
                 let (inputs, mut history) =
-                    crate::delivery_outcome::for_burn(&mut tx, target).await?;
+                    crate::delivery_outcome::for_burn(&mut tx, target, self.state).await?;
                 let ceiling = if matches!(
                     tombstone.statement.burn_authorization,
                     BurnAuthorization::Ceiling { .. }

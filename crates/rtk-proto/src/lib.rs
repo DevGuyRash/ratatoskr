@@ -132,7 +132,7 @@ mod receipt;
 mod session;
 pub mod sign;
 
-pub use annotation::{DeliveryAnnotation, SignedAnnotation, WAKE_WINDOW};
+pub use annotation::{DeliveryAnnotation, SignedAnnotation, WAKE_WINDOW, WakeJoin};
 pub use approval::{
     Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, args_digest, operation_digest,
 };
@@ -177,14 +177,15 @@ pub use custodian::{
 };
 pub use effect::{
     ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,
-    DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent, ExtKey, OutcomeRecord,
-    OutcomeStatus, RecipientClass, ReconciliationRecord, Resolution,
+    DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent, ExtKey, GapResolution,
+    OutcomeRecord, OutcomeStatus, RecipientClass, ReconciliationCeremony, ReconciliationCommit,
+    ReconciliationRecord, Resolution,
 };
 pub use error::ProtoError;
 pub use frame::{
     AttemptAck, AttemptAppend, CursorEnd, CursorRead, Deliver, Denial, Frame, FrameBody,
-    FrameTransport, MAX_FRAME_LEN, MemoryTransport, Overloaded, Receipts, Refused, SendAccepted,
-    SendMessage, TransportError, caps, ops,
+    FrameTransport, JoinedDelivery, MAX_FRAME_LEN, MemoryTransport, Overloaded, Receipts, Refused,
+    SendAccepted, SendMessage, TransportError, caps, ops,
 };
 pub use header::{
     AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink,

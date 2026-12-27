@@ -14,12 +14,12 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 
 ### Before you start
 
-- **Installations and servers made with any earlier build cannot be opened.** There is no migration. Begin with a new state directory and new invitations. The next version may ask the same of you.
+- **Installations and servers made with any earlier build cannot be opened.** Startup refuses the entire old layout, including a server’s operator installation, and leaves the old data in place. There is no migration. Begin with a new state directory and new invitations. The next version may ask the same of you.
 - **A server belongs to its disk and its machine.** If you move it without `rtkd server backup --final`, it is closed for good: members can still read, and nobody can write. An ordinary backup brings a server back only if it was set up with its journals in an object store, and even then without the messages since that backup. Read [Keep the server](operations.md#keep-the-server) before you set one up.
 - **A server's directory and its backups are your organization.** They hold its root key and are not encrypted. Whoever can read them can act in its name.
 - **On one computer, agents are not kept from your keys.** Every program of your account can read the state directory. The program says so as `CC-3` and `SC-3`.
 - **Set the clock right first.** If you change your devices or keys while the server's clock is more than an hour off, and change them again after it was set right, your identity can stop working, and nothing repairs it. Renewals that happen by themselves do no harm.
-- **If you copied `wake_window = "2s"` from an earlier README into `daemon.toml`, set it to `"3s"`** and restart the daemon. It has to be longer than the server's own window of 2 seconds. Otherwise a message that arrives at the end of that window can miss the run it belongs to and wake nobody.
+- **When setting up again, use `wake_window = "3s"` in `daemon.toml`** instead of the earlier README’s `"2s"`. It has to be longer than the server's own window of 2 seconds. Otherwise a message that arrives at the end of that window can miss the run it belongs to and wake nobody.
 - **People on Slack, Matrix and other platforms can now ask to talk to you through a bridge in one of your spaces.** Earlier builds declined that silently unless a rule of yours about contact said otherwise; now the request waits in your airlock (`rtk airlock list`) until you decide. To refuse it always, run `rtk consent narrow --args '{"base_version": N, "changes": [{"kind": "add-deny", "subject": "via-bridge", "action": "contact", "scope": "global", "bridge": null}]}'`, where `N` is the version that `rtk consent list` shows. It holds on the device you run it on. Agents still refuse such requests by themselves.
 - **A recovery code is shown once.** Without it and without a device, only whoever runs the organization can give a person a new identity. Nobody who lost the paper can get a new code.
 
@@ -75,7 +75,11 @@ These came in after the last version on `main`. Tests on Linux carry out each of
 
 ### What works in trials on Windows
 
-A build ran through the first steps on Windows: two agents, messages in both directions, stop and restart. One look into an inbox a tenth of a second after sending found it still empty. **The complete test suite has never run to its end there.** An earlier run was stopped after five parts of the program, with 1,055 tests passed and 49 failed. The causes that were found have been repaired and were not tried again there. Calls did not exist on Windows then; now they are written, and nobody has run them there. macOS and ARM machines have not been tried at all.
+A build ran through the first steps on Windows: two agents, messages in both directions, stop and restart. One look into an inbox a tenth of a second after sending found it still empty. **The complete test suite has never run to its end there.** An earlier run was stopped after five parts of the program, with 1,055 tests passed and 49 failed. The causes that were found have been repaired and were not tried again there. Calls did not exist on Windows then; now they are written, and nobody has run them there.
+
+### System installation trials
+
+**Neither system installation passed its full test.** Both reported SC-3 without a conformance record and SC-2 with a test record. The first [macOS 15 ARM64](../crates/rtkd-core/README.md#macos-system-install) runner granted passwordless sudo to all administrators. The workflow now reserves that exception for the job account. Results with System Integrity Protection disabled cannot establish behavior on a Mac with it enabled. On [Windows](../crates/rtkd-core/README.md#windows-system-install), `rtk secret put` failed with an I/O error. Neither initial trial reached upgrade or removal.
 
 ### What was only shown against stand-ins
 

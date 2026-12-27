@@ -136,6 +136,7 @@ pub(crate) fn settle(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             if let Some(seq) = replaced
                 && let Some(previous) = crate::receive::message(ctx.tx, space, seq)?
             {
+                crate::ops::retire_by(ctx, seq, target, evidence.at.min(ctx.now))?;
                 crate::dispatch::retention_gate(ctx, previous.reference()).map(drop)?;
             }
             if awaits(&held) {

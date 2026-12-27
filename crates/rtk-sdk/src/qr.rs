@@ -1,6 +1,6 @@
 //! Bounded SDK QR transport for signed bundles (§5.1, C1). Rendering/scanning pixels belongs
 //! to the frontend; this receiver owns one reassembly and applies only a complete signed file.
-use crate::{BundleImport, Endpoint, Result};
+use crate::{BundleHandoff, BundleImport, Endpoint, Result};
 use rtk_proto::{QrPart, QrReassembly};
 use rtk_types::{Outcome, Param, Seq, SpaceId, Timestamp};
 
@@ -72,32 +72,78 @@ impl Endpoint {
         after: Seq,
         include_outbox: bool,
     ) -> Result<Vec<Vec<Vec<u8>>>> {
-        // A printable byte-mode symbol at error correction M fits 2,331 bytes.
-        // Leave room for the RCE envelope, base64url and the scanner prefix.
-        let data_len = 1024;
-        let settings = self.operational_defaults().await?;
-        let max_parts = usize::try_from(settings.bundle_max_qr_parts)
-            .unwrap_or(usize::MAX)
-            .min(rtk_proto::MAX_QR_PARTS);
-        let files = self
-            .export_bundle_with_options(
-                space,
-                after,
-                data_len * max_parts,
-                rtk_proto::MAX_BUNDLE_ITEMS,
-                include_outbox,
-            )
-            .await?;
+        let (files, receipt) = self.qr_files(space, after, include_outbox).await?;
         let mut sequences = Vec::new();
         for bytes in files {
-            let id = self.run(|ctx| Ok(ctx.random::<16>())).await?;
-            sequences.push(
-                rtk_proto::qr_parts(id, &bytes, data_len)?
-                    .iter()
-                    .map(QrPart::encode)
-                    .collect::<std::result::Result<_, _>>()?,
-            );
+            sequences.push(self.encode_sequence(&bytes).await?);
         }
+        self.publish_bundles(vec![receipt]).await?;
         Ok(sequences)
     }
+
+    /// Export one sequence. Return the opaque continuation to the same request
+    /// until it is absent. A stale continuation requires a new export.
+    pub async fn export_qr_page(
+        &self,
+        spaces: Vec<SpaceId>,
+        after: Seq,
+        include_outbox: bool,
+        cursor: Option<String>,
+    ) -> Result<(Vec<Vec<u8>>, Option<String>)> {
+        let (parts, next, receipt) = self
+            .stage_qr_page(spaces, after, include_outbox, cursor)
+            .await?;
+        self.publish_bundles(vec![receipt]).await?;
+        Ok((parts, next))
+    }
+
+    /// As [`Self::stage_bundle_files`] for a single QR sequence.
+    pub async fn stage_qr_page(
+        &self,
+        spaces: Vec<SpaceId>,
+        after: Seq,
+        include_outbox: bool,
+        cursor: Option<String>,
+    ) -> Result<(Vec<Vec<u8>>, Option<String>, BundleHandoff)> {
+        let (bytes, next, receipt) = self
+            .run(move |ctx| crate::bundle::qr_page(ctx, &spaces, after, include_outbox, cursor))
+            .await?;
+        Ok((self.encode_sequence(&bytes).await?, next, receipt))
+    }
+
+    async fn qr_files(
+        &self,
+        space: SpaceId,
+        after: Seq,
+        include_outbox: bool,
+    ) -> Result<(Vec<Vec<u8>>, BundleHandoff)> {
+        let settings = self.operational_defaults().await?;
+        self.stage_bundle_files(
+            space,
+            after,
+            file_limit(settings.bundle_max_qr_parts),
+            rtk_proto::MAX_BUNDLE_ITEMS,
+            include_outbox,
+        )
+        .await
+    }
+
+    async fn encode_sequence(&self, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let id = self.run(|ctx| Ok(ctx.random::<16>())).await?;
+        Ok(rtk_proto::qr_parts(id, bytes, DATA_LEN)?
+            .iter()
+            .map(QrPart::encode)
+            .collect::<std::result::Result<_, _>>()?)
+    }
+}
+
+// A printable byte-mode symbol at error correction M fits 2,331 bytes.
+// Leave room for the RCE envelope, base64url and the scanner prefix.
+const DATA_LEN: usize = 1024;
+
+pub(crate) fn file_limit(parts: u64) -> usize {
+    DATA_LEN
+        * usize::try_from(parts)
+            .unwrap_or(usize::MAX)
+            .min(rtk_proto::MAX_QR_PARTS)
 }

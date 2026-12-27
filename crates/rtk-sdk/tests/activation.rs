@@ -40,10 +40,17 @@ struct Pair {
 
 impl Pair {
     async fn new(seed: u64) -> Self {
+        Self::with_joins(seed, true).await
+    }
+
+    async fn with_joins(seed: u64, joins: bool) -> Self {
         let clock = ManualClock::new(SystemClock.now());
         let pki = Pki::new(Arc::new(clock.clone()));
         let broker = pki.sqlite_broker();
         broker.forward_receipts();
+        if joins {
+            broker.offer_joins();
+        }
         let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
         let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
         introduce(&alice, &bob).await;
@@ -217,15 +224,14 @@ async fn slot_pressure_leaves_a_request_pending_and_never_reports_quiet_mail() {
     })
     .await;
     assert_eq!(alice.activation_overload(quiet).await.unwrap(), None);
-    assert_eq!(
-        alice
-            .request_snapshot(t.space, request)
-            .await
-            .unwrap()
-            .unwrap()
-            .outcome,
-        Some(Outcome::DurablyQueued)
-    );
+    let pending = alice
+        .request_snapshot(t.space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.outcome, Some(Outcome::DurablyQueued));
+    assert!(!pending.accepted);
+    assert_eq!(pending.result, None);
     assert_eq!(t.state(message).await, InboxState::Pending);
     let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
     assert_eq!(messages(&wakes), vec![message]);
@@ -582,6 +588,35 @@ async fn a_wake_a_hook_took_and_never_delivered_is_due_again() {
     t.close().await;
 }
 
+/// An explicit cursor read must apply the joined delivery and its signed wake (§11.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_through_applies_a_joined_wake_before_the_page_end() {
+    let mut t = Pair::new(9185).await;
+    let bob = &t.bob.endpoint;
+    let first = t.wakes("first").await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
+
+    // No live subscription or automatic resume can deliver the second message.
+    t.b.close().await;
+    t.b = BrokerClient::start_bootstrap(bob.clone(), t.broker.connector());
+    t.b.connected(WAIT).await.unwrap();
+    t.broker.join_wakes(1);
+    let id = t
+        .alice
+        .endpoint
+        .send(t.text("joined", WakeLevel::Normal))
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let joined = t.alice.endpoint.sent_ref(id).await.unwrap();
+    assert!(bob.inbox_entry(joined).await.unwrap().is_none());
+
+    t.b.read_through(t.space, WAIT).await.unwrap();
+    assert!(bob.inbox_entry(joined).await.unwrap().is_some());
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [joined]);
+    t.close().await;
+}
+
 /// PRD §11.5: messages within the wake window make one wake with one briefing. One that comes
 /// after the agent took that wake is in no briefing yet, so it is due itself, once for all of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -589,7 +624,7 @@ async fn a_wake_that_joined_one_the_agent_already_took_is_due_itself() {
     let t = Pair::new(9180).await;
     let bob = &t.bob.endpoint;
     let first = t.wakes("first").await;
-    t.broker.grant_no_wake(1);
+    t.broker.join_wakes(1);
     let along = t.wakes("in the same briefing").await;
     let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
     assert_eq!(messages(&wakes), [first], "one wake for both");
@@ -601,7 +636,8 @@ async fn a_wake_that_joined_one_the_agent_already_took_is_due_itself() {
         "its briefing lists the other"
     );
 
-    t.broker.grant_no_wake(2);
+    t.clock.advance(DurationMs::from_secs(3));
+    t.broker.join_wakes(2);
     let (late, later) = (t.wakes("late").await, t.wakes("later").await);
     bob.start_activation(run, vec![first, along]).await.unwrap();
     bob.finish_activation(run, ActivationEnd::Completed)
@@ -630,7 +666,7 @@ async fn a_joined_wake_a_briefing_already_showed_starts_nothing() {
     let bob = &t.bob.endpoint;
     let first = t.wakes("first").await;
     assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
-    t.broker.grant_no_wake(1);
+    t.broker.join_wakes(1);
     let along = t.wakes("came before the briefing").await;
     bob.presented(vec![first, along], vec![], WakeTier::B)
         .await
@@ -643,7 +679,7 @@ async fn a_joined_wake_a_briefing_already_showed_starts_nothing() {
     let next = t.wakes("next").await;
     let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
     assert_eq!(messages(&wakes), [next]);
-    t.broker.grant_no_wake(1);
+    t.broker.join_wakes(1);
     let along = t.wakes("came before the run").await;
     bob.start_activation(run, vec![next, along]).await.unwrap();
     assert!(bob.take_wakes(16).await.unwrap().is_empty());
@@ -667,7 +703,7 @@ async fn a_joined_wake_outlasts_a_pause_of_its_space() {
     join(&t.pki, &t.alice, &t.a, &t.bob, other).await;
     let first = t.wakes("first").await;
     assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
-    t.broker.grant_no_wake(1);
+    t.broker.join_wakes(1);
     let waits = t.wakes("waits").await;
     let pause = async |raised: bool| {
         let (scope, control) = (AndonScope::Space, AndonControl::PauseDispatch);
@@ -716,27 +752,27 @@ async fn a_wake_that_joined_a_refused_message_is_due() {
     ];
     t.bob.narrow_consent(&t.pki, vec![refuse], &keep).await;
     let (_, refused) = t.asks().await;
-    t.broker.grant_no_wake(1);
+    t.broker.join_wakes(1);
     let joined = t.wakes("joined").await;
     assert!(bob.inbox_entry(refused).await.unwrap().is_none());
     assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [joined]);
     t.close().await;
 }
 
-/// A wake the broker did not grant once the window was over was refused, and stays so (PRD §11.2,
-/// §11.5).
+/// Even at the same instant a refusal is not a join (§11.2, §11.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_wake_joins_none() {
-    let t = Pair::new(9190).await;
-    let bob = &t.bob.endpoint;
-    let first = t.wakes("first").await;
-    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
-    t.clock.advance(DurationMs::from_secs(2));
-    t.broker.grant_no_wake(1);
-    let after = t.wakes("after").await;
-    assert!(bob.take_wakes(16).await.unwrap().is_empty());
-    assert_eq!(t.state(after).await, InboxState::InboxOnly);
-    t.close().await;
+    for joins in [false, true] {
+        let t = Pair::with_joins(9190, joins).await;
+        let bob = &t.bob.endpoint;
+        let first = t.wakes("first").await;
+        assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
+        t.broker.grant_no_wake(1);
+        let after = t.wakes("after").await;
+        assert!(bob.take_wakes(16).await.unwrap().is_empty());
+        assert_eq!(t.state(after).await, InboxState::InboxOnly);
+        t.close().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -784,14 +820,38 @@ async fn followed_registers_follow_the_threads_the_agent_follows() {
 /// was sent after it nothing does, although the signature is his and the server passes it on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
-    let t = Pair::new(9190).await;
+    let mut t = Pair::new(9190).await;
     let alice = &t.alice.endpoint;
+    t.space = alice
+        .create_space(t.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    t.thread = alice.space_info(t.space).await.unwrap().main_thread;
+    let early = alice.send(t.text("early", WakeLevel::None)).await.unwrap();
+    t.a.wait_accepted(early, WAIT).await.unwrap();
+    let early = alice.sent_ref(early).await.unwrap();
+    join(&t.pki, &t.alice, &t.a, &t.bob, t.space).await;
     let before = t.sends(t.text("before", WakeLevel::None)).await;
     let removal = alice.remove_device(t.space, t.bob.device).await.unwrap();
     t.a.wait_accepted(removal, WAIT).await.unwrap();
+    // A second admission must neither erase the first interval nor cover the gap.
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.space).await.unwrap().state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    // Drop the old test-broker subscription before the gap and fresh Welcome.
+    t.b.close().await;
+    t.b = BrokerClient::start(t.bob.endpoint.clone(), t.broker.connector());
+    t.b.connected(WAIT).await.unwrap();
+    t.clock.advance(DurationMs::from_secs(1));
     let after = alice.send(t.text("after", WakeLevel::None)).await.unwrap();
     t.a.wait_accepted(after, WAIT).await.unwrap();
     let after = alice.sent_ref(after).await.unwrap();
+
+    join(&t.pki, &t.alice, &t.a, &t.bob, t.space).await;
+    let again = t.sends(t.text("again", WakeLevel::None)).await;
+    let removal = alice.remove_device(t.space, t.bob.device).await.unwrap();
+    t.a.wait_accepted(removal, WAIT).await.unwrap();
 
     let key = rtk_crypto::KeyStore::signing_key(&*t.bob.keystore, rtk_sdk::DEVICE_KEY);
     let key = key.unwrap().unwrap();
@@ -804,8 +864,8 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
         );
         Signed::sign(receipt.unwrap(), &key).unwrap()
     };
-    // The later one first: once the earlier one is there, both were judged.
-    let receipts = vec![signed(after), signed(before)];
+    // Send the valid one last so its arrival proves that both refusals were processed.
+    let receipts = vec![signed(early), signed(after), signed(again), signed(before)];
     t.broker.hand_receipts(t.alice.device, receipts).await;
     let acted = async |message| {
         let receipts = alice.receipts(message).await.unwrap();
@@ -815,6 +875,8 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     };
     eventually(alice, || async { acted(before).await }).await;
     assert!(!acted(after).await);
+    assert!(!acted(early).await);
+    assert!(acted(again).await);
     t.close().await;
 }
 
@@ -861,6 +923,40 @@ async fn an_urgent_grant_overtakes_ordinary_work_without_losing_it() {
 async fn incoming_pings_spend_local_fetch_budget_even_when_a_read_fails() {
     use rtk_sdk::{PingDecision, WakeLimits};
     let mut t = Pair::new(9293).await;
+    // Put the departed space first, then a temporarily unavailable one,
+    // then the space with mail. The endpoint scans in space ID order.
+    let mut spaces = [t.space; 3];
+    for space in &mut spaces[1..] {
+        *space = t
+            .alice
+            .endpoint
+            .create_space(t.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        join(&t.pki, &t.alice, &t.a, &t.bob, *space).await;
+    }
+    spaces.sort();
+    let [left, unavailable, healthy] = spaces;
+    let removal = t
+        .alice
+        .endpoint
+        .remove_device(left, t.bob.device)
+        .await
+        .unwrap();
+    t.a.wait_accepted(removal, WAIT).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(left).await.unwrap().state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    t.space = healthy;
+    t.thread = t
+        .alice
+        .endpoint
+        .space_position(healthy)
+        .await
+        .unwrap()
+        .main_thread;
+
     t.b.close().await;
     let window = DurationMs::from_secs(60);
     t.bob
@@ -873,24 +969,65 @@ async fn incoming_pings_spend_local_fetch_budget_even_when_a_read_fails() {
             },
         )
         .await;
-    t.b = BrokerClient::start(t.bob.endpoint.clone(), t.broker.connector());
+    // Bootstrap holds subscription and automatic resume until flush. Only
+    // the admitted ping can bring these messages to Bob.
+    t.b = BrokerClient::start_bootstrap(t.bob.endpoint.clone(), t.broker.connector());
     t.b.connected(WAIT).await.unwrap();
-    let message = t.wakes("still pending").await;
-    t.broker.refuse_reads(t.space, 1);
+    let device = t.bob.device;
+    let bob = &t.bob.endpoint;
+    assert!(bob.spaces().await.unwrap().contains(&left));
+    let send = async |text: &str| {
+        let id = t
+            .alice
+            .endpoint
+            .send(t.text(text, WakeLevel::Normal))
+            .await
+            .unwrap();
+        t.a.wait_accepted(id, WAIT).await.unwrap();
+        let message = t.alice.endpoint.sent_ref(id).await.unwrap();
+        assert!(bob.inbox_entry(message).await.unwrap().is_none());
+        message
+    };
+    let first = send("during outage").await;
+    let expected_reads = BTreeSet::from([unavailable, healthy]);
+    let _ = t.broker.take_cursor_reads(device).await;
+    t.broker.refuse_reads(unavailable, 1);
     assert_eq!(
         t.b.receive_push_ping(WAIT).await.unwrap_err().outcome(),
         Outcome::TargetUnavailable
     );
+    assert_eq!(t.broker.take_cursor_reads(device).await, expected_reads);
+    assert_eq!(t.state(first).await, InboxState::Pending);
+
+    let second = send("after refill").await;
     assert_eq!(
         t.b.receive_push_ping(WAIT).await.unwrap(),
         PingDecision::RateLimited
     );
+    assert!(t.broker.take_cursor_reads(device).await.is_empty());
+    assert!(bob.inbox_entry(second).await.unwrap().is_none());
     t.clock.advance(window);
     assert_eq!(
         t.b.receive_push_ping(WAIT).await.unwrap(),
         PingDecision::Fetch
     );
-    assert_eq!(t.state(message).await, InboxState::Pending);
+    assert_eq!(t.broker.take_cursor_reads(device).await, expected_reads);
+    assert_eq!(t.state(second).await, InboxState::Pending);
+
+    // The first eligible space never answers. The same admitted ping must
+    // still fetch the later space's mail before returning the timeout.
+    t.clock.advance(window);
+    let third = send("while another space is silent").await;
+    t.broker.silence_reads(unavailable);
+    assert_eq!(
+        t.b.receive_push_ping(std::time::Duration::from_secs(6))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TimedOut
+    );
+    assert_eq!(t.broker.take_cursor_reads(device).await, expected_reads);
+    assert_eq!(t.state(third).await, InboxState::Pending);
     t.close().await;
 }
 

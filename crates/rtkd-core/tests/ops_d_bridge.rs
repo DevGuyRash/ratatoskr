@@ -298,7 +298,7 @@ async fn scenario() {
     assert_eq!(view.operator, OPERATOR);
     assert_eq!(view.infrastructure, "Acme Cloud");
     let id: RegistrationId = view.registration;
-    assert_eq!(view.state, Some(BridgeState::Waiting));
+    assert_eq!(view.state, BridgeState::Waiting);
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
     assert_eq!(listed, std::slice::from_ref(&view));
 
@@ -315,7 +315,7 @@ async fn scenario() {
     }
     daemon.worker_pass().await;
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
-    assert_ne!(listed[0].state, Some(BridgeState::Waiting));
+    assert_ne!(listed[0].state, BridgeState::Waiting);
     let state = listed[0].state;
     assert_eq!(listed, [BridgeView { state, ..view }]);
 
@@ -391,7 +391,8 @@ async fn scenario() {
     })
     .await;
     base.says(&base.alice, &base.a, "hello from alice").await;
-    base.says(&base.bob, &base.b, "bob never published an opt-in")
+    let withheld = base
+        .says(&base.bob, &base.b, "bob never published an opt-in")
         .await;
     let report = base.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!((report.posted, report.withheld), (1, 1), "{report:?}");
@@ -403,6 +404,27 @@ async fn scenario() {
             .any(|text| text.contains("bob never published")),
         "an author who did not opt in is never mirrored as content"
     );
+
+    let author = Daemon::start_for(&base, &base.bob, base.b.clone()).await;
+    let trace = sdk_until(&base, || async {
+        let trace = completed(
+            author
+                .call::<ops::Explain>(&ExplainRequest {
+                    target: ExplainTarget::Bridge(id),
+                    diagram: false,
+                })
+                .await,
+        );
+        (trace.registration.as_ref()?.deliveries.len() == 2).then_some(trace)
+    })
+    .await;
+    assert_eq!(trace.registration.unwrap().notices.len(), 1);
+    let detail = trace.detail.unwrap();
+    assert_eq!(detail["posts"][0]["placeholder"], false);
+    assert_eq!(detail["posts"][1]["placeholder"], true);
+    assert_eq!(detail["posts"][1]["message"], serde_json::json!(withheld));
+    assert!(!detail.to_string().contains("bob never published"));
+    author.close().await;
 
     // Linking: the bridge posts a one-time code to the platform account, the member confirms it
     // on an enrolled device (PRD §17.6 identity).
@@ -918,7 +940,7 @@ async fn void_attachment() {
 async fn withdrawn(base: &Base, daemon: &Daemon, view: &BridgeView, why: &str) {
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].state, Some(BridgeState::NotJoined));
+    assert_eq!(listed[0].state, BridgeState::NotJoined);
     let said = listed[0].withdrawn.as_deref().expect("it is over");
     assert!(said.contains(why), "{said}");
     held_by(&base.carol, base.space, &[]).await;
@@ -1150,11 +1172,11 @@ async fn how_far() {
     let state = async |daemon: &Daemon| {
         let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
         assert!(listed.len() < 2);
-        listed.first().and_then(|view| view.state)
+        listed.first().map(|view| view.state)
     };
     let (space, bridge) = (base.space, base.member.principal);
     let view = approved(&base, &daemon).await;
-    assert_eq!(view.state, Some(BridgeState::Waiting));
+    assert_eq!(view.state, BridgeState::Waiting);
     base.bridge.serve_handoffs(space).await.unwrap();
     assert_eq!(state(&daemon).await, Some(BridgeState::Waiting));
     assert_eq!(state(&bobs).await, None);
@@ -2028,5 +2050,46 @@ async fn expired_attachment() {
     says("too late").await;
     world::vouched_as(&s.bob, s.space, "too late", world::MEMBERS_WORD).await;
     world::vouched_as(&s.bob, s.space, "in time", &bridges).await;
+    daemon.close().await;
+}
+
+#[test]
+fn daemon_status_shows_a_mirror_wait_until_the_retry_succeeds() {
+    world::on_large_stack(status_after_interruption);
+}
+
+async fn status_after_interruption() {
+    let _serial = SERIAL.lock().await;
+    let base = world::Scenario::new().await;
+    let registration = base.adopted().await;
+    base.bob_opts_in().await;
+    let daemon = Daemon::start_in(
+        &base,
+        &base.member,
+        base.m.clone(),
+        base._dir.path().to_owned(),
+        false,
+        None,
+    )
+    .await;
+    base.says(&base.bob, &base.b, "a delayed post").await;
+    rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
+    let first = base.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove("executor.pb2");
+    let reason = first.unwrap().deferred.unwrap();
+    let status = async || {
+        completed(
+            daemon
+                .call::<ops::DaemonStatus>(&rtk_api::dto::Empty {})
+                .await,
+        )
+    };
+    let waits = status().await.mirror_waits;
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].registration, base.id);
+    assert_eq!(waits[0].outcome, reason);
+    let resumed = base.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(resumed.posted, 1);
+    assert!(status().await.mirror_waits.is_empty());
     daemon.close().await;
 }

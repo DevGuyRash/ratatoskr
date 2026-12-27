@@ -222,6 +222,26 @@ impl<T: PlatformTransport> Bridge<T> {
 
     /// One outbound pass for one attachment. Errors are for this attachment only.
     pub async fn mirror_pass(&self, registration: &Registration) -> Result<MirrorReport> {
+        let pass = self.mirror_once(registration).await;
+        let stopped = match &pass {
+            Ok(report) => report.deferred.as_ref(),
+            Err(error) => Some(&error.0),
+        };
+        let key = key("mirror-deferred", &registration.config().id)?;
+        let previous = self.store.get::<(Timestamp, Outcome)>(key.clone()).await?;
+        if previous.as_ref().map(|(_, reason)| reason) != stopped {
+            if let Some(reason) = stopped {
+                self.store
+                    .put(key, (self.clock.now(), reason.clone()))
+                    .await?;
+            } else {
+                self.store.delete(key).await?;
+            }
+        }
+        pass
+    }
+
+    async fn mirror_once(&self, registration: &Registration) -> Result<MirrorReport> {
         self.sync(registration).await?;
         drop(registration.admit(self.clock.now()).await?);
         let mut report = MirrorReport::default();
@@ -562,6 +582,17 @@ impl<T: PlatformTransport> Bridge<T> {
                     self.retire(id, message).await?;
                     report.deletions.extend(told.map(|told| (message, told)));
                 } else {
+                    // A failed notice must never turn an accepted post into another attempt.
+                    let notice = crate::dialogue::Dialogue::Mirrored {
+                        registration: id,
+                        message,
+                        placeholder: placeholder == Some(true),
+                    };
+                    if let Err(error) =
+                        crate::dialogue::queue(&self.endpoint, message.space, &notice).await
+                    {
+                        report.deferred = Some(error.0);
+                    }
                     if placeholder == Some(true) {
                         report.withheld += 1;
                     } else {
@@ -894,4 +925,17 @@ pub(crate) fn fresh_request() -> RequestId {
     let mut bytes = [0u8; 16];
     rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut bytes);
     RequestId::from_bytes(bytes)
+}
+
+impl crate::store::BridgeStore {
+    /// Local mirror deferrals still outstanding, with the first observation of this reason.
+    pub async fn mirror_waits(&self) -> Result<Vec<(RegistrationId, Timestamp, Outcome)>> {
+        let mut waits = Vec::new();
+        for id in self.attachments().await? {
+            if let Some((since, outcome)) = self.get(key("mirror-deferred", &id)?).await? {
+                waits.push((id, since, outcome));
+            }
+        }
+        Ok(waits)
+    }
 }

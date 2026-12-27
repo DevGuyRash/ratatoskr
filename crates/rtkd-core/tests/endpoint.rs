@@ -254,3 +254,60 @@ async fn two_installations_pin_no_key_in_common() {
         );
     }
 }
+
+#[tokio::test]
+async fn development_layout_is_refused_before_opening_any_registration() {
+    use rtk_types::{HasOutcome, Outcome, RegistrationId};
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path();
+    let first = EndpointRuntime::open(state).await.unwrap();
+    let (space, _) = first.ensure_solo().await.unwrap();
+    drop(first);
+
+    // The last build with prefixed filenames used this marker even when its
+    // notification index and all individual registrations were still readable.
+    let database = state.join("endpoint.db");
+    let db = rusqlite::Connection::open(&database).unwrap();
+    let old = rtk_codec::to_vec(&0x5254_4b02_u32).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE sdk_records SET value=?1 WHERE kind='singleton' AND key=?2",
+            rusqlite::params![old, b"sdk-record-version".as_slice()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let before = fs::read(&database).unwrap();
+    let notify = state.join("notify");
+    let hooks = state.join("webhooks");
+    fs::create_dir_all(&notify).unwrap();
+    fs::create_dir_all(&hooks).unwrap();
+    let id = RegistrationId::from_bytes([7; 16]);
+    let files = [
+        notify.join("index.rce"),
+        notify.join(format!("{space}.db")),
+        hooks.join(format!("{id}.rce")),
+        hooks.join(format!("{id}-queued.event")),
+    ];
+    for file in &files {
+        fs::write(file, b"untouched").unwrap();
+    }
+
+    let error = EndpointRuntime::open(state).await.err().unwrap();
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    let reason = error.explanation().unwrap();
+    assert!(reason.contains("development build") && reason.contains("Set it up anew"));
+    assert_eq!(fs::read(database).unwrap(), before);
+    for file in files {
+        assert_eq!(fs::read(file).unwrap(), b"untouched");
+    }
+    assert!(
+        !notify
+            .join(format!("{}.db", space.to_bare_string()))
+            .exists()
+    );
+    assert!(!hooks.join(format!("{}.rce", id.to_bare_string())).exists());
+}

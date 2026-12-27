@@ -41,18 +41,22 @@ where
             return Err(BrokerError::not_found());
         }
         let facts = facts(shared, declaration).await?;
-        let answer = store
+        let reservation = store
             .reserve_ticket(submission, ip, async { Ok(facts) }, &signer.compute)
             .await
             .map_err(refused)?;
         if declaration.verb == LinkVerb::JoinGuest {
+            // A prior reservation may have answered without a new store commit.
+            rtk_links::serving::begin_effect();
+            rtk_env::failpoint!("broker.before_open_exchange")
+                .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
             let (reply, response) = tokio::sync::oneshot::channel();
             crate::space::handle(shared, declaration.space).submit(
                 crate::space::Command::OpenJoinExchange {
                     request: redemption.exchange().map_err(refused)?,
                     requester: (redemption.principal, redemption.device),
                     approver: (declaration.creator, declaration.device),
-                    expires: declaration.expiry,
+                    expires: reservation.until,
                     reply,
                 },
                 rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
@@ -61,7 +65,7 @@ where
                 .await
                 .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
         }
-        Ok(rtk_codec::to_vec(&answer)?)
+        Ok(rtk_codec::to_vec(&reservation.answer)?)
     }
 
     /// The redemption of a device that holds a session: its own, and nobody else's. The redeemer
@@ -73,37 +77,31 @@ where
         restore: &rtk_store::RestoreDecision,
         signer: &BrokerSigner<'_>,
     ) -> BrokerResult<Vec<u8>> {
-        let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-        let answer = async {
-            let submission = verified::<TicketSubmission>(request)?;
-            let redemption = &submission.redemption.statement;
-            let caller = &request.caller;
-            if redemption.principal != caller.principal
-                || redemption.device != caller.device
-                || redemption.public_key != caller.key
-                || !shared.limiter.allow_identity(
-                    "links.redeem",
-                    caller,
-                    shared.rates.link_fetches,
-                    &shared.rates,
-                    shared.now(),
-                )
-            {
-                return Err(BrokerError::not_found());
-            }
-            let space = self.space_of(shared, redemption.link).await?;
-            self.warm(shared, space).await?;
-            let store = super::store(shared, space, restore)?;
-            let row = store
-                .inspect(redemption.link)
-                .await
-                .map_err(|error| BrokerError::from_outcome(&error))?;
-            self.redeem_ticket(shared, &store, signer, &row, submission, IpClass::Unknown)
-                .await
+        let submission = verified::<TicketSubmission>(request)?;
+        let redemption = &submission.redemption.statement;
+        let caller = &request.caller;
+        if redemption.principal != caller.principal
+            || redemption.device != caller.device
+            || redemption.public_key != caller.key
+            || !shared.limiter.allow_identity(
+                "links.redeem",
+                caller,
+                shared.rates.link_fetches,
+                &shared.rates,
+                shared.now(),
+            )
+        {
+            return Err(BrokerError::not_found());
         }
-        .await;
-        tokio::time::sleep_until(release).await;
-        answer
+        let space = self.space_of(shared, redemption.link).await?;
+        self.warm(shared, space).await?;
+        let store = super::store(shared, space, restore)?;
+        let row = store
+            .inspect(redemption.link)
+            .await
+            .map_err(|error| BrokerError::from_outcome(&error))?;
+        self.redeem_ticket(shared, &store, signer, &row, submission, IpClass::Unknown)
+            .await
     }
 
     /// The store for what a link's creator finishes, which it can after it left the space. The store
@@ -121,20 +119,6 @@ where
     /// The ops of the device that created a ticket. The store answers for that device's links only.
     /// Those that ask for no membership take as long whatever they find.
     pub(super) async fn ticket_op(
-        &self,
-        shared: &Arc<Shared<P, J>>,
-        request: &ServiceRequest,
-        restore: &rtk_store::RestoreDecision,
-        signer: &BrokerSigner<'_>,
-    ) -> BrokerResult<Vec<u8>> {
-        let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-        let answer = self.ticket_op_inner(shared, request, restore, signer).await;
-        if matches!(request.frame.op.as_str(), CONSUME | ANSWER) {
-            tokio::time::sleep_until(release).await;
-        }
-        answer
-    }
-    async fn ticket_op_inner(
         &self,
         shared: &Arc<Shared<P, J>>,
         request: &ServiceRequest,
@@ -160,7 +144,6 @@ where
                 let store = self.creators_store(shared, grant.space, restore).await?;
                 let link: LinkId = grant.redemption.link;
                 let row = store.inspect(link).await.map_err(refused)?;
-                // Before the store's own floor, so that a stranger meets only the one above.
                 if row.declaration().device != caller.device {
                     return Err(BrokerError::not_found());
                 }

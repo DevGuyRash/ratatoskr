@@ -50,6 +50,8 @@ The key transparency log is completed from the authority journal, to the same he
 
 ## Hot spaces
 
+While a journal request waits for storage, other spaces can still use the SQLite writer. Leave the empty `<database>.rtk-*` lock files beside each primary database in place while any process uses it. The operating system releases the locks when the process exits. No lock file carries recovery state. During catch-up, allow room beside the database for an anonymous temporary file up to the size of the missing journal suffix.
+
 On SQLite, one database has one writer. `[[store.spaces]]` gives a space its own database, a larger share of its database's writer, or both (PRD §15.2):
 
 ```toml

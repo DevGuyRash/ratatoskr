@@ -1713,6 +1713,7 @@ fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError>
                     spaces: space,
                     after: after.map(rtk_types::Seq),
                     include_outbox,
+                    cursor: None,
                     qr,
                 })
                 .map_err(|_| SurfaceError::Malformed)?,
@@ -2695,7 +2696,7 @@ async fn seal_deposit(
     invocation: &mut Invocation,
     deposit: crate::Deposit,
     state_dir: Option<&Path>,
-) -> Result<(), (Outcome, String)> {
+) -> Result<(), NativeRefusal> {
     let malformed = |what: &str| (Outcome::Malformed, what.to_owned());
     let passphrase = deposit
         .passphrase
@@ -3106,10 +3107,34 @@ async fn native_kt_checkpoint(
     })
 }
 
+/// Why a link was not opened, and after how long trying again may help.
+struct NativeRefusal {
+    outcome: Outcome,
+    reason: String,
+    retry_after: Option<rtk_types::DurationMs>,
+}
+impl NativeRefusal {
+    fn emit(self, operation: OperationId, json_mode: bool) -> i32 {
+        let mut value = reported(operation, self.outcome, Some(&self.reason));
+        value["reply"]["retry_after"] = serde_json::json!(self.retry_after);
+        emit_line(render(&value, json_mode));
+        response_exit_code(&value)
+    }
+}
+impl From<(Outcome, String)> for NativeRefusal {
+    fn from((outcome, reason): (Outcome, String)) -> Self {
+        Self {
+            outcome,
+            reason,
+            retry_after: None,
+        }
+    }
+}
+
 async fn native_open(
     native: NativeOpen,
     state_dir: Option<&Path>,
-) -> Result<rtk_links::linkbox::OpenedBox, (Outcome, String)> {
+) -> Result<rtk_links::linkbox::OpenedBox, NativeRefusal> {
     let state = state_dir
         .map(Path::to_owned)
         .unwrap_or_else(crate::default_state_dir);
@@ -3144,7 +3169,13 @@ async fn native_open(
         },
     )
     .await
-    .map_err(|error| (error.outcome(), "link box fetch".to_owned()))?;
+    .map_err(|error| NativeRefusal {
+        outcome: error.outcome(),
+        reason: error
+            .explanation()
+            .unwrap_or_else(|| "link box fetch".to_owned()),
+        retry_after: error.retry_after(),
+    })?;
     let link = rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
         .map_err(|error| (error.outcome(), "link public URL".to_owned()))?
         .id();
@@ -3164,10 +3195,10 @@ async fn native_open(
     let lookup = native_kt_lookup(&fetcher, &origin, creator).await?;
     let checkpoint = native_kt_checkpoint(&fetcher, &origin).await?;
     if checkpoint.head().origin != trust.origin {
-        return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()));
+        return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()).into());
     }
     let now = rtk_env::SystemClock.now();
-    compute
+    let opened = compute
         .submit(move || {
             let freshness = rtk_kt::evaluate_freshness(
                 &checkpoint,
@@ -3184,7 +3215,8 @@ async fn native_open(
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
         .await
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
-        .map_err(|error| (error.outcome(), "link provenance".to_owned()))
+        .map_err(|error| (error.outcome(), "link provenance".to_owned()))?;
+    Ok(opened)
 }
 
 fn emit_native_open(
@@ -3755,7 +3787,6 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Accept(_) => OperationId::Accept,
         Command::Approve(_) => OperationId::Approve,
         Command::Confirm(_) => OperationId::Confirm,
-        Command::Reconcile(args) if args.args.is_none() => OperationId::SecurityAnswer,
         Command::Reconcile(_) => OperationId::Reconcile,
         Command::Security(_) => OperationId::SecurityAnswer,
         Command::Explain(_) => OperationId::Explain,
@@ -4647,6 +4678,23 @@ where
         }
     };
     if cli.schema {
+        // Local commands have no API request. Their error reporting can borrow an
+        // operation ID, but its schema would describe an unrelated request.
+        if matches!(
+            &cli.command,
+            Command::Completion(_)
+                | Command::Connect(_)
+                | Command::Operator { .. }
+                | Command::Ext {
+                    command: ExtCommand::Provision(_)
+                }
+                | Command::Daemon {
+                    command: DaemonCommand::Run
+                }
+        ) {
+            eprintln!("This command has no API argument schema. Use --help for its options.");
+            return 2;
+        }
         emit_line(
             operation_hint(&cli.command)
                 .spec()
@@ -4993,21 +5041,14 @@ where
         .clone()
         .or_else(|| daemon_state_for_socket(&socket, None, explicit_socket).ok());
     if let Some(deposit) = invocation.deposit.take()
-        && let Err((outcome, reason)) =
-            seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
+        && let Err(refusal) = seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
     {
-        let value = reported(operation, outcome, Some(&reason));
-        emit_line(render(&value, cli.json));
-        return response_exit_code(&value);
+        return refusal.emit(operation, cli.json);
     }
     if let Some(native) = invocation.native_open.take() {
         return match native_open(native, trusting.as_deref()).await {
             Ok(opened) => emit_native_open(operation, opened, cli.json),
-            Err((outcome, reason)) => {
-                let value = reported(operation, outcome, Some(&reason));
-                emit_line(render(&value, cli.json));
-                response_exit_code(&value)
-            }
+            Err(refusal) => refusal.emit(operation, cli.json),
         };
     }
     let authorization = if let Some(installed) = &installed {
@@ -5403,10 +5444,11 @@ where
         }
         let mut shown = false;
         let directory = invocation.bundle_output.as_deref();
-        let qr = operation == OperationId::BundleExport
-            && serde_json::from_slice::<BundleExportRequest>(&invocation.arguments)
-                .is_ok_and(|request| request.qr);
-        let print_qr = qr && directory.is_none() && !cli.json;
+        let qr = (operation == OperationId::BundleExport)
+            .then(|| serde_json::from_slice::<BundleExportRequest>(&invocation.arguments).ok())
+            .flatten()
+            .filter(|request| request.qr);
+        let print_qr = qr.is_some() && directory.is_none() && !cli.json;
         if (directory.is_some() || print_qr) && value["reply"]["status"] == "completed" {
             let result = &value["reply"]["result"];
             // What the backup holds and what it does not is read before the file is there.
@@ -5414,22 +5456,26 @@ where
                 eprintln!("{contents}");
             }
             let transfers = if operation == OperationId::BackupCreate {
-                serde_json::json!([result["backup"]])
+                serde_json::json!({"items":[result["backup"]]})
             } else {
                 result.clone()
             };
             match crate::transfer::export(&client, directory, &transfers, call_timeout, qr).await {
-                Ok(()) => shown = print_qr,
+                Ok(receipts) => {
+                    if operation == OperationId::BundleExport {
+                        value["reply"]["result"] = receipts;
+                    }
+                    shown = print_qr;
+                }
                 Err(outcome) => {
-                    value = reported(
-                        operation,
-                        outcome,
-                        Some(if print_qr {
-                            "cannot print QR codes"
-                        } else {
-                            "cannot write to a new directory"
-                        }),
-                    )
+                    let reason = if outcome == Outcome::BundleStale {
+                        BundleExportRequest::RESTART_QR
+                    } else if print_qr {
+                        "cannot print QR codes"
+                    } else {
+                        "cannot write to a new directory"
+                    };
+                    value = reported(operation, outcome, Some(reason));
                 }
             }
         }
@@ -5532,9 +5578,8 @@ where
     exit_code
 }
 
-/// How many seconds a step of an enrollment may take: the way to the organization's authority and
-/// back, and the minute two clocks may differ.
-const ENROLL_PATIENCE: u64 = 180;
+/// Allow the daemon to return its own timeout before the transport gives up.
+const ENROLL_PATIENCE: u64 = rtkd_core::api::ENROLL_DEADLINE.as_secs() + 5;
 
 /// Send a ticket's claim to the organization's identity authority through the broker this machine
 /// is connected to, so that nobody has to carry it. Where that is not possible now, the answer
@@ -5553,10 +5598,16 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
         Duration::from_secs(ENROLL_PATIENCE),
     );
     let what = "waiting for the organization to admit this machine, up to a minute where a clock is a little off";
-    let answer = crate::patiently(what, asked)
-        .await
-        .ok()
-        .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+    let answer = match crate::patiently(what, asked).await {
+        Ok(body) => serde_json::from_slice::<Value>(&body).ok(),
+        Err(SurfaceError::TimedOut) => Some(reported(
+            OperationId::Enroll,
+            Outcome::TimedOut,
+            Some(rtkd_core::api::ENROLL_TIMEOUT),
+        )),
+        Err(_) => None,
+    };
+
     let carried = match answer {
         Some(answer) => {
             // No authority was reached, or this machine is connected to none.
@@ -5577,9 +5628,12 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
     } else {
         carried
     };
-    result["next"] = Value::String(
-        "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints. Or run the same command again when the organization's server is reachable.".into(),
-    );
+    result["next"] = Value::String(match result["not_sent"].as_str() {
+        Some(rtk_sdk::CLOCKS_APART) => "Set both clocks right, then repeat the same enrollment command on this machine.".into(),
+        Some(rtk_sdk::DATED_AHEAD) => "Wait a minute, then repeat the same enrollment command on this machine.".into(),
+        Some(rtkd_core::identity::ENROLL_TLS) => "Check the clock and server certificate, then repeat the same enrollment command on this machine.".into(),
+        _ => "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints. Or run the same command again when the organization's server is reachable.".into(),
+    });
 }
 
 /// `rtk daemon run`: one daemon for every agent of the installation, in the foreground, until it

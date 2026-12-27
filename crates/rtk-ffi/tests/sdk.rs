@@ -1013,6 +1013,87 @@ fn counts_views(
     );
 }
 
+/// The Incident template keeps evidence for 30 days even when viewing it triggers a burn (§8.3).
+#[test]
+fn embedded_views_explain_when_hidden_evidence_is_deleted() {
+    use common::{Member, WAIT, eventually, introduce};
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtk_proto::{HeaderBurnClass, Payload, TextPayload};
+    use rtk_sdk::{BrokerClient, Compose};
+    use rtk_types::{BurnClass, BurnTrigger};
+    let rt = runtime();
+    let now = SystemClock.now();
+    let pki = common::Pki::new(Arc::new(ManualClock::new(now)));
+    let broker = pki.sqlite_broker();
+    let (bob, messages) = rt.block_on(async {
+        let alice = Member::enroll(&pki, 883, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, 884, PrincipalKind::Human).await;
+        introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let space = alice
+            .endpoint
+            .create_audited_space(
+                pki.template(rtk_policy::SpaceTemplate::Incident),
+                bob.principal,
+            )
+            .await
+            .unwrap();
+        common::join(&pki, &alice, &a, &bob, space).await;
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let mut messages = Vec::new();
+        for (op, trigger) in [
+            ("take-view", BurnTrigger::ViewOnce),
+            (
+                "receive",
+                BurnTrigger::AfterDuration {
+                    after: DurationMs::from_days(30),
+                },
+            ),
+        ] {
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Text(TextPayload {
+                    text: op.into(),
+                    supersedes: None,
+                }),
+            );
+            compose.burn = Some(HeaderBurnClass {
+                triggers: BurnClass::new([trigger]),
+                hide_until_floor: true,
+            });
+            let id = alice.endpoint.send(compose).await.unwrap();
+            a.wait_accepted(id, WAIT).await.unwrap();
+            let message = alice.endpoint.sent_ref(id).await.unwrap();
+            eventually(&bob.endpoint, || async {
+                bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+            })
+            .await;
+            messages.push((op, message));
+        }
+        a.close().await;
+        b.close().await;
+        (bob, messages)
+    });
+    let config = prepare_existing(bob.endpoint.clone()).unwrap();
+    let client = success(rtk_client_create(config));
+    success(rtk_free(config));
+    for (op, message) in messages {
+        let view = value(client, json!({"op":op, "message":message}));
+        assert_eq!(view["payload"]["text"]["text"], op);
+        assert_eq!(
+            view["burn_label"],
+            rtk_retention::derivatives::hide_until_floor_label(
+                now.saturating_add(DurationMs::from_days(30))
+            )
+        );
+    }
+    success(rtk_free(client));
+}
+
 #[test]
 fn an_embedded_app_takes_each_view_once_across_a_persons_devices() {
     use common::{Member, WAIT, eventually, introduce};
@@ -1308,4 +1389,86 @@ fn client_free_cancels_connect_and_receive_waits_and_joins_the_driver() {
             "connector was dropped before free returned"
         );
     }
+}
+
+use common as sdk;
+#[path = "../../rtk-sdk/tests/common/large_cards.rs"]
+mod large_cards;
+
+#[test]
+fn connected_abi_clients_admit_and_accept_with_stored_cards() {
+    use rtk_sdk::{BrokerClient, OutboxId, SpaceKind};
+    let rt = runtime();
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let (alice, bob, space) = rt.block_on(async {
+        let alice = common::Member::enroll(&pki, 8850, PrincipalKind::Human).await;
+        let bob = common::Member::enroll(&pki, 8851, PrincipalKind::Human).await;
+        common::introduce(&alice, &bob).await;
+        let driver = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        driver.connected(common::WAIT).await.unwrap();
+        let space = alice
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Team),
+                SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        let mut members = Vec::new();
+        for seed in 8852..8856 {
+            let member = common::Member::enroll(&pki, seed, PrincipalKind::Human).await;
+            common::introduce(&alice, &member).await;
+            let peer = BrokerClient::start(member.endpoint.clone(), broker.connector());
+            peer.connected(common::WAIT).await.unwrap();
+            common::join(&pki, &alice, &driver, &member, space).await;
+            peer.close().await;
+            members.push(member);
+        }
+        large_cards::grow(&pki, &alice.endpoint, &members).await;
+        driver.close().await;
+        (alice, bob, space)
+    });
+    let attach = |member: &common::Member| {
+        let config = prepare_existing(member.endpoint.clone()).unwrap();
+        let client = success(rtk_client_create(config));
+        success(rtk_free(config));
+        connect(client, broker.connector()).unwrap();
+        client
+    };
+    let a = attach(&alice);
+    let b = attach(&bob);
+    let offer = rt.block_on(async {
+        let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+        match bob.endpoint.consider_invitation(invitation).await.unwrap() {
+            rtk_sdk::JoinDecision::Offer(offer) => *offer,
+            _ => common::accept_from_airlock(&bob, space).await,
+        }
+    });
+    let pending = value(a, json!({"op":"admit", "offer":offer}));
+    let commit: OutboxId = serde_json::from_value(pending["commit"].clone()).unwrap();
+    rt.block_on(common::eventually(&alice.endpoint, || async {
+        matches!(
+            alice.endpoint.outbox_status(commit).await,
+            Ok(rtk_sdk::OutboxStatus::Accepted { .. })
+        )
+    }));
+    let welcome = value(
+        a,
+        json!({"op":"welcome", "space":space, "commit":commit, "admission_data":pending["admission_data"]}),
+    );
+    assert!(!welcome["stored"].is_null());
+    assert_eq!(
+        value(b, json!({"op":"accept-welcome", "welcome":welcome})),
+        json!(space)
+    );
+    assert_eq!(
+        rt.block_on(bob.endpoint.space_info(space))
+            .unwrap()
+            .members
+            .len(),
+        6
+    );
+    success(rtk_free(b));
+    success(rtk_free(a));
 }

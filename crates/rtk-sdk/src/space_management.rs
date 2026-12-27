@@ -18,9 +18,10 @@ const PENDING: &str = "space-policy-pending";
 const THREAD_BURN: &str = "thread-default-burn";
 const THREAD_RETENTION: &str = "thread-retention-policy";
 const NATIVE_COMMIT: &str = "native-space-commit";
-/// By space, the change of its policy by this device that the broker has not been given yet: it reads
-/// what it enforces from [`Endpoint::publish_managed_policy`], not from the sealed change.
-const UNPUBLISHED: &str = "unpublished-space-policy";
+/// Last signed space revision this device gave the broker or was refused for good.
+/// The signed statement travels with the space, even after restore or handover.
+/// Broker generations also count unrelated changes, so cannot serve as this receipt.
+const SETTLED: &str = "settled-space-policy";
 /// How long one round takes at most over the commits that were cut off.
 const FINISHING: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long the removal of a device from its spaces keeps whoever decided it waiting, in all of them
@@ -195,10 +196,10 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
     }
     Ok(())
 }
-/// A space asks its members for controller separation as it did when they joined, or for more: who
-/// joined under a floor is not told of a lower one yet (docs/FOLLOWUPS.md).
-fn keeps_floor(now: &SpacePolicy, next: &SpacePolicy) -> Result<()> {
-    if !next.policy.floor.is_at_least(&now.policy.floor) {
+/// Only groups label a lowered separation floor (§25 F1). Policy shape still
+/// requires every covered right and two keys. Product checks are independent.
+fn check_floor_change(now: &SpacePolicy, next: &SpacePolicy) -> Result<()> {
+    if now.kind != SpaceKind::Group && !next.policy.floor.is_at_least(&now.policy.floor) {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
@@ -647,7 +648,9 @@ impl Endpoint {
             } else if next.policy.join_mode != rtk_proto::JoinMode::AutoAdmit {
                 next.auto_admit = None;
             }
-            let group = options.group.unwrap_or_else(|| record.group.clone());
+            let mut group = options.group.unwrap_or_else(|| record.group.clone());
+            // A policy edit replaces user requirements. Every space still needs its controls.
+            group.required.insert(space::control_requirement()?);
             let mut before_hold = record.policy.clone();
             before_hold.generation = next.generation;
             before_hold.retention_floor = next.retention_floor;
@@ -676,17 +679,21 @@ impl Endpoint {
                 let rights = space::expected_rights(&next, principal);
                 next.rights.insert(principal, rights);
             }
-            policy_shape(ctx, &next, &group)?;
-            keeps_floor(&record.policy, &next)?;
-            crate::auto_admit::choose(ctx, &record, &next, stated)?;
+            // Validate allowed triggers against the ceiling this policy will carry (§8.3).
             if next.retention_ceiling.is_none()
                 && next
                     .retention_options
                     .as_ref()
                     .is_some_and(|options| !options.allowed_triggers.is_empty())
             {
-                next.retention_ceiling = Some(ctx.operational()?.burn_ceiling);
+                next.retention_ceiling = rtk_retention::policy::default_ceiling(
+                    next.retention_floor,
+                    ctx.operational()?.burn_ceiling,
+                );
             }
+            policy_shape(ctx, &next, &group)?;
+            check_floor_change(&record.policy, &next)?;
+            crate::auto_admit::choose(ctx, &record, &next, stated)?;
             next.envelope()?
                 .validate_default(&next.default_burn, ctx.now)?;
             if next.retention_options.as_ref().is_some_and(|options| {
@@ -739,17 +746,18 @@ impl Endpoint {
                 group: group.clone(),
                 statement,
             };
-            let carrier = crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: CONTROL.into(),
-                        body: rtk_codec::to_vec(&change)?,
-                    }),
-                ),
-            )?;
+            let mut compose = Compose::new(
+                space,
+                record.main_thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: CONTROL.into(),
+                    body: rtk_codec::to_vec(&change)?,
+                }),
+            );
+            if let Some(raise) = raised_floor(&record.policy, &change.policy)? {
+                compose.state_change = Some((raise, Generation(0)));
+            }
+            let carrier = crate::outbox::queue(ctx, compose)?;
             crate::outbox::note_change(ctx, space, carrier)?;
             let outbox = if group != record.group {
                 crate::outbox::require_lasting(ctx, &record, "space:admin")?;
@@ -782,7 +790,6 @@ impl Endpoint {
             } else {
                 carrier
             };
-            ctx.tx.put(UNPUBLISHED, space.as_bytes(), &outbox)?;
             Ok((outbox, change.policy.generation))
         })
         .await
@@ -897,103 +904,149 @@ impl Endpoint {
         client: &crate::BrokerClient,
         space: SpaceId,
     ) -> Result<()> {
-        let (policy, retention, change) = self
-            .run(move |ctx| {
-                crate::contradiction::require_whole(ctx.tx, space)?;
-                let record = space::load(ctx.tx, space)?;
-                let stored = ctx
-                    .tx
-                    .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?;
-                // A listing change must preserve the broker's role assignments and budget slices.
-                let mut policy = match &stored {
-                    Some(previous) => previous.clone(),
-                    None => crate::local_broker::initial_policy(ctx, &record)?,
-                };
-                policy.visibility = record.policy.policy.discoverability;
-                policy.confidentiality = record.policy.policy.confidentiality;
-                policy.webhooks = record.policy.policy.webhooks_allowed;
-                let departures = crate::local_broker::departures(ctx, &record)?;
-                let mut policy = policy.with_departures(&departures);
-                crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
-                // The broker fences on its own generation, which a listing or floor change
-                // advances without a sealed policy revision: publish its successor.
-                if let Some(stored) = &stored {
-                    policy.generation = stored
-                        .generation
-                        .next()
-                        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-                }
-                let change = match unpublished(ctx, space)? {
-                    Some((change, true)) => Some(change),
-                    _ => None,
-                };
-                Ok((policy, record.policy.envelope()?.retention, change))
-            })
-            .await?;
-        let generation = policy.generation;
-        let mut changes = self.changes();
         let budget = std::time::Duration::from_secs(15);
         tokio::time::timeout(budget, async {
-            let frame = client
-                .domain_request(
-                    rtk_proto::caps::SIGNATURE_BINDING
-                        .parse()
-                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                    "retention.policy".into(),
-                    rtk_broker::retention_policy::Change {
-                        policy: rtk_broker::wire::PolicyChange { space, policy },
-                        retention,
-                    },
-                )
-                .await?;
-            let _: rtk_broker::wire::AuthorityAck = frame.open()?;
-            if let Some(change) = change {
-                self.settle_publication(space, change).await?;
-            }
-            // Wait for the policy notice to install the acknowledged broker fence before
-            // allowing subsequent writes to use it.
-            loop {
-                let observed = self
-                    .run(move |ctx| {
-                        let record = space::load(ctx.tx, space)?;
-                        space::header_generation(ctx.tx, &record)
-                    })
-                    .await?;
-                if observed >= generation {
-                    return Ok(());
+            match self.publish_revision(client, space, budget).await {
+                // Another publisher may win between reading and writing. Compare
+                // again at the new fence before reporting an uncertain result.
+                Err(SdkError::Outcome(Outcome::PolicyInputStale)) => {
+                    self.publish_revision(client, space, budget).await
                 }
-                changes
-                    .changed()
-                    .await
-                    .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+                result => result,
             }
         })
         .await
         .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
     }
-    /// Give the broker the changes of space policies that this device made and whose publication was
-    /// cut off, because the broker took the change late or the program stopped first. What is
-    /// published is the policy as it stands now, so a later decision of somebody else is kept: a
-    /// space of which this device has not read everything waits, and so does one where the broker
-    /// was given a policy that this device has not read. One that the broker refuses for good is
-    /// given up. Returns how many are left for the next time.
+
+    async fn publish_revision(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+        budget: std::time::Duration,
+    ) -> Result<()> {
+        let snapshot: rtk_broker::retention_policy::Current = client
+            .request(&rtk_broker::retention_policy::Read { space }, budget)
+            .await?;
+        if snapshot.space != space {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        snapshot
+            .policy
+            .validate(space)
+            .map_err(|_| SdkError::from(Outcome::Malformed))?;
+        self.await_policy_notice(space, snapshot.policy.generation)
+            .await?;
+        let prepared = self
+            .run(move |ctx| {
+                crate::contradiction::require_whole(ctx.tx, space)?;
+                let record = space::load(ctx.tx, space)?;
+                let revision = record.policy_statement.statement.generation;
+                let stored = snapshot.policy;
+                // A readmission can supply the fence without its policy notice.
+                // Never replace an authenticated policy at the same generation.
+                if stored.generation != space::header_generation(ctx.tx, &record)?
+                    || ctx
+                        .tx
+                        .get::<rtk_broker::SpacePolicy>(
+                            crate::join::BROKER_POLICY,
+                            space.as_bytes(),
+                        )?
+                        .is_some_and(|old| old.generation == stored.generation && old != stored)
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                let retention = record.policy.envelope()?.retention;
+                // A listing change must preserve the broker's role assignments and budget slices.
+                let mut policy = stored.clone();
+                policy.visibility = record.policy.policy.discoverability;
+                policy.confidentiality = record.policy.policy.confidentiality;
+                policy.webhooks = record.policy.policy.webhooks_allowed;
+                let mut policy = crate::local_broker::project_rights(ctx, &record, &policy)?;
+                crate::join::apply_listing(ctx, &record, Some(&stored), &mut policy)?;
+                if snapshot.retention == Some(retention) && stored == policy {
+                    ctx.tx.put(SETTLED, space.as_bytes(), &revision)?;
+                    return Ok(None);
+                }
+                // The broker fences on its own generation, which a listing or floor change
+                // advances without a sealed policy revision: publish its successor.
+                policy.generation = stored.generation.next().ok_or(Outcome::PolicyDenied)?;
+                Ok(Some((policy, retention, revision)))
+            })
+            .await?;
+        let Some((policy, retention, change)) = prepared else {
+            return Ok(());
+        };
+        let generation = policy.generation;
+        let frame = client
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+                "retention.policy".into(),
+                rtk_broker::retention_policy::Change {
+                    policy: rtk_broker::wire::PolicyChange { space, policy },
+                    retention,
+                },
+            )
+            .await?;
+        let _: rtk_broker::wire::AuthorityAck = frame.open()?;
+        self.settle_publication(space, change).await?;
+        self.await_policy_notice(space, generation).await
+    }
+
+    // A broker read or acknowledgment alone cannot advance the local write fence.
+    async fn await_policy_notice(&self, space: SpaceId, generation: Generation) -> Result<()> {
+        let mut changes = self.changes();
+        loop {
+            let observed = self
+                .run(move |ctx| {
+                    let record = space::load(ctx.tx, space)?;
+                    space::header_generation(ctx.tx, &record)
+                })
+                .await?;
+            if observed >= generation {
+                return Ok(());
+            }
+            changes
+                .changed()
+                .await
+                .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+        }
+    }
+    /// Publish applied revisions (§6.1, §8.3) even when another device wrote
+    /// them. Wait until caught up, so a later decision takes precedence. A
+    /// queued or refused proposal never replaces a sequenced revision.
+    /// Returns how many publications still await a retry on this device.
     pub async fn publish_finished_changes(&self, client: &crate::BrokerClient) -> Result<usize> {
         let mut changes = self
             .run(|ctx| {
                 let mut changes = Vec::new();
-                for (key, _) in ctx.tx.scan::<OutboxId>(UNPUBLISHED, &[])? {
-                    let space = SpaceId::from_bytes(crate::store::exact(&key, "space key")?);
-                    if let Some((change, read)) = unpublished(ctx, space)? {
-                        changes.push((space, change, read));
+                let me = ctx.principal()?;
+                for record in space::all(ctx.tx)? {
+                    let space = record.space;
+                    let revision = record.policy_statement.statement.generation;
+                    // Creation publishes the initial policy separately.
+                    if !record.is_operational()
+                        || revision == Generation(1)
+                        || ctx.tx.get::<Generation>(SETTLED, space.as_bytes())? == Some(revision)
+                    {
+                        continue;
                     }
+                    if !administers(&record.policy, me, ctx.now)
+                        && !record.policy.holds_at(me, "list", ctx.now)
+                    {
+                        continue;
+                    }
+                    changes.push((space, revision));
                 }
                 Ok(changes)
             })
             .await?;
         let made = changes.len();
-        changes.retain(|(space, _, read)| *read && self.read_to_end().contains(space));
+        changes.retain(|(space, _)| self.inner.read_to_end.contains(space, None));
         let mut left = made - changes.len();
-        for (space, change, _) in changes {
+        for (space, change) in changes {
             let Err(error) = self.publish_managed_policy(client, space).await else {
                 continue;
             };
@@ -1007,11 +1060,13 @@ impl Endpoint {
         }
         Ok(left)
     }
-    /// Nothing is left to publish of `change`. One that this device made since stands.
-    async fn settle_publication(&self, space: SpaceId, change: OutboxId) -> Result<()> {
+    /// An answer for an older snapshot cannot settle a newer revision.
+    async fn settle_publication(&self, space: SpaceId, change: Generation) -> Result<()> {
         self.run(move |ctx| {
-            if ctx.tx.get::<OutboxId>(UNPUBLISHED, space.as_bytes())? == Some(change) {
-                ctx.tx.delete(UNPUBLISHED, space.as_bytes())?;
+            if let Some(record) = space::find(ctx.tx, space)?
+                && record.policy_statement.statement.generation == change
+            {
+                ctx.tx.put(SETTLED, space.as_bytes(), &change)?;
             }
             Ok(())
         })
@@ -1030,26 +1085,6 @@ pub fn publication_refused(outcome: &Outcome) -> bool {
             | Outcome::BudgetDenied
             | Outcome::Malformed
     )
-}
-
-/// The last change of `space` that this device made and after which the broker was given no policy, and
-/// whether this device has read it where it was sequenced. One that was refused changes nothing, but
-/// it may have taken the place of one that was not, so the policy is published as it stands.
-fn unpublished(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<(OutboxId, bool)>> {
-    use crate::outbox::EntryState;
-    let Some(change) = ctx.tx.get::<OutboxId>(UNPUBLISHED, space.as_bytes())? else {
-        return Ok(None);
-    };
-    let record = space::find(ctx.tx, space)?;
-    let entry = crate::outbox::load(ctx.tx, change)?;
-    Ok(match (record, entry.map(|entry| entry.state)) {
-        (None, _) => None,
-        (Some(_), None | Some(EntryState::Failed(_))) => Some((change, true)),
-        (Some(record), Some(EntryState::Accepted { seq, .. })) => {
-            Some((change, record.cursor >= seq))
-        }
-        _ => Some((change, false)),
-    })
 }
 
 fn check_thread_retention(policy: &SpacePolicy, retention: RetentionClass) -> Result<()> {
@@ -1221,7 +1256,22 @@ pub(crate) fn check_send(record: &SpaceRecord, class: &HeaderBurnClass) -> Resul
     Ok(())
 }
 
-pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, author: &Author, body: &[u8]) -> Result<()> {
+fn raised_floor(
+    current: &SpacePolicy,
+    next: &SpacePolicy,
+) -> Result<Option<rtk_proto::StateChange>> {
+    let floor = next.envelope()?.retention.floor();
+    Ok((floor > current.envelope()?.retention.floor())
+        .then_some(rtk_proto::StateChange::RaiseRetentionFloor(floor)))
+}
+
+pub(crate) fn apply(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    author: &Author,
+    body: &[u8],
+    claim: Option<rtk_proto::StateChange>,
+) -> Result<()> {
     let change: Change = rtk_codec::from_slice(body)?;
     let mut record = space::load(ctx.tx, space)?;
     let sender = author.principal;
@@ -1231,6 +1281,9 @@ pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, author: &Author, body: &[
     let device = change.statement.statement.creator_device;
     author.made(&change.statement, sender, device)?;
     check_change(ctx, space, &change)?;
+    if raised_floor(&record.policy, &change.policy)? != claim {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let next = keep_governance(&record.policy, change.policy.clone());
     require_author(&record, &next, &change.group, sender, ctx.now)?;
     if change.group == record.group {
@@ -1270,7 +1323,7 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
         return Err(Outcome::Malformed.into());
     }
     policy_shape(ctx, &change.policy, &change.group)?;
-    keeps_floor(&record.policy, &change.policy)?;
+    check_floor_change(&record.policy, &change.policy)?;
     space::check_policy(ctx, space, &change.policy, &change.statement.statement)
 }
 

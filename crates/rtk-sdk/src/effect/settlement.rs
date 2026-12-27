@@ -262,6 +262,23 @@ impl EffectRunner {
         {
             return Ok(None);
         }
+        if let Some(decision) = settled {
+            // PB4 has already sequenced the response. A negative or abandoned
+            // decision also stands on its own, even if no body survives.
+            let response = self
+                .endpoint
+                .run(move |ctx| recorded_response(ctx, space, &record.statement))
+                .await?;
+            if response.is_some() || decision != Resolution::ConfirmedDone {
+                let mut log = log;
+                if let Some(contract) = &mut log.extension {
+                    contract.shown = Some(decision);
+                    log.response = response;
+                    self.save(&mut log).await?;
+                }
+                return Ok(None);
+            }
+        }
         Ok(self
             .permit_by_key(&log, attempt)
             .await?
@@ -322,6 +339,8 @@ impl EffectRunner {
 impl EffectRunner {
     /// Resume the latest E2 question under a live claim (§10.4). The executor
     /// that replaces a dead one can ask, but never inherits its authority to POST.
+    /// A complete journal answer goes straight to the pending result pass and
+    /// returns no permit, since there is nothing left to ask the service.
     pub async fn open_extension_question(
         &self,
         client: &BrokerClient,
@@ -469,25 +488,7 @@ impl EffectRunner {
             .run(|ctx| {
                 let mut pending = Vec::new();
                 for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, &[])? {
-                    if log.extension.is_none()
-                        || !log.record_acked
-                        || log.evidence_gap
-                        || !crate::request::load(ctx.tx, log.space, log.request)?
-                            .is_some_and(|held| held.result.is_none() && !held.history_only)
-                    {
-                        continue;
-                    }
-                    if let Some(id) = log.result
-                        && !crate::outbox::load(ctx.tx, id)?.is_some_and(|entry| {
-                            matches!(
-                                entry.status(),
-                                crate::outbox::OutboxStatus::Failed(Outcome::Fenced)
-                            )
-                        })
-                    {
-                        continue;
-                    }
-                    if extension_status(ctx, &log)?.is_some() {
+                    if pending_result(ctx, &log)? {
                         pending.push((log.space, log.request));
                     }
                 }
@@ -504,69 +505,110 @@ impl EffectRunner {
         space: SpaceId,
         request: RequestId,
     ) -> Result<()> {
+        let _guard = self.lock(space, request).await;
         let held = self.request_record(space, request).await?;
         if self.endpoint.broker_regressed() || held.result.is_some() || held.history_only {
             return Ok(());
         }
-        let Some(claim) = held
+        let live = held
             .claim
-            .filter(|claim| claim.device == self.endpoint.device())
-        else {
+            .filter(|claim| claim.expires() > self.endpoint.now());
+        if live.is_some_and(|claim| claim.device != self.endpoint.device()) {
             return Err(Outcome::Fenced.into());
-        };
-        if claim.expires() <= self.endpoint.now() {
-            self.claim(
-                client,
-                space,
-                request,
-                claim.generation.next().ok_or(Outcome::Fenced)?,
-            )
-            .await?;
         }
-        let _guard = self.lock(space, request).await;
-        let mut log = self.log(space, request).await?;
-        if log.claim_generation < claim.generation {
-            self.remember_claim(
-                space,
-                request,
-                held.header.statement.thread,
-                claim.generation,
-            )
-            .await?;
-            log = self.log(space, request).await?;
-        }
-        let Some(record) = &log.record else {
-            return Ok(());
-        };
-        if !log.record_acked
-            || log.evidence_gap
-            || self.latest_attempt(space, request).await? != Some(record.statement.attempt_id)
-        {
-            return Ok(());
-        }
-        if let Some(id) = log.result {
-            if !matches!(
-                self.endpoint.outbox_status(id).await?,
-                crate::outbox::OutboxStatus::Failed(Outcome::Fenced)
-            ) {
-                return Ok(());
-            }
-            log.result = None;
-        }
-        let Some(status) = self
+        let Some(mut log) = self
             .endpoint
-            .run({
-                let log = log.clone();
-                move |ctx| extension_status(ctx, &log)
+            .run(move |ctx| {
+                let Some(log) = read_log(ctx, &log_key(space, request))? else {
+                    return Ok(None);
+                };
+                Ok(
+                    (log.record_acked && log.extension.is_some() && can_queue_result(ctx, &log)?)
+                        .then_some(log),
+                )
             })
             .await?
         else {
             return Ok(());
         };
-        if let Some(outcome) = log
-            .outcome
-            .clone()
-            .filter(|o| o.statement.status != OutcomeStatus::Unknown)
+        let Some(record) = &log.record else {
+            return Ok(());
+        };
+        let attempt = record.statement.attempt_id;
+        let previous = held.claim;
+        let returning = log.evidence_gap
+            || previous.is_none_or(|claim| {
+                claim.device != self.endpoint.device() || claim.generation != log.claim_generation
+            });
+        // A former holder cannot prove ownership under the lost lease. Before
+        // competing, prove only the saved answer against the latest attempt.
+        if returning && !client.evidence_is_whole(space, request).await {
+            return Ok(());
+        }
+        let generation = if let Some(claim) = live {
+            claim.generation
+        } else {
+            if self.latest_attempt(space, request).await? != Some(attempt) {
+                return Ok(());
+            }
+            let Some(next) = self
+                .endpoint
+                .run({
+                    let log = log.clone();
+                    move |ctx| next_result_claim(ctx, &log, previous, returning)
+                })
+                .await?
+            else {
+                return Ok(());
+            };
+            // This lease is for delivery only. Do not rewrite the execution
+            // generation or clear its evidence gap, even after acceptance.
+            let id = self
+                .endpoint
+                .claim(space, log.thread, request, next)
+                .await?;
+            client.wait_accepted(id, WAIT).await?;
+            if returning && !client.evidence_is_whole(space, request).await {
+                return Ok(());
+            }
+            next
+        };
+        if self.latest_attempt(space, request).await? != Some(attempt) {
+            return Ok(());
+        }
+        let Some(status) = self
+            .endpoint
+            .run({
+                let log = log.clone();
+                move |ctx| {
+                    let held = crate::request::require(ctx.tx, space, request)?;
+                    if !held.claim.is_some_and(|claim| {
+                        claim.device == ctx.inner.device
+                            && claim.generation == generation
+                            && claim.expires() > ctx.now
+                    }) {
+                        return Err(Outcome::Fenced.into());
+                    }
+                    if !result_released(ctx, &log, Some(generation))?
+                        || (returning
+                            && (!crate::evidence::covers(ctx, space, request, generation)?
+                                || !confirmed_answer(ctx, &log)?))
+                    {
+                        return Ok(None);
+                    }
+                    extension_status(ctx, &log)
+                }
+            })
+            .await?
+        else {
+            return Ok(());
+        };
+        log.result = None;
+        if !returning
+            && let Some(outcome) = log
+                .outcome
+                .clone()
+                .filter(|o| o.statement.status != OutcomeStatus::Unknown)
         {
             self.ensure_outcome(client, &mut log, &outcome).await?;
         }
@@ -574,12 +616,13 @@ impl EffectRunner {
             .response
             .as_ref()
             .map_or_else(Vec::new, |response| response.body.clone());
-        self.queue_completion(log, status, body).await?;
+        self.queue_completion(generation, log, status, body).await?;
         Ok(())
     }
 
     pub(super) async fn queue_completion(
         &self,
+        generation: Generation,
         mut log: AttemptLog,
         status: ResultStatus,
         body: Vec<u8>,
@@ -601,7 +644,7 @@ impl EffectRunner {
                         output: body,
                         possible_duplicates: log.duplicates,
                     },
-                    Some(log.claim_generation),
+                    Some(generation),
                     None,
                 )?;
                 log.result = Some(id);
@@ -610,6 +653,115 @@ impl EffectRunner {
             })
             .await
     }
+}
+
+pub(super) fn can_queue_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
+    result_released(ctx, log, None)
+}
+
+fn result_released(ctx: &Ctx<'_>, log: &AttemptLog, sending: Option<Generation>) -> Result<bool> {
+    let Some(id) = log.result else {
+        return Ok(true);
+    };
+    // Only a stored failure releases the old send. An exhausted but
+    // unanswered transmission still owns its prepared bytes.
+    let Some(entry) = crate::outbox::load(ctx.tx, id)? else {
+        return Ok(false);
+    };
+    match entry.state {
+        crate::outbox::EntryState::Failed(Outcome::Fenced) => Ok(true),
+        crate::outbox::EntryState::Failed(Outcome::TargetUnavailable) => {
+            // One bounded result send per claim. Expiry allows discovery,
+            // but finish_extension_result must win a new claim before queuing.
+            let refused = entry.meta.claim_generation;
+            if let Some(generation) = sending {
+                return Ok(generation > refused);
+            }
+            Ok(
+                crate::request::load(ctx.tx, log.space, log.request)?.is_some_and(|held| {
+                    held.claim.is_none_or(|claim| {
+                        claim.expires() <= ctx.now || claim.generation > refused
+                    })
+                }),
+            )
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Recheck the claim after reading the journal. A renewal or another
+/// takeover invalidates the snapshot used to decide whether to compete.
+fn next_result_claim(
+    ctx: &Ctx<'_>,
+    log: &AttemptLog,
+    previous: Option<crate::request::ClaimRecord>,
+    returning: bool,
+) -> Result<Option<Generation>> {
+    let held = crate::request::require(ctx.tx, log.space, log.request)?;
+    if held.claim != previous
+        || held.claim.is_some_and(|claim| claim.expires() > ctx.now)
+        || held.result.is_some()
+        || held.history_only
+        || (returning && !confirmed_answer(ctx, log)?)
+        || extension_status(ctx, log)?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        held.last_generation(ctx.tx)?
+            .next()
+            .ok_or(Outcome::Fenced)?,
+    ))
+}
+
+/// Positive proof of a result is independent of authority to make a call.
+/// The replay must include the very same signed attempt and decision, even
+/// for the original reconciler whose local decision would normally suffice.
+fn confirmed_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
+    let (Some(contract), Some(record)) = (&log.extension, &log.record) else {
+        return Ok(false);
+    };
+    let attempt = record.statement.attempt_id;
+    let Some(saved) = contract.shown.or_else(|| {
+        log.outcome
+            .as_ref()
+            .and_then(|o| crate::evidence::outcome_decision(o.statement.status))
+    }) else {
+        return Ok(false);
+    };
+    let key = [log.effect.as_bytes().as_slice(), attempt.as_bytes()].concat();
+    Ok(record.statement.effect_class == EffectClass::E2
+        && record.statement.request_id == log.request
+        && record.statement.effect_id == log.effect
+        && (saved != Resolution::ConfirmedDone || log.response.is_some())
+        && holds_reconcile(ctx, log.space)?
+        && ctx
+            .tx
+            .get::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, &key)?
+            .as_ref()
+            == Some(record)
+        && !missing_attempt(ctx, log.space, log.request, log.effect)?
+        && recovered_decision(ctx, log.space, log.request, attempt)? == Some(saved))
+}
+
+fn pending_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
+    if !log.record_acked
+        || log.extension.is_none()
+        || !crate::request::load(ctx.tx, log.space, log.request)?
+            .is_some_and(|held| held.result.is_none() && !held.history_only)
+        || !can_queue_result(ctx, log)?
+    {
+        return Ok(false);
+    }
+    if log.evidence_gap {
+        // A failed replay discards the previous head. Keep the saved answer
+        // discoverable for another read, never as permission to claim or send.
+        if !crate::evidence::complete(ctx, log.space)? {
+            return Ok(log.extension.as_ref().is_some_and(|c| c.shown.is_some()));
+        }
+        return confirmed_answer(ctx, log);
+    }
+    Ok(extension_status(ctx, log)?.is_some())
 }
 
 pub(super) fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<ResultStatus>> {
@@ -633,7 +785,10 @@ pub(super) fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option
         return Ok(match shown {
             Resolution::ConfirmedDone => Some(ResultStatus::Completed),
             Resolution::ConfirmedNotDone => Some(ResultStatus::Failed(Outcome::Failed)),
-            Resolution::Abandoned => None,
+            // Work ended without learning whether the outside effect occurred.
+            Resolution::Abandoned => Some(ResultStatus::Failed(Outcome::OutcomeUnknown {
+                reason: None,
+            })),
         });
     }
     Ok(match &log.outcome {
@@ -665,16 +820,15 @@ fn recovered_decision(
     let Some(decision) = crate::evidence::settlement(ctx, space, attempt)? else {
         return Ok(None);
     };
-    if decision == Resolution::Abandoned
-        || ctx
-            .tx
-            .scan::<ReconciliationRecord>(FORMER_DECISION, &log_key(space, request))?
-            .iter()
-            .any(|(_, r)| {
-                r.attempt_id == attempt
-                    || r.attempt_id == NO_ATTEMPT
-                    || r.resolution != Resolution::ConfirmedNotDone
-            })
+    if ctx
+        .tx
+        .scan::<ReconciliationRecord>(FORMER_DECISION, &log_key(space, request))?
+        .iter()
+        .any(|(_, r)| {
+            r.attempt_id == attempt
+                || r.attempt_id == NO_ATTEMPT
+                || r.resolution != Resolution::ConfirmedNotDone
+        })
     {
         return Ok(None);
     }
@@ -692,11 +846,66 @@ fn recovered_decision(
         &crate::evidence::outcome_key(space, attempt),
     )? && (outcome.statement.request_id != request
         || outcome.statement.effect_id != effect
-        || outcome.statement.status == OutcomeStatus::FailedDefinite
-        || (outcome.statement.status == OutcomeStatus::Done
-            && decision != Resolution::ConfirmedDone))
+        || outcome.statement.attempt_id != attempt
+        || crate::evidence::outcome_decision(outcome.statement.status)
+            .is_some_and(|fact| fact != decision))
     {
         return Ok(None);
     }
     Ok(Some(decision))
+}
+
+/// Read only the sealed details referenced by this attempt's signed terminal
+/// outcome. An unknown response (for example a 503) is never the result.
+fn recorded_response(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: &AttemptRecord,
+) -> Result<Option<ExternalResponse>> {
+    let Some(outcome) = ctx.tx.get::<Signed<OutcomeRecord>>(
+        crate::evidence::OUTCOME,
+        &crate::evidence::outcome_key(space, attempt.attempt_id),
+    )?
+    else {
+        return Ok(None);
+    };
+    let record = &outcome.statement;
+    if record.status == OutcomeStatus::Unknown {
+        return Ok(None);
+    }
+    // A later holder may have journaled the answer it found by lookup.
+    if record.claim_generation < attempt.claim_generation
+        || (record.claim_generation == attempt.claim_generation
+            && record.executor != attempt.executor)
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    let Some(seq) = record.details_seq else {
+        return Ok(None);
+    };
+    let Some(message) = crate::receive::message(ctx.tx, space, seq)?.filter(|m| {
+        matches!(
+            m.status,
+            crate::receive::MessageStatus::Validated | crate::receive::MessageStatus::Own
+        )
+    }) else {
+        return Ok(None);
+    };
+    if message.header.statement.sender_device != record.executor
+        || message.header.statement.audience
+            != crate::request::require(ctx.tx, space, attempt.request_id)?.audience()
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if crate::dispatch::retention_gate(ctx, message.reference())?.is_err() {
+        return Ok(None);
+    }
+    let (_, body) = crate::receive::held_opened(ctx.tx, &message)?;
+    match body.payload {
+        Payload::Control(ControlPayload::OutcomeDetails {
+            attempt_id,
+            details,
+        }) if attempt_id == attempt.attempt_id => Ok(Some(rtk_codec::from_slice(&details)?)),
+        _ => Err(Outcome::PolicyDenied.into()),
+    }
 }

@@ -45,6 +45,7 @@ impl crate::BrokerClient {
             if statement.space != space || statement.nonce != nonce {
                 return Err(Outcome::SignatureInvalid.into());
             }
+            self.endpoint.inner.observe_clock(&sequencer, statement.at);
             let head = self.endpoint.replay_evidence(space, page.entries).await?;
             if head.position == statement.head.position {
                 return self.endpoint.finish_evidence_replay(proof, None).await;
@@ -94,6 +95,15 @@ const SHOWN: &str = "attempt-shown";
 // Keep the last journaled decision separate from sealed copies. A replacement
 // may recover a response only against this replay's authenticated decision.
 const SETTLED: &str = "extension-settled";
+pub(crate) fn outcome_decision(status: rtk_proto::OutcomeStatus) -> Option<rtk_proto::Resolution> {
+    use rtk_proto::{OutcomeStatus, Resolution};
+    match status {
+        OutcomeStatus::Done => Some(Resolution::ConfirmedDone),
+        OutcomeStatus::FailedDefinite => Some(Resolution::ConfirmedNotDone),
+        OutcomeStatus::Unknown => None,
+    }
+}
+
 fn remember_settlement(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -447,13 +457,10 @@ fn apply_event(
                 return Err(gap());
             }
             crate::label_state::record_event(ctx, space, &EvidenceEvent::Outcome(outcome.clone()))?;
-            if outcome.statement.status == rtk_proto::OutcomeStatus::Done {
-                remember_settlement(
-                    ctx,
-                    space,
-                    outcome.statement.attempt_id,
-                    rtk_proto::Resolution::ConfirmedDone,
-                )?;
+            // Project the terminal fact for PB5 only. A definite refusal
+            // does not append a reconciliation or authorize another epoch.
+            if let Some(decision) = outcome_decision(outcome.statement.status) {
+                remember_settlement(ctx, space, outcome.statement.attempt_id, decision)?;
             }
             ctx.tx.put(
                 OUTCOME,
@@ -467,12 +474,21 @@ fn apply_event(
                 record.statement.reconciler,
                 &record,
             )?)?;
+            // An ordinary resolution must follow the attempt in this authenticated
+            // journal. A surviving copy on this endpoint cannot fill that gap.
+            if record.statement.ceremony.is_none() {
+                let shown: Option<[u8; 32]> = ctx
+                    .tx
+                    .get(SHOWN, &outcome_key(space, record.statement.attempt_id))?;
+                let nonce: [u8; 32] = ctx.tx.get(NONCE, space.as_bytes())?.ok_or_else(gap)?;
+                if shown != Some(nonce) {
+                    return crate::effect::record_former_decision(ctx, space, &record);
+                }
+            }
             // Reconciliation authority is current policy, unlike the historical fact that an
             // attempt happened. A retired reconciler cannot resolve an effect, but must not
             // prevent the authenticated journal from completing (§10.3–10.4, §19).
-            if let Err(error) =
-                crate::effect::record_reconciliation(ctx, space, &rtk_codec::to_vec(&record)?)
-            {
+            if let Err(error) = crate::effect::apply_reconciliation(ctx, space, &record) {
                 match error.outcome() {
                     Outcome::NotAdmitted | Outcome::PolicyDenied => {
                         // Whoever decided may not decide any more, but it was decided: a token

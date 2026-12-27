@@ -648,7 +648,8 @@ where
         }
     }
     let mut stored = bytes;
-    if hook.pending.is_none() {
+    let recovered = hook.pending.is_some();
+    if !recovered {
         let activity = activity(shared, space, hook.cursor, None).await?;
         if activity.last == hook.cursor && !changed {
             return Ok(true);
@@ -686,8 +687,9 @@ where
         hook.save(shared, Some(stored), false).await?;
         return Ok(true);
     }
-    // Everything it was about has burned: retrying it would only tell the sink of that.
-    if pending.failures > 0
+    // §8.5. The worker can stop after the first POST before saving its failure.
+    // Check the frozen range on every recovery, even with zero saved failures.
+    if recovered
         && activity(shared, space, hook.cursor, Some(through))
             .await?
             .said
@@ -752,6 +754,8 @@ where
         .commit_ping(lease, sign(evidence.clone()).await?, Some(stored.clone()))
         .await?;
     let status = send(shared, &hook, &event).await;
+    rtk_env::failpoint!("broker.after_ping_send")
+        .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
     let now = shared.now();
     let delivered = status
         .as_ref()

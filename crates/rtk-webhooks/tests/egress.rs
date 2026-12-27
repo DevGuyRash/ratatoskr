@@ -1037,6 +1037,7 @@ async fn e2_lookup_and_named_reconciliation_preserve_identity() {
                 resolution,
                 reconciler: device(),
                 time: f.clock.now(),
+                ceremony: None,
                 next_attempt_epoch: (resolution == rtk_proto::Resolution::ConfirmedNotDone)
                     .then_some(1),
             },

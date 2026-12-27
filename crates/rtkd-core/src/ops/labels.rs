@@ -56,6 +56,12 @@ pub(super) async fn dispatch(
             let mut exported_objects = inventory.exported.render();
             match links {
                 Ok(live) => {
+                    if live
+                        .values()
+                        .any(|link| link.level == rtk_types::LinkLevel::L3)
+                    {
+                        exported_objects.push_str("\nL3 registrations still require the gateway’s checks for each reader.");
+                    }
                     for (id, link) in live {
                         exported_objects.push_str(&format!(
                             "\n{id} {} {:?} {:?}, {}, expires {}",

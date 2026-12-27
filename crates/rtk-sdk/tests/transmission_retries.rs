@@ -20,6 +20,179 @@ fn policy(max_attempts: u32, horizon: DurationMs) -> rtk_delivery::RetryPolicy {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overloaded_waits_for_the_server_and_ends_at_the_original_horizon() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 8968, PrincipalKind::Human).await;
+    retry::set_retry_policy(&member, policy(2, DurationMs::from_secs(15)));
+    let ep = &member.endpoint;
+    let space = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = ep.space_info(space).await.unwrap().main_thread;
+    let id = ep.send_text(space, thread, "busy".into()).await.unwrap();
+    let later = ep.send_text(space, thread, "next".into()).await.unwrap();
+    broker.overload_for(2, DurationMs::from_secs(10));
+    let client = BrokerClient::start(ep.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    eventually(ep, || async { broker.send_attempts() == 1 }).await;
+    // A control request answers behind the refusal, at the same clock time.
+    client.read_through(space, WAIT).await.unwrap();
+    clock.advance(DurationMs::from_secs(9));
+    assert!(ep.outbox_batch(1).await.unwrap().is_empty());
+    clock.advance(DurationMs::from_secs(1));
+    client.flush();
+    eventually(ep, || async { broker.send_attempts() == 2 }).await;
+    client.read_through(space, WAIT).await.unwrap();
+    clock.advance(DurationMs::from_secs(5));
+    client.wait_accepted(later, WAIT).await.unwrap();
+    assert_eq!(
+        ep.outbox_status(id).await.unwrap(),
+        OutboxStatus::Failed(Outcome::Overloaded)
+    );
+    assert_eq!(broker.send_attempts(), 3);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_cannot_replace_an_exported_message() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 8967, PrincipalKind::Human).await;
+    let ep = &member.endpoint;
+    let space = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let thread = ep.space_info(space).await.unwrap().main_thread;
+    let id = ep
+        .send_text(space, thread, "in transit".into())
+        .await
+        .unwrap();
+    let before = ep.outbox_batch(1).await.unwrap().remove(0);
+    assert_eq!(before.0, id);
+    ep.request_space_leave(space).await.unwrap();
+    let after = ep.outbox_batch(1).await.unwrap().remove(0);
+    assert_eq!(after.0, id);
+    assert_eq!(after.1.header, before.1.header);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_non_delivery_releases_the_next_message_without_a_chain_gap() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 8970, PrincipalKind::Human).await;
+    retry::set_retry_policy(&member, policy(2, DurationMs::from_mins(10)));
+    let ep = &member.endpoint;
+    let space = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = ep.space_info(space).await.unwrap().main_thread;
+    let first = ep
+        .send_text(space, thread, "unreachable".into())
+        .await
+        .unwrap();
+    let withdrawn = ep
+        .send_text(space, thread, "take this back".into())
+        .await
+        .unwrap();
+    assert!(ep.withdraw_text(withdrawn).await.unwrap());
+    let second = ep
+        .send_text(space, thread, "deliver this".into())
+        .await
+        .unwrap();
+    broker.refuse_sends(2, Outcome::TargetUnavailable);
+    let client = BrokerClient::start(ep.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    eventually(ep, || async {
+        clock.advance(DurationMs::from_secs(4));
+        client.flush();
+        ep.sent_ref(second).await.is_ok()
+    })
+    .await;
+    assert_eq!(
+        ep.outbox_status(first).await.unwrap(),
+        OutboxStatus::Failed(Outcome::TargetUnavailable)
+    );
+    assert_eq!(broker.send_attempts(), 3);
+    let log = broker.log(space).await;
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        log[0].annotation.statement.message_ref(),
+        ep.sent_ref(second).await.unwrap()
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_unknown_answers_do_not_renew_the_budget_on_an_old_read() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 8969, PrincipalKind::Human).await;
+    retry::set_retry_policy(&member, policy(2, DurationMs::from_mins(10)));
+    let ep = &member.endpoint;
+    let space = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = ep.space_info(space).await.unwrap().main_thread;
+    let id = ep
+        .send_text(space, thread, "may be stored".into())
+        .await
+        .unwrap();
+    let behind = ep.send_text(space, thread, "behind".into()).await.unwrap();
+    let unknown = Outcome::OutcomeUnknown { reason: None };
+    assert_eq!(ep.outbox_batch(1).await.unwrap()[0].0, id);
+    assert!(!ep.withdraw_text(id).await.unwrap());
+    broker.refuse_sends(2, unknown.clone());
+    let client = BrokerClient::start(ep.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    eventually(ep, || async {
+        clock.advance(DurationMs::from_secs(4));
+        client.flush();
+        ep.outbox_status(id).await.unwrap() == OutboxStatus::Failed(unknown.clone())
+    })
+    .await;
+    assert!(!ep.withdraw_text(id).await.unwrap());
+    // A new space forces another complete outbox pass on the same connection.
+    let other = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let other_thread = ep.space_info(other).await.unwrap().main_thread;
+    let independent = ep
+        .send_text(other, other_thread, "independent".into())
+        .await
+        .unwrap();
+    client.wait_accepted(independent, WAIT).await.unwrap();
+    assert_eq!(broker.send_attempts(), 3);
+    assert_eq!(
+        ep.outbox_status(behind).await.unwrap(),
+        OutboxStatus::Queued
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_spaces() {
     let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
     let pki = Pki::new(Arc::new(clock.clone()));
@@ -953,4 +1126,228 @@ async fn an_unanswered_message_goes_again_into_a_later_epoch() {
     for client in [a, b, c] {
         client.close().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_another_old_connection_cannot_renew_an_unanswered_send() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9875, PrincipalKind::Human).await;
+    retry::set_retry_policy(&member, policy(1, DurationMs::from_secs(1)));
+    let ep = &member.endpoint;
+    let space = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = ep.space_position(space).await.unwrap().main_thread;
+    let a = BrokerClient::start(ep.clone(), broker.connector());
+    let b = BrokerClient::start(ep.clone(), broker.connector());
+    for client in [&a, &b] {
+        client.connected(WAIT).await.unwrap();
+        client.read_through(space, WAIT).await.unwrap();
+    }
+    broker.overload_sends(100, true);
+    let id = ep.send_text(space, thread, "one try".into()).await.unwrap();
+    eventually(ep, || async { broker.send_attempts() >= 1 }).await;
+    clock.advance(DurationMs::from_secs(2));
+    // A new space makes both drivers run a pass. Its initial automatic cursor
+    // request follows that driver's flush on the same transport.
+    let other = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    eventually(ep, || async { broker.readers(other) == 2 }).await;
+    assert_eq!(broker.send_attempts(), 1);
+    assert_eq!(
+        ep.outbox_status(id).await.unwrap(),
+        OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None })
+    );
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_unanswered_sends_do_not_reserve_the_entire_window_forever() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9872, PrincipalKind::Human).await;
+    retry::set_retry_policy(&member, policy(1, DurationMs::from_secs(1)));
+    let ep = &member.endpoint;
+    let mut ids = Vec::new();
+    for _ in 0..33 {
+        let space = ep
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Solo),
+                SpaceKind::Solo,
+            )
+            .await
+            .unwrap();
+        let thread = ep.space_position(space).await.unwrap().main_thread;
+        ids.push(
+            ep.send_text(space, thread, "independent".into())
+                .await
+                .unwrap(),
+        );
+    }
+    broker.overload_sends(32, true);
+    let client = BrokerClient::start(ep.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    eventually(ep, || async { broker.send_attempts() >= 32 }).await;
+    clock.advance(DurationMs::from_secs(2));
+    client.flush();
+    eventually(ep, || async { broker.accepted() > 0 }).await;
+    let mut accepted = 0;
+    for id in ids {
+        match client.wait_accepted(id, WAIT).await {
+            Ok(_) => accepted += 1,
+            Err(error) => assert_eq!(error.outcome(), Outcome::OutcomeUnknown { reason: None }),
+        }
+    }
+    assert_eq!(accepted, 1);
+    assert_eq!(broker.send_attempts(), 33);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_cursor_is_retried_on_the_live_connection() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9874, PrincipalKind::Human).await;
+    let ep = &member.endpoint;
+    let space = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = ep.space_position(space).await.unwrap().main_thread;
+    let id = ep
+        .send_text(space, thread, "after the read".into())
+        .await
+        .unwrap();
+    broker.omit_next_read(space);
+    let client = BrokerClient::start(ep.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    eventually(ep, || async { broker.readers(space) == 1 }).await;
+    client.read_through(space, WAIT).await.unwrap();
+    assert_eq!(broker.send_attempts(), 0);
+    clock.advance(DurationMs::from_secs(31));
+    client.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(broker.readers(space), 1);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_recovery_cannot_extend_manual_redrive() {
+    let start = Timestamp::from_millis(1_800_000_000_000);
+    let clock = ManualClock::new(start);
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9878, PrincipalKind::Human).await;
+    retry::set_retry_policy(&member, policy(1, DurationMs::from_days(1)));
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let submission = rtk_types::RequestId::from_bytes([95; 16]);
+    let id = member
+        .endpoint
+        .send_idempotent(
+            rtk_sdk::Compose::new(
+                space,
+                thread,
+                Payload::Text(rtk_proto::TextPayload {
+                    text: "redrive holding window".into(),
+                    supersedes: None,
+                }),
+            ),
+            submission,
+            [95; 32],
+        )
+        .await
+        .unwrap();
+    broker.overload_sends(2, true);
+    for attempt in 1..=2 {
+        let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        eventually(&member.endpoint, || async {
+            broker.send_attempts() == attempt
+        })
+        .await;
+        client.close().await;
+        clock.advance(DurationMs::from_secs(2));
+        assert_eq!(
+            member.endpoint.outbox_status(id).await.unwrap(),
+            OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None })
+        );
+        if attempt == 1 {
+            clock.advance(DurationMs::from_days(2));
+            member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+        }
+    }
+    // Day eight is after the first seven-day window but still inside a
+    // window measured from the second exhaustion on day two.
+    clock.set(start.saturating_add(DurationMs::from_days(8)));
+    member.endpoint.apply_feeds(pki.feeds(3)).await.unwrap();
+    assert_eq!(
+        member
+            .endpoint
+            .redrive_submission(space, submission)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TimedOut
+    );
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    eventually(&member.endpoint, || async {
+        member.endpoint.sent_ref(id).await.is_ok()
+    })
+    .await;
+    assert_eq!(broker.send_attempts(), 3);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_acceptance_is_recovered_without_a_reconnect_or_second_send() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9879, PrincipalKind::Human).await;
+    retry::set_retry_policy(&member, policy(1, DurationMs::from_secs(1)));
+    let ep = &member.endpoint;
+    let space = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = ep.space_position(space).await.unwrap().main_thread;
+    broker.drop_next_acceptance();
+    let id = ep
+        .send_text(space, thread, "lost reply".into())
+        .await
+        .unwrap();
+    let client = BrokerClient::start(ep.clone(), broker.connector());
+    eventually(ep, || async { broker.accepted() == 1 }).await;
+    clock.advance(DurationMs::from_secs(2));
+    client.flush();
+    eventually(ep, || async { ep.sent_ref(id).await.is_ok() }).await;
+    assert_eq!(broker.readers(space), 1);
+    assert_eq!(broker.send_attempts(), 1);
+    client.close().await;
 }

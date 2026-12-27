@@ -349,6 +349,14 @@ fn image() {
     // everything else.
     let pinned = || std::fs::read(at("var/lib/rtk-installer/release-trust.rce")).unwrap();
     let before = pinned();
+    let previous: rtk_kt::ReleaseTrust = rtk_codec::from_slice(&before).unwrap();
+    let monitored = || {
+        let bytes = std::fs::read(at("etc/ratatoskr/release-history-endpoint.rce")).unwrap();
+        let history = rtk_codec::from_slice(&bytes).unwrap();
+        rtk_kt::channel::MonitorChannel::System(std::sync::Arc::new(history))
+            .resolve(&previous, Some(&previous))
+            .unwrap()
+    };
     desk.replace_log("release.ratatoskr.invalid/after-theft")
         .unwrap();
     let new_trust = rtk_codec::to_vec(&desk.trust().unwrap()).unwrap();
@@ -366,9 +374,11 @@ fn image() {
     std::fs::write(&record, rtk_codec::to_vec(&one_signer).unwrap()).unwrap();
     assert!(fourth.apply().is_err());
     assert_eq!(pinned(), before);
+    assert_eq!(monitored(), previous);
     std::fs::write(&record, whole).unwrap();
     fourth.apply().unwrap();
     assert_eq!(pinned(), new_trust);
+    assert_eq!(monitored(), desk.trust().unwrap());
     assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"fourth");
     assert_eq!(
         std::fs::read(at("etc/ratatoskr/credentials/endpoint.link")).unwrap(),

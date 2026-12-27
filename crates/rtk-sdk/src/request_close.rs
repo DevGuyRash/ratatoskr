@@ -2,8 +2,9 @@
 //! `on-dispute-close`, §8.6).
 //!
 //! What this endpoint still shows is decided by the request's own lifecycle, which it derives from
-//! the sealed statements. The sequencer sees only the state changes that signed headers claim, so
-//! a tombstone is checked against those. Where the two differ, because a named authority accepted
+//! the sealed statements, and from the signed header of a statement whose body it cannot read. The
+//! sequencer sees only the state changes that signed headers claim, so a tombstone is checked
+//! against those. Where the two differ, because a named authority accepted
 //! or an operator force-closed, a tombstone from the sequencer deletes nothing here and the
 //! lifecycle decides alone.
 use rtk_proto::{HeaderBurnClass, PublicHeader, SignedAnnotation, SignedHeader, Tombstone};
@@ -18,6 +19,9 @@ use crate::Result;
 use crate::endpoint::{Ctx, Endpoint};
 use crate::receive::{MessageRecord, MessageStatus};
 use crate::store::Tx;
+
+pub(crate) mod handoff;
+use handoff::Proof;
 
 const TIMELINE: &str = "request-timeline";
 const STATEMENT: &str = "request-close-statement";
@@ -44,12 +48,23 @@ pub(crate) fn record(
     sender: PrincipalId,
     retired_progress: bool,
 ) -> Result<()> {
+    apply(ctx, annotation, header, sender, retired_progress, None)
+}
+
+fn apply(
+    ctx: &mut Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    sender: PrincipalId,
+    retired_progress: bool,
+    initial: Option<&std::collections::BTreeSet<DeviceId>>,
+) -> Result<()> {
     let statement = &header.statement;
     let (space, request) = (statement.space, statement.subject_request());
     let annotated = &annotation.statement;
     let at = annotated.delivered_at;
     let key = crate::request::key(space, request);
-    if burns_with_request(statement) {
+    if initial.is_none() && burns_with_request(statement) {
         ctx.tx.put(
             DEPENDENT,
             &dependent_key(space, request, annotated.seq),
@@ -66,12 +81,18 @@ pub(crate) fn record(
     let parties = ctx.tx.get::<RequestParties>(PARTIES, &key)?;
     if statement.kind == Kind::Request && parties.is_none() {
         ctx.tx.put(PARTIES, &key, &RequestParties::new(author))?;
-        let members = crate::space::shown_roster(ctx, space)?;
-        let pool = rtk_delivery::ClaimCoordinator::pool(
-            &statement.audience,
-            members.into_iter().map(|m| (m.device, m.principal)),
-            |principal| policy.holds_at(principal, "claim", at),
-        );
+        let pool = if let Some(pool) = initial {
+            pool.clone()
+        } else {
+            let members = crate::space::shown_roster(ctx, space)?;
+            rtk_delivery::ClaimCoordinator::pool(
+                &statement.audience,
+                members.into_iter().map(|m| (m.device, m.principal)),
+                |principal| policy.holds_at(principal, "claim", at),
+            )
+        };
+        ctx.tx.put(handoff::ORIGIN, &key, &(request, &pool))?;
+        handoff::remember(ctx.tx, annotation, header, sender)?;
         ctx.tx.put(REMAINING, &key, &pool)?;
     }
     let (Some(change), Some(mut parties)) = (statement.claimed_state_change, parties) else {
@@ -87,6 +108,7 @@ pub(crate) fn record(
         tracing::warn!(target: "rtk_sdk", %space, position = annotated.seq.0, "a change of a request by somebody who may not make it counts for nothing");
         return Ok(());
     }
+    handoff::remember(ctx.tx, annotation, header, sender)?;
     // On catch-up the claim and renewals can already be tombstones (§6.9).
     // Only project a transition that passed the same signer, authority, lease
     // and generation checks as the closure evidence. Never recreate the note.
@@ -132,9 +154,19 @@ pub(crate) fn record(
             }
         }
         timeline.exhausted(annotated.header_digest, at);
-        crate::request::exhausted(ctx, statement, at)?;
+        if initial.is_none() {
+            crate::request::exhausted(ctx, statement, at)?;
+        }
     } else {
         timeline.record(change, annotated.header_digest, at);
+    }
+    if crate::receive::message(ctx.tx, space, annotated.seq)?.is_some_and(|item| {
+        matches!(
+            item.status,
+            MessageStatus::Burned | MessageStatus::Withheld | MessageStatus::NotAddressed
+        )
+    }) {
+        crate::request_lifecycle::follow(ctx, statement, change, sender, at)?;
     }
     if timeline == before {
         return Ok(());
@@ -191,6 +223,10 @@ fn stands(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
         device,
     ))?
     .is_ok())
+}
+
+pub(crate) fn known(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
+    tx.exists(PARTIES, &crate::request::key(space, request))
 }
 
 pub(crate) fn burns_with_request(header: &PublicHeader) -> bool {
@@ -327,7 +363,7 @@ pub(crate) fn closure(
     tx: &Tx<'_>,
     held: &MessageRecord,
     tombstone: &Tombstone,
-) -> Result<Option<(RequestClosure, Vec<MessageRecord>)>> {
+) -> Result<Option<(RequestClosure, Vec<Proof>)>> {
     let header = &held.header.statement;
     let request = header.subject_request();
     let Some(timeline) =
@@ -356,8 +392,19 @@ pub(crate) fn closure(
                 return Ok(None);
             };
             match crate::receive::message(tx, header.space, seq)? {
-                Some(statement) => statements.push(statement),
-                None => return Ok(None),
+                Some(statement) => statements.push(Proof {
+                    annotation: statement.annotation,
+                    header: statement.header,
+                    sender: statement.sender,
+                }),
+                None => match tx
+                    .get::<Proof>(handoff::PROOF, &dependent_key(header.space, request, seq))?
+                {
+                    Some(proof) if proof.annotation.statement.header_digest == *digest => {
+                        statements.push(proof)
+                    }
+                    _ => return Ok(None),
+                },
             }
         }
         return Ok(Some((closure, statements)));

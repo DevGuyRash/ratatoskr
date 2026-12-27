@@ -796,20 +796,41 @@ fn nothing_is_there() {
     }
 }
 
-fn person(name: &str, id: &str) {
+type Person = (&'static str, &'static str);
+const PEOPLE: [Person; 2] = [(OPERATOR, "2001"), (OTHER, "2002")];
+
+fn check_people() {
+    let local = tool("/usr/bin/dscl", &[".", "-list", "/Users"]);
+    for name in [OPERATOR, OTHER, "ratatoskr-admin"] {
+        assert!(
+            !local.lines().any(|user| user.eq_ignore_ascii_case(name))
+                && nix::unistd::User::from_name(name).unwrap().is_none(),
+            "account already exists: {name}"
+        );
+    }
+    for (_, id) in PEOPLE {
+        let uid = nix::unistd::Uid::from_raw(id.parse().unwrap());
+        assert!(
+            nix::unistd::User::from_uid(uid).unwrap().is_none(),
+            "UID already exists: {id}"
+        );
+    }
+}
+
+fn person((name, id): Person, created: &mut Vec<Person>) {
     let record = format!("/Users/{name}");
-    for attribute in [
-        &[][..],
-        &["RealName", name],
-        &["UserShell", "/bin/sh"],
-        &["NFSHomeDirectory", "/var/empty"],
+    tool("/usr/bin/dscl", &[".", "-create", &record, "UniqueID", id]);
+    created.push((name, id));
+    for [attribute, value] in [
+        ["RealName", name],
+        ["UserShell", "/bin/sh"],
+        ["NFSHomeDirectory", "/var/empty"],
         // `staff`, which every person's account on a Mac is in.
-        &["PrimaryGroupID", "20"],
-        &["UniqueID", id],
+        ["PrimaryGroupID", "20"],
     ] {
         tool(
             "/usr/bin/dscl",
-            &[&[".", "-create", &record], attribute].concat(),
+            &[".", "-create", &record, attribute, value],
         );
     }
 }
@@ -818,6 +839,7 @@ fn prove(directory: &Path) {
     assert!(nix::unistd::geteuid().is_root());
     // An installation somebody uses is never touched: this ends before anything changes.
     nothing_is_there();
+    check_people();
     let mut proof = Proof {
         directory: directory.to_owned(),
         build: data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(
@@ -828,8 +850,11 @@ fn prove(directory: &Path) {
         started: Instant::now(),
     };
     proof.write(false);
-    let passed =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| steps(&mut proof))).is_ok();
+    let mut created = Vec::new();
+    let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        steps(&mut proof, &mut created)
+    }))
+    .is_ok();
     if !passed {
         for label in [
             Service::Endpoint.custodian_launchd_label(),
@@ -846,21 +871,36 @@ fn prove(directory: &Path) {
             let _ = run(Command::new(own).args(["install", "--system", "--uninstall"]));
         }
     }
-    for name in [OPERATOR, OTHER] {
-        quiet(
-            "/usr/bin/dscl",
-            &[".", "-delete", &format!("/Users/{name}")],
-        );
+    let mut cleaned = true;
+    for (name, id) in created {
+        let record = format!("/Users/{name}");
+        let (status, user, _) =
+            run(Command::new("/usr/bin/dscl").args([".", "-read", &record, "UniqueID"]));
+        if !status.success() || user.trim() != format!("UniqueID: {id}") {
+            cleaned = false;
+            continue;
+        }
+        if name == OPERATOR {
+            quiet(
+                "/usr/sbin/dseditgroup",
+                &["-o", "edit", "-d", name, "-t", "user", "admin"],
+            );
+        }
+        cleaned &= quiet("/usr/bin/dscl", &[".", "-delete", &record]);
     }
+    assert!(cleaned, "could not remove all proof accounts");
+    tool("/usr/bin/dscacheutil", &["-flushcache"]);
+    check_people();
     proof.write(passed);
     if !passed {
         std::process::exit(1);
     }
 }
 
-fn steps(proof: &mut Proof) {
-    person(OPERATOR, "2001");
-    person(OTHER, "2002");
+fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
+    for account in PEOPLE {
+        person(account, created);
+    }
     tool(
         "/usr/sbin/dseditgroup",
         &["-o", "edit", "-a", OPERATOR, "-t", "user", "admin"],
@@ -901,6 +941,17 @@ fn steps(proof: &mut Proof) {
 
     let custodian = Service::Endpoint.custodian_launchd_label();
     let endpoint = Service::Endpoint.launchd_label();
+    let shared = [
+        "/var/log/ratatoskr",
+        "/var/lib/rtk-run",
+        "/etc/ratatoskr/handed",
+    ];
+    for directory in shared.map(Path::new) {
+        fs::create_dir_all(directory).unwrap();
+        let before = directory.join("before");
+        fs::write(&before, b"already here").unwrap();
+        fs::set_permissions(before, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     proof.cut_off(&rtkd, "install.files_in_place", &first);
     result(proof.install(&first));
     for (label, user) in [(&custodian, "rtk-custodian"), (&endpoint, "rtk-endpoint")] {
@@ -1113,9 +1164,20 @@ fn steps(proof: &mut Proof) {
         &proof.rtk(OPERATOR, &["install", "--system", "--uninstall"]),
         "policy-denied",
     );
+    for directory in shared.map(Path::new) {
+        fs::write(directory.join("later"), b"added later").unwrap();
+    }
     result(proof.install(&["--uninstall".into()]));
+    for directory in shared.map(Path::new) {
+        assert_eq!(fs::read(directory.join("before")).unwrap(), b"already here");
+        assert_eq!(fs::read(directory.join("later")).unwrap(), b"added later");
+        fs::remove_file(directory.join("before")).unwrap();
+        fs::remove_file(directory.join("later")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+    fs::remove_dir("/etc/ratatoskr").unwrap();
     nothing_is_there();
-    proof.step("removal leaves no service, account, key or file");
+    proof.step("removal keeps unrelated files from before and after installation and leaves no service, account, key or installed file");
 
     // ---- A person's own command, on a Mac that has nothing ----
     let mut install = vec!["--json", "install", "--system"];

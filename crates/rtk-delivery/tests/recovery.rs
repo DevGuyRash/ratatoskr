@@ -242,6 +242,7 @@ fn restored_epoch_replay_keeps_the_first_e2_attempt_retention_origin() {
                     resolution: Resolution::ConfirmedNotDone,
                     reconciler: d(1),
                     time: t(0),
+                    ceremony: None,
                     next_attempt_epoch: Some(1),
                 },
                 &key,

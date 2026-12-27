@@ -129,11 +129,10 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
-    /// How far this machine's clock was ahead of the broker's when the last session began, in
-    /// milliseconds.
-    pub clock_ahead: std::sync::atomic::AtomicI64,
-    /// The spaces that the session under way has read to where they stood when it resumed them.
-    pub read_to_end: std::sync::Mutex<BTreeSet<SpaceId>>,
+    /// Last measured offset from the home broker in milliseconds, for diagnostics only.
+    clock_ahead: std::sync::atomic::AtomicI64,
+    /// Completed source reads belong to live sessions and one membership.
+    pub read_to_end: crate::client::AppliedReads,
     duplicate: std::sync::atomic::AtomicBool,
     pub retirement_overdue: std::sync::atomic::AtomicBool,
     pub verified_egress: Mutex<VerifiedEgressCache>,
@@ -141,6 +140,10 @@ pub(crate) struct Inner {
     pub effect_locks: crate::effect::EffectLocks,
     /// One complete evidence replay per space, shared by every endpoint client.
     pub evidence_locks: crate::evidence::ReplayLocks,
+    /// One speculative MLS application opening at a time per group.
+    pub openings: SharedLocks<SpaceId>,
+    #[cfg(feature = "test-support")]
+    pub opened: std::sync::OnceLock<Box<dyn Fn(SpaceId) + Send + Sync>>,
     /// One sender at a time for each commit that `commit_native_change` sends.
     pub commit_locks: SharedLocks<crate::OutboxId>,
     /// Outbound registrations share one policy generation per carrier space.
@@ -170,6 +173,19 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    /// Only after verifying a dated answer to this device's nonce. A partner's time
+    /// must not replace the home broker's. Keep the observation even on refusal.
+    pub(crate) fn observe_clock(&self, signer: &VerifyingKey, at: Timestamp) {
+        if signer == &self.trust.broker {
+            let own = self.clock.now().as_millis();
+            let by = i64::try_from(own.abs_diff(at.as_millis())).unwrap_or(i64::MAX);
+            self.clock_ahead.store(
+                if own >= at.as_millis() { by } else { -by },
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
     /// The adopted WebAuthn verifier, when the deployment supplied one: passkey assertions are
     /// verified with it, and without it a passkey's statements and bindings are refused (§4.11).
     pub(crate) fn webauthn(&self) -> Option<&dyn rtk_identity::WebAuthnVerifier> {
@@ -223,6 +239,7 @@ pub(crate) struct Ctx<'a> {
     pub unjudged: std::cell::Cell<bool>,
     /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
     pub waiting: std::cell::Cell<crate::receive::Waiting>,
+    pub opening: Option<crate::opening::Opening>,
 }
 
 impl Ctx<'_> {
@@ -354,8 +371,10 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         .map(|def| def.capability_id())
         .collect();
     for extra in [
+        rtk_types::capabilities::SPACE_CONTROLS,
         "space.direct",
         rtk_types::capabilities::SPACE_BRIDGED_PAIR,
+        rtk_types::capabilities::WAKE_JOIN,
         rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",
         "register",
@@ -703,6 +722,9 @@ impl Endpoint {
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
+                openings: Default::default(),
+                #[cfg(feature = "test-support")]
+                opened: Default::default(),
                 commit_locks: Default::default(),
                 outbound_policy_locks: Default::default(),
                 admission_locks: Default::default(),
@@ -1186,6 +1208,7 @@ impl Inner {
                 delegate: None,
                 unjudged: std::cell::Cell::new(false),
                 waiting: std::cell::Cell::default(),
+                opening: None,
             };
             if ctx.preview.is_some() {
                 return apply(&mut ctx);

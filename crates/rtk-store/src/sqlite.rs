@@ -116,6 +116,7 @@ impl Database {
                 owner.threads.push(
                     std::thread::Builder::new()
                         .name("rtk-sqlite-reader".into())
+                        .stack_size(rtk_env::STACK)
                         .spawn(move || {
                             loop {
                                 // Only dequeue under the lock. WAL reads run concurrently.
@@ -134,6 +135,7 @@ impl Database {
         let (sender, receiver) = mpsc::channel(CAPACITY);
         let thread = std::thread::Builder::new()
             .name("rtk-sqlite-writer".into())
+            .stack_size(rtk_env::STACK)
             .spawn(move || writer(connection, receiver))
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         owner.sender = Some(sender);
@@ -340,6 +342,26 @@ pub(crate) struct Session {
     _database: Database,
 }
 impl Session {
+    pub fn rollback(&mut self) {
+        self.sender.take();
+    }
+
+    /// A routed principal lookup uses the first shard's WAL reader. Keep the
+    /// same rollback-on-cancellation guarantee as a call on this shard.
+    pub async fn read_from<T: Send + 'static>(
+        &mut self,
+        database: &Database,
+        operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    ) -> StoreResult<T> {
+        let sender = self
+            .sender
+            .take()
+            .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?;
+        let result = database.read(operation).await?;
+        self.sender = Some(sender);
+        Ok(result)
+    }
+
     pub async fn call<T: Send + 'static>(
         &mut self,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,

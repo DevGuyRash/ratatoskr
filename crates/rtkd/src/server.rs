@@ -572,6 +572,7 @@ async fn serve(dir: &Path) -> Result<()> {
     layout.require()?;
     let _lock = layout.lock()?;
     let standing = layout.standing()?;
+    rtkd_core::endpoint::EndpointRuntime::check_layout(&layout.operator())?;
     if let Standing::Moved(moved) = &standing {
         eprintln!(
             "This server was moved into {} by a final backup. If that was interrupted, finish it: rtkd server backup --final --dir {} --to {0}",

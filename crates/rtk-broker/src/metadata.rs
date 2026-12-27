@@ -108,7 +108,7 @@ pub(crate) async fn debit(
     limit: u16,
 ) -> BrokerResult<()> {
     const MINUTE: DurationMs = DurationMs::from_secs(60);
-    let key = state_key("metadata-rate", sender.as_bytes());
+    let key = rate_key(sender);
     let (start, count): (Timestamp, u16) = txn
         .get(StateTable::Registers, key)
         .await?
@@ -124,4 +124,8 @@ pub(crate) async fn debit(
     txn.put(StateTable::Registers, key, encode(&(start, count + 1))?)
         .await?;
     Ok(())
+}
+
+pub(crate) fn rate_key(sender: PrincipalId) -> rtk_proto::DedupKey {
+    state_key("metadata-rate", sender.as_bytes())
 }

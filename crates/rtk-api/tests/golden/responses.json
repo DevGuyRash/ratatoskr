@@ -28,7 +28,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.ack/3"
+    "schema": "cli.json.ack/4"
   },
   "admission.reattest": {
     "operation": "admission.reattest",
@@ -359,7 +359,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.attach/3"
+    "schema": "cli.json.bridge.attach/4"
   },
   "bridge.confirm": {
     "operation": "bridge.confirm",
@@ -414,7 +414,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.list/3"
+    "schema": "cli.json.bridge.list/4"
   },
   "bridge.proposals": {
     "operation": "bridge.proposals",
@@ -465,21 +465,24 @@
   "bundle.export": {
     "operation": "bundle.export",
     "reply": {
-      "result": [
-        {
-          "complete": true,
-          "size": 3,
-          "upload": "01010101010101010101010101010101"
-        },
-        {
-          "complete": true,
-          "size": 3,
-          "upload": "02020202020202020202020202020202"
-        }
-      ],
+      "result": {
+        "items": [
+          {
+            "complete": true,
+            "size": 3,
+            "upload": "01010101010101010101010101010101"
+          },
+          {
+            "complete": true,
+            "size": 3,
+            "upload": "02020202020202020202020202020202"
+          }
+        ],
+        "next_cursor": null
+      },
       "status": "completed"
     },
-    "schema": "cli.json.bundle.export/4"
+    "schema": "cli.json.bundle.export/6"
   },
   "bundle.import": {
     "operation": "bundle.import",
@@ -490,11 +493,12 @@
         "outcomes": [
           "bundle-stale"
         ],
-        "rejected": 1
+        "rejected": 1,
+        "waiting": []
       },
       "status": "completed"
     },
-    "schema": "cli.json.bundle.import/4"
+    "schema": "cli.json.bundle.import/5"
   },
   "burn": {
     "operation": "burn",
@@ -1029,7 +1033,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.start/5"
+    "schema": "cli.json.daemon.start/6"
   },
   "daemon.status": {
     "operation": "daemon.status",
@@ -1051,7 +1055,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.status/5"
+    "schema": "cli.json.daemon.status/6"
   },
   "daemon.stop": {
     "operation": "daemon.stop",
@@ -1073,7 +1077,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.stop/5"
+    "schema": "cli.json.daemon.stop/6"
   },
   "delegate.create": {
     "operation": "delegate.create",
@@ -1383,7 +1387,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.directory.edit/2"
+    "schema": "cli.json.directory.edit/3"
   },
   "directory.list": {
     "operation": "directory.list",
@@ -1395,7 +1399,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.directory.list/2"
+    "schema": "cli.json.directory.list/3"
   },
   "directory.search": {
     "operation": "directory.search",
@@ -11378,6 +11382,6 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.burn.own_copy/1"
+    "schema": "cli.json.burn.own_copy/2"
   }
 }

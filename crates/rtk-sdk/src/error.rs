@@ -7,6 +7,11 @@ use rtk_types::{HasOutcome, Outcome, Timestamp};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SdkError {
+    /// The installation predates the current endpoint layout.
+    #[error(
+        "This installation comes from an incompatible development build. Set it up anew in a new state directory."
+    )]
+    IncompatibleInstallation,
     /// Key-transparency verification failed.
     #[error("key transparency: {0}")]
     Kt(#[from] rtk_kt::KtError),
@@ -79,6 +84,11 @@ pub enum SdkError {
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
+    /// A second local begin cannot acquire the same handling slot (§10.1).
+    #[error(
+        "Work on this request has already begun. Use `rtk handling get` with the same space and request to see its state."
+    )]
+    HandlingBegun,
     /// A server dated its own answer further from this device's clock than two clocks may differ:
     /// `policy-input-stale`, and why.
     #[error("policy-input-stale: {}", CLOCKS_APART)]
@@ -87,6 +97,9 @@ pub enum SdkError {
     /// minute: `policy-input-stale`, and why. Asked again then, it is granted.
     #[error("policy-input-stale: {}", DATED_AHEAD)]
     DatedAhead,
+    /// A link could not be fetched from its server, or its ticket not be redeemed or used there.
+    #[error("link: {0}")]
+    Link(Box<rtk_links::Error>),
     /// No notices of a space may go to a platform (§17.6): `policy-denied`, and which rule says so.
     #[error("policy-denied: {0}")]
     NotifyRefused(NotifyRefused),
@@ -157,6 +170,12 @@ impl From<Outcome> for SdkError {
     }
 }
 
+impl From<rtk_links::Error> for SdkError {
+    fn from(error: rtk_links::Error) -> Self {
+        SdkError::Link(Box::new(error))
+    }
+}
+
 impl From<rtk_wake::WakeError> for SdkError {
     fn from(error: rtk_wake::WakeError) -> Self {
         SdkError::Wake(error)
@@ -197,14 +216,17 @@ impl HasOutcome for SdkError {
             SdkError::Wake(error) => error.outcome(),
             SdkError::ReplyStopped(_) => Outcome::PolicyDenied,
             SdkError::Codec(error) => error.outcome(),
+            SdkError::IncompatibleInstallation => Outcome::CapabilityAbsent,
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
             SdkError::SpaceIsPublic | SdkError::OrganizationTemplateUnavailable => {
                 Outcome::PolicyDenied
             }
+            SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
+            SdkError::Link(error) => error.outcome(),
             SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
         }
     }
@@ -218,14 +240,22 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
-            SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check reply_review in rtk daemon status with your controller. Return a result without reply_to if only the work needs closing.".into()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::Store(error) => error.explanation(),
             SdkError::Codec(error) => error.explanation(),
+            SdkError::Link(error) => error.explanation(),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             SdkError::DatedAhead => Some(DATED_AHEAD.to_owned()),
             SdkError::NotifyRefused(why) => Some(why.to_string()),
+            _ => None,
+        }
+    }
+
+    fn retry_after(&self) -> Option<rtk_types::DurationMs> {
+        match self {
+            SdkError::Link(error) => error.retry_after(),
             _ => None,
         }
     }

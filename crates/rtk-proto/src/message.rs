@@ -405,23 +405,27 @@ impl GatesPassed {
         }
     }
 
-    /// Like [`attest`](Self::attest), for a message whose wake joined the one granted by
-    /// `covering` (§11.5): that grant caps the level. Where `covering` does not
-    /// [cover](crate::DeliveryAnnotation::covers) the message, its own grant does.
+    /// A joined wake uses the signed ceiling for this recipient and message (§11.5).
     pub fn attest_joined(
         message: &ValidatedMessage,
         level: WakeLevel,
-        covering: &crate::DeliveryAnnotation,
+        recipient: PrincipalId,
+        join: &crate::Signed<crate::WakeJoin>,
+        broker: &VerifyingKey,
     ) -> Self {
-        let own = &message.annotation.statement;
-        if !covering.covers(own) {
+        if !join.covers(
+            broker,
+            recipient,
+            &message.header.statement,
+            &message.annotation.statement,
+        ) {
             return Self::attest(message, level);
         }
         GatesPassed {
             digest: message.digest,
             level: level
                 .min(message.header.statement.wake_requested)
-                .min(covering.wake_granted),
+                .min(join.statement.level),
         }
     }
 

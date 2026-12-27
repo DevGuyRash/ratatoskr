@@ -122,14 +122,28 @@ async fn preflight(
     input: rtk_api::dto::PreflightRequest,
     context: &DispatchContext,
 ) -> Result<Value> {
+    let mut others = Vec::new();
+    if let rtk_api::dto::PreflightAction::Notify(notify) = &input.action {
+        if super::notify::notify_platform(notify.platform).is_none() {
+            return crate::api::reported(
+                operation,
+                Outcome::CapabilityAbsent,
+                None,
+                Some("notify platform milestone absent (PRD §25 E3)"),
+            );
+        }
+        super::notify::validate_destinations(notify)?;
+        others.extend(notify.destinations.iter().skip(1).map(|d| d.space));
+    }
     if !input.cached_only
         && let Some(space) = preflight_space(&input.action)
     {
         let runtime = context.endpoint()?;
         match runtime.sequencer().await {
             Ok(client) => match client
-                .preview_current(
+                .preview_current_spaces(
                     space,
+                    &others,
                     std::time::Duration::from_secs(10),
                     evaluate_preflight(operation, input.clone(), context),
                 )
@@ -157,9 +171,8 @@ async fn evaluate_preflight(
     input: rtk_api::dto::PreflightRequest,
     context: &DispatchContext,
 ) -> Result<Value> {
-    let endpoint = context.endpoint()?;
     if matches!(input.action, rtk_api::dto::PreflightAction::Send(_)) {
-        preflight_endpoint(operation, input, endpoint.endpoint()).await
+        preflight_endpoint(operation, input, context).await
     } else {
         preflight_other(operation, input, context).await
     }
@@ -169,7 +182,7 @@ async fn evaluate_preflight(
 async fn preflight_endpoint(
     operation: OperationId,
     input: rtk_api::dto::PreflightRequest,
-    endpoint: &rtk_sdk::Endpoint,
+    context: &DispatchContext,
 ) -> Result<Value> {
     if operation != OperationId::Preflight {
         return Err(Error::malformed("preflight operation"));
@@ -178,41 +191,38 @@ async fn preflight_endpoint(
     let rtk_api::dto::PreflightAction::Send(send) = input.action else {
         return unavailable(operation, "preflight action mismatch");
     };
-    let quote = if send.quote.is_some() {
-        Some(
-            send.reply_to
-                .ok_or_else(|| Error::malformed("quote requires reply target"))?,
-        )
-    } else {
-        None
-    };
-    let (preview, evaluated) = endpoint
-        .preview_message(
-            rtk_sdk::SendPreviewInput {
-                attachment_deadlines: send
-                    .attachments
-                    .iter()
-                    .filter_map(|a| a.expires_at)
-                    .collect(),
-                space: send.space,
-                thread: send.thread,
-                wake: send.wake,
-                wake_targets: send.wake_targets.into_iter().collect(),
-                burn: send.burn.map(|burn| rtk_proto::HeaderBurnClass {
-                    triggers: rtk_types::BurnClass::new(burn.triggers),
-                    hide_until_floor: burn.hide_until_floor,
-                }),
-                quote,
-            },
-            send.text,
-            super::message::mentions(send.mentions, send.role_mentions),
-            send.reply_to,
-            send.automatic,
-            send.retention,
+    let runtime = context.endpoint()?;
+    let draft = super::message::draft(context, &runtime, send, true).await?;
+    let copying = !draft.copies.is_empty();
+    let Some((preview, evaluated)) = runtime
+        .endpoint()
+        .preview_submission(
+            draft.compose,
+            draft.copies,
+            super::message::MAX_ATTACHMENT_BYTES,
+            draft.deadlines,
+            draft.idempotency_key,
+            draft.intent,
         )
         .await
-        .map_err(domain)?;
+        .map_err(domain)?
+    else {
+        return crate::api::reported(
+            operation,
+            Outcome::Unknown,
+            None,
+            Some("this retry reuses an existing submission whose final delivery is unknown"),
+        );
+    };
     let mut result = evaluated_preflight(&evaluated.report)?;
+    if draft.has_attachments {
+        result.unknown.push("attachment transfer".into());
+    }
+    if copying {
+        result
+            .unknown
+            .push("stored attachment remote view authorization".into());
+    }
     result.ceremony_required |= preview.ceremony_required;
     result.burn_conflicts = preview.burn_conflicts;
     result.destinations.extend(preview.destinations);
@@ -243,7 +253,7 @@ async fn explain(
     } else {
         None
     };
-    let missing = if let rtk_api::dto::ExplainTarget::Message(message) = &target {
+    let mut missing = if let rtk_api::dto::ExplainTarget::Message(message) = &target {
         endpoint.message_trace(*message).await.map_err(domain)?;
         super::security::synchronize(&runtime, &[message.space]).await
     } else {
@@ -260,7 +270,14 @@ async fn explain(
         rtk_api::dto::ExplainTarget::Bridge(id) => {
             let (view, revoked) = super::bridge::diagnostic(context, *id).await?;
             let mut result = metadata_result(input.target.clone());
+            #[cfg(feature = "notify")]
+            let posts = mirror_history(endpoint, &view).await?;
+            #[cfg(not(feature = "notify"))]
+            let posts: Vec<(rtk_types::MessageRef, rtk_types::Timestamp, bool)> = Vec::new();
             result.detail = Some(serde_json::json!({
+                "posts": posts.iter().map(|(message, at, placeholder)| serde_json::json!({
+                    "message": message, "reported_at": at, "placeholder": placeholder,
+                })).collect::<Vec<_>>(),
                 "bridge": view,
                 "plaintext_recipient": format!(
                     "{} (operated by {}) and {} read what crosses; the platform keeps what it receives",
@@ -282,8 +299,12 @@ async fn explain(
                     "the bridge member {} is a declared plaintext recipient; the {:?} platform keeps what it receives",
                     view.principal, view.platform
                 ),
-                deliveries: vec![],
-                notices: vec![],
+                deliveries: posts.iter().map(|(_, at, _)| delivered(*at)).collect(),
+                notices: posts
+                    .iter()
+                    .filter(|(_, _, placeholder)| *placeholder)
+                    .map(|(_, at, _)| delivered(*at))
+                    .collect(),
                 redemptions: 0,
                 fetches: 0,
                 coarse_ip_classes: vec![],
@@ -375,7 +396,8 @@ async fn explain(
         rtk_api::dto::ExplainTarget::Notify(id) => {
             let (view, revoked) = super::notify::diagnostic(context, *id).await?;
             let mut result = metadata_result(input.target.clone());
-            let delivery = super::notify::delivery(context, &view).await;
+            let (delivery, times) = super::notify::delivery(context, &view).await;
+            let notices: Vec<_> = times.into_iter().map(delivered).collect();
             result.detail =
                 Some(serde_json::json!({"notify": view, "revoked": revoked, "delivery": delivery}));
             result
@@ -386,8 +408,8 @@ async fn explain(
                 kind: Some(rtk_api::dto::RegistrationKind::Notify),
                 mode: Some(rtk_api::dto::RegistrationMode::Notify(view.cadence)),
                 declaration: "recipient-owned fixed schema activity notices".into(),
-                deliveries: vec![],
-                notices: vec![],
+                deliveries: notices.clone(),
+                notices,
                 redemptions: 0,
                 fetches: 0,
                 coarse_ip_classes: vec![],
@@ -477,6 +499,7 @@ async fn explain(
         }
         rtk_api::dto::ExplainTarget::Webhook(id) => {
             let super::webhook::Observed {
+                mut deliveries,
                 message,
                 view,
                 origin,
@@ -485,9 +508,39 @@ async fn explain(
                 ..
             } = super::webhook::get(context, *id).await?;
             let kind = view.kind;
+            let mut stance = view.stance;
+            if let rtk_api::dto::WebhookStance::E2 {
+                outcome_lookup_url, ..
+            } = &mut stance
+            {
+                *outcome_lookup_url = rtk_net::Destination::parse(outcome_lookup_url)
+                    .map_err(domain)?
+                    .origin()
+                    .as_str()
+                    .to_owned();
+            }
+            if let Some(receipt) = &view.last_ping_delivery {
+                deliveries.push(delivered(
+                    receipt.decode().map_err(domain)?.statement.observed_at(),
+                ));
+            }
+            if kind == rtk_api::dto::WebhookKind::Ingest && view.callback_url.is_some() {
+                deliveries.extend(
+                    endpoint
+                        .ingest_acceptances(*id, view.space)
+                        .await
+                        .map_err(domain)?
+                        .into_iter()
+                        .map(|at| rtk_api::dto::TraceStep {
+                            stage: rtk_api::dto::TraceStage::Accepted,
+                            at,
+                            outcome: None,
+                        }),
+                );
+            }
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
-                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked}),
+                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked, "undelivered": view.undelivered.iter().rev().take(128).map(|job| serde_json::json!({"state": job.state, "at": job.at})).collect::<Vec<_>>()}),
             );
             result
                 .unknown
@@ -495,10 +548,14 @@ async fn explain(
             result.registration = Some(rtk_api::dto::RegistrationTrace {
                 level: None,
                 kind: Some(rtk_api::dto::RegistrationKind::Webhook(kind.clone())),
-                mode: None,
+                mode: Some(rtk_api::dto::RegistrationMode::Webhook(stance)),
                 declaration: origin,
-                deliveries: vec![],
-                notices: vec![],
+                notices: if kind == rtk_api::dto::WebhookKind::Ping {
+                    deliveries.clone()
+                } else {
+                    Vec::new()
+                },
+                deliveries,
                 redemptions: 0,
                 fetches: 0,
                 coarse_ip_classes: vec![],
@@ -603,9 +660,6 @@ async fn explain(
         }
         .await;
         let result = &mut value["reply"]["result"];
-        if let Some(unknown) = result["unknown"].as_array_mut() {
-            unknown.extend(missing.into_iter().map(Value::String));
-        }
         match entries {
             Ok(entries) => {
                 let generation: Option<rtk_types::Generation> =
@@ -621,12 +675,14 @@ async fn explain(
                 result["authority"] =
                     serde_json::to_value(heads).map_err(|_| Error::malformed("authority heads"))?;
             }
-            Err(error) if offline(&error) => {
-                if let Some(unknown) = result["unknown"].as_array_mut() {
-                    unknown.push(Value::String("authority journal positions".into()));
-                }
-            }
+            Err(error) if offline(&error) => missing.push("authority journal positions".into()),
             Err(error) => return Err(error),
+        }
+        // The answer leaves an empty list out, and indexing a missing field would add a null.
+        if !missing.is_empty() {
+            let mut unknown = result["unknown"].as_array().cloned().unwrap_or_default();
+            unknown.extend(missing.into_iter().map(Value::String));
+            result["unknown"] = Value::Array(unknown);
         }
     }
     if input.diagram && value["reply"]["result"].is_object() {
@@ -694,6 +750,51 @@ async fn read_execution_evidence(
             .collect(),
     })
 }
+pub(super) fn delivered(at: rtk_types::Timestamp) -> rtk_api::dto::TraceStep {
+    rtk_api::dto::TraceStep {
+        stage: rtk_api::dto::TraceStage::Delivered,
+        at,
+        outcome: None,
+    }
+}
+
+/// Only the attached principal can attest to a post. Keep the newest 128 reports.
+#[cfg(feature = "notify")]
+async fn mirror_history(
+    endpoint: &rtk_sdk::Endpoint,
+    view: &rtk_api::dto::BridgeView,
+) -> Result<Vec<(rtk_types::MessageRef, rtk_types::Timestamp, bool)>> {
+    let mut posts = std::collections::VecDeque::new();
+    let mut after = rtk_types::Seq(0);
+    loop {
+        let page = rtk_bridges::dialogue::read(endpoint, view.space, after, 128)
+            .await
+            .map_err(domain)?;
+        let full = page.len() == 128;
+        for (record, dialogue) in page {
+            after = record.message.seq;
+            if record.sender == view.principal
+                && let Some(rtk_bridges::dialogue::Dialogue::Mirrored {
+                    registration,
+                    message,
+                    placeholder,
+                }) = dialogue
+                && registration == view.registration
+                && message.space == view.space
+                && message.seq < after
+            {
+                if posts.len() == 128 {
+                    posts.pop_front();
+                }
+                posts.push_back((message, record.delivered_at, placeholder));
+            }
+        }
+        if !full {
+            return Ok(posts.into());
+        }
+    }
+}
+
 fn registration_report(revoked: bool) -> rtk_explain::explain::RegistrationReport {
     rtk_explain::explain::RegistrationReport {
         state: if revoked {
@@ -1057,7 +1158,24 @@ async fn explain_endpoint(
         });
     }
     let receipts = endpoint.receipts(message).await.map_err(domain)?;
+    let mut device_receipts = Vec::new();
     for receipt in &receipts {
+        // §9.2. The SDK verified the broker's deletion claim. Its tombstone is
+        // in burns below, and its expiry outcomes belong alongside other denials.
+        if matches!(receipt.issuer(), rtk_proto::Issuer::Broker(_))
+            && receipt.kind() == rtk_proto::ReceiptKind::Burned
+        {
+            for (_, outcome) in receipt.expiry() {
+                denials.push(rtk_api::dto::DenialTrace {
+                    outcome: outcome.clone(),
+                    published_reason: None,
+                    retry_after: None,
+                    meaning: Some("Reported by the broker at deletion.".into()),
+                });
+            }
+            continue;
+        }
+        device_receipts.push(receipt_trace(receipt)?);
         let stage = match receipt.kind() {
             rtk_proto::ReceiptKind::DeliveredToEndpoint => rtk_api::dto::TraceStage::Delivered,
             rtk_proto::ReceiptKind::DispatchAttempted => rtk_api::dto::TraceStage::Dispatched,
@@ -1141,20 +1259,31 @@ async fn explain_endpoint(
         operation,
         rtk_api::dto::ExplainResult {
             unknown: {
-                let mut missing = vec![
-                    "role version at sequencing".into(),
-                    "role binding authority entry".into(),
-                ];
+                let mut missing = Vec::new();
+                if trace.roles.is_none() {
+                    missing.push("role version at sequencing".into());
+                }
+                if trace
+                    .roles
+                    .as_ref()
+                    .is_none_or(|roles| roles.iter().any(|role| role.binding_seq.is_none()))
+                {
+                    missing.push("role binding authority entry".into());
+                }
                 if cached {
                     missing.push("current attempt and outcome journal".into());
                 }
                 missing
             },
             target: input.target,
-            detail: Some(
-                serde_json::to_value(assembled.detail())
-                    .map_err(|_| Error::malformed("explain detail"))?,
-            ),
+            detail: Some({
+                let mut detail = serde_json::to_value(assembled.detail())
+                    .map_err(|_| Error::malformed("explain detail"))?;
+                if let Some(roles) = &trace.roles {
+                    detail["sender_roles"] = serde_json::json!(roles);
+                }
+                detail
+            }),
             lifecycle,
             wake: Some(rtk_api::dto::WakeTrace {
                 requested: trace.requested,
@@ -1162,10 +1291,7 @@ async fn explain_endpoint(
                 outcome: trace.wake_outcome.clone(),
                 tier: receipts.iter().rev().find_map(rtk_proto::Receipt::tier),
             }),
-            receipts: receipts
-                .iter()
-                .map(receipt_trace)
-                .collect::<Result<Vec<_>>>()?,
+            receipts: device_receipts,
             denials,
             budgets: reserved
                 .map(|budget| rtk_api::dto::BudgetTrace {
@@ -1220,7 +1346,7 @@ async fn explain_endpoint(
                 vec![]
             },
             generation: Some(trace.generation),
-            role_version: None,
+            role_version: trace.role_version(),
             registration: None,
             secret: None,
             controller: None,
@@ -1834,23 +1960,6 @@ async fn preflight_other(
             )
         }
         PreflightAction::Notify(notify) => {
-            if !super::notify::notify_milestone_present(notify.platform) {
-                return crate::api::reported(
-                    operation,
-                    Outcome::CapabilityAbsent,
-                    None,
-                    Some("notify platform milestone absent (PRD §25 E3)"),
-                );
-            }
-            for destination in &notify.destinations {
-                endpoint
-                    .check_notify_registration(
-                        destination.space,
-                        format!("{:?}", notify.platform).to_lowercase(),
-                    )
-                    .await
-                    .map_err(domain)?;
-            }
             registration = Some(RegistrationPrediction { level: None, kind: Some(RegistrationKind::Notify), mode: Some(RegistrationMode::Notify(notify.cadence.clone())), readers: vec![me],
                 disclosure: "recipient-owned fixed schema activity notices; mention and reply opt-ins derive events from sealed content".into(), withheld_authors: vec![], forbidding_rule: None });
             (
@@ -2139,12 +2248,35 @@ async fn preflight_other(
     } else {
         (kind, None)
     };
-    let evaluated = endpoint
-        .preview_operation(space, action, kind, capability, request_facts)
-        .await
-        .map_err(domain)?;
+    let evaluated = if let PreflightAction::Notify(notify) = &input.action {
+        let platform = super::notify::notify_platform(notify.platform).ok_or_else(|| {
+            Error::refused(Outcome::CapabilityAbsent, "notify platform milestone")
+        })?;
+        endpoint
+            .preview_notify(
+                notify.destinations.iter().map(|d| d.space).collect(),
+                platform.into(),
+                action,
+                kind,
+            )
+            .await
+    } else {
+        endpoint
+            .preview_operation(space, action, kind, capability, request_facts)
+            .await
+    }
+    .map_err(domain)?;
     let report = evaluated.report;
     let mut result = evaluated_preflight(&report)?;
+    if result.cached_only
+        && let PreflightAction::Notify(notify) = &input.action
+    {
+        for destination in &notify.destinations {
+            result
+                .unknown
+                .push(format!("notify policy refresh for {:?}", destination.space));
+        }
+    }
     result.andons = super::governance::andon_views(evaluated.andons);
     if let PreflightAction::Request(request) = &input.action {
         if request.capability_ref.is_none() {
