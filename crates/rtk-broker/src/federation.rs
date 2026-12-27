@@ -3253,21 +3253,41 @@ where
                 } else {
                     &shared.journals.authority
                 };
-                let Ok(mut entries) = journal.read_from(after.scope, after.position + 1, 1).await
-                else {
-                    continue;
-                };
-                let Some(entry) = entries.pop() else { continue };
-                if entry.prev_hash() != after.hash || entry.position() != after.position + 1 {
-                    continue;
+                let end = offered[&(evidence, after.scope)];
+                let mut head = after;
+                let mut sealed = Vec::new();
+                // Bound both entries and bytes, even for a large single record.
+                for _ in 0..mirror::BATCH {
+                    if head.position == end || sealed.len() >= mirror::PART {
+                        break;
+                    }
+                    let next = head.position + 1;
+                    let Ok(mut entries) = journal.read_from(head.scope, next, 1).await else {
+                        break;
+                    };
+                    let Some(entry) = entries.pop() else {
+                        break;
+                    };
+                    if entry.prev_hash() != head.hash || entry.position() != next {
+                        break;
+                    }
+                    head = entry.head();
+                    let keys = shared.keys.clone();
+                    let bytes =
+                        tokio::task::spawn_blocking(move || mirror::seal(&keys, evidence, &entry))
+                            .await
+                            .map_err(|_| BrokerError::Failed("mirror sealing worker"))??;
+                    if sealed.len() + bytes.len() + 10 > mirror::MAX_SEALED {
+                        break;
+                    }
+                    rtk_codec::write_bytes(&mut sealed, &bytes);
                 }
-                let keys = shared.keys.clone();
-                let sealed =
-                    tokio::task::spawn_blocking(move || mirror::seal(&keys, evidence, &entry))
-                        .await
-                        .map_err(|_| BrokerError::Failed("mirror sealing worker"))??;
-                if sealed.len() > mirror::MAX_SEALED {
-                    tracing::warn!(?peer, "journal entry exceeds mirror allocation");
+                if sealed.is_empty() {
+                    tracing::warn!(
+                        ?peer,
+                        ?after,
+                        "journal entry unavailable or exceeds mirror allocation"
+                    );
                     continue;
                 }
                 for part in mirror::fragments(&sealed, false) {

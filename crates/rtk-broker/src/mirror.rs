@@ -396,23 +396,39 @@ impl Replica {
         let Some(&(kind, before, end)) = self.pending.front() else {
             return Ok(());
         };
-        let next = follows(&self.key, kind, before, end, bytes)?.head;
         let _writer = self.writer()?;
-        let db = database(&self.file)?;
-        if db
-            .execute(
-                "INSERT INTO entries VALUES(?,?,?) ON CONFLICT(stream,pos) DO NOTHING",
-                params![encode(&(kind, next.scope))?, column(next.position)?, bytes],
-            )
-            .map_err(storage)?
-            == 0
-        {
-            let existing = lookup(&db, kind, next.scope, next.position)?;
-            if follows(&self.key, kind, before, end, &existing)?.head != next {
+        let mut db = database(&self.file)?;
+        let tx = db.transaction().map_err(storage)?;
+        let mut next = before;
+        let mut input = bytes;
+        let mut count = 0;
+        while !input.is_empty() {
+            if count == BATCH {
                 return Err(invalid());
             }
+            let bytes = rtk_codec::read_bytes(&mut input)?;
+            let prior = next;
+            next = follows(&self.key, kind, prior, end, bytes)?.head;
+            if tx
+                .execute(
+                    "INSERT INTO entries VALUES(?,?,?) ON CONFLICT(stream,pos) DO NOTHING",
+                    params![encode(&(kind, next.scope))?, column(next.position)?, bytes],
+                )
+                .map_err(storage)?
+                == 0
+            {
+                let existing = lookup(&tx, kind, next.scope, next.position)?;
+                if follows(&self.key, kind, prior, end, &existing)?.head != next {
+                    return Err(invalid());
+                }
+            }
+            count += 1;
         }
-        self.stored += 1;
+        if count == 0 {
+            return Err(invalid());
+        }
+        tx.commit().map_err(storage)?;
+        self.stored += count;
         self.pending.pop_front();
         if next.position < end.position {
             self.pending.push_back((kind, next, end));
@@ -421,6 +437,7 @@ impl Replica {
     }
 }
 
+pub(crate) const BATCH: u64 = 64;
 pub(crate) const PART: usize = 128 * 1024;
 pub(crate) const MAX_SEALED: usize = 32 * 1024 * 1024;
 
@@ -619,6 +636,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     }
     let dir = tempfile::tempdir_in(&config.state.dir).map_err(|_| invalid())?;
     let staging = database(&dir.path().join("download"))?;
+    staging.execute_batch("BEGIN").map_err(storage)?;
     let mut counts = [0u64; 2];
     for (kind, end) in streams(&heads) {
         let mut before = JournalHead::genesis(end.scope);
@@ -666,6 +684,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             return Err(invalid());
         }
     }
+    staging.execute_batch("COMMIT").map_err(storage)?;
     drop(peer);
     if crate::place::standing(&config.state.dir).map_err(|_| invalid())?
         == crate::place::Standing::Unclaimed

@@ -1331,9 +1331,11 @@ async fn partner_journals(env: Env) {
     let mut source_pin = home.as_peer(&ca);
     let mut previous = 0;
     for _ in 0..2 {
-        let request = request_and_claim(&mut bob, space, EffectClass::E3).await;
-        let attempt = attempt(&bob_id, space, request, Generation(1), EffectClass::E3);
-        open_or_refusal::<rtk_proto::AttemptAck>(&bob.call(&attempt).await).unwrap();
+        for _ in 0..3 {
+            let request = request_and_claim(&mut bob, space, EffectClass::E3).await;
+            let attempt = attempt(&bob_id, space, request, Generation(1), EffectClass::E3);
+            open_or_refusal::<rtk_proto::AttemptAck>(&bob.call(&attempt).await).unwrap();
+        }
         let snapshot = owner.running.checkpoint_journals().await.unwrap();
         let authority: u64 = snapshot
             .authority
