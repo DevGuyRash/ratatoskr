@@ -501,25 +501,27 @@ async fn lowered_before_a_webhook_gets_it(while_queued: bool) {
     };
     let before = handed().await;
     let found = "broker.before_member_transport_reply";
-    let gap = Held::at(found, 10_000);
+    let gap = Held::at(found, 3_000);
     let broker = env.start(options(Some(network))).await;
     let occupied = Arc::new(Occupied {
         taken: tokio::sync::Semaphore::new(0),
         free: tokio::sync::Semaphore::new(0),
     });
-    let all = vec![rtk_proto::Cursor {
-        space: elsewhere,
-        after: rtk_types::Seq(0),
-    }];
-    let webhooks = rtk_broker::PoolClass::Webhooks;
-    let attached = broker
-        .running
-        .attach_sink(webhooks, &busy, all, occupied.clone())
-        .await;
-    let _attached = attached.unwrap();
-    let taken = tokio::time::timeout(WAIT, occupied.taken.acquire()).await;
-    taken.expect("the worker is busy").unwrap().forget();
-    drop(gap);
+    if while_queued {
+        let all = vec![rtk_proto::Cursor {
+            space: elsewhere,
+            after: rtk_types::Seq(0),
+        }];
+        let webhooks = rtk_broker::PoolClass::Webhooks;
+        let busy = broker
+            .running
+            .attach_sink(webhooks, &busy, all, occupied.clone());
+        busy.await.unwrap();
+        let taken = tokio::time::timeout(WAIT, occupied.taken.acquire()).await;
+        taken.expect("the worker is busy").unwrap().forget();
+        failpoints::remove(found);
+    }
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
     let deadline = tokio::time::Instant::now() + WAIT;
     while handed().await == before {
         assert!(
@@ -528,12 +530,11 @@ async fn lowered_before_a_webhook_gets_it(while_queued: bool) {
         );
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
     if while_queued {
         lower(&mut alice).await;
+        failpoints::set(found, Action::Sleep(3_000));
+        occupied.free.close();
     }
-    let gap = Held::at(found, 3_000);
-    occupied.free.close();
     // By now the broker has found the message and holds its answer back.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     clock.advance(DurationMs::from_secs(61));
