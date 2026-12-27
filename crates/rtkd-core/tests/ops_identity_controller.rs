@@ -3600,15 +3600,27 @@ async fn a_re_established_controller_set_takes_effect_after_its_window_and_reach
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continuity() {
-    reissue(false).await;
+    reissue(Reissue::Open).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reissue_survives_a_cut_after_submission_and_expiry_of_the_unclaimed_ticket() {
-    reissue(true).await;
+    reissue(Reissue::LostReply).await;
 }
 
-async fn reissue(interrupted: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reissue_survives_restoring_the_authority_during_the_window() {
+    reissue(Reissue::Restore).await;
+}
+
+enum Reissue {
+    Open,
+    LostReply,
+    Restore,
+}
+
+async fn reissue(case: Reissue) {
+    let interrupted = matches!(case, Reissue::LostReply);
     use rtk_crypto::X25519Secret;
     let daemon = Clocked::start().await;
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
@@ -3699,7 +3711,15 @@ async fn reissue(interrupted: bool) {
     let (daemon, a) = if interrupted {
         let cut = format!("reissue.submitted.{previous}");
         rtk_env::failpoints::set(&cut, rtk_env::failpoints::Action::Error);
-        let response = a.call::<ops::Enroll>(&request).await;
+        // Neither the reply nor the recipient key survived. No ticket is available to cancel.
+        let lost = enroll(EnrollLink::Reissue {
+            principal: previous,
+            recipient: X25519Secret::generate(&mut rand_core::OsRng)
+                .public_key()
+                .to_bytes(),
+            kind: TicketPrincipal::Agent,
+        });
+        let response = a.call::<ops::Enroll>(&lost).await;
         rtk_env::failpoints::remove(&cut);
         reported(response, Outcome::Failed);
         let state = daemon
@@ -3730,19 +3750,57 @@ async fn reissue(interrupted: bool) {
     let repeated = api::completed(a.call::<ops::Enroll>(&request).await);
     assert_eq!(repeated.proposal, Some(proposal));
     assert!(repeated.ticket.unwrap().decode().unwrap() == grant);
-    // Losing the operator's key does not allow redirecting a live ticket.
+    // A mistaken kind or a lost recipient must not cost the replacement its marking.
+    let (_new_dir, new) = daemon.device(94).await;
+    let old_claim = enroll_with(&new, &grant, &operator, 103).await;
+    if matches!(case, Reissue::Restore) {
+        daemon
+            .runtime
+            .endpoint()
+            .resume_from_copy([previous].into())
+            .await
+            .unwrap();
+        reported(
+            a.call::<ops::Enroll>(&old_claim).await,
+            Outcome::NotAdmitted,
+        );
+        let restored = api::completed(a.call::<ops::Enroll>(&request).await);
+        assert_eq!(restored.proposal, Some(proposal));
+        let restored = restored.ticket.unwrap().decode().unwrap();
+        assert_ne!(restored.ticket.id, grant.ticket.id);
+        assert_eq!(restored.ticket.principal, Some(principal));
+    } else {
+        let corrected = api::completed(
+            a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+                principal: previous,
+                recipient: operator.public_key().to_bytes(),
+                kind: TicketPrincipal::Human,
+            }))
+            .await,
+        );
+        assert_eq!(corrected.proposal, Some(proposal));
+        let corrected = corrected.ticket.unwrap().decode().unwrap();
+        assert_eq!(
+            corrected.ticket.mode,
+            rtk_identity::EnrollmentMode::HumanFirstDevice
+        );
+        assert_eq!(corrected.ticket.principal, Some(principal));
+        reported(
+            a.call::<ops::Enroll>(&old_claim).await,
+            Outcome::NotAdmitted,
+        );
+    }
     let new_operator = X25519Secret::generate(&mut rand_core::OsRng);
     let redirect = enroll(EnrollLink::Reissue {
         principal: previous,
         recipient: new_operator.public_key().to_bytes(),
         kind: TicketPrincipal::Agent,
     });
-    reported(
-        a.call::<ops::Enroll>(&redirect).await,
-        Outcome::PolicyDenied,
-    );
-    let (_new_dir, new) = daemon.device(94).await;
-    let old_claim = enroll_with(&new, &grant, &operator, 103).await;
+    let redirected = api::completed(a.call::<ops::Enroll>(&redirect).await);
+    assert_eq!(redirected.proposal, Some(proposal));
+    let grant = redirected.ticket.unwrap().decode().unwrap();
+    assert_eq!(grant.ticket.principal, Some(principal));
+    let old_claim = enroll_with(&new, &grant, &new_operator, 103).await;
     let cancellation = api::completed(
         a.call::<ops::Enroll>(&enroll(EnrollLink::CancelTicket {
             ticket: Rce::new(&grant.ticket).unwrap(),
