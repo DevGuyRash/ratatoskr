@@ -856,6 +856,19 @@ async fn partners_member(env: Env) {
     tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
     send_text(&mut bob, space, 1, b"later").await;
 
+    // space_with adds the device without a journal permission. The admission
+    // has no home to consult. A directory miss must not let us take its claim.
+    let request = request_and_claim(&mut bob, space, rtk_types::EffectClass::E3).await;
+    let takeover = Spec::claim(
+        request,
+        rtk_proto::StateChange::Claim,
+        rtk_types::Generation(2),
+    );
+    let reply = alice
+        .call(&message(&alice.id, space, 1, &takeover, b"take over"))
+        .await;
+    assert_eq!(refused(&reply), Outcome::Fenced);
+
     let refused = Client::establish(here.local_addr, &env.ca, &unknown, Binding::Exporter).await;
     assert_eq!(refused.err(), Some(Outcome::PolicyDenied));
     // Alice was accepted here as a local agent. Her directory now reports no record.

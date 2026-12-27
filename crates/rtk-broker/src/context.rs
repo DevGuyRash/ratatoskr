@@ -102,6 +102,14 @@ pub(crate) struct Shared<P, J> {
     pub(crate) moderators: std::collections::BTreeSet<PrincipalId>,
 }
 
+/// What enrollment establishes about an existing roster entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Eligible,
+    Inactive,
+    Unknown,
+}
+
 impl<P, J> Shared<P, J>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -190,18 +198,39 @@ where
         device: DeviceId,
         org: Option<OrgId>,
     ) -> BrokerResult<bool> {
+        Ok(self.standing(principal, device, org).await? != Standing::Eligible)
+    }
+
+    /// A missing directory record and an admission without a verified home prove
+    /// neither eligibility for a new admission nor removal from an existing pool.
+    pub(crate) async fn standing(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+        org: Option<OrgId>,
+    ) -> BrokerResult<Standing> {
         if self.cached_revocation(principal, device) {
-            return Ok(true);
+            return Ok(Standing::Inactive);
         }
-        match &self.enrollment {
-            Some(service) => Ok(match service.active(principal, device).await? {
-                Some(active) => !active,
-                None => org
-                    .and_then(|org| self.federation.as_ref()?.home_of(org))
-                    .is_none(),
-            }),
-            None => Ok(false),
-        }
+        let Some(service) = &self.enrollment else {
+            return Ok(Standing::Eligible);
+        };
+        Ok(match service.active(principal, device).await? {
+            Some(false) => Standing::Inactive,
+            Some(true) => Standing::Eligible,
+            None => match org {
+                None => Standing::Unknown,
+                Some(org)
+                    if self
+                        .federation
+                        .as_ref()
+                        .is_some_and(|f| f.home_of(org).is_some()) =>
+                {
+                    Standing::Eligible
+                }
+                Some(_) => Standing::Inactive,
+            },
+        })
     }
 
     fn cached_revocation(&self, principal: PrincipalId, device: DeviceId) -> bool {

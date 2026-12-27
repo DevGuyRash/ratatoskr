@@ -50,7 +50,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::acknowledgment::Acknowledgments;
 use crate::closure::Closure;
-use crate::context::{Caller, Shared};
+use crate::context::{Caller, Shared, Standing};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
 use crate::identity_admission::Vouched;
@@ -709,8 +709,8 @@ enum Accepting<'a> {
     Membership(&'a MembershipCommit, bool),
 }
 
-/// One entry per checked device, true when enrollment reports it inactive.
-type EnrollmentChecks = BTreeMap<(PrincipalId, DeviceId), bool>;
+/// One entry per checked device.
+type EnrollmentChecks = BTreeMap<(PrincipalId, DeviceId), Standing>;
 
 /// Inputs from the same acquisition of the fence used for acceptance.
 struct AcceptanceFence<T> {
@@ -2509,7 +2509,7 @@ where
                 };
                 enrollment.insert(
                     (principal, device),
-                    self.shared.inactive(principal, device, org).await?,
+                    self.shared.standing(principal, device, org).await?,
                 );
             }
         };
@@ -2524,23 +2524,29 @@ where
 
     /// Enrollment was checked before this transaction. Re-read the monotonic
     /// revocation markers on the fenced connection even after a positive standing.
-    async fn revoked_at(
+    async fn standing_at(
         &self,
         tx: &mut P::Txn,
         enrollment: &EnrollmentChecks,
         principal: PrincipalId,
         device: DeviceId,
-    ) -> BrokerResult<bool> {
-        if self.shared.enrollment.is_some()
-            && *enrollment
+    ) -> BrokerResult<Standing> {
+        let standing = if self.shared.enrollment.is_some() {
+            *enrollment
                 .get(&(principal, device))
                 .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?
+        } else {
+            Standing::Eligible
+        };
+        if standing == Standing::Inactive
+            || self
+                .shared
+                .journal_revoked(Some(tx), principal, device)
+                .await?
         {
-            return Ok(true);
+            return Ok(Standing::Inactive);
         }
-        self.shared
-            .journal_revoked(Some(tx), principal, device)
-            .await
+        Ok(standing)
     }
 
     /// Accept, deduplicate, schedule and fan out one application message (§10.1, §6.4).
@@ -3518,8 +3524,9 @@ where
             let lapsed = match holder {
                 None => true,
                 Some(principal) => {
-                    self.revoked_at(txn, enrollment, principal, claim.holder)
+                    self.standing_at(txn, enrollment, principal, claim.holder)
                         .await?
+                        == Standing::Inactive
                 }
             };
             if lapsed {
@@ -3547,9 +3554,10 @@ where
                     let active = match self.roster.members.get(device) {
                         Some(entry) => {
                             self.authorize_claim(entry.principal, now).is_ok()
-                                && !self
-                                    .revoked_at(txn, enrollment, entry.principal, *device)
+                                && self
+                                    .standing_at(txn, enrollment, entry.principal, *device)
                                     .await?
+                                    != Standing::Inactive
                         }
                         None => false,
                     };
@@ -4396,14 +4404,15 @@ where
                         .map(|bytes| decode::<Readmission>(&bytes))
                         .transpose()?
                         .is_some_and(|open| open.until > now)
-                        && !self
-                            .revoked_at(
+                        && self
+                            .standing_at(
                                 &mut txn,
                                 &enrollment,
                                 statement.principal,
                                 statement.device,
                             )
                             .await?
+                            == Standing::Eligible
                 }
                 Some(_) => false,
                 None => !replaces,
