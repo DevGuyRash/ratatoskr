@@ -2046,6 +2046,15 @@ fn ask_burn(ctx: &Ctx<'_>, copy: MessageRef) -> Result<()> {
     Ok(())
 }
 
+fn retry_for(tx: &crate::store::Tx<'_>, key: &[u8]) -> BurnRetry {
+    match tx.get::<BurnRetry>(BURN_RETRY, key) {
+        Ok(Some(retry)) => return retry,
+        Ok(None) => {}
+        Err(error) => tracing::warn!(outcome=%error.outcome(),"unreadable copy retry"),
+    }
+    (Timestamp::UNIX_EPOCH, 0, None)
+}
+
 fn set_retry(tx: &crate::store::Tx<'_>, key: &[u8], retry: BurnRetry) -> Result<()> {
     let stamp = retry.0.as_millis();
     tx.put(BURN_RETRY, key, &retry)?;
@@ -2053,10 +2062,7 @@ fn set_retry(tx: &crate::store::Tx<'_>, key: &[u8], retry: BurnRetry) -> Result<
 }
 
 fn retire_burn(ctx: &Ctx<'_>, key: &[u8]) -> Result<()> {
-    let due = ctx
-        .tx
-        .get::<BurnRetry>(BURN_RETRY, key)?
-        .map_or(0, |r| r.0.as_millis());
+    let due = retry_for(ctx.tx, key).0.as_millis();
     ctx.tx.delete(BURN_ORDER, &order_key(key, due))?;
     ctx.tx.delete(BURN_RETRY, key)?;
     ctx.tx.delete(BURNS, key)
@@ -2081,10 +2087,7 @@ pub(crate) fn readmitted(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         schedule(ctx.tx, &key, ctx.now)?;
     }
     for (key, _) in ctx.tx.scan::<MessageRef>(BURNS, space.as_bytes())? {
-        let due = ctx
-            .tx
-            .get::<BurnRetry>(BURN_RETRY, &key)?
-            .map_or(0, |r| r.0.as_millis());
+        let due = retry_for(ctx.tx, &key).0.as_millis();
         ctx.tx.put(BURN_ORDER, &order_key(&key, due), &due)?;
     }
     reconsider_burns(ctx.tx, space)
@@ -2093,10 +2096,13 @@ pub(crate) fn readmitted(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 enum CopyState {
     Gone,
     Away,
-    Floor(Timestamp),
+    Floor(MessageRef, Timestamp),
 }
 
-fn copy_state(ctx: &Ctx<'_>, copy: MessageRef) -> Result<CopyState> {
+fn copy_state(ctx: &Ctx<'_>, key: &[u8]) -> Result<CopyState> {
+    let Some(copy) = ctx.tx.get::<MessageRef>(BURNS, key)? else {
+        return Ok(CopyState::Gone);
+    };
     let Some(held) = crate::receive::message(ctx.tx, copy.space, copy.seq)? else {
         // Compaction removes the message and full tombstone before a
         // later source burn can walk the retained derivative references.
@@ -2112,7 +2118,10 @@ fn copy_state(ctx: &Ctx<'_>, copy: MessageRef) -> Result<CopyState> {
     ) {
         return Ok(CopyState::Away);
     }
-    crate::ops::burn_floor(ctx, &record, &held).map(CopyState::Floor)
+    Ok(CopyState::Floor(
+        copy,
+        crate::ops::burn_floor(ctx, &record, &held)?,
+    ))
 }
 
 // Reserve the retry before I/O so a timeout, restart or overlapping pass
@@ -2121,42 +2130,33 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
     let mut ready = Vec::new();
     // Index outstanding rows from before the due-time queue once.
     if !ctx.tx.exists(POLL, BURN_ORDER.as_bytes())? {
-        for (key, _) in ctx.tx.scan::<MessageRef>(BURNS, &[])? {
-            let due = ctx
-                .tx
-                .get::<BurnRetry>(BURN_RETRY, &key)?
-                .map_or(0, |r| r.0.as_millis());
+        for key in ctx.tx.keys_after(BURNS, &[], usize::MAX)? {
+            let due = retry_for(ctx.tx, &key).0.as_millis();
             ctx.tx.put(BURN_ORDER, &order_key(&key, due), &due)?;
         }
         ctx.tx.put(POLL, BURN_ORDER.as_bytes(), &())?;
     }
     while ready.len() < 8 {
-        let Some((ordered, stamp)) = ctx.tx.scan_after::<u64>(BURN_ORDER, &[], None, 1)?.pop()
-        else {
+        let Some(ordered) = ctx.tx.keys_after(BURN_ORDER, &[], 1)?.pop() else {
             break;
         };
-        if stamp > ctx.now.as_millis() {
+        let Some((stamp, key)) = ordered.split_first_chunk::<8>() else {
+            ctx.tx.delete(BURN_ORDER, &ordered)?;
+            continue;
+        };
+        if u64::from_be_bytes(*stamp) > ctx.now.as_millis() {
             break;
         }
-        let key = ordered
-            .get(8..)
-            .ok_or_else(|| crate::store::corrupt(BURN_ORDER))?;
         ctx.tx.delete(BURN_ORDER, &ordered)?;
-        let (_, attempts, waiting_for) = ctx
-            .tx
-            .get::<BurnRetry>(BURN_RETRY, key)?
-            .unwrap_or((ctx.now, 0, None));
-        let copy = ctx
-            .tx
-            .require::<MessageRef>(BURNS, key, "scheduled deletion")?;
+        let (_, attempts, waiting_for) = retry_for(ctx.tx, key);
         let spread = 1 + u64::from_be_bytes(ctx.random()) % 5_000;
-        match copy_state(ctx, copy) {
+        match copy_state(ctx, key) {
             Ok(CopyState::Away) => continue,
             Ok(CopyState::Gone) => {
                 retire_burn(ctx, key)?;
                 continue;
             }
-            Ok(CopyState::Floor(floor)) => {
+            Ok(CopyState::Floor(copy, floor)) => {
                 if floor > ctx.now || waiting_for.is_some_and(|old| old > floor) {
                     let next = floor
                         .max(ctx.now)
@@ -2166,7 +2166,7 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
                 }
                 ready.push((key.to_vec(), copy));
             }
-            Err(error) => tracing::warn!(outcome=%error.outcome(),"projection floor unavailable"),
+            Err(error) => tracing::warn!(outcome=%error.outcome(),"projection burn deferred"),
         }
         let delay = (5_000_u64 << attempts.min(6)).min(295_000) + spread;
         let next = ctx.now.saturating_add(DurationMs::from_millis(delay));
@@ -2267,14 +2267,21 @@ fn due_copies<T: Serialize + serde::de::DeserializeOwned>(
     now: Timestamp,
 ) -> Result<Vec<T>> {
     let mut copies = Vec::new();
-    for (ordered, stamp) in tx.scan_after::<u64>(ORDER, &[], None, 32)? {
-        if stamp > now.as_millis() {
+    for ordered in tx.keys_after(ORDER, &[], 32)? {
+        let Some((stamp, key)) = ordered.split_first_chunk::<8>() else {
+            tx.delete(ORDER, &ordered)?;
+            continue;
+        };
+        if u64::from_be_bytes(*stamp) > now.as_millis() {
             break;
         }
-        let key = ordered
-            .get(8..)
-            .ok_or_else(|| crate::store::corrupt(ORDER))?;
-        copies.push(tx.require(WATCH, key, "scheduled projection")?);
+        match tx.require(WATCH, key, "scheduled projection") {
+            Ok(copy) => copies.push(copy),
+            Err(error) => {
+                tracing::warn!(outcome=%error.outcome(),"projection watch deferred");
+                schedule(tx, key, next_check(now))?;
+            }
+        }
     }
     Ok(copies)
 }
@@ -2286,13 +2293,21 @@ fn next_page<T: Serialize + serde::de::DeserializeOwned>(
     queue: &str,
 ) -> Result<Vec<(Vec<u8>, T)>> {
     let after = tx.get::<Vec<u8>>(POLL, queue.as_bytes())?;
-    let limit = 8;
-    let mut page = tx.scan_after(queue, &[], after.as_deref(), limit)?;
-    if page.is_empty() && after.is_some() {
-        page = tx.scan_after(queue, &[], None, limit)?;
+    let mut keys = tx.keys_after(queue, after.as_deref().unwrap_or_default(), 8)?;
+    if keys.is_empty() && after.is_some() {
+        keys = tx.keys_after(queue, &[], 8)?;
     }
-    if let Some((key, _)) = page.last() {
+    if let Some(key) = keys.last() {
         tx.put(POLL, queue.as_bytes(), key)?;
+    }
+    let mut page = Vec::new();
+    for key in keys {
+        match tx.require(queue, &key, "projection file cleanup") {
+            Ok(files) => page.push((key, files)),
+            Err(error) => {
+                tracing::warn!(outcome=%error.outcome(),"projection file cleanup deferred")
+            }
+        }
     }
     Ok(page)
 }
