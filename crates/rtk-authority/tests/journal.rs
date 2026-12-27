@@ -256,10 +256,10 @@ async fn the_authority_refuses_the_33rd_recovery_before_spending_the_code() {
         let admission = person.recovers(&f, (&current, &next), id, &key);
         if id == 112 {
             let before = a.principal(person.principal).await.unwrap();
-            assert_eq!(
-                a.recover_device(admission).await.unwrap_err().outcome(),
-                Outcome::PolicyDenied
-            );
+            let error = a.recover_device(admission).await.unwrap_err();
+            assert_eq!(error.outcome(), Outcome::PolicyDenied);
+            let reason = error.explanation().unwrap();
+            assert!(reason.contains("recoveries") && reason.contains("organization"));
             assert_eq!(a.principal(person.principal).await.unwrap(), before);
             assert_eq!(before.recovery_key, Some(current.verifying_key()));
             break;
@@ -724,4 +724,46 @@ async fn a_long_history_of_one_person_stops_the_authority_for_nobody() {
     assert_eq!(a.active_device(first).await.unwrap(), key.verifying_key());
     let (other, _) = Person::new(&mut f, &a, 3).await;
     assert_eq!(other.read_by(&a).await.active, [other.device()].into());
+}
+
+#[tokio::test]
+async fn order_review_direct_addition_respects_the_linked_limit() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let first = person.device();
+    for n in 1..=991_u64 {
+        let key = device_key(&mut f);
+        let mut id = [7_u8; 16];
+        id[..8].copy_from_slice(&n.to_be_bytes());
+        let certificate = DeviceCertificate {
+            device: DeviceId::from_bytes(id),
+            admitted_by: Admitter::Device(first),
+            ..person.new_device(&f, 1, &key)
+        };
+        let change = DeviceSetChange::Admitted {
+            certificate: Signed::sign(certificate, &person.key).unwrap(),
+            signer: person.key.verifying_key(),
+        };
+        person.changes(&f, change);
+    }
+    let before = person.read_by(&a).await.active;
+    assert_eq!(before.len(), 992);
+    let key = device_key(&mut f);
+    let cert = DeviceCertificate {
+        admitted_by: Admitter::Device(first),
+        ..person.new_device(&f, 81, &key)
+    };
+    let cert = Signed::sign(cert, &person.key).unwrap();
+    let proof = DeviceAdmissionProof {
+        certificate_digest: tagged_digest("ratatoskr.authority.device-certificate", &cert).unwrap(),
+    };
+    let mut too_many = a.principal(person.principal).await.unwrap();
+    too_many.devices.push(cert.clone());
+    let other = open(&f).await;
+    let adoption = other.adopt_principal(f.command(too_many)).await;
+    let result = a.add_device(cert, Signed::sign(proof, &key).unwrap()).await;
+    assert_eq!(result.unwrap_err().outcome(), Outcome::NotAdmitted);
+    assert_eq!(adoption.unwrap_err().outcome(), Outcome::NotAdmitted);
+    assert_eq!(listed(&a, person.principal).await, before);
 }

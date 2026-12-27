@@ -510,10 +510,16 @@ pub(crate) async fn recover_here(
         Ok(_) => Err(Error::malformed("recovery approval")),
         // The broker has no such route.
         Err(failure) if failure.outcome == Outcome::NotFound => Ok(None),
-        Err(failure) => Err(Error::refused(
-            failure.outcome,
-            "the organization's authority did not admit this device",
-        )),
+        Err(failure) => match failure.history_limit {
+            Some(limit) => Err(Error::Explained {
+                outcome: failure.outcome,
+                reason: limit.explanation(),
+            }),
+            None => Err(Error::refused(
+                failure.outcome,
+                "the organization's authority did not admit this device",
+            )),
+        },
     }
 }
 

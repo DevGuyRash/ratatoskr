@@ -1068,6 +1068,11 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let mut facts = facts::load(ctx.tx, rotation.statement.principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            facts.require_room(&rtk_identity::DeviceSetChange::RecoveryRotated {
+                rotation: rotation.clone(),
+                device_signature,
+                signer,
+            })?;
             facts.recovery_changes.push(crate::facts::RecoveryChange {
                 after_certificates: facts.chain.len(),
                 rotation,

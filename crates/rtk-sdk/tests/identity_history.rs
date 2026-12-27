@@ -3593,6 +3593,17 @@ async fn a_full_identity_links_no_device() {
     let there = alice.identity_facts(principal).await.unwrap().chain.len();
     assert_eq!(there as u64, DEVICES);
 
+    // Importing a complete card must preserve the recovery reservation too.
+    let mut card = alice.identity_facts(principal).await.unwrap();
+    let extra = device_of_many(DEVICES);
+    card.chain.push(ChainEntry {
+        certificate: Signed::sign(extra.certificate(principal, by, since), &key).unwrap(),
+        signer: key.verifying_key(),
+    });
+    let refused = alice.record_principal(card).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
+    assert!(refused.explanation().unwrap().contains("linked devices"));
+
     let place = tempfile::tempdir().unwrap();
     let store = rtk_store::EndpointStore::open(place.path().join("endpoint.db")).unwrap();
     let keystore = Arc::new(rtk_crypto::MemoryKeyStore::new());
@@ -3603,8 +3614,10 @@ async fn a_full_identity_links_no_device() {
     let rtk_sdk::LinkProposal::Pending(proposal) = proposed.unwrap() else {
         panic!("nobody confirmed the link yet");
     };
-    let refused = met.confirm_in_shell(proposal).await;
-    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+    let refused = met.confirm_in_shell(proposal).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
+    let reason = refused.explanation().unwrap();
+    assert!(reason.contains("linked devices") && reason.contains("organization"));
     let held = alice.identity_facts(principal).await.unwrap().chain.len();
     assert_eq!(held, there);
 }
@@ -3929,6 +3942,16 @@ async fn review_full_code_list_is_checked_before_settlement() {
         .change_recovery_code(&j.met.a, proof.rotation.clone())
         .await;
     assert_eq!(ordinary.unwrap_err().outcome(), Outcome::NotAdmitted);
+    let signature = j
+        .key
+        .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &proof.rotation.statement)
+        .unwrap();
+    let refused = alice
+        .record_recovery_change(proof.rotation.clone(), signature, j.key.verifying_key())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
+    assert!(refused.explanation().unwrap().contains("code changes"));
     let result = alice.settle_recovery(&j.met.a, proof).await;
     alice.sync_identity(&j.met.a).await.unwrap();
     let after = alice.identity_facts(principal).await.unwrap();

@@ -151,6 +151,7 @@ impl DeviceHistory {
         {
             return Err(Outcome::NotAdmitted.into());
         }
+        DeviceLists::check_limits(&shown.chain, shown.recovery_changes.len(), &shown.rotations)?;
         let facts = PrincipalFacts {
             chain: shown.chain.clone(),
             recovery_key: shown.recovery_key,
@@ -771,11 +772,8 @@ impl PrincipalFacts {
     /// Refuse `change`, which this device is about to make, where nobody would count it
     /// ([`DeviceLists::has_room`]).
     pub(crate) fn require_room(&self, change: &DeviceSetChange) -> Result<()> {
-        if self.device_lists().has_room(change) {
-            return Ok(());
-        }
-        tracing::warn!(target: "rtk_sdk", principal = %self.principal(), "an identity went through so many changes that it takes no more of this kind; only its organization can issue it anew");
-        Err(Outcome::NotAdmitted.into())
+        self.device_lists().require_room(change)?;
+        Ok(())
     }
 
     /// The date of a change this device adds to this history at `now`: after everything the history
@@ -1269,6 +1267,7 @@ fn record_verified(
     if facts.kt.len() > LONGEST || facts.too_long() {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
+    DeviceLists::check_limits(&facts.chain, facts.recovery_changes.len(), &facts.rotations)?;
     let log = crate::partner::log_of(tx, trust, credential.org)?;
     // Never discard an existing history on a different org's say-so.
     if old

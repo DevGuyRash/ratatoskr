@@ -118,6 +118,11 @@ pub(crate) fn take_card(
     if card.too_long() {
         return Err(Outcome::Malformed.into());
     }
+    rtk_identity::history::DeviceLists::check_limits(
+        &card.chain,
+        card.recovery_changes.len(),
+        &card.rotations,
+    )?;
     card.keep_first_code(&held);
     if card.chain.first() != held.chain.first()
         || card.recovery_key != held.recovery_key

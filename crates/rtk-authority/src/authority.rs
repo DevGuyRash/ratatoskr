@@ -242,6 +242,12 @@ pub struct Recovery {
     pub controllers: Option<rtk_identity::RecoveredControllers>,
 }
 impl PrincipalRecord {
+    fn require_room(&self, by: Admitter) -> Result<()> {
+        let admissions = self.devices.iter().map(|c| c.statement.admitted_by);
+        rtk_identity::history::check_devices(admissions.chain([by]))?;
+        Ok(())
+    }
+
     /// The recovery signer the device set began with.
     pub fn first_recovery_key(&self) -> Option<VerifyingKey> {
         self.recoveries
@@ -1301,12 +1307,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || record.revoked
             || !record.revoked_devices.is_empty()
             || record.devices.is_empty()
-            || record.devices.len() > rtk_identity::history::DEVICES
             || record.devices.first() != Some(&record.enrollment.certificate)
             || record.enrollment.certificate.statement.principal != principal
         {
             return Err(denied());
         }
+        rtk_identity::history::check_devices(
+            record.devices.iter().map(|c| c.statement.admitted_by),
+        )?;
         let set = self.device_set(&record).await?.ok_or_else(denied)?;
         if set.principal() != principal {
             return Err(denied());
@@ -1845,6 +1853,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(missing());
         }
+        record.require_room(c.admitted_by)?;
         let signer = match c.admitted_by {
             Admitter::Device(d) if record.devices.iter().any(|c| c.statement.device == d) => {
                 self.active_device(d).await?
@@ -1948,9 +1957,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             return Ok(record);
         }
-        if record.recoveries.len() >= rtk_identity::history::RECOVERIES {
-            return Err(denied());
-        }
+        record.require_room(c.admitted_by)?;
         let signer = record.recovery_key.ok_or_else(missing)?;
         // A spent code signs for nobody any more.
         admission

@@ -69,6 +69,49 @@ pub const DEVICES: usize = 1024;
 /// How many recoveries with the recovery code count. Each uses up a code that a person wrote down.
 pub const RECOVERIES: usize = 32;
 
+/// Which lifetime limit the principal reached (§4.3, §4.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum HistoryLimit {
+    #[error("linked devices")]
+    Linked,
+    #[error("recoveries")]
+    Recoveries,
+    #[error("recovery code changes")]
+    Codes,
+    #[error("key changes for this device")]
+    Keys,
+}
+
+impl HistoryLimit {
+    pub fn explanation(self) -> String {
+        format!(
+            "This identity has reached its limit on {self}. Removing devices does not free space. Ask your organization to issue a new identity."
+        )
+    }
+}
+
+/// Count all admissions, including those removed since. Each recovery also
+/// spends one of the reserved code changes.
+pub fn check_devices(
+    admissions: impl IntoIterator<Item = Admitter>,
+) -> std::result::Result<usize, HistoryLimit> {
+    let (mut linked, mut recovered) = (0, 0);
+    for by in admissions {
+        if matches!(by, Admitter::RecoverySigner(_)) {
+            recovered += 1;
+            if recovered > RECOVERIES {
+                return Err(HistoryLimit::Recoveries);
+            }
+        } else {
+            linked += 1;
+            if linked > DEVICES - RECOVERIES {
+                return Err(HistoryLimit::Linked);
+            }
+        }
+    }
+    Ok(recovered)
+}
+
 /// Ordered records from which a reader rebuilds its device set.
 #[derive(Clone, Default)]
 pub struct DeviceLists {
@@ -83,43 +126,72 @@ impl DeviceLists {
         chain > DEVICES || removals > LONGEST || codes > LONGEST || keys > LONGEST + DEVICES
     }
 
-    /// Whether this history has room for `change` behind it. One that has none counts for nothing, and
-    /// what comes behind it does.
-    ///
-    /// Everybody who reads a journal checks all of it, so whoever writes one could keep them busy. But
-    /// somebody who stole a device can write to the journal of its owner too. So a removal always has
-    /// room: there is at most one for each device. A list that is full still takes one new key from each
-    /// device, because a device may have changed its key before it read that the list is full, and what
-    /// it removes with that key has to count. And recoveries have room of their own.
-    pub fn has_room(&self, change: &DeviceSetChange) -> bool {
-        // Each recovery has one place in the chain and one among the codes.
-        let recovered = || {
-            let admitted = (self.chain.iter()).map(|held| held.certificate.statement.admitted_by);
-            admitted
-                .filter(|by| matches!(by, rtk_proto::Admitter::RecoverySigner(_)))
-                .count()
-        };
-        let other = |held: usize, most: usize| {
-            held < most - RECOVERIES || held - recovered().min(held) < most - RECOVERIES
-        };
+    /// Category limits on a complete history, also when imported in one piece.
+    pub fn check_limits(
+        chain: &[ChainEntry],
+        codes: usize,
+        keys: &[KeyRotationRecord],
+    ) -> std::result::Result<(), HistoryLimit> {
+        let recovered = check_devices(chain.iter().map(|e| e.certificate.statement.admitted_by))?;
+        check_codes(codes, recovered)?;
+        let mut extra = HashSet::new();
+        if keys
+            .iter()
+            .skip(LONGEST)
+            .any(|r| !extra.insert(r.rotation.device))
+        {
+            return Err(HistoryLimit::Keys);
+        }
+        Ok(())
+    }
+
+    /// Removals always fit. Beyond the ordinary key budget, allow one last
+    /// rotation per device so a removal it already signed still counts.
+    pub fn require_room(&self, change: &DeviceSetChange) -> std::result::Result<(), HistoryLimit> {
+        let admissions = self
+            .chain
+            .iter()
+            .map(|e| e.certificate.statement.admitted_by);
         match change {
             DeviceSetChange::Admitted { certificate, .. } => {
-                match certificate.statement.admitted_by {
-                    rtk_proto::Admitter::RecoverySigner(_) => recovered() < RECOVERIES,
-                    _ => other(self.chain.len(), DEVICES),
+                let by = certificate.statement.admitted_by;
+                if self.chain.len() >= DEVICES - RECOVERIES
+                    || matches!(by, Admitter::RecoverySigner(_))
+                {
+                    check_devices(admissions.chain([by]))?;
                 }
             }
-            DeviceSetChange::RecoveryRotated { .. } => other(self.recovery_changes.len(), LONGEST),
-            DeviceSetChange::KeyRotated { rotation, .. } => {
-                let beyond = self.rotations.iter().skip(LONGEST);
-                self.rotations.len() < LONGEST
-                    || (beyond.map(|held| held.rotation.device))
-                        .all(|device| device != rotation.device)
+            DeviceSetChange::RecoveryRotated { .. }
+                if self.recovery_changes.len() >= LONGEST - RECOVERIES =>
+            {
+                check_codes(self.recovery_changes.len() + 1, check_devices(admissions)?)?;
             }
-            DeviceSetChange::Removed { .. } | DeviceSetChange::RecoveryBound { .. } => true,
+            DeviceSetChange::KeyRotated { rotation, .. }
+                if self
+                    .rotations
+                    .iter()
+                    .skip(LONGEST)
+                    .any(|held| held.rotation.device == rotation.device) =>
+            {
+                return Err(HistoryLimit::Keys);
+            }
+            _ => {}
         }
+        Ok(())
+    }
+
+    pub fn has_room(&self, change: &DeviceSetChange) -> bool {
+        self.require_room(change).is_ok()
     }
 }
+
+fn check_codes(codes: usize, recovered: usize) -> std::result::Result<(), HistoryLimit> {
+    if codes > LONGEST - RECOVERIES + recovered {
+        return Err(HistoryLimit::Codes);
+    }
+    Ok(())
+}
+
 /// The keys of each removed device that had a new one after its removal.
 pub type KeysOfRemoved = BTreeMap<DeviceId, OfRemoved>;
 
