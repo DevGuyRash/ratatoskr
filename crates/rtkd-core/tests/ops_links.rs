@@ -632,8 +632,31 @@ async fn an_l0_handle_is_refused_in_a_private_space_before_anything_is_published
     server.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_shortener_is_refused_with_the_secret_use_outcome_and_nothing_is_created() {
+// These journeys run daemon and broker code in the test process. Use
+// the same stack as rtkd for the entry point and every unoptimized worker.
+fn run_shortener<F: Future<Output = ()> + 'static>(test: fn() -> F) {
+    std::thread::Builder::new()
+        .stack_size(rtk_env::STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(rtk_env::STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test());
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+#[test]
+fn a_shortener_is_refused_with_the_secret_use_outcome_and_nothing_is_created() {
+    run_shortener(refused_shortener);
+}
+
+async fn refused_shortener() {
     let (state, runtime, server, space, _info) = support::broker_runtime().await;
     let api = Api::start(state.path(), runtime.clone()).await;
     let expiry = runtime
@@ -989,8 +1012,12 @@ mod shortening {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_daemons_shortener_creates_and_removes_a_links_short_url() {
+    #[test]
+    fn the_daemons_shortener_creates_and_removes_a_links_short_url() {
+        run_shortener(short_url_lifecycle);
+    }
+
+    async fn short_url_lifecycle() {
         // A daemon's own principal is an agent; its note-to-self space serves here.
         let (_state, runtime, server, space, _info) = support::broker_runtime().await;
         let ca = TestCa::new();
