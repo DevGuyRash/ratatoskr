@@ -157,11 +157,26 @@ async fn journey(backend: Backend, pb: u8) {
     crash(&mut a, keyed_id, grants, 3).await;
     assert_eq!(keyed.counts().performed, 1, "A reached the keyed provider");
     take_over(&b, keyed_id, expiry).await;
+    // Ask what the broker knows under B's new generation. A's sealed copy alone
+    // cannot establish a complete journal (§10.4), especially for a negative lookup.
+    let opening = explain(&b, ExplainTarget::Request(keyed_id)).await;
+    check_attempts(&opening, keyed_id, None);
+    let first = opening.attempts[0].record.decode().unwrap();
+    assert_eq!(first.executor, a_id.device);
+    assert_eq!(first.claim_generation, Generation(1));
+    assert!(
+        opening.outcomes.is_empty(),
+        "A crashed before recording an outcome"
+    );
     let grants = b
         .network_grants(&installed, &origins[0], 30, keyed_id)
         .await;
-    completed_invocation(b.invoke(keyed_id, grants).await);
+    let completion = b.invoke(keyed_id, grants).await;
     let counts = keyed.counts();
+    eprintln!(
+        "B's E2 invocation: {:?}, provider: {counts:?}",
+        completion.outcome()
+    );
     let history = keyed.requests();
     let key = effect_key(&history);
     assert!(counts.lookups > 0, "B must ask about A's effect");
@@ -171,28 +186,23 @@ async fn journey(backend: Backend, pb: u8) {
             ExternalRequest::Send(None) => panic!("unkeyed E2 send"),
         }
     }
-    assert_eq!(counts.performed, 1 + counts.duplicates);
-    if ignores_keys {
-        assert_redrive(&history);
-        assert_eq!(
-            counts.duplicates, 1,
-            "exercise a provider that forgets its keys"
-        );
-    } else {
-        assert_eq!(counts.duplicates, 0);
+    if !ignores_keys {
+        assert_eq!(counts.performed, 1, "conforming provider duplicated E2");
     }
-
-    let before = explain(&b, ExplainTarget::Request(keyed_id)).await;
-    check_attempts(&before, keyed_id, None);
-    let first = before.attempts[0].record.decode().unwrap();
-    assert_eq!(first.executor, a_id.device);
-    assert_eq!(first.claim_generation, Generation(1));
-    assert!(
-        before
-            .outcomes
-            .iter()
-            .any(|entry| entry.decode().unwrap().status == rtk_proto::OutcomeStatus::Done)
-    );
+    // Keep the exact pre-backup result even on refusal. A failed E2 lookup must
+    // fail this case, but does not prevent exercising the independent E3 cut.
+    let before = b
+        .daemon
+        .cli(
+            &[
+                "explain",
+                "--args",
+                &explain_args(ExplainTarget::Request(keyed_id)),
+            ],
+            None,
+        )
+        .await;
+    eprintln!("pre-backup E2 explanation: {}", before.0);
 
     eprintln!("E3: arm PB{pb}, retain the request in the primary backup");
     a.daemon
@@ -392,11 +402,30 @@ async fn journey(backend: Backend, pb: u8) {
     assert_eq!(keyed.counts().performed, counts.performed);
     assert_eq!(one_message(&b).await, original);
     explain(&b, ExplainTarget::Message(original)).await;
-    assert_eq!(
-        explain(&b, ExplainTarget::Request(keyed_id)).await.attempts,
-        before.attempts
-    );
     denied(&env, address, &phone).await;
+    completed_invocation(completion);
+    assert_eq!(counts.performed, 1 + counts.duplicates);
+    if ignores_keys {
+        assert_redrive(&history);
+        assert_eq!(
+            counts.duplicates, 1,
+            "exercise a provider that forgets its keys"
+        );
+    } else {
+        assert_eq!(counts.duplicates, 0);
+    }
+    let before = read_explanation(ExplainTarget::Request(keyed_id), before);
+    check_attempts(&before, keyed_id, None);
+    assert_eq!(before.attempts[0], opening.attempts[0]);
+    assert!(
+        before
+            .outcomes
+            .iter()
+            .any(|entry| entry.decode().unwrap().status == rtk_proto::OutcomeStatus::Done)
+    );
+    let after = explain(&b, ExplainTarget::Request(keyed_id)).await;
+    assert_eq!(after.attempts, before.attempts);
+    assert_eq!(after.outcomes, before.outcomes);
     check_result(&b, keyed_id, counts.duplicates).await;
     assert_eq!(
         before.detail.unwrap()["request"]["possible_duplicates"],
@@ -618,13 +647,26 @@ async fn check_result(b: &Endpoint, request: RequestId, duplicates: u64) {
     .await;
 }
 
-async fn explain(b: &Endpoint, target: ExplainTarget) -> ExplainResult {
-    let args = serde_json::to_string(&ExplainRequest {
-        target: target.clone(),
+fn explain_args(target: ExplainTarget) -> String {
+    serde_json::to_string(&ExplainRequest {
+        target,
         diagram: false,
     })
-    .unwrap();
-    let (status, value) = b.daemon.cli(&["explain", "--args", &args], None).await;
+    .unwrap()
+}
+
+async fn explain(b: &Endpoint, target: ExplainTarget) -> ExplainResult {
+    let args = explain_args(target.clone());
+    read_explanation(
+        target,
+        b.daemon.cli(&["explain", "--args", &args], None).await,
+    )
+}
+
+fn read_explanation(
+    target: ExplainTarget,
+    (status, value): (std::process::ExitStatus, serde_json::Value),
+) -> ExplainResult {
     assert!(status.success(), "explain {target:?}: {value}");
     let answer: ExplainResult = completed(serde_json::from_value(value).unwrap());
     assert_eq!(answer.target, target);
