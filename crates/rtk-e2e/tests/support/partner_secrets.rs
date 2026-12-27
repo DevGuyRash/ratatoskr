@@ -11,7 +11,7 @@ use rtk_crypto::{KeyStore, OsRng, X25519Secret};
 use rtk_custodian::Custodian;
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, PrincipalKind, Signed};
 use rtk_testkit::canary::{Canary, CanaryScanner};
-use rtk_types::{CustodianClass, DurationMs, EnforcementClass, Outcome, RequestId};
+use rtk_types::{CustodianClass, DurationMs, EnforcementClass, HasOutcome, Outcome, RequestId};
 use rtkd_core::{
     custody::{CustodianPeer, RemoteCustodian},
     process::ProcessRole,
@@ -196,6 +196,8 @@ async fn journey() {
     let address = sequencer.addr;
     sequencer.stop().await;
     let refused = b.daemon.call::<ops::SecretUse>(&request(1)).await.reply;
+    let stale = b.client.refresh_secret_authority(space).await.unwrap_err();
+    assert_eq!(stale.outcome(), Outcome::PolicyInputStale);
     assert!(
         matches!(&refused,Reply::Reported{outcome:Outcome::PolicyInputStale,reason:Some(reason),..} if reason.contains("revocation")),
         "{refused:?}"
