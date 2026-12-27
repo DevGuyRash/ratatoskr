@@ -69,6 +69,23 @@ async fn has(device: &Party, handle: SecretHandleId) -> bool {
     )
 }
 
+/// A failed read is no evidence of an end. Wait for a denial explaining it.
+async fn end_reason(device: &Party, handle: SecretHandleId) -> Option<String> {
+    match device
+        .daemon
+        .call::<ops::SecretGet>(&SecretRequest { handle })
+        .await
+        .reply
+    {
+        Reply::Reported {
+            outcome: Outcome::SecretUseDenied { .. },
+            reason,
+            ..
+        } => reason,
+        _ => None,
+    }
+}
+
 /// SEC-7.11-IMPORT-FROM-DEVICE, SEC-7.11-REVOKE-BURN: what a person puts on their other device
 /// arrives there, and a revocation, a burn and a rotation that leaves the device out end it there,
 /// also when it was off all the while and had not taken it in yet. A message nobody can read
@@ -319,7 +336,9 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     let (_, reply) = confirm(&desk, &phone, plan.proposal.unwrap()).await;
     assert!(matches!(reply, Reply::Reported { .. }), "{reply:?}");
     eventually("the end of the old value", || async {
-        !has(&laptop, stuck).await
+        end_reason(&laptop, stuck)
+            .await
+            .is_some_and(|why| why.contains("its creator replaced this value"))
     })
     .await;
     assert_eq!(position(98).await, before + 1, "only this question's own");
@@ -382,22 +401,8 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         desk.endpoint().visible_message(message).await,
         Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
     ));
-    // A failed read is no evidence that the laptop has stopped using it.
-    let end_reason = async |device: &Party| match device
-        .daemon
-        .call::<ops::SecretGet>(&SecretRequest { handle: late })
-        .await
-        .reply
-    {
-        Reply::Reported {
-            outcome: Outcome::SecretUseDenied { .. },
-            reason,
-            ..
-        } => reason,
-        _ => None,
-    };
     eventually("the burn on the laptop", || async {
-        end_reason(&laptop).await.is_some_and(|why| {
+        end_reason(&laptop, late).await.is_some_and(|why| {
             why.contains("its message was burned") || why.contains("its creator revoked it")
         })
     })
@@ -405,7 +410,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     failpoints::remove("secret.end.before_publication");
     // The next round must publish the end without a second burn request.
     eventually("the server's confirmation of the end", || async {
-        end_reason(&desk)
+        end_reason(&desk, late)
             .await
             .is_some_and(|why| why.contains("published by the server"))
     })
@@ -419,7 +424,9 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     assert!(matches!(reply, Reply::Reported { .. }), "{reply:?}");
     failpoints::remove("secret.end.after_publication");
     eventually("the revocation on the laptop", || async {
-        !has(&laptop, last).await
+        end_reason(&laptop, last)
+            .await
+            .is_some_and(|why| why.contains("its creator revoked it"))
     })
     .await;
     eventually("the answer noted", || async {
@@ -436,7 +443,9 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     let reply = revoke(&desk, written).await;
     assert!(matches!(reply, Reply::Reported { .. }), "{reply:?}");
     eventually("the end said in the space", || async {
-        !has(&laptop, written).await
+        end_reason(&laptop, written)
+            .await
+            .is_some_and(|why| why.contains("its creator revoked it"))
     })
     .await;
     failpoints::remove("secret.end.written");
