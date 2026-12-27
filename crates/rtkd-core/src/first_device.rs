@@ -193,6 +193,15 @@ async fn show_code(
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "first-device recovery code"))?;
     let secret = recipient.open(sealed.proposal, &sealed.code)?;
+    // The original envelope survives a rotation. Show it only while this
+    // device still recognizes the signer the code would give the person.
+    let key = crate::recovery::signer(&secret)?.verifying_key();
+    if endpoint.recovery_signer().await.map_err(domain)? != Some(key) {
+        recipient.discard(runtime)?;
+        return Err(Error::denied(
+            "the recovery code from enrollment is no longer in force on this device",
+        ));
+    }
     println!(
         "You are enrolled as {principal}.\n\n  Recovery code   {}\n\nWrite down the code and the principal and keep them apart from this computer. You can repeat this command until you confirm. Whoever has it can take over your identity, so type it only into `rtkd recovery` on a device of your own. It also opens the backups you make. Without it and without a device, only the organization can give you a new identity.\n\nNext: rtk --state-dir {} daemon run",
         crate::recovery::written(&secret).as_str(),
