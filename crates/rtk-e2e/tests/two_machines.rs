@@ -1033,7 +1033,13 @@ fn an_installed_first_device_does_not_repeat_a_spent_code() {
         let answer = enroll_command(&machine).output().unwrap();
         assert!(!answer.status.success());
         assert!(!String::from_utf8_lossy(&answer.stdout).contains("Recovery code"));
-        assert!(String::from_utf8_lossy(&answer.stderr).contains(reason));
+        let message = String::from_utf8_lossy(&answer.stderr);
+        assert!(message.contains(reason));
+        if reason == "no longer in force" {
+            assert!(message.contains("rtk daemon status"));
+            assert!(message.contains("rtk controller object"));
+            assert!(message.contains("deadline"));
+        }
     }
 }
 
