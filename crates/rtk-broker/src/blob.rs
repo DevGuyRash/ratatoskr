@@ -496,7 +496,7 @@ impl BlobStore {
             .transpose()?
             .unwrap_or_default();
         let (_, floor) = changes.file_lifetime(uploaded, Default::default(), None);
-        Ok((original, floor))
+        Ok((original.map(|until| until.max(floor)), floor))
     }
 
     async fn ended(
@@ -566,12 +566,13 @@ impl BlobStore {
         if let Some(bytes) = primary
             .read_register(expire.space, binding_key(&expire.blob))
             .await?
-            && decode::<Binding>(&bytes)?.timed_until.is_some()
         {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        if expire.until.max(now) < self.lifetime(primary, expire.space, &expire.blob).await?.1 {
-            return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
+            if decode::<Binding>(&bytes)?.timed_until.is_some() {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            if expire.until.max(now) < self.lifetime(primary, expire.space, &expire.blob).await?.1 {
+                return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
+            }
         }
         write_atomic(&blob.join(UNTIL), &until).await
     }

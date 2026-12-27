@@ -44,6 +44,7 @@ on_both! {
     attachments_move_as_encrypted_chunks => attachments;
     kept_files_survive_expiry_and_sweep_until_the_last_use => kept_uses;
     kept_files_do_not_revive_between_equal_policy_timestamps => same_tick;
+    file_repair_stored_introductions => stored_introductions;
     file_repair_unbound_deadline => unbound_deadline;
     file_repair_message_limit => message_limit;
     file_repair_pending_hold => pending_file_hold;
@@ -4720,7 +4721,15 @@ async fn interrupted_hold<S>(env: &Env, broker: TestBroker, journal: counting::C
     broker.stop().await;
 }
 
+async fn stored_introductions(env: Env) {
+    unbound_sweep(env, DurationMs::from_days(28), DurationMs::from_days(30)).await;
+}
+
 async fn unbound_deadline(env: Env) {
+    unbound_sweep(env, DurationMs::from_secs(300), DurationMs::from_secs(3600)).await;
+}
+
+async fn unbound_sweep(env: Env, timer: DurationMs, floor: DurationMs) {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
     let start = || Start {
         clock: Some(clock.clone()),
@@ -4730,18 +4739,14 @@ async fn unbound_deadline(env: Env) {
     let owner = env.org.identity();
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut a).await;
-    open_or_refusal::<AuthorityAck>(
-        &a.call_frame(floor_frame(&owner, space, DurationMs::from_secs(3600)))
-            .await,
-    )
-    .unwrap();
-    let blob = upload_timed(
-        &mut a,
-        space,
-        clock.now().saturating_add(DurationMs::from_secs(300)),
-    )
-    .await;
-    clock.advance(DurationMs::from_secs(3599));
+    open_or_refusal::<AuthorityAck>(&a.call_frame(floor_frame(&owner, space, floor)).await)
+        .unwrap();
+    let blob = upload_timed(&mut a, space, clock.now().saturating_add(timer)).await;
+    a.close().await;
+    broker.stop().await;
+    clock.advance(DurationMs::from_millis(floor.as_millis() - 1));
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     open_or_refusal::<BlobChunk>(
         &a.call(&BlobGet {
             space,
@@ -4753,7 +4758,7 @@ async fn unbound_deadline(env: Env) {
     .unwrap();
     a.close().await;
     broker.stop().await;
-    clock.advance(DurationMs::from_secs(1));
+    clock.advance(DurationMs::from_millis(1));
     let path = env
         .path("state")
         .join("blobs")
