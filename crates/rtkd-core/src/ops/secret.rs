@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 
 mod creation;
 pub(crate) mod recipients;
-mod relay;
+pub(crate) mod relay;
 pub(crate) use creation::finish_exchange;
 pub(crate) use creation::origin as creation_origin;
 pub use creation::{CreationDecision, activation_decision};

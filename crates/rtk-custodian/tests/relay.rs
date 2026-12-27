@@ -162,6 +162,7 @@ impl Party {
             .verifying_key()
             .to_bytes();
         RelayCall {
+            intent: [0; 32],
             after: rtk_types::Seq(1),
             evidence: None,
             request: RelayRequest {
@@ -759,10 +760,17 @@ async fn a_crash_after_the_transfer_never_returns_the_uses() {
     .await;
     b.custodian = open().await;
     assert_eq!(remaining(&b, &policy).await, Some(6));
-    assert!(
-        b.custodian.relay(call).await.is_err(),
-        "the same transfer again"
-    );
+    let saved = b.custodian.relay(call.clone()).await.unwrap();
+    assert_eq!(saved, b.custodian.relay(call.clone()).await.unwrap());
+    assert_eq!(saved.1, 4);
+    c.custodian
+        .accept(saved.0, c.facts(&creator, &[&b]))
+        .await
+        .unwrap();
+    assert_eq!(remaining(&c, &policy).await, Some(4));
+    let mut different = call;
+    different.request.uses = Some(3);
+    assert!(b.custodian.relay(different).await.is_err());
     assert_eq!(remaining(&b, &policy).await, Some(6));
 }
 

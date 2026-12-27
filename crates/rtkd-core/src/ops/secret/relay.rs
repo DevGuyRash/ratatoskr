@@ -329,6 +329,43 @@ impl Register<'_> {
     }
 }
 
+/// Recovery and the original caller race safely on the same outbox binding.
+pub(crate) async fn queue_copy(
+    sdk: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    copy: &rtk_custodian::protocol::RelayCopy,
+) -> Result<Option<rtk_sdk::OutboxId>> {
+    if let Some(id) = sdk
+        .message_submission(space, copy.request, copy.intent)
+        .await
+        .map_err(domain)?
+    {
+        return Ok(Some(id));
+    }
+    let Some(payload) = copy
+        .payload
+        .as_ref()
+        .filter(|p| p.handle.expiry() > sdk.now())
+    else {
+        return Ok(None);
+    };
+    let info = sdk.space_info(space).await.map_err(domain)?;
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        info.main_thread,
+        rtk_proto::Payload::Secret(payload.clone()),
+    );
+    compose.burn = Some(
+        sdk.secret_burn(space, payload.handle.expiry())
+            .await
+            .map_err(domain)?,
+    );
+    sdk.send_idempotent(compose, copy.request, copy.intent)
+        .await
+        .map(Some)
+        .map_err(domain)
+}
+
 pub(super) async fn relay(
     input: rtk_api::dto::RelayInput,
     context: Arc<DispatchContext>,
@@ -341,6 +378,29 @@ pub(super) async fn relay(
     let _write = crate::secret_state::lock(input.handle).await;
     let held = Usable::load(&context.state_dir, input.handle, me, sdk).await?;
     let client = endpoint.sequencer().await?;
+    let intent =
+        rtk_proto::tagged_digest("ratatoskr.secret.relay-input", &input).map_err(domain)?;
+    match peer
+        .gate(GateCall::RelayCopy {
+            principal: me,
+            lookup: rtk_custodian::protocol::RelayLookup::Request(input.request_id),
+        })
+        .await?
+    {
+        GateAnswer::RelayCopy(Some(copy)) => {
+            if copy.intent != intent {
+                return Err(denied("relay request changed"));
+            }
+            let id = queue_copy(sdk, held.space, &copy)
+                .await?
+                .ok_or_else(|| denied("relay ended"))?;
+            client.wait_accepted(id, ACCEPTANCE).await.map_err(domain)?;
+            return crate::api::completed(OperationId::SecretRelay, view(None, &copy.handle)?);
+        }
+        GateAnswer::RelayCopy(None) => {}
+        GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "relay retry")),
+        _ => return Err(Error::malformed("relay retry")),
+    }
     client.refresh_authority().await.map_err(domain)?;
     let state = sdk
         .secret_gate_state(held.space, "secret:share".into())
@@ -464,6 +524,7 @@ pub(super) async fn relay(
     let info = sdk.space_info(held.space).await.map_err(domain)?;
     let holder = sdk.device_key().to_bytes();
     let call = RelayCall {
+        intent,
         after: info.cursor,
         evidence,
         request: RelayRequest {
@@ -537,7 +598,10 @@ pub(super) async fn relay(
         rtk_proto::Payload::Secret(relayed),
     );
     compose.burn = Some(burn);
-    let outbox = sdk.send(compose).await.map_err(domain)?;
+    let outbox = sdk
+        .send_idempotent(compose, input.request_id, intent)
+        .await
+        .map_err(domain)?;
     post_ledger(sdk, &client, held.space, &ledger).await?;
     client
         .wait_accepted(outbox, ACCEPTANCE)

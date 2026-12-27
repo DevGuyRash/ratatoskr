@@ -143,6 +143,36 @@ pub(crate) async fn drain_uses(runtime: &EndpointRuntime, custodian: &CustodianP
                 .seq
                 .checked_add(1)
                 .ok_or_else(|| Error::malformed("ledger sequence"))?;
+            if matches!(
+                entry.statement.event,
+                rtk_custodian::LedgerEvent::Relay { .. }
+            ) {
+                match custodian
+                    .gate(GateCall::RelayCopy {
+                        principal,
+                        lookup: rtk_custodian::protocol::RelayLookup::Entry(entry.statement.seq),
+                    })
+                    .await?
+                {
+                    GateAnswer::RelayCopy(Some(copy)) => {
+                        if let Err(error) = crate::ops::secret::relay::queue_copy(
+                            runtime.endpoint(),
+                            scope.space,
+                            &copy,
+                        )
+                        .await
+                        {
+                            failed = Err(error);
+                            continue;
+                        }
+                    }
+                    GateAnswer::RelayCopy(None) => {}
+                    GateAnswer::Refused(outcome) => {
+                        return Err(Error::refused(outcome, "pending relay"));
+                    }
+                    _ => return Err(Error::malformed("pending relay")),
+                }
+            }
             match crate::ops::secret::queue_ledger(runtime.endpoint(), scope.space, &entry).await {
                 Ok(_) => sequences.push(entry.statement.seq),
                 Err(error) => failed = Err(error),

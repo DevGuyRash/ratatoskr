@@ -426,6 +426,20 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                     .collect(),
             )
         }
+        GateCall::RelayCopy { principal, lookup } => custodian
+            .read(|state, _| {
+                let saved = &state.issuance.relays;
+                let copy = match lookup {
+                    crate::protocol::RelayLookup::Request(id) => saved.get(&(principal, id)),
+                    crate::protocol::RelayLookup::Entry(seq) => saved
+                        .iter()
+                        .find(|((owner, _), item)| *owner == principal && item.seq == seq)
+                        .map(|(_, item)| item),
+                };
+                Ok(GateAnswer::RelayCopy(copy.cloned().map(Box::new)))
+            })
+            .await
+            .unwrap_or_else(refused),
         GateCall::Unposted { principal, after } => custodian
             .read(|state, _| {
                 crate::lifecycle::ledger_page(
@@ -446,6 +460,14 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                 for seq in &sequences {
                     if txn.unposted(seq) == Some(&principal) {
                         txn.remove_unposted(*seq);
+                        if let Some(copy) = txn
+                            .issuance_mut()
+                            .relays
+                            .values_mut()
+                            .find(|r| r.seq == *seq)
+                        {
+                            copy.payload = None;
+                        }
                     }
                 }
                 Ok(())
