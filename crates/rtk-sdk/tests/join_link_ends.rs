@@ -3085,3 +3085,45 @@ async fn another_device_comes_after_the_day_and_before_the_creator() {
     bob_client.stop().await.ok();
     shutdown(world).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawing_here_also_ends_the_open_link_invitation() {
+    let _turn = turn().await;
+    let world = world().await;
+    let space = bare_space_of(&world, rtk_policy::SpaceTemplate::Community).await;
+    let alice = &world.alice.endpoint;
+    let (carol, client) = stranger(&world, 483).await;
+    let main = alice.space_info(space).await.unwrap().main_thread;
+    let (link, url) = create(&world, request(&world, space, &[main], false)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    assert_eq!(status(alice, &seen).await, JoinStatus::Pending);
+
+    alice
+        .invite_member(space, carol.principal, None)
+        .await
+        .unwrap();
+    let withdrawn = alice
+        .withdraw_invitation(space, carol.principal)
+        .await
+        .unwrap();
+    assert_eq!(withdrawn, rtk_sdk::Withdrawn::Here);
+    assert!(
+        !alice
+            .sent_introductions()
+            .await
+            .unwrap()
+            .iter()
+            .any(|sent| sent.recipient == carol.principal)
+    );
+    let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+    drive(&parties, "both sides hear the withdrawal", || async {
+        status(alice, &seen).await == JoinStatus::NotAdmitted
+            && status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    stays_out(&world, link, &url, (&carol, &client)).await;
+    client.stop().await.ok();
+    shutdown(world).await;
+}
