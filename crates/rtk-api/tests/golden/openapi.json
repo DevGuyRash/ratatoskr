@@ -13604,6 +13604,8 @@
               "wake-downgraded: not-in-space",
               "secret-use-denied",
               "secret-use-denied: outside adapter",
+              "secret-use-denied: unlisted shlink version",
+              "secret-use-denied: rate-limit",
               "outcome-unknown",
               "outcome-unknown: evidence-gap",
               "bound-violated:kt-max-staleness",
