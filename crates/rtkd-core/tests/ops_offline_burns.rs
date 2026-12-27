@@ -892,13 +892,13 @@ impl Away {
         let client = self.f.members[2].sequencer().await.unwrap();
         let void = client.wait_accepted(sent, WAIT).await.unwrap_err();
         assert_eq!(void.outcome(), Outcome::HeaderMismatch);
-        self.last_of_third().await
+        self.last_of(2).await
     }
-    /// What the third member's device sent last, void or not.
-    async fn last_of_third(&self) -> MessageRef {
-        let history = self.endpoint(2).history(self.f.space).await.unwrap();
-        let third = self.f.members[2].principal();
-        let own = history.iter().filter(|entry| entry.sender == third);
+    /// What `member` sent last, void or not.
+    async fn last_of(&self, member: usize) -> MessageRef {
+        let history = self.endpoint(member).history(self.f.space).await.unwrap();
+        let sender = self.f.members[member].principal();
+        let own = history.iter().filter(|entry| entry.sender == sender);
         own.map(|entry| entry.message)
             .max_by_key(|of| of.seq)
             .unwrap()
@@ -1017,27 +1017,21 @@ async fn a_request_to_leave_that_is_gone_before_it_is_read_removes_nobody() {
     away.f.close().await;
 }
 
-/// PRD §8.6: its sender cannot burn a request to leave, nor the certificate of the key it signs grants
-/// with, before everybody has read it.
+/// PRD §8.6: whoever holds `burn`, as the owner does, cannot burn a request to leave, nor the
+/// certificate of a key that grants are signed with. Whoever had not read it would miss it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nobody_burns_a_request_to_leave_or_a_certificate() {
-    let away = Away::of_three().await;
-    let client = away.f.members[2].sequencer().await.unwrap();
+    let away = Away::new().await;
+    let client = away.f.members[0].sequencer().await.unwrap();
     for name in [LEAVE, "rtk-sdk.capability-issuer/1"] {
         // Its header says what it is, whatever it contains.
-        let compose = away.control(2, name, vec![0]).await;
-        let sent = away.endpoint(2).send(compose).await.unwrap();
-        client
-            .wait_accepted(sent, WAIT)
-            .await
-            .map(drop)
-            .unwrap_err();
-        let sent = away.last_of_third().await;
-        let request = away.endpoint(2).request_burn(sent).await;
-        let refused = match request {
-            Ok(request) => client.burn(request).await.map(drop).unwrap_err(),
-            Err(error) => panic!("its client asks: {error:?}"),
-        };
+        let compose = away.control(0, name, vec![0]).await;
+        let sent = away.endpoint(0).send(compose).await.unwrap();
+        let void = client.wait_accepted(sent, WAIT).await;
+        void.map(drop).unwrap_err();
+        let sent = away.last_of(0).await;
+        let request = away.endpoint(0).request_burn(sent).await.unwrap();
+        let refused = client.burn(request).await.map(drop).unwrap_err();
         assert_eq!(refused.outcome(), Outcome::PolicyDenied, "{name}");
     }
     away.f.close().await;
