@@ -98,7 +98,12 @@ async fn start_with_class(
     config: &Path,
     expected: rtk_types::CustodianClass,
 ) -> tokio::process::Child {
-    let log = std::fs::File::create(config.with_extension("stderr")).unwrap();
+    // Keep evidence across every restart, including the pre-custody session.
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(config.with_extension("stderr"))
+        .unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
         .arg("run")
         .arg(config)
@@ -1694,10 +1699,16 @@ async fn scenario(mut env: Env) {
         Some(&bearer_header),
         None,
     ).await;
+    let mcp: serde_json::Value = serde_json::from_slice(&mcp_read.body).unwrap();
+    let structured = &mcp["result"]["structuredContent"]["reply"];
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&mcp_read.body).unwrap()["result"]["structuredContent"]
-            ["reply"]["result"]["text"],
-        "R1 source content"
+        structured["result"]["text"],
+        "R1 source content",
+        "MCP read HTTP {}, outcome {}, RPC error {}, log warnings {:?}",
+        mcp_read.status,
+        structured["outcome"],
+        mcp["error"]["code"],
+        transparency_warnings(&path("config.stderr"))
     );
     let inbox_args = serde_json::json!({"page":{"space":space,"cursor":null,"limit":8},"wait":0,"mentioned":false,"replied_to":false});
     let started = tokio::time::Instant::now();
@@ -2127,11 +2138,27 @@ async fn scenario(mut env: Env) {
     stop_standalone(state.path(), qualified).await;
     destination.close().await;
     gateway_use::check_files(&scan, state.path());
+    let warnings = transparency_warnings(&path("config.stderr"));
+    assert!(
+        warnings.is_empty(),
+        "gateway key log warnings: {warnings:?}"
+    );
     remote.close().await;
     third_client.close().await;
     second_client.close().await;
     sender_client.close().await;
     broker.stop().await;
+}
+
+// Only report typed outcomes. Neither gateway output nor credentials belong in the test log.
+fn transparency_warnings(log: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["warning"] == "key transparency was not refreshed")
+        .map(|event| event["outcome"].clone())
+        .collect()
 }
 
 /// The statement by which the organization of `pki` gives itself another root.
