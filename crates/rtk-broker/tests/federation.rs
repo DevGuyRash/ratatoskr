@@ -78,12 +78,14 @@ on_both! {
     remote_receipts_need_one_matching_confirmation => receipt_confirmation;
     a_refused_space_keeps_no_receipt_from_another => receipts_beside_a_refusal;
     journals_a_peer_does_not_send_leave_room_to_look_for_a_space => room_beside_journals;
+    a_real_partner_tells_no_private_space_from_a_missing_one => real_partner;
     the_next_answer_tells_no_private_space_from_a_missing_one => next_answer;
     a_removed_device_goes_on_at_once => removed_goes_on;
     answers_that_wait_for_a_device_are_bounded => answers_bounded;
     a_partner_in_doubt_says_so_of_a_listed_space => doubt_about_listed;
     a_late_request_of_an_earlier_session_ends_no_later_one => late_request;
     a_late_request_of_an_ended_session_shuts_no_later_one_out => late_after_the_end;
+    overlapping_links_end_only_the_old_sessions => overlap;
     two_routes_share_one_device_session => two_routes;
     a_new_session_over_another_route_replaces_the_old_one => another_route;
     reader_an_older_request_over_another_route_tells_the_home => reader_silent_end;
@@ -120,14 +122,14 @@ mod a_large_snapshot_is_backpressured_and_resumed {
     #[tokio::test]
     async fn sqlite() {
         if let Some(env) = super::Env::new(super::Backend::Sqlite).await {
-            rtk_testkit::with_paused_time(super::large_snapshot(env)).await;
+            rtk_testkit::with_paused_time(rtk_testkit::boxed(|| super::large_snapshot(env))).await;
         }
     }
 
     #[tokio::test]
     async fn postgres() {
         if let Some(env) = super::Env::new(super::Backend::Postgres).await {
-            rtk_testkit::with_paused_time(super::large_snapshot(env)).await;
+            rtk_testkit::with_paused_time(rtk_testkit::boxed(|| super::large_snapshot(env))).await;
         }
     }
 }
@@ -208,9 +210,8 @@ async fn secret_entitlement(env: Env) {
     broker.stop().await;
 }
 
-/// §7.11, §18.6: a secret's revocation is for the members of its space, who read it from the
-/// broker that sequences it. It crosses to no peer, neither when it is journaled nor when a link
-/// comes back, and the link goes on carrying what does cross.
+/// §7.11, §18.6: a peer without a member never gets a secret revocation
+/// in its own authority journal, including when its link comes back.
 async fn secret_stays_home(env: Env) {
     let mut pair = Pair::new(&env).await;
     let owner = pair.b_org.identity();
@@ -870,7 +871,11 @@ async fn mixed_resume(env: Env) {
 async fn resumes_distance(env: Env) {
     const AWAY: Duration = Duration::from_millis(120);
     let f_org = Org::new(false);
-    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    // The final batch crosses the 32-space boundary. Give the fixture
+    // room to create those spaces before measuring resume responses.
+    let mut options = Start::default();
+    options.rates.space_creation.count = 33;
+    let (_, a, mut fake) = with_fake_peer_options(&env, &f_org, None, options).await;
     let mut carol = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let mut bob = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let own = create_space(&mut bob).await;
@@ -1496,6 +1501,37 @@ async fn room_beside_journals(env: Env) {
     alice.close().await;
     drop(fake);
     a.stop().await;
+}
+
+/// A partner holds a miss of its own as well. The home server waits for that, so a private space there
+/// is answered like a missing one (§13.9).
+async fn real_partner(env: Env) {
+    let pair = Pair::new(&env).await;
+    let mut owner = Client::connect(pair.b.addr, &env.ca, &pair.b_org.identity()).await;
+    let mut outsider = Client::connect(pair.a.addr, &env.ca, &env.org.identity()).await;
+    let private = create_space(&mut owner).await;
+    for space in [private, SpaceId::from_bytes(random16())] {
+        let resume = SessionResume {
+            cursors: vec![Cursor {
+                space,
+                after: Seq(0),
+            }],
+        };
+        for request in [
+            Frame::wrap(0, &read(space)).unwrap(),
+            Frame::wrap(0, &JoinCardRead { space }).unwrap(),
+            Frame::wrap(0, &resume).unwrap(),
+        ] {
+            let what = (space == private, request.op.clone());
+            let request = outsider.corr_frame(request);
+            let answer = outsider.call_frame(request).await;
+            assert_eq!(refused(&answer), Outcome::NotFound, "{what:?}");
+        }
+    }
+    owner.close().await;
+    outsider.close().await;
+    pair.a.stop().await;
+    pair.b.stop().await;
 }
 
 /// How soon the server turns to the next request tells no more of a private space than of a missing one,
@@ -2261,7 +2297,10 @@ async fn late_after_the_end(env: Env) {
     a.stop().await;
 }
 
-async fn two_neighbors(env: &Env, same_org: bool) -> (TestBroker, Org, FakePeer, FakePeer) {
+async fn two_neighbors(
+    env: &Env,
+    same_org: bool,
+) -> (TestBroker, Org, FakePeer, FakePeer, Site, PeerCa) {
     let ca = PeerCa::new();
     let site = Site::main(env, &ca, "r.peers.test", env.org.id, "r.example");
     let (h_org, q_org) = (Org::new(false), Org::new(false));
@@ -2297,14 +2336,89 @@ async fn two_neighbors(env: &Env, same_org: bool) -> (TestBroker, Org, FakePeer,
     let q = FakePeer::connect(&site, &ca, &q_cert, q_key, None).await;
     wait_peered(&r, h.id).await;
     wait_peered(&r, q.id).await;
-    (r, h_org, h, q)
+    (r, h_org, h, q, site, ca)
+}
+
+/// The old link has a relay to Q. Its end must reach Q, without cancelling
+/// the subscription that the replacement link established at R.
+async fn overlap(env: Env) {
+    let (r, org, mut old, mut q, site, ca) = two_neighbors(&env, false).await;
+    let previous = org.identity();
+    let away = SpaceId::from_bytes(random16());
+    let home = SessionId::from_bytes(random16());
+    old.send(&forwarded(
+        1,
+        route(old.id, 1),
+        away,
+        home,
+        &previous,
+        Frame::wrap(7, &read(away)).unwrap(),
+    ))
+    .await;
+    loop {
+        match q.recv(WAIT).await.unwrap() {
+            PeerMessage::Locate { id, .. } => {
+                q.send(&PeerMessage::Located {
+                    id,
+                    relays: Some(0),
+                })
+                .await
+            }
+            PeerMessage::Request { session, .. } => {
+                assert_eq!(session, home);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let bob = org.identity();
+    let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let after = Seq(add_members(&mut alice, space, 0, &[&bob]).await);
+    let mut new =
+        FakePeer::connect(&site, &ca, &ca.issue("h.peers.test"), old.key.clone(), None).await;
+    wait_peered(&r, new.id).await;
+    let session = SessionId::from_bytes(random16());
+    let resume = SessionResume {
+        cursors: vec![Cursor { space, after }],
+    };
+    new.send(&forwarded(
+        2,
+        route(new.id, 2),
+        space,
+        session,
+        &bob,
+        Frame::wrap(8, &resume).unwrap(),
+    ))
+    .await;
+    let answer = response(&mut new, 2).await;
+    assert!(!answer[0].is::<Refused>(), "{answer:?}");
+    drop(old);
+    loop {
+        if let PeerMessage::Ended { device, session } = q.recv(WAIT).await.expect("old relay ended")
+        {
+            assert_eq!(
+                (device, session),
+                ((previous.principal, previous.device), home)
+            );
+            break;
+        }
+    }
+    let sent = send_text(&mut alice, space, 1, b"after replacement").await;
+    assert!(
+        delivers(&mut new, &sent).await,
+        "replacement subscription survived"
+    );
+    alice.close().await;
+    drop((new, q));
+    r.stop().await;
 }
 
 async fn two_homes(env: Env) {
     use rtk_broker::wire::{
         AcrossRequest, IntroductionAcross, IntroductionCards, IntroductionStep, IntroductionSubmit,
     };
-    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
     let alice_id = env.org.identity();
     let mut alice = Client::connect(r.addr, &env.ca, &alice_id).await;
     let bob = org.identity();
@@ -2417,7 +2531,7 @@ async fn two_homes(env: Env) {
 
 /// Both peers claim the same domain. Neither one was uniquely selected to answer.
 async fn ambiguous_handle(env: Env) {
-    let (r, _, h, q) = two_neighbors(&env, false).await;
+    let (r, _, h, q, ..) = two_neighbors(&env, false).await;
     let https = Https::new(r.addr, &env.ca);
     let reply = https
         .request(
@@ -2437,7 +2551,7 @@ async fn ambiguous_handle(env: Env) {
 
 /// The same authenticated home session arrives directly and via a forwarding peer.
 async fn two_routes(env: Env) {
-    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
     let bob = org.identity();
     let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
     let space = create_space(&mut alice).await;
@@ -2480,7 +2594,7 @@ async fn two_routes(env: Env) {
 /// The home server lost its direct link, which this broker has not noticed. The device connected to
 /// it anew, and its requests come through the forwarding peer from now on.
 async fn another_route(env: Env) {
-    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
     let bob = org.identity();
     let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
     let space = create_space(&mut alice).await;
@@ -2517,7 +2631,7 @@ async fn another_route(env: Env) {
 /// The later session is served through H. Then a request of `other` session arrives through Q. The later
 /// one is either still served or its home hears that it ended.
 async fn reader_after_a_request_of(env: Env, other_session: bool) {
-    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
     let bob = org.identity();
     let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
     let space = create_space(&mut alice).await;
@@ -2580,7 +2694,7 @@ async fn reader_silent_end_control(env: Env) {
 }
 
 async fn reader_renewed_credential(env: Env, another: bool) {
-    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
     let mut bob = org.identity();
     let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
     let space = create_space(&mut alice).await;
@@ -2630,7 +2744,7 @@ async fn reader_renewed_control(env: Env) {
 /// One request has reached Q and a second is looking for another space when H disconnects.
 /// Complete the lookup as soon as Q hears the end of the first relay.
 async fn late_lookup(env: Env) {
-    let (r, org, mut h, mut q) = two_neighbors(&env, false).await;
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, false).await;
     let bob = org.identity();
     let session = SessionId::from_bytes(random16());
     let device = (bob.principal, bob.device);
@@ -2693,7 +2807,7 @@ async fn late_lookup(env: Env) {
 /// A broker in the middle looks for the space before it passes a request on. When the session of that
 /// request ends meanwhile, or a later one follows it, the sequencer hears of the later one alone.
 async fn ended_in_the_middle(env: Env) {
-    let (r, h_org, mut h, mut q) = two_neighbors(&env, false).await;
+    let (r, h_org, mut h, mut q, ..) = two_neighbors(&env, false).await;
     let mut id = 0;
     for ends in [true, false] {
         let bob = h_org.identity();
@@ -3117,9 +3231,14 @@ async fn order_at_a_peer(env: Env) {
     let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    // The whole pipeline is signed before any acceptance advances the helper's head.
+    let mut link = rtk_proto::ChainLink::GENESIS;
     let frames = (0..10u8)
         .map(|n| {
-            let sent = message(&bob_id, space, 1, &Spec::text(), &[n]);
+            let header =
+                altered_header(&bob_id, space, &Spec::text(), &[n], |h| h.prev_link = link);
+            link = link.next(u64::from(n) + 1, &header).unwrap();
+            let sent = message_with(header, space, 1, &[n]);
             bob.corr_frame(Frame::wrap(0, &sent).unwrap())
         })
         .collect();
@@ -3221,9 +3340,13 @@ async fn unanswered_send(env: Env) {
             Outcome::TargetUnavailable,
         ),
     ];
+    // A delayed handshake must not consume another request's peer lookup window.
+    let mut clients = Vec::new();
+    for id in &ids {
+        clients.push(Client::connect(a.addr, &env.ca, id).await);
+    }
     let mut waiting = Vec::new();
-    for (id, (request, expected)) in ids.iter().zip(requests) {
-        let mut client = Client::connect(a.addr, &env.ca, id).await;
+    for (mut client, (request, expected)) in clients.into_iter().zip(requests) {
         let frame = client.corr_frame(request);
         let corr = client.send_frames(vec![frame]).await[0];
         waiting.push(async move {
@@ -5219,17 +5342,46 @@ async fn revocation_priority(env: Env) {
         {
             tokio::task::yield_now().await;
         }
+        // The TLS writer is still blocked. Fill the entire 256-place
+        // end lane before submitting a revocation on the same peer link.
+        // A shared priority queue would now reset that link.
+        let mut handles = BTreeSet::new();
+        for _ in 0..260 {
+            let handle = rtk_types::SecretHandleId::from_bytes(random16());
+            handles.insert(handle);
+            let end = RevokeSubmit {
+                id: RevocationId::from_bytes(random16()),
+                target: RevocationTarget::Secret { space, handle },
+                compromised_since: None,
+                requested_at: now(),
+            };
+            let committed: SecretRevocationAck = open_or_refusal(&alice.call(&end).await).unwrap();
+            assert!(matches!(committed, SecretRevocationAck::Committed { .. }));
+        }
         let ack: AuthorityAck =
             open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
         assert!(!ack.deduplicated);
+        assert!(a.running.peered(fake.id));
+        let mut passed = None;
 
         // Count every flood message on each side of the revocation.
         let mut before = received.len();
         let mut after = 0usize;
         let mut revocation = None;
-        while revocation.is_none() || before + after < FLOOD {
+        while revocation.is_none() || passed.is_none() || before + after < FLOOD {
             match fake.recv(WAIT).await {
                 Some(PeerMessage::Deliver { frame, .. }) => {
+                    if let Ok(notice) = frame.open::<rtk_broker::wire::NoticeDeliver>()
+                        && let rtk_broker::wire::Notice::SecretRevoked(end) = notice.notice
+                    {
+                        assert_eq!(
+                            (end.space, end.issuer, end.through),
+                            (space, alice_id.principal, None)
+                        );
+                        assert!(handles.contains(&end.handle));
+                        assert!(revocation.is_some(), "the authority lane drains first");
+                        passed.get_or_insert(received.len());
+                    }
                     if let Some(Item::Message(message)) = Item::from_frame(&frame) {
                         received.push(message.annotation.statement.message_ref());
                         if revocation.is_none() {
@@ -5252,6 +5404,10 @@ async fn revocation_priority(env: Env) {
         assert_eq!(
             received, expected,
             "every queued delivery arrives once and in order"
+        );
+        assert!(
+            passed.unwrap() < 128,
+            "the secret end also passes queued messages"
         );
         let (credential, event) = revocation.unwrap();
         assert_eq!(
@@ -6045,7 +6201,11 @@ async fn relay_routes(env: Env) {
             id.into(),
             route(alternate.id, id),
             space,
-            if id == 63 { SessionId::from_bytes(random16()) } else { home },
+            if id == 63 {
+                SessionId::from_bytes(random16())
+            } else {
+                home
+            },
             &dave,
             Frame::wrap(7, &read(space)).unwrap(),
         );
@@ -6059,7 +6219,11 @@ async fn relay_routes(env: Env) {
         match id {
             61 => assert_eq!(refused(&frames[0]), Outcome::NotAdmitted),
             62 => {
-                let end = frames.last().unwrap().open::<rtk_proto::CursorEnd>().unwrap();
+                let end = frames
+                    .last()
+                    .unwrap()
+                    .open::<rtk_proto::CursorEnd>()
+                    .unwrap();
                 assert_eq!((end.space, end.through), (space, Seq(added)));
             }
             _ => assert_eq!(refused(&frames[0]), Outcome::TargetUnavailable),

@@ -38,6 +38,9 @@
 //!   its own (§18.6), and relays it to its other peers along the same route rules, so a
 //!   sequencer behind a forwarding broker gets it too. A link coming up carries every revocation
 //!   the broker holds for the orgs the peer does not speak for.
+//!   Space-scoped secret ends use signed member notices on their own
+//!   bounded lane behind revocations. They replay by member cursor before ordinary
+//!   items, without giving a nonmember peer a copy of the journal.
 //! - **Handles.** A handle of a domain a peer hosts resolves through that peer's KT, by exact
 //!   match, and an unknown name gets the same not-found as any other (§18.1, §13.9).
 //! - **Introductions.** A sender's requests about an introduction to a principal of a peer's org go
@@ -456,18 +459,33 @@ fn message_id(label: &str, parts: &[&[u8]]) -> [u8; 32] {
     rtk_crypto::sha256(&input)
 }
 
-/// A connected link's two lanes.
+/// Authority replay, scoped secret ends and ordinary traffic have separate bounded queues.
 #[derive(Clone)]
 struct Link {
     ready: Arc<LinkReady>,
     priority: mpsc::Sender<PeerMessage>,
+    ends: mpsc::Sender<PeerMessage>,
     normal: mpsc::Sender<PeerMessage>,
-    epoch: u64,
     /// Ends the link. A revocation that cannot be handed over, or that the peer's side could
     /// not apply for a passing reason, resets the link: when it comes up again, every
     /// revocation of a homed principal is sent again in full (§18.6), so none is lost while
     /// the link stays up.
     reset: tokio_util::sync::CancellationToken,
+}
+
+impl Link {
+    // Only sequencer notices go ahead. A request is still subject to
+    // session ordering and the space actor's authorization and rate limit.
+    fn lane(&self, message: &PeerMessage) -> &mpsc::Sender<PeerMessage> {
+        if let PeerMessage::Deliver { frame, .. } = message
+            && frame.is::<crate::wire::NoticeDeliver>()
+            && let Ok(notice) = frame.open::<crate::wire::NoticeDeliver>()
+            && matches!(notice.notice, crate::wire::Notice::SecretRevoked(_))
+        {
+            return &self.ends;
+        }
+        &self.normal
+    }
 }
 
 #[derive(Default)]
@@ -518,8 +536,11 @@ fn has_room(homes: &mut HashMap<DeviceAddress, Homes>) -> bool {
     homes.len() < RELAYS
 }
 
+type Urgent = (crate::wire::Recipient, Arc<crate::hub::LiveItem>);
+
 /// One subscription per device, even when its home session reaches us over several links.
 struct Proxied {
+    ends: mpsc::Sender<Urgent>,
     peers: BTreeSet<BrokerId>,
     home: SessionId,
     session: Arc<Session>,
@@ -589,7 +610,6 @@ pub(crate) struct Federation {
     pub(crate) sessions: Arc<Sessions>,
     pub(crate) router: Arc<Router>,
     links: Mutex<BTreeMap<BrokerId, Link>>,
-    link_epoch: AtomicU64,
     next_id: AtomicU64,
     /// The questions waiting for an answer, with the peer asked. An entry leaves when its
     /// answer arrives, when its asker stops waiting (whatever the reason), or when the link to
@@ -758,7 +778,6 @@ impl Federation {
             sessions,
             router,
             links: Mutex::new(BTreeMap::new()),
-            link_epoch: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             rooms,
@@ -901,11 +920,29 @@ impl Federation {
         self.link(peer).is_some()
     }
 
-    /// Queue `message` for `peer` on its ordinary lane, waiting for room; false when there is
+    /// A busy delivery pump may already be waiting for room on the ordinary
+    /// lane. Offer the signed notice separately, with the same route ID.
+    /// The regular subscription retains it for cursor replay in all cases.
+    pub(crate) fn hurry_end(
+        &self,
+        recipient: crate::wire::Recipient,
+        session: SessionId,
+        item: &Arc<crate::hub::LiveItem>,
+    ) {
+        let proxied = self.proxied.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = proxied
+            .get(&(recipient.principal, recipient.device))
+            .filter(|p| p.session.id == session)
+        {
+            let _ = p.ends.try_send((recipient, item.clone()));
+        }
+    }
+
+    /// Queue `message` for `peer`, waiting for room; false when there is
     /// no link.
     async fn send(&self, peer: BrokerId, message: PeerMessage) -> bool {
         match self.link(peer) {
-            Some(link) => link.normal.send(message).await.is_ok(),
+            Some(link) => link.lane(&message).send(message).await.is_ok(),
             None => false,
         }
     }
@@ -926,6 +963,7 @@ impl Federation {
         build: impl FnOnce(u64) -> PeerMessage,
     ) -> Result<PeerMessage, Silence> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let link = self.link(peer).ok_or(Silence::NotAsked)?;
         let question = build(id);
         let until = tokio::time::Instant::now() + ANSWER_WAIT;
         let room = self.rooms.get(&peer).ok_or(Silence::NotAsked)?;
@@ -954,8 +992,8 @@ impl Federation {
             federation: self,
             id,
         };
-        match tokio::time::timeout_at(until, self.send(peer, question)).await {
-            Ok(true) => {}
+        match tokio::time::timeout_at(until, link.normal.send(question)).await {
+            Ok(Ok(())) => {}
             _ => return Err(Silence::NotAsked),
         }
         match tokio::time::timeout_at(until, answer).await {
@@ -1440,6 +1478,9 @@ impl Federation {
 struct Room {
     fetch: Semaphore,
     bundle: Arc<Semaphore>,
+    /// Only one link may use the peer's session tables, through the end of cleanup.
+    serving: tokio::sync::Mutex<()>,
+    latest: Mutex<CancellationToken>,
     all: Semaphore,
     /// All but [`PeerMessage::Locate`] ([`OTHERS`]).
     others: Semaphore,
@@ -1450,6 +1491,8 @@ struct Room {
 impl Room {
     fn new() -> Self {
         Self {
+            serving: tokio::sync::Mutex::new(()),
+            latest: Mutex::new(CancellationToken::new()),
             fetch: Semaphore::new(1),
             bundle: Arc::new(Semaphore::new(1)),
             all: Semaphore::new(IN_FLIGHT),
@@ -1939,7 +1982,7 @@ enum ForeignEvent {
     Position(BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>),
 }
 
-/// Serve an authenticated link until it ends: the priority lane always first, then ordinary
+/// Serve an authenticated link until it ends: the authority first, then secret ends and ordinary
 /// traffic, incoming messages handled without blocking the link.
 async fn run_link<P, J>(shared: Arc<Shared<P, J>>, peer: BrokerId, mut wire: Wire)
 where
@@ -1994,9 +2037,23 @@ where
         }
     };
     let (priority, mut priority_rx) = mpsc::channel(LANE);
+    let (ends, mut ends_rx) = mpsc::channel(LANE);
     let (normal, mut normal_rx) = mpsc::channel(LANE);
-    let epoch = federation.link_epoch.fetch_add(1, Ordering::Relaxed);
+    // Retire the previous owner before exposing a new link. A third arrival
+    // also cancels a replacement that is still waiting for the old cleanup.
+    let Some(room) = federation.rooms.get(&peer) else {
+        return;
+    };
     let reset = shared.cancel.child_token();
+    std::mem::replace(
+        &mut *room.latest.lock().unwrap_or_else(|e| e.into_inner()),
+        reset.clone(),
+    )
+    .cancel();
+    let _serving = room.serving.lock().await;
+    if reset.is_cancelled() {
+        return;
+    }
     let ready = Arc::new(LinkReady::default());
     federation
         .links
@@ -2007,8 +2064,8 @@ where
             Link {
                 ready: ready.clone(),
                 priority: priority.clone(),
+                ends,
                 normal,
-                epoch,
                 reset: reset.clone(),
             },
         );
@@ -2189,6 +2246,14 @@ where
             Some(message) = priority_rx.recv() => {
                 if !send_or_reset(&mut wire, &message, &reset).await { break }
             }
+            // A full end queue can stall its own delivery pumps, but never
+            // consumes the last slot needed by an authority event (§18.6).
+            Some(message) = ends_rx.recv() => {
+                if shared.journals.require_not_fail_closed().is_err() {
+                    continue;
+                }
+                if !send_or_reset(&mut wire, &message, &reset).await { break }
+            }
             Some(message) = normal_rx.recv() => {
                 // Cursor recovery uses solicited responses. No live content may leave a
                 // fail-closed sequencer or forwarding broker, even if it was already queued.
@@ -2260,21 +2325,17 @@ where
         }
     }
     reset.cancel();
-    // The link is gone: forget it (unless a newer one replaced it), end the proxied sessions it
-    // carried, and end the home sessions whose devices used it; those devices resume from their
-    // cursors.
-    {
-        let mut links = federation.links.lock().unwrap_or_else(|e| e.into_inner());
-        if links.get(&peer).is_some_and(|link| link.epoch == epoch) {
-            links.remove(&peer);
-            // No answer can come over a link that is gone: its askers stop waiting now.
-            federation
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, (asked, _)| *asked != peer);
-        }
-    }
+    // The next owner cannot publish a link until all these tables are drained.
+    federation
+        .links
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&peer);
+    federation
+        .pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, (asked, _)| *asked != peer);
     let homes = federation
         .homes
         .lock()
@@ -2288,13 +2349,17 @@ where
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|_, entry| entry.disconnect(peer));
-    let homed: Vec<(DeviceAddress, SessionId)> = federation
+    let mut homed = Vec::new();
+    federation
         .forwarded
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(|(device, peers)| peers.get(&peer).map(|session| (*device, *session)))
-        .collect();
+        .retain(|device, peers| {
+            if let Some(session) = peers.remove(&peer) {
+                homed.push((*device, session));
+            }
+            !peers.is_empty()
+        });
     for (device, session) in homed {
         shared
             .hub
@@ -2491,6 +2556,9 @@ where
                 );
                 return true;
             };
+            let Some(reply) = federation.link(peer) else {
+                return false;
+            };
             let earlier = federation
                 .seen
                 .lock()
@@ -2544,8 +2612,9 @@ where
                         frames
                     }
                 };
-                federation
-                    .send(peer, PeerMessage::Response { id, frames })
+                let _ = reply
+                    .normal
+                    .send(PeerMessage::Response { id, frames })
                     .await;
                 drop(permit);
             });
@@ -2599,7 +2668,7 @@ where
                     let relayed = onward.is_some_and(|onward| {
                         federation
                             .link(relay.from)
-                            .is_some_and(|link| link.normal.try_send(onward).is_ok())
+                            .is_some_and(|link| link.lane(&onward).try_send(onward).is_ok())
                     });
                     if !relayed {
                         // The relay cannot keep up (or the route is spent): the pairing ends
@@ -2669,6 +2738,18 @@ where
                     ?peer,
                     "refused an authority event for an org the peer does not speak for"
                 );
+                return true;
+            }
+            // Never relay a space end offered as a principal broadcast.
+            // Only its sequencer can sign a notice, for members alone.
+            if matches!(
+                &*event,
+                AuthorityEvent::Revocation {
+                    target: rtk_proto::RevocationTarget::Secret { .. }
+                        | rtk_proto::RevocationTarget::SecretThrough { .. },
+                    ..
+                }
+            ) {
                 return true;
             }
             return authority
@@ -3043,8 +3124,13 @@ where
             if existing.home != home {
                 for old_peer in &existing.peers {
                     federation.left(*old_peer, device, existing.home);
-                    if *old_peer != peer && let Some(link) = federation.link(*old_peer) {
-                        let ended = PeerMessage::Ended { device, session: existing.home };
+                    if *old_peer != peer
+                        && let Some(link) = federation.link(*old_peer)
+                    {
+                        let ended = PeerMessage::Ended {
+                            device,
+                            session: existing.home,
+                        };
                         // Losing this notification leaves a connected device
                         // waiting forever. Link cleanup also forces a resume.
                         if link.normal.try_send(ended).is_err() {
@@ -3070,6 +3156,7 @@ where
             origin.probationary,
         )
         .await?;
+    let (ends, queue) = mpsc::channel(LANE);
     federation
         .proxied
         .lock()
@@ -3077,11 +3164,18 @@ where
         .insert(
             device,
             Proxied {
+                ends,
                 peers: [peer].into(),
                 home,
                 session: session.clone(),
             },
         );
+    shared.tracker.spawn(urgent_ends(
+        shared.clone(),
+        federation.clone(),
+        session.clone(),
+        queue,
+    ));
     shared.tracker.spawn(pump(
         shared.clone(),
         federation.clone(),
@@ -3094,6 +3188,90 @@ where
         return Err(BrokerError::refused(Outcome::TargetUnavailable));
     }
     Ok(session)
+}
+
+/// Both paths use the same authenticated subscription, checks and delivery
+/// identity. A duplicate is dropped at the receiving link (§18.7).
+async fn send_delivery<P, J>(
+    shared: &Shared<P, J>,
+    federation: &Federation,
+    session: &Session,
+    frame: &Frame,
+) -> bool {
+    let device = session.caller.address();
+    let Ok(bytes) = frame.encode() else {
+        return false;
+    };
+    let route = Route::new(
+        federation.id,
+        message_id(
+            "ratatoskr.federation.deliver",
+            &[
+                device.0.as_bytes(),
+                device.1.as_bytes(),
+                session.id.as_bytes(),
+                &bytes,
+            ],
+        ),
+    );
+    let deliver = PeerMessage::Deliver {
+        route,
+        device,
+        frame: frame.clone(),
+    };
+    let peer = federation
+        .proxied
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&device)
+        .filter(|entry| entry.session.id == session.id)
+        .and_then(|entry| entry.peers.first().copied());
+    let Some(peer) = peer else { return false };
+    tokio::select! {
+        sent = federation.send(peer, deliver) => sent,
+        () = session.closer.closed() => false,
+        () = shared.cancel.cancelled() => false,
+    }
+}
+
+/// Bounded per live proxied session. Do not wait for the space actor inside
+/// its fan-out task. The ordinary pump may itself be waiting on a full link.
+async fn urgent_ends<P, J>(
+    shared: Arc<Shared<P, J>>,
+    federation: Arc<Federation>,
+    session: Arc<Session>,
+    mut queue: mpsc::Receiver<Urgent>,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    loop {
+        let (recipient, item) = tokio::select! {
+            next = queue.recv() => match next {
+                Some(next) => next,
+                None => break,
+            },
+            () = session.closer.closed() => break,
+            () = shared.cancel.cancelled() => break,
+        };
+        let joins = crate::session::wake_joins(&session.selection);
+        let Ok(Some(frame)) = item.frame_for(recipient, joins) else {
+            continue;
+        };
+        if session.current(&shared, false).await.is_err() {
+            continue;
+        }
+        let checked =
+            crate::session::delivery_allowed(&shared, item.space, vec![item.seq], recipient).await;
+        // A held message has lost its content since: the ordinary delivery brings its position.
+        use crate::wire::ViewClass::{Header, Skip};
+        let whole = |class: &_| !matches!(class, Skip | Header);
+        if checked.is_ok_and(|classes| classes.first().is_some_and(whole))
+            && !send_delivery(&shared, &federation, &session, &frame).await
+        {
+            break;
+        }
+    }
 }
 
 /// Send a proxied session's deliveries to the device's home broker, waiting when its link is
@@ -3122,36 +3300,7 @@ async fn pump<P, J>(
             Err(_) => break true,
         };
         for frame in &frames {
-            let Ok(bytes) = frame.encode() else { continue };
-            let route = Route::new(
-                federation.id,
-                message_id(
-                    "ratatoskr.federation.deliver",
-                    &[
-                        device.0.as_bytes(),
-                        device.1.as_bytes(),
-                        session.id.as_bytes(),
-                        &bytes,
-                    ],
-                ),
-            );
-            let deliver = PeerMessage::Deliver {
-                route,
-                device,
-                frame: frame.clone(),
-            };
-            let peer = federation
-                .proxied
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&device)
-                .filter(|entry| entry.session.id == session.id)
-                .and_then(|entry| entry.peers.first().copied());
-            let Some(peer) = peer else { break 'serve false };
-            let sent = tokio::select! {
-                sent = federation.send(peer, deliver) => sent,
-                () = session.closer.closed() => false,
-            };
+            let sent = send_delivery(&shared, &federation, &session, frame).await;
             if !sent {
                 break 'serve true;
             }

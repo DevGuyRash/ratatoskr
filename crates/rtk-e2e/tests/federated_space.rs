@@ -5,11 +5,16 @@
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtk-sdk/tests/common/gifts.rs"]
+mod gifts;
 #[path = "../../rtk-sdk/tests/common/join_runtime.rs"]
 mod join_runtime;
+#[path = "federated_space/removals.rs"]
+mod removals;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 use join_runtime::on_stack;
+use sdk::{Member, WAIT, eventually};
 
 use common::peers::{FakePeer, PeerCa, Site, wait_peered};
 use common::{Backend, Env, Start};
@@ -104,6 +109,10 @@ impl World {
     }
 
     async fn peered_on(backend: Backend) -> Self {
+        Self::peered_through(backend, None).await
+    }
+
+    async fn peered_through(backend: Backend, gate: Option<&mut removals::Gate>) -> Self {
         let env = Env::new(backend).await.unwrap();
         let ca = PeerCa::new();
         let mut a_pki = sdk::system_pki();
@@ -114,15 +123,20 @@ impl World {
         b_pki.broker = broker_key(&b_site.seed);
         assert_eq!(a_pki.broker.verifying_key(), a_site.key);
         let options = || trusting(&a_pki, &b_pki);
-        let a = a_site
-            .start(&env, vec![b_site.as_peer(&ca)], options())
+        let (mut a_peer, mut b_peer) = (a_site.as_peer(&ca), b_site.as_peer(&ca));
+        if let Some(gate) = gate {
+            // The lower broker ID initiates the one full-duplex link.
+            gate.interpose(if a_site.id() < b_site.id() {
+                &mut b_peer
+            } else {
+                &mut a_peer
+            })
             .await;
-        let b = b_site
-            .start(&env, vec![a_site.as_peer(&ca)], options())
-            .await;
+        }
+        let a = a_site.start(&env, vec![b_peer.clone()], options()).await;
+        let b = b_site.start(&env, vec![a_peer.clone()], options()).await;
         wait_peered(&a, b_site.id()).await;
         wait_peered(&b, a_site.id()).await;
-        let (a_peer, b_peer) = (a_site.as_peer(&ca), b_site.as_peer(&ca));
         World {
             env,
             a_pki,
@@ -350,8 +364,16 @@ fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
 /// Alice and Bob, each connected to the own broker. Bob is a person: an agent accepts no inviter of
 /// another org, whatever its manifest allows.
 async fn seated(world: &World) -> (Seat, Seat) {
-    seated_as(
+    seated_with(world, |c| c).await
+}
+
+async fn seated_with<C: rtk_sdk::Connector>(
+    world: &World,
+    observe: impl FnOnce(rtk_sdk::WssConnector) -> C,
+) -> (Seat, Seat) {
+    seats(
         world,
+        observe,
         rtk_proto::PrincipalKind::Human,
         rtk_types::KeyCustody::PrincipalHeld,
     )
@@ -363,27 +385,34 @@ async fn seated_as(
     kind: rtk_proto::PrincipalKind,
     custody: rtk_types::KeyCustody,
 ) -> (Seat, Seat) {
-    let alice = sdk::Member::enroll_org_managed(&world.a_pki, 9101).await;
-    // His device reads the heads of the log from his broker, which has a log of its own.
+    seats(world, |c| c, kind, custody).await
+}
+
+async fn seats<C: rtk_sdk::Connector>(
+    world: &World,
+    observe: impl FnOnce(rtk_sdk::WssConnector) -> C,
+    kind: rtk_proto::PrincipalKind,
+    custody: rtk_types::KeyCustody,
+) -> (Seat, Seat) {
+    // Both devices refresh authority from their own live logs. A synthetic
+    // transparency head from enrollment cannot be continued by either broker.
+    let alice = sdk::Member::enroll_mode(
+        &world.a_pki,
+        9101,
+        rtk_proto::PrincipalKind::Agent,
+        world.a_pki.feeds_without_kt(1),
+        rtk_types::KeyCustody::PrincipalHeld,
+        true,
+    )
+    .await;
     let feeds = world.b_pki.feeds_without_kt(1);
     let bob = sdk::Member::enroll_with_custody(&world.b_pki, 9102, kind, feeds, custody).await;
-    let identity = bob.endpoint.identity().await.unwrap();
-    world
-        .bobs()
-        .running
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(bob.principal),
-            rtk_kt::KtEntry {
-                principal: bob.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: vec![],
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: vec![],
-            },
-        )
-        .await;
-    let alice_client = client(&world.env, &world.a_pki, &alice, world.alices().addr);
+    list_member(world.alices(), &alice).await;
+    list_b(world, &bob).await;
+    let alice_client = BrokerClient::start_bootstrap(
+        alice.endpoint.clone(),
+        observe(connector(&world.env, &world.a_pki, world.alices().addr)),
+    );
     let bob_client = BrokerClient::start_bootstrap(
         bob.endpoint.clone(),
         Observe(
@@ -393,6 +422,7 @@ async fn seated_as(
     );
     alice_client.connected(sdk::WAIT).await.unwrap();
     bob_client.connected(sdk::WAIT).await.unwrap();
+    alice_client.refresh_authority().await.unwrap();
     bob_client.refresh_authority().await.unwrap();
     (
         Seat {
@@ -404,6 +434,33 @@ async fn seated_as(
             client: bob_client,
         },
     )
+}
+
+async fn list_b(world: &World, bob: &sdk::Member) {
+    list_member(world.bobs(), bob).await;
+}
+
+async fn list_member(broker: &common::TestBroker, bob: &sdk::Member) {
+    let identity = bob.endpoint.identity().await.unwrap();
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(bob.principal),
+            rtk_kt::KtEntry {
+                principal: bob.principal,
+                devices: bob
+                    .facts
+                    .chain
+                    .iter()
+                    .map(|entry| entry.certificate.statement.clone())
+                    .collect(),
+                custodian_keys: vec![],
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: vec![],
+            },
+        )
+        .await;
 }
 
 /// A space of Alice's, live at A's broker.
@@ -589,38 +646,12 @@ async fn seat_in(world: &World, of_b: bool, seed: u64) -> Seat {
         true => (&world.b_pki, world.bobs()),
         false => (&world.a_pki, world.alices()),
     };
-    let member = match of_b {
-        true => {
-            let feeds = pki.feeds_without_kt(1);
-            sdk::Member::enroll_with_custody(pki, seed, kind, feeds, custody).await
-        }
-        false => {
-            let feeds = pki.feeds(1);
-            sdk::Member::enroll_undecided(pki, seed, kind, feeds, custody, false).await
-        }
-    };
-    let identity = member.endpoint.identity().await.unwrap();
-    {
-        broker
-            .running
-            .kt_append(
-                rtk_kt::LookupIdentifier::Principal(member.principal),
-                rtk_kt::KtEntry {
-                    principal: member.principal,
-                    devices: vec![identity.certificate.statement.clone()],
-                    custodian_keys: vec![],
-                    credentials: vec![identity.credential.statement.clone()],
-                    controller_set: identity.credential.statement.controller_set.clone(),
-                    attributes: vec![],
-                },
-            )
-            .await;
-    }
+    let feeds = pki.feeds_without_kt(1);
+    let member = sdk::Member::enroll_with_custody(pki, seed, kind, feeds, custody).await;
+    list_member(broker, &member).await;
     let client = client(&world.env, pki, &member, broker.addr);
     client.connected(sdk::WAIT).await.unwrap();
-    if of_b {
-        client.refresh_authority().await.unwrap();
-    }
+    client.refresh_authority().await.unwrap();
     Seat { member, client }
 }
 
@@ -2312,4 +2343,177 @@ async fn second_home() {
         () = watch => unreachable!(),
     };
     world.close(seats).await;
+}
+/// §7.11, §18.6. Submit directly so that the maker sends no secret word.
+/// No refresh of the partner feed between the commit and the observation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_end_crosses_the_link_live_and_on_member_resume() {
+    use rtk_broker::wire::{RevokeSubmit, SecretRevocationAck};
+    use rtk_proto::{RevocationId, RevocationTarget};
+    use rtk_sdk::{SecretEnd, SecretStanding};
+    use rtk_types::Generation;
+    let mut world = World::peered().await;
+    let clock = sdk::OffClock::default();
+    world.b_pki.clock = std::sync::Arc::new(clock.clone());
+    let (alice, mut bob, space) = together(&world, true).await;
+    let (payload, gift) = gifts::sealed(&alice.member, space, 1, 1, &[&bob.member]).await;
+    gifts::post((&alice.member, &alice.client), space, payload).await;
+    let head = alice
+        .member
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .cursor;
+    sdk::eventually(&bob.member.endpoint, || async {
+        bob.member.endpoint.space_info(space).await.unwrap().cursor >= head
+    })
+    .await;
+    bob.client.follow_partners().await.unwrap();
+    bob.member
+        .endpoint
+        .require_secret_standing(gift)
+        .await
+        .unwrap();
+    let submit = async |seat: &Seat, id: u8, through: Option<Generation>| {
+        let handle = gift.handle;
+        let target = match through {
+            Some(through) => RevocationTarget::SecretThrough {
+                space,
+                handle,
+                through,
+            },
+            None => RevocationTarget::Secret { space, handle },
+        };
+        let answer: SecretRevocationAck = seat
+            .client
+            .request(
+                &RevokeSubmit {
+                    id: RevocationId::from_bytes([id; 16]),
+                    target,
+                    compromised_since: None,
+                    requested_at: seat.member.endpoint.now(),
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(answer, SecretRevocationAck::Committed { .. }));
+        answer
+    };
+    // This member's home broker cannot sign for the space. Even a genuine
+    // annotation cannot be attached to a broader revocation over a gap.
+    let end = rtk_broker::endpoint_feeds::RevokedSecret {
+        space,
+        handle: gift.handle,
+        issuer: gift.creator,
+        through: None,
+    };
+    let notice = rtk_broker::wire::Notice::SecretRevoked(end);
+    let proposed = rtk_proto::DeliveryAnnotation {
+        space,
+        seq: rtk_types::Seq(head.0 + 10),
+        generation: Generation(1),
+        delivered_at: bob.member.endpoint.now(),
+        wake_granted: rtk_types::WakeLevel::None,
+        header_digest: notice.digest().unwrap(),
+        epoch: 1,
+        franking_tag: rtk_crypto::FrankingTag([0; 32]),
+    };
+    for (key, body) in [
+        (&world.b_pki.broker, notice),
+        (
+            &world.a_pki.broker,
+            rtk_broker::wire::Notice::SecretRevoked(rtk_broker::endpoint_feeds::RevokedSecret {
+                through: Some(Generation(1)),
+                ..end
+            }),
+        ),
+    ] {
+        let signed = rtk_proto::Signed::sign(proposed.clone(), key).unwrap();
+        let delivery = rtk_broker::wire::NoticeDeliver::new(signed, body, None);
+        assert!(
+            bob.member
+                .endpoint
+                .apply_initial_broker_notice(delivery)
+                .await
+                .is_err()
+        );
+    }
+    // A different issuer cannot close this handle or consume its dedup key.
+    submit(&bob, 1, None).await;
+    say(
+        &alice.member,
+        &alice.client,
+        space,
+        "after the other issuer",
+    )
+    .await;
+    has(&bob, space, &["after the other issuer"]).await;
+    bob.member
+        .endpoint
+        .require_secret_standing(gift)
+        .await
+        .unwrap();
+    let first = submit(&alice, 2, Some(Generation(1))).await;
+    sdk::eventually(&bob.member.endpoint, || async {
+        gifts::standing(&bob.member, gift).await == SecretStanding::Ended(SecretEnd::Replaced)
+    })
+    .await;
+    assert_eq!(first, submit(&alice, 3, Some(Generation(1))).await);
+    let (payload, next) = gifts::sealed(&alice.member, space, 1, 2, &[&bob.member]).await;
+    gifts::post((&alice.member, &alice.client), space, payload).await;
+    let head = alice
+        .member
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .cursor;
+    sdk::eventually(&bob.member.endpoint, || async {
+        bob.member.endpoint.space_info(space).await.unwrap().cursor >= head
+    })
+    .await;
+    bob.client.follow_partners().await.unwrap();
+    bob.member
+        .endpoint
+        .require_secret_standing(next)
+        .await
+        .unwrap();
+    bob.client.close().await;
+    let broker = world.b.take().unwrap();
+    let address = broker.addr;
+    broker.stop().await;
+    submit(&alice, 4, None).await;
+    clock.set(301_000);
+    assert_eq!(
+        bob.member
+            .endpoint
+            .require_secret_standing(next)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    clock.set(0);
+    world.starts(1, address).await;
+    // No in-memory queue survives at the sequencer either.
+    let sequencer = world.a.take().unwrap();
+    let original = sequencer.addr;
+    sequencer.stop().await;
+    world.starts(0, original).await;
+    bob.client = client(&world.env, &world.b_pki, &bob.member, world.bobs().addr);
+    bob.client.connected(WAIT).await.unwrap();
+    bob.client.flush();
+    sdk::eventually(&bob.member.endpoint, || async {
+        gifts::standing(&bob.member, next).await
+            == SecretStanding::Ended(SecretEnd::Revoked { burned: false })
+    })
+    .await;
+    bob.client.follow_partners().await.unwrap();
+    assert!(matches!(
+        gifts::standing(&bob.member, next).await,
+        SecretStanding::Ended(SecretEnd::Revoked { .. })
+    ));
+    world.close([alice, bob]).await;
 }

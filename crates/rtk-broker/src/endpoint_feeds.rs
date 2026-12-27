@@ -103,24 +103,44 @@ impl Statement for FeedSnapshot {
 pub(crate) async fn member_head<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
-    device: DeviceId,
+    device: crate::DeviceAddress,
 ) -> BrokerResult<rtk_store::JournalHead>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let head = shared.journals.authority.head(Scope::Space(space)).await?;
-    let bytes = shared
-        .journals
-        .primary
-        .read_register(space, crate::space::roster_key())
-        .await?
-        .ok_or_else(BrokerError::not_found)?;
-    let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
-    if !roster.members.contains_key(&device) {
+    if !is_member(shared, space, device).await? {
         return Err(BrokerError::not_found());
     }
+    rtk_env::failpoints::rendezvous("broker.member_head").await;
     Ok(head)
+}
+
+/// Whether `device` is in the stored roster of `space`.
+pub(crate) async fn is_member<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+    device: crate::DeviceAddress,
+) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let register = crate::space::roster_key();
+    let Some(bytes) = shared
+        .journals
+        .primary
+        .read_register(space, register)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
+    Ok(roster
+        .members
+        .get(&device.1)
+        .is_some_and(|member| member.principal == device.0))
 }
 
 pub(crate) async fn handle<P, J>(
@@ -169,7 +189,7 @@ where
         at = state.time(at);
     }
     for space in &query.spaces {
-        let head = member_head(shared, *space, caller.device).await?;
+        let head = member_head(shared, *space, caller.address()).await?;
         let (through, _) = crate::space::observe(shared, *space, at).await?;
         logs.push((*space, through));
         scopes.insert(Scope::Space(*space), Some(head));
@@ -269,26 +289,8 @@ where
                 };
                 match event {
                     AuthorityEvent::Revocation { target, .. } => {
-                        let (space, handle, through) = match target {
-                            rtk_proto::RevocationTarget::Secret { space, handle } => {
-                                (space, handle, None)
-                            }
-                            rtk_proto::RevocationTarget::SecretThrough {
-                                space,
-                                handle,
-                                through,
-                            } => (space, handle, Some(through)),
-                            _ => continue,
-                        };
-                        if scope == Scope::Space(space)
-                            && let Some(credential) = data.credential
-                        {
-                            revoked_secrets.insert(RevokedSecret {
-                                space,
-                                handle,
-                                issuer: credential.statement.principal_id,
-                                through,
-                            });
+                        if let Some(end) = crate::authority::secret_end(scope, target, &data) {
+                            revoked_secrets.insert(end);
                         }
                     }
                     AuthorityEvent::Burn(notice) if scope == Scope::Space(notice.space) => {

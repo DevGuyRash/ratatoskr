@@ -608,6 +608,8 @@ pub enum Notice {
         #[serde(with = "serde_bytes")]
         sealed: Vec<u8>,
     },
+    /// The space sequencer's statement of a committed secret end (§7.11, §18.6).
+    SecretRevoked(crate::endpoint_feeds::RevokedSecret),
 }
 
 impl Notice {
@@ -619,11 +621,11 @@ impl Notice {
         )?))
     }
 
-    /// Notices delivered first in catch-up (burns and policy changes, §15.2).
+    /// Notices delivered first in catch-up (burns, secret ends and policy changes, §15.2).
     pub fn is_authority(&self) -> bool {
         matches!(
             self,
-            Notice::Policy(_) | Notice::Floor { .. } | Notice::Burn(_)
+            Notice::Policy(_) | Notice::Floor { .. } | Notice::Burn(_) | Notice::SecretRevoked(_)
         )
     }
 }

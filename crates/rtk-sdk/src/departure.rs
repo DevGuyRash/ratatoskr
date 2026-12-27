@@ -18,13 +18,18 @@
 use crate::endpoint::{Ctx, TrustAnchors};
 use crate::space::{self, SpaceRecord};
 use crate::store::{Tx, kind};
-use crate::{BrokerClient, Endpoint, Result};
+use crate::{BrokerClient, Endpoint, OutboxId, OutboxStatus, Result};
 use rtk_crypto::VerifyingKey;
 use rtk_identity::{Expulsion, IdentityAuthorityKeyCertificate, IdentityEvent, IdentityRecord};
 use rtk_proto::{DeviceCertificate, Signed};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, PrincipalId, SpaceId, Timestamp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// A journal advance concerns all spaces shared with that principal. A
+/// settled native order concerns just its own space.
+pub(crate) type Affected = std::sync::Arc<[SpaceId]>;
 
 /// When this device first knew that a device has to leave a space, by `space ‖ device`.
 const KNOWN: &str = "departure-known";
@@ -35,8 +40,7 @@ const REISSUED: &str = "expulsion-reissued";
 const TURN: DurationMs = DurationMs::from_mins(1);
 /// The longest wait in turns, for a space where many may remove and few are online.
 const LAST_TURN: u64 = 10;
-/// How long one round looks for such members and waits for the broker to take their removals, in
-/// all spaces together. What was committed stays queued, and the next round goes on.
+/// Final acceptance wait shared by all spaces. Outstanding commits remain durable.
 const ROUND: Duration = Duration::from_secs(20);
 
 /// Why a device has to leave a space.
@@ -454,6 +458,40 @@ fn turn(
     Ok(None)
 }
 
+/// A notice can outrun earlier objections. Wait for the ordered journal to
+/// cover the removal that the identity layer accepted before acting on it.
+/// Bridge attachments and reissued expulsions have independent sources.
+fn covered(ctx: &Ctx<'_>, departure: &Departure) -> Result<bool> {
+    if departure.reason != DepartureReason::DeviceRemoved {
+        return Ok(true);
+    }
+    let principal = departure.principal;
+    let through = crate::identity_journal::read_through(ctx, principal)?;
+    let journal =
+        crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
+    let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(false);
+    };
+    for entry in journal {
+        if entry.position > through {
+            break;
+        }
+        let removal = match entry.event {
+            IdentityEvent::Record(IdentityRecord::DeviceSet(
+                rtk_identity::DeviceSetChange::Removed { removal, .. },
+            )) => removal,
+            IdentityEvent::Record(IdentityRecord::Settlement(settlement)) => settlement.removal,
+            _ => continue,
+        };
+        if removal.statement.device == departure.device
+            && facts.removals.iter().any(|held| held.removal == removal)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The next member of `space` to remove whose removal is this device's turn, if there is one.
 fn next(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Departure>> {
     let Some(record) = space::find(ctx.tx, space)? else {
@@ -490,7 +528,10 @@ fn next(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Departure>> {
             }
         };
         let wait = TURN.as_millis().saturating_mul(turn);
-        if due.is_none() && ctx.now.saturating_since(known).as_millis() >= wait {
+        if due.is_none()
+            && ctx.now.saturating_since(known).as_millis() >= wait
+            && covered(ctx, departure)?
+        {
             due = Some(*departure);
         }
     }
@@ -562,40 +603,123 @@ impl Endpoint {
         .await
     }
 
-    /// Remove from every space of this device whoever has to leave it, where this device may and it
-    /// is its turn. A removal that another member's commit overtook is looked at again in the next
-    /// round. So is what is left after [`ROUND`], so that a slow broker holds up nothing else.
+    /// Check every space once, then follow accepted removals for up to one round.
+    /// Neither a queued commit nor a timeout means the member has left.
     pub async fn remove_departed(&self, client: &BrokerClient) -> Result<()> {
-        tokio::time::timeout(ROUND, self.remove_all_departed(client))
-            .await
-            .unwrap_or(Ok(()))
+        let (_, changes) = mpsc::channel(1);
+        self.drive_departures(client, changes).await
     }
 
-    async fn remove_all_departed(&self, client: &BrokerClient) -> Result<()> {
-        for space in self.spaces().await? {
-            while let Some(departure) = self.run(move |ctx| next(ctx, space)).await? {
-                let device = departure.device;
-                let removed = async {
-                    if departure.reason == DepartureReason::AttachmentEnded {
-                        let Some(commit) = self.queue_bridge_removal(space, device).await? else {
-                            return Err(rtk_types::Outcome::CasConflict.into());
-                        };
-                        return self.commit_native_change(client, commit).await;
-                    }
-                    let commit = self.remove_device(space, device).await?;
-                    client.wait_accepted(commit, ROUND).await
+    /// One daemon pass (§4.7). A second trigger shares the ongoing work. The
+    /// endpoint is also the owner of the single ordered SDK reader.
+    pub async fn maintain_members(&self, client: &BrokerClient) -> Result<()> {
+        let Ok(_pass) = self.inner.member_maintenance.try_lock() else {
+            return Ok(());
+        };
+        // Every writer can finish even while the initial sweep is underway.
+        let (news, changes) = mpsc::channel(
+            crate::identity_journal::MEMBER_READ_PAGES + crate::space_management::NATIVE_RETRIES,
+        );
+        let writers = async move {
+            let (read, retried) = tokio::join!(
+                self.maintain_journals(client, &news),
+                self.finish_pending(client, Some(&news))
+            );
+            drop(news);
+            read.and(retried)
+        };
+        let (written, removed) = tokio::join!(writers, self.drive_departures(client, changes));
+        written.and(removed)
+    }
+
+    /// Only this space's pending commit excludes its next departure. Recheck
+    /// rights, roster, evidence and turn in the same transaction as queueing.
+    async fn queue_departure(&self, space: SpaceId) -> Result<Option<OutboxId>> {
+        let queued = self
+            .run(move |ctx| {
+                let Some(departure) = next(ctx, space)? else {
+                    return Ok(None);
                 };
-                match removed.await {
-                    Ok(_) => {
-                        tracing::info!(target: "rtk_sdk", %space, %device, "removed a member that had to leave");
+                if departure.reason == DepartureReason::AttachmentEnded
+                    && crate::newcomer::confirmation(ctx, space)?
+                        != crate::StateConfirmation::Confirmed
+                {
+                    return Err(rtk_types::Outcome::PolicyInputStale.into());
+                }
+                space::remove_device(ctx, space, departure.device).map(Some)
+            })
+            .await?;
+        if queued.is_some() {
+            self.notify();
+        }
+        Ok(queued)
+    }
+
+    async fn drive_departures(
+        &self,
+        client: &BrokerClient,
+        mut news: mpsc::Receiver<Affected>,
+    ) -> Result<()> {
+        let mut active = BTreeMap::new();
+        let mut check = self.spaces().await?;
+        let turn_wait = Duration::from_millis(TURN.as_millis());
+        let mut due = tokio::time::interval_at(tokio::time::Instant::now() + turn_wait, turn_wait);
+        due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut end =
+            (news.is_closed() && news.is_empty()).then(|| tokio::time::Instant::now() + ROUND);
+        loop {
+            for space in check.drain(..) {
+                if active.contains_key(&space) {
+                    continue;
+                }
+                match self.queue_departure(space).await {
+                    Ok(Some(id)) => {
+                        active.insert(space, id);
+                        client.flush();
                     }
+                    Ok(None) => {}
                     Err(error) => {
-                        tracing::debug!(target: "rtk_sdk", %space, %device, outcome = %error.outcome(), "a member that has to leave was not removed now");
-                        break;
+                        tracing::warn!(target: "rtk_sdk", %space, outcome = %error.outcome(), "could not queue a departure")
                     }
                 }
             }
+            if let Some(deadline) = end
+                && (active.is_empty() || tokio::time::Instant::now() >= deadline)
+            {
+                return Ok(());
+            }
+            tokio::select! {
+                // Drain the marks already waiting before checking. A mark
+                // arriving during the check remains queued, even on close.
+                changed = news.recv(), if end.is_none() => {
+                    if let Some(spaces) = changed {
+                        let mut dirty: BTreeSet<_> = spaces.iter().copied().collect();
+                        while let Ok(more) = news.try_recv() {
+                            dirty.extend(more.iter().copied());
+                        }
+                        check.extend(dirty);
+                    } else {
+                        end = Some(tokio::time::Instant::now() + ROUND);
+                        check = self.spaces().await?;
+                    }
+                }
+                _ = due.tick(), if end.is_none() => check = self.spaces().await?,
+                () = tokio::time::sleep(Duration::from_millis(200)), if !active.is_empty() => {
+                    // Only inspect outstanding orders. One transaction at a time
+                    // even if hundreds of spaces are awaiting the same server.
+                    let mut waiting = BTreeMap::new();
+                    for (space, id) in active {
+                        match self.outbox_status(id).await {
+                            Ok(OutboxStatus::Accepted { .. }) => check.push(space),
+                            Ok(OutboxStatus::Queued | OutboxStatus::Held(_)) => { waiting.insert(space, id); }
+                            Ok(OutboxStatus::Failed(outcome)) => tracing::debug!(target: "rtk_sdk", %space, %outcome, "departure refused"),
+                            Err(error) => tracing::warn!(target: "rtk_sdk", %space, outcome = %error.outcome(), "departure status unavailable"),
+                        }
+                    }
+                    active = waiting;
+                    if !active.is_empty() { client.flush(); }
+                }
+            }
         }
-        Ok(())
     }
 }
