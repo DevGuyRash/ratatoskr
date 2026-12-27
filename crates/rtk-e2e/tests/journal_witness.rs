@@ -1403,6 +1403,21 @@ async fn partner_journals(env: Env) {
     let holder = remote
         .start(&env, vec![source_pin.clone()], options())
         .await;
+    for step in ["prepared", "generation", "authority", "evidence", "filled"] {
+        let result = tokio::process::Command::new(&standalone)
+            .env("RTK_FAILPOINTS", format!("mirror.{step}=error"))
+            .arg("--recover-journals")
+            .arg(&remote.name)
+            .arg(&config_path)
+            .output()
+            .await
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("interrupted partner restore"),
+            "{step}: {result:?}"
+        );
+    }
     let result = tokio::process::Command::new(&standalone)
         .arg("--recover-journals")
         .arg(&remote.name)

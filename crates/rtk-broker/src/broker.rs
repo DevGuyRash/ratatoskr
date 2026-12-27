@@ -368,14 +368,32 @@ where
             compute,
             tracker.clone(),
         );
+        let pending = self.state_dir.join(crate::mirror::PENDING);
+        let partner_return = pending
+            .try_exists()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
         let mut report = journals
             .restore(
                 self.restored,
                 self.embedded,
+                partner_return,
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )
             .await?;
+        if partner_return {
+            let mut list = String::new();
+            for (space, gap) in &report.evidence_gaps {
+                list.push_str(&format!(
+                    "evidence-gap space={space} request={} outcome={}\n",
+                    gap.request_id, gap.outcome
+                ));
+            }
+            crate::witnessing::persist(
+                &self.state_dir.join(crate::mirror::GAP_REPORT),
+                list.as_bytes(),
+            )?;
+        }
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }

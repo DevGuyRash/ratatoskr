@@ -446,6 +446,14 @@ fn record(input: &mut std::fs::File, bound: usize) -> BrokerResult<Vec<u8>> {
     Ok(data)
 }
 
+pub(crate) const PENDING: &str = "partner-recovery.rce";
+pub const GAP_REPORT: &str = "partner-gaps.txt";
+
+fn boundary(step: &str) -> BrokerResult<()> {
+    rtk_env::failpoint!(&format!("mirror.{step}"))
+        .map_err(|_| BrokerError::Failed("interrupted partner restore"))
+}
+
 /// Recover the two journals into the configured stores without starting the broker or
 /// claiming its state. The normal restore path still decides whether it can serve (§19).
 /// A partial or incorrect peer response never modifies either destination.
@@ -565,6 +573,10 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     {
         crate::place::declare_copy(&config.state.dir).map_err(|_| invalid())?;
     }
+    // Survives every partial fill and ordinary restart until the broker has
+    // replayed both stores and durably marked potentially lost attempts.
+    crate::witnessing::persist(&config.state.dir.join(PENDING), &encode(&expected)?)?;
+    boundary("prepared")?;
     let source = Reader(staging);
     match config.journal.targets()? {
         JournalTargets::ObjectStore(store) => {
@@ -594,6 +606,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
         }
         _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
     }
+    boundary("filled")?;
     Ok(counts)
 }
 
@@ -630,6 +643,7 @@ async fn restore<J: rtk_store::JournalStore>(
             if current.generation != lease.generation || current.position == 0 {
                 db.advance_generation(end.scope, lease.generation, holder)
                     .await?;
+                boundary("generation")?;
             }
             let result = db
                 .append_cas(
@@ -645,6 +659,7 @@ async fn restore<J: rtk_store::JournalStore>(
                 rtk_store::AppendOutcome::Committed(head) => head,
                 rtk_store::AppendOutcome::Deduplicated(prior) => prior.head(),
             };
+            boundary(if kind { "evidence" } else { "authority" })?;
             if current != entry.head() {
                 return Err(invalid());
             }

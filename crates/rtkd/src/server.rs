@@ -576,6 +576,10 @@ async fn resume(
     }
     let layout = Layout::new(dir)?;
     let resumed = server::resume_with(&layout, source).await?;
+    let gaps = layout.broker().join(rtk_broker::mirror::GAP_REPORT);
+    if gaps.try_exists()? {
+        print!("{}", std::fs::read_to_string(&gaps)?);
+    }
     if let Some([authority, evidence]) = resumed.recovered {
         println!(
             "Verified both journals through your independently witnessed positions, authority={authority} evidence={evidence}. A partner cannot account for later work. Reconcile outstanding attempts before taking new work."

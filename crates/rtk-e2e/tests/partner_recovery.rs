@@ -1,0 +1,230 @@
+//! Recovery across an unwitnessed E3 attempt (PRD §19 step 4).
+#![cfg(unix)]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[path = "support/witness.rs"]
+mod support;
+use common::peers::{PeerCa, Site, wait_peered};
+use common::*;
+use rtk_broker::mirror::{Source, inspect, recover};
+use rtk_types::{EffectClass, Generation};
+use std::time::Duration;
+use support::witness;
+
+const TABLES: &str = r#"
+[journal]
+witnessing = "witnessing.rce"
+[journal.object_store]
+endpoint = "ENDPOINT"
+region = "eu-central-1"
+credentials = "object-store.credentials"
+ca = "ca.pem"
+addresses = ["127.0.0.1"]
+retention_days = 37
+synchronous_ack_domains = ["zone-a", "zone-b"]
+[journal.object_store.primary]
+storage = ["broker-disk"]
+credentials = ["broker-user"]
+backup_repositories = ["backup-bucket"]
+[journal.object_store.journal]
+storage = ["journal-bucket"]
+credentials = ["journal-role"]
+"#;
+
+fn total(heads: &[rtk_kt::WitnessedJournalHead]) -> u64 {
+    heads.iter().map(|h| h.journal_head.position).sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_attempt_is_marked_and_cannot_repeat() {
+    let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
+        .await
+        .unwrap();
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let independent = tempfile::tempdir().unwrap();
+    let ca = PeerCa::new();
+    let other = Org::new(false);
+    let mut home = Site::main(&env, &ca, "owner.peers.test", env.org.id, "owner.example");
+    let remote = Site::other(&env, &ca, "holder.peers.test", other.id, "holder.example").await;
+    let keys = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt").unwrap();
+    let log = rtkd_core::roles::WitnessLogRegistration {
+        origin: "owner.example/journals".into(),
+        key: keys.transparency_key(),
+    };
+    let (_one, s1, w1, a1) = witness(&binary, 81, log.clone(), &env.ca).await;
+    let (_two, s2, w2, a2) = witness(&binary, 82, log.clone(), &env.ca).await;
+    let configuration = rtk_broker::witnessing::JournalWitnessing {
+        origin: log.origin.clone(),
+        policy: rtk_kt::WitnessPolicy::new(
+            2,
+            vec![w1, w2],
+            rtk_kt::IndependenceStatement {
+                controlling_entity: "owner".into(),
+                administrators: vec!["owner-admin".into()],
+                hosting_account: "owner-account".into(),
+                state_backend: "owner-state".into(),
+                infrastructure: vec!["owner-infra".into()],
+            },
+        )
+        .unwrap(),
+        retained_heads: independent.path().join("heads.rce"),
+        network: rtk_broker::witnessing::WitnessNetwork {
+            ca: vec![env.ca.cert_der().as_ref().to_vec()],
+            internal_destinations: vec![
+                (format!("https://{a1}"), vec![a1.ip()]),
+                (format!("https://{a2}"), vec![a2.ip()]),
+            ],
+        },
+    };
+    let options = || Start {
+        trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+        ..Start::default()
+    };
+    let owner = home
+        .start(
+            &env,
+            vec![remote.as_peer(&ca)],
+            Start {
+                witnessing: Some(configuration.clone()),
+                ..options()
+            },
+        )
+        .await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(owner.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(owner.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let first = request_and_claim(&mut bob, space, EffectClass::E3).await;
+    let open = request_and_claim(&mut bob, space, EffectClass::E3).await;
+    owner.running.checkpoint_journals().await.unwrap();
+    open_or_refusal::<rtk_proto::AttemptAck>(
+        &bob.call(&attempt(
+            &bob_id,
+            space,
+            first,
+            Generation(1),
+            EffectClass::E3,
+        ))
+        .await,
+    )
+    .unwrap();
+    let snapshot = owner.running.checkpoint_journals().await.unwrap();
+    let latest = std::fs::read(&configuration.retained_heads).unwrap();
+    let counts = [total(&snapshot.authority), total(&snapshot.evidence)];
+    let mut source_pin = home.as_peer(&ca);
+    source_pin.kt.insert(
+        env.org.id,
+        rtk_broker::PeerKt {
+            origin: log.origin.clone(),
+            log_key: keys.transparency_key(),
+            witnesses: configuration.policy.clone(),
+            checkpoint: snapshot.evidence[0].checkpoint.clone(),
+            source: None,
+        },
+    );
+    let pins = vec![source_pin];
+    let holder = remote.start(&env, pins.clone(), options()).await;
+    wait_peered(&holder, home.id()).await;
+    let state = env.path(&remote.stores.state);
+    tokio::time::timeout(WAIT, async {
+        while inspect(&state, &home.key).ok() != Some(counts) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    holder.stop().await;
+    // The backup holds the claim of `open`. Then its effect is carried out, and the server is lost
+    // before the next heads.
+    rusqlite::Connection::open(env.path(&home.stores.primary))
+        .unwrap()
+        .execute(
+            "VACUUM INTO ?1",
+            [env.path("restored-primary.db").to_str().unwrap()],
+        )
+        .unwrap();
+    open_or_refusal::<rtk_proto::AttemptAck>(
+        &bob.call(&attempt(
+            &bob_id,
+            space,
+            open,
+            Generation(1),
+            EffectClass::E3,
+        ))
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&configuration.retained_heads).unwrap(),
+        latest
+    );
+    alice.close().await;
+    bob.close().await;
+    owner.stop().await;
+
+    let secret = data_encoding::HEXLOWER.encode(&[random16(), random16()].concat());
+    let (endpoint, _store, _s3) = rtk_testkit::s3::serve_s3(
+        &env.ca,
+        rtk_testkit::s3::Authentication::SigV4(secret.clone()),
+    )
+    .await;
+    home.stores = Stores::named(&env, "restored").await;
+    let path = home.config(
+        &env,
+        &ca,
+        &[remote.as_peer(&ca)],
+        &[&env.org.anchor, &other.anchor],
+        "",
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (before, rest) = text.split_once("[journal.authority]").unwrap();
+    let (_, after) = rest.split_once("[trust]").unwrap();
+    let tables = TABLES.replace("ENDPOINT", &format!("{endpoint}/bucket/journals"));
+    let text = format!("{before}{tables}\n[trust]{after}");
+    std::fs::write(&path, &text).unwrap();
+    let directory = path.parent().unwrap().to_owned();
+    std::fs::write(
+        directory.join("witnessing.rce"),
+        rtk_codec::to_vec(&configuration).unwrap(),
+    )
+    .unwrap();
+    private_file(
+        &directory.join("object-store.credentials"),
+        format!("{}\n{secret}\n", rtk_testkit::credential_api::S3_ACCESS_KEY).as_bytes(),
+    );
+    let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    let holder = remote.start(&env, pins, options()).await;
+    assert_eq!(
+        recover(&config, Source::Partner(&remote.name))
+            .await
+            .unwrap(),
+        counts
+    );
+    let launched = rtk_broker::launch(&config, true).await.unwrap();
+    assert_eq!(launched.report.mode, rtk_broker::ServingMode::Serving);
+    assert!(
+        launched
+            .report
+            .evidence_gaps
+            .iter()
+            .any(|(id, gap)| *id == space && gap.request_id == open)
+    );
+    let mut bob = Client::connect(launched.local_addr, &env.ca, &bob_id).await;
+    let again = open_or_refusal::<rtk_proto::AttemptAck>(
+        &bob.call(&attempt(
+            &bob_id,
+            space,
+            open,
+            Generation(1),
+            EffectClass::E3,
+        ))
+        .await,
+    );
+    assert!(again.is_err());
+    bob.close().await;
+    launched.shutdown().await;
+    holder.stop().await;
+    s1.shutdown().await.unwrap();
+    s2.shutdown().await.unwrap();
+}
