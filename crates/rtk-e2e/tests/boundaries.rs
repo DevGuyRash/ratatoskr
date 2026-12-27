@@ -2476,8 +2476,43 @@ async fn a_rotated_custodian_key_keeps_a_secret_that_was_never_used() {
     let (handle, proposal) = fixture.import(&canary).await;
     let confirmation = fixture.confirm(&proposal).await;
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let state = fixture.daemon.state.path();
+    let token =
+        rtk_ipc::BearerToken::from_authorization(fixture.daemon.authorization.clone()).unwrap();
+    let mut agents = Vec::new();
+    for name in ["first", "second"] {
+        let agent = rtkd_core::api::named_local_agent(
+            &state.join("api/rtkd.sock"),
+            rtk_ipc::current_user_id(),
+            &token,
+            name,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        agents.push((
+            agent.principal,
+            rtkd_core::api::agent_directory(state, name).unwrap(),
+        ));
+    }
+    // Place the only sealed copy in the first agent's directory. The second
+    // agent must block rotation while its records cannot be enumerated.
+    let records = state.join("secret-policies");
+    let other = agents[0].1.join("secret-policies");
+    let broken = agents[1].1.join("secret-policies");
+    std::fs::rename(&records, &other).unwrap();
+    std::fs::write(&broken, []).unwrap();
+    let (_, refused) = fixture.daemon.cli(&["custodian", "rotate"], None).await;
+    assert_ne!(refused["reply"]["status"], "completed", "{refused}");
+    assert!(
+        refused.to_string().contains(&agents[1].0.to_string()),
+        "{refused}"
+    );
+    std::fs::remove_file(broken).unwrap();
     let (_, rotated) = fixture.daemon.cli(&["custodian", "rotate"], None).await;
     assert_eq!(rotated["reply"]["status"], "completed", "{rotated}");
+    std::fs::rename(other, records).unwrap();
     fixture.restart(None).await;
     let used = use_once(&fixture, handle).await;
     assert!(ran(&used), "{used}");
