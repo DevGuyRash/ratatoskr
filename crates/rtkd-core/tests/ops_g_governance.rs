@@ -876,8 +876,15 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
         a.call::<ops::ConsentLoosen>(&statement(&loosen)).await,
         Outcome::DurablyQueued,
     );
+    // An exact retry returns the journaled decision. A distinct signed change based
+    // on version one still loses the compare-and-set.
     reported(
         a.call::<ops::ConsentLoosen>(&statement(&loosen)).await,
+        Outcome::DurablyQueued,
+    );
+    let stale = controller(&f, Body::ConsentLoosen(replacement), true);
+    reported(
+        a.call::<ops::ConsentLoosen>(&statement(&stale)).await,
         Outcome::CasConflict,
     );
     let replace = controller(

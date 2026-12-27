@@ -798,7 +798,12 @@ impl Base {
                 9201,
                 kind,
                 KeyCustody::PrincipalHeld,
-                vec![opt_in_for(platform)],
+                // Agent enrollment cannot stand in for a controller-signed bridge opt-in.
+                if kind == PrincipalKind::Agent {
+                    Vec::new()
+                } else {
+                    vec![opt_in_for(platform)]
+                },
             )
             .await;
             world.register(&member).await;
