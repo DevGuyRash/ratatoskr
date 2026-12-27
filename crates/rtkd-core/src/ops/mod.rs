@@ -104,12 +104,7 @@ impl DispatchContext {
     pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(CustodianPeer::Service(peer)) = &self.custodian {
-            let veiled = self
-                .classes
-                .unavailable
-                .iter()
-                .any(|capability| capability.to_string() == "secret.veiled");
-            match peer.classes(veiled).await {
+            match peer.classes(self.lifecycle.veiled_unavailable()).await {
                 Ok(classes) => return classes,
                 Err(error) => tracing::warn!(%error, "installed custodian classes"),
             }
@@ -119,6 +114,14 @@ impl DispatchContext {
             return remote.classes(self.classes.clone());
         }
         let mut classes = self.classes.clone();
+        if self.custodian.is_some()
+            && let Ok(veiled) = "secret.veiled".parse::<rtk_types::CapabilityId>()
+        {
+            classes.unavailable.retain(|id| id != &veiled);
+            if self.lifecycle.veiled_unavailable() {
+                classes.unavailable.push(veiled);
+            }
+        }
         if let Some(class) = self
             .custodian
             .as_ref()

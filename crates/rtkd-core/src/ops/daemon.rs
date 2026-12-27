@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone)]
 pub struct Lifecycle {
     endpoint_running: Arc<AtomicBool>,
+    veiled_available: Arc<AtomicBool>,
     custody_failure: Arc<std::sync::Mutex<Option<String>>>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub(super) reminders: Arc<tokio::sync::Notify>,
@@ -17,6 +18,7 @@ impl Default for Lifecycle {
     fn default() -> Self {
         Self {
             endpoint_running: Arc::new(AtomicBool::new(true)),
+            veiled_available: Default::default(),
             custody_failure: Default::default(),
             shutdown: Default::default(),
             reminders: Default::default(),
@@ -31,6 +33,10 @@ impl Lifecycle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(super) fn veiled_unavailable(&self) -> bool {
+        !self.veiled_available.load(Ordering::Acquire)
     }
 
     /// Whether veiled use is unavailable. Only the installation's own
@@ -59,7 +65,7 @@ impl Lifecycle {
             .custody_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match result {
+        let unavailable = match result {
             Ok(info) => {
                 if failure.take().is_some() {
                     tracing::info!(target: "rtk_service", "custodian available again");
@@ -81,7 +87,9 @@ impl Lifecycle {
                 }
                 true
             }
-        }
+        };
+        self.veiled_available.store(!unavailable, Ordering::Release);
+        unavailable
     }
 
     pub(super) fn require_endpoint(&self) -> Result<()> {
