@@ -63,10 +63,20 @@ async fn approve(
     a.wait_accepted(id, WAIT).await.unwrap();
 }
 
+#[derive(Clone, Copy)]
+enum Poll {
+    First,
+    Floor,
+    Failure,
+    Removed,
+    RemovedWithProof,
+}
+
 async fn derivatives<P, J>(
     pki: &Pki,
     broker: &common::TestBroker<P, J>,
     ahead: Option<common::OffClock>,
+    polling: Option<(Poll, common::OffClock)>,
 ) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -454,6 +464,136 @@ async fn derivatives<P, J>(
         .find(|d| d.annotation.statement.message_ref() == copy)
         .unwrap()
         .header;
+    if let Some((case, clock)) = polling {
+        use rtk_broker::wire::{ProjectionStatus, ops};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+        let queries = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let binding = content.manifest.statement.binding.unwrap();
+        let status = ProjectionStatus {
+            end: rtk_proto::Signed::sign(
+                rtk_proto::ProjectionEnd {
+                    checked_at: pki.now(),
+                    burned: true,
+                    selection: rtk_proto::ProjectionEnd::selection(binding.salt, &plan.sources)
+                        .unwrap(),
+                    sequencer: pki.broker.verifying_key(),
+                },
+                &pki.broker,
+            )
+            .unwrap(),
+        };
+        let count = queries.clone();
+        broker.answer(
+            ops::CHECK_PROJECTION,
+            Box::new(move |_, _, _| {
+                count.fetch_add(1, SeqCst);
+                Ok(rtk_codec::to_vec(&status).unwrap())
+            }),
+        );
+        let count = attempts.clone();
+        broker.answer(
+            ops::PROJECTION_BURN,
+            Box::new(move |_, _, _| {
+                count.fetch_add(1, SeqCst);
+                Err(Outcome::PolicyDenied)
+            }),
+        );
+        if matches!(case, Poll::First) {
+            c.burn_copies().await.unwrap();
+            assert_eq!(
+                queries.load(SeqCst),
+                0,
+                "the initial check reveals the arrival time"
+            );
+        }
+        if matches!(case, Poll::Floor) {
+            let generation = alice
+                .endpoint
+                .space_info(destination)
+                .await
+                .unwrap()
+                .policy_generation;
+            let (change, _) = alice
+                .endpoint
+                .change_space_policy(
+                    destination,
+                    generation,
+                    rtk_sdk::space_management::PolicyChange {
+                        retention: rtk_types::RetentionClass::new(
+                            DurationMs::from_secs(180),
+                            Some(DurationMs::from_days(30)),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let seq = a.wait_accepted(change, WAIT).await.unwrap();
+            eventually(&carol.endpoint, || async {
+                carol.endpoint.space_info(destination).await.unwrap().cursor >= seq
+            })
+            .await;
+        }
+        clock.advance(DurationMs::from_secs(65));
+        if !matches!(case, Poll::Removed) {
+            c.burn_copies().await.unwrap();
+            assert_eq!(queries.load(SeqCst), 1);
+        }
+        let before = attempts.load(SeqCst);
+        if matches!(case, Poll::Removed | Poll::RemovedWithProof) {
+            let removal = alice
+                .endpoint
+                .remove_device(destination, carol.device)
+                .await
+                .unwrap();
+            a.wait_accepted(removal, WAIT).await.unwrap();
+            eventually(&carol.endpoint, || async {
+                carol.endpoint.space_info(destination).await.unwrap().state
+                    == rtk_sdk::SpaceState::Removed
+            })
+            .await;
+            clock.advance(DurationMs::from_secs(310));
+            c.burn_copies().await.unwrap();
+            assert_eq!(
+                queries.load(SeqCst) + attempts.load(SeqCst),
+                if matches!(case, Poll::Removed) {
+                    0
+                } else {
+                    1 + before
+                }
+            );
+        } else if matches!(case, Poll::Floor) {
+            for _ in 0..4 {
+                clock.advance(DurationMs::from_secs(2));
+                c.burn_copies().await.unwrap();
+            }
+            assert_eq!(attempts.load(SeqCst), 0, "premature burn under a floor");
+            clock.advance(DurationMs::from_secs(150));
+            c.burn_copies().await.unwrap();
+            assert_eq!(attempts.load(SeqCst), 1);
+        } else if matches!(case, Poll::Failure) {
+            assert_eq!(before, 1);
+            for _ in 0..2 {
+                clock.advance(DurationMs::from_secs(2));
+                c.burn_copies().await.unwrap();
+            }
+            assert_eq!(attempts.load(SeqCst), 1, "refusal must back off");
+            clock.advance(DurationMs::from_secs(10));
+            c.burn_copies().await.unwrap();
+            assert_eq!(attempts.load(SeqCst), 2);
+            clock.advance(DurationMs::from_secs(6));
+            c.burn_copies().await.unwrap();
+            assert_eq!(attempts.load(SeqCst), 2, "the second wait grows");
+        }
+        a.close().await;
+        b.close().await;
+        c.close().await;
+        return;
+    }
     let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
     let capture = seen.clone();
     broker.answer(
@@ -700,7 +840,7 @@ async fn projections_on_sqlite() {
     let clock = std::mem::replace(&mut pki.clock, std::sync::Arc::new(ahead.clone()));
     let broker = pki.sqlite_broker();
     pki.clock = clock;
-    derivatives(&pki, &broker, Some(ahead)).await;
+    derivatives(&pki, &broker, Some(ahead), None).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projections_on_postgresql() {
@@ -708,5 +848,36 @@ async fn projections_on_postgresql() {
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    derivatives(&pki, &broker, None).await;
+    derivatives(&pki, &broker, None, None).await;
+}
+
+async fn poll(case: Poll) {
+    let clock = common::OffClock::default();
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    derivatives(&pki, &pki.sqlite_broker(), None, Some((case, clock))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_defers_the_first_question() {
+    poll(Poll::First).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_waits_for_the_floor() {
+    poll(Poll::Floor).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_backs_off_after_refusal() {
+    poll(Poll::Failure).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_stops_checks_after_removal() {
+    poll(Poll::Removed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_stops_burns_after_removal() {
+    poll(Poll::RemovedWithProof).await;
 }

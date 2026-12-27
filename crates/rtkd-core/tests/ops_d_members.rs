@@ -1732,20 +1732,25 @@ async fn approve(
 /// cannot do it at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_good() {
-    transparent_copy(false, false).await;
+    transparent_copy(false, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moderator_of_the_destination_carries_a_verified_burn_without_the_projector() {
-    transparent_copy(true, false).await;
+    transparent_copy(true, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_destination_reader_can_finish_only_the_precommitted_source_burn() {
-    transparent_copy(true, true).await;
+    transparent_copy(true, true, false).await;
 }
 
-async fn transparent_copy(moderator: bool, reader: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_projection_file_survives_an_owner_delete() {
+    transparent_copy(true, true, true).await;
+}
+
+async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
     // A burn takes the real broker: the one in memory knows none.
     use rtk_env::Clock;
     let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
@@ -2078,6 +2083,19 @@ async fn transparent_copy(moderator: bool, reader: bool) {
                 .outcome(),
             Outcome::PolicyDenied
         );
+        floor(DurationMs::from_mins(30)).await;
+        if direct {
+            use rtk_sdk::BlobTransport;
+            assert_eq!(
+                team.a
+                    .delete(forum, file.unwrap(), copy)
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::BurnConflictsRetentionFloor
+            );
+            assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+        }
         // The destination reader has no subscription at the source when it burns.
         let owner = &team.alice.endpoint;
         // Only one commit is on its way at a time, and the daemon may still have one of its own.
@@ -2105,7 +2123,7 @@ async fn transparent_copy(moderator: bool, reader: bool) {
         })
         .await;
         owner.burn_own_copy(input.sources[0]).await.unwrap();
-        clock.advance(DurationMs::from_secs(3));
+        clock.advance(DurationMs::from_secs(65));
         assert_eq!(team.b.burn_copies().await.unwrap(), 0);
         assert!(team.bob.endpoint.body(copy).await.is_ok());
         team.bob.endpoint.message_facts(copy).await.unwrap();
@@ -2163,6 +2181,25 @@ async fn transparent_copy(moderator: bool, reader: bool) {
     // not in the source's space would keep them.
     let relay = if moderator { &team.b } else { &team.a };
     if reader {
+        use rtk_sdk::BlobTransport;
+        for _ in 0..4 {
+            assert_eq!(relay.burn_copies().await.unwrap(), 0);
+            clock.advance(DurationMs::from_secs(2));
+        }
+        assert!(
+            team.bob
+                .endpoint
+                .message_tombstones(copy)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            team.bob.endpoint.erasure(copy).await.unwrap(),
+            rtk_sdk::Erasure::Held
+        );
+        assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+        clock.advance(DurationMs::from_secs(620));
         eventually(&team.bob.endpoint, || async {
             relay.burn_copies().await.unwrap() == 1
         })
