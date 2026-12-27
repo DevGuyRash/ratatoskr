@@ -1171,6 +1171,33 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
     until(&owner, &["join", "approve", "--args", &approve], &|reply| {
         reply["outcome"] == "durably-queued"
     });
+    // Both people decide (§4.3, §12.9). Asking for entry did not accept an
+    // invitation from a stranger on the guest's behalf.
+    let held = |item: &Value| item["sender"] == owner_id && item["space"] == space;
+    let airlock = until(&guest, &["airlock", "list"], &|reply| {
+        reply["result"]["held"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(held))
+    });
+    let invitation = airlock["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| held(item))
+        .unwrap();
+    assert_eq!(invitation["introduction"], true);
+    let proposal = invitation["proposal"].as_str().unwrap();
+    let shown = guest.run(&["confirm", proposal]);
+    let decision = shown["reason"].as_str().unwrap();
+    let (_, code) = decision.rsplit_once("Code: ").expect("guest confirmation");
+    let accepted = guest.run(&["confirm", proposal, "--code", code]);
+    assert_eq!(accepted["outcome"], "durably-queued");
+    let get = json!({"space": space, "request": request}).to_string();
+    until(&guest, &["request", "get", "--args", &get], &|reply| {
+        let status = &reply["result"]["status"];
+        assert!(status["outcome"].is_null(), "{status}");
+        status["accepted"] == true
+    });
     let read = json!({"space": space}).to_string();
     until(&guest, &["space", "get", "--args", &read], &completed);
     let question = SecurityQuestion::Readers {
