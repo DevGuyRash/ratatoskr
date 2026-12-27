@@ -524,7 +524,29 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
                     ..
                 } = peer.recv(WAIT).await.unwrap()
                 {
-                    assert!(bytes.starts_with(&71u64.to_be_bytes()));
+                    assert!(bytes.starts_with(&71u64.to_be_bytes()) && bytes.len() > 8);
+                    break;
+                }
+            }
+            // No entry follows this hash. The publisher must answer the pull
+            // without claiming that any journal bytes were available.
+            let mut after = rtk_proto::JournalHead::genesis(stream.journal_head.scope);
+            after.hash = rtk_proto::EntryHash([37; 32]);
+            peer.send(&PeerMessage::JournalNext {
+                request_id: 72,
+                evidence: false,
+                after,
+            })
+            .await;
+            loop {
+                if let PeerMessage::JournalPart {
+                    checkpoint: false,
+                    first: true,
+                    last: true,
+                    bytes,
+                } = peer.recv(WAIT).await.unwrap()
+                {
+                    assert_eq!(bytes, 72u64.to_be_bytes());
                     break;
                 }
             }
@@ -742,7 +764,14 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
         b"retained metadata".to_vec(),
     )
     .unwrap();
-    let snapshot = witnessed(&[entry.head()], &log_key(7));
+    let second = rtk_proto::JournalEntry::after(
+        &rtk_proto::JournalHead::genesis(rtk_proto::Scope::Deployment),
+        rtk_types::Generation(1),
+        rtk_proto::DedupKey([195; 32]),
+        vec![2],
+    )
+    .unwrap();
+    let snapshot = witnessed(&[entry.head(), second.head()], &log_key(7));
     let mut kt = peer_kt([other.id]);
     // Fixture calls issue fresh declaration keys. Pin the exact declarations this publisher
     // uses; its checkpoint is signed by the same independently pinned witness note keys.
@@ -803,11 +832,43 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     })
     .await
     .unwrap();
-    let id = loop {
-        if let PeerMessage::JournalNext { request_id, .. } = peer.recv(WAIT).await.unwrap() {
+    let first = loop {
+        if let PeerMessage::JournalNext {
+            request_id, after, ..
+        } = peer.recv(WAIT).await.unwrap()
+        {
+            assert_eq!(after.scope, scope);
             break request_id;
         }
     };
+    peer.send(&PeerMessage::JournalPart {
+        checkpoint: false,
+        first: true,
+        last: true,
+        bytes: first.to_be_bytes().to_vec(),
+    })
+    .await;
+    let id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match peer.recv(WAIT).await.unwrap() {
+                PeerMessage::JournalNext {
+                    request_id, after, ..
+                } => {
+                    assert_eq!(after.scope, second.head().scope);
+                    break request_id;
+                }
+                PeerMessage::MirrorStatus {
+                    problem: Some(problem),
+                    ..
+                } => {
+                    assert_eq!(problem, rtk_broker::mirror::Problem::MissingEntry);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a missing page must not stall another scope");
     // A stale answer must not consume the current request. Only the damaged
     // response to the current request should be reported.
     for tag in [id.wrapping_sub(1), id] {
@@ -865,11 +926,16 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     switched.origin = "another.example/reset-witness-history".into();
     let alternate = cosigned_log(
         &switched.origin,
-        &[rtk_kt::encode_journal_head(&entry.head()).unwrap()],
+        &[
+            rtk_kt::encode_journal_head(&entry.head()).unwrap(),
+            rtk_kt::encode_journal_head(&second.head()).unwrap(),
+        ],
         &log_key(7),
     );
-    switched.authority[0].checkpoint = alternate.note;
-    switched.authority[0].inclusion_proof = alternate.proofs[0].clone();
+    for (head, proof) in switched.authority.iter_mut().zip(alternate.proofs) {
+        head.checkpoint = alternate.note.clone();
+        head.inclusion_proof = proof;
+    }
     let mut substituted = snapshot.clone();
     substituted.authority[0].journal_head.hash = rtk_proto::EntryHash([195; 32]);
     let mut regressed = witnessed(&[rtk_proto::JournalHead::genesis(scope)], &log_key(7));
@@ -1949,41 +2015,6 @@ async fn stalled_fetch_expires_and_does_not_block_a_different_owner() {
     assert!(fetch(0).await.is_some());
     drop(stalled);
     holder.stop().await;
-}
-
-/// §19. Measure the verification work between receiving the offer and reading
-/// the first entry. One authority and one evidence stream per space, each
-/// checked at the offered and independently retained position.
-#[test]
-fn checkpoint_preparation_cost_per_space() {
-    let heads: Vec<_> = (1..=32u128)
-        .map(|n| {
-            rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(
-                rtk_types::SpaceId::from_bytes(n.to_le_bytes()),
-            ))
-        })
-        .collect();
-    let snapshot = witnessed(&heads, &log_key(7));
-    let now = now();
-    let start = std::time::Instant::now();
-    for _ in 0..4 {
-        for head in &snapshot.authority {
-            rtk_kt::check_journal_mirror(
-                head,
-                &head.journal_head,
-                &snapshot.policy,
-                &snapshot.origin,
-                &snapshot.log_key,
-                now,
-            )
-            .unwrap();
-        }
-    }
-    let elapsed = start.elapsed();
-    eprintln!(
-        "32 spaces, 128 journal checks in {elapsed:?}, old ten-second threshold about {:.0} spaces",
-        320.0 / elapsed.as_secs_f64()
-    );
 }
 
 async fn hold_checkpoint(

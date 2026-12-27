@@ -474,6 +474,9 @@ impl Replica {
             problem,
         }
     }
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
     pub(crate) fn rotate(&mut self) {
         if let Some(item) = self.pending.pop_front() {
             self.pending.push_back(item);

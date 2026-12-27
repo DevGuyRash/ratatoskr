@@ -421,7 +421,8 @@ pub enum PeerMessage {
         evidence: bool,
         after: rtk_proto::JournalHead,
     },
-    /// Part of a checkpoint bundle or sealed entry. A new first part replaces a partial retry.
+    /// Part of a checkpoint bundle or sealed page. A page with just the request ID
+    /// means the requested successor is unavailable. A first part replaces a partial retry.
     JournalPart {
         checkpoint: bool,
         first: bool,
@@ -3168,6 +3169,7 @@ where
     let mut serial = 0u64;
     let mut offer_delay = MirrorDelay::default();
     let mut pull_delay = MirrorDelay::default();
+    let mut missing = 0;
     loop {
         let (message, budget) = tokio::select! {
             () = gate.offer.notified(), if waiting.is_none() || offer_delay.ready() => (None,None),
@@ -3352,7 +3354,7 @@ where
                 let mut head = after;
                 let mut sealed = request_id.to_be_bytes().to_vec();
                 // Bound both entries and bytes, even for a large single record.
-                let Ok(entries) = journal
+                let entries = journal
                     .read_page(
                         head.scope,
                         head.position + 1,
@@ -3360,9 +3362,7 @@ where
                         mirror::PART,
                     )
                     .await
-                else {
-                    continue;
-                };
+                    .unwrap_or_default();
                 for entry in entries {
                     if head.position == end || sealed.len() >= mirror::PART {
                         break;
@@ -3388,7 +3388,6 @@ where
                         ?after,
                         "journal entry unavailable or exceeds mirror allocation"
                     );
-                    continue;
                 }
                 for part in mirror::fragments(&sealed, false) {
                     if out.send(part).await.is_err() {
@@ -3407,6 +3406,21 @@ where
                     continue;
                 }
 
+                if entry.len() == 8 {
+                    request = None;
+                    replica.rotate();
+                    pull_delay.reset();
+                    // Give every other scope a turn before waiting on a failed round.
+                    missing += 1;
+                    if missing >= replica.pending_count() {
+                        missing = 0;
+                        pull_delay.arm(5);
+                    }
+                    let _ = out
+                        .send(replica.progress(Some(mirror::Problem::MissingEntry)))
+                        .await;
+                    continue;
+                }
                 let (state, result) = tokio::task::spawn_blocking(move || {
                     let result = replica.keep(&entry[8..]);
                     (replica, result)
@@ -3425,6 +3439,7 @@ where
                     let _ = out.send(replica.progress(Some(problem))).await;
                     continue;
                 }
+                missing = 0;
                 pull_delay.reset();
                 let _ = out.send(replica.progress(None)).await;
                 request = None;
@@ -3561,6 +3576,14 @@ impl Fetch {
     }
 }
 
+fn preparation_timeout(streams: usize) -> Duration {
+    // Allow for verification of current, independent and interrupted heads,
+    // but bound the time a disconnected owner can occupy its recovery slot.
+    HEARTBEAT
+        .saturating_add(Duration::from_secs(streams as u64))
+        .min(Duration::from_secs(120))
+}
+
 async fn serve_copy(
     federation: &Federation,
     peer: BrokerId,
@@ -3590,8 +3613,7 @@ async fn serve_copy(
     .await
     .map_err(|_| BrokerError::Failed("partner offer deadline"))??;
     // Do not start an entry write while the owner verifies the signed checkpoints.
-    // Budget one second per stream for current, independent and interrupted heads.
-    let preparation = HEARTBEAT + Duration::from_secs(streams.len() as u64);
+    let preparation = preparation_timeout(streams.len());
     if !available
         || !matches!(
             tokio::time::timeout(preparation, wire.recv()).await,
@@ -3626,6 +3648,12 @@ async fn serve_copy(
 #[cfg(test)]
 mod mirror_tests {
     use super::*;
+
+    #[test]
+    fn mirror_preparation_has_a_deadline_even_for_many_spaces() {
+        assert_eq!(preparation_timeout(1).as_secs(), 11);
+        assert_eq!(preparation_timeout(2_000).as_secs(), 120);
+    }
 
     #[test]
     fn mirror_retry_delays_are_bounded() {
