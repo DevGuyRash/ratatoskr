@@ -23,6 +23,7 @@ on_both! {
     a_crash_between_append_and_apply_is_repaired_before_serving => crash_after_append;
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
+    only_positive_keyed_outcomes_retire_the_restore_mark => keyed_lookup;
     a_restore_over_local_journals_only_lets_members_read => local_restore;
     an_open_restore_stays_open_over_an_ordinary_restart => restore_stays_open;
     a_restored_broker_in_its_owners_daemon_lets_messages_flow => embedded_restore;
@@ -453,6 +454,88 @@ async fn broken_authority_chain(env: Env) {
         0,
         "no link, service or sink was reached"
     );
+    broker.stop().await;
+}
+
+/// §19 step 4. Use the actual primary restore marker, then submit the same
+/// kind of signed outcome for E2 and E3. The non-holder reads both heads.
+async fn keyed_lookup(env: Env) {
+    use rtk_broker::endpoint_evidence::{EvidencePage, SyncRequest};
+    use rtk_proto::{AttemptAppend, EvidenceEvent, Frame, OutcomeRecord, OutcomeStatus, Signed};
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let holder = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &holder).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let mut outcomes = Vec::new();
+    let mut pending = std::collections::BTreeSet::new();
+    for class in [EffectClass::E3, EffectClass::E2] {
+        let request = request_and_claim(&mut bob, space, class).await;
+        pending.insert(request);
+        let event = attempt(&holder, space, request, Generation(1), class);
+        open_or_refusal::<AttemptAck>(&bob.call(&event).await).unwrap();
+        let EvidenceEvent::Attempt(a) = event.event else {
+            unreachable!()
+        };
+        let record = &a.record().statement;
+        outcomes.push(OutcomeRecord {
+            attempt_id: record.attempt_id,
+            effect_id: record.effect_id,
+            request_id: request,
+            claim_generation: Generation(1),
+            executor: holder.device,
+            time: now(),
+            status: OutcomeStatus::Done,
+            details_seq: Some(Seq(1)),
+            disclosure_state: None,
+        });
+    }
+    let primary = Stores::main(&env).primary;
+    if let Some(pg) = &env.pg {
+        let db = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&primary, 4))
+            .await
+            .unwrap();
+        rtk_store::mark_witnessed_gaps(&db, space, None)
+            .await
+            .unwrap();
+    } else {
+        let db = rtk_store::SqlitePrimaryStore::open(env.path(&primary)).unwrap();
+        rtk_store::mark_witnessed_gaps(&db, space, None)
+            .await
+            .unwrap();
+    }
+    for step in 0..=2 {
+        if step > 0 {
+            let record = outcomes[step - 1].clone();
+            if step == 2 {
+                pending.remove(&record.request_id);
+            }
+            let result = AttemptAppend {
+                space,
+                event: EvidenceEvent::Outcome(Signed::sign(record, &holder.key).unwrap()),
+            };
+            open_or_refusal::<AttemptAck>(&bob.call(&result).await).unwrap();
+        }
+        let sync = SyncRequest {
+            space,
+            nonce: [random16(), random16()].concat().try_into().unwrap(),
+            after: 0,
+        };
+        let frame = alice.corr_frame(Frame {
+            cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            op: "endpoint.evidence".into(),
+            corr: 0,
+            body: rtk_codec::to_vec(&Signed::sign(sync, &owner.key).unwrap()).unwrap(),
+        });
+        let page: EvidencePage =
+            rtk_codec::from_slice(&alice.call_frame(frame).await.body).unwrap();
+        let head = page.head.verify(&broker.key).unwrap();
+        assert!(head.claims.is_empty());
+        assert_eq!(head.gaps, pending);
+    }
+    alice.close().await;
+    bob.close().await;
     broker.stop().await;
 }
 
