@@ -574,3 +574,118 @@ async fn only_the_recipient_keeps_the_missing_requirement_after_restart() {
     drop(client);
     fixture.close().await;
 }
+
+/// Hold delivery until both daemons have recorded an ordinary open. After
+/// the one decision both reuse the pair. Closing introductions still allows
+/// an invitation from the member of that pair (§6.11, §12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conversations_cross_in_the_daemon_and_a_member_can_still_invite() {
+    let fixture = governance::Fixture::new().await;
+    let (alice, carol) = (&fixture.members[0], &fixture.members[2]);
+    let a = api::Api::start(fixture.dirs[0].path(), alice.clone()).await;
+    let c = api::Api::start(fixture.dirs[2].path(), carol.clone()).await;
+    for runtime in [alice, carol] {
+        ask_on_contact(runtime).await;
+        let client = runtime.sequencer().await.unwrap();
+        runtime
+            .endpoint()
+            .drive_introductions(&client, None)
+            .await
+            .unwrap();
+    }
+    let (to_c, to_a) = (dm(carol, false, "first"), dm(alice, false, "second"));
+    let (one, two) = tokio::join!(introduce(&a, &to_c), introduce(&c, &to_a));
+    assert_eq!(
+        (one, two),
+        (Outcome::CeremonyRequired, Outcome::CeremonyRequired)
+    );
+    for runtime in [alice, carol, alice, carol] {
+        let client = runtime.sequencer().await.unwrap();
+        runtime
+            .endpoint()
+            .drive_introductions(&client, None)
+            .await
+            .unwrap();
+    }
+    let mut questions = airlock(&a).await.held;
+    questions.extend(airlock(&c).await.held);
+    assert_eq!(questions.len(), 1, "{questions:?}");
+    let item = &questions[0];
+    let (receiver, runtime, key) = if item.sender == alice.principal() {
+        (&c, carol, &fixture.devices[2])
+    } else {
+        (&a, alice, &fixture.devices[0])
+    };
+    assert_eq!(
+        confirm(receiver, runtime, key, item, CeremonyDecision::Confirm).await,
+        Outcome::DurablyQueued
+    );
+    let upkeep = [
+        tokio::spawn(a.context().run_introductions()),
+        tokio::spawn(c.context().run_introductions()),
+    ];
+    eventually(async || {
+        alice.endpoint().space_info(item.space).await.ok()?;
+        carol.endpoint().space_info(item.space).await.ok()
+    })
+    .await;
+    for (api, request) in [(&a, &to_c), (&c, &to_a)] {
+        assert_eq!(
+            api::completed(api.call::<ops::Dm>(request).await).space,
+            item.space
+        );
+    }
+
+    let held = carol
+        .endpoint()
+        .consent_manifest(carol.principal())
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    let rule = held
+        .rules
+        .iter()
+        .position(|r| r.action() == ConsentAction::Contact)
+        .unwrap() as u32;
+    let added = c
+        .call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
+            base_version: held.version,
+            changes: vec![ConsentNarrowChange::ChangeDecision {
+                rule,
+                decision: NarrowDecision::Deny,
+            }],
+        })
+        .await;
+    assert!(matches!(
+        added.reply,
+        Reply::Reported {
+            outcome: Outcome::DurablyQueued,
+            ..
+        }
+    ));
+    let selected = BrokerConsentRequest {
+        rules: vec![rule],
+        rate_limit: None,
+    };
+    api::completed(c.call::<ops::ConsentBrokerFilter>(&selected).await);
+    let invite = InviteRequest {
+        space: fixture.space,
+        target: PrincipalTarget::Id {
+            principal: carol.principal(),
+        },
+        note: None,
+    };
+    api::completed(a.call::<ops::SpaceInvite>(&invite).await);
+    eventually(async || carol.endpoint().space_info(fixture.space).await.ok()).await;
+    say(carol, alice, fixture.space).await;
+    for api in [&a, &c] {
+        api.context().lifecycle.shutdown.cancel();
+    }
+    for task in upkeep {
+        task.await.unwrap();
+    }
+    a.close().await;
+    c.close().await;
+    fixture.close().await;
+}
