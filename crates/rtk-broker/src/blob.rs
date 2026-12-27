@@ -207,6 +207,23 @@ async fn deadline(dir: &Path) -> BrokerResult<Option<Timestamp>> {
         .transpose()
 }
 
+// Until acceptance (including after rollback past the send), the upload
+// time replaces the send time. Pass the timer through policy history so
+// a later hold cannot revive an already ended draft (§8.3).
+async fn upload_lifetime(
+    dir: &Path,
+    changes: &AttachmentFloors,
+    original: Option<Timestamp>,
+) -> BrokerResult<(Timestamp, Timestamp)> {
+    let uploaded = read_optional(&dir.join(UPLOADED))
+        .await?
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(changes.file_lifetime(uploaded, Default::default(), original))
+}
+
 fn directory_id<const N: usize>(path: &Path) -> Option<[u8; N]> {
     data_encoding::HEXLOWER
         .decode(path.file_name()?.to_str()?.as_bytes())
@@ -436,7 +453,11 @@ impl BlobStore {
                         if self.owner(space, blob).await? != Some(header.sender_device) {
                             return Err(BrokerError::not_found());
                         }
-                        if original.is_some_and(|at| at <= sent) {
+                        if upload_lifetime(&self.path(space, blob), &changes, original)
+                            .await?
+                            .0
+                            <= sent
+                        {
                             return Err(BrokerError::refused(Outcome::TargetBurned));
                         }
                         Binding {
@@ -471,7 +492,7 @@ impl BlobStore {
         primary: &impl PrimaryStore,
         space: SpaceId,
         blob: &BlobName,
-    ) -> BrokerResult<(Option<Timestamp>, Timestamp)> {
+    ) -> BrokerResult<(Timestamp, Timestamp)> {
         let dir = self.path(space, blob);
         let original = deadline(&dir).await?;
         let changes: AttachmentFloors = primary
@@ -484,18 +505,9 @@ impl BlobStore {
         if let Some(bytes) = primary.read_register(space, binding_key(blob)).await? {
             let binding: Binding = decode(&bytes)?;
             let (end, floor) = binding.lifetime(&changes, original);
-            return Ok((Some(end), floor));
+            return Ok((end, floor));
         }
-        // An unaccepted upload has no message ceiling. Its explicit
-        // deadline still runs, and its age guards owner actions.
-        let uploaded = read_optional(&dir.join(UPLOADED))
-            .await?
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .unwrap_or_default();
-        let (_, floor) = changes.file_lifetime(uploaded, Default::default(), None);
-        Ok((original.map(|until| until.max(floor)), floor))
+        upload_lifetime(&dir, &changes, original).await
     }
 
     async fn ended(
@@ -505,11 +517,7 @@ impl BlobStore {
         blob: &BlobName,
         now: Timestamp,
     ) -> BrokerResult<bool> {
-        Ok(self
-            .lifetime(primary, space, blob)
-            .await?
-            .0
-            .is_some_and(|end| end <= now))
+        Ok(self.lifetime(primary, space, blob).await?.0 <= now)
     }
 
     /// Chunk `index` of a sealed blob that has not ended, with the blob's chunk count.
@@ -666,9 +674,7 @@ impl BlobStore {
         match tokio::fs::remove_dir_all(self.path(space, blob)).await {
             Ok(()) => {
                 let key = binding_key(blob);
-                if end.is_some_and(|at| at > now)
-                    && primary.read_register(space, key).await?.is_some()
-                {
+                if end > now && primary.read_register(space, key).await?.is_some() {
                     let lease = leases
                         .held(rtk_proto::Scope::Space(space))
                         .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
