@@ -1062,7 +1062,12 @@ async fn a_bridge_joins_from_its_own_organization() {
     assert_eq!(held.offers.len(), 1);
     assert_eq!(held.offers[0].0, registration);
     let answer: attach::Answer = rtk_codec::from_slice(&held.offers[0].1).unwrap();
-    host.meet_invitee(member.principal, answer.card)
+    let wrong = host
+        .meet_invitee_with_log(Some(&kt), alice.member.principal, answer.card.clone())
+        .await;
+    assert_eq!(wrong.unwrap_err().outcome(), Outcome::NotAdmitted);
+    assert!(host.identity_facts(member.principal).await.is_err());
+    host.meet_invitee_with_log(None, member.principal, answer.card)
         .await
         .unwrap();
     let welcome = attach::admit(host, &alice.client, None, answer.offer)

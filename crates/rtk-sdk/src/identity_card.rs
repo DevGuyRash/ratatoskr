@@ -557,10 +557,8 @@ impl Endpoint {
         };
         // A named handoff has no enclosing introduction to refresh. If the card
         // predates a witnessed lookup, there is no stored principal to refresh yet.
-        if let Some(mut card) = missing {
-            let (_, proof) = self.proof_of_stranger(kt, inviter).await?;
-            card.shown_by(proof);
-            self.run_changed(move |ctx| card.learn(ctx)).await?;
+        if let Some(card) = missing {
+            self.learn_with_lookup(kt, card).await?;
         }
         let answered = match self.refresh_aged_lookup(kt, inviter).await {
             // Whoever answers for the log is not trusted. What the log did not sign is no word of it,
@@ -615,6 +613,31 @@ impl Endpoint {
         if card.principal() != invitee {
             return Err(Outcome::NotAdmitted.into());
         }
+        self.run_changed(move |ctx| card.learn(ctx)).await
+    }
+
+    /// Meet the named invitee even when the reply was sealed before the partner
+    /// had a witnessed lookup. A retry reads the log, not another copy of that reply.
+    pub async fn meet_invitee_with_log(
+        &self,
+        kt: Option<&KtSource>,
+        invitee: PrincipalId,
+        card: IdentityCard,
+    ) -> Result<()> {
+        let Some(kt) = kt else {
+            return self.meet_invitee(invitee, card).await;
+        };
+        match self.meet_invitee(invitee, card.clone()).await {
+            Err(error) if error.outcome() == Outcome::PolicyInputStale => {
+                self.learn_with_lookup(kt, card).await
+            }
+            result => result,
+        }
+    }
+
+    async fn learn_with_lookup(&self, kt: &KtSource, mut card: IdentityCard) -> Result<()> {
+        let (_, proof) = self.proof_of_stranger(kt, card.principal()).await?;
+        card.shown_by(proof);
         self.run_changed(move |ctx| card.learn(ctx)).await
     }
 

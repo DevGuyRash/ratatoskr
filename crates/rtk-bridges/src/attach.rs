@@ -593,7 +593,10 @@ async fn admit_offer(
     let begun = match under_way(endpoint, &invitation).await? {
         Some(begun) => begun,
         None => {
-            endpoint.meet_invitee(bridge, card).await.map_err(mapped)?;
+            endpoint
+                .meet_invitee_with_log(kt, bridge, card)
+                .await
+                .map_err(mapped)?;
             if endpoint.is_known_person(bridge).await.map_err(mapped)? {
                 return Err(Outcome::PolicyDenied.into());
             }
