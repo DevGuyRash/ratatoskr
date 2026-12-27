@@ -184,7 +184,14 @@ pub enum AttemptReport {
         /// For an `exchange`, what it created. Of a use, nothing that it returned.
         created: Option<Box<IngestAnswer>>,
     },
-    /// The issuer of an `exchange` refused it: nothing was issued.
+    /// An issued credential has since been revoked at its issuer.
+    ExchangeRevoked,
+    /// The webhook adapter returned the sink's HTTP status. An answer alone is not delivery.
+    Webhook {
+        /// Only the status, never the sink's response body.
+        status: u16,
+    },
+    /// The destination refused a use or exchange and nothing took effect.
     Refused(Outcome),
     /// This custodian does not know, or knows no such call.
     Unknown,
@@ -328,9 +335,7 @@ pub struct DeviceActivation {
 
 /// Effective authority and other domain decisions the gate supplies with each use. For a use the
 /// gate can only lose availability by lying here: policy, budgets, ledgers and passports are the
-/// custodian's own checks (§7.11 zero-trust table, "breached gate"). A relay is different: whom
-/// the value is sealed to is the gate's word too ([`RelayCall`]), so a custodian that must hold
-/// against its gate makes none.
+/// custodian's own checks (§7.11 zero-trust table, "breached gate"). For a relay the recipient also supplies independent evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateFacts {
     /// §14.3: the durable rtk-delivery reservation for this provider call. The gate owns its
@@ -447,6 +452,9 @@ impl UseAnswer {
 /// gate relays nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayCall {
+    pub after: rtk_types::Seq,
+    /// The target device, KT entry and signed acceptance for a separate custodian.
+    pub evidence: Option<Box<crate::KeyEvidence>>,
     /// The relay request (`narrowing` is the RCE [`RelayNarrowing`]).
     pub request: RelayRequest,
     /// The relaying principal.
@@ -589,6 +597,33 @@ pub struct ReserveProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// §7.11 Only a locally approved recovery key, and never a partitioned slice.
+    BackupCustody {
+        recovery: X25519Public,
+        declaration: String,
+        standing: crate::backup::Standing,
+    },
+    /// §4.5 Remote only. Obtain a public proposal or commit the certifier's signed change.
+    RotateCustodian {
+        evidence: Box<crate::KeyEvidence>,
+        rotations: Vec<rtk_identity::DeviceKeyRotation>,
+        rotation: Option<Box<crate::KeyRotation>>,
+    },
+    /// Interrupt the HTTP exchange of this journaled generation (§14.3). Done means
+    /// the transport was signalled, never that the provider stopped or refunded it.
+    CancelGeneration {
+        attempt: rtk_types::AttemptId,
+        ext_key: rtk_proto::ExtKey,
+    },
+    /// Obtain or repeat this delivery's challenge. Only a signed reply advances it.
+    Feed { handle: SecretHandleId },
+    ApplyFeed {
+        /// Required for a partner page, absent for home.
+        admission: Option<Box<Signed<rtk_proto::admission::AdmissionReceipt>>>,
+        handle: SecretHandleId,
+        #[serde(with = "serde_bytes")]
+        snapshot: Vec<u8>,
+    },
     /// A sequenced use's checks without its use: every preceding check passes, then the passport
     /// waits for its spend-register winner (§7.11 `sequenced`). `Done` means a winner or an
     /// existing attempt is already held here; the use itself rechecks all of it.
@@ -639,6 +674,13 @@ pub enum GateCall {
     Use(Box<UseCall>),
     /// Record D3/D4 controller evidence at grant time, without performing or spending a use.
     RecordGrant(Box<UseCall>),
+    /// The creator's gate checked the activation and controller threshold.
+    /// Record the grants even when no recipient ever uses the secret.
+    ActivatedGrants {
+        space: rtk_types::SpaceId,
+        policy: Box<UsePolicy>,
+        grants: Vec<GrantFacts>,
+    },
     /// `secret.relay`.
     Relay(Box<RelayCall>),
     /// A sequenced secret's relay before its transfer (§7.11: "first reserves the transferred
@@ -677,6 +719,13 @@ pub enum GateCall {
         /// The generation that is over.
         generation: Generation,
     },
+    /// Discard staging for exactly one installed or abandoned import. Never retire a held value.
+    FinishImport {
+        /// The secret.
+        handle: SecretHandleId,
+        /// Only this version of the staged import.
+        generation: Generation,
+    },
     /// `rtk explain secret`.
     Explain {
         /// The secret.
@@ -684,6 +733,15 @@ pub enum GateCall {
     },
     /// Read the installed, reviewed adapter classes without planning or invoking a use.
     AdapterClasses { operations: Vec<(String, String)> },
+    /// Metadata with a page starting at this inclusive sequence.
+    ExplainPage { handle: SecretHandleId, after: u64 },
+    /// Signed uses still awaiting durable enqueue by this principal.
+    Unposted { principal: PrincipalId, after: u64 },
+    /// The endpoint has durably queued these ledger sequence numbers.
+    Queued {
+        principal: PrincipalId,
+        sequences: Vec<u64>,
+    },
     /// The use ledger of a secret from a sequence number on.
     Ledger {
         /// The secret.
@@ -693,6 +751,16 @@ pub enum GateCall {
     },
     /// The custodian's signed conformance statement (§25 F2).
     Conformance,
+    /// The endpoint has installed the credential or ended the handle. Drop the recovery
+    /// envelopes, retaining the attempt and its binding (§10.6).
+    RetireExchange {
+        /// The principal that requested the exchange.
+        principal: PrincipalId,
+        /// The original secret.
+        handle: SecretHandleId,
+        /// The key of the exchange.
+        ext_key: rtk_proto::ExtKey,
+    },
     /// How the call a principal made under this external key ended (§10.2). It calls nobody.
     Attempted {
         /// Who made the call.
@@ -708,16 +776,24 @@ impl GateCall {
     pub fn needs_class(&self) -> bool {
         !matches!(
             self,
-            Self::Inventory { .. }
+            Self::Feed { .. }
+                | Self::ApplyFeed { .. }
+                | Self::Inventory { .. }
                 | Self::Explain { .. }
+                | Self::ExplainPage { .. }
                 | Self::Ledger { .. }
+                | Self::Unposted { .. }
+                | Self::Queued { .. }
                 | Self::AdapterClasses { .. }
+                | Self::CancelGeneration { .. }
                 | Self::Conformance
                 | Self::Attempted { .. }
+                | Self::RetireExchange { .. }
                 | Self::ReserveStatus { .. }
                 | Self::Revoke { .. }
                 | Self::Burn { .. }
                 | Self::Retire { .. }
+                | Self::FinishImport { .. }
                 | Self::DestroyCell { .. }
         )
     }
@@ -726,12 +802,16 @@ impl GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    CustodyBackup(Box<(rtk_proto::CustodyBackup, crate::backup::BackupCoverage)>),
+    NextCustodianKey(X25519Public),
+    /// The next authority page to carry, including for an empty feed.
+    Feed(rtk_proto::endpoint_feeds::FeedQuery),
     /// Private spend-register progress, and this passport's won slot once proven.
     ReserveProgress(ReserveProgress),
     /// A reservation signed by this custodian, to publish in the creating space.
     ReserveProposal(Signed<rtk_secrets::sealed_register::SpendProposal>),
     /// Current metadata only.
-    Inventory(Vec<SecretHandle>),
+    Inventory(Vec<(SecretHandle, Generation)>),
     AdapterClasses(Vec<Option<(rtk_types::UseClass, rtk_types::EffectClass)>>),
     /// The handle a delivered secret shows.
     Accepted(SecretHandle),
@@ -752,7 +832,7 @@ pub enum GateAnswer {
     /// A relay's child secret.
     Relayed {
         /// The child `secret` message payload.
-        child: SecretPayload,
+        child: Box<SecretPayload>,
         /// Uses transferred.
         transferred: u64,
         /// The ledger record of the relay.

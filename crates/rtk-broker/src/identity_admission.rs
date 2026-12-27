@@ -5,82 +5,25 @@
 use std::sync::Arc;
 
 use futures::{StreamExt as _, TryStreamExt as _};
-use rtk_crypto::{KeyClass, StatementClass};
-use rtk_proto::{BrokerId, DeviceCertificate, JoinConsent, Signed, Statement};
+use rtk_proto::{BrokerId, DeviceCertificate, JoinConsent, Signed};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{
-    DeviceId, DurationMs, Generation, OrgId, Outcome, PrincipalId, Seq, SpaceId, Timestamp,
-};
-use serde::{Deserialize, Serialize};
+use rtk_types::{DurationMs, OrgId, Outcome, PrincipalId, SpaceId, Timestamp};
 
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 
-/// The invitee's permission to serve its identity journal through one space's sequencer.
-/// Join consent remains a separate, short-lived admission precondition. An existing member
-/// signs a fresh permission without a new join consent to upgrade its historical membership.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JournalPermission {
-    pub principal: PrincipalId,
-    pub org: rtk_types::OrgId,
-    pub device: DeviceId,
-    pub space: SpaceId,
-    pub sequencer: BrokerId,
-    pub expires: Timestamp,
-    pub consent: Option<Signed<JoinConsent>>,
-}
+pub use rtk_proto::admission::{AdmissionReceipt, JournalPermission, ValidatedAdmission};
 
-impl Statement for JournalPermission {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.identity.journal-permission", KeyClass::Device)
+pub(crate) fn check_home(validation: &ValidatedAdmission, org: OrgId) -> BrokerResult<()> {
+    let claim = &validation.permission.statement;
+    if claim.org != org
+        || claim.principal != validation.certificate.statement.principal
+        || claim.device != validation.certificate.statement.device
+    {
+        return Err(BrokerError::refused(Outcome::SignatureInvalid));
     }
-}
-
-/// Historical authentication of the permission, signed by the principal's home broker.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ValidatedAdmission {
-    /// From the home's current KT entry. The opening lets the sequencer
-    /// check which home can vouch for this principal before admitting it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home_nonce: Option<[u8; 16]>,
-    pub certificate: Signed<DeviceCertificate>,
-    pub permission: Signed<JournalPermission>,
-}
-
-impl ValidatedAdmission {
-    pub(crate) fn check_home(&self, org: OrgId) -> BrokerResult<()> {
-        let claim = &self.permission.statement;
-        if claim.org != org
-            || claim.principal != self.certificate.statement.principal
-            || claim.device != self.certificate.statement.device
-        {
-            return Err(BrokerError::refused(Outcome::SignatureInvalid));
-        }
-        rtk_proto::PrincipalCredential::check_home(claim.principal, org, self.home_nonce)
-            .map_err(BrokerError::refused)
-    }
-}
-
-impl Statement for ValidatedAdmission {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.identity.validated-admission", KeyClass::Broker)
-    }
-}
-
-/// The designated sequencer's completed admission, kept independently of the rotating roster
-/// certificate. The home signature keeps its authentication valid after device removal.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdmissionReceipt {
-    pub validation: Signed<ValidatedAdmission>,
-    pub generation: Generation,
-    pub joined_at: Seq,
-    pub accepted_at: Timestamp,
-}
-
-impl Statement for AdmissionReceipt {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.identity.completed-admission", KeyClass::Broker)
-    }
+    rtk_proto::PrincipalCredential::check_home(claim.principal, org, validation.home_nonce)
+        .map_err(BrokerError::refused)
 }
 
 /// How long a join-consent is valid (§4.3).
@@ -281,22 +224,7 @@ pub(crate) fn permits(
     principal: PrincipalId,
     space: SpaceId,
 ) -> BrokerResult<()> {
-    let admission = receipt.verify(peer)?;
-    let validation = admission.validation.verify(home)?;
-    if home != peer {
-        validation.check_home(validation.permission.statement.org)?;
-    }
-    let permission = validation
-        .permission
-        .verify(&validation.certificate.statement.device_key)?;
-    if permission.principal != principal
-        || permission.principal != validation.certificate.statement.principal
-        || permission.device != validation.certificate.statement.device
-        || permission.space != space
-        || permission.sequencer != BrokerId::from_key(peer)
-        || permission.expires <= admission.accepted_at
-    {
-        return Err(BrokerError::refused(Outcome::NotFound));
-    }
-    Ok(())
+    rtk_proto::admission::verified(receipt, home, peer, principal, space)?
+        .map(|_| ())
+        .ok_or_else(BrokerError::not_found)
 }

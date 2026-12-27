@@ -79,6 +79,7 @@ mod custodian;
 mod entropy;
 mod envelope;
 mod error;
+mod feed;
 mod grant;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
 mod hypervisor;
@@ -91,6 +92,8 @@ mod named;
 mod net;
 pub use model::ModelReservation;
 pub mod protocol;
+mod remote_config;
+pub use remote_config::{Ownership, Placement, REMOTE, RemoteConfig, host_mark};
 mod relay;
 #[cfg(feature = "remote-custodian")]
 pub mod remote;
@@ -120,7 +123,7 @@ pub use lifecycle::Explanation;
 pub use named::{KeyEvidence, KeyPins};
 pub use net::NetworkConfig;
 pub use rotation::KeyRotation;
-pub use state::{CellAttestationRecord, CellKind, LedgerEvent, UseLedgerEntry};
+pub use state::{CellAttestationRecord, CellKind, LedgerEvent, LedgerScope, UseLedgerEntry};
 pub use store::StoreConfig;
 /// Replacing a PostgreSQL store with a restored custody backup (§7.9). A SQLite store is files,
 /// which whoever owns their directory moves.

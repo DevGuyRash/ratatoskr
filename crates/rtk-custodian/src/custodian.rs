@@ -68,7 +68,8 @@ pub(crate) struct Inner {
     pub keys: Arc<CustodianKeys>,
     key_store: Arc<dyn KeyStore>,
     pub store: Store,
-    pub durable: tokio::sync::Mutex<Durable>,
+    pub durable: Arc<tokio::sync::Mutex<Durable>>,
+    commits: Mutex<tokio::task::JoinSet<()>>,
     pub clock: Arc<dyn Clock>,
     pub network: Option<crate::net::NetworkConfig>,
     pub compute: Arc<ComputePool>,
@@ -77,7 +78,14 @@ pub(crate) struct Inner {
     /// ([`Custodian::establish_conformance`]).
     conformance_withheld: std::sync::atomic::AtomicBool,
     /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
-    apart: std::sync::atomic::AtomicBool,
+    pub(crate) apart: std::sync::atomic::AtomicBool,
+    /// Installed by the process owner before serving the daemon.
+    pub feed_key: std::sync::OnceLock<rtk_crypto::VerifyingKey>,
+    pub partners: std::sync::OnceLock<crate::feed::Partners>,
+    bridge: std::sync::atomic::AtomicBool,
+    /// Approved locally for wrapping remote custody backups.
+    #[cfg(feature = "remote-custodian")]
+    pub remote_backup: std::sync::OnceLock<rtk_crypto::X25519Public>,
     /// What root pinned to check named keys with ([`Custodian::pin_keys`]).
     pub pins: std::sync::RwLock<Option<crate::KeyPins>>,
     #[cfg(feature = "test-support")]
@@ -86,6 +94,7 @@ pub(crate) struct Inner {
     pub adapters: Registry,
     pub gate_minted_lifetime: DurationMs,
     // Runtime-owned, bounded uses finish durable writes even when their caller disconnects.
+    pub generations: crate::model::Generations,
     pub use_tasks: Mutex<tokio::task::JoinSet<()>>,
     pub cell_uses:
         Mutex<std::collections::BTreeMap<[u8; 32], std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -210,19 +219,26 @@ impl Custodian {
                     keys: Arc::new(keys),
                     key_store: counter_store,
                     store,
-                    durable: tokio::sync::Mutex::new(durable),
+                    durable: Arc::new(tokio::sync::Mutex::new(durable)),
+                    commits: Mutex::new(tokio::task::JoinSet::new()),
                     clock,
                     network,
                     compute,
                     conformance,
                     conformance_withheld: Default::default(),
                     apart: Default::default(),
+                    bridge: Default::default(),
+                    #[cfg(feature = "remote-custodian")]
+                    remote_backup: Default::default(),
                     pins: Default::default(),
+                    feed_key: Default::default(),
+                    partners: Default::default(),
                     #[cfg(feature = "test-support")]
                     recipients_vouched: Default::default(),
                     cells,
                     adapters: Registry::with_reviews(reviewed_adapters),
                     gate_minted_lifetime,
+                    generations: Default::default(),
                     use_tasks: Mutex::new(tokio::task::JoinSet::new()),
                     cell_uses: Mutex::new(std::collections::BTreeMap::new()),
                     in_flight: Mutex::new(std::collections::BTreeSet::new()),
@@ -264,19 +280,26 @@ impl Custodian {
             keys: Arc::new(keys),
             key_store: counter_store,
             store,
-            durable: tokio::sync::Mutex::new(durable),
+            durable: Arc::new(tokio::sync::Mutex::new(durable)),
+            commits: Mutex::new(tokio::task::JoinSet::new()),
             clock,
             network,
             compute,
             conformance,
             conformance_withheld: Default::default(),
             apart: Default::default(),
+            bridge: Default::default(),
+            #[cfg(feature = "remote-custodian")]
+            remote_backup: Default::default(),
             pins: Default::default(),
+            feed_key: Default::default(),
+            partners: Default::default(),
             #[cfg(feature = "test-support")]
             recipients_vouched: Default::default(),
             cells,
             adapters: Registry::with_reviews(reviewed_adapters),
             gate_minted_lifetime,
+            generations: Default::default(),
             use_tasks: Mutex::new(tokio::task::JoinSet::new()),
             cell_uses: Mutex::new(std::collections::BTreeMap::new()),
             in_flight: Mutex::new(std::collections::BTreeSet::new()),
@@ -344,6 +367,7 @@ impl Custodian {
         if !halted {
             // CI-4′: a release reserved before a crash is settled before anything else runs.
             custodian.settle_open_releases().await?;
+            custodian.settle_open_uses().await?;
             custodian.settle_pending_twins().await?;
             Box::pin(custodian.recover_issued()).await?;
         }
@@ -363,6 +387,28 @@ impl Custodian {
             ));
         }
         Ok(())
+    }
+
+    /// Remove abandoned sealed issuer results once the issuance book proves their
+    /// closures terminal (§7.11). Keep the book and every charge. Returns the count removed.
+    pub async fn discard_closed_issuance(&self) -> Result<usize> {
+        let now = self.now();
+        self.transact(|txn, durable| {
+            let state = &durable.state.issuance;
+            let mut removed = 0;
+            for (handle, issued) in &state.pending {
+                if issued.aborted
+                    && state
+                        .book
+                        .closure_closed_for(issued_authority(handle)?, now)
+                {
+                    txn.issuance_mut().pending.remove(handle);
+                    removed += 1;
+                }
+            }
+            Ok(removed)
+        })
+        .await
     }
 
     /// Finish local acceptance of a sealed issuer result after a crash. The issuance book
@@ -428,6 +474,7 @@ impl Custodian {
             })
             .await?;
         }
+        self.discard_closed_issuance().await?;
         Ok(())
     }
 
@@ -456,6 +503,47 @@ impl Custodian {
         self.inner.conformance.facts.evaluate(self.now())
     }
 
+    /// Set once by the role launcher, before accepting calls (§17.5).
+    pub fn serve_bridge(&self) {
+        self.inner
+            .bridge
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn serves_bridge(&self) -> bool {
+        self.inner.bridge.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn check_bridge_policy(
+        &self,
+        policy: &rtk_secrets::policy::UsePolicy,
+        origin: rtk_proto::IngestOrigin,
+    ) -> Result<()> {
+        if self.serves_bridge()
+            && (origin == rtk_proto::IngestOrigin::ImportFromDevice
+                || policy.depth != 0
+                || policy.recipients.len() != 1
+                || policy.recipients.iter().any(|recipient| {
+                    recipient.principal != policy.creator
+                        || recipient.custodian != self.inner.keys.named_in(policy)
+                }))
+        {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
+        self.check_bridge_uses(&policy.uses)
+    }
+
+    pub(crate) fn check_bridge_uses(&self, uses: &[rtk_secrets::policy::UseClause]) -> Result<()> {
+        if self.serves_bridge()
+            && uses
+                .iter()
+                .any(|clause| !matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }))
+        {
+            return Err(crate::adapter::schema::outside());
+        }
+        Ok(())
+    }
+
     /// Whether this custodian takes a key on its endpoint's word: another custodian's, at the
     /// secret's creation or by a relay, or a confirming device's, by a reveal. One that stands apart
     /// from its endpoint does not, whose breach must not open a value (§7.11 zero-trust table). One
@@ -472,7 +560,7 @@ impl Custodian {
             return true;
         }
         self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc3
-            && !self.inner.apart.load(std::sync::atomic::Ordering::Acquire)
+            && !self.stands_apart()
     }
 
     /// Refuse what rests on a key nobody showed evidence for: everything where [`crate::named`]
@@ -485,6 +573,10 @@ impl Custodian {
             Outcome::CapabilityAbsent,
             "a custodian apart from its endpoint cannot verify whose key it was named",
         ))
+    }
+
+    pub(crate) fn stands_apart(&self) -> bool {
+        self.inner.apart.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// This custodian is installed to stand apart from its endpoint, whatever class it can state:
@@ -634,15 +726,37 @@ impl Custodian {
         out
     }
 
-    /// Commit staged changes against `durable` (the commit lock is held by the caller): the head
-    /// records the next counter value, and only after the store has it does the key store's
-    /// monotonic counter advance to it.
-    pub(crate) async fn commit_changes(
+    /// Once the write starts, the lock belongs to the task that will also
+    /// publish its result. A disconnected client only drops the receiver.
+    /// The lock admits one commit at a time. False asks for a fresh decision.
+    async fn commit_changes(
         &self,
-        durable: &mut Durable,
+        mut durable: tokio::sync::OwnedMutexGuard<Durable>,
         changes: Changes,
-    ) -> Result<()> {
-        self.commit_with(durable, changes, None).await
+    ) -> Result<bool> {
+        if changes.is_empty() {
+            return Ok(true);
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        {
+            let mut commits = self
+                .inner
+                .commits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while commits.try_join_next().is_some() {}
+            let owner = self.clone();
+            commits.spawn(async move {
+                let result = match owner.commit_with(&mut durable, changes, None).await {
+                    Err(error) if owner.retry_head(&mut durable, &error) => Ok(false),
+                    committed => committed.map(|()| true),
+                };
+                let _ = send.send(result);
+            });
+        }
+        receive
+            .await
+            .map_err(|_| Error::unknown("custodian commit task"))?
     }
 
     /// [`Self::commit_changes`], replacing the wrapped key seeds in the same store transaction
@@ -675,13 +789,13 @@ impl Custodian {
         Ok(())
     }
 
-    fn next_counter(&self, durable: &Durable) -> u64 {
+    pub(crate) fn next_counter(&self, durable: &Durable) -> u64 {
         durable.counter.max(self.inner.key_store.state_counter()) + 1
     }
 
     /// Advance the key store's counter to a value a committed head records. A failure here
     /// leaves the key store behind the database, which is never mistaken for a restoration.
-    fn advance_key_store(&self, counter: u64) {
+    pub(crate) fn advance_key_store(&self, counter: u64) {
         if let Err(e) = advance_counter(self.inner.key_store.as_ref(), counter) {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&e), "custodian key store counter not advanced");
         }
@@ -694,8 +808,8 @@ impl Custodian {
         &self,
         mut decide: impl FnMut(&mut Txn<'_>, &Durable) -> Result<T>,
     ) -> Result<T> {
-        let mut durable = self.inner.durable.lock().await;
         for _ in 0..64 {
+            let mut durable = self.inner.durable.clone().lock_owned().await;
             self.refresh_deployment(&mut durable).await?;
             if let Some(outcome) = &durable.halted {
                 return Err(Error::new(outcome.clone(), "custodian halted"));
@@ -705,12 +819,8 @@ impl Custodian {
                 let result = decide(&mut txn, &durable);
                 (result, txn.finish())
             };
-            match self.commit_changes(&mut durable, changes).await {
-                Err(error) if self.retry_head(&mut durable, &error) => continue,
-                committed => {
-                    committed?;
-                    return result;
-                }
+            if self.commit_changes(durable, changes).await? {
+                return result;
             }
         }
         Err(Error::new(
@@ -735,18 +845,30 @@ impl Custodian {
             )>,
         ) -> Result<T>,
     ) -> Result<T> {
-        let mut durable = self.inner.durable.lock().await;
         for _ in 0..64 {
+            let mut durable = self.inner.durable.clone().lock_owned().await;
             self.refresh_deployment(&mut durable).await?;
             if let Some(outcome) = &durable.halted {
                 return Err(Error::new(outcome.clone(), "custodian halted"));
             }
-            let commands = commands(&durable.state, &durable.verifier)?;
             let mut verifier = durable.verifier.clone();
+            // §7.11 E-INV. The clock proposes an hourly boundary. Only V can
+            // advance the deployment epoch. Stage it with the protected write,
+            // so neither a restart nor a losing CAS grants a second allowance.
+            let hour = self.now().as_millis() / rtk_types::DurationMs::from_hours(1).as_millis();
+            if hour > verifier.epoch().counter {
+                let command = verifier.epoch_command(hour)?;
+                let (authorization, proof) = self
+                    .authorize_v(&mut verifier, command, None, None, &mut Vec::new())
+                    .await?;
+                verifier.redeem(&authorization, command, Some(&proof))?;
+                verifier.advance_epoch(hour, Some(&proof))?;
+            }
+            let commands = commands(&durable.state, &verifier)?;
             let mut grants = std::collections::VecDeque::new();
             for (command, release) in commands {
                 grants.push_back(
-                    self.authorize_v(&mut verifier, command, release, None)
+                    self.authorize_v(&mut verifier, command, release, None, &mut Vec::new())
                         .await?,
                 );
             }
@@ -756,12 +878,8 @@ impl Custodian {
                 let result = decide(&mut txn, &durable, &mut grants);
                 (result, txn.finish())
             };
-            match self.commit_changes(&mut durable, changes).await {
-                Err(error) if self.retry_head(&mut durable, &error) => continue,
-                committed => {
-                    committed?;
-                    return result;
-                }
+            if self.commit_changes(durable, changes).await? {
+                return result;
             }
         }
         Err(Error::new(
@@ -884,4 +1002,14 @@ fn advance_counter(store: &dyn KeyStore, target: u64) -> Result<()> {
         store.advance_state_counter()?;
     }
     Ok(())
+}
+
+/// The authority named by a sealed child in the issuance book (§7.11).
+pub(crate) fn issued_authority(
+    handle: &rtk_types::SecretHandleId,
+) -> Result<rtk_secrets::AuthorityHandleId> {
+    Ok(rtk_secrets::AuthorityHandleId(rtk_proto::tagged_digest(
+        "ratatoskr.secret.issued-authority",
+        handle,
+    )?))
 }

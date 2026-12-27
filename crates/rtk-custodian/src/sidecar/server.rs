@@ -265,6 +265,7 @@ impl Custodian {
                 .handle(&handle)
                 .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            self.check_feed(&record, self.now())?;
             let lineage = record.lineage;
             if crate::usepath::comparisons_ended(txn, lineage) {
                 return Ok(Checked::Ended);
@@ -298,6 +299,8 @@ impl Custodian {
             Ok(Checked::Found(Box::new(txn.record(
                 keys,
                 crate::UseLedgerEntry {
+                    readers: crate::state::ledger_readers(&policy),
+                    scope: None,
                     seq: 0,
                     use_class: None,
                     handle,
@@ -371,6 +374,7 @@ impl EgressProxy {
                     .get(&handle)
                     .ok_or_else(|| Error::from(Outcome::NotFound))?;
                 // A revoked, burned or expired secret opens no session (§7.11 revoke and burn).
+                custodian.check_feed(record,custodian.now())?;
                 record.state.live(&record.bundle.policy, now, now)?;
                 let clause = record.bundle.policy.clause(&use_name)?;
                 let cell = state

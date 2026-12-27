@@ -1418,7 +1418,10 @@ impl Federation {
             }) if &validation.statement.certificate == certificate
                 && &validation.statement.permission == permission =>
             {
-                validation.verify(&self.peers[&peer].key)?.check_home(org)?;
+                crate::identity_admission::check_home(
+                    validation.verify(&self.peers[&peer].key)?,
+                    org,
+                )?;
                 Ok(*validation)
             }
             Ok(_) => Err(BrokerError::not_found()),

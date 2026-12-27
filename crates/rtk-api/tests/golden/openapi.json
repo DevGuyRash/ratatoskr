@@ -30767,6 +30767,20 @@
             "$ref": "#/components/schemas/Rce",
             "description": "Canonical RCE artifact: CustodyBackup, sealed to the recovery key."
           },
+          "included_principals": {
+            "description": "Principals with at least one secret in this backup.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "omitted_principals": {
+            "description": "Principals with at least one secret left out, even if others were included.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
           "secrets": {
             "items": {
               "$ref": "#/components/schemas/SecretHandleId"
@@ -30776,7 +30790,9 @@
         },
         "required": [
           "backup",
-          "secrets"
+          "secrets",
+          "included_principals",
+          "omitted_principals"
         ],
         "type": "object"
       },
@@ -31167,6 +31183,13 @@
             "default": false,
             "description": "Creator tag used with org policy to determine the F2 custody floor.",
             "type": "boolean"
+          },
+          "recipient_devices": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/DeviceId"
+            },
+            "description": "Optional device ID per recipient. A named device has no fallback.",
+            "type": "object"
           },
           "recipients": {
             "items": {
@@ -58056,7 +58079,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.create/5"
+                          "const": "cli.json.link.create/6"
                         }
                       }
                     }
@@ -58081,7 +58104,7 @@
         },
         "summary": "Create a declared link with an explicit level, verb and expiry.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.create/5",
+        "x-rtk-json-capability": "cli.json.link.create/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -62967,7 +62990,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/15"
+                          "const": "cli.json.preflight/16"
                         }
                       }
                     }
@@ -62992,7 +63015,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/15",
+        "x-rtk-json-capability": "cli.json.preflight/16",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -70039,7 +70062,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.put/9"
+                          "const": "cli.json.secret.put/10"
                         }
                       }
                     }
@@ -70064,7 +70087,7 @@
         },
         "summary": "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.put/9",
+        "x-rtk-json-capability": "cli.json.secret.put/10",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

@@ -13,7 +13,7 @@
 //! | [`REVOKED`]: the handle, or its generations up to one, ended | from the authority feed, by who asked, and from the creator's own word in the space ([`crate::secret_word`]). Before a creator sends the next generation it has the one before ended in the journal, so a holder learns of it also where it cannot read the message |
 //! | [`READ`]: up to which time this device knows both the feed and the log | with every complete feed snapshot |
 //!
-//! The feed is only as complete as the broker says. So a secret that somebody else gave also needs
+//! The feed is only as complete as the broker says. So a secret that another device gave also needs
 //! the recent word of the device that made it ([`crate::secret_word::vouched`]).
 //!
 //! [`standing`] decides from them, for every acceptance, use, reveal, listing and clean-up, and its
@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const GIVEN: &str = "secret-given";
 /// The key of the gift a message brought, by the message's place in the log.
+const DELIVERED: &str = "secret-delivered";
 const GIVEN_IN: &str = "secret-given-in";
 const SINCE: &str = "secret-member-since";
 const READ: &str = "secret-read-through";
@@ -71,6 +72,8 @@ impl SecretGift {
 /// A gift as its message brought it, with the devices the message has an envelope for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GivenSecret {
+    #[serde(default)]
+    pub onward: bool,
     pub message: MessageRef,
     pub gift: SecretGift,
     pub recipients: BTreeSet<DeviceId>,
@@ -144,8 +147,33 @@ fn revocation_key(space: SpaceId, handle: SecretHandleId, issuer: PrincipalId) -
     .concat()
 }
 
-/// Record the gift in a `secret` message that `device` of `sender` sent. A copy somebody else
-/// posted, and one that names another space, device or creator, gives nothing.
+/// A transfer references the creator's original message. It must never
+/// become another root, so burning a copy cannot end the original.
+pub(crate) fn original(ctx: &Ctx<'_>, authority: &SecretAuthority) -> Result<Option<GivenSecret>> {
+    let gift = SecretGift::new(authority, ctx.now)?;
+    Ok(gifts(ctx, gift.space, gift.handle)?
+        .into_iter()
+        .find(|root| {
+            root.onward
+                && root.gift
+                    == SecretGift {
+                        expires: root.gift.expires,
+                        ..gift
+                    }
+        }))
+}
+
+pub(crate) fn delivery_in(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<GivenSecret>> {
+    if let Some(root) = gift_in(ctx, message)? {
+        return Ok(Some(root));
+    }
+    let copy: Option<GivenSecret> = ctx
+        .tx
+        .get(DELIVERED, &seq_key(message.space, message.seq))?;
+    Ok(copy.filter(|item| item.message == message))
+}
+
+/// Record a root or a delivery whose end is still determined by the root.
 pub(crate) fn given(
     ctx: &Ctx<'_>,
     message: MessageRef,
@@ -157,14 +185,35 @@ pub(crate) fn given(
         return Ok(());
     };
     let gift = SecretGift::new(&authority.statement, payload.handle.expiry())?;
+    if gift.handle != payload.handle.id() {
+        return Ok(());
+    }
+    let recipients: BTreeSet<_> = payload.envelopes.iter().map(|to| to.device).collect();
+    let onward = authority.statement.onward.is_some();
     if gift.creator != sender
         || gift.device != device
         || gift.space != message.space
-        || gift.handle != payload.handle.id()
+        || (onward && original(ctx, &authority.statement)?.is_some())
     {
+        if onward
+            && recipients.contains(&ctx.inner.device)
+            && let Some(root) = original(ctx, &authority.statement)?
+            && gift.expires <= root.gift.expires
+            && stayed(ctx, gift.space, ctx.inner.device, gift.after)?
+        {
+            ctx.tx.put(
+                DELIVERED,
+                &seq_key(message.space, message.seq),
+                &GivenSecret {
+                    message,
+                    gift,
+                    recipients,
+                    onward,
+                },
+            )?;
+        }
         return Ok(());
     }
-    let recipients = payload.envelopes.iter().map(|to| to.device).collect();
     let key = given_key(&gift, message.seq);
     ctx.tx
         .put(GIVEN_IN, &seq_key(message.space, message.seq), &key)?;
@@ -172,6 +221,7 @@ pub(crate) fn given(
         GIVEN,
         &key,
         &GivenSecret {
+            onward,
             message,
             gift,
             recipients,
@@ -279,12 +329,39 @@ fn withdraw(
     crate::secret_word::give(ctx, space).map(drop)
 }
 
-/// Whether `message` is burned, by what this device holds of it, its burn notice or the feed.
-fn burned(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+pub(crate) fn policy_burn(expires: Timestamp) -> rtk_proto::HeaderBurnClass {
+    rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime { at: expires }]),
+        hide_until_floor: false,
+    }
+}
+
+/// Does the message burn end the handle? The §8.4 policy deadline erases the
+/// message through the normal retention gate but ends only its own generation.
+/// Independent burn notices (including an explicit burn) still end the handle.
+fn burned(ctx: &Ctx<'_>, given: &GivenSecret, gift: &SecretGift) -> Result<bool> {
+    let message = given.message;
     let key = seq_key(message.space, message.seq);
-    Ok(ctx.tx.exists("native-burn-pending", &key)?
-        || crate::facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some()
-        || crate::dispatch::retention_gate(ctx, message)? == Err(Outcome::TargetBurned))
+    let pending = ctx
+        .tx
+        .get::<rtk_proto::BurnNotice>("native-burn-pending", &key)?;
+    let notice = crate::facts::burn_notice(ctx.tx, message.space, message.seq)?;
+    let erased = crate::dispatch::retention_gate(ctx, message)? == Err(Outcome::TargetBurned);
+    if !erased && pending.is_none() && notice.is_none() {
+        return Ok(false);
+    }
+    if ctx.now >= gift.expires
+        && given.gift == *gift
+        && pending
+            .iter()
+            .chain(&notice)
+            .all(|burn| burn.trigger_class == rtk_proto::BurnTriggerClass::TimeBased)
+        && let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)?
+        && held.header.statement.burn_class == policy_burn(gift.expires)
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Every gift of `handle` its creator made in `space`, oldest generation first.
@@ -311,12 +388,14 @@ pub(crate) fn end(
         .iter()
         .filter(|other| other.gift.generation >= gift.generation)
     {
-        gone |= burned(ctx, since.message)?;
+        gone |= burned(ctx, since, gift)?;
     }
     let revocation = revocation_key(gift.space, gift.handle, gift.creator);
     let through: Option<Option<Generation>> = ctx.tx.get(REVOKED, &revocation)?;
     if through == Some(None) {
-        return Ok(Some(SecretEnd::Revoked { burned: gone }));
+        return Ok(Some(SecretEnd::Revoked {
+            burned: gone || ctx.now >= gift.expires,
+        }));
     }
     if through
         .flatten()
@@ -358,7 +437,7 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
         return Ok(SecretStanding::Ended(end));
     }
     let record: SpaceRecord = crate::space::load(ctx.tx, gift.space)?;
-    if !crate::rejoin::reads_feeds(ctx, &record)? {
+    if !crate::sequencer::followed(ctx, gift.space)? || !crate::rejoin::reads_feeds(ctx, &record)? {
         return Ok(SecretStanding::Unknown);
     }
     let read: ReadThrough = ctx.tx.get(READ, gift.space.as_bytes())?.unwrap_or_default();
@@ -371,8 +450,7 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
     Ok(match read_at {
         Some(as_of)
             if recent(ctx, as_of)
-                && (gift.creator == ctx.principal()?
-                    || crate::secret_word::vouched(ctx, gift)?) =>
+                && (gift.device == ctx.inner.device || crate::secret_word::vouched(ctx, gift)?) =>
         {
             SecretStanding::Stands { as_of }
         }
@@ -454,6 +532,30 @@ fn current(ctx: &Ctx<'_>, space: SpaceId, creator: PrincipalId) -> Result<Vec<Gi
 }
 
 impl Endpoint {
+    /// The §8.4 trigger for a secret in the main thread. Check the same constraints as
+    /// sending it, so an incompatible policy can be refused before creation.
+    pub async fn secret_burn(
+        &self,
+        space: SpaceId,
+        expires: Timestamp,
+    ) -> Result<rtk_proto::HeaderBurnClass> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let burn = policy_burn(expires);
+            crate::space_management::check_send(&record, &burn)?;
+            let envelope = crate::outbox::send_envelope(ctx, &record, record.main_thread, None)?;
+            rtk_retention::policy::check_send(&envelope, &burn, ctx.now)?;
+            Ok(burn)
+        })
+        .await
+    }
+
+    /// Whether this was the maker's own message rather than a delivery.
+    pub async fn original_secret_message(&self, message: MessageRef) -> Result<bool> {
+        self.run(move |ctx| Ok(gift_in(ctx, message)?.is_some()))
+            .await
+    }
+
     /// Whether this device lately read the log of `space` to where the broker said it ended (§3.9,
     /// §8.5). Until it has, what it does not find there may only not have arrived yet.
     pub async fn has_read_lately(&self, space: SpaceId) -> Result<bool> {
@@ -464,6 +566,16 @@ impl Endpoint {
     /// Whether the secret `gift` names still stands, by everything this device knows.
     pub async fn secret_standing(&self, gift: SecretGift) -> Result<SecretStanding> {
         self.run(move |ctx| standing(ctx, &gift)).await
+    }
+
+    /// Check the relaying device's continuous membership since it signed the transfer.
+    pub async fn secret_relayer_stayed(
+        &self,
+        space: SpaceId,
+        device: DeviceId,
+        after: Seq,
+    ) -> Result<bool> {
+        self.run(move |ctx| stayed(ctx, space, device, after)).await
     }
 
     /// Whether this device has been in `space` without a break since it had read the log up to
@@ -524,7 +636,9 @@ impl Endpoint {
         self.run(move |ctx| {
             Ok(current(ctx, space, creator)?
                 .into_iter()
-                .filter(|given| given.recipients.iter().any(|to| *to != given.gift.device))
+                .filter(|given| {
+                    given.onward || given.recipients.iter().any(|to| *to != given.gift.device)
+                })
                 .map(|given| given.gift)
                 .collect())
         })

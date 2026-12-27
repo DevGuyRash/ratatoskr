@@ -820,7 +820,7 @@ catalogue! {
     ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
     Explain: "explain", 6, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
     SecurityAnswer: "security.answer", 3, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
-    Preflight: "preflight", 15, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
+    Preflight: "preflight", 16, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic scenarios locally with rtk rehearse. The daemon returns target-unavailable.";
     RoleList: "role.list", 4, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 4, RoleRequest => RoleView, Read, false, "Read a role, its version and holders.";
@@ -848,7 +848,7 @@ catalogue! {
     ControllerVeto: "controller.veto", 3, ControllerStatementRequest => Committed, Identity, false, "Veto a pending controller change with the canonical statement.";
     ControllerRevert: "controller.revert", 3, ControllerStatementRequest => Committed, Identity, false, "Revert a suspect controller range under recovery policy.";
     IdentityVeto: "identity.veto", 1, IdentityVetoRequest => Committed, Identity, false, "Veto a pending controller change or recovery event as a device of the principal, or with its recovery signer's veto signed on a native client.";
-    LinkCreate: "link.create", 5, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
+    LinkCreate: "link.create", 6, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
     LinkGet: "link.get", 5, LinkRequest => LinkView, Read, false, "Read public link metadata.";
     LinkList: "link.list", 5, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
     LinkOpen: "link.open", 6, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";
@@ -864,7 +864,7 @@ catalogue! {
     StateWriters: "state.writers", 1, SpaceRequest => std::collections::BTreeMap<String, RegisterWriters>, Read, false, "Read which registers only some members may write, and who.";
     StateHistory: "state.history", 3, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
     StateWatch: "state.watch", 3, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";
-    SecretPut: "secret.put", 9, SecretPutRequest => SecretPutResult, Secret, false, "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.";
+    SecretPut: "secret.put", 10, SecretPutRequest => SecretPutResult, Secret, false, "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.";
     SecretList: "secret.list", 3, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
     SecretGet: "secret.get", 3, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
     SecretUse: "secret.use", 2, SecretUseRequest => SecretUseResult, Secret, false, "Use a handle through an authorized bound or contained adapter.";

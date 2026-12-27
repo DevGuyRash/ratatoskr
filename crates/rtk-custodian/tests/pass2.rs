@@ -1245,7 +1245,32 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
         env.now(),
     );
     granting.facts.grant = Some(facts.clone());
-    let granted = custodian.record_controller_grant(granting).await.unwrap();
+    let mut again = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &params(&[]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    again.facts.grant = Some(facts.clone());
+    let (first, second) = tokio::join!(
+        custodian.record_controller_grant(granting),
+        custodian.record_controller_grant(again)
+    );
+    let granted = first.unwrap();
+    assert_eq!(granted, second.unwrap());
+    assert_eq!(
+        custodian
+            .ledger(p.handle, 0)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.statement.event == rtk_custodian::LedgerEvent::Grant)
+            .count(),
+        1
+    );
     assert!(granted.statement.reveal_equivalent);
     let explanation = custodian.explain(p.handle).await.unwrap();
     assert!(
@@ -3500,6 +3525,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
     let env = Env::new();
     let mut config = env.config();
+    config.conformance.constructions = vec!["remote-use-api".into()];
     config
         .reviewed_adapters
         .extend([reviewed("jwt"), reviewed("webhook-verify")]);
@@ -3582,9 +3608,20 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         )
         .unwrap()
     };
-    let client = from(b"the agent's");
+    let broker =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+    custodian.pin_feed(broker.verifying_key()).unwrap();
+    fixture_feed(&custodian, p.handle, &broker, env.now()).await;
+    let mut client = from(b"the agent's");
+    let (_, unsigned) = client.call(GateCall::Conformance, None).await.unwrap();
+    assert!(unsigned.accepted_digest().is_err());
+    pin_fixture(&mut client, &client_cert, &custodian, b"the custodian's");
     let (_, seen) = client.call(GateCall::Conformance, None).await.unwrap();
     assert!(seen.separate);
+    assert_eq!(
+        seen.accepted_digest(),
+        Ok(seen.statement.statement.digest().unwrap())
+    );
     let statement = &seen.statement.statement;
     assert_eq!(
         statement.earned_once_published,
@@ -3616,6 +3653,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     let same = from(b"the custodian's");
     let (_, seen) = same.call(GateCall::Conformance, published).await.unwrap();
     assert!(!seen.separate);
+    assert!(seen.accepted_digest().is_err());
     for (caller, published) in [
         (&same, published),
         (&client, None),
@@ -3705,6 +3743,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         env.now(),
     );
     import(&custodian, &creator, &p2, &mac, env.now()).await;
+    fixture_feed(&custodian, p2.handle, &broker, env.now()).await;
     let signature = format!(
         "v1,{}",
         data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(&mac, b"event1.1791000000.{}"))
@@ -5995,6 +6034,18 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 "a restored pending child must not regain its original count slice"
             );
             assert_eq!(resource.seen().len(), 1);
+            // The restored pending artifact is quarantined while its issuer-side
+            // authority can still be live, even though it cannot be accepted.
+            assert!(possibly_live(restored.clone()).await);
+            assert_eq!(restored.discard_closed_issuance().await.unwrap(), 0);
+            env.clock.advance(rtk_types::DurationMs::from_secs(3601));
+            assert_eq!(restored.discard_closed_issuance().await.unwrap(), 1);
+            assert!(!possibly_live(restored.clone()).await);
+            drop(restored);
+            let reopened = Custodian::open(env.config()).await.unwrap();
+            assert_eq!(reopened.discard_closed_issuance().await.unwrap(), 0);
+            assert!(reopened.explain(child.handle).await.is_err());
+            assert_eq!(issuer.seen().len(), 1);
         }
     }
 }

@@ -361,6 +361,14 @@ async fn dispatch_scoped(
         if let Some(run) = context.agents.run(caller.token).await {
             // An activated agent acts for the principal that was woken, at the class its run
             // really has (PRD §12.6).
+            // A run borrows the woken principal's endpoint. It does not own
+            // the principal's secrets, even when its state directory is shared.
+            if operation == OperationId::SecretRevoke {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "a run cannot revoke the principal's secret",
+                ));
+            }
             activated = Some(run.endpoint.principal());
             scoped.endpoint = Some(run.endpoint);
             scoped.state_dir = run.state_dir;
@@ -415,7 +423,7 @@ async fn dispatch_scoped(
             };
             if let Some(proposal) = proposal {
                 if let Some(record) = secret::find_proposal(&scoped.state_dir, proposal)? {
-                    if record.creator.principal != scoped.endpoint()?.principal() {
+                    if record.principal != scoped.endpoint()?.principal() {
                         return Err(Error::refused(
                             Outcome::NotVisible,
                             "secret activation principal",

@@ -25,16 +25,14 @@ fn mra2_clause(policy: &UsePolicy) -> Option<&UseClause> {
 }
 
 /// Apply the creator's signed ceiling to the anchored lineage before allocating releases.
-/// Existing slices must be reconciled explicitly after a reduction; only a new, unsliced
-/// lineage can resume immediately. No policy can raise an existing lineage's ceiling.
-pub(crate) fn apply_policy_cap(
-    ledger: &mut LeakageLedger,
-    policy: &UsePolicy,
-    new_lineage: bool,
-) -> Result<()> {
+/// A registration can survive a missing activation. Only reconcile a pause caused
+/// here on a ledger that has never allocated a slice. Existing pauses and allocations stand.
+pub(crate) fn apply_policy_cap(ledger: &mut LeakageLedger, policy: &UsePolicy) -> Result<()> {
     if let Some(cap) = policy.q_l {
+        let unsliced =
+            ledger.status() == rtk_secrets::ledger::LedgerStatus::Active && !ledger.has_slices();
         ledger.lower_cap(cap)?;
-        if new_lineage && ledger.status() == rtk_secrets::ledger::LedgerStatus::Paused {
+        if unsliced && ledger.status() == rtk_secrets::ledger::LedgerStatus::Paused {
             ledger.reconcile_slices(&std::collections::BTreeMap::new())?;
         }
     }
@@ -187,6 +185,7 @@ impl Custodian {
         let now = self.now();
         let bundle = PolicyBundle::decode(&payload.policy)?;
         let policy = bundle.policy.clone();
+        self.check_bridge_policy(&policy, facts.origin)?;
         policy.validate(now)?;
         crate::adapter::slack_sockets::check(&policy.uses)?;
         if payload.handle.id() != policy.handle {
@@ -251,12 +250,14 @@ impl Custodian {
             })?;
         // One delivered before this custodian rotated its key is held under the new one.
         let envelope = self.current_envelope(envelope, &policy).await?;
-        let my_id = self.inner.keys.named_in(&policy);
-        let recipient = policy
-            .recipients
-            .iter()
-            .find(|r| r.custodian == my_id)
-            .ok_or_else(|| Error::denied("this custodian is not a recipient of the policy"))?;
+        let recipient = self.inner.keys.local_recipient(&policy)?;
+        let my_id = recipient.custodian;
+        if recipient
+            .device
+            .is_some_and(|device| device != envelope.device)
+        {
+            return Err(Error::denied("the envelope names another device"));
+        }
         // The receiver's custody floor applies before opening the envelope, not just at
         // its first use. The caller's actual execution class is checked again at use.
         if !restored {
@@ -273,7 +274,17 @@ impl Custodian {
                 },
             )?;
         }
-        let value = self.open_envelope(envelope.clone(), policy.clone()).await?;
+        let keys = self.inner.keys.clone();
+        let sealed = envelope.clone();
+        let bound = policy.clone();
+        let (space, value) = self
+            .compute(move || crate::envelope::open_scoped(&keys, &sealed, &bound))
+            .await??;
+        if space.is_some_and(|s| s != facts.space)
+            || (space.is_none() && self.feed_key()?.is_some() && !restored)
+        {
+            return Err(Outcome::DecryptFailed.into());
+        }
         if crate::entropy::recognize(value.expose())
             .is_some_and(|kinds| !kinds.contains(&policy.evidence.kind))
         {
@@ -448,7 +459,6 @@ impl Custodian {
                         inventory.clone(),
                         now,
                     )?;
-                    let minted_before = txn.registry().ledgers().contains_key(&policy.lineage);
                     let existing = txn.handle(&policy.handle).cloned();
                     // The register says which lineage a value is of, and the policy only proposes
                     // one (CI-3′): a value held here before stays one secret, with one budget.
@@ -523,7 +533,6 @@ impl Custodian {
                         txn.verifier = Some(verifier);
                         lineage = registered?;
                     }
-                    let new_lineage = !minted_before;
                     let slice = leak_slice(lineage, keys.ledger_owner());
                     // The lineage's ledger: joined if this custodian already holds it.
                     let ledgers = txn.registry_mut().ledgers_mut();
@@ -544,7 +553,7 @@ impl Custodian {
                     // first accepted: delivering it again changes nothing.
                     if !held_generation {
                         if lineage == policy.lineage {
-                            apply_policy_cap(ledger, &policy, new_lineage)?;
+                            apply_policy_cap(ledger, &policy)?;
                         } else {
                             join_policy_cap(ledger, &policy, slice)?;
                         }
@@ -579,6 +588,7 @@ impl Custodian {
                                 let mut held = old.clone();
                                 held.state = state;
                                 txn.put_handle(policy.handle, held);
+                                txn.close_ended_debits(self, &durable.state)?;
                                 return Err(e.into());
                             }
                             if lineage == old.lineage {
@@ -593,6 +603,9 @@ impl Custodian {
                                 // R-IND′: the old lineage is frozen; none of its versions is used again.
                                 l.freeze()?;
                             }
+                            old.display_name.clone_from(&display_name);
+                            old.origin = facts.origin;
+                            old.importer = policy.creator;
                             old.state = state;
                             old.bundle = bundle.clone();
                             old.authority = payload.authority.clone();
@@ -600,15 +613,27 @@ impl Custodian {
                             old.version = version;
                             old.lineage = lineage;
                             old.leak_slice = slice;
+                            if old
+                                .sequencer
+                                .zip(facts.sequencer)
+                                .is_some_and(|(a, b)| a != b)
+                            {
+                                return Err(Error::policy(
+                                    "a rotation changed the space sequencer",
+                                ));
+                            }
                             old.sequencer = facts.sequencer.or(old.sequencer);
                             old.recipient_root = facts.recipient_root;
                             old.relay_signers = facts.relay_signers.clone();
                             // The new generation's count is its own: its private replay
                             // starts again under the new policy digest.
                             old.spend = None;
+                            old.feed = None;
                             txn.record(
                                 keys,
                                 UseLedgerEntry {
+                                    readers: Default::default(),
+                                    scope: None,
                                     seq: 0,
                                     use_class: None,
                                     handle: policy.handle,
@@ -648,6 +673,7 @@ impl Custodian {
                             importer: policy.creator,
                             state: UseState::new(&policy, now)?,
                             sequencer: facts.sequencer,
+                            feed: None,
                             spend: None,
                             twin: None,
                             echoes: 0,
@@ -656,6 +682,7 @@ impl Custodian {
                         },
                     };
                     txn.put_handle(policy.handle, record.clone());
+                    txn.close_ended_debits(self, &durable.state)?;
                     match watch {
                         Some(watch) => txn.put_authority_watch(policy.handle, watch),
                         None if txn.authority_watch(&policy.handle).is_some() => {

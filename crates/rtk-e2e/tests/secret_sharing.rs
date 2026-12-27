@@ -233,7 +233,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     role.wait_running().await.unwrap();
     let (b_custodian, b_peer) = separate_custodian(homes[1].path(), true).await;
     let (c_custodian, c_peer, mut c_serving) = served_custodian(homes[2].path(), true).await;
-    let (_, d_peer) = separate_custodian(homes[3].path(), true).await;
+    let (d_custodian, d_peer) = separate_custodian(homes[3].path(), true).await;
     let apart = |remote: RemoteCustodian| CustodianPeer::Remote(Arc::new(remote.assume_vouched()));
     let person_peer = CustodianPeer::Local(role);
     let mut person = Party::start(&world, human, Some(person_peer.clone())).await;
@@ -286,6 +286,10 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
             .unwrap();
     }
     confer(&person, &person, space, &["secret:create", "secret:share"]).await;
+    // Exercise the remote carrier against the real sequencer.
+    b_custodian
+        .pin_feed(b.endpoint().sequencer_key(space).await.unwrap())
+        .unwrap();
     confer(&person, &b, space, &["secret:use", "secret:share"]).await;
     confer(&person, &c, space, &["secret:use"]).await;
     let who = |party: &Party| party.member.principal;
@@ -327,12 +331,73 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     );
     assert_eq!(
         b.relay(handle, who(&d), 1, 1).await,
-        Err(Outcome::CapabilityAbsent),
-        "nothing is handed onward in this version"
+        Err(Outcome::PolicyDenied),
+        "a gift with no relay policy stays put"
     );
 
-    // ---- What another member posts, revokes and burns changes nothing for whoever holds it ----
+    // Read a complete page over both real transports. A concurrent daemon
+    // refresh may consume the challenge first.
+    let remote = b.daemon.context.custodian.as_ref().unwrap();
+    eventually(
+        "the custodian to verify the broker's complete page",
+        || async {
+            use rtk_custodian::protocol::GateAnswer;
+            let GateAnswer::Feed(query) = remote.gate(GateCall::Feed { handle }).await.unwrap()
+            else {
+                return false;
+            };
+            let page = b.client.custodian_feed(query).await.unwrap();
+            matches!(
+                remote
+                    .gate(GateCall::ApplyFeed {
+                        handle,
+                        snapshot: page.snapshot,
+                        admission: page.admission
+                    })
+                    .await
+                    .unwrap(),
+                GateAnswer::Done
+            )
+        },
+    )
+    .await;
+
+    // The creator and both recipients see the grants. The fourth member sees
+    // the later secret message and has therefore caught up through those controls.
+    let grants = async |party: &Party| {
+        let mut seen = Vec::new();
+        for row in party.endpoint().history(space).await.unwrap() {
+            if let Ok(envelope) = party.endpoint().body(row.message).await
+                && let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+                    envelope.payload
+                && name == "rtk.secret.use-ledger/1"
+            {
+                let entry: rtk_proto::Signed<rtk_custodian::UseLedgerEntry> =
+                    rtk_codec::from_slice(&body).unwrap();
+                if entry.statement.handle == handle
+                    && entry.statement.event == rtk_custodian::LedgerEvent::Grant
+                {
+                    let scope = entry.statement.scope.unwrap();
+                    seen.push((scope.generation.0, scope.grantee.unwrap()));
+                }
+            }
+        }
+        seen.sort();
+        seen
+    };
+    let mut expected = vec![(1, who(&b)), (1, who(&c))];
+    expected.sort();
+    for party in [&person, &b, &c] {
+        assert_eq!(grants(party).await, expected);
+    }
     let first = message_of(&c, space, handle).await;
+    eventually("the fourth member to see the following message", || async {
+        d.endpoint().sealed_secret(first).await.is_ok()
+    })
+    .await;
+    assert!(grants(&d).await.is_empty());
+
+    // ---- What another member posts, revokes and burns changes nothing for whoever holds it ----
     let copy = d
         .endpoint()
         .send(Compose::new(
@@ -392,6 +457,80 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         "a later generation may still come"
     );
 
+    let next = message_of(&b, space, handle).await;
+    eventually("the old recipient to see the rotation", || async {
+        c.endpoint().sealed_secret(next).await.is_ok()
+    })
+    .await;
+    assert_eq!(
+        grants(&c).await,
+        expected,
+        "the new grant is for the new audience"
+    );
+    expected.push((2, who(&b)));
+    assert_eq!(grants(&b).await, expected);
+    assert_eq!(grants(&person).await, expected);
+
+    // §7.11, §8.5. Cut either side of the server's burn commit. A refusal
+    // must leave both copies live. A lost answer must converge via the journal.
+    let cut = given(&person, &[(who(&b), 3)], None).await;
+    eventually("the burn test secret", || async {
+        b.remaining(cut).await == Some(3)
+    })
+    .await;
+    let message = message_of(&person, space, cut).await;
+    let gift = person
+        .endpoint()
+        .secret_given(cut)
+        .await
+        .unwrap()
+        .unwrap()
+        .gift;
+    let interrupted = async |point: &'static str| {
+        rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+        let answer = person
+            .daemon
+            .call::<ops::Burn>(&BurnRequest {
+                message,
+                preserve_for_report: Some(false),
+            })
+            .await;
+        rtk_env::failpoints::remove(point);
+        assert!(matches!(answer.reply, Reply::Reported { .. }));
+    };
+    interrupted("broker.before_explicit_burn").await;
+    assert!(person.endpoint().sealed_secret(message).await.is_ok());
+    assert!(!matches!(
+        person.endpoint().secret_standing(gift).await.unwrap(),
+        rtk_sdk::SecretStanding::Ended(_)
+    ));
+    assert_eq!(b.remaining(cut).await, Some(3));
+    interrupted("broker.after_explicit_burn").await;
+    eventually(
+        "the journal to end the gift despite the lost answer",
+        || async {
+            b_custodian.explain(cut).await.unwrap().burned
+                && matches!(
+                    person.endpoint().secret_standing(gift).await.unwrap(),
+                    rtk_sdk::SecretStanding::Ended(rtk_sdk::SecretEnd::Revoked { burned: true })
+                )
+        },
+    )
+    .await;
+    assert_eq!(
+        b_custodian
+            .ledger(cut, 0)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|entry| matches!(
+                entry.statement.event,
+                rtk_custodian::LedgerEvent::Burn | rtk_custodian::LedgerEvent::Rotation
+            ))
+            .count(),
+        1
+    );
+
     // ---- The person's burn and revocation end it everywhere (§7.11 "Revoke and burn") ----
     burn_by_daemon(&person, message_of(&person, space, handle).await).await;
     let ended = async |custodian: &rtk_custodian::Custodian, handle| {
@@ -402,10 +541,47 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         held.burned || held.revoked
     })
     .await;
+    let first_end = person.client.revoke_secret(space, cut, None).await.unwrap();
+    assert_eq!(
+        person.client.revoke_secret(space, cut, None).await.unwrap(),
+        first_end,
+        "a lost publication answer must not append another end"
+    );
     let reply = revoke(&person, revoked).await;
     assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
     eventually("the revocation", || ended(&c_custodian, revoked)).await;
     assert!(!ended(&c_custodian, left).await, "another secret stands");
+
+    // A relay moves three of eight uses and never mints a second generation.
+    confer(&person, &d, space, &["secret:use", "secret:share"]).await;
+    let plan = put(
+        &person,
+        credential(space, VALUE_LEN, &[(who(&b), 8)], &[who(&d)]),
+    )
+    .await
+    .unwrap();
+    let passed = give(&person, &phone, plan, &fresh()).await;
+    eventually("the original eight uses", || async {
+        b.remaining(passed).await == Some(8)
+    })
+    .await;
+    assert_eq!(b.relay(passed, who(&d), 3, 12).await, Ok(3));
+    eventually("the transferred partition", || async {
+        b.remaining(passed).await == Some(5) && d.remaining(passed).await == Some(3)
+    })
+    .await;
+    assert_eq!(
+        d.relay(passed, who(&c), 1, 13).await,
+        Err(Outcome::PolicyDenied)
+    );
+    assert!(matches!(
+        revoke(&person, passed).await,
+        Reply::Completed { .. }
+    ));
+    eventually("the same end at both custodians", || async {
+        ended(&b_custodian, passed).await && ended(&d_custodian, passed).await
+    })
+    .await;
 
     // ---- Revoked with the broker out of reach, while a rotation waits for its activation ----
     let away = given(&person, &[(who(&c), 4)], None).await;
@@ -421,6 +597,10 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     .await
     .unwrap();
     staged(&plan, &fresh()).await;
+    let waiting = put(&person, credential(space, VALUE_LEN, &[(who(&c), 2)], &[]))
+        .await
+        .unwrap();
+    staged(&waiting, &fresh()).await;
     sdk::stopped(&person.client).await;
     let reply = revoke(&person, away).await;
     assert!(
@@ -436,11 +616,36 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     );
     assert!(!ended(&c_custodian, away).await);
     let (member, state) = person.stop().await;
+    // Exercise the real inventory threshold without 4097 network ceremonies. Each
+    // extra directory entry links to the same retained record of a revoked secret.
+    let records = state.path().join("secret-policies");
+    let retained = records.join(format!("{}.rce", revoked.to_bare_string()));
+    let padding: Vec<_> = (1..=4097u128)
+        .map(|index| {
+            let id = rtk_types::SecretHandleId::from_bytes(index.to_le_bytes());
+            let path = records.join(format!("{}.rce", id.to_bare_string()));
+            std::fs::hard_link(&retained, &path).unwrap();
+            path
+        })
+        .collect();
     let person = Party::resume(&world, member, state, Some(person_peer)).await;
     eventually("the revocation once the broker is back", || {
         ended(&c_custodian, away)
     })
     .await;
+    let (ready, confirmed) = confirm(&person, &phone, waiting.proposal.unwrap()).await;
+    assert!(matches!(confirmed, Reply::Completed { .. }));
+    eventually("the waiting proposal reached its recipient", || async {
+        c.remaining(ready).await == Some(2)
+    })
+    .await;
+    for path in padding {
+        std::fs::remove_file(path).unwrap();
+    }
+    assert!(matches!(
+        revoke(&person, ready).await,
+        Reply::Completed { .. }
+    ));
     assert!(
         find_refused(&person, &phone, plan.proposal.unwrap()).await,
         "the rotation that waited does not bring it back"
@@ -593,7 +798,8 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() {
     let rtkd = support::binary("rtkd", "rtkd").await;
-    let world = deployment::Deployment::start().await;
+    let clock = sdk::OffClock::default();
+    let world = deployment::Deployment::start_on(Arc::new(clock.clone())).await;
     let held = || KeyCustody::PrincipalHeld;
     let mut human = world.member(9301, PrincipalKind::Human, held()).await;
     let phone = human.link_device(&world.pki, 9302).await;
@@ -611,13 +817,14 @@ async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() 
     .unwrap();
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
     role.wait_running().await.unwrap();
-    let (custodian, shared) = separate_custodian(homes[1].path(), true).await;
+    let (custodian, shared, mut serving) = served_custodian(homes[1].path(), true).await;
     let shared = CustodianPeer::Remote(Arc::new(shared.assume_vouched()));
-    let mut person = Party::start(&world, human, Some(CustodianPeer::Local(role))).await;
+    let creator = CustodianPeer::Local(role);
+    let mut person = Party::start(&world, human, Some(creator.clone())).await;
     let agent = world.member(9303, PrincipalKind::Agent, held()).await;
     let mut b = Party::start(&world, agent, Some(shared.clone())).await;
     let agent = world.member(9304, PrincipalKind::Agent, held()).await;
-    let mut c = Party::start(&world, agent, Some(shared)).await;
+    let mut c = Party::start(&world, agent, Some(shared.clone())).await;
     for (left, right) in [(&person, &b), (&person, &c), (&b, &c)] {
         sdk::introduce(&left.member, &right.member).await;
     }
@@ -677,8 +884,100 @@ async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() 
     assert!(!other.revoked && !other.burned, "the other agent's stands");
     assert_eq!(c.remaining(for_c).await, Some(5));
 
-    for party in [person, b, c] {
-        party.stop().await;
-    }
+    // §8.4. The broker, creator and recipient clocks cross the policy deadline
+    // while both daemons are off. Neither value has been used.
+    let expires = person
+        .endpoint()
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(3));
+    let short = async || {
+        let mut metadata = credential(space, VALUE_LEN, &[(b_is, 2)], &[]);
+        metadata["policy"]["expiry"] = serde_json::json!(expires);
+        let plan = put(&person, metadata).await.unwrap();
+        give(&person, &phone, plan, Canary::generate(&mut OsRng).value()).await
+    };
+    let expired = short().await;
+    let rotated = short().await;
+    eventually("both first generations held", || async {
+        b.remaining(expired).await == Some(2) && b.remaining(rotated).await == Some(2)
+    })
+    .await;
+    let message = message_of(&person, space, expired).await;
+    let payload = person.endpoint().sealed_secret(message).await.unwrap();
+    let envelope = rtk_codec::to_vec(&payload.envelopes[0]).unwrap();
+    let retained = |party: &Party, directory: &str| {
+        std::fs::read(
+            party
+                .state
+                .path()
+                .join(directory)
+                .join(format!("{}.rce", expired.to_bare_string())),
+        )
+        .unwrap()
+        .windows(envelope.len())
+        .any(|part| part == envelope.as_slice())
+    };
+    assert!(retained(&person, "secret-policies") && retained(&b, "secret-received"));
+    let plan = replace(
+        &person,
+        credential(space, VALUE_LEN, &[(b_is, 4)], &[]),
+        Some(rotated),
+    )
+    .await
+    .unwrap();
+    give(&person, &phone, plan, Canary::generate(&mut OsRng).value()).await;
+    eventually("live replacement", || async {
+        b.remaining(rotated).await == Some(4)
+    })
+    .await;
+    c.stop().await;
+    let (recipient, received) = b.stop().await;
+    let (maker, made) = person.stop().await;
+    assert!(maker.endpoint.now() < expires);
+    clock.set(181_000);
+    let person = Party::resume(&world, maker, made, Some(creator)).await;
+    let b = Party::resume(&world, recipient, received, Some(shared)).await;
+    eventually(
+        "the policy expiry deletes every copy of its generation",
+        || async {
+            !retained(&person, "secret-policies")
+                && !retained(&b, "secret-received")
+                && custodian.explain(expired).await.unwrap().burned
+                && person.endpoint().sealed_secret(message).await.is_err()
+                && b.endpoint().sealed_secret(message).await.is_err()
+        },
+    )
+    .await;
+    let gift = person
+        .endpoint()
+        .secret_given(expired)
+        .await
+        .unwrap()
+        .unwrap()
+        .gift;
+    assert_eq!(
+        person.endpoint().secret_standing(gift).await.unwrap(),
+        rtk_sdk::SecretStanding::Ended(rtk_sdk::SecretEnd::Expired)
+    );
+    person.stop().await;
+    b.stop().await;
     supervisor.shutdown().await.unwrap();
+    let custodian = serving.update(custodian).await;
+    assert!(custodian.explain(expired).await.unwrap().burned);
+    let live = custodian.explain(rotated).await.unwrap();
+    assert_eq!(live.policy.generation, rtk_types::Generation(2));
+    assert!(!live.burned && !live.revoked);
+    let creator = rusqlite::Connection::open_with_flags(
+        homes[0].path().join("custodian/custodian.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let leftovers: i64 = creator
+        .query_row(
+            "SELECT count(*) FROM custodian_records WHERE key LIKE 'pending/%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(leftovers, 0);
 }

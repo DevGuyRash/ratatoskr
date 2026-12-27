@@ -7,8 +7,9 @@
 //! verifies every signature those keys made and opens the envelope; no value reaches this
 //! process. The recipient's own token issuer is made here and pinned with the acceptance.
 //!
-//! Only the creator's own message brings a secret in, while nothing is handed onward
-//! ([`crate::secret_sharing`]). Whether it still stands is [`rtk_sdk::SecretStanding`]'s to say, here and at every use; how its end reaches the
+//! A delivery keeps the creator's message as its root. The relayer's
+//! signed transfer accounts for the child slice. [`rtk_sdk::SecretStanding`]
+//! decides whether it still stands here and at every use. How its end reaches the
 //! custodian is in [`crate::secret_ends`]. The same round keeps this device's word on what it gave
 //! itself ([`rtk_sdk::Endpoint::vouch_for_secrets`]).
 use crate::custody::CustodianPeer;
@@ -16,8 +17,7 @@ use crate::endpoint::EndpointRuntime;
 use crate::ops::{DispatchContext, domain};
 use crate::secret_state::{self, Received};
 use crate::{Error, Result};
-use rtk_custodian::PolicyBundle;
-use rtk_custodian::protocol::{AcceptFacts, DeviceActivation, GateAnswer, GateCall, GrantFacts};
+use rtk_custodian::protocol::{GateAnswer, GateCall};
 use rtk_sdk::SecretGift;
 use rtk_types::{CustodianClass, HasOutcome, MessageRef, Outcome, PrincipalId, SecretHandleId};
 use std::sync::Arc;
@@ -82,12 +82,18 @@ impl DispatchContext {
                 if let Err(error) = refresh(&self, &endpoint).await {
                     tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
                 }
+                if let Err(error) = refresh_held(&self, &endpoint, &custodian).await {
+                    tracing::info!(target:"rtk_service",outcome=%error.outcome(),"custodian feed refresh waits");
+                }
                 crate::secret_ends::next_round(&mut told);
             }
             if let Err(error) =
                 crate::secret_ends::settle(&self, &endpoint, &custodian, &mut told).await
             {
                 tracing::warn!(target: "rtk_service", %error, "ended secrets wait");
+            }
+            if let Err(error) = drain_uses(&endpoint, &custodian).await {
+                tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "use ledger publication waits");
             }
             // After that, so that it vouches for nothing this daemon knows to be over.
             if let Err(error) = endpoint.endpoint().vouch_for_secrets().await {
@@ -99,6 +105,26 @@ impl DispatchContext {
                 () = tokio::time::sleep(ROUND) => {}
             }
         }
+    }
+}
+
+/// A lost reply leaves the same duty as a crash before enqueue. The signed
+/// scope survives revocation. Queueing is idempotent across a lost acknowledgment.
+pub(crate) async fn drain_uses(runtime: &EndpointRuntime, custodian: &CustodianPeer) -> Result<()> {
+    let identity = custodian.describe().await?.identity;
+    rtk_sdk::secret_driver::drain_uses(
+        runtime.endpoint(),
+        custodian,
+        runtime.principal(),
+        identity.statement_key,
+    )
+    .await
+    .map_err(domain)
+}
+
+impl rtk_sdk::secret_driver::Gate for CustodianPeer {
+    async fn ask(&self, call: GateCall) -> rtk_sdk::Result<GateAnswer> {
+        self.gate(call).await.map_err(|e| e.outcome().into())
     }
 }
 
@@ -142,24 +168,8 @@ async fn state_custodian(
     }
 }
 
-/// Whether an acceptance that ended so says nothing of the secret: evidence, a declaration or a
-/// peer that is not there now may be there at the next round, and so may this device's disk.
-fn waits(outcome: &Outcome) -> bool {
-    matches!(
-        outcome,
-        Outcome::PolicyInputStale
-            | Outcome::SeparationRequired
-            | Outcome::TargetUnavailable
-            | Outcome::TimedOut
-            | Outcome::Overloaded
-            | Outcome::Failed
-            | Outcome::JournalUnavailable
-            | Outcome::Fenced
-            | Outcome::OutcomeUnknown { .. }
-    )
-}
+use rtk_sdk::secret_driver::waits;
 
-/// Whether a custodian that stands apart from this user withholds its class now.
 async fn withheld(context: &DispatchContext, custodian: &CustodianPeer) -> bool {
     !matches!(custodian, CustodianPeer::Local(_))
         && context.current_classes().await.custodian == CustodianClass::Sc3
@@ -199,7 +209,14 @@ async fn receive(
                     return Ok(());
                 }
                 tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
-                // An acceptance that was cut off may have left it in custody.
+                // A refused copy must never retire a handle already in use.
+                // Only clean up the exact interrupted handover.
+                if !secret_state::load_received(&context.state_dir, given.gift.handle)?
+                    .is_some_and(|r| !r.accepted && r.message == message)
+                {
+                    sdk.secret_handed_over(message).await.map_err(domain)?;
+                    continue;
+                }
                 let (handle, generation) = (given.gift.handle, given.gift.generation);
                 if let Err(error) =
                     crate::secret_ends::tell(custodian, GateCall::Retire { handle, generation })
@@ -227,101 +244,26 @@ async fn accept(
     given: SecretGift,
     message: MessageRef,
 ) -> Result<SecretHandleId> {
+    super::ops::secret::require_native(endpoint)?;
     let sdk = endpoint.endpoint();
-    let refused = |error: rtk_sdk::SdkError, what| Error::refused(error.outcome(), what);
     endpoint
         .sequencer()
         .await?
-        .refresh_authority()
+        .refresh_secret_authority(given.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
+    let identity = custodian.describe().await?.identity;
+    let source = endpoint.kt_reader().await.ok();
+    let rtk_sdk::secret_driver::Delivery {
+        gift,
+        policy,
+        payload,
+        mut facts,
+        grants,
+        sources,
+    } = rtk_sdk::secret_driver::verify(sdk, identity, given, message, source.as_ref())
         .await
         .map_err(domain)?;
-    // One sealed before this custodian rotated its key is still its own (§4.5).
-    let identity = custodian.describe().await?.identity;
-    let mut own = vec![identity.custodian_key];
-    own.extend(identity.earlier);
-    let mut found = Err(Outcome::NotVisible.into());
-    for key in &own {
-        found = sdk.secret_for_custodian(message, *key).await;
-        if !matches!(&found, Err(error) if error.outcome() == Outcome::NotVisible) {
-            break;
-        }
-    }
-    let payload = found
-        .map_err(|error: rtk_sdk::SdkError| refused(error, "received secret"))?
-        .into_payload();
-    let bundle = PolicyBundle::decode(&payload.policy).map_err(domain)?;
-    let policy = bundle.policy.clone();
-    let source = endpoint.kt_reader().await.ok();
-    let source = source.as_ref();
-    let authority = payload
-        .authority
-        .as_ref()
-        .ok_or_else(|| Error::refused(Outcome::SignatureInvalid, "no creator's statement"))?;
-    let stated = &authority.statement;
-    // The policy's own expiry counts, whatever the handle shows.
-    let gift = SecretGift::new(stated, policy.expires).map_err(domain)?;
-    if gift.handle != policy.handle
-        || gift.creator != policy.creator
-        || gift.generation != policy.generation
-        || bundle.root.is_some()
-        || !bundle.relays.is_empty()
-        || gift
-            != (SecretGift {
-                expires: policy.expires,
-                ..given
-            })
-    {
-        return Err(Error::refused(
-            Outcome::SignatureInvalid,
-            "the creator's statement is of another secret",
-        ));
-    }
-    if !names_only(&policy.recipients, &own, endpoint.principal()) {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "the policy does not name this principal together with this device's custodian",
-        ));
-    }
-    if payload.handle.uses().len() != policy.uses.len()
-        || payload.handle.uses().iter().any(|shown| {
-            !policy
-                .uses
-                .iter()
-                .any(|clause| clause.name == shown.name && clause.class == shown.class)
-        })
-    {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "the handle shows other uses than the creator signed",
-        ));
-    }
-    sdk.check_secret_authority(authority, source)
-        .await
-        .map_err(|error| refused(error, "the secret's creator"))?;
-    let uses = policy
-        .uses
-        .iter()
-        .map(|clause| (clause.name.clone(), clause.class))
-        .collect();
-    sdk.secret_consented(message, uses)
-        .await
-        .map_err(|error| refused(error, "consent to the secret"))?;
-    // Fellow recipients sign the reservations of a sequenced budget.
-    let mut relay_signers = Vec::new();
-    if policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
-        for named in &policy.recipients {
-            let named_key = rtk_crypto::X25519Public::from_bytes(named.custodian.0);
-            if own.contains(&named_key) {
-                continue;
-            }
-            let signer = sdk
-                .custodian_statement_key(named.principal, named_key, source)
-                .await
-                .map_err(|error| refused(error, "a custodian the policy names"))?;
-            relay_signers.push((named_key, signer));
-        }
-    }
-    let (activation, grants) = confirmed(endpoint, &bundle, source).await?;
     let handle = gift.handle;
     let _write = secret_state::lock(handle).await;
     secret_state::require_not_ended(&context.state_dir, handle)?;
@@ -344,18 +286,10 @@ async fn accept(
             (wrapped, Some(issuer.root().map_err(domain)?))
         }
     };
-    let facts = AcceptFacts {
-        creator_root: rtk_policy::CapabilityRoot::from_bytes(stated.root),
-        space: stated.space,
-        sequencer: Some(sdk.sequencer_key(stated.space).await.map_err(domain)?),
-        twin_of: None,
-        origin: stated.origin,
-        relay_signers,
-        activation,
-        recipient_root: root,
-        held_before: false,
-    };
+    facts.recipient_root = root;
     let mut received = Received {
+        sources,
+        disclosure: Default::default(),
         gift,
         message,
         accepted: false,
@@ -390,77 +324,6 @@ async fn accept(
     Ok(handle)
 }
 
-/// Whether the policy gives the secret to the custodian that holds the keys `own`, and as the
-/// custodian of `me` alone (§7.6, §7.11). The custodian finds its row by its key, so a creator that
-/// put somebody else's name beside that key would have it take in what is not this principal's.
-fn names_only(
-    recipients: &[rtk_secrets::policy::Recipient],
-    own: &[rtk_crypto::X25519Public],
-    me: PrincipalId,
-) -> bool {
-    let mut rows = recipients
-        .iter()
-        .filter(|named| own.contains(&rtk_crypto::X25519Public::from_bytes(named.custodian.0)))
-        .peekable();
-    rows.peek().is_some() && rows.all(|named| named.principal == me)
-}
-
-/// The creator's activation and its pass-through grants to this principal, where the message
-/// carries them and the creator's identity bears them out (§25 D4, §20.1). A grant without that
-/// evidence is none: the use it names then asks for one.
-async fn confirmed(
-    endpoint: &EndpointRuntime,
-    bundle: &PolicyBundle,
-    source: Option<&rtk_sdk::KtSource>,
-) -> Result<(Option<DeviceActivation>, Vec<GrantFacts>)> {
-    let Some(confirmation) = &bundle.activation else {
-        return Ok((None, Vec::new()));
-    };
-    let root = bundle.root.as_ref().unwrap_or(&bundle.policy);
-    let (device_key, controllers) = endpoint
-        .endpoint()
-        .check_creator_ceremony(root.creator, confirmation, source)
-        .await
-        .map_err(|error| Error::refused(error.outcome(), "the creator's activation"))?;
-    let activation = DeviceActivation {
-        confirmation: confirmation.clone(),
-        device_key,
-    };
-    if confirmation.statement.rendered
-        != rtk_custodian::ingest::activation_grant_digest(root, &bundle.grants)
-    {
-        return Ok((Some(activation), Vec::new()));
-    }
-    let me = endpoint.principal();
-    let mut granted: Vec<GrantFacts> = Vec::new();
-    for clause in &bundle.policy.uses {
-        let mut signers = std::collections::BTreeSet::new();
-        let mut first = None;
-        for grant in bundle.grants.iter().filter(|grant| {
-            grant.statement.recipient == me && grant.statement.use_name == clause.name
-        }) {
-            let Some(key) = controllers
-                .keys()
-                .iter()
-                .find_map(|material| match material {
-                    rtk_proto::KeyMaterial::Ed25519(key) if grant.verify(key).is_ok() => Some(*key),
-                    _ => None,
-                })
-            else {
-                continue;
-            };
-            signers.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
-            first.get_or_insert((grant, key));
-        }
-        if let Some((grant, key)) = first
-            && signers.len() >= usize::from(controllers.use_threshold())
-        {
-            granted.push(crate::ops::secret::confirmed_grant(grant, key));
-        }
-    }
-    Ok((Some(activation), granted))
-}
-
 /// Whether a secret of `creator`'s reaches this custodian only with its first use: one that runs as
 /// this user takes it in for a use from a confined cell alone (`rtk run`), as for one created on
 /// this device (§17.5).
@@ -472,12 +335,74 @@ pub(crate) fn at_first_use(
     creator == endpoint.principal() && matches!(custodian, CustodianPeer::Local(_))
 }
 
+async fn refresh_held(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    peer: &CustodianPeer,
+) -> Result<()> {
+    for handle in
+        secret_state::created(&context.state_dir).chain(secret_state::received(&context.state_dir))
+    {
+        let handle = match handle {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::warn!(%error,"cannot read a secret awaiting a feed");
+                continue;
+            }
+        };
+        if let Err(error) = carry_feed(endpoint, peer, handle).await
+            && error.outcome() != Outcome::NotFound
+        {
+            tracing::info!(target:"rtk_service",outcome=%error.outcome(),"a custodian journal page waits");
+        }
+    }
+    Ok(())
+}
+
+/// Neither an endpoint's own cursors nor its observation of an empty feed
+/// count for the custodian. It supplies every continuation, including after
+/// a lost response or a restart. A racing reader may have won that page.
+pub(crate) async fn carry_feed(
+    endpoint: &EndpointRuntime,
+    peer: &impl crate::bound_use::UseGate,
+    handle: SecretHandleId,
+) -> Result<()> {
+    rtk_sdk::secret_driver::carry_feed(
+        &crate::secret_register::Transport(peer),
+        handle,
+        |query| async move {
+            let broker = endpoint
+                .sequencer()
+                .await
+                .map_err(|e| rtk_sdk::SdkError::from(e.outcome()))?;
+            broker.custodian_feed(query).await
+        },
+    )
+    .await
+    .map_err(feed_error)
+}
+
+pub(crate) fn feed_error(error: rtk_sdk::SdkError) -> Error {
+    if error.explanation().is_some() {
+        return domain(error);
+    }
+    match error.outcome() {
+        Outcome::PolicyInputStale => Error::refused(
+            Outcome::PolicyInputStale,
+            "the secret's revocation list could not be confirmed. Check the space server, the link to its partner and both clocks, then retry",
+        ),
+        Outcome::NotAdmitted => Error::refused(
+            Outcome::NotAdmitted,
+            "check space membership and the signed partner lists installed on this device and its custodian",
+        ),
+        _ => domain(error),
+    }
+}
+
 /// Read the revocation feed, where a received secret still counts on it, or this device's word on one
 /// it gave.
 async fn refresh(context: &DispatchContext, endpoint: &EndpointRuntime) -> Result<()> {
-    if secret_state::all_received(&context.state_dir)?
-        .iter()
-        .all(|received| received.payload.is_none())
+    if !secret_state::has_received_payload(&context.state_dir)?
         && !endpoint.endpoint().vouching_waits().await.map_err(domain)?
     {
         return Ok(());
@@ -488,47 +413,4 @@ async fn refresh(context: &DispatchContext, endpoint: &EndpointRuntime) -> Resul
         .refresh_authority()
         .await
         .map_err(domain)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rtk_secrets::{CustodianId, policy::Recipient};
-
-    /// SEC-7.11-RECIPIENT-PAIR: a key counts only beside the principal it belongs to, in one row.
-    #[test]
-    fn a_policy_names_this_custodian_only_together_with_its_principal() {
-        let [me, other] = [1, 2].map(|id| PrincipalId::from_bytes([id; 16]));
-        let [current, earlier, foreign] =
-            [3, 4, 5].map(|key| rtk_crypto::X25519Public::from_bytes([key; 32]));
-        let row = |principal, key: rtk_crypto::X25519Public| Recipient {
-            principal,
-            agent: false,
-            custodian: CustodianId::from(key),
-        };
-        let own = [current, earlier];
-        for (rows, takes, what) in [
-            (vec![row(me, current)], true, "its own row"),
-            (
-                vec![row(other, foreign), row(me, earlier)],
-                true,
-                "a key from before a rotation, beside somebody else's row",
-            ),
-            (vec![row(other, current)], false, "its key, another's name"),
-            (
-                vec![row(me, foreign), row(other, current)],
-                false,
-                "its name and its key in two rows",
-            ),
-            (
-                vec![row(me, earlier), row(other, current)],
-                false,
-                "a second row that gives its key away",
-            ),
-            (vec![row(me, foreign)], false, "its name, another key"),
-            (Vec::new(), false, "nobody"),
-        ] {
-            assert_eq!(names_only(&rows, &own, me), takes, "{what}");
-        }
-    }
 }

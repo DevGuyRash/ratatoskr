@@ -409,6 +409,28 @@ impl CustodianKeys {
         CustodianId::from(self.custodian_key())
     }
 
+    /// The single principal whose envelope belongs here (§7.11). A rotated key
+    /// still names this custodian and cannot give it a second recipient.
+    pub(crate) fn local_recipient<'a>(
+        &self,
+        policy: &'a rtk_secrets::policy::UsePolicy,
+    ) -> Result<&'a rtk_secrets::policy::Recipient> {
+        let keys = self.recipient();
+        let mut rows = policy.recipients.iter().filter(|row| {
+            let key = X25519Public::from_bytes(row.custodian.0);
+            key == keys.public || keys.earlier.contains(&key)
+        });
+        let local = rows
+            .next()
+            .ok_or_else(|| Error::denied("this custodian is not a recipient of the policy"))?;
+        if rows.next().is_some() {
+            return Err(Error::policy(
+                "one secret per principal on a shared custodian",
+            ));
+        }
+        Ok(local)
+    }
+
     /// The name `policy` has for this custodian: its recipient key, or the one it had when the
     /// policy was signed (§4.5). A custodian the policy does not name is its present key.
     pub(crate) fn named_in(&self, policy: &rtk_secrets::policy::UsePolicy) -> CustodianId {
@@ -452,10 +474,7 @@ impl CustodianKeys {
 
     /// The bootstrap V's principal identity, derived from its key.
     pub fn verifier_principal(&self) -> PrincipalId {
-        let digest = rtk_crypto::sha256(&self.verifier.verifying_key().to_bytes());
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&digest[..16]);
-        PrincipalId::from_bytes(id)
+        crate::verifier::principal(&self.verifier.verifying_key())
     }
 
     pub(crate) fn device(&self) -> &SigningKey {

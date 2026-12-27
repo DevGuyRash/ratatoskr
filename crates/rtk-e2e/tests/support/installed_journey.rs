@@ -628,6 +628,10 @@ pub async fn journey(report: &mut Report, across: bool) {
     assert!(!notice.to_string().contains("swordfish"), "{notice}");
     report.step("`rtkd run`, installed, notices its principal at the platform with a credential the operator created and only the installed custodian holds");
 
+    // Use a fresh disposable value. Neither platform credential permits reveal.
+    reveal_on_phone(&endpoint, &platform.fake.url());
+    report.step("the installed custodian seals a reveal only after the person's decision, and the separately enrolled device opens it");
+
     // ---- `rtkd bridge slack` mirrors the space ----
     let token = platform.bot_token("bridge-slack", &["send", "upload", "download"]);
     let credentials = format!("[credentials]\nslack = \"{token}\"\n");
@@ -891,4 +895,80 @@ pub async fn journey(report: &mut Report, across: bool) {
         }
     }
     report.step("neither credential's value is on a disk outside the custodian's sealed store");
+}
+
+/// §7.11, §17.5, §20.1. Keep one device session alive from the fresh public key to
+/// display. The operator relays the proposal and the sealed reply over the CLI.
+fn reveal_on_phone(endpoint: &Someone, origin: &str) {
+    use std::io::BufRead;
+    let mut bytes = [0; 32];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+    let value = hex(&bytes);
+    let up = result(endpoint.ask(&["up"]));
+    let handle = create_with("endpoint", &up, &value, |policy| {
+        policy["reveal"] = "controller".into();
+        policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
+        policy["contained_uses"] = json!([{
+            "form": {"kind": "http-header", "name": "authorization"},
+            "destination": {"kind": "origin", "origin": origin, "method": "GET", "path_prefix": "/resource"},
+            "rate": {"uses": 1, "per": 60_000},
+        }]);
+    });
+    let mut child = endpoint
+        .device
+        .command(
+            &program("rtkd"),
+            &[
+                "device",
+                "reveal",
+                "--state-dir",
+                endpoint.device.state.to_str().unwrap(),
+            ],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut read = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    let phone = read();
+    let request =
+        json!({"handle": handle, "recipient": up["principal"], "reveal_key": phone["reveal_key"]});
+    let ask = || {
+        let reply = endpoint.args(&["secret", "reveal"], &request);
+        assert!(!reply.to_string().contains(&value));
+        reply
+    };
+    let proposed = eventually("the authority has named the deciding device", || {
+        let reply = ask();
+        (reply["reply"]["status"] == "completed")
+            .then_some(reply.clone())
+            .ok_or_else(|| reply.to_string())
+    });
+    let proposal = result(proposed);
+    assert!(proposal["sealed"].is_null());
+    writeln!(input, "{proposal}").unwrap();
+    let shown = read();
+    let text = shown["rendered"].as_str().unwrap();
+    assert!(text.contains(&handle.to_string()));
+    assert!(text.contains(phone["reveal_key"].as_str().unwrap()));
+    assert!(text.contains("rotate the credential at its source"));
+    assert!(!text.contains(&value));
+    writeln!(input, "CONFIRM {}", shown["code"].as_str().unwrap()).unwrap();
+    let confirmation = read();
+    assert!(!confirmation["secret_grants"].as_array().unwrap().is_empty());
+    let waiting = result(ask());
+    assert_eq!(waiting["proposal"], proposal["proposal"]);
+    assert!(waiting["sealed"].is_null());
+    let reply = endpoint.args(&["confirm"], &confirmation);
+    assert!(!reply.to_string().contains(&value));
+    assert!(result(reply)["seq"].as_u64().unwrap() > 0);
+    let sealed = result(ask());
+    assert_eq!(sealed["proposal"], proposal["proposal"]);
+    assert!(sealed["sealed"].is_string());
+    writeln!(input, "{sealed}").unwrap();
+    assert!(read()["value"].as_str() == Some(value.as_str()));
+    assert!(child.wait().unwrap().success());
+    assert!(!holds(&Service::Endpoint.state(), value.as_bytes()));
 }

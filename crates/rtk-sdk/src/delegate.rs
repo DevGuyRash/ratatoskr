@@ -34,6 +34,7 @@ pub struct DelegateContext {
     bearer: bool,
     request: RequestId,
     pub(crate) typed_request: Option<RequestId>,
+    pub(crate) gateway_use: bool,
 }
 impl DelegateContext {
     pub fn new(
@@ -50,6 +51,7 @@ impl DelegateContext {
             bearer,
             request,
             typed_request: None,
+            gateway_use: false,
         }
     }
     pub fn principal(&self) -> PrincipalId {
@@ -658,6 +660,14 @@ pub(crate) fn record(
             "delegate-request",
             &rtk_codec::to_vec(&(compose.space, request))?,
             &delegate.principal,
+        )?;
+    }
+    // Only the exact request our gate admitted gets own-operation consent.
+    if delegate.gateway_use && attribution.operation == "secret.use" {
+        ctx.tx.put(
+            "gateway-use",
+            &id.0,
+            &(delegate.principal, attribution.capability_digest),
         )?;
     }
     let signed = Signed::sign(attribution.clone(), ctx.inner.keys().signing())?;

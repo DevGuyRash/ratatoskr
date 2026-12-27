@@ -375,6 +375,12 @@ pub enum ExplainTarget {
     Bridge(#[schemars(with = "Via<RegistrationId>")] RegistrationId),
     Notify(#[schemars(with = "Via<RegistrationId>")] RegistrationId),
     Secret(#[schemars(with = "Via<SecretHandleId>")] SecretHandleId),
+    /// Continue the local secret history at this inclusive ledger sequence.
+    SecretLedger {
+        #[schemars(with = "Via<SecretHandleId>")]
+        handle: SecretHandleId,
+        after: u64,
+    },
     #[schemars(
         description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
     )]

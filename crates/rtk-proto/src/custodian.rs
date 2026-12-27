@@ -18,6 +18,29 @@ use crate::body::SecretPayload;
 use crate::effect::ExtKey;
 use crate::sign::{Statement, classes, tagged_digest};
 
+/// The recipient device consents to this generation and these uses in this
+/// space (§7.11, §12.9). Only an affirmative answer makes this statement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretAcceptance {
+    pub sender: PrincipalId,
+    /// The key offered, even if this device certified its successor before answering.
+    pub custodian_key: Option<X25519Public>,
+    pub creator: PrincipalId,
+    pub recipient: PrincipalId,
+    pub device: DeviceId,
+    pub space: SpaceId,
+    pub handle: SecretHandleId,
+    pub generation: Generation,
+    pub uses: Vec<(String, rtk_types::UseClass)>,
+    pub at: rtk_types::Timestamp,
+}
+
+impl Statement for SecretAcceptance {
+    fn statement_class(&self) -> StatementClass {
+        classes::SECRET_ACCEPTANCE
+    }
+}
+
 /// The effect class a secret use serves, with the journal evidence an external one needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -160,6 +183,10 @@ pub enum IngestOrigin {
 /// receives the secret from someone other than its creator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretAuthority {
+    /// Absent unless the creator permits onward delivery. Only the listed
+    /// devices may receive an unchanged S1 copy. S2 needs a transfer certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onward: Option<Vec<DeviceId>>,
     /// The creator.
     pub creator: PrincipalId,
     /// Its device that made the secret and sends every generation of it.

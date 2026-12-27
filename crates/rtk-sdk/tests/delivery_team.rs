@@ -1551,6 +1551,146 @@ async fn provider_slots_cover_the_subtree_until_proven_finished() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generation_stop_on_sqlite() {
+    let pki = common::system_pki();
+    generation_stop(&pki, &pki.sqlite_broker()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generation_stop_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    generation_stop(&pki, &broker).await;
+}
+
+async fn generation_stop<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    use rtk_delivery::{GenerationStop, SafetyView};
+    let alice = Member::enroll(pki, 7891, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 7892, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let endpoint = &alice.endpoint;
+    let a = BrokerClient::start(endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = common::direct_space(pki, &alice, &a, &bob).await;
+    let ledger = BudgetId([7; 16]);
+    endpoint
+        .monetary_budget(Budget::Create {
+            ledger,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 30,
+            concurrency: 1,
+        })
+        .await
+        .unwrap();
+    endpoint
+        .monetary_budget(Budget::Prices {
+            ledger,
+            prices: rtk_delivery::PriceTable {
+                version: Generation(1),
+                input_price: 1,
+                output_price: 2,
+            },
+        })
+        .await
+        .unwrap();
+    for started in [false, true] {
+        let (seq, request) = ask(pki, space, &alice, &alice, &a, bob.principal).await;
+        through(&alice, space, seq).await;
+        endpoint
+            .monetary_budget(Budget::Reserve {
+                ledger,
+                space,
+                request,
+                input: rtk_delivery::CostInput {
+                    max_input: Some(4),
+                    max_output: Some(3),
+                    provider_output_cap: true,
+                    tool_cost: Some(0),
+                },
+            })
+            .await
+            .unwrap();
+        if started {
+            endpoint
+                .begin_provider_usage(ledger, request)
+                .await
+                .unwrap();
+        }
+        let id = endpoint
+            .safety_control(
+                space,
+                SafetyCommand::Cancel {
+                    request,
+                    cleanup: vec![],
+                    reason: "stop generation".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        through(&alice, space, seq).await;
+        through(&bob, space, seq).await;
+        let report = async |member: &Member| {
+            let Some(SafetyView::Cancellation(cancel)) =
+                member.endpoint.cancellation(space, request).await.unwrap()
+            else {
+                panic!("expected cancellation");
+            };
+            cancel.local_generation
+        };
+        assert_eq!(report(&bob).await, None);
+        assert_eq!(
+            report(&alice).await,
+            Some(if started {
+                GenerationStop::Unknown
+            } else {
+                GenerationStop::Stopped
+            })
+        );
+        if started {
+            let waiting = endpoint.monetary_budget_view(ledger).await.unwrap();
+            assert_eq!((waiting.reserved, waiting.headroom), (10, 20));
+        } else {
+            assert_eq!(
+                endpoint
+                    .begin_provider_usage(ledger, request)
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::PolicyDenied
+            );
+        }
+        let view = endpoint
+            .monetary_budget(Budget::Cancel { ledger, request })
+            .await
+            .unwrap();
+        if started {
+            assert_eq!((view.settled, view.disputed, view.headroom), (10, 10, 20));
+            let usage = endpoint
+                .settle_provider_usage(ledger, request, 3, 1)
+                .await
+                .unwrap();
+            assert_eq!((usage.settled, usage.disputed, usage.headroom), (5, 0, 25));
+            // Final token counts establish cost, not when the provider stopped.
+            assert_eq!(report(&alice).await, Some(GenerationStop::Unknown));
+        } else {
+            assert_eq!((view.settled, view.disputed, view.headroom), (0, 0, 30));
+        }
+    }
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_work() {
     let mut team = Team::new(7760).await;
     let ledger = BudgetId([77; 16]);

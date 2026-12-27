@@ -45,22 +45,14 @@ pub(crate) struct Record {
     pub policy: UsePolicy,
     pub issuer: HpkeEnvelope,
     pub proposal: Proposal,
+    /// §7.11 Generate. Only the active record can bind a public key to its policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<Vec<u8>>,
     pub payload: Option<SecretPayload>,
     pub activation: Option<Signed<CeremonyConfirmation>>,
     pub grants: Vec<GrantFacts>,
     #[serde(default)]
-    pub reveal: Option<Proposal>,
-    /// The value sealed to the confirming device's key once `reveal` was confirmed.
-    #[serde(default)]
-    pub revealed: Option<SecretEnvelope>,
-    /// The reveal's use-ledger record while its publication to the space is outstanding. Saved
-    /// with `revealed`, so a crash between the two leaves an obligation to resume, not a reveal
-    /// missing from the space's use ledger (§7.11 step 8).
-    #[serde(default)]
-    pub pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
-    /// Where the reveal's use-ledger record was sequenced in the space.
-    #[serde(default)]
-    pub revealed_at: Option<rtk_types::Seq>,
+    pub disclosure: Disclosure,
     /// Statement keys of the other recipients' custodians, which sign a sequenced budget's
     /// reservations beside this one's.
     #[serde(default)]
@@ -88,6 +80,9 @@ pub(crate) struct Record {
     /// to have created none (§10.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchanging: Option<Exchanging>,
+    /// Installed exchanges whose sealed recovery copies still need acknowledgement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retire_exchanges: Vec<rtk_types::RequestId>,
 }
 
 /// An activated exchange: its journaled request, and what the person confirmed, which finishes the
@@ -104,8 +99,10 @@ pub(crate) struct Activation {
     pub confirmation: Signed<CeremonyConfirmation>,
     /// The controllers' grants it was confirmed with.
     pub signed: Vec<Signed<rtk_secrets::policy::ControllerGrant>>,
-    /// Those to this principal, with their evidence.
-    pub own: Vec<GrantFacts>,
+    /// One verified controller statement per recipient and clause. Older
+    /// pending exchanges kept only the grants to this principal here.
+    #[serde(rename = "own")]
+    pub verified: Vec<GrantFacts>,
 }
 
 impl Record {
@@ -120,14 +117,36 @@ impl Record {
     }
 }
 
+/// Durable state of one reveal ceremony, for a creator or a recipient (§7.11).
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Disclosure {
+    #[serde(default)]
+    pub reveal: Option<Proposal>,
+    /// The value sealed to the confirming device's key once `reveal` was confirmed.
+    #[serde(default)]
+    pub revealed: Option<SecretEnvelope>,
+    /// The reveal's use-ledger record while its publication to the space is outstanding. Saved
+    /// with `revealed`, so a crash between the two leaves an obligation to resume, not a reveal
+    /// missing from the space's use ledger (§7.11 step 8).
+    #[serde(default)]
+    pub pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
+    /// Where the reveal's use-ledger record was sequenced in the space.
+    #[serde(default)]
+    pub revealed_at: Option<rtk_types::Seq>,
+}
+
 /// A custodian and the key it signs its statements with, from KT.
 pub(crate) type Signer = (rtk_crypto::X25519Public, rtk_crypto::VerifyingKey);
 
 /// A secret another principal, or another device of this one, sealed to this device's custodian.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Received {
+    #[serde(default)]
+    pub sources: Vec<(rtk_types::PrincipalId, Option<rtk_types::DeviceId>)>,
     /// The gift, by its creator's statement and the policy: what its standing is asked with.
     pub gift: rtk_sdk::SecretGift,
+    #[serde(default)]
+    pub disclosure: Disclosure,
     pub message: rtk_types::MessageRef,
     /// The custodian has it. Before that only the issuer is kept, which the custodian may have
     /// pinned already.
@@ -175,13 +194,8 @@ pub(crate) fn remove_received(state: &Path, handle: SecretHandleId) -> Result<()
         _ => Ok(()),
     }
 }
-/// Every secret created here.
-pub(crate) fn all_created(state: &Path) -> Result<Vec<Record>> {
-    let mut all = Vec::new();
-    for handle in handles(state, RECORDS)? {
-        all.extend(load_from(state, RECORDS, handle)?);
-    }
-    Ok(all)
+pub(crate) fn created(state: &Path) -> impl Iterator<Item = Result<SecretHandleId>> {
+    handles(state, RECORDS)
 }
 /// This principal ended a secret it created: by revoking it, by burning its message, or by leaving
 /// its space. Written first, under the handle's lock, and kept apart from the secret's record: a
@@ -206,12 +220,12 @@ pub(crate) fn load_end(state: &Path, handle: SecretHandleId) -> Result<Option<En
 pub(crate) fn save_end(state: &Path, handle: SecretHandleId, end: &End) -> Result<()> {
     save_in(state, ENDS, handle, end)
 }
-pub(crate) fn all_ends(state: &Path) -> Result<Vec<(SecretHandleId, End)>> {
-    let mut all = Vec::new();
-    for handle in handles(state, ENDS)? {
-        all.extend(load_end(state, handle)?.map(|end| (handle, end)));
-    }
-    Ok(all)
+pub(crate) fn all_ends(state: &Path) -> impl Iterator<Item = Result<(SecretHandleId, End)>> {
+    handles(state, ENDS).filter_map(|entry| {
+        entry
+            .and_then(|handle| Ok(load_end(state, handle)?.map(|end| (handle, end))))
+            .transpose()
+    })
 }
 /// Refuse a secret that this principal ended, whatever else this device still holds of it.
 pub(crate) fn require_not_ended(state: &Path, handle: SecretHandleId) -> Result<()> {
@@ -220,13 +234,16 @@ pub(crate) fn require_not_ended(state: &Path, handle: SecretHandleId) -> Result<
         None => Ok(()),
     }
 }
-/// Every secret received here, in custody or on its way there.
-pub(crate) fn all_received(state: &Path) -> Result<Vec<Received>> {
-    let mut all = Vec::new();
-    for handle in handles(state, RECEIVED)? {
-        all.extend(load_received(state, handle)?);
+pub(crate) fn received(state: &Path) -> impl Iterator<Item = Result<SecretHandleId>> {
+    handles(state, RECEIVED)
+}
+pub(crate) fn has_received_payload(state: &Path) -> Result<bool> {
+    for handle in received(state) {
+        if load_received(state, handle?)?.is_some_and(|received| received.payload.is_some()) {
+            return Ok(true);
+        }
     }
-    Ok(all)
+    Ok(false)
 }
 fn load_from<T: Serialize + for<'de> Deserialize<'de>>(
     state: &Path,
@@ -263,7 +280,7 @@ pub(crate) fn save_rotation(state: &Path, record: &Record) -> Result<()> {
 pub(crate) async fn remove_unactivated(state: &Path, handle: SecretHandleId) -> Result<()> {
     let _write = lock(handle).await;
     match load(state, handle) {
-        Ok(record) if record.activation.is_none() => {}
+        Ok(record) if record.activation.is_none() && record.exchanging.is_none() => {}
         Ok(_) => return Ok(()),
         Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -275,8 +292,17 @@ pub(crate) async fn remove_unactivated(state: &Path, handle: SecretHandleId) -> 
         Err(error) => Err(error.into()),
     }
 }
-/// Drop a rotation once its generation is the active record.
+/// An end forbids activation but cannot discard the only route back to the
+/// issuer. Every cleanup of an ended handle observes the same rule.
 pub(crate) fn remove_rotation(state: &Path, handle: SecretHandleId) -> Result<()> {
+    if load_rotation(state, handle)?.is_some_and(|rotation| rotation.exchanging.is_some()) {
+        return Ok(());
+    }
+    finish_rotation(state, handle)
+}
+
+/// The activated generation is durable, or the exchange has been settled.
+pub(crate) fn finish_rotation(state: &Path, handle: SecretHandleId) -> Result<()> {
     let directory = state.join(ROTATIONS);
     match std::fs::remove_file(directory.join(format!("{}.rce", handle.to_bare_string()))) {
         Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
@@ -286,44 +312,55 @@ pub(crate) fn remove_rotation(state: &Path, handle: SecretHandleId) -> Result<()
 }
 /// The secrets with a record in `directory`. Only `<bare handle>.rce` files are records; another file
 /// beside them is not one.
-fn handles(state: &Path, directory: &str) -> Result<Vec<SecretHandleId>> {
-    let entries = match std::fs::read_dir(state.join(directory)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+fn handles(state: &Path, directory: &str) -> impl Iterator<Item = Result<SecretHandleId>> {
+    let (entries, failure) = match std::fs::read_dir(state.join(directory)) {
+        Ok(entries) => (Some(entries), None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(error) => (None, Some(error)),
     };
-    let mut handles = Vec::new();
-    for (index, entry) in entries.enumerate() {
-        if index >= 4096 {
-            return Err(Error::refused(
-                Outcome::Overloaded,
-                "secret proposal inventory",
-            ));
-        }
-        let path = entry?.path();
-        if path.extension().is_some_and(|extension| extension == "rce") {
-            handles.extend(
-                path.file_stem()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| SecretHandleId::from_bare_str(name).ok()),
-            );
-        }
-    }
-    Ok(handles)
+    // Keep only the directory cursor, including while an async consumer settles a handle.
+    failure
+        .into_iter()
+        .map(Err)
+        .chain(entries.into_iter().flatten())
+        .filter_map(|entry| {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => return Some(Err(error.into())),
+            };
+            let name = path.file_name()?.to_str()?.strip_suffix(".rce")?;
+            SecretHandleId::from_bare_str(name).ok().map(Ok)
+        })
 }
+
+fn proposals(state: &Path) -> impl Iterator<Item = Result<Record>> {
+    [RECORDS, ROTATIONS].into_iter().flat_map(move |directory| {
+        handles(state, directory).filter_map(move |entry| {
+            entry
+                .and_then(|handle| load_from(state, directory, handle))
+                .transpose()
+        })
+    })
+}
+
 /// The secrets with an exchange nobody has finished, and its request.
-pub(crate) fn all_exchanging(state: &Path) -> Result<Vec<(SecretHandleId, rtk_types::RequestId)>> {
-    let mut all = Vec::new();
-    for directory in [RECORDS, ROTATIONS] {
-        for handle in handles(state, directory)? {
-            all.extend(
-                load_from::<Record>(state, directory, handle)?
-                    .and_then(|record| record.exchanging)
-                    .map(|exchanging| (handle, exchanging.request)),
-            );
-        }
-    }
-    Ok(all)
+pub(crate) fn all_exchanging(
+    state: &Path,
+) -> impl Iterator<Item = Result<(SecretHandleId, rtk_types::RequestId)>> {
+    proposals(state).flat_map(|entry| {
+        let record = match entry {
+            Ok(record) => record,
+            Err(error) => return vec![Err(error)],
+        };
+        let handle = record.policy.handle;
+        record
+            .exchanging
+            .into_iter()
+            .map(|exchange| exchange.request)
+            .chain(record.retire_exchanges)
+            .map(|request| Ok((handle, request)))
+            .collect()
+    })
 }
 /// The record of `handle` whose exchange is `request`, active or a rotation.
 pub(crate) fn load_exchanging(
@@ -333,10 +370,11 @@ pub(crate) fn load_exchanging(
 ) -> Result<Option<Record>> {
     for directory in [RECORDS, ROTATIONS] {
         if let Some(record) = load_from::<Record>(state, directory, handle)?
-            && record
-                .exchanging
-                .as_ref()
-                .is_some_and(|exchanging| exchanging.request == request)
+            && (record.retire_exchanges.contains(&request)
+                || record
+                    .exchanging
+                    .as_ref()
+                    .is_some_and(|exchanging| exchanging.request == request))
         {
             return Ok(Some(record));
         }
@@ -354,13 +392,10 @@ pub(crate) fn save_waiting(state: &Path, record: &Record) -> Result<()> {
 }
 /// The first active record, then rotation, that `matches`.
 pub(crate) fn find(state: &Path, matches: impl Fn(&Record) -> bool) -> Result<Option<Record>> {
-    for directory in [RECORDS, ROTATIONS] {
-        for handle in handles(state, directory)? {
-            if let Some(record) = load_from(state, directory, handle)?
-                && matches(&record)
-            {
-                return Ok(Some(record));
-            }
+    for entry in proposals(state) {
+        let record = entry?;
+        if matches(&record) {
+            return Ok(Some(record));
         }
     }
     Ok(None)
@@ -532,23 +567,12 @@ fn token_expiry(policy: &UsePolicy, now: Timestamp) -> Timestamp {
         .expires
         .min(now.saturating_add(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME))
 }
-/// The fresh token one use, or one reveal, of an unexpired policy presents.
-pub(crate) fn credential(
-    keys: &FileKeyStore,
-    record: &Record,
-    holder: [u8; 32],
-    now: Timestamp,
-) -> Result<Vec<u8>> {
-    token(&record.policy, &issuer(keys, record)?, holder, now)
-}
-
 /// Refuse a use whose form is not `bound` where `who` is a bridge: a bridge uses its credentials
 /// "through the custodian's bound adapters" (§17.5, "Processes on an endpoint host"), and no
 /// confirmation of another use changes that. The form decides and not the class, since a bound use
 /// through an adapter no one reviewed is MRA-4 as well.
 ///
-/// This daemon alone enforces it. Its custodian does not know whom it serves, and would serve such
-/// a use to a bridge that was taken over, so `secret.put` refuses the policy as well.
+/// The local or installed custodian also checks the form before admission.
 pub(crate) fn require_bound(who: &crate::endpoint::EnrollAs, bound: bool) -> Result<()> {
     if bound || !matches!(who, crate::endpoint::EnrollAs::Bridge(_)) {
         return Ok(());
@@ -566,6 +590,7 @@ pub(crate) fn require_bound(who: &crate::endpoint::EnrollAs, bound: bool) -> Res
 pub(crate) struct Usable {
     pub space: rtk_types::SpaceId,
     pub gift: rtk_sdk::SecretGift,
+    pub disclosure: Disclosure,
     pub policy: UsePolicy,
     /// The `secret` message sealed to this device's custodian; none before its activation.
     pub payload: Option<SecretPayload>,
@@ -594,7 +619,12 @@ impl Usable {
             return Ok(Self {
                 space: received.gift.space,
                 gift: received.gift,
-                sources: vec![(received.gift.creator, Some(received.gift.device))],
+                disclosure: received.disclosure,
+                sources: if received.sources.is_empty() {
+                    vec![(received.gift.creator, Some(received.gift.device))]
+                } else {
+                    received.sources
+                },
                 policy: received.policy,
                 payload: Some(payload),
                 grants: received.grants,
@@ -631,6 +661,7 @@ impl Usable {
                 recipient_root: None,
                 held_before: record.held,
             },
+            disclosure: record.disclosure,
             policy: record.policy,
             payload: record.payload,
             grants: record.grants,
@@ -638,6 +669,23 @@ impl Usable {
             sources: Vec::new(),
             issuer: record.issuer,
         })
+    }
+
+    /// Called under the handle lock. Keep the sealed result and publication
+    /// obligation together in the record that granted this principal its use.
+    pub(crate) fn save_disclosure(&self, state: &Path) -> Result<()> {
+        let handle = self.policy.handle;
+        if self.facts.recipient_root.is_some() {
+            let mut received = load_received(state, handle)?.ok_or_else(over)?;
+            received.disclosure = self.disclosure.clone();
+            received.facts.held_before |= self.disclosure.revealed.is_some();
+            save_received(state, &received)
+        } else {
+            let mut record = load(state, handle)?;
+            record.disclosure = self.disclosure.clone();
+            record.held |= self.disclosure.revealed.is_some();
+            save(state, &record)
+        }
     }
 
     /// The token one use or relay presents to the custodian: minted under the policy's own
@@ -656,17 +704,8 @@ impl Usable {
             return token(&self.policy, &issuer, holder, now);
         };
         let issuer = open_issuer(keys, handle, &self.issuer, root)?;
-        let credential = PolicyCredential::mint_received(
-            self.policy.clone(),
-            me,
-            &issuer,
-            holder,
-            now,
-            token_expiry(&self.policy, now),
-            &mut OsRng,
-        )
-        .map_err(super::custody::domain)?;
-        Ok(credential.token().to_bytes())
+        rtk_sdk::secret_driver::bound::received_token(&self.policy, me, &issuer, holder, now)
+            .map_err(crate::ops::domain)
     }
 
     /// The pass-through grant of the clause `name`, if its creator's controllers gave one.
@@ -729,43 +768,4 @@ pub(crate) fn policy_bundle(
     }
     .encode()
     .map_err(super::custody::domain)
-}
-/// The public part of a generated value, kept for `secret.get` (§7.11 "generate": only the
-/// public part leaves the custodian). Stored beside, never inside, the policy records.
-/// `None` removes a previous generation's.
-pub(crate) fn save_public(
-    state: &Path,
-    handle: SecretHandleId,
-    public: Option<&[u8]>,
-) -> Result<()> {
-    let directory = state.join("secret-public");
-    let Some(public) = public else {
-        return match std::fs::remove_file(
-            directory.join(format!("{}.pub", handle.to_bare_string())),
-        ) {
-            Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        };
-    };
-    rtk_ipc::ensure_secure_socket_dir(&directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-    file.write_all(public)?;
-    file.as_file().sync_all()?;
-    file.persist(directory.join(format!("{}.pub", handle.to_bare_string())))
-        .map_err(|error| Error::Io(error.error))?;
-    rtk_crypto::private_fs::sync_directory(directory)?;
-    Ok(())
-}
-pub(crate) fn load_public(state: &Path, handle: SecretHandleId) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(
-        state
-            .join("secret-public")
-            .join(format!("{}.pub", handle.to_bare_string())),
-    ) {
-        Ok(bytes) if bytes.len() <= 4096 => Ok(Some(bytes)),
-        Ok(_) => Err(Error::malformed("secret public part")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
 }

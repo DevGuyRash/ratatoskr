@@ -251,7 +251,8 @@ async fn judged<P: JournalApplier, J: JournalStore>(
                 continue;
             }
             let key = service.active_device(*device).await?;
-            let keys = rtk_sdk::DeviceKeys::from_standing(
+            let keys = rtk_sdk::DeviceKeys::from_journal(
+                standing.record.enrollment.credential.statement.kind,
                 key,
                 *device,
                 set,

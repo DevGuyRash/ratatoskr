@@ -840,6 +840,7 @@ pub struct SendArgs {
 #[derive(Args, Debug)]
 pub struct ExplainArgs {
     pub target: Option<String>,
+    /// For secret history, use HANDLE@SEQUENCE with detail.observed.ledger_next.
     pub id: Option<String>,
     #[arg(long)]
     pub diagram: bool,
@@ -2140,7 +2141,13 @@ fn explain_target(kind: &str, id: &str) -> Result<ExplainTarget, SurfaceError> {
         "webhook" => Ok(ExplainTarget::Webhook(parse_id(id)?)),
         "bridge" => Ok(ExplainTarget::Bridge(parse_id(id)?)),
         "notify" => Ok(ExplainTarget::Notify(parse_id(id)?)),
-        "secret" => Ok(ExplainTarget::Secret(parse_id(id)?)),
+        "secret" => match id.split_once('@') {
+            Some((handle, cursor)) => Ok(ExplainTarget::SecretLedger {
+                handle: parse_id(handle)?,
+                after: cursor.parse().map_err(|_| SurfaceError::Malformed)?,
+            }),
+            None => Ok(ExplainTarget::Secret(parse_id(id)?)),
+        },
         "locator" => Ok(ExplainTarget::Locator(parse_value(id)?)),
         "join-request" => Ok(ExplainTarget::JoinRequest(parse_id(id)?)),
         "consent" => Ok(ExplainTarget::Consent(parse_id(id)?)),
@@ -4430,7 +4437,15 @@ fn apply_ingest_answer(
 ) -> Result<(), SurfaceError> {
     match answer {
         IngestAnswer::Refused(outcome) => {
-            *value = reported(operation, outcome, Some("custodian ingestion"));
+            let message = match outcome {
+                Outcome::BoundViolated {
+                    parameter: rtk_types::Param::QL,
+                } => {
+                    "The value is too weak for the requested q_l or its existing ceiling is lower. Choose a stronger value or lower q_l."
+                }
+                _ => "custodian ingestion",
+            };
+            *value = reported(operation, outcome, Some(message));
         }
         IngestAnswer::Restored { custodian } => {
             let result = value
@@ -5797,6 +5812,15 @@ mod tests {
     }
 
     #[test]
+    fn explain_secret_continues_at_the_requested_sequence() {
+        let id = rtk_types::SecretHandleId::from_bytes([8; 16]);
+        assert!(
+            matches!(explain_target("secret",&format!("{id}@17")).unwrap(), ExplainTarget::SecretLedger {handle,after:17} if handle==id)
+        );
+        assert!(explain_target("secret", &format!("{id}@-1")).is_err());
+    }
+
+    #[test]
     fn typed_explain_supports_bound_and_link() {
         let bound = explain_invocation(&ExplainArgs {
             target: Some("bound".to_owned()),
@@ -5911,6 +5935,15 @@ mod tests {
         .unwrap();
         assert_eq!(value["reply"]["outcome"], "policy-denied");
         assert_eq!(response_exit_code(&value), 3);
+        apply_ingest_answer(
+            OperationId::SecretPut,
+            &mut value,
+            IngestAnswer::Refused(Outcome::BoundViolated {
+                parameter: rtk_types::Param::QL,
+            }),
+        )
+        .unwrap();
+        assert!(value.to_string().contains("too weak"));
     }
 
     #[test]

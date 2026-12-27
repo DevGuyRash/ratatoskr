@@ -582,10 +582,15 @@ async fn declare<P: JournalApplier, J: JournalStore>(
         .clone();
     // The journal says what the principal's other devices are and which controllers are in force.
     let entries = journals.read(principal).ok_or_else(denied)?;
-    let (mut records, active, in_force) =
+    let (mut records, active, in_force, verified) =
         match journal::standing(service, principal, entries).await? {
-            Some(journaled) => (journaled.custody, journaled.active, journaled.controllers),
-            None => (Default::default(), [device].into(), None),
+            Some(journaled) => (
+                journaled.custody,
+                journaled.active,
+                journaled.controllers,
+                true,
+            ),
+            None => (Default::default(), [device].into(), None, false),
         };
     if !active.contains(&device) || service.active_device(device).await? != key {
         return Err(denied());
@@ -614,7 +619,18 @@ async fn declare<P: JournalApplier, J: JournalStore>(
             .ok_or_else(|| AuthorityFailure::of(Outcome::SeparationRequired))?,
         Err(error) => return Err(error.into()),
     };
-    let keys = rtk_sdk::DeviceKeys::from_standing(key, device, &set, &active, &records);
+    // Only the verified history can establish a deciding device. A signed
+    // declaration of the current role cannot erase earlier service to agents.
+    let keys = verified.then(|| {
+        rtk_sdk::DeviceKeys::from_journal(
+            record.enrollment.credential.statement.kind,
+            key,
+            device,
+            &set,
+            &active,
+            &records,
+        )
+    });
     let posture = rtk_sdk::MemberPosture::issue(
         principal,
         device,
@@ -622,12 +638,15 @@ async fn declare<P: JournalApplier, J: JournalStore>(
         &set,
         &active,
         &records,
-        Some(&keys),
+        keys.as_ref(),
         None,
         rtk_env::Clock::now(&rtk_env::SystemClock),
     )
     .ok_or_else(denied)?;
-    let posture = sign_posture(service, posture, keys).await?;
+    let posture = match keys {
+        Some(keys) => sign_posture(service, posture, keys).await?,
+        None => service.sign_declaration(principal, posture).await?,
+    };
     let rtk_kt::LookupResult::Found(lookup) = service
         .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
         .await?

@@ -155,6 +155,10 @@ impl DelegatedEndpoint {
         self.endpoint
             .run_changed(move |ctx| {
                 let held = crate::request::require(ctx.tx, space, request)?;
+                // A custody journal is never work for a delegate to claim.
+                if held.op == "secret.use" {
+                    return Err(Outcome::NotFound.into());
+                }
                 let info = crate::delegate::request_info(ctx, &held)?;
                 if held.requester == ctx.principal()? {
                     return Ok(Ok(info));
@@ -398,14 +402,17 @@ impl crate::Endpoint {
 /// a report is the moderator's to open and can hold what the delegate may not read (§9.4, §17.4),
 /// and an introduction or a join request is airlock content (§12.9).
 fn withheld_from_delegates(payload: &Payload) -> bool {
-    matches!(
-        payload,
-        Payload::Secret(_)
-            | Payload::Control(_)
-            | Payload::Report(_)
-            | Payload::Introduction(_)
-            | Payload::JoinRequest(_)
-    )
+    // The use journal names a handle and its arguments. Only the caller gets its
+    // projection, through the use gate, even when the author opens ordinary messages.
+    matches!(payload,Payload::Request(request) if request.op=="secret.use")
+        || matches!(
+            payload,
+            Payload::Secret(_)
+                | Payload::Control(_)
+                | Payload::Report(_)
+                | Payload::Introduction(_)
+                | Payload::JoinRequest(_)
+        )
 }
 /// Whether a delegate that may read `reply` may also read the excerpt it quotes. The excerpt is the
 /// quoted author's: that author's consent and the delegate's thread decide, and where this endpoint

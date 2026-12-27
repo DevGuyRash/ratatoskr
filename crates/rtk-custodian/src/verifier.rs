@@ -1,5 +1,5 @@
-//! Authenticated V client (§7.11 E-INV). rtk-authority implements the matching verifier
-//! service. This client checks signed replies on ComputePool and supplies only verified
+//! Authenticated V client (§7.11 E-INV). The dedicated HTTPS role in rtkd-core uses
+//! rtk-authority membership and witness policy. This client checks signed replies on ComputePool and supplies only verified
 //! quorum evidence to rtk-secrets; it does not duplicate epoch, quorum or redemption decisions.
 //! CustodianConfig selects a pinned V-set at first open. Every state commit and protected
 //! transition obtains its online proof before the anchored write. With no selection the
@@ -63,6 +63,7 @@ pub struct VerifierEndpoint {
 pub struct VerifierConfig {
     pub(crate) set: rtk_secrets::epoch::VerifierSet,
     client: VClient,
+    pub(crate) installed: bool,
 }
 impl VerifierConfig {
     pub fn new(
@@ -82,6 +83,7 @@ impl VerifierConfig {
         Ok(Self {
             set,
             client: VClient::new(endpoints, compute)?,
+            installed: false,
         })
     }
 }
@@ -114,6 +116,15 @@ impl VClient {
         request: Signed<AuthorizeRequest>,
         state: &mut VerifierState,
     ) -> Result<(Authorization, QuorumEvidence)> {
+        self.collect(request, state, None).await
+    }
+
+    async fn collect(
+        &self,
+        request: Signed<AuthorizeRequest>,
+        state: &mut VerifierState,
+        certificate: Option<&mut Certificate>,
+    ) -> Result<(Authorization, QuorumEvidence)> {
         if request.statement.epoch != state.epoch() {
             return Err(Outcome::EpochStale.into());
         }
@@ -126,7 +137,13 @@ impl VClient {
                 return Err(Outcome::Malformed.into());
             }
         }
-        let body = rtk_codec::to_vec(&request)?;
+        let body = match &certificate {
+            None => rtk_codec::to_vec(&request)?,
+            Some(previous) => rtk_codec::to_vec(&OnlineRequest {
+                request: request.clone(),
+                previous: previous.to_vec(),
+            })?,
+        };
         let expected = request.statement;
         let mut tasks = JoinSet::new();
         for endpoint in self.endpoints.clone() {
@@ -169,21 +186,23 @@ impl VClient {
                             },
                         )
                         .map_err(|_| Error::from(Outcome::Malformed))?;
-                        let vote = vote.verify(&endpoint.key)?;
-                        if vote.verifier != endpoint.principal || vote.request != expected {
+                        let checked = vote.verify(&endpoint.key)?;
+                        if checked.verifier != endpoint.principal || checked.request != expected {
                             return Err(Error::from(Outcome::EpochStale));
                         }
-                        Ok(vote.verifier)
+                        Ok(vote)
                     })?
                     .await?
             });
         }
         let mut signers = BTreeSet::new();
+        let mut votes = Vec::new();
         while let Some(result) = tasks.join_next().await {
             // A malformed, mismatched, or incorrectly signed endpoint reply is
             // not a vote. It cannot veto the independent members' quorum.
-            if let Ok(Ok(principal)) = result {
-                signers.insert(principal);
+            if let Ok(Ok(vote)) = result {
+                signers.insert(vote.statement.verifier);
+                votes.push(vote);
             }
         }
         let proof = QuorumEvidence {
@@ -194,6 +213,9 @@ impl VClient {
         let online = (!proof.signers.is_empty()).then_some(&proof);
         let authorization =
             state.authorize(expected.id, expected.command, expected.release, online)?;
+        if let Some(previous) = certificate {
+            *previous = votes;
+        }
         Ok((authorization, proof))
     }
 }
@@ -205,6 +227,7 @@ impl crate::Custodian {
         command: [u8; 32],
         release: Option<ReleaseId>,
         anchor: Option<CommitProposal>,
+        certificate: &mut Certificate,
     ) -> Result<(Authorization, QuorumEvidence)> {
         match &self.inner.verifier {
             Some(config) => {
@@ -220,7 +243,10 @@ impl crate::Custodian {
                 let request = self
                     .compute(move || Signed::sign(request, keys.device()))
                     .await??;
-                config.client.authorize(request, state).await
+                config
+                    .client
+                    .collect(request, state, config.installed.then_some(certificate))
+                    .await
             }
             None => crate::commit::authorize(
                 &self.inner.keys,
@@ -240,3 +266,146 @@ pub(crate) fn next_grant(
         .pop_front()
         .ok_or_else(|| Error::failed("protected transition lacks V authorization"))
 }
+
+/// A returning V can follow a head missed during an outage only with its signed quorum.
+pub type Certificate = Vec<Signed<AuthorizeVote>>;
+
+#[derive(Serialize, Deserialize)]
+pub struct OnlineRequest {
+    pub request: Signed<AuthorizeRequest>,
+    pub previous: Certificate,
+}
+
+/// Public pins written by the offline installer after A3 declaration checks. The
+/// configuration digest commits the declarations and release witness policy too.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Installation {
+    pub generation: u32,
+    pub configuration: [u8; 32],
+    pub threshold: u8,
+    pub keys: Vec<VerifyingKey>,
+    pub urls: Vec<String>,
+    pub ca: Vec<Vec<u8>>,
+    pub internal: Vec<(String, Vec<std::net::IpAddr>)>,
+    #[serde(with = "serde_bytes")]
+    pub manifest: Vec<u8>,
+}
+
+pub fn principal(key: &VerifyingKey) -> PrincipalId {
+    let mut id = [0; 16];
+    id.copy_from_slice(&rtk_crypto::sha256(&key.to_bytes())[..16]);
+    PrincipalId::from_bytes(id)
+}
+
+impl Installation {
+    pub const FILE: &'static str = "verifiers.rce";
+    pub fn read(directory: &std::path::Path) -> Result<Option<Self>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        match rtk_crypto::private_fs::open(directory.join(Self::FILE)) {
+            Ok(file) => file
+                .take(4_194_305)
+                .read_to_end(&mut bytes)
+                .map_err(|_| Error::failed("read V pins"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Error::policy("private V pins")),
+        };
+        Ok(Some(rtk_codec::from_slice_with_limits(
+            &bytes,
+            rtk_codec::Limits {
+                max_size: 4_194_304,
+                max_depth: 16,
+                max_seq_len: 4_194_304,
+            },
+        )?))
+    }
+    pub fn set(&self) -> Result<rtk_secrets::epoch::VerifierSet> {
+        let members: BTreeSet<_> = self.keys.iter().map(principal).collect();
+        if members.len() != self.keys.len()
+            || self.keys.len() != self.urls.len()
+            || self.keys.len() > 16
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        // Epochs compare lexicographically. Reserve the high word for the generation.
+        let mut id = rtk_proto::tagged_digest(
+            "ratatoskr.custodian.v-membership",
+            &(
+                self.generation,
+                self.configuration,
+                self.threshold,
+                &self.keys,
+            ),
+        )?;
+        id[..4].copy_from_slice(&self.generation.to_be_bytes());
+        let set = rtk_secrets::epoch::VerifierSet {
+            id: rtk_secrets::ConfigId(id),
+            independent: members.clone(),
+            members,
+            threshold: usize::from(self.threshold),
+            bootstrap: false,
+        };
+        set.validate()?;
+        Ok(set)
+    }
+    pub fn client(
+        &self,
+        compute: Arc<ComputePool>,
+        clock: Arc<dyn rtk_env::Clock>,
+    ) -> Result<VerifierConfig> {
+        let set = self.set()?;
+        let network = rtk_net::Network::https(&self.urls, &self.ca, &self.internal, clock)?;
+        let endpoints = self
+            .keys
+            .iter()
+            .zip(&self.urls)
+            .map(|(key, url)| {
+                Ok(VerifierEndpoint {
+                    principal: principal(key),
+                    key: *key,
+                    url: rtk_net::Destination::parse(url)?,
+                    network: network.clone(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let mut config = VerifierConfig::new(set, endpoints, compute)?;
+        config.installed = true;
+        Ok(config)
+    }
+    pub fn load(
+        directory: &std::path::Path,
+        compute: Arc<ComputePool>,
+        clock: Arc<dyn rtk_env::Clock>,
+    ) -> Result<Option<VerifierConfig>> {
+        Self::read(directory)?
+            .map(|pins| pins.client(compute, clock))
+            .transpose()
+    }
+}
+
+impl crate::Custodian {
+    /// Fresh, non-redeemable online probe. Never persists a test authorization.
+    pub async fn check_verifiers(&self) -> Result<(Epoch, usize)> {
+        let durable = self.inner.durable.lock().await;
+        if let Some(outcome) = &durable.halted {
+            return Err(outcome.clone().into());
+        }
+        if self.inner.verifier.is_none() {
+            return Err(Outcome::EpochStale.into());
+        }
+        Ok((
+            durable.verifier.epoch(),
+            self.probe(&durable.verifier).await?,
+        ))
+    }
+    pub(crate) async fn probe(&self, verifier: &VerifierState) -> Result<usize> {
+        let mut state = verifier.clone();
+        let (_, proof) = self
+            .authorize_v(&mut state, self.random(), None, None, &mut Vec::new())
+            .await?;
+        Ok(proof.signers.len())
+    }
+}
+
+mod handover;
+pub use handover::{Ballot, Barrier, Phase};

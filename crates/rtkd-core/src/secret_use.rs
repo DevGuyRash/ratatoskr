@@ -29,18 +29,18 @@ use rtk_api::{
 };
 use rtk_proto::OutcomeStatus;
 use rtk_sdk::{
-    CallResult, EffectOutcome, EffectPermit, EffectRunner, EffectStanding, ExternalDeclaration,
-    ExternalResponse, ExternalSystem, LookupAnswer, RequestSpec,
+    CallResult, EffectOutcome, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse,
+    ExternalSystem, LookupAnswer,
 };
 use rtk_secrets::policy::{ContainedForm, Destination, Parameter, UseClause, UseForm};
 use rtk_types::{
-    AttemptId, CustodianClass, DurationMs, EffectClass, EnforcementClass, Generation, HasOutcome,
-    MraClass, Outcome, SecretUseDeniedReason, UseClass,
+    AttemptId, CustodianClass, EffectClass, EnforcementClass, Generation, HasOutcome, MraClass,
+    Outcome, SecretUseDeniedReason, UseClass,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -341,15 +341,62 @@ impl Asked {
     }
 }
 
+async fn separate(context: &DispatchContext) -> bool {
+    let classes = context.current_classes().await;
+    classes.custodian != CustodianClass::Sc3 && classes.enforcement != EnforcementClass::X0
+}
+
+fn confirmation(
+    record: &crate::secret_state::Usable,
+    clause: &UseClause,
+) -> Result<Option<&'static str>> {
+    if record.payload.is_none() {
+        return Ok(Some("secret activation"));
+    }
+    if rtk_sdk::secret_driver::bound::needs_grant(clause, record.grant(&clause.name)) {
+        return crate::custody::grant_confirmation(record.proposal).map(Some);
+    }
+    Ok(None)
+}
+
+/// Check a new call up to the live authority and reservation boundary. Never submit a
+/// request, refresh authority, or construct a reservation just to preview its digest.
+pub(crate) async fn preview(input: &SecretUseRequest, context: &DispatchContext) -> Result<()> {
+    if !separate(context).await {
+        return Err(Error::refused(
+            Outcome::UnsupportedForRecipient,
+            "secret use path",
+        ));
+    }
+    let mut asked = Asked::read(input, Named::read(input, None), context).await?;
+    if let Some(reason) = confirmation(&asked.record, &asked.clause)? {
+        return Err(Error::refused(Outcome::CeremonyRequired, reason));
+    }
+    if input.deadline.min(asked.record.policy.expires) <= context.endpoint()?.endpoint().now() {
+        return Err(Error::refused(Outcome::TimedOut, "secret use deadline"));
+    }
+    if asked.provider.is_some() {
+        asked.clause.parameters.remove("reservation_sha256");
+        let mut parameters = asked.wanted.parameters().clone();
+        parameters.remove("reservation_sha256");
+        return asked
+            .clause
+            .validate_parameters(&parameters)
+            .map_err(domain);
+    }
+    asked
+        .clause
+        .validate_parameters(asked.wanted.parameters())
+        .map_err(domain)
+}
+
 pub(crate) async fn use_secret(
     input: SecretUseRequest,
     context: Arc<DispatchContext>,
     behalf: Option<Arc<Live>>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
-    let classes = context.current_classes().await;
-    let separate =
-        classes.custodian != CustodianClass::Sc3 && classes.enforcement != EnforcementClass::X0;
+    let separate = separate(&context).await;
     let unsupported = || {
         Error::refused(
             Outcome::UnsupportedForRecipient,
@@ -375,10 +422,7 @@ pub(crate) async fn use_secret(
         Err(_) => None,
     };
     let begun = earlier.is_some()
-        && !matches!(
-            runner.standing(input.space, request).await,
-            Ok(EffectStanding::NotDone)
-        );
+        && rtk_sdk::secret_driver::bound::begun(&runner, input.space, request).await;
     let asked = Asked::read(&input, named, &context).await;
     if begun && !matches!(&asked, Ok(asked) if asked.journaled.is_some()) {
         return Err(recorded(&runner, input.space, request).await);
@@ -434,16 +478,13 @@ pub(crate) async fn use_secret(
     if !separate {
         return Err(unsupported());
     }
-    if record.payload.is_none() {
+    if let Some(reason) = confirmation(&record, &clause)? {
         return crate::api::reported(
             OperationId::SecretUse,
             Outcome::CeremonyRequired,
             record.proposal,
-            Some("secret activation"),
+            Some(reason),
         );
-    }
-    if reveal_equivalent && record.grant(&clause.name).is_none() {
-        return crate::custody::ungranted(OperationId::SecretUse, record.proposal);
     }
     let now = endpoint.endpoint().now();
     let mut deadline = input.deadline.min(record.policy.expires);
@@ -456,7 +497,10 @@ pub(crate) async fn use_secret(
 
     // Decide on current authority: a restarted endpoint refreshes it before its first use.
     let client = endpoint.sequencer().await?;
-    client.refresh_authority().await.map_err(domain)?;
+    client
+        .refresh_secret_authority(record.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
     endpoint
         .endpoint()
         .secret_gate_state(record.space, "secret:use".into())
@@ -492,49 +536,22 @@ pub(crate) async fn use_secret(
                 .await
                 .map_err(domain)?
                 .main_thread;
-            let mut spec = RequestSpec {
-                space: record.space,
-                thread: behalf
-                    .as_ref()
-                    .map_or(main, |live| live.journal_thread(main)),
-                op: OPERATION.into(),
-                args: call.arguments.clone(),
-                capability: rtk_proto::CapabilityRef(Vec::new()),
+            let thread = behalf
+                .as_ref()
+                .map_or(main, |live| live.journal_thread(main));
+            rtk_sdk::secret_driver::bound::submit(
+                endpoint.endpoint(),
+                endpoint.principal(),
+                delegated,
+                record.space,
+                thread,
+                request,
                 deadline,
-                parent: None,
-                audience: rtk_proto::Audience::Principals(BTreeSet::from([endpoint.principal()])),
-                wake: rtk_types::WakeLevel::None,
-                wake_targets: BTreeSet::new(),
-            };
-            let submitted = match delegated {
-                Some(delegated) => {
-                    delegated
-                        .request_idempotent(request, spec, call.intent)
-                        .await
-                }
-                None => {
-                    spec.capability = endpoint
-                        .endpoint()
-                        .request_capability(
-                            record.space,
-                            OPERATION.into(),
-                            deadline
-                                .saturating_since(now)
-                                .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
-                        )
-                        .await
-                        .map_err(|error| {
-                            Error::refused(error.outcome(), "secret effect capability")
-                        })?;
-                    endpoint
-                        .endpoint()
-                        .request_with_id_idempotent(spec, Some(request), request, call.intent)
-                        .await
-                }
-            };
-            submitted
-                .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?
-                .0
+                call.arguments.clone(),
+                call.intent,
+            )
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?
         }
     };
     client
@@ -687,12 +704,7 @@ impl<'a> Journaled<'a> {
 }
 impl ExternalSystem for Journaled<'_> {
     fn declaration(&self) -> ExternalDeclaration {
-        ExternalDeclaration {
-            durable_external_keys: false,
-            external_lookup: false,
-            external_retention: DurationMs::ZERO,
-            duplicate_tolerant: false,
-        }
+        rtk_sdk::secret_driver::bound::declaration()
     }
     fn target(&self) -> &str {
         &self.target
@@ -726,10 +738,13 @@ impl ExternalSystem for Journaled<'_> {
                 return refused(error.outcome());
             }
         }
-        let performed = self
-            .custody
-            .perform(self.handle, wanted, Some(permit))
-            .await;
+        let work = self.custody.perform(self.handle, wanted, Some(permit));
+        let performed = match &self.provider {
+            Some((endpoint, budget)) => {
+                provider_budget::watch(endpoint, budget.ledger, permit, self.custodian, work).await
+            }
+            None => work.await,
+        };
         if let Some((endpoint, budget)) = &self.provider {
             let usage = match &performed.used {
                 Used::Done(output) => provider_budget::usage(output),

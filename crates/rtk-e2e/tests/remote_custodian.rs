@@ -114,7 +114,7 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
 
     // ---- On another machine ----
     let machine = tokio::task::block_in_place(|| remote::Machine::start(&rtkd, BEHIND));
-    assert_eq!(machine.status["states"], "SC-1", "{}", machine.status);
+    assert_eq!(machine.status["states"], "SC-3", "{}", machine.status);
     let state = rtk_testkit::private_tempdir().unwrap();
     provision(&desk, state.path());
     let connected = tokio::task::block_in_place(|| machine.connect(&rtkd, state.path()));

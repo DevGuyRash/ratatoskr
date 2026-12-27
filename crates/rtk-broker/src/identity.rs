@@ -1344,7 +1344,7 @@ where
         {
             return Err(unavailable());
         }
-        validation.check_home(org)?;
+        crate::identity_admission::check_home(validation, org)?;
     }
     // A receipt is for its own signing home only. Do not reveal it to a
     // different partner merely because both are pinned for this org.

@@ -5,6 +5,18 @@
 use crate::error::{Error, Result};
 use crate::store::{HeadRecord, Loaded, Write};
 use rtk_types::Outcome;
+use std::time::Duration;
+use tokio::time::timeout;
+
+// The installed peer waits ten seconds for a call. Leave time to check the
+// result of a COMMIT whose reply did not arrive.
+const WAIT: Duration = Duration::from_secs(3);
+
+async fn bounded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    timeout(WAIT, work)
+        .await
+        .map_err(|_| Error::new(Outcome::Overloaded, "custodian database wait"))?
+}
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS custodian_records (key TEXT PRIMARY KEY, sealed BYTEA NOT NULL);
@@ -34,14 +46,14 @@ struct Session(Option<deadpool_postgres::Client>);
 
 impl Session {
     async fn begin(pool: &deadpool_postgres::Pool, isolation: &str) -> Result<Self> {
-        let client = pool
-            .get()
+        let client = timeout(Duration::from_secs(2), pool.get())
             .await
+            .map_err(|_| Error::new(Outcome::Overloaded, "custodian pool wait"))?
             .map_err(|_| Error::failed("custodian store pool"))?;
         let session = Self(Some(client));
         session
             .client()?
-            .batch_execute(&format!("BEGIN ISOLATION LEVEL {isolation}"))
+            .batch_execute(&format!("BEGIN ISOLATION LEVEL {isolation}; SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '2s'"))
             .await
             .map_err(pg("begin custodian transaction"))?;
         Ok(session)
@@ -167,19 +179,32 @@ pub async fn discard_aside(pool: &deadpool_postgres::Pool) -> Result<()> {
 }
 
 pub(crate) async fn head(pool: &deadpool_postgres::Pool) -> Result<Option<HeadRecord>> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|_| Error::failed("custodian store pool"))?;
-    client
-        .query_opt("SELECT head FROM custodian_head WHERE id = 1", &[])
+    bounded(read_head(pool, false)).await
+}
+
+async fn read_head(pool: &deadpool_postgres::Pool, lock: bool) -> Result<Option<HeadRecord>> {
+    let session = Session::begin(pool, "READ COMMITTED").await?;
+    let query = if lock {
+        "SELECT head FROM custodian_head WHERE id = 1 FOR UPDATE"
+    } else {
+        "SELECT head FROM custodian_head WHERE id = 1"
+    };
+    let head = session
+        .client()?
+        .query_opt(query, &[])
         .await
         .map_err(pg("read custodian head"))?
         .map(|row| rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0)).map_err(Error::unreadable))
-        .transpose()
+        .transpose()?;
+    session.commit().await?;
+    Ok(head)
 }
 
 pub(crate) async fn load(pool: &deadpool_postgres::Pool) -> Result<Loaded> {
+    bounded(load_snapshot(pool)).await
+}
+
+async fn load_snapshot(pool: &deadpool_postgres::Pool) -> Result<Loaded> {
     let session = Session::begin(pool, "REPEATABLE READ READ ONLY").await?;
     let client = session.client()?;
     let head = client
@@ -223,6 +248,24 @@ fn signed(n: u64) -> Result<i64> {
 }
 
 pub(crate) async fn commit(pool: &deadpool_postgres::Pool, write: Write) -> Result<()> {
+    // Before COMMIT, dropping Session always discards an uncommitted
+    // connection. Afterwards, serialize with that transaction on a new one.
+    let session = bounded(stage(pool, &write)).await?;
+    if bounded(session.commit()).await.is_ok() {
+        return Ok(());
+    }
+    match bounded(read_head(pool, true)).await {
+        Ok(Some(head)) if head == write.head => Ok(()),
+        Ok(Some(head))
+            if Some((head.anchored.sequence.0, head.anchored.fencing)) == write.expected =>
+        {
+            Err(Error::failed("custodian transaction did not commit"))
+        }
+        _ => Err(Error::unknown("custodian commit could not be confirmed")),
+    }
+}
+
+async fn stage(pool: &deadpool_postgres::Pool, write: &Write) -> Result<Session> {
     let session = Session::begin(pool, "READ COMMITTED").await?;
     let client = session.client()?;
     let current = client
@@ -299,5 +342,5 @@ pub(crate) async fn commit(pool: &deadpool_postgres::Pool, write: Write) -> Resu
             .await
             .map_err(pg("write custodian seeds"))?;
     }
-    session.commit().await
+    Ok(session)
 }

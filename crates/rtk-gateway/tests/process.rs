@@ -4,8 +4,12 @@ mod common;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 use common::*;
+#[path = "support/gateway_use.rs"]
+mod gateway_use;
 #[path = "support/link_fixture.rs"]
 mod link_fixture;
+#[path = "support/remote.rs"]
+mod remote;
 #[cfg(feature = "acme")]
 #[path = "support/tls_renewal.rs"]
 mod tls_renewal;
@@ -86,11 +90,18 @@ async fn start(config: &Path) -> tokio::process::Child {
 #[cfg(not(windows))]
 use start_standalone as start;
 async fn start_standalone(config: &Path) -> tokio::process::Child {
+    start_with_class(config, rtk_types::CustodianClass::Sc3).await
+}
+async fn start_with_class(
+    config: &Path,
+    expected: rtk_types::CustodianClass,
+) -> tokio::process::Child {
+    let log = std::fs::File::create(config.with_extension("stderr")).unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
         .arg("run")
         .arg(config)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
+        .stderr(log)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -105,7 +116,24 @@ async fn start_standalone(config: &Path) -> tokio::process::Child {
     assert!(n > 0, "gateway failed to start: {:?}", child.try_wait());
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert!(ready["listening"].is_string());
+    assert_eq!(ready["enforcement"], "X0");
+    assert_eq!(ready["operator_holds_secret_values"], true);
+    assert_eq!(ready["custodian"], serde_json::json!(expected));
     child
+}
+async fn stop_standalone(state: &Path, mut child: tokio::process::Child) {
+    use rtk_sdk::services::api::{Request, dto};
+    let answer = rtk_gateway::control::call(state, &Request::GatewayStop(dto::Empty {}))
+        .await
+        .unwrap();
+    assert_eq!(answer["reply"]["status"], "completed");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }
 async fn stop(mut child: tokio::process::Child) {
     #[cfg(windows)]
@@ -513,6 +541,12 @@ async fn scenario(mut env: Env) {
         second.endpoint.inbox_entry(source).await.unwrap().is_some()
     })
     .await;
+    sdk::confirm_growth(&second, space).await;
+    sdk::eventually(&third.endpoint, || async {
+        third.endpoint.inbox_entry(source).await.unwrap().is_some()
+    })
+    .await;
+    sdk::confirm_growth(&third, space).await;
     let mut update = Compose::new(
         space,
         thread,
@@ -725,7 +759,44 @@ async fn scenario(mut env: Env) {
             Some(&1)
         );
     }
+    for (principal, right) in [
+        (member.principal, "secret:use"),
+        (sender.principal, "secret:create"),
+    ] {
+        let view = member
+            .endpoint
+            .authority_view(space, principal)
+            .await
+            .unwrap();
+        let mut held = view.rights;
+        held.insert(rtk_policy::Right::new(right).unwrap());
+        let write = member
+            .endpoint
+            .publish_authority(
+                space,
+                principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(held),
+                    ..view.rules
+                },
+            )
+            .await
+            .unwrap();
+        client.wait_accepted(write, WAIT).await.unwrap();
+    }
+    member
+        .endpoint
+        .publish_managed_policy(&client, space)
+        .await
+        .unwrap();
     client.close().await;
+    let (destination, network_config) = gateway_use::Destination::start(&pki).await;
+    let remote = Box::pin(remote::Remote::start(
+        &pki,
+        &member.endpoint,
+        network_config,
+    ))
+    .await;
     let state = sdk::process::snapshot(&member, pki.now());
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -771,6 +842,7 @@ async fn scenario(mut env: Env) {
     private(&path("server.key"), cert.key_pem().as_bytes());
     private(&path("delegate.token"), &token.0);
     let mut config = GatewayConfig {
+        custodian: None,
         acme: None,
         state: state.path().to_owned(),
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
@@ -781,6 +853,7 @@ async fn scenario(mut env: Env) {
         links: Vec::new(),
         delegates: vec![DelegateFile {
             registration: DelegateRegistration {
+                gifts: Vec::new(),
                 principal: delegate,
                 holder,
                 signature_key: Some(holder.to_bytes()),
@@ -819,6 +892,7 @@ async fn scenario(mut env: Env) {
     let expires = pki.now().saturating_add(DurationMs::from_mins(15));
     config.delegates.push(DelegateFile {
         registration: DelegateRegistration {
+            gifts: Vec::new(),
             expires: Some(expires),
             ..config.delegates[0].registration.clone()
         },
@@ -827,6 +901,7 @@ async fn scenario(mut env: Env) {
     let bearer_principal = rtk_types::PrincipalId::from_bytes([84; 16]);
     config.delegates.push(DelegateFile {
         registration: DelegateRegistration {
+            gifts: Vec::new(),
             principal: bearer_principal,
             holder: member.endpoint.device_key(),
             signature_key: None,
@@ -891,6 +966,8 @@ async fn scenario(mut env: Env) {
     );
     declare(&path("config.json"), "gateway account").await;
     let child = start(&path("config.json")).await;
+    std::fs::write(path("curl-ca.pem"), env.ca.cert_pem()).unwrap();
+    gateway_use::floor(&config, &bearer_header, space).await;
     tokio::time::timeout(Duration::from_secs(20), async {
         while handoffs.join("expired").exists() || handoffs.join("retrieved.expires").exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1965,6 +2042,24 @@ async fn scenario(mut env: Env) {
     let mut input = managed.stdin.take().unwrap();
     let mut output = managed.stdout.take().unwrap();
     let created_principal = rtk_types::PrincipalId::from_bytes([128; 16]);
+    let refused = managed_call(
+        &mut input,
+        &mut output,
+        ManagementRequest::DelegateCreate(dto::DelegateCreateRequest {
+            principal: Some(created_principal),
+            class: Some(rtk_types::DelegateClass::Gd),
+            space,
+            threads: Vec::new(),
+            secrets: vec![rtk_types::SecretHandleId::from_bytes([87; 16])],
+            program: None,
+            services: Vec::new(),
+            assistant: None,
+            rights: vec![rtk_policy::Right::new("read").unwrap()],
+            expiry: pki.now().saturating_add(DurationMs::from_mins(5)),
+        }),
+    )
+    .await;
+    assert_eq!(refused["reply"]["outcome"], "unsupported-for-reach-class");
     let created = managed_call(
         &mut input,
         &mut output,
@@ -2142,6 +2237,41 @@ async fn scenario(mut env: Env) {
         let mut host = host;
         host.kill().await.unwrap();
     }
+    // Switching the connection to a real pinned peer cannot earn SC-1 until
+    // the authority has published that device's certificate and statement digest.
+    config.custodian = Some(remote.config.clone());
+    config.delegates.clear();
+    json(&path("config.json"), &config);
+    let pending = start_standalone(&path("config.json")).await;
+    stop_standalone(state.path(), pending).await;
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(member.principal),
+            remote.entry.clone(),
+        )
+        .await;
+    let qualified = start_with_class(&path("config.json"), rtk_types::CustodianClass::Sc1).await;
+    let page = http(&network, format!("{origin}/"), None, None, None).await;
+    let text = String::from_utf8(page.body.to_vec()).unwrap();
+    assert!(
+        text.contains("operator holds the secret values")
+            && text.contains("External tools remain X0")
+    );
+    let scan = Box::pin(gateway_use::journey(
+        &config,
+        &remote,
+        &destination,
+        &member,
+        &sender,
+        &sender_client,
+        space,
+    ))
+    .await;
+    stop_standalone(state.path(), qualified).await;
+    destination.close().await;
+    gateway_use::check_files(&scan, state.path());
+    remote.close().await;
     third_client.close().await;
     second_client.close().await;
     sender_client.close().await;

@@ -103,7 +103,7 @@ Do not rely on these.
 
 **Secrets**
 
-- **Receiving a secret from somebody on an ordinary install.** Whoever receives one needs a custodian apart from their agents, today the system install on Linux. Two people with ordinary installs cannot share yet. When you take a shared secret back, the others stop within 5 minutes. A server that hides this from them on purpose can keep them going for up to 72 hours, or until the secret expires if you took it back on another device than the one you shared it from. To be certain, change the credential at the service that issued it.
+- **Receiving a secret from somebody on an ordinary install.** Whoever receives one needs a custodian apart from their agents, today the system install on Linux. Two people with ordinary installs cannot share yet. With an honest server, other devices (including yours) stop within the policy’s freshness interval, five minutes by default. A server can hide a revocation or burn for up to 72 hours after the maker’s last confirmation (longer with a slow clock), or until expiry if it hides the end from the maker too. To be certain, change the credential at the service that issued it.
 - **Passing on a secret that somebody else gave you.**
 - **One count for the same token on two of your computers.** It can be stored on both, and each then counts its uses for itself. Only the custodian's own tests show the storing; nobody tried it on two computers.
 - **Secrets that agents must not read, in spaces made from the `swarm` template.** They are refused to everybody, unless whoever creates the space leaves that rule out.

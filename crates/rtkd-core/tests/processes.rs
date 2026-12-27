@@ -207,6 +207,29 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
         "WASM-compatible role registry must authenticate its own stream"
     );
     context.ready()?;
+    let rendezvous = Arc::new(tokio::sync::Barrier::new(4));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut workers = tokio::task::JoinSet::new();
+    for mut stream in context.platforms {
+        let done = done.clone();
+        let barrier = rendezvous.clone();
+        workers.spawn(async move {
+            while let Ok(frame) = stream.recv().await {
+                if frame.starts_with(b"hold") {
+                    barrier.wait().await;
+                }
+                if frame == b"hold-a" {
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if frame == b"after-a" && !done.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                if stream.send(&frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
     loop {
         // Cancellation discards the role's application stream, so partial frames are not reused.
         let command = tokio::select! {_=context.cancellation.cancelled()=>return Ok(()),r=context.channel.recv()=>r?};
@@ -293,6 +316,40 @@ async fn supervisor_lifecycle() {
         custodian.call(b"application-frame".to_vec()).await.unwrap(),
         b"application-frame"
     );
+    // Four different targets must reach the same child before any can reply. A
+    // second frame for the first target cannot pass it while it waits there.
+    let mut pending = futures::stream::FuturesUnordered::new();
+    use futures::StreamExt;
+    for (id, frame) in [
+        (1, "hold-a"),
+        (1, "after-a"),
+        (2, "hold-b"),
+        (3, "hold-c"),
+        (4, "hold-d"),
+    ] {
+        let mut reply = Box::pin(custodian.platform_call([id; 32], frame.as_bytes().to_vec()));
+        if id != 4 {
+            assert!(futures::poll!(&mut reply).is_pending());
+        }
+        pending.push(reply);
+    }
+    let mut seen = Vec::new();
+    while let Some(answer) = pending.next().await {
+        let answer = answer.unwrap();
+        seen.push(answer);
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            b"after-a".to_vec(),
+            b"hold-a".to_vec(),
+            b"hold-b".to_vec(),
+            b"hold-c".to_vec(),
+            b"hold-d".to_vec()
+        ]
+    );
+    drop(pending);
     for incarnation in 1..=2 {
         assert_eq!(
             custodian

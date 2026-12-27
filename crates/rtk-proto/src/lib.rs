@@ -107,6 +107,7 @@ pub mod compat {
     }
 }
 
+pub mod admission;
 mod annotation;
 mod approval;
 mod authority;
@@ -119,6 +120,7 @@ mod clear;
 mod consent;
 mod custodian;
 mod effect;
+pub mod endpoint_feeds;
 mod error;
 mod frame;
 mod header;
@@ -172,8 +174,8 @@ pub use consent::{
 };
 pub use custodian::{
     CustodianRecipient, CustodyBackup, ExternalClass, IngestOrigin, IngestRequest, IngestResult,
-    RelayRequest, RelayResult, RelayTarget, ReserveRequest, ReserveResult, SecretAuthority,
-    UseEffect, UseRequest, UseResult, secret_handle_id,
+    RelayRequest, RelayResult, RelayTarget, ReserveRequest, ReserveResult, SecretAcceptance,
+    SecretAuthority, UseEffect, UseRequest, UseResult, secret_handle_id,
 };
 pub use effect::{
     ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,

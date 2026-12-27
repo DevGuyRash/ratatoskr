@@ -55,6 +55,61 @@ impl KeyRotation {
 }
 
 impl Custodian {
+    /// Installation-time binding, never part of a rotation request. A new
+    /// device signing key needs continuity from the pinned one (§4.5).
+    pub async fn provision_device(
+        &self,
+        device: rtk_types::DeviceId,
+        key: VerifyingKey,
+        rotations: &[rtk_identity::DeviceKeyRotation],
+    ) -> Result<()> {
+        self.transact(|txn, _| {
+            if let Some((id, mut held)) = txn.meta().certifier {
+                if id != device {
+                    return Err(Error::policy("another certifying device"));
+                }
+                if held == key {
+                    return Ok(());
+                }
+                for rotation in rotations {
+                    if rotation.device == device && rotation.old_key == held {
+                        rotation
+                            .verify()
+                            .map_err(|_| Error::policy("device rotation continuity"))?;
+                        held = rotation.new_key;
+                    }
+                }
+                if held != key {
+                    return Err(Error::policy("another certifying key"));
+                }
+            }
+            txn.meta_mut().certifier = Some((device, key));
+            Ok(())
+        })
+        .await
+    }
+
+    /// Provision an installed custodian only on the authority's statement
+    /// and log proof of a device that already certifies its present key.
+    pub async fn provision_named_device(
+        &self,
+        evidence: &crate::KeyEvidence,
+        rotations: &[rtk_identity::DeviceKeyRotation],
+    ) -> Result<()> {
+        let named = self
+            .named_device(evidence.named.statement.principal, evidence)
+            .await?;
+        if named
+            .custodian
+            .as_ref()
+            .is_none_or(|cert| cert.statement.custodian_key != self.identity().custodian_key)
+        {
+            return Err(Error::policy("device does not certify this custodian"));
+        }
+        self.provision_device(named.device, named.key, rotations)
+            .await
+    }
+
     /// Make the key that will follow the one in force, and show it for its device to certify.
     /// Nothing changes until [`Self::rotate_key`]; making another forgets this one, and so does
     /// a restart.
@@ -83,6 +138,13 @@ impl Custodian {
         rotation.check(keys.custodian_key(), next)?;
         // Every commit waits from here on, so no value is accepted under the old key meanwhile.
         let mut durable = self.inner.durable.lock().await;
+        if durable.state.meta.certifier
+            != Some((rotation.old.statement.device, rotation.device_key))
+        {
+            return Err(Error::policy(
+                "rotation needs this custodian's provisioned device",
+            ));
+        }
         if let Some(outcome) = &durable.halted {
             return Err(Error::new(outcome.clone(), "custodian halted"));
         }
@@ -137,8 +199,17 @@ impl Custodian {
                     }
                 }
                 for import in pending.values_mut() {
-                    let policy = crate::ingest::staging(&import.bundle.policy);
-                    import.staged = reseal(keys, &import.staged, &policy, next)?;
+                    if let Some(staged) = &mut import.staged {
+                        let policy = crate::ingest::staging(&import.bundle.policy);
+                        *staged = reseal(keys, staged, &policy, next)?;
+                    }
+                    if let Some(payload) = &mut import.sealed {
+                        for envelope in &mut payload.envelopes {
+                            if envelope.custodian_key == old {
+                                *envelope = reseal(keys, envelope, &import.bundle.policy, next)?;
+                            }
+                        }
+                    }
                 }
                 for issued in issuance.pending.values_mut() {
                     let policy = PolicyBundle::decode(&issued.payload.policy)?.policy;

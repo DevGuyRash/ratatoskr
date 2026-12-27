@@ -2081,13 +2081,92 @@ impl Endpoint {
         Err(Outcome::Overloaded.into())
     }
 
+    fn membership_request(
+        ctx: &Ctx<'_>,
+        space: SpaceId,
+    ) -> Result<rtk_broker::wire::IdentityMembership> {
+        let identity = ctx.identity()?;
+        let permission = Signed::sign(
+            rtk_broker::identity_admission::JournalPermission {
+                principal: identity.certificate.statement.principal,
+                org: identity.credential.statement.org,
+                device: ctx.inner.device,
+                space,
+                sequencer: crate::sequencer::id(ctx, space)?,
+                expires: ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
+                consent: None,
+            },
+            ctx.inner.keys().signing(),
+        )?;
+        Ok(rtk_broker::wire::IdentityMembership { permission })
+    }
+
+    /// The same upgrade as the background scan, on demand for a custodian
+    /// whose first read precedes the scan. Never send an unrelated receipt.
+    pub(crate) async fn custody_admission(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+    ) -> Result<Signed<rtk_proto::admission::AdmissionReceipt>> {
+        const KEY: &str = "identity-membership-upgraded";
+        let held = self
+            .run(move |ctx| {
+                let home = ctx.inner.trust.broker;
+                let peer = crate::sequencer::key(ctx, space)?;
+                if let Some(receipt) = ctx
+                    .tx
+                    .get::<Signed<rtk_proto::admission::AdmissionReceipt>>(KEY, space.as_bytes())?
+                    && rtk_proto::admission::verified(
+                        &receipt,
+                        &home,
+                        &peer,
+                        ctx.principal()?,
+                        space,
+                    )?
+                    .is_some_and(|p| p.device == ctx.inner.device)
+                {
+                    return Ok(Some(receipt));
+                }
+                Ok(None)
+            })
+            .await?;
+        if let Some(receipt) = held {
+            return Ok(receipt);
+        }
+        let upgrade = self
+            .run(move |ctx| Self::membership_request(ctx, space))
+            .await?;
+        let accepted: rtk_broker::wire::IdentityMembershipAccepted =
+            client.request(&upgrade, SUBMIT_TIMEOUT).await?;
+        self.run(move |ctx| {
+            let receipt = accepted.receipt;
+            let peer = crate::sequencer::key(ctx, space)?;
+            if receipt.statement.validation.statement.permission != upgrade.permission
+                || rtk_proto::admission::verified(
+                    &receipt,
+                    &ctx.inner.trust.broker,
+                    &peer,
+                    ctx.principal()?,
+                    space,
+                )?
+                .is_none()
+            {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            ctx.tx.put(KEY, space.as_bytes(), &receipt)?;
+            ctx.tx
+                .delete("identity-membership-retry", space.as_bytes())?;
+            Ok(receipt)
+        })
+        .await
+    }
+
     /// Upgrade existing native memberships before device loss (§4.6, §18.2). Each pass
     /// handles at most eight spaces, isolates a refusal, and backs off that space for an hour.
     /// Successful upgrades need no further device traffic and are kept by the sequencer.
     async fn upgrade_journal_memberships(&self, client: &BrokerClient) -> Result<()> {
         let upgrades = self
             .run(|ctx| {
-                let identity = ctx.identity()?;
                 let mut upgrades = Vec::new();
                 let after = ctx.tx.get::<Vec<u8>>(kind::SINGLETON, b"identity-membership-scan")?;
                 let page: Vec<(Vec<u8>, Vec<u8>)> = ctx.tx.raw().prepare(
@@ -2114,19 +2193,7 @@ impl Endpoint {
                     {
                         continue;
                     }
-                    let permission = Signed::sign(
-                        rtk_broker::identity_admission::JournalPermission {
-                            principal: identity.certificate.statement.principal,
-                            org: identity.credential.statement.org,
-                            device: ctx.inner.device,
-                            space: record.space,
-                            sequencer: crate::sequencer::id(ctx, record.space)?,
-                            expires: ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
-                            consent: None,
-                        },
-                        ctx.inner.keys().signing(),
-                    )?;
-                    upgrades.push(rtk_broker::wire::IdentityMembership { permission });
+                    upgrades.push(Self::membership_request(ctx,record.space)?);
                 }
                 Ok(upgrades)
             })

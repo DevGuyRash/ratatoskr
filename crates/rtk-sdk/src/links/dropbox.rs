@@ -84,6 +84,18 @@ struct Taking {
     stage: Stage,
 }
 
+impl Taking {
+    /// Once acceptance can have reached the broker, only its verdict settles
+    /// whether the receiver owes a notice. The poster need never return.
+    fn may_be_redeemed(&self) -> bool {
+        self.secret
+            && matches!(
+                self.stage,
+                Stage::Accepting | Stage::Redeemed { .. } | Stage::Sending(_)
+            )
+    }
+}
+
 /// A secret deposit for the custodian to import.
 pub struct SecretDeposit {
     pub task: DepositTask,
@@ -139,8 +151,8 @@ fn creator_task(ctx: &Ctx<'_>, task: &DepositTask, secret: bool) -> Result<()> {
 /// `deny`, a human's `ask`) do not apply: only a rule of the creator's own manifest that
 /// refuses strangers in this space, or the authenticated `depositor` of a secret, its org or a
 /// role it holds, ends it (§12.9: consent only subtracts).
-fn consents(ctx: &Ctx<'_>, d: &Declaration, depositor: Option<PrincipalId>) -> Result<()> {
-    let record = crate::space::load(ctx.tx, d.space)?;
+fn consents(ctx: &Ctx<'_>, space: SpaceId, depositor: Option<PrincipalId>) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
     let world = rtk_policy::ConsentWorld {
         unknown_sender: true,
         ..match depositor {
@@ -148,7 +160,7 @@ fn consents(ctx: &Ctx<'_>, d: &Declaration, depositor: Option<PrincipalId>) -> R
                 crate::consent::world(ctx, &record, depositor, Some(record.main_thread))?
             }
             None => rtk_policy::ConsentWorld {
-                space: Some(record.space),
+                space: Some(space),
                 thread: Some(record.main_thread),
                 ..Default::default()
             },
@@ -180,7 +192,8 @@ fn admits(
 ) -> Result<std::result::Result<(), Outcome>> {
     // A secret names its depositor, whose signature is checked next; a plain deposit has none.
     let depositor = task.deposit.depositor.filter(|_| secret);
-    match creator_task(ctx, task, secret).and_then(|()| consents(ctx, &task.declaration, depositor))
+    match creator_task(ctx, task, secret)
+        .and_then(|()| consents(ctx, task.declaration.space, depositor))
     {
         Ok(()) => Ok(Ok(())),
         Err(error) => match error.outcome() {
@@ -326,8 +339,8 @@ fn put(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking, stage: Stage) -> Result<()>
     ctx.tx.put(TAKING, &id, &taking)
 }
 
-/// Whether a deposit has no space of this endpoint to reach any more: the endpoint is no member, or
-/// the space is closed. A contradicted space takes no message either and may still go on, so a
+/// Whether a deposit has no space to reach. Removal can be temporary, so a secret
+/// whose acceptance may have left waits for readmission. Closure is terminal. In a contradicted space a
 /// deposit waits there, but no longer than its link lives.
 fn stranded(ctx: &Ctx<'_>, taking: &Taking) -> Result<bool> {
     let space: Option<crate::space::SpaceRecord> = ctx
@@ -336,7 +349,7 @@ fn stranded(ctx: &Ctx<'_>, taking: &Taking) -> Result<bool> {
     let Some(space) = space else {
         return Ok(true);
     };
-    if space.state == crate::space::SpaceState::Removed
+    if (space.state == crate::space::SpaceState::Removed && !taking.may_be_redeemed())
         || crate::space_close::load(ctx.tx, taking.space)?.is_some()
     {
         return Ok(true);
@@ -375,11 +388,12 @@ fn give_up(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<()> {
     }
 }
 
-/// This endpoint returns to `space` after it was removed: like what it had queued, no deposit that
-/// waits is for the members of now. One whose message was sequenced is with those of that time.
+/// On readmission, never resend old plain content. A secret is in custody,
+/// not in its notice. Keep the obligation to settle it with the broker and
+/// announce a pending activation through the current space's send gates.
 pub(crate) fn abandon(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     for (key, taking) in ctx.tx.scan::<Taking>(TAKING, &[])? {
-        if taking.space != space || taking.stage == Stage::Abandoned {
+        if taking.space != space || taking.stage == Stage::Abandoned || taking.may_be_redeemed() {
             continue;
         }
         if let Stage::Sending(outbox) = taking.stage
@@ -408,6 +422,11 @@ fn send(ctx: &mut Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<Option<crate
             put(ctx, id, taking, Stage::Redeemed { retry: ctx.now })?;
         }
         return Ok(None);
+    }
+    if taking.secret {
+        // The receiver may have a new consent manifest since screening, in
+        // particular on readmission. Never send on the old authority alone.
+        consents(ctx, taking.space, taking.acceptance.statement.importer)?;
     }
     let sealed: SealedLocal = ctx
         .tx
@@ -652,6 +671,11 @@ impl BrokerClient {
         let hold = self
             .endpoint
             .run(move |ctx| {
+                if current.may_be_redeemed()
+                    && crate::space::load(ctx.tx, space)?.state == crate::SpaceState::Removed
+                {
+                    return Ok(true);
+                }
                 if stranded(ctx, &current)? {
                     // The broker answers no question of somebody who is not a member.
                     return give_up(ctx, id, &current).map(|()| true);
@@ -678,6 +702,7 @@ impl BrokerClient {
             )
             .await?;
         let result: DepositResult = rtk_codec::from_slice(&frame.body)?;
+        rtk_env::failpoint!("endpoint.deposit.redeemed")?;
         self.endpoint
             .run(move |ctx| {
                 // Another pass may have been told the same meanwhile, and gone on.
@@ -770,7 +795,18 @@ impl BrokerClient {
                 return self
                     .endpoint
                     .run(move |ctx| {
+                        // Another pass may already have requeued or finished this notice.
+                        if ctx
+                            .tx
+                            .get::<Taking>(TAKING, &id)?
+                            .is_none_or(|current| current.stage != taking.stage)
+                        {
+                            return Ok(());
+                        }
                         crate::outbox::forget_body(ctx.tx, outbox.key())?;
+                        if taking.secret && outcome == Outcome::NotAdmitted {
+                            return put(ctx, id, &taking, Stage::Redeemed { retry: ctx.now });
+                        }
                         let Some(wait) = resend_after(&outcome, taking.failures) else {
                             return give_up(ctx, id, &taking);
                         };
@@ -919,6 +955,11 @@ impl BrokerClient {
                 if taking.stage != Stage::Importing {
                     return Ok(());
                 }
+                // No acceptance has left here yet. Removal before this point
+                // still ends an unredeemed import.
+                if stranded(ctx, &taking)? {
+                    return give_up(ctx, task.id, &taking);
+                }
                 let text = format!(
                     "Sealed secret {name:?} deposited by {} is held by the receiver's custodian. \
                      It is not usable until its creator activates {proposal}",
@@ -969,13 +1010,7 @@ impl BrokerClient {
             .taking()
             .await?
             .into_iter()
-            .filter(|(_, taking)| {
-                taking.secret
-                    && matches!(
-                        taking.stage,
-                        Stage::Accepting | Stage::Redeemed { .. } | Stage::Sending(_)
-                    )
-            })
+            .filter(|(_, taking)| taking.may_be_redeemed())
             .map(|(id, taking)| DepositRef {
                 id,
                 link: taking.link,
