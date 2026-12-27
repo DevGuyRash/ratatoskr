@@ -734,6 +734,7 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     // A link admits a principal once: whoever was removed does not come back by itself through one
     // that admits several, from this device or another of theirs (§13.8).
     let mut admitted = false;
+    let mut pending = false;
     // Nor does a device the creator said no to, which the broker may not have heard yet.
     let mut barred = false;
     let waiting = ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())?;
@@ -756,15 +757,10 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
             None if anew => drop(decide(ctx, earlier, Decision::Lapsed)?),
             Some(Decision::Refuse) if anew => barred = true,
             Some(Decision::Admitted) => admitted = true,
-            Some(Decision::Admit) if anew && join_flow::let_go(ctx, exchange)? => {}
-            Some(Decision::Admit) => {
-                admitted |= join_flow::progress(ctx, exchange)?.is_some_and(|progress| {
-                    matches!(
-                        progress.status,
-                        crate::JoinStatus::Pending | crate::JoinStatus::Admitted
-                    )
-                });
-            }
+            Some(Decision::Admit) if !anew => pending = true,
+            // The outbox still owns the Add. Leave this reservation at the broker
+            // for the next poll, with its original deadline.
+            Some(Decision::Admit) if !join_flow::let_go(ctx, exchange)? => return Ok(true),
             _ => {}
         }
     }
@@ -784,6 +780,12 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         || !record.policy.stands(&declaration, ctx.now)
     {
         decide(ctx, waiting, Decision::Refuse)?;
+        return Ok(true);
+    }
+    if pending {
+        // Another device has the first invitation. Free this place without barring
+        // the device in case that invitation never leads to an admission.
+        decide(ctx, waiting, Decision::Lapsed)?;
         return Ok(true);
     }
     let confidential = ConfidentialityLabel::HostConfidential;
