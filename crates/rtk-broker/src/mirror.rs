@@ -289,6 +289,31 @@ pub(crate) fn report(
     )
 }
 
+fn check_origin(
+    key: &VerifyingKey,
+    old: &WitnessedHeads,
+    heads: &WitnessedHeads,
+    steps: &[Signed<Succession>],
+) -> BrokerResult<()> {
+    if old.origin == heads.origin {
+        return Ok(());
+    }
+    let mut origin = &old.origin;
+    for signed in steps {
+        let step = signed.verify(key)?;
+        if step.log_key != heads.log_key {
+            return Err(invalid());
+        }
+        if step.from == *origin {
+            origin = &step.to;
+        }
+    }
+    if origin != &heads.origin {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    Ok(())
+}
+
 pub(crate) struct Replica {
     digest: [u8; 32],
     stored: u64,
@@ -340,19 +365,7 @@ impl Replica {
         if let Some(old) = &prior
             && heads.origin != old.origin
         {
-            let mut origin = &old.origin;
-            for signed in steps {
-                let step = signed.verify(&self.key)?;
-                if step.log_key != heads.log_key {
-                    return Err(invalid());
-                }
-                if step.from == *origin {
-                    origin = &step.to;
-                }
-            }
-            if origin != &heads.origin {
-                return Err(BrokerError::refused(Outcome::PolicyDenied));
-            }
+            check_origin(&self.key, old, heads, steps)?;
             heads.check_after_succession(old, now)?;
         } else {
             heads.check_extension(prior.as_ref(), now)?;
@@ -674,23 +687,25 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     // A larger position alone proves no extension. Check each old anchor
     // against the decrypted entry at exactly that position in the returned chain.
     let mut anchors = std::collections::BTreeMap::new();
-    let mut include = |snapshot: &WitnessedHeads| -> BrokerResult<()> {
+    let mut include = |snapshot: &WitnessedHeads, partner: Option<&str>| -> BrokerResult<()> {
         for (kind, head) in streams(snapshot) {
-            if let Some(hash) = anchors.insert((kind, head.scope, head.position), head.hash)
-                && hash != head.hash
+            if let Some((hash, _)) = anchors.insert(
+                (kind, head.scope, head.position),
+                (head.hash, partner.map(str::to_owned)),
+            ) && hash != head.hash
             {
                 return Err(invalid());
             }
         }
         Ok(())
     };
-    include(&expected)?;
+    include(&expected, None)?;
     let pending = config.state.dir.join(PENDING);
     if pending.try_exists().map_err(|_| invalid())? {
         let interrupted = read_heads(&pending)?;
         interrupted.check_extension(Some(&expected), SystemClock.now())?;
         heads.check_extension(Some(&interrupted), SystemClock.now())?;
-        include(&interrupted)?;
+        include(&interrupted, None)?;
     }
     let dir = tempfile::tempdir_in(&config.state.dir).map_err(|_| invalid())?;
     let staging = database(&dir.path().join("download"))?;
@@ -712,10 +727,20 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
                 unchecked.push(pin.name.clone());
                 continue;
             };
-            if other.policy != expected.policy || other.log_key != expected.log_key {
-                return Err(invalid());
+            if other.policy != expected.policy
+                || other.log_key != expected.log_key
+                || streams(&other).next().is_none()
+                || (other.origin != heads.origin
+                    && steps(&config.state.dir)
+                        .and_then(|history| {
+                            check_origin(&keys.verifying_key(), &other, &heads, &history)
+                        })
+                        .is_err())
+                || other.check_extension(None, SystemClock.now()).is_err()
+            {
+                unchecked.push(pin.name.clone());
+                continue;
             }
-            other.check_extension(None, SystemClock.now())?;
             if let Some((kind, h)) = streams(&other).find(|(kind, h)| {
                 positions
                     .get(&(*kind, h.scope))
@@ -729,8 +754,16 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
                     h.position
                 )));
             }
-            heads.check_extension(Some(&other), SystemClock.now())?;
-            include(&other)?;
+            let contradicts = |_| {
+                BrokerError::Config(format!(
+                    "{} has verified heads that contradict the selected copy. Preserve both copies and stay offline",
+                    pin.name
+                ))
+            };
+            heads
+                .check_after_succession(&other, SystemClock.now())
+                .map_err(contradicts)?;
+            include(&other, Some(&pin.name)).map_err(contradicts)?;
         }
         Ok::<_, BrokerError>(unchecked)
     };
@@ -787,7 +820,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     let (compared, downloaded) = tokio::join!(compare, download);
     let unchecked = compared?;
     let counts = downloaded?;
-    for ((kind, scope, position), hash) in anchors {
+    for ((kind, scope, position), (hash, partner)) in anchors {
         let actual = if position == 0 {
             EntryHash::GENESIS
         } else {
@@ -795,6 +828,11 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             item.verify(&keys.verifying_key())?.head.hash
         };
         if actual != hash {
+            if let Some(name) = partner {
+                return Err(BrokerError::Config(format!(
+                    "{name} contradicts the returned chain at {scope:?} position {position}. Preserve both copies and stay offline"
+                )));
+            }
             return Err(invalid());
         }
     }
@@ -839,7 +877,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     );
     if !unchecked.is_empty() {
         report.push_str(&format!(
-            " Could not compare with {}. Preserve any later evidence.",
+            " {} could not be compared. Preserve any later evidence.",
             unchecked.join(", ")
         ));
     }

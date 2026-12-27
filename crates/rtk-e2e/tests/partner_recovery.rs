@@ -178,13 +178,13 @@ async fn journey(publish: bool) {
     )
     .await;
     home.stores = Stores::named(&env, "restored").await;
-    let path = home.config(
-        &env,
-        &ca,
-        &[remote.as_peer(&ca)],
-        &[&env.org.anchor, &other.anchor],
-        "",
-    );
+    let third_org = Org::new(false);
+    let third = Site::other(&env, &ca, "third.peers.test", third_org.id, "third.example").await;
+    let mut partners = vec![remote.as_peer(&ca)];
+    if !publish {
+        partners.push(third.as_peer(&ca));
+    }
+    let path = home.config(&env, &ca, &partners, &[&env.org.anchor, &other.anchor], "");
     let text = std::fs::read_to_string(&path).unwrap();
     let (before, rest) = text.split_once("[journal.authority]").unwrap();
     let (_, after) = rest.split_once("[trust]").unwrap();
@@ -217,8 +217,31 @@ async fn journey(publish: bool) {
     std::fs::write(&configuration.retained_heads, older).unwrap();
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
     let holder = remote.start(&env, pins.clone(), options()).await;
+    let third_holder = if !publish {
+        // The third partner holds a set of heads that is not of this log at all.
+        let scope = rtk_proto::Scope::Deployment;
+        let foreign = witnessed(&[rtk_proto::JournalHead::genesis(scope)], &log_key(7));
+        let name = data_encoding::HEXLOWER.encode(home.id().as_bytes());
+        let folder = env.path(&third.stores.state).join("peer-heads");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join(format!("{name}.rce")),
+            rtk_codec::to_vec(&foreign).unwrap(),
+        )
+        .unwrap();
+        rusqlite::Connection::open(folder.join(format!("{name}.db")))
+            .unwrap()
+            .execute_batch("CREATE TABLE entries(stream BLOB NOT NULL, pos INTEGER NOT NULL, sealed BLOB NOT NULL, PRIMARY KEY(stream,pos)) WITHOUT ROWID;")
+            .unwrap();
+        Some(third.start(&env, pins.clone(), options()).await)
+    } else {
+        None
+    };
     let error = recover(&config, Source::File(&earlier)).await.unwrap_err();
-    assert!(error.to_string().contains("ahead"), "{error}");
+    assert!(
+        error.to_string().contains("ahead") && error.to_string().contains(&remote.name),
+        "{error}"
+    );
     assert_eq!(
         recover(&config, Source::Partner(&remote.name))
             .await
@@ -227,6 +250,13 @@ async fn journey(publish: bool) {
     );
     let summary = std::fs::read_to_string(directory.join("partner-return.txt")).unwrap();
     assert!(summary.contains("seconds old") && summary.contains("additional entries"));
+    if let Some(third_holder) = third_holder {
+        assert!(
+            summary.contains("third.peers.test could not be compared"),
+            "{summary}"
+        );
+        third_holder.stop().await;
+    }
     let pending = directory.join("partner-recovery.rce");
     let note = std::fs::read(&pending).unwrap();
     let launched = rtk_broker::launch(&config, true).await.unwrap();
