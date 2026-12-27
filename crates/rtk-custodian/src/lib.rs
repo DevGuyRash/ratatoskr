@@ -90,6 +90,7 @@ pub mod lifecycle;
 pub mod model;
 mod named;
 mod net;
+pub mod pair;
 pub use model::ModelReservation;
 pub mod protocol;
 mod remote_config;

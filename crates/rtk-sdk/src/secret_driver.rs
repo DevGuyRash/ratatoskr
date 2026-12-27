@@ -103,6 +103,17 @@ pub async fn verify(
     sdk.secret_consented(message, uses).await?;
     // Fellow recipients sign the reservations of a sequenced budget.
     let mut relay_signers = Vec::new();
+    if let Some(delivery) = &bundle.pair {
+        let key = delivery.proof.statement.source;
+        let signer = sdk
+            .custodian_statement_key(gift.creator, key, source)
+            .await?;
+        delivery
+            .proof
+            .verify(&signer)
+            .map_err(|_| SdkError::Outcome(Outcome::SignatureInvalid))?;
+        relay_signers.push((key, signer));
+    }
     let mut sources = vec![(gift.creator, Some(gift.device))];
     if let Some(root) = &bundle.root {
         let mut parent = root;

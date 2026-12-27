@@ -43,6 +43,37 @@ pub fn reviewed(adapter: &str) -> String {
     rtk_custodian::adapter::review_identity(adapter)
 }
 
+#[cfg(feature = "adapter-reference")]
+pub fn review_read(custodian: &Custodian, origin: &str) {
+    use rtk_custodian::adapter::twin_review::{Acceptance, Review};
+    let review = Review {
+        build: reviewed("acme-http"),
+        operation: "get_order".into(),
+        origin: origin.into(),
+        token_url: format!("{origin}/token"),
+        reviewer: "fixture".into(),
+        date: "2026-01-01".into(),
+        open_findings: vec![],
+        independent_issuance: true,
+        identical_scope: true,
+        identity_blind: true,
+        projection_reviewed: true,
+    };
+    let signer = SigningKey::generate(&mut OsRng, KeyClass::ReleaseSigner);
+    let signers = rtk_kt::ReleaseSignerSet::new(vec![signer.verifying_key()], 1).unwrap();
+    let signature =
+        rtk_kt::sign_release(&signer, "fixture/log", 0, &review.artifact().unwrap()).unwrap();
+    custodian
+        .accept_reference_review(
+            Acceptance {
+                review,
+                signatures: vec![signature],
+            },
+            &signers,
+        )
+        .unwrap();
+}
+
 pub const START: Timestamp = Timestamp::from_millis(1_791_000_000_000);
 
 pub fn principal(n: u8) -> PrincipalId {
@@ -116,6 +147,7 @@ impl Creator {
     pub fn bundle(&self, policy: &UsePolicy, now: Timestamp) -> Vec<u8> {
         let holder = SigningKey::generate(&mut OsRng, KeyClass::Session).verifying_key();
         PolicyBundle {
+            pair: None,
             policy: policy.clone(),
             root: None,
             relays: vec![],
@@ -955,6 +987,8 @@ pub async fn run_child() {
     let custodian = Custodian::open(config).await.unwrap();
     #[cfg(feature = "test-support")]
     custodian.vouch_for_recipients();
+    #[cfg(feature = "adapter-reference")]
+    review_read(&custodian, &origin);
     let call: ChildCall = rtk_codec::from_slice(&std::fs::read(dir.join("call")).unwrap()).unwrap();
     let answer = match call {
         ChildCall::Generate(args) => {

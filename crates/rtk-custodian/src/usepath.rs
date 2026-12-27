@@ -880,15 +880,47 @@ impl Custodian {
             let digest = request_digest(request, content, policy.digest()?)?;
             let reflection = txn.reflection().clone();
             let twin = record.twin.and_then(|_| txn.twin(&request.handle).cloned());
+            if let Some(pair) = &record.bundle.pair
+                && pair.proof.statement.second == request.handle
+            {
+                return Err(Error::denied("a companion cannot be used alone"));
+            }
+            let paired = prepared.clause.class == UseClass::Mediated(MraClass::Mra2);
+            if paired {
+                let issuer = record
+                    .bundle
+                    .pair
+                    .as_ref()
+                    .map(|p| p.proof.statement.issuer.as_str());
+                if !self.twin_reviewed(&prepared.clause, issuer) {
+                    return Err(Outcome::CapabilityAbsent.into());
+                }
+                if policy.require_charged
+                    || prepared.clause.charged
+                    || (policy.high_value && twin.as_ref().is_some_and(|g| g.fallback()))
+                {
+                    return Err(Error::denied("no reviewed charged twin projection"));
+                }
+                if issuer.is_none()
+                    || !twin.as_ref().is_some_and(|gate| {
+                        gate.matches(&prepared.clause, record.lineage, policy.creator)
+                    })
+                {
+                    return Err(Outcome::TwinNotIndependent.into());
+                }
+            }
             let adapter_admission = prepared.adapter.as_ref().map(|adapter| {
-                let reviewed = self.inner.adapters.reviewed(adapter.manifest());
-                admission(
+                let reviewed = paired || self.inner.adapters.reviewed(adapter.manifest());
+                let mut admitted = admission(
                     adapter.as_ref(),
                     reviewed,
                     prepared,
                     &reflection,
                     twin.as_ref(),
-                )
+                );
+                admitted.issuer_can_mint_twin =
+                    paired || self.twin_reviewed(&prepared.clause, None);
+                admitted
             });
             let grant = match &call.facts.grant {
                 Some(g) => Some(VerifiedControllerGrant::verify(
@@ -1211,6 +1243,7 @@ impl Custodian {
                                 stage: AttemptStage::Journaled,
                                 settlement_url: None,
                                 settlement_client: None,
+                                pair: None,
                             },
                         );
                     }
@@ -1543,8 +1576,19 @@ impl Custodian {
         }
         let twin_gated = class == UseClass::Mediated(MraClass::Mra2) && record.twin.is_some();
         let result = if twin_gated {
-            self.twin_read(record, request, &prepared, &admitted, value, now)
+            match self
+                .twin_read(record, request, &prepared, &admitted, value)
                 .await
+            {
+                Ok(release @ Release::Ready(..)) => match self
+                    .deliver_into_cell(cell_id, record, output_provenance(class, false))
+                    .await
+                {
+                    Ok(()) => Ok(release),
+                    Err(error) => Ok(release.refused(error)),
+                },
+                other => other,
+            }
         } else {
             let check = self.release_check(record, &prepared).await?;
             let scrubber = release_scrubber(
@@ -1850,7 +1894,13 @@ impl Custodian {
         let stamp = admitted.count();
         let (signed, output, echo) = self
             .transact(|txn, _| {
-                let (output, echo) = release.decide(txn, record.lineage);
+                let (mut output, echo) = release.decide(txn, record.lineage);
+                if output.is_ok()
+                    && admitted.class() == UseClass::Mediated(MraClass::Mra2)
+                    && let Err(error) = self.check_pair_release(txn, record)
+                {
+                    output = Err(error);
+                }
                 if let Some(attempt) = attempt
                     && let Some(binding) = txn.attempt_mut(&attempt.key)
                 {

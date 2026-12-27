@@ -23,6 +23,9 @@ const ENVELOPE_INFO_V2: &[u8] = b"ratatoskr.secret.envelope/v2";
 /// child the owner's root policy and the custodian-signed relay chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyBundle {
+    /// A signed, inseparable twin delivery (§7.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<Box<crate::pair::Delivery>>,
     /// The policy in force for this envelope (the relay chain's tip for a child).
     pub policy: UsePolicy,
     /// The owner's original policy, for a relayed child.
