@@ -590,3 +590,141 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
     client.close().await;
     world::shutdown(w).await;
 }
+
+/// The requester queues its signed cancellation offline. The broker's order,
+/// including intervening claims and declines, decides when work stopped.
+async fn queued_cancel(claim_first: bool) {
+    use rtk_delivery::SafetyCommand;
+    let w = world::world().await;
+    let space = world::bare_space(&w).await;
+    let BetweenWorkers {
+        first,
+        first_client,
+        bob,
+        client,
+        request,
+    } = if claim_first {
+        after_first_decline(&w, space).await
+    } else {
+        after_first_claim(&w, space).await
+    };
+    let worker = &w.alice.endpoint;
+    let thread = worker.space_info(space).await.unwrap().main_thread;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .is_some_and(|r| r.claim.is_none() == claim_first)
+    })
+    .await;
+    let mut input = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "working input".into(),
+            supersedes: None,
+        }),
+    );
+    input.request = Some(rtk_sdk::RequestHeader {
+        request_id: request,
+        parent: None,
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
+    input.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::OnOperationalClose]),
+        hide_until_floor: false,
+    });
+    let input = bob.endpoint.send(input).await.unwrap();
+    client.wait_accepted(input, WAIT).await.unwrap();
+    let target = bob.endpoint.sent_ref(input).await.unwrap();
+    eventually(worker, || async { worker.body(target).await.is_ok() }).await;
+    client.close().await;
+    let cancel = bob
+        .endpoint
+        .safety_control(
+            space,
+            SafetyCommand::Cancel {
+                request,
+                cleanup: Vec::new(),
+                reason: "stop".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let generation = Generation(2);
+    if claim_first {
+        let id = worker
+            .claim(space, thread, request, generation)
+            .await
+            .unwrap();
+        w.client.wait_accepted(id, WAIT).await.unwrap();
+    } else {
+        let id = first
+            .endpoint
+            .release_claim(space, thread, request, Generation(1))
+            .await
+            .unwrap();
+        first_client.wait_accepted(id, WAIT).await.unwrap();
+    }
+    let client = world::connect(&w, &bob);
+    client.connected(WAIT).await.unwrap();
+    let at = client.wait_accepted(cancel, WAIT).await.unwrap();
+    eventually(worker, || async {
+        worker.space_info(space).await.unwrap().cursor >= at
+    })
+    .await;
+    let stored = async || {
+        w.primary
+            .read_space_from(space, target.seq, 1)
+            .await
+            .unwrap()
+            .first()
+            .is_some_and(|row| row.seq == target.seq)
+    };
+    if claim_first {
+        assert!(worker.cancellation(space, request).await.unwrap().is_some());
+        assert!(
+            worker.body(target).await.is_ok(),
+            "a request to stop is not a stop"
+        );
+        assert!(stored().await);
+        for command in [
+            SafetyCommand::AcknowledgeCancellation {
+                request,
+                generation,
+            },
+            SafetyCommand::Stopped {
+                request,
+                generation,
+            },
+        ] {
+            let id = worker.safety_control(space, command).await.unwrap();
+            w.client.wait_accepted(id, WAIT).await.unwrap();
+        }
+    }
+    eventually(worker, || async {
+        !stored().await && !worker.message_tombstones(target).await.unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        worker.body(target).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
+    first_client.close().await;
+    client.close().await;
+    world::shutdown(w).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_cancellation_waits_for_the_intervening_holder_to_stop() {
+    queued_cancel(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_cancellation_closes_after_an_intervening_decline() {
+    queued_cancel(false).await;
+}

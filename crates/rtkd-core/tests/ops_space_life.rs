@@ -28,7 +28,10 @@ struct Life {
 
 impl Life {
     async fn new() -> Self {
-        let f = Fixture::new().await;
+        Self::with_fixture(Fixture::new().await).await
+    }
+
+    async fn with_fixture(f: Fixture) -> Self {
         let mut api = Vec::new();
         for (dir, member) in f.dirs.iter().zip(&f.members) {
             api.push(Api::start(dir.path(), member.clone()).await);
@@ -2045,5 +2048,89 @@ async fn a_cut_parent_still_stops_its_claimed_child() {
     }
     let next = life.send(0, life.message("after the cut", None)).await;
     until(async || life.read(2, next).await.is_ok()).await;
+    life.close().await;
+}
+
+/// The broker cannot rely on an ancestor missing from the shared cut.
+/// A reader catching up after cancellation must still get the input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_broker_preserves_a_cut_child_for_an_offline_reader() {
+    let mut life = Life::with_fixture(Fixture::with_members(4).await).await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let space = life.space();
+    let parent = life.ask(235, None).await;
+    let child = life.ask_under(236, None, Some(parent)).await;
+    life.answer(parent, b"done").await;
+    for resolve in [false, true] {
+        let id = life.f.members[0]
+            .endpoint()
+            .dispute_request(space, parent, "checked".into(), resolve)
+            .await
+            .unwrap();
+        life.accepted(0, id).await;
+    }
+    support::admit(
+        &life.f.members[0],
+        &life.f.members[2],
+        &life.f.members[1],
+        space,
+    )
+    .await;
+    drop(life.api.remove(1));
+    drop(life.f.members.remove(1));
+    let input = life
+        .about(
+            0,
+            child,
+            "child still open",
+            Some(BurnTrigger::OnOperationalClose),
+            None,
+        )
+        .await;
+    until(async || life.read(1, input).await.is_ok()).await;
+    let owner = life.f.members[0].endpoint();
+    let cancel = owner
+        .safety_control(
+            space,
+            rtk_delivery::SafetyCommand::Cancel {
+                request: parent,
+                cleanup: vec![],
+                reason: "stop descendants".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let stopped = life.accepted(0, cancel).await;
+    support::admit(
+        &life.f.members[0],
+        &life.f.members[2],
+        &life.f.members[1],
+        space,
+    )
+    .await;
+    let runtime = support::open_runtime(life.f.dirs[1].path()).await;
+    support::connect(&runtime, &life.f.address).await;
+    let reader = runtime.endpoint();
+    until(async || reader.space_info(space).await.unwrap().cursor >= stopped.seq).await;
+    assert!(
+        life.host(input).await.is_some(),
+        "broker used a retired edge"
+    );
+    assert!(reader.body(input).await.is_ok());
+    assert!(life.read(1, input).await.is_ok());
+    let late = life.f.members[2].endpoint();
+    assert!(late.history_entry(input).await.unwrap().is_none());
+    let next = life
+        .about(
+            0,
+            child,
+            "still open after admission",
+            Some(BurnTrigger::OnOperationalClose),
+            None,
+        )
+        .await;
+    until(async || late.body(next).await.is_ok() && reader.body(next).await.is_ok()).await;
+    assert!(life.host(next).await.is_some());
+    drop(runtime);
     life.close().await;
 }
