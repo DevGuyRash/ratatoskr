@@ -819,29 +819,43 @@ pub(crate) fn retire_one(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -
     let me = ctx.principal()?;
     let header = &held.header.statement;
     let record = space::load(ctx.tx, message.space)?;
-    let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
     let mut copy: RecipientCopy = ctx
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
-    let facts = match cause {
-        LocalBurn::Own => TriggerFacts::own_copy(message, me, ctx.now, envelope.generation),
-        LocalBurn::Source => TriggerFacts::source_burn(message, me),
-        LocalBurn::Consumed => TriggerFacts::consumed(message, me, &header.burn_class)?,
+    let decision =
+        crate::space_management::message_envelope(ctx.tx, &record, header).and_then(|envelope| {
+            let facts = match cause {
+                LocalBurn::Own => TriggerFacts::own_copy(message, me, ctx.now, envelope.generation),
+                LocalBurn::Source => TriggerFacts::source_burn(message, me),
+                LocalBurn::Consumed => TriggerFacts::consumed(message, me, &header.burn_class)?,
+            };
+            Ok(copy
+                .evaluate(&envelope, &header.burn_class, ctx.now, facts)?
+                .burn)
+        });
+    // A destination policy conflict must not roll back the original burn
+    // and every other destination in the same authenticated feed.
+    let burn = match decision {
+        Ok(burn) => Some(burn),
+        Err(error) if matches!(cause, LocalBurn::Source) && receive::item_error(&error) => {
+            copy.defer_source_burn();
+            None
+        }
+        Err(error) => return Err(error),
     };
-    let decision = copy.evaluate(&envelope, &header.burn_class, ctx.now, facts)?;
     ctx.tx.put(kind::COPY, &key, &copy)?;
-    match decision.burn {
-        BurnDecision::Delete(_) => {
+    match burn {
+        Some(BurnDecision::Delete(_)) => {
             receive::burn_copy_only(ctx, message.space, message.seq)?;
             Ok(true)
         }
-        BurnDecision::Hide { .. } => {
+        Some(BurnDecision::Hide { .. }) | None => {
             let first = !ctx.tx.exists(PENDING_LOCAL, &key)?;
             ctx.tx.put(PENDING_LOCAL, &key, &message)?;
             Ok(first)
         }
-        BurnDecision::Keep => Ok(false),
+        Some(BurnDecision::Keep) => Ok(false),
     }
 }
 
@@ -864,7 +878,12 @@ pub(crate) fn settle_local(ctx: &Ctx<'_>) -> Result<()> {
             return Ok(());
         }
         for (key, message) in page {
-            let _ = retention_gate(ctx, message)?;
+            if let Err(error) = retention_gate(ctx, message) {
+                if !receive::item_error(&error) {
+                    return Err(error);
+                }
+                tracing::debug!(outcome=%error.outcome(),"local deletion deferred");
+            }
             after = Some(key);
         }
     }
