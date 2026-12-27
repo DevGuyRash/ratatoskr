@@ -1396,6 +1396,16 @@ async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
     assert_eq!(author.endpoint.reply_state(allowed).await.unwrap(), visible);
     assert_eq!(author.endpoint.reply_state(early).await.unwrap(), hidden);
 
+    // A valid withdrawal applies to later quotes only.
+    relax(DerivativeValue::Deny).await;
+    let after_withdrawal = quote(13).await;
+    assert_eq!(
+        author.endpoint.reply_state(after_withdrawal).await.unwrap(),
+        hidden
+    );
+    // Reopen before the veto. The veto suspends its signing key
+    // for the rest of the window, so no later signing is possible.
+    relax(DerivativeValue::Allow).await;
     // A device can relay a proposal even after its controller window
     // was vetoed. It must not displace the preceding valid decision.
     let body = ControllerStatementBody::DerivativeRelax {
@@ -1436,19 +1446,12 @@ async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
         .await
         .unwrap();
     client.wait_accepted(id, WAIT).await.unwrap();
-    let after_veto = quote(13).await;
+    let after_veto = quote(14).await;
     assert_eq!(
         author.endpoint.reply_state(after_veto).await.unwrap(),
         visible
     );
 
-    // A valid withdrawal applies to later quotes only.
-    relax(DerivativeValue::Deny).await;
-    let after_withdrawal = quote(14).await;
-    assert_eq!(
-        author.endpoint.reply_state(after_withdrawal).await.unwrap(),
-        hidden
-    );
     client.close().await;
     author.reopen(&pki).await;
     assert_eq!(
