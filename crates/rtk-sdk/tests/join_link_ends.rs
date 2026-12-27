@@ -858,6 +858,16 @@ fn pass_through(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn link_order_older_collection_cannot_replace_an_approved_guest() {
     let _turn = turn().await;
+    older_collection(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recorded_no_keeps_an_older_collection_from_asking_again_after_the_guest_was_told() {
+    let _turn = turn().await;
+    older_collection(true).await;
+}
+
+async fn older_collection(declined: bool) {
     let world = world().await;
     let (space, thread, _bob, bob_client) = room(&world).await;
     let (guest, client) = stranger(&world, 453).await;
@@ -876,12 +886,24 @@ async fn link_order_older_collection_cannot_replace_an_approved_guest() {
         let second = redeem(&world, &guest, &url).await.unwrap();
         guest.endpoint.drive_pending_joins(&client).await.unwrap();
         alice.drive_pending_joins(&world.client).await.unwrap();
-        decide(&world, link, &second, CeremonyDecision::Confirm).await;
+        if declined {
+            decide(&world, link, &second, CeremonyDecision::Decline).await;
+            let parties = [(alice, &world.client), (&guest.endpoint, &client)];
+            drive(&parties, "the newer exchange is over", || async {
+                status(alice, &second).await == JoinStatus::NotAdmitted
+                    && status(&guest.endpoint, &second).await == JoinStatus::NotAdmitted
+            })
+            .await;
+        } else {
+            decide(&world, link, &second, CeremonyDecision::Confirm).await;
+        }
     };
     assert!(held_pass(alice, &world.client, &mut pause, newer));
     assert!(alice.link_redeemers(link).await.unwrap().is_empty());
     assert!(alice.join_progress(first.request).await.unwrap().is_none());
-    admit(&world, link, &url, &guest, &client).await;
+    if !declined {
+        admit(&world, link, &url, &guest, &client).await;
+    }
     client.stop().await.ok();
     bob_client.stop().await.ok();
     shutdown(world).await;

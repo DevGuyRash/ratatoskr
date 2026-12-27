@@ -138,6 +138,11 @@ impl Flow {
     fn awaits_guest(&self) -> bool {
         self.invites() || matches!(self.phase, Phase::Consume { .. })
     }
+    /// This device approved the redemption and has not yet settled the use or the Add.
+    fn approving(&self) -> Option<LinkId> {
+        self.link
+            .filter(|_| self.awaits_guest() || matches!(self.phase, Phase::Commit { .. }))
+    }
     /// Whether nobody comes in by this exchange any more, and the other side is about to hear it.
     fn turns_away(&self) -> bool {
         matches!(
@@ -338,7 +343,7 @@ fn settle(ctx: &Ctx<'_>, asked: &crate::join::PendingJoinRequest) -> Result<()> 
 pub(crate) fn known(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
     ctx.tx.exists(FLOW, request.as_bytes())
 }
-fn running(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
+pub(crate) fn running(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
     let flow = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?;
     Ok(flow.is_some_and(|flow| flow.progress.status == JoinStatus::Pending))
 }
@@ -396,9 +401,6 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     if let Some(link) = flow.link {
         crate::link_join::forget_credential(ctx, link)?;
         crate::link_refusal::forget(ctx, request)?;
-        if flow.progress.status != JoinStatus::Admitted {
-            crate::link_join::forget_redeemer(ctx, link, request)?;
-        }
     }
     crate::join::forget_own(ctx, flow.progress.request)?;
     ctx.tx.delete(
@@ -452,9 +454,7 @@ fn follow_ending(ctx: &mut Ctx<'_>, request: RequestId) -> Result<()> {
 /// End an exchange without an admission. A failed Add spent the use, but a withdrawal
 /// still has to reach the broker, even if the deadline passed while we waited for the Add.
 fn give_up(ctx: &Ctx<'_>, flow: &mut Flow) -> Result<()> {
-    if let Some(link) = flow.link
-        && (flow.awaits_guest() || matches!(flow.phase, Phase::Commit { .. }))
-    {
+    if let Some(link) = flow.approving() {
         return release(ctx, link, flow, AfterSend::Declined);
     }
     terminal(ctx, flow, JoinStatus::NotAdmitted)
@@ -1004,7 +1004,7 @@ impl Endpoint {
             if let Err(error) = result {
                 let outcome = error.outcome();
                 let over = sends && outcome == Outcome::CasConflict;
-                if waits_for_retry(&error) && !over {
+                if matches!(began.phase, Phase::Refuse(_)) || waits_for_retry(&error) && !over {
                     tracing::debug!(%request, %outcome, "join waits for retry");
                 } else {
                     let ended = self.run_changed(move |ctx| {
@@ -1026,19 +1026,19 @@ impl Endpoint {
                             } else {
                                 JoinStatus::Failed(outcome.clone())
                             };
-                            if let Some(recipient) = requester {
-                                let next = match status {
-                                    JoinStatus::NotAdmitted => AfterSend::Declined,
-                                    _ => AfterSend::Failed(outcome),
-                                };
-                                if let Some(link) = flow.link {
-                                    // Rejecting the offer is a rule's no. Failure to use the
-                                    // ticket is not a judgment of the guest.
-                                    if matches!(flow.phase, Phase::Offer { .. }) {
-                                        crate::link_join::end_yes(ctx, link, request, true)?;
-                                    }
-                                    return release(ctx, link, &mut flow, next);
+                            let next = match status {
+                                JoinStatus::NotAdmitted => AfterSend::Declined,
+                                _ => AfterSend::Failed(outcome),
+                            };
+                            if let Some(link) = flow.approving() {
+                                // Rejecting the offer is a rule's no. Failure to use the
+                                // ticket is not a judgment of the guest.
+                                if matches!(flow.phase, Phase::Offer { .. }) {
+                                    crate::link_join::end_yes(ctx, link, request, true)?;
                                 }
+                                return release(ctx, link, &mut flow, next);
+                            }
+                            if let Some(recipient) = requester {
                                 let given = permission::Which::Exchange(request);
                                 permission::end(ctx, flow.progress.space, given)?;
                                 flow.phase = Phase::Send {

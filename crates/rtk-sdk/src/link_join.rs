@@ -127,18 +127,30 @@ struct Redeemed {
 struct Waiting {
     declaration: Declaration,
     redemption: Signed<Redemption>,
-    /// When the exchange is over, as the broker says. A record of a build that counted a day of its
-    /// own has none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    until: Option<Timestamp>,
+    /// When the broker's reservation ends.
+    until: Timestamp,
     /// The ceremony its approval takes, where the link or the space's label asks for one.
     proposal: Option<ProposalId>,
     approval: Option<AdmissionApproval>,
     decision: Option<Decision>,
+    /// A withdrawal sequenced before this time still counts during catch-up.
+    invited_until: Option<Timestamp>,
 }
 impl Waiting {
-    fn until(&self) -> Timestamp {
-        ends(&self.declaration, self.until)
+    /// A late collection must not reopen a refused device's earlier redemption.
+    /// A lapse matters until the space has caught up with the end of the invitation.
+    fn needed_after_exchange(&self, ctx: &Ctx<'_>) -> Result<bool> {
+        if ctx.now >= ticket_end(ctx, &self.declaration)? {
+            return Ok(false);
+        }
+        if self.decision == Some(Decision::Refuse) {
+            return Ok(true);
+        }
+        let Some(until) = self.invited_until else {
+            return Ok(false);
+        };
+        let space = rtk_links::ticket::target_space(&self.declaration);
+        Ok(crate::receive::applied_until(ctx.tx, space)?.is_none_or(|at| at < until))
     }
 }
 /// When an exchange of the link `declaration` made is over: at the time the broker said, and with the
@@ -505,6 +517,10 @@ impl Endpoint {
                 if waiting.redemption.statement.exchange().map_err(mapped)? != request {
                     continue;
                 }
+                if waiting.decision == Some(Decision::Lapsed) && !join_flow::running(ctx, request)?
+                {
+                    return Ok(false);
+                }
                 match (waiting.decision, waiting.proposal) {
                     _ if !approve => {
                         let link = waiting.declaration.link;
@@ -563,37 +579,66 @@ pub(crate) fn confirmed(
 
 /// Start the exchange that admits or refuses `waiting`'s device.
 fn decide(ctx: &mut Ctx<'_>, mut waiting: Waiting, decision: Decision) -> Result<JoinProgress> {
-    let declaration = waiting.declaration.clone();
-    let redemption = waiting.redemption.statement.clone();
+    let declaration = &waiting.declaration;
+    let redemption = &waiting.redemption.statement;
     waiting.decision = Some(decision);
     if let Some(proposal) = waiting.proposal {
         ctx.tx
             .delete(crate::store::kind::PROPOSAL, proposal.as_bytes())?;
     }
     let request = redemption.exchange().map_err(mapped)?;
+    let target = rtk_links::ticket::target_space(declaration);
+    let expires = waiting.until;
+    let progress = if decision == Decision::Admit {
+        let of = crate::permission::Exchange {
+            request,
+            device: redemption.device,
+            key_package: None,
+            link: Some(declaration.link),
+            until: expires,
+        };
+        let invitation = space::invite_guest(ctx, target, redemption.principal, of)?;
+        waiting.invited_until = Some(expires.min(invitation.statement.expires));
+        join_flow::invite(
+            ctx,
+            target,
+            request,
+            expires,
+            redemption.principal,
+            invitation,
+        )?
+    } else {
+        join_flow::refuse(ctx, target, request, expires, redemption)?
+    };
     ctx.tx
         .put(WAITING, &waiting_key(declaration.link, request), &waiting)?;
-    let target = rtk_links::ticket::target_space(&declaration);
-    let expires = waiting.until();
-    if decision != Decision::Admit {
-        return join_flow::refuse(ctx, target, request, expires, &redemption);
+    Ok(progress)
+}
+
+/// Expiry or a new invitation may already have cleared the permission. The caller
+/// applies this control at its sequenced time, including after a restart.
+pub(crate) fn withdraw_earlier(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+) -> Result<()> {
+    for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        if held.redemption.statement.principal != person
+            || rtk_links::ticket::target_space(&held.declaration) != space
+            || held.invited_until.is_none_or(|until| ctx.now >= until)
+        {
+            continue;
+        }
+        match held.decision {
+            Some(Decision::Lapsed) => refuse(ctx, held)?,
+            Some(Decision::Admit) => {
+                let request = held.redemption.statement.exchange().map_err(mapped)?;
+                end_yes(ctx, held.declaration.link, request, true)?;
+            }
+            _ => {}
+        }
     }
-    let of = crate::permission::Exchange {
-        request,
-        device: redemption.device,
-        key_package: None,
-        link: Some(declaration.link),
-        until: expires,
-    };
-    let invitation = space::invite_guest(ctx, target, redemption.principal, of)?;
-    join_flow::invite(
-        ctx,
-        target,
-        request,
-        expires,
-        redemption.principal,
-        invitation,
-    )
+    Ok(())
 }
 
 /// Whether the ceremony `proposal` can still be answered.
@@ -613,14 +658,22 @@ pub(crate) fn ended(ctx: &mut Ctx<'_>, link: LinkId) -> Result<()> {
     Ok(())
 }
 
-/// Let go the redeemers whose ceremony lapsed without an answer.
+/// Let go the redeemers whose ceremony lapsed and discard decisions no longer needed.
 fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
-    for (_, waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+    for (key, waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
         if let Some(proposal) = waiting.proposal
             && waiting.decision.is_none()
             && !answerable(ctx, proposal)?
         {
             decide(ctx, waiting, Decision::Lapsed)?;
+        } else if matches!(waiting.decision, Some(Decision::Lapsed | Decision::Refuse))
+            && !waiting.needed_after_exchange(ctx)?
+            && !join_flow::running(
+                ctx,
+                waiting.redemption.statement.exchange().map_err(mapped)?,
+            )?
+        {
+            ctx.tx.delete(WAITING, &key)?;
         }
     }
     crate::link_enroll::lapse_unanswered(ctx)
@@ -718,10 +771,11 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     let mut waiting = Waiting {
         declaration: declaration.clone(),
         redemption: task.redemption,
-        until: Some(task.until),
+        until: ends(&declaration, Some(task.until)),
         proposal: None,
         approval: None,
         decision: None,
+        invited_until: None,
     };
     if admitted
         || barred
@@ -741,7 +795,7 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         return Ok(true);
     }
     let decision = TypedDecision::Admission(redemption.context(&declaration));
-    let expires = waiting.until();
+    let expires = waiting.until;
     let proposal = crate::ceremony::proposal(ctx.principal()?, &decision, ctx.now, expires)?;
     crate::ceremony::keep(ctx.tx, &proposal)?;
     waiting.proposal = Some(proposal.id);
@@ -959,6 +1013,7 @@ pub(crate) fn end_yes(
 ) -> Result<bool> {
     let mut held = load_waiting(ctx, link, request)?;
     if held.decision == Some(Decision::Admit) {
+        held.invited_until = held.invited_until.map(|until| until.min(ctx.now));
         held.decision = Some(match refused {
             true => Decision::Refuse,
             false => Decision::Lapsed,
@@ -966,16 +1021,6 @@ pub(crate) fn end_yes(
         ctx.tx.put(WAITING, &waiting_key(link, request), &held)?;
     }
     Ok(held.decision != Some(Decision::Admitted))
-}
-/// The exchange ended without a guest: what this device kept about the redeemer goes.
-pub(crate) fn forget_redeemer(ctx: &Ctx<'_>, link: LinkId, request: RequestId) -> Result<()> {
-    let key = waiting_key(link, request);
-    if let Some(held) = ctx.tx.get::<Waiting>(WAITING, &key)?
-        && held.decision != Some(Decision::Admitted)
-    {
-        ctx.tx.delete(WAITING, &key)?;
-    }
-    Ok(())
 }
 /// The creator's decision survives changes of phase, including an Add attempt.
 pub(crate) fn refused(ctx: &Ctx<'_>, link: LinkId, request: RequestId) -> Result<bool> {

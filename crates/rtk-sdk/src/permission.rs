@@ -430,7 +430,7 @@ pub(crate) fn end_elsewhere(ctx: &mut Ctx<'_>, space: SpaceId, person: Principal
 /// Another member ended what lets a person in. It changes nothing members agree on: whether it is
 /// heeded is each device's own matter.
 pub(crate) fn apply_ended(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     author: &crate::state_control::Author,
     bytes: &[u8],
@@ -446,6 +446,7 @@ pub(crate) fn apply_ended(
     {
         crate::contact::note_ended(ctx, space, person, author.principal)?;
         withdraw_all(ctx, &of_person(space, person))?;
+        crate::link_join::withdraw_earlier(ctx, space, person)?;
     }
     Ok(())
 }
@@ -531,7 +532,8 @@ impl crate::Endpoint {
         self.run(move |ctx| is_open(ctx, space, invitee, &digest))
             .await
     }
-    /// End the one `invitation` of this device. `cas-conflict` while somebody is being admitted by it.
+    /// End the one `invitation` of this device. `cas-conflict` while somebody is being admitted
+    /// by it or once its guest is in.
     pub async fn end_invitation(&self, invitation: &Signed<Invitation>) -> Result<()> {
         let digest = space::invitation_digest(invitation)?;
         let (space, invitee) = (invitation.statement.space, invitation.statement.invitee);
@@ -552,7 +554,7 @@ impl crate::Endpoint {
         .await
     }
     /// End every invitation of this device that lets `person` into `space`, and every approval of
-    /// what they asked. `cas-conflict` while one of them is being admitted by it.
+    /// what they asked. `cas-conflict` while they are being admitted or once they are a guest.
     pub async fn end_invitations(&self, space: SpaceId, person: PrincipalId) -> Result<()> {
         self.run_changed(move |ctx| {
             if space::find(ctx.tx, space)?.is_some_and(|record| record.policy.is_guest(person)) {
