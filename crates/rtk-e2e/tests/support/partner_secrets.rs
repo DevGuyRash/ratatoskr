@@ -401,6 +401,7 @@ async fn rotate(party: &Party, holder: &Custodian) {
         .unwrap();
     let identity = holder
         .rotate_key(&rtk_custodian::KeyRotation {
+            unopened: Vec::new(),
             old,
             new,
             device_key,

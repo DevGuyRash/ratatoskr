@@ -75,6 +75,15 @@ impl<'de> Deserialize<'de> for Meta {
     }
 }
 
+/// An endpoint envelope carried over a key rotation before first use.
+/// It confers no acceptance, budget or authority.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Deferred {
+    pub policy: rtk_secrets::policy::UsePolicy,
+    pub original: [u8; 32],
+    pub envelope: SecretEnvelope,
+}
+
 /// One secret this custodian can open.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct HandleRecord {
@@ -519,6 +528,7 @@ pub(crate) struct State {
     pub releases: ReleaseBook,
     pub reflection: ReflectionBook,
     pub issuance: IssuanceState,
+    pub deferred: BTreeMap<SecretHandleId, Deferred>,
     pub handles: BTreeMap<SecretHandleId, HandleRecord>,
     pub cells: BTreeMap<CellId, CellRecord>,
     /// Bound E2/E3 effects by external idempotency key.
@@ -551,6 +561,7 @@ impl State {
             releases: ReleaseBook::default(),
             reflection: ReflectionBook::default(),
             issuance: IssuanceState::default(),
+            deferred: BTreeMap::new(),
             handles: BTreeMap::new(),
             cells: BTreeMap::new(),
             attempts: BTreeMap::new(),

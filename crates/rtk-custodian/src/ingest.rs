@@ -1147,6 +1147,9 @@ impl Custodian {
             // those registers it and checks the same activation before it is usable there.
             let staged = staged.ok_or_else(|| Error::failed("staged import"))?;
             self.transact(|txn, _| {
+                if staged.custodian_key != self.keys().custodian_key() {
+                    return Err(Outcome::EpochStale.into());
+                }
                 txn.put_pending(policy.handle, pending(staged.clone()));
                 Ok(())
             })
@@ -1182,6 +1185,12 @@ impl Custodian {
                     )])
                 },
                 |txn, durable, grants| {
+                    if staged
+                        .as_ref()
+                        .is_some_and(|e| e.custodian_key != self.keys().custodian_key())
+                    {
+                        return Err(Outcome::EpochStale.into());
+                    }
                     let fp = Fingerprint::from_hmac(fingerprint);
                     let mut verifier = txn
                         .verifier

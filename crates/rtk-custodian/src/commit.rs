@@ -34,6 +34,7 @@ pub(crate) struct Txn<'s> {
     releases: Option<ReleaseBook>,
     reflection: Option<ReflectionBook>,
     issuance: Option<IssuanceState>,
+    deferred: BTreeMap<SecretHandleId, Option<Deferred>>,
     handles: BTreeMap<SecretHandleId, Option<HandleRecord>>,
     cells: BTreeMap<CellId, Option<CellRecord>>,
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
@@ -102,6 +103,7 @@ impl<'s> Txn<'s> {
             releases: None,
             reflection: None,
             issuance: None,
+            deferred: BTreeMap::new(),
             handles: BTreeMap::new(),
             cells: BTreeMap::new(),
             attempts: BTreeMap::new(),
@@ -127,6 +129,15 @@ impl<'s> Txn<'s> {
         self.issuance
             .get_or_insert_with(|| self.base.issuance.clone())
     }
+    keyed!(
+        deferred,
+        deferred_mut,
+        put_deferred,
+        remove_deferred,
+        deferred,
+        SecretHandleId,
+        Deferred
+    );
     keyed!(
         handle,
         handle_mut,
@@ -302,6 +313,7 @@ impl<'s> Txn<'s> {
             releases: self.releases,
             reflection: self.reflection,
             issuance: self.issuance,
+            deferred: self.deferred,
             handles: self.handles,
             cells: self.cells,
             attempts: self.attempts,
@@ -328,6 +340,7 @@ pub(crate) struct Changes {
     releases: Option<ReleaseBook>,
     reflection: Option<ReflectionBook>,
     issuance: Option<IssuanceState>,
+    deferred: BTreeMap<SecretHandleId, Option<Deferred>>,
     handles: BTreeMap<SecretHandleId, Option<HandleRecord>>,
     cells: BTreeMap<CellId, Option<CellRecord>>,
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
@@ -352,6 +365,7 @@ impl Changes {
             && self.releases.is_none()
             && self.reflection.is_none()
             && self.issuance.is_none()
+            && self.deferred.is_empty()
             && self.handles.is_empty()
             && self.cells.is_empty()
             && self.attempts.is_empty()
@@ -380,6 +394,7 @@ mod key {
     pub(super) const RELEASES: &str = "releases";
     pub(super) const ISSUANCE: &str = "issuance";
     pub(super) const REFLECTION: &str = "reflection";
+    pub(super) const DEFERRED: &str = "deferred/";
     pub(super) const HANDLE: &str = "handle/";
     pub(super) const CELL: &str = "cell/";
     pub(super) const ATTEMPT: &str = "attempt/";
@@ -789,7 +804,10 @@ impl Durable {
             key::REFLECTION => state.reflection = unseal(keys, name, sealed)?,
             key::ISSUANCE => state.issuance = unseal(keys, name, sealed)?,
             _ => {
-                if let Some(id) = local.strip_prefix(key::HANDLE) {
+                if let Some(id) = local.strip_prefix(key::DEFERRED) {
+                    let id = SecretHandleId::from_bytes(parse_hex(id)?);
+                    state.deferred.insert(id, unseal(keys, name, sealed)?);
+                } else if let Some(id) = local.strip_prefix(key::HANDLE) {
                     let id = SecretHandleId::from_bytes(parse_hex(id)?);
                     state.handles.insert(id, unseal(keys, name, sealed)?);
                 } else if let Some(id) = local.strip_prefix(key::CELL) {
@@ -928,6 +946,9 @@ impl Durable {
                 }
             };
         }
+        keyed!(deferred, key::DEFERRED, |id: &SecretHandleId| hex(
+            id.as_bytes()
+        ));
         keyed!(handles, key::HANDLE, |id: &SecretHandleId| hex(
             id.as_bytes()
         ));
@@ -1073,6 +1094,7 @@ impl Durable {
                 }
             }
         }
+        apply(&mut state.deferred, changes.deferred);
         apply(&mut state.handles, changes.handles);
         apply(&mut state.cells, changes.cells);
         apply(&mut state.attempts, changes.attempts);

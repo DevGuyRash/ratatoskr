@@ -1040,6 +1040,7 @@ async fn only_the_logged_certifier_rotates_and_the_old_publication_stops_working
             .unwrap()
         };
         ask(Some(Box::new(rtk_custodian::KeyRotation {
+            unopened: Vec::new(),
             old: certificate(old),
             new: certificate(next),
             device_key: key.verifying_key(),

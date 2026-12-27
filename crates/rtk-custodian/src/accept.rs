@@ -446,6 +446,9 @@ impl Custodian {
                     Ok(commands)
                 },
                 |txn, durable, grants| {
+                    if envelope.custodian_key != keys.custodian_key() {
+                        return Err(Outcome::EpochStale.into());
+                    }
                     if txn.registry().slot_terminated(policy.handle) {
                         return Err(Error::denied("expired, revoked or burned handle"));
                     }
@@ -681,6 +684,12 @@ impl Custodian {
                             revoked: false,
                         },
                     };
+                    if txn
+                        .deferred(&policy.handle)
+                        .is_some_and(|d| d.policy.generation <= policy.generation)
+                    {
+                        txn.remove_deferred(policy.handle);
+                    }
                     txn.put_handle(policy.handle, record.clone());
                     txn.close_ended_debits(self, &durable.state)?;
                     match watch {

@@ -746,7 +746,14 @@ impl Custodian {
         {
             return Ok(envelope);
         }
+        let original = rtk_crypto::sha256(&rtk_codec::to_vec(&envelope)?);
         self.read(|state, _| {
+            if let Some(held) = state.deferred.get(&policy.handle)
+                && held.policy == *policy
+                && held.original == original
+            {
+                return Ok(Some(held.envelope.clone()));
+            }
             Ok(state
                 .handles
                 .get(&policy.handle)

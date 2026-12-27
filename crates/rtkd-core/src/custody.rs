@@ -1221,9 +1221,19 @@ impl CustodianPeer {
     pub async fn rotate(
         &self,
         runtime: &crate::endpoint::EndpointRuntime,
+        unopened: Vec<(rtk_secrets::policy::UsePolicy, rtk_proto::SecretEnvelope)>,
     ) -> Result<CustodianInfo> {
         let endpoint = runtime.endpoint();
-        let refused = |outcome| Error::refused(outcome, "custodian key rotation");
+        let refused = |outcome| {
+            let reason = match outcome {
+                Outcome::Overloaded => "a secret is in use or the rotation is too large",
+                Outcome::DecryptFailed | Outcome::PolicyDenied => {
+                    "cannot carry every envelope through rotation; check the certifying device and reissue or retire affected secrets"
+                }
+                _ => "custodian key rotation",
+            };
+            Error::refused(outcome, reason)
+        };
         let present = self.describe().await?;
         #[cfg(feature = "remote-custodian")]
         let remote = if let Self::Remote(_) = self {
@@ -1273,6 +1283,7 @@ impl CustodianPeer {
             .await
             .map_err(domain)?;
         let rotation = rtk_custodian::KeyRotation {
+            unopened,
             old,
             new,
             device_key: endpoint.device_key(),

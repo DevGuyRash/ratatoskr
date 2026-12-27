@@ -261,7 +261,10 @@ impl Custodian {
         if let Some(outcome) = &durable.halted {
             return Err(Error::new(outcome.clone(), "custodian halted"));
         }
-        if !durable.state.handles.is_empty() || !durable.state.pending.is_empty() {
+        if !durable.state.handles.is_empty()
+            || !durable.state.pending.is_empty()
+            || !durable.state.deferred.is_empty()
+        {
             return Err(Error::new(
                 Outcome::PolicyDenied,
                 "a restore goes only into a custodian that holds no secret",

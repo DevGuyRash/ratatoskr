@@ -29,6 +29,9 @@ pub struct KeyRotation {
     pub new: Signed<CustodianKeyCertificate>,
     /// The device's key.
     pub device_key: VerifyingKey,
+    /// Sealed copies that only the endpoint has, pending first use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unopened: Vec<(rtk_secrets::policy::UsePolicy, rtk_proto::SecretEnvelope)>,
 }
 
 impl KeyRotation {
@@ -184,13 +187,60 @@ impl Custodian {
                 "a held secret was issued too many rotations ago to be kept through another: issue it again or burn it first",
             ));
         }
+        let mut deferred = durable.state.deferred.clone();
+        for (policy, envelope) in &rotation.unopened {
+            let handle = policy.handle;
+            if durable
+                .state
+                .handles
+                .get(&handle)
+                .is_some_and(|held| held.bundle.policy == *policy)
+            {
+                continue;
+            }
+            let original = rtk_crypto::sha256(&rtk_codec::to_vec(envelope)?);
+            if let Some(held) = deferred.get(&handle) {
+                if held.policy == *policy && held.original == original {
+                    continue;
+                }
+                return Err(Error::policy(
+                    "conflicting unaccepted envelopes for a secret",
+                ));
+            }
+            if envelope.custodian_key != keys.custodian_key()
+                || durable.state.registry.slot_terminated(handle)
+            {
+                return Err(Error::policy(
+                    "an endpoint envelope cannot be carried forward",
+                ));
+            }
+            deferred.insert(
+                handle,
+                crate::state::Deferred {
+                    policy: policy.clone(),
+                    original,
+                    envelope: envelope.clone(),
+                },
+            );
+        }
+        let mut exchanges: Vec<_> = durable
+            .state
+            .attempts
+            .iter()
+            .filter_map(|(id, attempt)| {
+                (attempt.use_name == crate::settle::EXCHANGE
+                    && matches!(attempt.stage, crate::state::AttemptStage::Done { .. }))
+                .then_some((*id, attempt))
+            })
+            .map(|(id, attempt)| (id, attempt.clone()))
+            .collect();
         let held = (
             durable.state.handles.clone(),
             durable.state.pending.clone(),
             durable.state.issuance.clone(),
         );
         let worker = keys.clone();
-        let (handles, pending, issuance) = self
+        let (handles, pending, issuance, deferred, exchanges) = self
             .compute(move || -> Result<_> {
                 let keys = &worker;
                 let old = keys.custodian_key();
@@ -215,20 +265,57 @@ impl Custodian {
                         }
                     }
                 }
-                for issued in issuance.pending.values_mut() {
-                    let policy = PolicyBundle::decode(&issued.payload.policy)?.policy;
-                    for envelope in &mut issued.payload.envelopes {
+                let carry = |payload: &mut rtk_proto::SecretPayload| -> Result<()> {
+                    let policy = PolicyBundle::decode(&payload.policy)?.policy;
+                    for envelope in &mut payload.envelopes {
                         if envelope.custodian_key == old {
+                            if keys.would_forget(&policy) {
+                                return Err(Error::policy(
+                                    "a pending credential still names the oldest key",
+                                ));
+                            }
                             *envelope = reseal(keys, envelope, &policy, next)?;
                         }
                     }
+                    Ok(())
+                };
+                for issued in issuance.pending.values_mut() {
+                    carry(&mut issued.payload)?;
                 }
-                Ok((handles, pending, issuance))
+                for held in deferred.values_mut() {
+                    if keys.would_forget(&held.policy) {
+                        return Err(Error::policy("an unused secret still names the oldest key"));
+                    }
+                    held.envelope = reseal(keys, &held.envelope, &held.policy, next)?;
+                }
+                for (_, attempt) in &mut exchanges {
+                    if let crate::state::AttemptStage::Done { output, .. } = &mut attempt.stage {
+                        let mut answer =
+                            rtk_codec::from_slice::<crate::protocol::IngestAnswer>(output)
+                                .map_err(Error::unreadable)?;
+                        if let crate::protocol::IngestAnswer::Sealed { payload, twin, .. } =
+                            &mut answer
+                        {
+                            carry(payload)?;
+                            if let Some(twin) = twin {
+                                carry(twin)?;
+                            }
+                            *output = rtk_codec::to_vec(&answer)?;
+                        }
+                    }
+                }
+                Ok((handles, pending, issuance, deferred, exchanges))
             })
             .await??;
         let (count, staged_count) = (handles.len(), pending.len());
         let changes = {
             let mut txn = crate::commit::Txn::new(&durable.state);
+            for (handle, held) in deferred {
+                txn.put_deferred(handle, held);
+            }
+            for (id, attempt) in exchanges {
+                txn.put_attempt(id, attempt);
+            }
             for (handle, record) in handles {
                 txn.put_handle(handle, record);
             }

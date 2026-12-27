@@ -2478,6 +2478,7 @@ async fn a_rotated_custodian_key_keeps_a_secret_that_was_never_used() {
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
     let (_, rotated) = fixture.daemon.cli(&["custodian", "rotate"], None).await;
     assert_eq!(rotated["reply"]["status"], "completed", "{rotated}");
+    fixture.restart(None).await;
     let used = use_once(&fixture, handle).await;
     assert!(ran(&used), "{used}");
     fixture.stop().await;
@@ -2592,6 +2593,9 @@ async fn an_exchange_whose_answer_was_lost_is_finished_from_custody_after_a_rest
     let open = unknown_effects(&fixture.daemon).await;
     assert_eq!(open.len(), 1);
     let (space, request) = (open[0].space, open[0].request);
+    // The only copy left is the exchange answer under its external key.
+    let (_, rotated) = fixture.daemon.cli(&["custodian", "rotate"], None).await;
+    assert_eq!(rotated["reply"]["status"], "completed", "{rotated}");
     fixture.restart(None).await;
     settled(&fixture.daemon).await;
     // Installing follows the settlement in the same pass.
