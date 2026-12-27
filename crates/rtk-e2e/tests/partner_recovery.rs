@@ -304,11 +304,14 @@ async fn journey(case: Return) {
                     .output()
                     .await
                     .unwrap();
+                let expected = if step == "journal.after_append" {
+                    "outcome-unknown"
+                } else {
+                    "interrupted partner restore"
+                };
                 assert!(
                     !cut.status.success()
-                        && (step == "journal.after_append"
-                            || String::from_utf8_lossy(&cut.stderr)
-                                .contains("interrupted partner restore")),
+                        && String::from_utf8_lossy(&cut.stderr).contains(expected),
                     "{step}: {cut:?}"
                 );
                 assert!(pending.exists());
@@ -463,7 +466,8 @@ async fn journey(case: Return) {
         tokio::time::timeout(Duration::from_secs(180), async {
             loop {
                 if let Ok(n) = inspect(&state, &home.key)
-                    && n[1] >= base[1] + 200
+                    // The holder now has the gap batch as well as all new attempts.
+                    && n[1] >= counts[1] + 1 + 200
                 {
                     let added = (n[0] - base[0]) + (n[1] - base[1]);
                     assert!(

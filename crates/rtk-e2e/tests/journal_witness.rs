@@ -224,8 +224,10 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
                 |row| row.get(0),
             )
             .unwrap();
-        let (tag, actual): (String, rtk_proto::JournalHead) = rtk_codec::from_slice(&leaf).unwrap();
+        let (tag, kind, actual): (String, rtk_kt::JournalKind, rtk_proto::JournalHead) =
+            rtk_codec::from_slice(&leaf).unwrap();
         assert_eq!(tag, "ratatoskr.kt.journal-head");
+        assert_eq!(kind, rtk_kt::JournalKind::Authority);
         assert_eq!(actual, expected);
     };
     let before = leaves();
