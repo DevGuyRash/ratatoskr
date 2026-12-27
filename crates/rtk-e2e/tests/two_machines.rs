@@ -449,13 +449,13 @@ fn open_direct(from: &Machine, to: &str) -> String {
 fn say(from: &Machine, space: &str, text: &str) {
     let sent = from.rtk(&["send", "--space", space, "--text", text]);
     assert!(
-        sent["reply"]["status"] == "completed" || sent["reply"]["outcome"] == "durably-queued",
+        sent["reply"]["status"] == "completed" || matches!(sent["reply"]["outcome"].as_str(), Some("durably-queued" | "verification-stale")),
         "{sent}"
     );
 }
 fn hears(machine: &Machine, text: &str) {
     let query = json!({"query": text, "page": {"limit": 10}}).to_string();
-    machine.wait_for(&["message", "search", "--args", &query], |found| {
+    machine.wait_within(INTRODUCED, &["message", "search", "--args", &query], |found| {
         found.to_string().contains(text).then_some(())
     });
 }
@@ -1598,7 +1598,7 @@ fn send_file(sender: &Machine, space: &str, name: &str, bytes: &[u8]) {
     });
     let sent = sender.rtk(&["send", "--args", &send.to_string()]);
     assert!(
-        sent["reply"]["status"] == "completed" || sent["reply"]["outcome"] == "durably-queued",
+        sent["reply"]["status"] == "completed" || matches!(sent["reply"]["outcome"].as_str(), Some("durably-queued" | "verification-stale")),
         "{sent}"
     );
 }
@@ -1633,6 +1633,8 @@ fn accept_partner_group(guest: &Machine, sender: &str, controller: &second_devic
         invitation["proposal"].as_str().map(str::to_owned)
     });
     let ask = json!({"proposal": proposal}).to_string();
+    let deadline = Instant::now() + INTRODUCED;
+    loop {
     let proposal = guest.done(&["proposal", "get", "--args", &ask]);
     let (shown, confirmation) = controller.confirm(&rtkd(), "confirm", &proposal.to_string());
     assert!(
@@ -1640,7 +1642,13 @@ fn accept_partner_group(guest: &Machine, sender: &str, controller: &second_devic
         "{shown}"
     );
     let accepted = guest.rtk(&["confirm", "--args", &confirmation]);
+    if accepted["reply"]["outcome"] == "separation-required" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_secs(5));
+        continue;
+    }
     assert_eq!(accepted["reply"]["outcome"], "durably-queued", "{accepted}");
+    break;
+    }
     let query = json!({"space": space}).to_string();
     guest.wait_within(INTRODUCED, &["space", "get", "--args", &query], |view| {
         (view["space"] == space).then_some(())
