@@ -58,6 +58,8 @@ const ENDED_HERE: &str = "secret-ended-here";
 /// What one device knows of its principal's secrets in a space.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    portable: bool,
     /// The generation of each secret that stands. The ones before it are over.
     stands: BTreeMap<SecretHandleId, Generation>,
     /// The secrets that are over: for good, or only up to a generation.
@@ -65,6 +67,8 @@ struct State {
 }
 #[derive(Serialize, Deserialize)]
 struct Word {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proofs: Vec<rtk_proto::Signed<crate::secret_proof::Proof>>,
     at: Timestamp,
     state: State,
 }
@@ -132,10 +136,28 @@ pub(crate) fn receive(
     delivered: Timestamp,
     bytes: &[u8],
 ) -> Result<()> {
-    let Word { at, state } = rtk_codec::from_slice(bytes)?;
+    let Word { at, state, proofs } = rtk_codec::from_slice(bytes)?;
     let ahead = at > delivered.saturating_add(crate::governance::CLOCK_SKEW);
     let at = at.min(delivered);
     let given = secret_standing::given_by(ctx, space, sender)?;
+    if !proofs.is_empty()
+        && let Ok(key) = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, device)
+    {
+        for proof in proofs {
+            if let Ok(statement) = proof.verify(&key) {
+                let gift = statement.gift;
+                if gift.space == space
+                    && gift.device == device
+                    && gift.creator == sender
+                    && let Some(rows) = given.get(&gift.handle)
+                {
+                    for row in rows {
+                        crate::secret_proof::heard(ctx, row, &proof, delivered)?;
+                    }
+                }
+            }
+        }
+    }
     for (handle, through) in state.ended {
         if given.contains_key(&handle) {
             secret_standing::revoked(ctx, space, handle, sender, through)?;
@@ -196,6 +218,9 @@ fn state(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         if !held_elsewhere || !made_here && !ctx.tx.exists(ENDED_HERE, &ended_key(space, handle))? {
             continue;
         }
+        if made_here && crate::secret_proof::portable(ctx, given.last().map(|g| g.message))? {
+            state.portable = true;
+        }
         match secret_standing::end(ctx, &newest, &given)? {
             Some(SecretEnd::Outside) => {}
             Some(SecretEnd::Revoked { .. }) => {
@@ -239,15 +264,27 @@ fn due(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Due> {
         };
         // Once nothing stands, it is repeated for as long as an earlier word may still count.
         let settled = state.stands.is_empty() && !within(last.since, SECRET_WORD_LASTS);
-        if !matches!(entry, Some(EntryState::Failed(_))) && (within(last.at, RENEWED) || settled) {
+        let renewal = if state.portable {
+            DurationMs::from_mins(2)
+        } else {
+            RENEWED
+        };
+        if !matches!(entry, Some(EntryState::Failed(_))) && (within(last.at, renewal) || settled) {
             return Ok(Due::Nothing);
         }
     }
-    if state.stands.is_empty() || secret_standing::read_lately(ctx, record)? {
+    let recent = if state.portable {
+        secret_standing::read_at(ctx, record.space)?
+            .is_some_and(|at| at.is_fresh(ctx.now, DurationMs::from_mins(2)))
+    } else {
+        secret_standing::read_lately(ctx, record)?
+    };
+    if state.stands.is_empty() || recent {
         return Ok(Due::Now(state));
     }
     // An end waits for nothing.
     let ends = State {
+        portable: state.portable,
         stands: BTreeMap::new(),
         ended: state.ended,
     };
@@ -277,7 +314,8 @@ pub(crate) fn give(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<(OutboxId
         .get::<Last>(GIVEN, space.as_bytes())?
         .filter(|last| last.state == state && last.since <= at)
         .map_or(at, |last| last.since);
-    let word = Word { at, state };
+    let proofs = crate::secret_proof::make(ctx, space, !state.stands.is_empty())?;
+    let word = Word { at, state, proofs };
     let compose = Compose::new(
         space,
         record.main_thread,
@@ -311,7 +349,10 @@ impl Endpoint {
     pub async fn vouch_for_secrets(&self) -> Result<Vec<OutboxId>> {
         let given = self
             .run(|ctx| {
-                let mut given = Vec::new();
+                let mut given = crate::secret_proof::renew(ctx)?
+                    .into_iter()
+                    .map(|id| (id, true))
+                    .collect::<Vec<_>>();
                 for space in secret_standing::spaces_given_in(ctx, ctx.principal()?)? {
                     given.extend(give(ctx, space)?);
                 }

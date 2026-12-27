@@ -889,6 +889,7 @@ impl DisclosureLedger {
                 (DisclosurePath::Archive, _) => "archive",
                 (DisclosurePath::GatewayRead, _) => "gateway read",
                 (DisclosurePath::CallRecording, _) => "call recording",
+                (DisclosurePath::SecretCarry, _) => "sealed gift and status",
                 (DisclosurePath::Backup, _) => "backup",
             };
             // Object IDs aggregate repeated deliveries; absent IDs honestly count disclosures.

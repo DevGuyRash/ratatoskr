@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 
 mod creation;
 pub(crate) mod recipients;
-mod relay;
+pub(crate) mod relay;
 pub(crate) use creation::finish_exchange;
 pub(crate) use creation::origin as creation_origin;
 pub use creation::{CreationDecision, activation_decision};
@@ -1810,6 +1810,34 @@ async fn explain(
                     .await?,
                 );
             }
+            if let Some(outcome) = endpoint
+                .endpoint()
+                .secret_delivery_notice(handle)
+                .await
+                .map_err(domain)?
+            {
+                let text = match &outcome {
+                    Outcome::NotFound => {
+                        "This gift arrived after your custodian changed keys. The giver can no longer deliver it. Ask the giver for a new gift."
+                    }
+                    Outcome::PolicyInputStale => {
+                        "This gift arrived after your custodian changed keys. The giver has been asked to seal the same gift to the new key."
+                    }
+                    Outcome::SecretBudgetUnreachable => {
+                        "The original space must sequence this budget. Ask the giver for a partitioned slice or delivery in the original space."
+                    }
+                    Outcome::DeclinedByRecipientPolicy => {
+                        "Your consent policy declined this gift. Review who may send you secrets before asking the giver to try again."
+                    }
+                    Outcome::UnsupportedForRecipient => {
+                        "This device cannot hold this gift. Choose a native device with a custodian separated from your agents."
+                    }
+                    _ => {
+                        "This delivery ended. Ask the giver to check its policy and deadline before sharing again."
+                    }
+                };
+                return crate::api::reported(operation, outcome, None, Some(text));
+            }
             return crate::api::reported(operation, Outcome::NotFound, None, None);
         }
         rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
@@ -1997,11 +2025,33 @@ pub fn render_activation(
     text.push_str("This deadline includes the space's retention ceiling measured from proposal creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
     if let Some(relay) = &policy.relay {
+        text.push_str("A carried copy shows the original space ID and log position, your identity and device, the recipient devices, this policy and deadline. Its recipient gets signed updates about this gift, including the last check time and whether it ended or was deleted. The updates contain no roster or records of other gifts.\n");
+        let unit = if relay.maximum_depth == 1 {
+            "hop"
+        } else {
+            "hops"
+        };
         let _ = writeln!(
             text,
-            "This secret may be passed on for up to {} hops to {:?}. Each transfer moves uses from the sender.",
-            relay.maximum_depth, relay.targets
+            "This secret may be passed on for up to {} {unit}. Allowed recipients follow.",
+            relay.maximum_depth
         );
+        for target in &relay.targets {
+            match target {
+                rtk_proto::RelayTarget::Principal(id) => {
+                    let _ = writeln!(text, "Principal {id}");
+                }
+                rtk_proto::RelayTarget::Role { space, role } => {
+                    let _ = writeln!(text, "Role {} in space {space}", role.escape_default());
+                }
+            }
+        }
+        if let Some(count) = policy.budget.count {
+            let _ = writeln!(
+                text,
+                "The total allowance is {count}. Each transfer reduces the sender’s remaining allowance by the amount sent."
+            );
+        }
     }
     if shared(&policy) || policy.relay.is_some() {
         let _ = writeln!(
@@ -2077,7 +2127,7 @@ pub(super) fn find_proposal(
         {
             return Ok(Some(SecretProposal {
                 principal: r.principal,
-                space: record.gift.space,
+                space: record.facts.space,
                 handle: record.policy.handle,
                 reveal: true,
             }));

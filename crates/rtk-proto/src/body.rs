@@ -580,6 +580,13 @@ pub struct SecretEnvelope {
     pub envelope: HpkeEnvelope,
 }
 
+impl SecretEnvelope {
+    /// Identity of this exact original seal through any transport-key changes (§4.5).
+    pub fn delivery_id(&self) -> Result<[u8; 32], ProtoError> {
+        crate::tagged_digest("ratatoskr.secret.delivery", self)
+    }
+}
+
 /// `secret` (§7.11): the handle with its display fields, the envelopes, and the creator-signed
 /// use policy. Members and models see only the handle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

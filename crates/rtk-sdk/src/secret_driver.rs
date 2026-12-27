@@ -153,6 +153,9 @@ pub async fn verify(
         }
     }
     if policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
+        if message.space != gift.space {
+            return Err(Outcome::SecretBudgetUnreachable.into());
+        }
         for named in &policy.recipients {
             let named_key = rtk_crypto::X25519Public::from_bytes(named.custodian.0);
             if own.contains(&named_key) {
@@ -357,6 +360,37 @@ where
     Err(Outcome::PolicyInputStale.into())
 }
 
+/// Recovery and the original caller race safely on the same outbox binding.
+pub async fn queue_copy(
+    sdk: &crate::Endpoint,
+    space: rtk_types::SpaceId,
+    copy: &rtk_custodian::protocol::RelayCopy,
+) -> Result<Option<crate::OutboxId>> {
+    if let Some(id) = sdk
+        .message_submission(space, copy.request, copy.intent)
+        .await?
+    {
+        return Ok(Some(id));
+    }
+    let Some(payload) = copy
+        .payload
+        .as_ref()
+        .filter(|p| p.handle.expiry() > sdk.now())
+    else {
+        return Ok(None);
+    };
+    let info = sdk.space_info(space).await?;
+    let mut compose = crate::Compose::new(
+        space,
+        info.main_thread,
+        rtk_proto::Payload::Secret(payload.clone()),
+    );
+    compose.burn = Some(sdk.secret_burn(space, payload.handle.expiry()).await?);
+    sdk.send_idempotent(compose, copy.request, copy.intent)
+        .await
+        .map(Some)
+}
+
 /// Retry signed posts left by a lost use reply. Acknowledge only durable outbox entries.
 pub async fn drain_uses(
     endpoint: &Endpoint,
@@ -391,6 +425,28 @@ pub async fn drain_uses(
                 .seq
                 .checked_add(1)
                 .ok_or(Outcome::Malformed)?;
+            if matches!(
+                entry.statement.event,
+                rtk_custodian::LedgerEvent::Relay { .. }
+            ) {
+                match gate
+                    .ask(GateCall::RelayCopy {
+                        principal,
+                        lookup: rtk_custodian::protocol::RelayLookup::Entry(entry.statement.seq),
+                    })
+                    .await?
+                {
+                    GateAnswer::RelayCopy(Some(copy)) => {
+                        if let Err(error) = queue_copy(endpoint, scope.space, &copy).await {
+                            failed = Err(error);
+                            continue;
+                        }
+                    }
+                    GateAnswer::RelayCopy(None) => {}
+                    GateAnswer::Refused(outcome) => return Err(outcome.into()),
+                    _ => return Err(Outcome::Malformed.into()),
+                }
+            }
             match queue_ledger(endpoint, scope.space, &entry).await {
                 Ok(_) => sequences.push(entry.statement.seq),
                 Err(error) => failed = Err(error),

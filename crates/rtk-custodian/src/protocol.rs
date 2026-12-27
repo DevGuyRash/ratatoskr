@@ -452,6 +452,8 @@ impl UseAnswer {
 /// gate relays nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayCall {
+    /// Canonical surface intent for durable submission on the endpoint.
+    pub intent: [u8; 32],
     pub after: rtk_types::Seq,
     /// The target device, KT entry and signed acceptance for a separate custodian.
     pub evidence: Option<Box<crate::KeyEvidence>>,
@@ -593,6 +595,24 @@ pub struct ReserveProgress {
     pub winner: Option<rtk_secrets::budget::SpendStamp>,
 }
 
+/// Sealed transfer and retry binding committed with the debit (§7.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayCopy {
+    pub request: rtk_types::RequestId,
+    pub intent: [u8; 32],
+    pub binding: [u8; 32],
+    pub seq: u64,
+    pub handle: SecretHandle,
+    pub generation: rtk_types::Generation,
+    pub payload: Option<SecretPayload>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayLookup {
+    Request(rtk_types::RequestId),
+    Entry(u64),
+}
+
 /// Calls on the use socket (the gate only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
@@ -625,6 +645,19 @@ pub enum GateCall {
         handle: SecretHandleId,
         #[serde(with = "serde_bytes")]
         snapshot: Vec<u8>,
+    },
+    RelayCopy {
+        principal: PrincipalId,
+        lookup: RelayLookup,
+    },
+    Redeliver {
+        id: [u8; 32],
+        next: rtk_crypto::X25519Public,
+        proof: Option<Box<crate::KeyEvidence>>,
+    },
+    Delivered {
+        receipt: Signed<rtk_proto::SecretReceipt>,
+        proof: Option<Box<crate::KeyEvidence>>,
     },
     /// A sequenced use's checks without its use: every preceding check passes, then the passport
     /// waits for its spend-register winner (§7.11 `sequenced`). `Done` means a winner or an
@@ -809,6 +842,8 @@ pub enum GateAnswer {
     NextCustodianKey(X25519Public),
     /// The next authority page to carry, including for an empty feed.
     Feed(rtk_proto::endpoint_feeds::FeedQuery),
+    RelayCopy(Option<Box<RelayCopy>>),
+    Redelivered(rtk_proto::SecretEnvelope),
     /// Private spend-register progress, and this passport's won slot once proven.
     ReserveProgress(ReserveProgress),
     /// A reservation signed by this custodian, to publish in the creating space.

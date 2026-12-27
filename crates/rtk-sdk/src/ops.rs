@@ -535,10 +535,25 @@ pub(crate) fn apply_sequenced(
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
+        Payload::Secret(payload) if own && !history_only => {
+            crate::secret_delivery::sent(ctx, message, payload)?;
+        }
         Payload::Secret(_) if !own => {
             crate::secret_consent::hold(ctx, message)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::secret_proof::CONTROL if !own && !history_only => {
+                crate::secret_proof::receive(ctx, record.space, at, bytes)?;
+            }
+            crate::secret_delivery::CONTROL if !own && !history_only => {
+                crate::secret_delivery::receive(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
             crate::secret_consent::OFFER_CONTROL if !own && !history_only => {
                 crate::secret_consent::answer(ctx, record, annotation, sender, bytes)?;
             }

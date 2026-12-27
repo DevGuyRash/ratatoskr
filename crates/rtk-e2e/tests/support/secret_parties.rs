@@ -668,6 +668,15 @@ pub async fn confirm(
         })
         .collect();
     let (shown, digest) = rtkd_core::ops::secret::render_activation(&proposal, &grants).unwrap();
+    if let Some(relay) = &policy.relay {
+        assert!(!shown.contains("1 hops"));
+        assert!(!shown.contains("Principal("));
+        for target in &relay.targets {
+            if let RelayTarget::Principal(id) = target {
+                assert!(shown.contains(&id.to_string()));
+            }
+        }
+    }
     for recipient in &policy.recipients {
         let device = recipient.device.expect("the signed device ID");
         assert!(shown.contains(&format!("device {device}")));

@@ -2011,7 +2011,11 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
 
 #[test]
 fn normative_catalogs_and_status_registries_are_complete() {
-    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 26);
+    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 27);
+    let carry = rtk_labels::catalog::path_for(&rtk_proto::DisclosurePath::SecretCarry).unwrap();
+    for field in ["space ID", "log position", "deletion", "deadline"] {
+        assert!(carry.exposed.contains(field));
+    }
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
