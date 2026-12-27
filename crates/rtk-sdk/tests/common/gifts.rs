@@ -27,14 +27,7 @@ pub async fn post(
 pub async fn vouched(from: (&Member, &BrokerClient)) -> usize {
     super::eventually(&from.0.endpoint, || async {
         if from.0.endpoint.vouching_waits().await.unwrap() {
-            // The sender may be reconnecting after delivery. Only this
-            // read is repeatable. The send and the vouch stay outside the wait.
-            match from.1.refresh_use_authority().await {
-                Err(error) if error.outcome() == rtk_types::Outcome::TargetUnavailable => {
-                    return false;
-                }
-                result => result.unwrap(),
-            }
+            from.1.refresh_use_authority().await.unwrap();
         }
         !from.0.endpoint.vouching_waits().await.unwrap()
     })
