@@ -4165,15 +4165,35 @@ async fn withdrawn_locator_stays_signed_but_cannot_be_opened_or_cited_again() {
 async fn a_bystander_dispute_cannot_veto_acceptance() {
     let team = Team::new(7850).await;
     let request = team.submit().await;
-    team.complete(request).await;
     let space = team.space;
-    let thread = team
-        .carol
-        .endpoint
-        .space_info(space)
-        .await
-        .unwrap()
-        .main_thread;
+    let thread = team.main_thread().await;
+    let mut input = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "evidence".into(),
+            supersedes: None,
+        }),
+    );
+    input.request = Some(rtk_sdk::RequestHeader {
+        request_id: request,
+        parent: None,
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
+    input.retention =
+        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(90)));
+    input.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::OnDisputeClose]),
+        hide_until_floor: false,
+    });
+    let id = team.alice.endpoint.send(input).await.unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let evidence = team.alice.endpoint.sent_ref(id).await.unwrap();
+    team.complete(request).await;
     let mut control = rtk_sdk::Compose::new(
         space,
         thread,
@@ -4221,6 +4241,28 @@ async fn a_bystander_dispute_cannot_veto_acceptance() {
                 .unwrap()
                 .unwrap()
                 .accepted
+        );
+    }
+    team.clock.advance(rtk_delivery::DISPUTE_WINDOW);
+    for member in [&team.alice, &team.bob] {
+        member.endpoint.settle_due_burns().await.unwrap();
+        assert_eq!(
+            member.endpoint.erasure(evidence).await.unwrap(),
+            rtk_sdk::Erasure::Held
+        );
+    }
+    let id = team
+        .alice
+        .endpoint
+        .dispute_request(space, request, "settled".into(), true)
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    for member in [&team.alice, &team.bob] {
+        assert_ne!(
+            member.endpoint.erasure(evidence).await.unwrap(),
+            rtk_sdk::Erasure::Held
         );
     }
     team.close().await;

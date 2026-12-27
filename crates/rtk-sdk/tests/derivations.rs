@@ -70,6 +70,7 @@ enum Poll {
     Failure,
     Removed,
     RemovedWithProof,
+    RemovedWithFiles,
 }
 
 async fn derivatives<P, J>(
@@ -540,7 +541,35 @@ async fn derivatives<P, J>(
             .await;
         }
         clock.advance(DurationMs::from_secs(65));
-        if !matches!(case, Poll::Removed) {
+        if matches!(case, Poll::RemovedWithFiles) {
+            let feed = pki.global_burn(broker, &alice, copy, 2).await;
+            carol.endpoint.apply_feeds(feed).await.unwrap();
+            assert!(
+                !carol
+                    .endpoint
+                    .message_tombstones(copy)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let count = attempts.clone();
+            broker.answer(
+                ops::REMOVE_PROJECTION_FILES,
+                Box::new(move |_, _, frame| {
+                    let files = frame
+                        .open::<rtk_broker::wire::RemoveProjectionFiles>()
+                        .unwrap();
+                    assert_eq!(files.seq, copy.seq);
+                    assert!(!files.hashes.is_empty());
+                    count.fetch_add(1, SeqCst);
+                    Ok(rtk_codec::to_vec(&rtk_broker::wire::Accepted {
+                        seq: None,
+                        data: None,
+                    })
+                    .unwrap())
+                }),
+            );
+        } else if !matches!(case, Poll::Removed) {
             c.burn_copies().await.unwrap();
             assert_eq!(queries.load(SeqCst), 1);
         }
@@ -551,7 +580,10 @@ async fn derivatives<P, J>(
                 "the destination has received a verified burn attempt"
             );
         }
-        if matches!(case, Poll::Removed | Poll::RemovedWithProof) {
+        if matches!(
+            case,
+            Poll::Removed | Poll::RemovedWithProof | Poll::RemovedWithFiles
+        ) {
             let removal = alice
                 .endpoint
                 .remove_device(destination, carol.device)
@@ -567,7 +599,7 @@ async fn derivatives<P, J>(
             c.burn_copies().await.unwrap();
             assert_eq!(
                 queries.load(SeqCst) + attempts.load(SeqCst),
-                if matches!(case, Poll::Removed) {
+                if matches!(case, Poll::Removed | Poll::RemovedWithFiles) {
                     0
                 } else {
                     1 + before
@@ -898,4 +930,9 @@ async fn projection_stops_checks_after_removal() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projection_stops_burns_after_removal() {
     poll(Poll::RemovedWithProof).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_resumes_file_cleanup_after_readmission() {
+    poll(Poll::RemovedWithFiles).await;
 }
