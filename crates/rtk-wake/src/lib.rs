@@ -553,17 +553,17 @@ impl WakeBudgetLedger {
     }
 
     /// Apply the same grant-specific caps at dispatch using this space's own charges.
-    pub fn dispatch_ceiling(
+    pub fn limit_dispatch(
         &mut self,
         now: Timestamp,
         space: SpaceId,
         sender: PrincipalId,
-        target: PrincipalId,
-        rights: &WakeRights,
-        requested: WakeLevel,
-    ) -> WakeLevel {
+        rights: &mut WakeRights,
+    ) {
         let used = self.used(now, BudgetKey::LocalSender(space, sender));
-        rights.under_budget(requested, target, Some(used))
+        for sources in rights.borrowed.values_mut() {
+            sources.retain(|source| source.maximum.is_none_or(|max| used < max));
+        }
     }
 
     /// One endpoint shares its operator budgets across spaces. A role in one
@@ -779,20 +779,18 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
     }
 
     let used = budgets.used(now, BudgetKey::Sender(sender));
-    let mut granted = rights.under_budget(authorized, recipient, Some(used));
-    let mut reason = if granted < authorized {
+    // Consent can turn an interrupt into ordinary work. Recheck the level
+    // actually offered, since an interrupt alone never authorizes urgent work.
+    let offered = authorized.min(consent_ceiling).min(quiet_hours_ceiling);
+    let permitted = rights.authorized_level(offered, recipient);
+    let granted = rights.under_budget(permitted, recipient, Some(used));
+    let reason = if offered < authorized {
+        Some(WakeReason::RecipientPolicy)
+    } else if granted < permitted {
         Some(WakeReason::RateLimit)
     } else {
         (granted < requested).then_some(WakeReason::NoRight)
     };
-    if consent_ceiling < granted {
-        granted = consent_ceiling;
-        reason = Some(WakeReason::RecipientPolicy);
-    }
-    if quiet_hours_ceiling < granted {
-        granted = quiet_hours_ceiling;
-        reason = Some(WakeReason::RecipientPolicy);
-    }
     if granted == WakeLevel::None {
         return Ok(WakeGrant {
             requested,
@@ -889,17 +887,11 @@ pub fn minimum_dispatch_level(
     if broker_granted.is_none() || !role_rights.is_effective_for(message_seq) {
         return WakeLevel::None;
     }
-    let role_level = role_rights.authorized_level(requested, target);
-    [
-        requested,
-        broker_granted.unwrap_or(WakeLevel::None),
-        consent_ceiling,
-        local_policy_ceiling,
-        role_level,
-    ]
-    .into_iter()
-    .min()
-    .unwrap_or(WakeLevel::None)
+    let offered = requested
+        .min(broker_granted.unwrap_or(WakeLevel::None))
+        .min(consent_ceiling)
+        .min(local_policy_ceiling);
+    role_rights.authorized_level(offered, target)
 }
 
 /// Validation facts that must be established before wake computation. Signature and MLS

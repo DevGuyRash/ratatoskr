@@ -1033,7 +1033,7 @@ fn gate(
     // verified role rights, with this endpoint's lasting wake state: message-ID deduplication,
     // the wake-cycle detector and the per-sender and per-recipient wake budgets.
     let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
-    let rights = wake_rights(ctx, &record, entry.sender);
+    let mut rights = wake_rights(ctx, &record, entry.sender);
     let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
     let interrupt = match &validated.body().payload {
         Payload::Interrupt(payload) => Some(payload),
@@ -1089,16 +1089,10 @@ fn gate(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = &mut *wake;
-    let local_ceiling = local_ceiling
-        .min(runtime.ceiling)
-        .min(runtime.budgets.dispatch_ceiling(
-            ctx.now,
-            message.space,
-            entry.sender,
-            me,
-            &rights,
-            header.wake_requested,
-        ));
+    let local_ceiling = local_ceiling.min(runtime.ceiling);
+    runtime
+        .budgets
+        .limit_dispatch(ctx.now, message.space, entry.sender, &mut rights);
     let asked = if request.wake_targets().contains(&me) {
         request.wake_requested()
     } else {

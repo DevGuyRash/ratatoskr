@@ -863,26 +863,31 @@ fn independent_interrupt_does_not_raise_a_budget_limited_urgent_join() {
     let joined = grant_wake(grant_input(&urgent, &role, &mut budgets, &mut coalescer)).unwrap();
     assert_eq!(joined.coalesced_level, Some(WakeLevel::Normal));
     let space = rtk_types::SpaceId::from_bytes([4; 16]);
-    assert_eq!(
-        budgets.dispatch_ceiling(
-            time(1),
-            space,
-            principal(1),
-            principal(2),
-            &role,
-            WakeLevel::Urgent
-        ),
-        WakeLevel::Normal
-    );
-    assert_eq!(
-        budgets.dispatch_ceiling(
-            time(1),
-            space,
-            principal(1),
-            principal(2),
-            &role,
-            WakeLevel::Interrupt
-        ),
-        WakeLevel::Interrupt
-    );
+    let interrupt = WakeRequest::new(WakeLevel::Interrupt, [principal(2)]).unwrap();
+    let mut input = grant_input(&interrupt, &role, &mut budgets, &mut coalescer);
+    input.consent_ceiling = WakeLevel::Urgent;
+    let grant = grant_wake(input).unwrap();
+    assert_eq!(grant.granted, WakeLevel::Normal);
+    assert_eq!(grant.reason, Some(WakeReason::RecipientPolicy));
+    budgets.limit_dispatch(time(1), space, principal(1), &mut role);
+    for (request, consent) in [
+        (&urgent, WakeLevel::Interrupt),
+        (&interrupt, WakeLevel::Urgent),
+    ] {
+        let mut endpoint = EndpointWakeState::new(budget(1), 1024);
+        let mut input = dispatch_input(request, &role);
+        input.consent_ceiling = consent;
+        assert!(matches!(
+            dispatch_wake(&mut endpoint, input),
+            Ok(DispatchDecision::Wake {
+                level: WakeLevel::Normal,
+                ..
+            })
+        ));
+    }
+    let mut endpoint = EndpointWakeState::new(budget(1), 1024);
+    assert!(matches!(
+        dispatch_wake(&mut endpoint, dispatch_input(&interrupt, &role)),
+        Ok(DispatchDecision::Interrupt { .. })
+    ));
 }
