@@ -383,7 +383,7 @@ async fn giving_and_ending() {
     .await;
 
     // A run borrows the very principal that holds secret:create and
-    // authored this message. None of its three requests can end the gift.
+    // authored this message. None of its requests can end the gift.
     let message = message_of(&person, space, handle).await;
     let rotation = SecretPutRequest {
         source: Default::default(),
@@ -405,6 +405,15 @@ async fn giving_and_ending() {
             message,
             preserve_for_report: Some(false),
         }),
+        rtk_api::Request::SpaceRemove(RemoveRequest {
+            space,
+            principal: who(&person),
+            device: None,
+        }),
+        rtk_api::Request::DeviceRevoke(DeviceRequest {
+            device: person.daemon.context.endpoint.as_ref().unwrap().device(),
+        }),
+        rtk_api::Request::CustodianRotate(CustodianKeyRequest { replace: None }),
         rtk_api::Request::SpaceLeave(SpaceLeaveRequest {
             space,
             leave_unadministered: true,

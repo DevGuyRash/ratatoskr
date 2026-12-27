@@ -88,6 +88,17 @@ pub struct DispatchContext {
 }
 
 impl DispatchContext {
+    /// A run borrows its principal's endpoint, never the authority to end its gifts.
+    async fn require_secret_owner(&self) -> Result<()> {
+        if let Some(caller) = self.caller
+            && (self.agents.run(caller.token).await.is_some()
+                || !self.tokens.is_active(caller.token))
+        {
+            return Err(Error::denied("a run cannot end the principal's secret"));
+        }
+        Ok(())
+    }
+
     /// The classes in force now. A system install verifies its custodian's construction afresh
     /// (§17.5), so damage, or a repair, shows at the next question.
     pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
@@ -386,23 +397,6 @@ async fn dispatch_scoped(
         if let Some(run) = context.agents.run(caller.token).await {
             // An activated agent acts for the principal that was woken, at the class its run
             // really has (PRD §12.6).
-            // A run borrows the woken principal's endpoint. It does not own
-            // the principal's secrets, even when its state directory is shared.
-            let ends_secret = match &request {
-                Request::SecretRevoke(_) => true,
-                Request::SecretPut(input) => input.rotates.is_some(),
-                Request::Burn(input) => run
-                    .endpoint
-                    .endpoint()
-                    .secret_ended_by_burning(input.message)
-                    .await
-                    .map_err(domain)?
-                    .is_some(),
-                _ => false,
-            };
-            if ends_secret {
-                return Err(Error::denied("a run cannot end the principal's secret"));
-            }
             activated = Some(run.endpoint.principal());
             scoped.endpoint = Some(run.endpoint);
             scoped.state_dir = run.state_dir;

@@ -487,8 +487,9 @@ impl AgentDirectory {
         }
     }
     pub(crate) async fn withdraw_run(&self, tokens: &TokenRegistry, token: TokenId) {
-        self.0.lock().await.runs.remove(&token);
+        // A request already dispatched must never see a live token without its run binding.
         revoke_agent_token(tokens, token);
+        self.0.lock().await.runs.remove(&token);
     }
     pub(crate) async fn run(&self, token: TokenId) -> Option<RunBinding> {
         self.0.lock().await.runs.get(&token).cloned()

@@ -979,6 +979,9 @@ async fn remove(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    if principal == endpoint.principal() {
+        context.require_secret_owner().await?;
+    }
     if device == Some(endpoint.device()) {
         return Err(Error::refused(
             Outcome::PolicyDenied,

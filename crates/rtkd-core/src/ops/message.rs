@@ -595,6 +595,16 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::Burn, Request::Burn(input)) => {
+            if let Err(denied) = context.require_secret_owner().await
+                && endpoint
+                    .endpoint()
+                    .secret_ended_by_burning(input.message)
+                    .await
+                    .map_err(domain)?
+                    .is_some()
+            {
+                return Err(denied);
+            }
             if let Some(answer) = super::reports::before_burn(
                 operation,
                 &endpoint,

@@ -57,6 +57,9 @@ pub(super) async fn dispatch(
             explain(operation, request.handle, context).await
         }
         Request::SecretPut(input) => {
+            if input.rotates.is_some() {
+                context.require_secret_owner().await?;
+            }
             let endpoint = context.endpoint()?;
             match prepare_put(input, endpoint, context).await {
                 Ok(value) => Ok(value),
@@ -97,10 +100,15 @@ pub(super) async fn dispatch(
         }
         Request::Run(input) => crate::secret_run::run(input, context, None).await,
         Request::SecretUse(input) => use_secret(input, context, None).await,
-        Request::SecretRevoke(input) => match revoke(input.handle, context).await {
-            Ok(value) => Ok(value),
-            Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
-        },
+        Request::SecretRevoke(input) => {
+            context.require_secret_owner().await?;
+            match revoke(input.handle, context).await {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    crate::api::reported(operation, error.outcome(), None, error.reason())
+                }
+            }
+        }
         Request::SecretReveal(input) => match reveal(input, context).await {
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
@@ -2249,6 +2257,9 @@ async fn ceremony_inner(
     let Request::Confirm(input) = request else {
         return Ok(None);
     };
+    if record.policy.generation > Generation(1) {
+        context.require_secret_owner().await?;
+    }
     let Some(confirmation) = &input.confirmation else {
         return crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
             .map(Some);

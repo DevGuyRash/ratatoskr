@@ -17,6 +17,7 @@ pub(super) async fn dispatch(
     match request {
         Request::CustodianGet(_) => {}
         Request::CustodianRotate(input) => {
+            context.require_secret_owner().await?;
             let present = hex(&info.identity.custodian_key);
             let replace = input.replace.unwrap_or_else(|| present.clone());
             if replace == present {
