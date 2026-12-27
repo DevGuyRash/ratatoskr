@@ -359,6 +359,16 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         );
         let peer_key = FakePeer::key_below(site.id());
         let certificate = ca.issue("late.peers.test");
+        let good = witnessed(
+            &[rtk_proto::JournalHead::genesis(
+                rtk_proto::Scope::Deployment,
+            )],
+            &log_key(7),
+        );
+        let mut kt = peer_kt([other.id]);
+        for trust in kt.values_mut() {
+            trust.witnesses = good.policy.clone();
+        }
         let pin = Peer {
             key: peer_key.verifying_key(),
             name: "late.peers.test".into(),
@@ -366,7 +376,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
             roots: vec![ca.root()],
             orgs: [other.id].into(),
             handle_domains: Default::default(),
-            kt: peer_kt([other.id]),
+            kt,
         };
         let publisher = site
             .start(
@@ -458,6 +468,55 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
                 received,
                 rtk_codec::from_slice::<rtk_broker::WitnessedHeads>(&retained).unwrap()
             );
+            // Our own checkpoint is not pinned as this peer's. Both forms of
+            // refusal leave the same two directions usable.
+            for refused in [
+                PeerMessage::JournalHeads(Box::new(received.clone())),
+                PeerMessage::JournalPart {
+                    checkpoint: true,
+                    first: true,
+                    last: true,
+                    bytes: vec![255],
+                },
+            ] {
+                peer.send(&refused).await;
+                while !matches!(
+                    peer.recv(WAIT).await.unwrap(),
+                    PeerMessage::MirrorStatus {
+                        problem: Some(rtk_broker::mirror::Problem::Checkpoint),
+                        ..
+                    }
+                ) {}
+            }
+            let stream = received
+                .authority
+                .iter()
+                .find(|h| h.journal_head.position > 0)
+                .unwrap();
+            peer.send(&PeerMessage::JournalNext {
+                request_id: 71,
+                evidence: false,
+                after: rtk_proto::JournalHead::genesis(stream.journal_head.scope),
+            })
+            .await;
+            loop {
+                if let PeerMessage::JournalPart {
+                    checkpoint: false,
+                    first: true,
+                    bytes,
+                    ..
+                } = peer.recv(WAIT).await.unwrap()
+                {
+                    assert!(bytes.starts_with(&71u64.to_be_bytes()));
+                    break;
+                }
+            }
+            peer.send(&PeerMessage::JournalHeads(Box::new(good.clone())))
+                .await;
+            while !matches!(
+                peer.recv(WAIT).await.unwrap(),
+                PeerMessage::JournalStored(_)
+            ) {}
             let peer_id = peer.id;
             drop(peer);
             tokio::time::timeout(WAIT, async {

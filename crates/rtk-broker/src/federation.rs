@@ -3183,8 +3183,15 @@ where
             ..
         }) = message
         {
-            let (heads, steps): (crate::WitnessedHeads, Vec<Signed<mirror::Succession>>) =
-                crate::wire::decode(&bytes)?;
+            let Ok((heads, steps)) = crate::wire::decode::<(
+                crate::WitnessedHeads,
+                Vec<Signed<mirror::Succession>>,
+            )>(&bytes) else {
+                let _ = out
+                    .send(replica.progress(Some(mirror::Problem::Checkpoint)))
+                    .await;
+                continue;
+            };
             history = steps;
             Some(PeerMessage::JournalHeads(Box::new(heads)))
         } else {
@@ -3278,7 +3285,10 @@ where
                         .values()
                         .any(|p| p.log_key == heads.log_key && p.witnesses == heads.policy)
                 {
-                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                    let _ = out
+                        .send(replica.progress(Some(mirror::Problem::Checkpoint)))
+                        .await;
+                    continue;
                 }
                 let now = shared.now();
                 let digest = rtk_crypto::sha256(&crate::wire::encode(&heads)?);
