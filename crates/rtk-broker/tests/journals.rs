@@ -18,6 +18,7 @@ use rtk_proto::{AttemptAck, CursorEnd, CursorRead, RevocationId, RevocationTarge
 use rtk_types::{EffectClass, Generation, Outcome, PrincipalId, Seq, UnknownReason};
 
 on_both! {
+    an_authenticated_declassification_is_collected_once_at_acceptance => declassified;
     an_older_primary_never_serves_even_after_restore => older_layout;
     a_crash_between_append_and_apply_is_repaired_before_serving => crash_after_append;
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
@@ -2705,5 +2706,39 @@ async fn a_device_removed_after_the_backup_fetches_no_attachment_after_the_resto
         }
     );
     phone.close().await;
+    broker.stop().await;
+}
+
+async fn declassified(env: Env) {
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let broker = env.start(Start::default()).await;
+    let sender = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &sender).await;
+    let recipient = env.org.identity();
+    let mut bob = Client::connect(broker.addr, &env.ca, &recipient).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut spec = Spec::text();
+    spec.kind = rtk_types::Kind::External;
+    let mut copy = message(&sender, space, 1, &spec, b"sealed projection");
+    copy.audit = Some(rtk_proto::SendAudit::Declassified);
+    let accepted: rtk_proto::SendAccepted = open_or_refusal(&alice.call(&copy).await).unwrap();
+    let again: rtk_proto::SendAccepted = open_or_refusal(&alice.call(&copy).await).unwrap();
+    assert!(again.deduplicated);
+    let exported: Vec<_> = broker
+        .audited(space)
+        .await
+        .into_iter()
+        .filter(|event| event.kind == AuditKind::Declassified)
+        .map(|event| (event.actor, event.subject))
+        .collect();
+    assert_eq!(
+        exported,
+        [(
+            Some(sender.device),
+            AuditSubject::Message(accepted.annotation.statement.message_ref())
+        )]
+    );
+    alice.close().await;
     broker.stop().await;
 }
