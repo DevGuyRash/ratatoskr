@@ -3110,8 +3110,8 @@ struct MirrorDelay {
     seconds: u64,
 }
 impl MirrorDelay {
-    fn arm(&mut self) -> Duration {
-        self.seconds = (2 * self.seconds).clamp(5, 300);
+    fn arm(&mut self, minimum: u64) -> Duration {
+        self.seconds = (2 * self.seconds).clamp(minimum, 300);
         let wait = Duration::from_secs(self.seconds);
         self.until = Some(tokio::time::Instant::now() + wait);
         wait
@@ -3204,7 +3204,7 @@ where
         };
         match message {
             None => {
-                offer_delay.arm();
+                offer_delay.arm(5);
                 let Some(source) = shared.publisher.clone() else {
                     continue;
                 };
@@ -3428,8 +3428,7 @@ where
             && request.is_none()
         {
             // Allow a cold object-store walk before expiring the request.
-            pull_delay.seconds = pull_delay.seconds.max(30);
-            pull_delay.arm();
+            pull_delay.arm(60);
             serial = serial.wrapping_add(1);
             request = Some((serial, (evidence, after)));
             if out
@@ -3620,9 +3619,9 @@ mod mirror_tests {
     #[test]
     fn mirror_retry_delays_are_bounded() {
         let mut pause = MirrorDelay::default();
-        let delays: Vec<_> = (0..9).map(|_| pause.arm().as_secs()).collect();
+        let delays: Vec<_> = (0..9).map(|_| pause.arm(5).as_secs()).collect();
         assert_eq!(delays, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
         pause.reset();
-        assert_eq!(pause.arm().as_secs(), 5);
+        assert_eq!(pause.arm(5).as_secs(), 5);
     }
 }

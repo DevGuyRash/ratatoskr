@@ -442,6 +442,15 @@ impl Replica {
                 return Err(invalid());
             }
         }
+        // A newer offer may reorder the streams. Keep the outstanding cursor
+        // at the front when it is still part of the requested prefix.
+        if let Some(cursor) = self.want()
+            && let Some(index) = pending
+                .iter()
+                .position(|&(kind, head, _)| (kind, head) == cursor)
+        {
+            pending.rotate_left(index);
+        }
         self.pending = pending;
         self.stored = stored;
         self.target = target;
@@ -609,7 +618,12 @@ impl std::fmt::Display for Coverage {
 }
 
 pub(crate) fn offer(file: &Path) -> BrokerResult<(WitnessedHeads, Coverage)> {
-    let last = read_heads(&file.with_extension("complete")).ok();
+    let complete = file.with_extension("complete");
+    let last = complete
+        .try_exists()
+        .map_err(|_| invalid())?
+        .then(|| read_heads(&complete))
+        .transpose()?;
     let latest = read_heads(file)?;
     let coverage = Coverage {
         complete: last.as_ref().map(totals).transpose()?,
@@ -719,7 +733,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             )
             .await
             .map_err(|_| invalid())??;
-            if !coverage.caught_up {
+            if !coverage.caught_up || coverage.complete != Some(totals(&heads)?) {
                 let [a, e] = totals(&heads)?;
                 return Err(BrokerError::Config(format!(
                     "{name} reports {coverage}. Latest heads authority={a} evidence={e}. Stay offline and preserve both checkpoints"

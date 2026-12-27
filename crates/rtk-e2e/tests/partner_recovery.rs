@@ -37,11 +37,11 @@ fn total(heads: &[rtk_kt::WitnessedJournalHead]) -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_attempt_is_marked_and_cannot_repeat() {
-    journey(false).await;
+    Box::pin(journey(false)).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn object_journal_replication_reads_pages() {
-    journey(true).await;
+    Box::pin(journey(true)).await;
 }
 async fn journey(publish: bool) {
     let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
@@ -339,7 +339,7 @@ async fn journey(publish: bool) {
     assert!(!pending.exists());
     std::fs::write(&pending, note).unwrap();
     assert_eq!(
-        rtk_broker::place::standing(directory).unwrap(),
+        rtk_broker::place::standing(&directory).unwrap(),
         rtk_broker::place::Standing::Here
     );
     let resumed = rtk_broker::launch(&config, false).await.unwrap();
