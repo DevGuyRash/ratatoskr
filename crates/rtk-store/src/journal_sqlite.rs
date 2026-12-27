@@ -68,6 +68,15 @@ impl crate::JournalStore for SqliteJournalStore {
         position: u64,
         max: usize,
     ) -> StoreResult<Vec<JournalEntry>> {
+        self.read_page(scope, position, max, usize::MAX).await
+    }
+    async fn read_page(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+        bytes: usize,
+    ) -> StoreResult<Vec<JournalEntry>> {
         self.database
             .read(move |guard| {
                 if max == 0 {
@@ -95,9 +104,12 @@ impl crate::JournalStore for SqliteJournalStore {
                     })
                     .map_err(sqlite_error)?;
                 let mut entries = Vec::new();
-                for row in rows {
+                let mut remaining=bytes;
+for row in rows {
                     let (position, generation, prev_hash, dedup_key, body, hash) =
                         row.map_err(sqlite_error)?;
+                    if !entries.is_empty() && body.len()>remaining {break;}
+                    remaining=remaining.saturating_sub(body.len());
                     entries.push(decode_entry(
                         scope, position, generation, &prev_hash, &dedup_key, body, &hash,
                     )?);

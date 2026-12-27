@@ -95,6 +95,15 @@ async fn an_inspection_reads_each_entry_a_bounded_number_of_times() {
     assert_eq!(health.head(), Some(head));
     let requests = state.requests.load(SeqCst) as u64;
     assert!(requests <= 2 * ENTRIES + 32, "{requests} requests");
+    for (bytes, count) in [(1, 1), (24, 3), (512, 64)] {
+        let page = restarted
+            .read_page(Scope::Deployment, 5, 64, bytes)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), count);
+        assert_eq!(page[0].position(), 5);
+        assert_eq!(page[count - 1].position(), 4 + count as u64);
+    }
     task.abort();
     let _ = task.await;
 }

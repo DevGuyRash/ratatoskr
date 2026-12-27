@@ -799,6 +799,15 @@ where
         position: u64,
         max: usize,
     ) -> StoreResult<Vec<JournalEntry>> {
+        self.read_page(scope, position, max, usize::MAX).await
+    }
+    async fn read_page(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+        bytes: usize,
+    ) -> StoreResult<Vec<JournalEntry>> {
         if max == 0 {
             return Ok(Vec::new());
         }
@@ -815,7 +824,8 @@ where
         {
             head = *waypoint;
         }
-        let mut result = Vec::new();
+        let mut result = std::collections::VecDeque::new();
+        let mut size = 0;
         while head.position >= start {
             if head.position.is_multiple_of(WAYPOINT) {
                 self.known()
@@ -832,11 +842,17 @@ where
                 hash: entry.prev_hash(),
             };
             if entry.position() <= end {
-                result.push(entry);
+                // Walking backwards, evict the newest tail as soon as it cannot fit.
+                size += entry.body().len();
+                result.push_front(entry);
+                while size > bytes && result.len() > 1 {
+                    if let Some(last) = result.pop_back() {
+                        size -= last.body().len();
+                    }
+                }
             }
         }
-        result.reverse();
-        Ok(result)
+        Ok(result.into())
     }
     async fn advance_generation(
         &self,

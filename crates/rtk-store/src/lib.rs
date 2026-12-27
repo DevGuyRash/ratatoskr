@@ -211,6 +211,17 @@ pub trait JournalStore: Send + Sync {
         position: u64,
         max: usize,
     ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send;
+    /// Read a prefix with at most `max` entries and `bytes` body bytes. An oversized
+    /// first entry is returned alone to allow progress.
+    fn read_page(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+        _bytes: usize,
+    ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send {
+        self.read_from(scope, position, max.min(1))
+    }
     /// Finds a committed entry by its deduplication key before validating a retry.
     /// Persistent backends use their dedup index so a fresh key costs O(1) storage reads.
     /// The paged, O(journal length) fallback is for in-memory models only.

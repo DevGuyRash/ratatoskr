@@ -415,6 +415,7 @@ pub enum PeerMessage {
     FetchJournals(Signed<PeerHello>),
     /// Ask for one committed successor, never beyond the advertised head.
     JournalNext {
+        request_id: u64,
         evidence: bool,
         after: rtk_proto::JournalHead,
     },
@@ -1396,6 +1397,7 @@ impl Federation {
 /// answers nothing. Further questions wait for room, so a silent peer holds up only its own.
 struct Room {
     fetch: Semaphore,
+    page: Arc<Semaphore>,
     bundle: Arc<Semaphore>,
     all: Semaphore,
     /// All but [`PeerMessage::Locate`] ([`OTHERS`]).
@@ -1408,6 +1410,7 @@ impl Room {
     fn new() -> Self {
         Self {
             fetch: Semaphore::new(1),
+            page: Arc::new(Semaphore::new(1)),
             bundle: Arc::new(Semaphore::new(1)),
             all: Semaphore::new(IN_FLIGHT),
             others: Semaphore::new(OTHERS),
@@ -2175,7 +2178,11 @@ where
                 }
                 if matches!(message, PeerMessage::MirrorStatus {..} | PeerMessage::JournalHeads(_) | PeerMessage::JournalStored(_) | PeerMessage::JournalNext{..}) {
                     // Saturation loses only an offer or a pull. Both are retried until durable.
-                    let _ = mirror_tx.try_send((message,None));
+                    let permit=if matches!(message,PeerMessage::JournalNext{..}) {
+                        let Ok(slot)=room.page.clone().try_acquire_owned() else {continue;};
+                        Some(slot)
+                    } else {None};
+                    let _ = mirror_tx.try_send((message,permit));
                     continue;
                 }
                 let handled = tokio::select! {
@@ -3144,6 +3151,7 @@ where
     let mut retry = tokio::time::interval(Duration::from_secs(1));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut request = None;
+    let mut serial = 0u64;
     let mut offer_delay = MirrorDelay::default();
     let mut pull_delay = MirrorDelay::default();
     loop {
@@ -3290,12 +3298,20 @@ where
                     let _ = out.send(replica.progress(Some(reason))).await;
                     continue;
                 }
+                if request.is_some_and(|(_, cursor)| replica.want() != Some(cursor)) {
+                    request = None;
+                    pull_delay.reset();
+                }
                 let _ = out.send(replica.progress(None)).await;
                 if out.send(PeerMessage::JournalStored(digest)).await.is_err() {
                     return Ok(());
                 }
             }
-            Some(PeerMessage::JournalNext { evidence, after }) => {
+            Some(PeerMessage::JournalNext {
+                request_id,
+                evidence,
+                after,
+            }) => {
                 if offered
                     .get(&(evidence, after.scope))
                     .is_none_or(|n| *n <= after.position)
@@ -3310,19 +3326,24 @@ where
                 };
                 let end = offered[&(evidence, after.scope)];
                 let mut head = after;
-                let mut sealed = Vec::new();
+                let mut sealed = request_id.to_be_bytes().to_vec();
                 // Bound both entries and bytes, even for a large single record.
-                for _ in 0..mirror::BATCH {
+                let Ok(entries) = journal
+                    .read_page(
+                        head.scope,
+                        head.position + 1,
+                        mirror::BATCH as usize,
+                        mirror::PART,
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                for entry in entries {
                     if head.position == end || sealed.len() >= mirror::PART {
                         break;
                     }
                     let next = head.position + 1;
-                    let Ok(mut entries) = journal.read_from(head.scope, next, 1).await else {
-                        break;
-                    };
-                    let Some(entry) = entries.pop() else {
-                        break;
-                    };
                     if entry.prev_hash() != head.hash || entry.position() != next {
                         break;
                     }
@@ -3337,7 +3358,7 @@ where
                     }
                     rtk_codec::write_bytes(&mut sealed, &bytes);
                 }
-                if sealed.is_empty() {
+                if sealed.len() == 8 {
                     tracing::warn!(
                         ?peer,
                         ?after,
@@ -3352,11 +3373,18 @@ where
                 }
             }
             Some(PeerMessage::JournalPart { bytes: entry, .. }) => {
-                if request.is_none() {
+                let Some((id, cursor)) = request else {
+                    continue;
+                };
+                let Some(tag) = entry.first_chunk::<8>() else {
+                    continue;
+                };
+                if u64::from_be_bytes(*tag) != id || replica.want() != Some(cursor) {
                     continue;
                 }
+
                 let (state, result) = tokio::task::spawn_blocking(move || {
-                    let result = replica.keep(&entry);
+                    let result = replica.keep(&entry[8..]);
                     (replica, result)
                 })
                 .await
@@ -3382,12 +3410,19 @@ where
         if gate.outgoing.load(Ordering::Acquire)
             && let Some((evidence, after)) = replica.want()
             && pull_delay.ready()
-            && request != Some((evidence, after))
+            && request.is_none()
         {
+            // Allow a cold object-store walk before expiring the request.
+            pull_delay.seconds = pull_delay.seconds.max(30);
             pull_delay.arm();
-            request = Some((evidence, after));
+            serial = serial.wrapping_add(1);
+            request = Some((serial, (evidence, after)));
             if out
-                .send(PeerMessage::JournalNext { evidence, after })
+                .send(PeerMessage::JournalNext {
+                    request_id: serial,
+                    evidence,
+                    after,
+                })
                 .await
                 .is_err()
             {

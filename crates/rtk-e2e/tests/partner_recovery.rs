@@ -37,6 +37,13 @@ fn total(heads: &[rtk_kt::WitnessedJournalHead]) -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_attempt_is_marked_and_cannot_repeat() {
+    journey(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_journal_replication_reads_pages() {
+    journey(true).await;
+}
+async fn journey(publish: bool) {
     let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
         .await
         .unwrap();
@@ -165,7 +172,7 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
     owner.stop().await;
 
     let secret = data_encoding::HEXLOWER.encode(&[random16(), random16()].concat());
-    let (endpoint, _store, _s3) = rtk_testkit::s3::serve_s3(
+    let (endpoint, store, _s3) = rtk_testkit::s3::serve_s3(
         &env.ca,
         rtk_testkit::s3::Authentication::SigV4(secret.clone()),
     )
@@ -209,7 +216,7 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
     .unwrap();
     std::fs::write(&configuration.retained_heads, older).unwrap();
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
-    let holder = remote.start(&env, pins, options()).await;
+    let holder = remote.start(&env, pins.clone(), options()).await;
     let error = recover(&config, Source::File(&earlier)).await.unwrap_err();
     assert!(error.to_string().contains("ahead"), "{error}");
     assert_eq!(
@@ -243,6 +250,52 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
         .await,
     );
     assert!(again.is_err());
+    if publish {
+        // Publish a multi-page tail from the object journal. Count only replication traffic.
+        holder.stop().await;
+        let base = inspect(&state, &home.key).unwrap();
+        for _ in 0..200 {
+            let request = request_and_claim(&mut bob, space, EffectClass::E3).await;
+            open_or_refusal::<rtk_proto::AttemptAck>(
+                &bob.call(&attempt(
+                    &bob_id,
+                    space,
+                    request,
+                    Generation(1),
+                    EffectClass::E3,
+                ))
+                .await,
+            )
+            .unwrap();
+        }
+        let requests = || store.requests.load(std::sync::atomic::Ordering::SeqCst);
+        let before = requests();
+        let holder = remote.start(&env, pins, options()).await;
+        tokio::time::timeout(Duration::from_secs(180), async {
+            loop {
+                if let Ok(n) = inspect(&state, &home.key)
+                    && n[1] >= base[1] + 200
+                {
+                    let added = (n[0] - base[0]) + (n[1] - base[1]);
+                    assert!(
+                        (requests() - before) as u64 <= 10 * added + 128,
+                        "{} requests for {added} entries",
+                        requests() - before
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        holder.stop().await;
+        bob.close().await;
+        launched.shutdown().await;
+        s1.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
+        return;
+    }
     bob.close().await;
     launched.shutdown().await;
     // Recreate the durable cut after claiming the place but before unlinking the note.

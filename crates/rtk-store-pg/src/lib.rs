@@ -957,9 +957,29 @@ impl JournalStore for PostgresJournalStore {
         position: u64,
         max: usize,
     ) -> StoreResult<Vec<JournalEntry>> {
+        self.read_page(scope, position, max, usize::MAX).await
+    }
+    async fn read_page(
+        &self,
+        scope: Scope,
+        position: u64,
+        max: usize,
+        bytes: usize,
+    ) -> StoreResult<Vec<JournalEntry>> {
         let client = self.client().await?;
         let limit = i64::try_from(max).unwrap_or(i64::MAX);
-        let rows = client.query("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND position >= $2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=$1),0) ORDER BY position LIMIT $3", &[&scope_bytes(scope)?, &u64_i64(position, "storage integer")?, &limit]).await.map_err(journal_error)?;
+        let rows = if let Ok(bound) = i64::try_from(bytes) {
+            // Limit before transferring bytea values into the client.
+            client.query("WITH page AS (
+                SELECT position, generation, prev_hash, dedup_key, body, hash
+                FROM journal_entries WHERE scope=$1 AND position >= $2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=$1),0)
+                ORDER BY position LIMIT $3)
+                SELECT * FROM (SELECT *, sum(octet_length(body)) OVER (ORDER BY position) AS used FROM page) entries
+                WHERE position=$2 OR used <= $4 ORDER BY position",
+                &[&scope_bytes(scope)?, &u64_i64(position,"storage integer")?, &limit, &bound]).await.map_err(journal_error)?
+        } else {
+            client.query("SELECT position,generation,prev_hash,dedup_key,body,hash FROM journal_entries WHERE scope=$1 AND position >= $2 AND position <= COALESCE((SELECT position FROM journal_heads WHERE scope=$1),0) ORDER BY position LIMIT $3", &[&scope_bytes(scope)?, &u64_i64(position, "storage integer")?, &limit]).await.map_err(journal_error)?
+        };
         rows.into_iter()
             .map(|row| row_to_entry(scope, row))
             .collect()
