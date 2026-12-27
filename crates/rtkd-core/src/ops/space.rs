@@ -341,7 +341,10 @@ pub(super) async fn dispatch(
                     if !new && sdk.direct_space(peer).await.map_err(domain)?.is_none() {
                         if let Some(incoming) = sdk.incoming_direct(peer).await.map_err(domain)? {
                             drop(choosing);
-                            return incoming_conversation(operation, &context, &endpoint, peer, incoming).await;
+                            return incoming_conversation(
+                                operation, &context, &endpoint, peer, incoming,
+                            )
+                            .await;
                         }
                         // Asked again, the same introduction goes on waiting.
                         let waiting = sdk.waiting_introduction(peer).await.map_err(domain)?;
@@ -645,12 +648,20 @@ async fn incoming_conversation(
 ) -> Result<Value> {
     match incoming {
         rtk_sdk::IncomingDirect::Held(proposal) => crate::api::reported(
-            operation, Outcome::CeremonyRequired, Some(proposal),
-            Some("they already introduced themselves: read it with `rtk confirm PROPOSAL` and decide"),
+            operation,
+            Outcome::CeremonyRequired,
+            Some(proposal),
+            Some(
+                "they already introduced themselves: read it with `rtk confirm PROPOSAL` and decide",
+            ),
         ),
         rtk_sdk::IncomingDirect::Opening(space) => {
             context.opened(endpoint, peer).await?;
-            let info = endpoint.endpoint().space_info(space).await.map_err(domain)?;
+            let info = endpoint
+                .endpoint()
+                .space_info(space)
+                .await
+                .map_err(domain)?;
             crate::api::completed(operation, space_view(&info))
         }
     }
@@ -671,7 +682,8 @@ async fn introduced(
         let info = endpoint.endpoint().space_info(space).await;
         return crate::api::completed(operation, space_view(&info.map_err(domain)?));
     }
-    if sent.reuse_direct && sent.status == rtk_sdk::IntroductionStatus::Ended(Outcome::NotAdmitted) {
+    if sent.reuse_direct && sent.status == rtk_sdk::IntroductionStatus::Ended(Outcome::NotAdmitted)
+    {
         let sdk = endpoint.endpoint();
         if let Some(incoming) = sdk.incoming_direct(peer).await.map_err(domain)? {
             return incoming_conversation(operation, context, endpoint, peer, incoming).await;

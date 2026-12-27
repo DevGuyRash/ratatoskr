@@ -1392,7 +1392,8 @@ where
             Ok(evidence.iter().any(|receipt| {
                 crate::identity_admission::permits(receipt, &key, &key, principal, space).is_ok()
             }))
-        }).await?;
+        })
+        .await?;
         if !valid {
             return Err(BrokerError::not_found());
         }
@@ -1421,7 +1422,8 @@ where
                 if !journal_homed_here(shared, read.principal).await? {
                     return from_home(shared, &read, space, caller.principal, evidence).await;
                 }
-                verify_local_membership(shared, read.principal, space, evidence, proof_required).await?;
+                verify_local_membership(shared, read.principal, space, evidence, proof_required)
+                    .await?;
             }
             (None, None) => return Err(BrokerError::not_found()),
         }

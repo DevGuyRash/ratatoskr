@@ -14,7 +14,9 @@ use crate::wire::{
 use crate::{BrokerError, BrokerResult};
 use rtk_proto::{DedupKey, Frame, Scope};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, DurationMs, HasOutcome, IntroductionId, Outcome, PrincipalId, Timestamp};
+use rtk_types::{
+    DeviceId, DurationMs, HasOutcome, IntroductionId, Outcome, PrincipalId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::collections::BTreeMap;
@@ -282,8 +284,8 @@ where
     J: JournalStore + Clone + 'static,
 {
     let bytes = match &request.step {
-        IntroductionStep::FromMember { sealed: bytes, .. } |
-        IntroductionStep::Introduce(bytes)
+        IntroductionStep::FromMember { sealed: bytes, .. }
+        | IntroductionStep::Introduce(bytes)
         | IntroductionStep::Answer(bytes)
         | IntroductionStep::Refuse(bytes)
         | IntroductionStep::Welcome(bytes) => Some(bytes),
@@ -293,8 +295,10 @@ where
         return Err(BrokerError::refused(Outcome::Malformed));
     }
     let (step, common) = match request.step {
-        IntroductionStep::FromMember { shared_space, sealed } =>
-            (IntroductionStep::Introduce(sealed), Some(shared_space)),
+        IntroductionStep::FromMember {
+            shared_space,
+            sealed,
+        } => (IntroductionStep::Introduce(sealed), Some(shared_space)),
         step => (step, None),
     };
     if matches!(step, IntroductionStep::Introduce(_)) {
@@ -302,10 +306,11 @@ where
         if caller.probationary && request.recipient != caller.principal {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        if request.recipient != caller.principal && shared
-            .consent_filter(request.recipient)
-            .await?
-            .is_some_and(|filter| filter.closed_to_introductions)
+        if request.recipient != caller.principal
+            && shared
+                .consent_filter(request.recipient)
+                .await?
+                .is_some_and(|filter| filter.closed_to_introductions)
         {
             // Never trust a sender-supplied classification. Check both parties on a
             // roster we sequence, before taking the recipient's mailbox lock.
@@ -315,10 +320,19 @@ where
                 _ => error,
             };
             let space = common.ok_or_else(closed)?;
-            let (evidence, required) = crate::identity::co_member(shared, caller, space, request.recipient)
-                .await.map_err(uniform)?;
-            crate::identity::verify_local_membership(shared, request.recipient, space, evidence, required)
-                .await.map_err(uniform)?;
+            let (evidence, required) =
+                crate::identity::co_member(shared, caller, space, request.recipient)
+                    .await
+                    .map_err(uniform)?;
+            crate::identity::verify_local_membership(
+                shared,
+                request.recipient,
+                space,
+                evidence,
+                required,
+            )
+            .await
+            .map_err(uniform)?;
         }
     }
     let now = shared.now();

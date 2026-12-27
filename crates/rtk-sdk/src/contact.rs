@@ -49,6 +49,8 @@ const PUBLISHED: &[u8] = b"introduction-card-published";
 /// put back from may not hold the card (§19).
 const PUBLISHED_IN: &[u8] = b"introduction-card-session";
 const SENT: &str = "introduction-sent";
+/// One automatic question per direct space and linked device, including after a refusal.
+const ASKED_DEVICE: &str = "direct-asked-device";
 const UNSUPPORTED: &[u8] = b"introduction-unsupported";
 const RECEIVED: &str = "introduction-received";
 const INFO: &[u8] = b"ratatoskr.introduction";
@@ -139,6 +141,9 @@ pub enum Withdrawn {
 /// What this device sent one principal about one space.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Sent {
+    /// Only this device may answer an automatic invitation to an existing pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked: Option<DeviceId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reuse_direct: bool,
     /// The exchange under way. One that is asked again gets another.
@@ -244,6 +249,7 @@ impl Sent {
     fn new(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>, joined: bool) -> Result<Self> {
         let statement = &invitation.statement;
         Ok(Self {
+            linked: None,
             reuse_direct: statement.reuse_direct,
             id: IntroductionId::from_bytes(ctx.random()),
             space: statement.space,
@@ -862,6 +868,7 @@ fn invited_anew(ctx: &mut Ctx<'_>, sent: Sent, note: Option<String>) -> Result<S
         has_member(ctx, space, recipient)?
     };
     Ok(Sent {
+        linked: None,
         reuse_direct: false,
         id: sent.id,
         space,
@@ -1279,6 +1286,9 @@ impl Endpoint {
                 failure.get_or_insert(error);
             }
         }
+        if let Err(error) = self.invite_linked_devices(client).await {
+            failure.get_or_insert(error);
+        }
         let sent = self
             .run(|ctx| {
                 let mut open = Vec::new();
@@ -1323,6 +1333,114 @@ impl Endpoint {
             failure.get_or_insert(error);
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// §4.3, §6.11. The principal's own endpoint asks a linked device
+    /// about existing conversations. A controller-only device has no card.
+    async fn invite_linked_devices(&self, client: &BrokerClient) -> Result<()> {
+        let Some(me) = self
+            .run(|ctx| {
+                let me = ctx.principal()?;
+                let Some(own) = facts::load(ctx.tx, me)? else {
+                    return Ok(None);
+                };
+                if !own
+                    .chain
+                    .iter()
+                    .any(|entry| entry.certificate.statement.device != ctx.inner.device)
+                    || crate::identity_journal::withholds_high_risk(ctx, me, ctx.inner.device)?
+                    || !space::all(ctx.tx)?
+                        .iter()
+                        .any(|r| r.is_operational() && r.paired_at.is_some())
+                {
+                    return Ok(None);
+                }
+                Ok(Some(me))
+            })
+            .await?
+        else {
+            return Ok(());
+        };
+        let cards = cards_at(client, None, me).await?;
+        self.run(move |ctx| {
+            let Some(own) = facts::load(ctx.tx, me)? else {
+                return Ok(());
+            };
+            let mut linked = Vec::new();
+            for (device, _) in cards.cards {
+                if device == ctx.inner.device {
+                    continue;
+                }
+                let Some(entry) = own.entry(device) else {
+                    continue;
+                };
+                let cert = &entry.certificate.statement;
+                if cert.key_custody == rtk_types::KeyCustody::PrincipalHeld
+                    && !matches!(cert.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
+                    && facts::is_active(ctx, me, device)?
+                    && current_device(ctx, me, device)?
+                    && !crate::identity_journal::withholds_high_risk(ctx, me, device)?
+                {
+                    linked.push(device);
+                }
+            }
+            if linked.is_empty() {
+                return Ok(());
+            }
+            for record in space::all(ctx.tx)? {
+                let space = record.space;
+                let Some(peer) = space::direct_peer(&record, me) else {
+                    continue;
+                };
+                if !record.is_operational()
+                    || record.paired_at.is_none()
+                    || record.pending_commit.is_some()
+                    || ctx
+                        .tx
+                        .get::<Sent>(SENT, &sent_key(space, me))?
+                        .is_some_and(|s| s.open())
+                    || space::removal_under_way(ctx, &record, me)?.is_some()
+                {
+                    continue;
+                }
+                let roster = space::roster(ctx, space)?;
+                if !roster.iter().any(|m| m.principal == peer) {
+                    continue;
+                }
+                // Only one device asks, even when several know about the link.
+                let ours: BTreeSet<_> = roster
+                    .iter()
+                    .filter(|m| m.principal == me)
+                    .map(|m| m.device)
+                    .collect();
+                if ours.first() != Some(&ctx.inner.device) {
+                    continue;
+                }
+                for &device in &linked {
+                    let key = admitted_key(space, device);
+                    if ours.contains(&device)
+                        || ctx.tx.exists(ASKED_DEVICE, &key)?
+                        || crate::removal::has_departed(ctx.tx, space, device)?
+                    {
+                        continue;
+                    }
+                    if let Err(error) = room_to_send(ctx) {
+                        if error.outcome() == Outcome::Overloaded {
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                    let invitation = space::invite(ctx, space, me, None)?;
+                    let mut sent = Sent::new(ctx, invitation, false)?;
+                    sent.linked = Some(device);
+                    put_sent(ctx, &sent)?;
+                    ctx.tx.put(ASKED_DEVICE, &key, &())?;
+                    break;
+                }
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Whether the broker has this device's card, so that strangers can introduce themselves to it.
@@ -1663,7 +1781,12 @@ impl Endpoint {
         let brought_in = match sent.phase {
             _ if sent.joined => false,
             Phase::Submit(_) | Phase::Answer if own => {
-                !self.own_device_outside(space, recipient).await?
+                if let Some(target) = sent.linked {
+                    self.run(move |ctx| Ok(members_of(ctx, space, recipient)?.contains(&target)))
+                        .await?
+                } else {
+                    !self.own_device_outside(space, recipient, None).await?
+                }
             }
             Phase::Seal(_) | Phase::Submit(_) | Phase::Answer if !own => {
                 self.run(move |ctx| has_member(ctx, space, recipient))
@@ -1695,7 +1818,9 @@ impl Endpoint {
         let next = match &sent.phase {
             Phase::Done(_) | Phase::Unheard(_) | Phase::Remove(..) => return Ok(None),
             Phase::Seal(invitation) => {
-                let keys = self.introduction_keys(client, kt, space, recipient).await?;
+                let keys = self
+                    .introduction_keys(client, kt, space, recipient, sent.linked)
+                    .await?;
                 match keys {
                     Some(keys) => {
                         let invitation = (**invitation).clone();
@@ -1704,7 +1829,7 @@ impl Endpoint {
                                 let statement = &invitation.statement;
                                 // The two people of a direct space introduce themselves.
                                 let cards = match statement.group.membership {
-                                    rtk_mls::MembershipLock::Pair(..) => Vec::new(),
+                                    rtk_mls::MembershipLock::Pair(..) if !own => Vec::new(),
                                     _ => identity_card::for_invitation(ctx, statement)?,
                                 };
                                 let handoff = JoinHandoff::Invitation(invitation, cards);
@@ -1714,7 +1839,13 @@ impl Endpoint {
                         Phase::Submit(sealed)
                     }
                     // This person's new device has shown no card yet: it was just linked, or is off.
-                    None if self.own_device_outside(space, recipient).await? => return Ok(None),
+                    None if self
+                        .own_device_outside(space, recipient, sent.linked)
+                        .await? =>
+                    {
+                        return Ok(None);
+                    }
+                    None if sent.linked.is_some() => return Err(Outcome::NotAdmitted.into()),
                     // One that refused is still being taken out, and is asked after that.
                     None if self.refused_inside(space, recipient).await? => return Ok(None),
                     // Every device it has here is in.
@@ -1735,17 +1866,25 @@ impl Endpoint {
                 // if needed. The invitation itself stays sealed. A new direct
                 // conversation still requires contact consent (§6.11).
                 if matches!(&submitted, Err(e) if e.outcome() == Outcome::DeclinedByRecipientPolicy)
-                    && let Some(shared_space) = self.run(move |ctx| {
-                        if !space::find(ctx.tx, space)?.is_some_and(|record| record.policy.kind == crate::SpaceKind::Group) {
-                            return Ok(None);
-                        }
-                        let tx = ctx.tx;
-                        space::shared_space(ctx, recipient, |id| {
-                            Ok(crate::sequencer::partner(tx, id)?.map(|p| p.org) == org)
+                    && let Some(shared_space) = self
+                        .run(move |ctx| {
+                            if !space::find(ctx.tx, space)?
+                                .is_some_and(|record| record.policy.kind == crate::SpaceKind::Group)
+                            {
+                                return Ok(None);
+                            }
+                            let tx = ctx.tx;
+                            space::shared_space(ctx, recipient, |id| {
+                                Ok(crate::sequencer::partner(tx, id)?.map(|p| p.org) == org)
+                            })
                         })
-                    }).await?
+                        .await?
                 {
-                    submitted = submit(IntroductionStep::FromMember { shared_space, sealed: bytes.clone() }).await;
+                    submitted = submit(IntroductionStep::FromMember {
+                        shared_space,
+                        sealed: bytes.clone(),
+                    })
+                    .await;
                 }
                 match submitted {
                     // The recipient ended it before this device heard that it had arrived.
@@ -1774,7 +1913,7 @@ impl Endpoint {
             } => {
                 let (pending, device, key, answer) = (*pending, *device, *key, *answer);
                 if self.commit_waits(pending).await? {
-                    if self.is_direct(space).await? {
+                    if !own && !sent.joined && self.is_direct(space).await? {
                         // The space went live here with the offer: its sequencer learns of it now.
                         self.publish_space(client, space).await?;
                     }
@@ -1953,6 +2092,18 @@ impl Endpoint {
             if held.id != sent.id || matches!(held.phase, Phase::Close(Next::Forget)) {
                 return Ok(Some(held));
             }
+            // Each side brings its own devices into a pair. Only the
+            // invitation that brought this device in has been answered.
+            if sent.joined
+                && held.invitation == sent.invitation
+                && space::find(ctx.tx, space)?.is_some_and(|record| {
+                    matches!(record.group.membership, rtk_mls::MembershipLock::Pair(..))
+                })
+            {
+                let next = sent.at(Phase::Done(IntroductionStatus::Accepted));
+                put_sent(ctx, &next)?;
+                return Ok(Some(next));
+            }
             let (note, asked) = (held.note, held.invitation);
             let joined = if asked == sent.invitation {
                 sent.joined
@@ -1991,6 +2142,7 @@ impl Endpoint {
             return Err(Outcome::Malformed.into());
         };
         if space::invitation_digest(&offer.invitation)? != sent.invitation
+            || sent.linked.is_some_and(|target| target != device)
             || offer.certificate.statement.device != device
             || offer.certificate.statement.principal != recipient
         {
@@ -2160,6 +2312,7 @@ impl Endpoint {
         kt: Option<&crate::KtSource>,
         space: SpaceId,
         recipient: PrincipalId,
+        linked: Option<DeviceId>,
     ) -> Result<Option<BTreeMap<DeviceId, X25519Public>>> {
         let known = self
             .run(move |ctx| Ok(facts::load(ctx.tx, recipient)?.is_some()))
@@ -2179,7 +2332,10 @@ impl Endpoint {
                 let members = members_of(ctx, space, recipient)?;
                 let mut outside = Vec::new();
                 for (device, card) in cards.cards {
-                    if !members.contains(&device) && may_enter(ctx, space, recipient, device)? {
+                    if linked.is_none_or(|target| device == target)
+                        && !members.contains(&device)
+                        && may_enter(ctx, space, recipient, device)?
+                    {
                         outside.push((device, card));
                     }
                 }
@@ -2247,7 +2403,12 @@ impl Endpoint {
 
     /// Whether `recipient` is this endpoint's own principal and has an active device that is not in
     /// `space`.
-    async fn own_device_outside(&self, space: SpaceId, recipient: PrincipalId) -> Result<bool> {
+    async fn own_device_outside(
+        &self,
+        space: SpaceId,
+        recipient: PrincipalId,
+        linked: Option<DeviceId>,
+    ) -> Result<bool> {
         self.run(move |ctx| {
             if recipient != ctx.principal()? {
                 return Ok(false);
@@ -2256,8 +2417,10 @@ impl Endpoint {
             let facts = facts::load(ctx.tx, recipient)?;
             for entry in facts.iter().flat_map(|facts| &facts.chain) {
                 let device = entry.certificate.statement.device;
-                let key = facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, recipient, device);
-                if !members.contains(&device) && verdict(key)?.is_ok() {
+                if linked.is_none_or(|target| target == device)
+                    && !members.contains(&device)
+                    && facts::is_active(ctx, recipient, device)?
+                {
                     return Ok(true);
                 }
             }
@@ -2340,14 +2503,20 @@ fn decide(
     // Two ordinary opens crossed on the wire. Both sides prefer the same
     // proposal, independently of arrival order. Never cancel an admission
     // already underway, and never treat opening a DM as consent to join one.
-    if statement.reuse_direct && sender != own
+    if statement.reuse_direct
+        && sender != own
         && statement.invitee == own
         && matches!(statement.group.membership, rtk_mls::MembershipLock::Pair(a,b)
             if a == sender && b == own)
     {
         for (_, sent) in kept_sent(ctx, &[])? {
-            if sent.recipient != sender || !sent.reuse_direct || sent.until <= ctx.now
-                || !matches!(sent.phase, Phase::Seal(_) | Phase::Submit(_) | Phase::Answer)
+            if sent.recipient != sender
+                || !sent.reuse_direct
+                || sent.until <= ctx.now
+                || !matches!(
+                    sent.phase,
+                    Phase::Seal(_) | Phase::Submit(_) | Phase::Answer
+                )
             {
                 continue;
             }

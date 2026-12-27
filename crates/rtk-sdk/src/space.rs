@@ -3452,7 +3452,9 @@ fn admission_world(
         via_bridge: bridged,
         ..Default::default()
     };
-    let action = if direct || bridged {
+    // A device joining its own principal's existing direct space answers
+    // an admission request. Opening contact with the other principal is separate.
+    let action = if (direct && inviter != ctx.principal()?) || bridged {
         ConsentAction::Contact
     } else {
         ConsentAction::Admission
@@ -3543,12 +3545,17 @@ pub(crate) fn shared_space(
 ) -> Result<Option<SpaceId>> {
     let me = ctx.principal()?;
     for record in all(ctx.tx)?.into_iter().filter(SpaceRecord::is_operational) {
-        if eligible(record.space)? && crate::endpoint::with_mls_read(ctx, |p, v| {
-            let snapshot = Group::from_space(record.space).info(p, v)?;
-            Ok(snapshot.active
-                && snapshot.members.iter().any(|member| member.principal == peer)
-                && snapshot.members.iter().any(|member| member.principal == me))
-        })? {
+        if eligible(record.space)?
+            && crate::endpoint::with_mls_read(ctx, |p, v| {
+                let snapshot = Group::from_space(record.space).info(p, v)?;
+                Ok(snapshot.active
+                    && snapshot
+                        .members
+                        .iter()
+                        .any(|member| member.principal == peer)
+                    && snapshot.members.iter().any(|member| member.principal == me))
+            })?
+        {
             return Ok(Some(record.space));
         }
     }
