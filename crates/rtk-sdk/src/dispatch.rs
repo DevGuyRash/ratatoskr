@@ -1070,6 +1070,10 @@ fn attempt(
     match gate(ctx, entry, explicit, part, tier) {
         Ok(result) => {
             ctx.tx.raw().execute_batch("RELEASE dispatch_item")?;
+            if matches!(result, Gate::Settled(InboxState::BurnedBeforeDelivery)) {
+                // A burn also retires the pending interval and clears notification flags.
+                *entry = inbox_entry(ctx.tx, entry.message)?.ok_or(Outcome::NotFound)?;
+            }
             Ok(Ok(result))
         }
         Err(error) => {
@@ -1108,7 +1112,8 @@ fn gate(
             ));
         }
     }
-    let handling_retry = crate::handling::retrying(ctx, entry.message)?;
+    let handling_retry =
+        entry.paid_wake.is_some() || crate::handling::retrying(ctx, entry.message)?;
     match crate::coordination::wait_gate(ctx, entry.message) {
         Ok(true) => {}
         Ok(false) => return Ok(Gate::Settled(InboxState::Pending)),
@@ -1280,7 +1285,13 @@ fn gate(
     let reuse = entry.paid_wake.is_some();
     local_ceiling = local_ceiling.min(ceiling);
     if let Some(paid) = entry.paid_wake {
-        local_ceiling = local_ceiling.min(paid);
+        // Only a pending retry may start work again. Opening the same content
+        // (including another part of a view) must not restart an interrupt.
+        local_ceiling = if explicit && matches!(entry.state, InboxState::Dispatched(_)) {
+            WakeLevel::None
+        } else {
+            local_ceiling.min(paid)
+        };
     }
     let window = match entry.pending_window {
         Some(start) => ctx
@@ -1308,7 +1319,7 @@ fn gate(
         .tx
         .get(CYCLES, message.space.as_bytes())?
         .unwrap_or_default();
-    let dispatch = rtk_wake::dispatch_validated(&DispatchInput {
+    let dispatch = rtk_wake::dispatch_inbox(&DispatchInput {
         message_id: validated.digest(),
         request: &request,
         target: me,

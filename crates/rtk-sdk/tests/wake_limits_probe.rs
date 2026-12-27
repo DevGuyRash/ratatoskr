@@ -560,10 +560,8 @@ impl Probe {
     }
 }
 
-/// A dispatch that fails after its wake was admitted is tried again and still wakes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn regression_a_late_failure_is_retried() {
-    let p = probe().await;
+/// Force a storage failure in reply rendering, after all wake checks.
+async fn failed_reply(p: &Probe) -> MessageRef {
     let bob = &p.bob.endpoint;
     let target = p.say(WakeLevel::None, None).await;
     assert!(bob.next_dispatch().await.unwrap().is_none());
@@ -587,8 +585,48 @@ async fn regression_a_late_failure_is_retried() {
         db.execute(write, rusqlite::params![original, key]).unwrap();
         p.clock.advance(DurationMs::from_secs(10));
     }
-    let next = bob.next_dispatch().await.unwrap().map(|d| d.message);
+    reply
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_a_late_failure_is_retried() {
+    let p = probe().await;
+    let reply = failed_reply(&p).await;
+    let next = p
+        .bob
+        .endpoint
+        .next_dispatch()
+        .await
+        .unwrap()
+        .map(|d| d.message);
     assert_eq!(next, Some(reply));
+    p.close().await;
+}
+
+/// After a late failure and a restart, another message tries to take the only
+/// local slot before the original retry. It is already spent on the reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_another_message_cannot_take_a_failed_attempts_payment() {
+    let mut p = probe().await;
+    let one = rtk_sdk::WakeLimits {
+        per_sender: 1,
+        ..Default::default()
+    };
+    let reopen = async |p: &mut Probe| {
+        p.b.stop().await.unwrap();
+        p.bob.reopen_with_wake(&p.world.pki, one).await;
+        p.b = world::connect(&p.world, &p.bob);
+        p.b.connected(WAIT).await.unwrap();
+    };
+    reopen(&mut p).await;
+    let reply = failed_reply(&p).await;
+    reopen(&mut p).await;
+    let (granted, other) = p.wake(&p.bob, WakeLevel::Normal).await;
+    assert_eq!(granted, WakeLevel::Normal);
+    p.arrived(other).await;
+    let bob = &p.bob.endpoint;
+    assert_eq!(bob.dispatch(other).await.unwrap().level, WakeLevel::None);
+    assert_eq!(bob.next_dispatch().await.unwrap().unwrap().message, reply);
     p.close().await;
 }
 
