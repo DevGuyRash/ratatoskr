@@ -287,17 +287,9 @@ pub(crate) fn exchange_open(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -
         .iter()
         .any(|(_, held)| held.is_of(request) && ctx.now < held.until))
 }
-/// Whether that yes ran out by itself: whoever takes one back leaves none.
-pub(crate) fn exchange_lapsed(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
-    let held = ctx.tx.scan::<Permission>(PERMISSION, space.as_bytes())?;
-    Ok(held
-        .iter()
-        .any(|(_, held)| held.is_of(request) && held.until <= ctx.now))
-}
-
 /// Which yes ends.
 pub(crate) enum Which<'a> {
-    /// The one given in this exchange.
+    /// Cleanup by the exchange itself, which owns the decision about its guest.
     Exchange(RequestId),
     /// The one that is this invitation.
     Invitation(PrincipalId, &'a InvitationDigest),
@@ -342,20 +334,45 @@ pub(crate) fn end(ctx: &Ctx<'_>, space: SpaceId, which: Which<'_>) -> Result<()>
             Which::Exchange(request) => held.is_of(request),
             Which::Invitation(..) | Which::Person(_) => true,
         })
-        .map(|(key, _)| key)
         .collect();
     if ended.is_empty() {
         return Ok(());
     }
     let under_way = under_way(ctx, space)?;
-    for key in ended {
+    for (key, held) in ended {
         if under_way == Some(named(&key)?.1) {
             return Err(Outcome::CasConflict.into());
         }
-        ctx.tx.delete(PERMISSION, &key)?;
+        match which {
+            Which::Exchange(_) => ctx.tx.delete(PERMISSION, &key)?,
+            _ => withdraw(ctx, &key, held)?,
+        }
     }
     Ok(())
 }
+
+/// A person or a rule took this yes back. Record the no before another collection or the
+/// reservation deadline can turn it into a lapse.
+fn withdraw(ctx: &Ctx<'_>, key: &[u8], held: Permission) -> Result<()> {
+    if ctx.now < held.until
+        && let Some(Exchange {
+            link: Some(link),
+            request,
+            ..
+        }) = held.exchange
+    {
+        crate::link_join::end_yes(ctx, link, request, true)?;
+    }
+    ctx.tx.delete(PERMISSION, key)
+}
+
+fn withdraw_all(ctx: &Ctx<'_>, prefix: &[u8]) -> Result<()> {
+    for (key, held) in ctx.tx.scan::<Permission>(PERMISSION, prefix)? {
+        withdraw(ctx, &key, held)?;
+    }
+    Ok(())
+}
+
 /// The invitation by which this device is letting somebody in right now.
 fn under_way(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<InvitationDigest>> {
     let Some(commit) = space::find(ctx.tx, space)?.and_then(|record| record.pending_commit) else {
@@ -372,16 +389,10 @@ fn under_way(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<InvitationDigest>> 
     }
 }
 
-/// Every yes to `person`, or to everybody, ended by something that was sequenced, or that happened
-/// while this device was away. An Add of this device's that is under way was made without it, and
-/// the broker refuses that one.
-pub(crate) fn ended_for(ctx: &Ctx<'_>, space: SpaceId, person: Option<PrincipalId>) -> Result<()> {
-    let prefix = person.map_or_else(
-        || space.as_bytes().to_vec(),
-        |person| of_person(space, person),
-    );
-    ctx.tx.delete_prefix(PERMISSION, &prefix)?;
-    crate::join_flow::end_requests(ctx, space, person)
+/// End every invitation and request when this device rejoins after an absence.
+pub(crate) fn ended_for(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    withdraw_all(ctx, space.as_bytes())?;
+    crate::join_flow::end_requests(ctx, space, None)
 }
 
 /// The sequenced control that ends what other devices permitted a person. The broker orders every Add
@@ -398,6 +409,9 @@ struct AdmissionsEnded {
 /// `not-found` where no other device would heed it.
 pub(crate) fn end_elsewhere(ctx: &mut Ctx<'_>, space: SpaceId, person: PrincipalId) -> Result<()> {
     let (me, record) = (ctx.principal()?, space::load(ctx.tx, space)?);
+    if record.policy.is_guest(person) {
+        return Err(Outcome::CasConflict.into());
+    }
     let everybodys = record.policy.holds_at(me, "space:admin", ctx.now);
     let heeded = space::roster(ctx, space)?
         .iter()
@@ -416,7 +430,7 @@ pub(crate) fn end_elsewhere(ctx: &mut Ctx<'_>, space: SpaceId, person: Principal
 /// Another member ended what lets a person in. It changes nothing members agree on: whether it is
 /// heeded is each device's own matter.
 pub(crate) fn apply_ended(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     author: &crate::state_control::Author,
     bytes: &[u8],
@@ -431,8 +445,8 @@ pub(crate) fn apply_ended(
         || policy.holds_at(author.principal, "space:admin", ctx.now)
     {
         crate::contact::note_ended(ctx, space, person, author.principal)?;
-        ctx.tx
-            .delete_prefix(PERMISSION, &of_person(space, person))?;
+        withdraw_all(ctx, &of_person(space, person))?;
+        crate::link_join::withdraw_earlier(ctx, space, person)?;
     }
     Ok(())
 }
@@ -473,12 +487,15 @@ pub(crate) fn follow_roster(
         let held = ctx
             .tx
             .scan::<Permission>(PERMISSION, &of_person(space, person))?;
-        ended_for(ctx, space, Some(person))?;
+        crate::join_flow::end_requests(ctx, space, Some(person))?;
         for (key, held) in held {
             let ordered = match held.ordered() {
                 Some(Ordered::Commit(commit)) if own == Some(commit) => None,
                 Some(Ordered::Leave) if left => remaining.then_some(Ordered::Leave),
-                _ => continue,
+                _ => {
+                    withdraw(ctx, &key, held)?;
+                    continue;
+                }
             };
             ctx.tx.put(PERMISSION, &key, &held.after(ordered))?;
         }
@@ -501,7 +518,7 @@ pub(crate) fn follow(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         match verdict(judged)? {
             // What this device does not know yet is asked again when somebody answers.
             Ok(()) | Err(Outcome::PolicyInputStale) => {}
-            Err(_) => ctx.tx.delete(PERMISSION, &key)?,
+            Err(_) => withdraw(ctx, &key, held)?,
         }
     }
     Ok(())
@@ -515,18 +532,37 @@ impl crate::Endpoint {
         self.run(move |ctx| is_open(ctx, space, invitee, &digest))
             .await
     }
-    /// End the one `invitation` of this device. `cas-conflict` while somebody is being admitted by it.
+    /// End the one `invitation` of this device. `cas-conflict` while somebody is being admitted
+    /// by it or once its guest is in.
     pub async fn end_invitation(&self, invitation: &Signed<Invitation>) -> Result<()> {
         let digest = space::invitation_digest(invitation)?;
         let (space, invitee) = (invitation.statement.space, invitation.statement.invitee);
-        self.run_changed(move |ctx| end(ctx, space, Which::Invitation(invitee, &digest)))
-            .await
+        let link = invitation.statement.link;
+        self.run_changed(move |ctx| {
+            if let Some(link) = link
+                && space::find(ctx.tx, space)?.is_some_and(|record| {
+                    record
+                        .policy
+                        .guest(invitee)
+                        .is_some_and(|guest| guest.link == link)
+                })
+            {
+                return Err(Outcome::CasConflict.into());
+            }
+            end(ctx, space, Which::Invitation(invitee, &digest))
+        })
+        .await
     }
     /// End every invitation of this device that lets `person` into `space`, and every approval of
-    /// what they asked. `cas-conflict` while one of them is being admitted by it.
+    /// what they asked. `cas-conflict` while they are being admitted or once they are a guest.
     pub async fn end_invitations(&self, space: SpaceId, person: PrincipalId) -> Result<()> {
-        self.run_changed(move |ctx| end(ctx, space, Which::Person(person)))
-            .await
+        self.run_changed(move |ctx| {
+            if space::find(ctx.tx, space)?.is_some_and(|record| record.policy.is_guest(person)) {
+                return Err(Outcome::CasConflict.into());
+            }
+            end(ctx, space, Which::Person(person))
+        })
+        .await
     }
 }
 

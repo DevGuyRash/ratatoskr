@@ -1240,8 +1240,7 @@ pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<
 }
 
 impl Endpoint {
-    /// Whether this endpoint ended its link `link` itself, because more devices had to be turned
-    /// away than a link can keep out. Whoever finds its URL can redeem it, so it has leaked.
+    /// Whether this endpoint recorded a confirmed automatic revocation at the refusal limit.
     pub async fn link_leaked(&self, link: LinkId) -> Result<bool> {
         self.run(move |ctx| {
             let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
@@ -2313,12 +2312,12 @@ impl BrokerClient {
     /// End this endpoint's own link, which too many strangers redeemed to keep them out one by one.
     pub(crate) async fn end_leaked(&self, space: SpaceId, link: LinkId) -> Result<()> {
         match self.revoke_for(space, link, EndedBy::Leaked).await {
-            // It ended already, by this endpoint if the answer to that was lost.
+            // It ended already. Expiry and other revocations give the same answer.
             Err(error) if error.outcome() == Outcome::NotFound => {
                 self.endpoint
                     .run_changed(move |ctx| {
                         announce_ended(ctx, space, link)?;
-                        record_ended(ctx, space, link, EndedBy::Leaked)
+                        record_revoked(ctx, space, link)
                     })
                     .await
             }

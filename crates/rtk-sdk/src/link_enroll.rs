@@ -670,9 +670,16 @@ pub(crate) fn receive(
         let settled = held
             .decision
             .is_some_and(|decision| decision != Decision::Admit);
-        let same = (&held.redemption, held.turn) == (&task.redemption, task.turn);
-        if !same && held.use_asked.is_none() && !settled {
-            // The broker reserves the link anew once the earlier one's day is over.
+        let previous = &held.redemption.statement;
+        let newer = if previous.public_key == redemption.public_key {
+            link_join::reservation_order(&redemption, task.turn)?
+                > link_join::reservation_order(previous, held.turn)?
+        } else {
+            // Different devices have independent clocks. The broker can give the one place
+            // to another device only after this reservation ends.
+            task.until > held.until()
+        };
+        if newer && held.use_asked.is_none() && !settled {
             settle(ctx, held, Decision::Lapsed)?;
         }
         // Whoever comes next is taken up after the earlier one was let go.

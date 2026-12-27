@@ -2430,10 +2430,7 @@ pub(crate) fn accept_entry(
     if let EntryKind::Commit(purpose) = &entry.kind
         && let space::CommitPurpose::Add { consent, .. } = &**purpose
     {
-        ctx.tx.delete(
-            "identity-join-permission",
-            &crate::native_broker::permission_key(consent)?,
-        )?;
+        space::release_admission(ctx.tx, consent)?;
     }
     entry.state = EntryState::Accepted {
         seq: statement.seq,
