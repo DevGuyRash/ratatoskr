@@ -121,6 +121,7 @@ async fn space_with_policy(
             space,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<SpaceCreated>(&reply).unwrap();
@@ -2285,6 +2286,7 @@ async fn header_only(env: Env) {
             space: direct,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<SpaceCreated>(&reply).unwrap();

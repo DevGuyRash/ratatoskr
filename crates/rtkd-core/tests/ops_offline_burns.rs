@@ -1049,3 +1049,73 @@ async fn nobody_burns_a_request_to_leave_or_a_certificate() {
     }
     away.f.close().await;
 }
+
+/// PRD §8.3: the space's ceiling is absolute from its creation on. Here nobody changes the space's rules
+/// afterwards. The second member missed a stop and so names no ceiling in its own, because it cannot know
+/// that it knows the space's. The others obey it, and the broker drops its content at the ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ceiling_a_space_was_made_with_ends_a_control_that_names_none() {
+    let mut away = Away::of_three().await;
+    let (owner, template) = (&away.f.members[0], rtk_policy::SpaceTemplate::Team);
+    let template = owner.release_template(template).unwrap();
+    let mut policy = template.policy.clone();
+    policy.andon_pre_wired = true;
+    let ceiling = DurationMs::from_secs(20);
+    let options = rtk_sdk::space_management::CreationOptions {
+        name: "brief".into(),
+        confidentiality: policy.confidentiality,
+        discoverability: policy.discoverability,
+        policy: Some(policy),
+        retention: RetentionClass::new(DurationMs::ZERO, Some(ceiling)),
+        group: Default::default(),
+        witness_k: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    let made = owner
+        .endpoint()
+        .create_named_space(template, rtk_sdk::SpaceKind::Group, options);
+    let space = made.await.unwrap();
+    owner.publish_space(space).await.unwrap();
+    for member in 1..3 {
+        support::admit(owner, &away.f.members[member], owner, space).await;
+    }
+    away.f.space = space;
+    // Each is a stop of its own, so that it shows whose counts.
+    let stop = async |member: usize, control, client: &BrokerClient| {
+        let endpoint = away.endpoint(member);
+        let sent = endpoint.andon(space, rtk_sdk::AndonScope::Space, control, true);
+        let sent = sent.await.unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+        endpoint.sent_ref(sent).await.unwrap()
+    };
+    let joined = away.endpoint(0).space_info(space).await.unwrap().cursor;
+    away.reaches(1, joined).await;
+    away.leave().await;
+    let client = away.f.members[0].sequencer().await.unwrap();
+    let missed = stop(0, rtk_proto::AndonControl::PauseDispatch, &client).await;
+    until(async || {
+        let proofs = away.endpoint(2).message_tombstones(missed).await;
+        !proofs.unwrap().is_empty()
+    })
+    .await;
+    let back = away.come_back().await;
+    away.reaches(1, missed.seq).await;
+    let info = away.endpoint(1).space_info(space).await.unwrap();
+    assert!(info.agents_held);
+    let second = stop(1, rtk_proto::AndonControl::StopExecution, &back).await;
+    for member in [0, 2] {
+        away.reaches(member, second.seq).await;
+        let held = away.endpoint(member).andons(space).await.unwrap();
+        assert!(held[0].1.stop_execution, "member {member}");
+    }
+    let generation = away.sent_under(second).await;
+    assert_eq!(
+        generation,
+        rtk_types::Generation(1),
+        "nobody changed the rules"
+    );
+    away.dropped(second).await;
+    back.close().await;
+    away.f.close().await;
+}

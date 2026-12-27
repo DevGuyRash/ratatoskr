@@ -2087,10 +2087,23 @@ where
             policy: encode(&policy)?,
         };
         let validate = self.session_validation();
+        // In one entry with the policy, so that an interrupted creation loses neither (§8.3).
         shared
             .journals
-            .commit_authority(lease, &event, move |_| Box::pin(async move { validate() }))
+            .commit_authority_data(
+                lease,
+                &event,
+                event.dedup_key()?,
+                crate::journal::AuthorityData {
+                    retention: create.retention,
+                    ..Default::default()
+                },
+                move |_| Box::pin(async move { validate() }),
+            )
             .await?;
+        self.retention_policy = create
+            .retention
+            .map(|retention| (policy.generation, retention));
         self.finish_create(caller, SpaceCreate { policy, ..create }, lease)
             .await
     }
