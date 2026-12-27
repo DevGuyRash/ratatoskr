@@ -325,10 +325,13 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
         space::burn_invitation(ctx, space, &space::invitation_digest(invitation)?)?;
     }
     flow.progress.status = status;
-    flow.progress.waiting.take_if(|what| what != DEVICE_GONE);
+    flow.progress
+        .waiting
+        .take_if(|what| what != DEVICE_GONE && what != TICKET_GONE);
     flow.phase = Phase::Done;
     if let Some(link) = flow.link {
         crate::link_join::forget_credential(ctx, link)?;
+        crate::link_refusal::forget(ctx, request)?;
     }
     crate::join::forget_own(ctx, flow.progress.request)?;
     ctx.tx.delete(
@@ -824,6 +827,8 @@ impl Endpoint {
                 _ => None,
             };
             let (waited, phase) = (flow.progress.waiting.clone(), waits_for(&flow.phase));
+            let asks_ticket = matches!(flow.phase, Phase::Redeem | Phase::Consume { .. });
+            let awaits_use = flow.link.is_some() && matches!(flow.phase, Phase::Welcome);
             // The broker takes a step of an exchange once, and `cas-conflict` says that the exchange
             // is over: somebody else decided, or the other side ended it.
             let (sends, answers) = match &flow.phase {
@@ -834,14 +839,19 @@ impl Endpoint {
             let waiting = match &result {
                 Err(error) if waits_for_retry(error) => Some(match error.outcome() {
                     Outcome::PolicyInputStale => phase.to_owned(),
+                    Outcome::TargetUnavailable if asks_ticket && error.retry_after().is_some() => {
+                        TICKET_UNSETTLED.to_owned()
+                    }
                     outcome => format!("the next try, after `{outcome}`"),
                 }),
+                Ok(()) if awaits_use => Some(USE_PENDING.to_owned()),
                 _ => None,
             };
             if waiting != waited {
                 self.run(move |ctx| {
                     if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?
                         && flow.progress.waiting.as_deref() != Some(DEVICE_GONE)
+                        && (waiting.is_none() || flow.progress.status == JoinStatus::Pending)
                     {
                         flow.progress.waiting = waiting;
                         store(ctx, &flow)?;
@@ -856,6 +866,7 @@ impl Endpoint {
                 if waits_for_retry(&error) && !over {
                     tracing::debug!(%request, %outcome, "join waits for retry");
                 } else {
+                    let ticket_gone = asks_ticket && outcome == Outcome::NotFound;
                     let ended = self.run_changed(move |ctx| {
                         if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? {
                             let status = if outcome == Outcome::NotFound
@@ -892,6 +903,9 @@ impl Endpoint {
                                 };
                                 store(ctx, &flow)?;
                             } else {
+                                if ticket_gone {
+                                    flow.progress.waiting = Some(TICKET_GONE.into());
+                                }
                                 terminal(ctx, &mut flow, status)?;
                             }
                         }
@@ -955,7 +969,8 @@ impl Endpoint {
         match &flow.phase {
             Phase::Redeem => {
                 let link = flow.link.ok_or(Outcome::Malformed)?;
-                client.submit_redemption(link).await?;
+                let answer = client.submit_redemption(link).await;
+                self.believed(request, answer).await?;
                 flow.phase = Phase::Invitation;
             }
             Phase::Refuse { redemption, next } => {
@@ -995,7 +1010,11 @@ impl Endpoint {
                 offer,
                 consume,
             } => {
-                client.consume_ticket((**consume).clone(), None).await?;
+                self.use_ticket(
+                    &consume.statement,
+                    client.consume_ticket((**consume).clone(), None),
+                )
+                .await?;
                 let (requester, offer) = (*requester, (**offer).clone());
                 // Somebody may have joined since the offer was checked.
                 self.prepare_introductions(client, kt, space, requester)
@@ -1244,6 +1263,15 @@ impl Endpoint {
     }
 }
 
+/// What somebody reads whose join waits for the broker to say `not-found` again
+/// (`link_refusal`).
+const TICKET_UNSETTLED: &str =
+    "the link's server, which did not find the link or was too slow to look it up";
+/// What a guest reads that did its part. Its creator may be waiting for the server.
+const USE_PENDING: &str =
+    "the link's creator, who lets this device in once the server has confirmed the use of the link";
+/// What stays of [`TICKET_UNSETTLED`] once the join ended.
+const TICKET_GONE: &str = "the link's server, if it was only too slow to look the link up: redeeming the same link again is safe; if the link ended or was used up, ask for a new one";
 /// What somebody reads whose join waits because the space holds a device the log no longer lists.
 const DEVICE_GONE: &str = "the space to remove a device that one of its members no longer has; if this request ends before that, ask to join again afterwards";
 

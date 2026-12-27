@@ -1118,8 +1118,7 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
     let problem = alice.enrollment_link_problem(second).await.unwrap();
     assert_eq!(problem, Some(Outcome::DeviceDuplicate));
     alice.drive_pending_joins(&world.client).await.unwrap();
-    let answer = device.enrollment_link_answer(second, &network).await;
-    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+    assert!(ticket_gone(&device, second, &network).await);
 
     // Nor does a claim somebody made up use the link up: its recovery signer is not bound.
     let forger = new_device(&world, 443).await;
@@ -1134,8 +1133,7 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
     let problem = alice.enrollment_link_problem(second).await.unwrap();
     assert_eq!(problem, Some(Outcome::NotAdmitted));
     alice.drive_pending_joins(&world.client).await.unwrap();
-    let answer = forger.enrollment_link_answer(second, &network).await;
-    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+    assert!(ticket_gone(&forger, second, &network).await);
 
     let other = new_device(&world, 442).await;
     redeem_enrollment(&world, &other, &url).await;
@@ -1201,8 +1199,7 @@ async fn an_orgs_tickets_are_handed_over_one_link_each() {
     alice.drive_pending_joins(&world.client).await.unwrap();
     let network = world.holder();
     let (first, link, ..) = &made[0];
-    let answer = first.enrollment_link_answer(*link, &network).await;
-    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+    assert!(ticket_gone(&first, *link, &network).await);
     let (second, link, agent, n, _) = &made[1];
     let answer = second.enrollment_link_answer(*link, &network).await;
     let Some(rtk_sdk::LinkAnswer::OrgTicket(ticket, bearer)) = answer.unwrap() else {
@@ -1244,8 +1241,7 @@ async fn a_revoked_enrollment_link_makes_nobody() {
         let approved = world.client.approved_enrollments(&world.pki.authority);
         assert!(approved.await.unwrap().is_empty());
         assert!(alice.identity_facts(principal).await.is_err());
-        let answer = device.enrollment_link_answer(link, &network).await;
-        assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+        assert!(ticket_gone(&device, link, &network).await);
         eventually(alice, || async {
             alice.drive_pending_joins(&world.client).await.unwrap();
             alice
@@ -1313,8 +1309,7 @@ async fn an_enrollment_link_does_not_return_with_its_creators_right() {
     let approved = bob_client.approved_enrollments(&world.pki.authority);
     assert!(approved.await.unwrap().is_empty());
     assert_eq!(bob_client.enforce_links().await.unwrap(), [link]);
-    let answer = device.enrollment_link_answer(link, &network).await;
-    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+    assert!(ticket_gone(&device, link, &network).await);
     bob_client.stop().await.ok();
     shutdown(world).await;
 }

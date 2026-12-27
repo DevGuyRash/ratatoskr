@@ -293,7 +293,7 @@ async fn answered(
                 Outcome::NotFound => {
                     return Err(Error::refused(
                         Outcome::NotAdmitted,
-                        "whoever sent you the link said no, or it ended, or somebody else used it first: tell them, and ask for a new one",
+                        "whoever sent you the link said no, or it ended, or somebody else used it first. If its server may only have been too slow, run the same command again, which is safe. Otherwise tell them, and ask for a new one",
                     ));
                 }
                 // The server or the network is away for a moment. A link that ended says so.

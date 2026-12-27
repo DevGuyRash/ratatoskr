@@ -199,6 +199,7 @@ mod ledger_retention;
 mod lineage;
 mod link_enroll;
 mod link_join;
+mod link_refusal;
 pub mod links;
 mod org_handles;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};

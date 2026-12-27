@@ -6,6 +6,10 @@
 //! And an enrollment link whose use the broker took while the creator's endpoint lost the answer and
 //! stopped: it goes on from what it stored.
 //!
+//! And a server that is too slow to look a link up, which it answers like a link that ended (§13.4):
+//! whoever redeems a link believes the third such answer. Its creator, whose use of the ticket the
+//! server may have taken, asks on until the link has ended by the creator's own records.
+//!
 //! A failpoint counts for the whole process, so the tests here run one after the other.
 
 mod common;
@@ -20,15 +24,29 @@ use rtk_env::failpoints::{self, Action};
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_proto::{CeremonyDecision, PrincipalKind};
 use rtk_sdk::{ClientStatus, JoinStatus, SpaceState};
-use rtk_types::{DurationMs, Outcome};
+use rtk_types::{DurationMs, HasOutcome, LinkId, Outcome};
 use world::*;
 
 const HOLD: &str = "outbox.before_commit";
+const YES_LOST: &str = "link.after_use";
+/// Longer than the broker looks a link up.
+const SLOW: (&str, Action) = ("broker.link_facts", Action::Sleep(400));
+/// How long the broker does.
+const LOOKED_UP: std::time::Duration = std::time::Duration::from_millis(250);
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// This test's turn, with nothing left of one that failed before it.
+async fn turn() -> tokio::sync::MutexGuard<'static, ()> {
+    let turn = ONE_AT_A_TIME.lock().await;
+    for name in [HOLD, SLOW.0, YES_LOST] {
+        failpoints::remove(name);
+    }
+    turn
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nobody() {
-    let _turn = ONE_AT_A_TIME.lock().await;
+    let _turn = turn().await;
     for expires in [false, true] {
         let clock = common::OffClock::default();
         let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
@@ -118,7 +136,7 @@ async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nob
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_enrollment_goes_on_after_the_brokers_yes_was_lost_and_the_endpoint_stopped() {
-    let _turn = ONE_AT_A_TIME.lock().await;
+    let _turn = turn().await;
     let clock = ManualClock::new(SystemClock.now());
     let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
     let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
@@ -155,26 +173,46 @@ async fn an_enrollment_goes_on_after_the_brokers_yes_was_lost_and_the_endpoint_s
         .redeem_enrollment_link(link, *presentation)
         .await
         .unwrap();
+    failpoints::set(SLOW.0, SLOW.1);
+    for _ in 0..2 {
+        let answer = device.enrollment_link_answer(link, &network).await;
+        let error = answer.map(drop).unwrap_err();
+        assert_eq!(error.outcome(), Outcome::TargetUnavailable);
+        assert!(error.explanation().unwrap().contains("too slow"));
+        assert!(error.retry_after().is_some());
+    }
+    failpoints::remove(SLOW.0);
     let answer = device.enrollment_link_answer(link, &network).await;
     assert!(answer.unwrap().is_none());
     let alice = &world.alice.endpoint;
     alice.drive_pending_joins(&world.client).await.unwrap();
 
-    failpoints::set("enrollment.after_use", Action::Error);
+    failpoints::set(YES_LOST, Action::Error);
     let authority = world.pki.authority.clone();
     let taken = world.client.approved_enrollments(&authority).await.unwrap();
     assert!(taken.is_empty(), "the broker's yes is lost");
-    failpoints::remove("enrollment.after_use");
+    failpoints::remove(YES_LOST);
     // The ticket cannot be cancelled any more: the link is used up for it.
     let cancelled = alice.cancel_enrollment_ticket(issued).await;
     assert_eq!(refused(cancelled), Outcome::CasConflict);
 
     common::stopped(&world.client).await;
     world.alice.reopen(&world.pki).await;
-    clock.advance(DurationMs::from_mins(31));
     world.client = connect(&world, &world.alice);
     world.client.connected(WAIT).await.unwrap();
     let alice = &world.alice.endpoint;
+    // The server does not find the used ticket in time, again and again. That is not its no.
+    failpoints::set(SLOW.0, SLOW.1);
+    for _ in 0..4 {
+        let asked = std::time::Instant::now();
+        let taken = world.client.approved_enrollments(&authority).await.unwrap();
+        assert!(taken.is_empty() && asked.elapsed() >= LOOKED_UP);
+        let why = alice.enrollment_link_problem(link).await.unwrap();
+        assert_eq!(why, Some(Outcome::TargetUnavailable));
+        clock.advance(DurationMs::from_mins(1));
+    }
+    failpoints::remove(SLOW.0);
+    clock.advance(DurationMs::from_mins(31));
     alice.drive_pending_joins(&world.client).await.unwrap();
     let taken = world.client.approved_enrollments(&authority).await.unwrap();
     assert_eq!(taken.len(), 1, "it goes on, though the link has expired");
@@ -190,5 +228,201 @@ async fn an_enrollment_goes_on_after_the_brokers_yes_was_lost_and_the_endpoint_s
     };
     let identity = device.install_link(*approval).await.unwrap();
     assert_eq!(identity.credential.statement.principal_id, principal);
+    shutdown(world).await;
+}
+
+/// What the exchange of `seen` waits for at `who`.
+async fn waits_for(who: &rtk_sdk::Endpoint, seen: &rtk_sdk::LinkRedemption) -> Option<String> {
+    let progress = who.join_progress(seen.request).await.unwrap();
+    progress.and_then(|progress| progress.waiting)
+}
+
+/// A world whose clock the test moves, with a room of Alice's.
+async fn clocked_world(clock: &common::OffClock) -> World {
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    connect_world(pki, alice).await
+}
+
+/// The creator says yes to the device that redeemed `link`, and asks for the use of its ticket until
+/// it waits because of `what`.
+async fn use_asked(
+    world: &World,
+    (link, seen): (LinkId, &rtk_sdk::LinkRedemption),
+    (carol, client): (&Member, &rtk_sdk::BrokerClient),
+    what: &str,
+) {
+    let alice = &world.alice.endpoint;
+    let parties = [(&carol.endpoint, client), (alice, &world.client)];
+    drive(&parties, "the use is asked for", || async {
+        for held in carol.endpoint.airlock().await.unwrap() {
+            common::accept_from_airlock(carol, held.space).await;
+        }
+        if !alice.link_redeemers(link).await.unwrap().is_empty() {
+            decide(world, link, seen, CeremonyDecision::Confirm).await;
+        }
+        let waits = waits_for(alice, seen).await;
+        waits.is_some_and(|why| why.contains(what))
+    })
+    .await;
+}
+
+/// The store is slow twice for the redeemer. For the creator the broker's yes to the use of the
+/// ticket is lost, its program starts again, and the store is slow more than three times. The guest
+/// comes in, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_goes_on_through_slow_answers_to_either_side() {
+    let _turn = turn().await;
+    let clock = common::OffClock::default();
+    let mut world = clocked_world(&clock).await;
+    let (space, thread, bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 421).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+
+    failpoints::set(SLOW.0, SLOW.1);
+    for _ in 0..2 {
+        let driven = carol.endpoint.drive_pending_joins(&carol_client).await;
+        driven.unwrap();
+        let now = status(&carol.endpoint, &seen).await;
+        assert_eq!(now, JoinStatus::Pending);
+        let waits = waits_for(&carol.endpoint, &seen).await.expect("why");
+        assert!(waits.contains("too slow"), "{waits}");
+    }
+    failpoints::remove(SLOW.0);
+
+    failpoints::set(YES_LOST, Action::Error);
+    use_asked(&world, (link, &seen), (&carol, &carol_client), "failed").await;
+    failpoints::remove(YES_LOST);
+    common::stopped(&world.client).await;
+    world.alice.reopen(&world.pki).await;
+    world.client = connect(&world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+    let alice = &world.alice.endpoint;
+    failpoints::set(SLOW.0, SLOW.1);
+    for _ in 0..4 {
+        let asked = std::time::Instant::now();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        assert!(asked.elapsed() >= LOOKED_UP, "it asked again");
+        let waits = waits_for(alice, &seen).await.expect("why");
+        assert!(waits.contains("too slow"), "{waits}");
+        // It does not ask again at once.
+        let asked = std::time::Instant::now();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        assert!(asked.elapsed() < LOOKED_UP, "it waits longer each time");
+        let driven = carol.endpoint.drive_pending_joins(&carol_client).await;
+        driven.unwrap();
+        for side in [alice, &carol.endpoint] {
+            assert_eq!(status(side, &seen).await, JoinStatus::Pending);
+        }
+        let waits = waits_for(&carol.endpoint, &seen).await.expect("why");
+        assert!(waits.contains("once the server has confirmed"), "{waits}");
+        clock.advance(DurationMs::from_mins(1));
+    }
+    failpoints::remove(SLOW.0);
+    let parties = [(&carol.endpoint, &carol_client), (alice, &world.client)];
+    drive(&parties, "both sides are done", || async {
+        status(alice, &seen).await == JoinStatus::Admitted
+            && status(&carol.endpoint, &seen).await == JoinStatus::Admitted
+    })
+    .await;
+    assert_eq!(waits_for(&carol.endpoint, &seen).await, None);
+    let guests = alice.link_guests(space, link).await.unwrap();
+    assert_eq!(guests, [carol.principal]);
+    hears(&bob, &carol, &carol_client, text(space, thread, "here")).await;
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// The link is withdrawn while its creator still waits for the use of its ticket: both sides end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_link_ends_a_use_that_waits() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 424).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    // The ticket is redeemed before the store gets slow.
+    let parties = [(&carol.endpoint, &carol_client), (alice, &world.client)];
+    drive(&parties, "the redemption", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    failpoints::set(SLOW.0, SLOW.1);
+    use_asked(&world, (link, &seen), (&carol, &carol_client), "too slow").await;
+    failpoints::remove(SLOW.0);
+    world.client.revoke_link(space, link).await.unwrap();
+    drive(&parties, "both sides end it", || async {
+        status(alice, &seen).await == JoinStatus::NotAdmitted
+            && status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    let members = alice.space_info(space).await.unwrap().members;
+    assert!(!members.contains(&carol.principal));
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// A ticket that is gone ends the redemption with the third answer, also when the device started
+/// again in between, and the person reads why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_ticket_ends_the_join_with_the_third_answer() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (mut carol, mut client) = stranger(&world, 422).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    world.client.revoke_link(space, link).await.unwrap();
+    for _ in 0..2 {
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        let now = status(&carol.endpoint, &seen).await;
+        assert_eq!(now, JoinStatus::Pending);
+        common::stopped(&client).await;
+        carol.reopen(&world.pki).await;
+        client = connect(&world, &carol);
+        client.connected(WAIT).await.unwrap();
+    }
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    let now = status(&carol.endpoint, &seen).await;
+    assert_eq!(now, JoinStatus::NotAdmitted);
+    let why = waits_for(&carol.endpoint, &seen).await.expect("why");
+    assert!(why.contains("too slow") && why.contains("ask for a new one"));
+    client.stop().await.ok();
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// A server that stays slow ends the redemption. Nobody used the link up, so the device comes in by
+/// it afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_link_admits_the_device_a_slow_server_turned_away() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 423).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let first = redeem(&world, &carol, &url).await.unwrap();
+    failpoints::set(SLOW.0, SLOW.1);
+    for _ in 0..3 {
+        let driven = carol.endpoint.drive_pending_joins(&carol_client).await;
+        driven.unwrap();
+    }
+    failpoints::remove(SLOW.0);
+    let now = status(&carol.endpoint, &first).await;
+    assert_eq!(now, JoinStatus::NotAdmitted);
+    admit(&world, link, &url, &carol, &carol_client).await;
+    let guests = alice.link_guests(space, link).await.unwrap();
+    assert_eq!(guests, [carol.principal]);
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
     shutdown(world).await;
 }

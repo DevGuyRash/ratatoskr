@@ -856,6 +856,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    rtk_env::failpoint!("broker.link_facts")
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
     shared.journals.settle(Scope::Space(d.space)).await?;
     let mut tx = shared
         .journals

@@ -451,7 +451,8 @@ impl Endpoint {
 
     /// Where the redemption of an enrollment link stands: the approval to install, or `None`
     /// while its creator has not decided. A creator that refuses answers `not-found`, as a link
-    /// that ended does.
+    /// that ended does. The broker says so three times before it counts, and `target-unavailable`
+    /// until then.
     pub async fn enrollment_link_answer(
         &self,
         link: LinkId,
@@ -469,23 +470,24 @@ impl Endpoint {
         if kept.is_some() {
             return Ok(kept);
         }
-        let (url, body) = self
+        let (url, body, exchange) = self
             .run(move |ctx| {
                 let held = opened(ctx, link)?;
                 let redeemed = held.redemption.ok_or(Outcome::NotAdmitted)?;
+                let exchange = redeemed.redemption.statement.exchange().map_err(mapped)?;
                 let credential = private_get(ctx, CREDENTIAL, link)?.ok_or(Outcome::NotAdmitted)?;
                 let credential = std::str::from_utf8(&credential)
                     .map_err(|_| crate::store::corrupt("ticket credential"))?;
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
                 let submission =
                     TicketSubmission::new(&credential, redeemed.redemption, redeemed.claim);
-                Ok((held.url, submission.encode().map_err(mapped)?))
+                Ok((held.url, submission.encode().map_err(mapped)?, exchange))
             })
             .await?;
-        match rtk_links::client::redeem_ticket(network, &url, body)
+        let answer = rtk_links::client::redeem_ticket(network, &url, body)
             .await
-            .map_err(mapped)?
-        {
+            .map_err(SdkError::from);
+        match self.believed(exchange, answer).await? {
             TicketAnswer::Reserved => Ok(None),
             // The link is used up for this device, and its identity is being made.
             TicketAnswer::Consumed { reply: None } => Ok(None),
@@ -956,8 +958,10 @@ impl BrokerClient {
             })
             .await?;
         if !taken {
-            match self.consume_ticket(consume, reply).await {
-                Ok(()) => rtk_env::failpoint!("enrollment.after_use")?,
+            let used = consume.statement.clone();
+            let ask = self.consume_ticket(consume, reply);
+            match self.endpoint.use_ticket(&used, ask).await {
+                Ok(()) => {}
                 Err(error) if error.outcome() == Outcome::NotFound => {
                     self.endpoint
                         .run_changed(move |ctx| {

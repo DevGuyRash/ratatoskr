@@ -220,6 +220,17 @@ pub fn refused<T>(result: Result<T, SdkError>) -> Outcome {
     result.err().expect("refused").outcome()
 }
 
+/// Whether `device` hears for good that the ticket of `link` is gone. The first two answers could be a
+/// slow server's (§13.4).
+pub async fn ticket_gone(device: &Endpoint, link: LinkId, network: &rtk_net::Network) -> bool {
+    for _ in 0..2 {
+        let answer = device.enrollment_link_answer(link, network).await;
+        assert_eq!(refused(answer.map(drop)), Outcome::TargetUnavailable);
+    }
+    let answer = device.enrollment_link_answer(link, network).await;
+    refused(answer.map(drop)) == Outcome::NotFound
+}
+
 /// The space's owner gives `who` the rights `names` on top of its own, at the broker too.
 pub async fn empower(world: &World, space: SpaceId, who: &Member, names: &[&str]) {
     let alice = &world.alice.endpoint;
