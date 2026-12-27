@@ -43,6 +43,12 @@ pub struct Caller {
     pub credential: rtk_proto::Signed<rtk_proto::PrincipalCredential>,
 }
 
+impl Caller {
+    pub(crate) fn address(&self) -> crate::DeviceAddress {
+        (self.principal, self.device)
+    }
+}
+
 /// For each member, the journaled broker consent bytes and the filter parsed from them.
 pub(crate) type Consents = HashMap<PrincipalId, (Vec<u8>, Arc<BrokerConsentFilter>)>;
 

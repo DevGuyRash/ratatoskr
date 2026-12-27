@@ -316,6 +316,22 @@ impl Endpoint {
         .await
     }
 
+    /// A row that a version which does not know the kind of `frame`'s notice kept ahead of the cursor.
+    #[cfg(feature = "test-support")]
+    pub async fn keep_as_unknown_notice(&self, frame: rtk_proto::Frame) -> Result<()> {
+        let annotation = frame
+            .open::<rtk_broker::wire::NoticeDeliver>()?
+            .annotation;
+        self.run_changed(move |ctx| {
+            let item = crate::receive::Sequenced::UnknownNotice {
+                annotation,
+                frame: Box::new(frame),
+            };
+            crate::receive::take(ctx, item).map(drop)
+        })
+        .await
+    }
+
     /// Publish a new space to its authenticated sequencer. The broker's private-space
     /// constructor owns initial header authority (including creation's administrative right);
     /// the endpoint retains its stricter MLS policy and the authenticated membership lock.

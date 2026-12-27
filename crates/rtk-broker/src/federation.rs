@@ -64,6 +64,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use crate::DeviceAddress;
 use futures::{SinkExt, StreamExt};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_kt::LookupIdentifier;
@@ -72,7 +73,7 @@ use rtk_proto::{
     Statement,
 };
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, DurationMs, OrgId, Outcome, SpaceId, Timestamp};
+use rtk_types::{DurationMs, OrgId, Outcome, SpaceId, Timestamp};
 use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -318,7 +319,7 @@ pub enum PeerMessage {
         /// Its route.
         route: Route,
         /// The device.
-        device: DeviceId,
+        device: DeviceAddress,
         /// The frame.
         frame: Frame,
     },
@@ -327,7 +328,7 @@ pub enum PeerMessage {
     /// cursors.
     Ended {
         /// The device.
-        device: DeviceId,
+        device: DeviceAddress,
         /// The device's session at its home broker.
         session: SessionId,
     },
@@ -510,7 +511,7 @@ impl Homes {
 }
 
 /// Whether one more device can be remembered. At [`RELAYS`] those whose last session ended are forgotten.
-fn has_room(homes: &mut HashMap<DeviceId, Homes>) -> bool {
+fn has_room(homes: &mut HashMap<DeviceAddress, Homes>) -> bool {
     if homes.len() >= RELAYS {
         homes.retain(|_, known| !known.over.is_cancelled());
     }
@@ -599,15 +600,15 @@ pub(crate) struct Federation {
     /// beyond it.
     routes: Mutex<HashMap<SpaceId, (BrokerId, u8)>>,
     /// The devices whose requests this broker relays, by the next broker toward the sequencer.
-    relayed: Mutex<HashMap<(BrokerId, DeviceId), Relay>>,
+    relayed: Mutex<HashMap<(BrokerId, DeviceAddress), Relay>>,
     /// Proxied sessions of peer-homed devices.
-    proxied: Mutex<HashMap<DeviceId, Proxied>>,
+    proxied: Mutex<HashMap<DeviceAddress, Proxied>>,
     /// The home sessions of peers' devices, for as long as the link is up. At most [`RELAYS`] devices of each peer.
-    homes: Mutex<HashMap<BrokerId, HashMap<DeviceId, Homes>>>,
+    homes: Mutex<HashMap<BrokerId, HashMap<DeviceAddress, Homes>>>,
     /// Only requests for the same device wait for its proxy's standing checks.
-    creating: Mutex<HashMap<DeviceId, Weak<tokio::sync::Mutex<()>>>>,
+    creating: Mutex<HashMap<DeviceAddress, Weak<tokio::sync::Mutex<()>>>>,
     /// The peers each homed device's session forwarded to, with that session.
-    forwarded: Mutex<HashMap<DeviceId, BTreeMap<BrokerId, SessionId>>>,
+    forwarded: Mutex<HashMap<DeviceAddress, BTreeMap<BrokerId, SessionId>>>,
     seen: Mutex<Seen>,
     /// The other members of this broker's cluster. They share its store, so none has a space that it
     /// does not know.
@@ -799,9 +800,12 @@ impl Federation {
         Ok(first)
     }
 
-    pub(crate) fn route_to_home(&self, org: OrgId) -> BrokerResult<BrokerId> {
-        self.unique_route(|peer| peer.orgs.contains(&org))?
-            .ok_or_else(BrokerError::not_found)
+    /// Pins for an organization are routes, not a choice of one authoritative log.
+    pub(crate) fn homes(&self, org: OrgId) -> impl Iterator<Item = BrokerId> + '_ {
+        self.peers
+            .iter()
+            .filter(move |(_, peer)| peer.orgs.contains(&org))
+            .map(|(id, _)| *id)
     }
 
     /// The peer hosting the KT of a handle's domain, if any.
@@ -1079,13 +1083,14 @@ impl Federation {
         // This says nothing about an earlier try of the same request, which the peer may have taken.
         self.require_trust(peer)
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
-        let device = session.caller.device;
+        let device = session.caller.address();
         let route = Route::new(
             self.id,
             message_id(
                 "ratatoskr.federation.request",
                 &[
-                    device.as_bytes(),
+                    device.0.as_bytes(),
+                    device.1.as_bytes(),
                     session.id.as_bytes(),
                     &frame.corr.to_be_bytes(),
                     &frame.encode()?,
@@ -1140,7 +1145,7 @@ impl Federation {
     fn arrived(
         &self,
         peer: BrokerId,
-        device: DeviceId,
+        device: DeviceAddress,
         home: SessionId,
     ) -> Option<(CancellationToken, Option<SessionId>)> {
         let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1169,7 +1174,7 @@ impl Federation {
 
     /// `peer` says that `device`'s home session `home` ended. That stays known, for a request of it may
     /// still be on its way.
-    fn left(&self, peer: BrokerId, device: DeviceId, home: SessionId) {
+    fn left(&self, peer: BrokerId, device: DeviceAddress, home: SessionId) {
         let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
         let homes = homes.entry(peer).or_default();
         if let Some(known) = homes.get_mut(&device) {
@@ -1185,7 +1190,7 @@ impl Federation {
     }
 
     /// The relay of `device`'s requests toward `next`, if this broker relays them.
-    fn relay_of(&self, next: BrokerId, device: DeviceId) -> Option<Relay> {
+    fn relay_of(&self, next: BrokerId, device: DeviceAddress) -> Option<Relay> {
         self.relayed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1195,7 +1200,7 @@ impl Federation {
 
     /// End the relays of `device`'s home session `home` that pass through `peer`, on either
     /// side; the brokers on their other side, to hear of it.
-    fn end_relays(&self, peer: BrokerId, device: DeviceId, home: SessionId) -> Vec<BrokerId> {
+    fn end_relays(&self, peer: BrokerId, device: DeviceAddress, home: SessionId) -> Vec<BrokerId> {
         let mut relayed = self.relayed.lock().unwrap_or_else(|e| e.into_inner());
         let mut others = Vec::new();
         relayed.retain(|(next, relayed_device), relay| {
@@ -1248,7 +1253,7 @@ impl Federation {
     }
 
     /// A homed device's session ended: its proxied sessions at peers end too.
-    pub(crate) fn session_ended(&self, device: DeviceId, session: SessionId) {
+    pub(crate) fn session_ended(&self, device: DeviceAddress, session: SessionId) {
         let peers: Vec<BrokerId> = {
             let mut forwarded = self.forwarded.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = forwarded.get_mut(&device) else {
@@ -1271,7 +1276,7 @@ impl Federation {
     }
 
     /// The home session of `device` that forwarded to `peer`, if any.
-    fn forwarded_session(&self, device: DeviceId, peer: BrokerId) -> Option<SessionId> {
+    fn forwarded_session(&self, device: DeviceAddress, peer: BrokerId) -> Option<SessionId> {
         self.forwarded
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1337,7 +1342,28 @@ impl Federation {
         certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
         permission: rtk_proto::Signed<crate::identity_admission::JournalPermission>,
     ) -> BrokerResult<rtk_proto::Signed<crate::identity_admission::ValidatedAdmission>> {
-        let peer = self.route_to_home(org)?;
+        let mut answers: futures::stream::FuturesUnordered<_> = self
+            .homes(org)
+            .map(|peer| self.ask_admission(peer, org, &certificate, &permission))
+            .collect();
+        let mut refusal = BrokerError::not_found();
+        while let Some(answer) = answers.next().await {
+            match answer {
+                Ok(proof) => return Ok(proof),
+                Err(BrokerError::Refused(Outcome::NotFound)) => {}
+                Err(error) => refusal = error,
+            }
+        }
+        Err(refusal)
+    }
+
+    async fn ask_admission(
+        &self,
+        peer: BrokerId,
+        org: OrgId,
+        certificate: &rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+        permission: &rtk_proto::Signed<crate::identity_admission::JournalPermission>,
+    ) -> BrokerResult<rtk_proto::Signed<crate::identity_admission::ValidatedAdmission>> {
         let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
         self.require_trust(peer).map_err(|_| unavailable())?;
         match self
@@ -1351,8 +1377,8 @@ impl Federation {
             Ok(PeerMessage::AdmissionValidated {
                 validation: Some(validation),
                 ..
-            }) if validation.statement.certificate == certificate
-                && validation.statement.permission == permission =>
+            }) if &validation.statement.certificate == certificate
+                && &validation.statement.permission == permission =>
             {
                 validation.verify(&self.peers[&peer].key)?.check_home(org)?;
                 Ok(*validation)
@@ -2100,10 +2126,11 @@ where
                     continue;
                 }
                 Err(_) => {
-                    // Leave the replay cursor before the unproved batch.
-                    tracing::warn!(?peer, principal = %claimed.principal_id, "home not known for a peer revocation, requesting replay");
-                    worker_reset.cancel();
-                    break;
+                    // Replay returns the same immutable credential. Both proxy sessions and
+                    // foreign admissions require the home opening, so this legacy identity
+                    // cannot have either here. Let the batch reach its replay checkpoint.
+                    tracing::warn!(?peer, principal = %claimed.principal_id, "peer revocation lacks a home binding; ignored");
+                    continue;
                 }
             }
             let relayed = (credential.clone(), event.clone());
@@ -2261,7 +2288,7 @@ where
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|_, entry| entry.disconnect(peer));
-    let homed: Vec<(DeviceId, SessionId)> = federation
+    let homed: Vec<(DeviceAddress, SessionId)> = federation
         .forwarded
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2275,7 +2302,7 @@ where
     }
     // The relays through this link end; the brokers on their other side hear of it, so the
     // device resumes from its cursors and the sequencer ends its proxied session.
-    let relays: Vec<(BrokerId, DeviceId, SessionId)> = {
+    let relays: Vec<(BrokerId, DeviceAddress, SessionId)> = {
         let mut relayed = federation.relayed.lock().unwrap_or_else(|e| e.into_inner());
         let mut ended = Vec::new();
         relayed.retain(|(next, device), relay| {
@@ -2441,7 +2468,8 @@ where
                 return true;
             }
             // Here, where requests come in their order. What serves them runs side by side.
-            let device = origin.certificate.statement.device;
+            let certificate = &origin.certificate.statement;
+            let device = (certificate.principal, certificate.device);
             let known = federation.arrived(peer, device, session);
             if let Some((_, Some(followed))) = known {
                 for other in federation.end_relays(peer, device, followed) {
@@ -2606,7 +2634,7 @@ where
             for other in federation.end_relays(peer, device, session) {
                 federation.notify(other, PeerMessage::Ended { device, session });
             }
-            if rtk_env::failpoint!(&format!("broker.relay_ended.{device}")).is_err() {
+            if rtk_env::failpoint!(&format!("broker.relay_ended.{}", device.1)).is_err() {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             // As the sequencer: the device's home session ended, and so does its proxied one.
@@ -2760,12 +2788,26 @@ where
         refusal.corr = corr;
         vec![refusal]
     };
-    let device = origin.certificate.statement.device;
+    let certificate = &origin.certificate.statement;
+    let device = (certificate.principal, certificate.device);
     if !federation.speaks_for(from, origin.credential.statement.org) {
         return refused(BrokerError::refused(Outcome::NotAdmitted));
     }
-    if let Err(outcome) = origin.credential.statement.require_home() {
-        return refused(BrokerError::refused(outcome));
+    for authority in &origin.authorities {
+        if let Err(error) = shared.renew_authority(authority.clone()).await {
+            return refused(error);
+        }
+    }
+    if let Err(error) = crate::session::verify_origin(
+        shared,
+        &origin.certificate,
+        &origin.credential,
+        shared.now(),
+        true,
+    )
+    .await
+    {
+        return refused(error);
     }
     // The next broker, and each forwarding broker beyond it, must get a hop to spend.
     if route.hops_left <= 1 {
@@ -2787,12 +2829,20 @@ where
             return refused(BrokerError::refused(Outcome::TargetUnavailable));
         }
         let mut relayed = federation.relayed.lock().unwrap_or_else(|e| e.into_inner());
-        if !relayed.contains_key(&(next, device)) && relayed.len() >= RELAYS {
-            return refused(BrokerError::Overloaded {
-                retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
-            });
+        if let Some(current) = relayed.get(&(next, device)) {
+            // This origin has passed the same checks as the first route.
+            // Another path for that session may ask but never redirects replies.
+            if current.home != home {
+                return refused(BrokerError::refused(Outcome::TargetUnavailable));
+            }
+        } else {
+            if relayed.len() >= RELAYS {
+                return refused(BrokerError::Overloaded {
+                    retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
+                });
+            }
+            relayed.insert((next, device), Relay { from, home });
         }
-        relayed.insert((next, device), Relay { from, home });
     }
     let mut path = route.path.clone();
     path.push(federation.id);
@@ -2928,7 +2978,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let device = origin.certificate.statement.device;
+    let certificate = &origin.certificate.statement;
+    let device = (certificate.principal, certificate.device);
     let gate = {
         let mut creating = federation
             .creating
@@ -2975,12 +3026,35 @@ where
                     .store(origin.probationary, Ordering::Release);
                 return Ok(session.clone());
             }
-            // Only a session's own route can replace it. A distinct live session
-            // on an unrelated link still goes through the hub's duplicate check.
-            if existing.peers.contains(&peer) || session.expires <= shared.now() {
-                session.closer.close(Outcome::TimedOut);
-                proxied.remove(&device);
+            // The home serializes its own sessions. Its next request can arrive
+            // over another pinned route before the old route detects the loss.
+            // Only identical authenticated bindings may cross routes.
+            let same = session.caller.certificate == origin.certificate
+                && session.caller.credential == origin.credential;
+            if !same
+                && !existing.peers.contains(&peer)
+                && session.expires > shared.now()
+                && session.closer.reason().is_none()
+            {
+                // The earlier route may still own the old credential until
+                // disconnect or expiry. Retrying then is safe.
+                return Err(BrokerError::refused(Outcome::TargetUnavailable));
             }
+            if existing.home != home {
+                for old_peer in &existing.peers {
+                    federation.left(*old_peer, device, existing.home);
+                    if *old_peer != peer && let Some(link) = federation.link(*old_peer) {
+                        let ended = PeerMessage::Ended { device, session: existing.home };
+                        // Losing this notification leaves a connected device
+                        // waiting forever. Link cleanup also forces a resume.
+                        if link.normal.try_send(ended).is_err() {
+                            link.reset.cancel();
+                        }
+                    }
+                }
+            }
+            session.closer.close(Outcome::TimedOut);
+            proxied.remove(&device);
         }
     }
     for authority in &origin.authorities {
@@ -3034,7 +3108,7 @@ async fn pump<P, J>(
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let device = session.caller.device;
+    let device = session.caller.address();
     let mut delivery_changed = session.delivery_changed.subscribe();
     let expiry = Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
     let expired = tokio::time::sleep(expiry);
@@ -3053,7 +3127,12 @@ async fn pump<P, J>(
                 federation.id,
                 message_id(
                     "ratatoskr.federation.deliver",
-                    &[device.as_bytes(), session.id.as_bytes(), &bytes],
+                    &[
+                        device.0.as_bytes(),
+                        device.1.as_bytes(),
+                        session.id.as_bytes(),
+                        &bytes,
+                    ],
                 ),
             );
             let deliver = PeerMessage::Deliver {

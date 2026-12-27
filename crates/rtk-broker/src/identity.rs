@@ -1332,7 +1332,7 @@ where
     let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
     let federation = shared.federation.clone().ok_or_else(unavailable)?;
     let org = read.org.ok_or_else(unavailable)?;
-    let home = federation.route_to_home(org).map_err(|_| unavailable())?;
+    use futures::StreamExt;
     if evidence.is_empty() {
         return Err(BrokerError::not_found());
     }
@@ -1346,9 +1346,35 @@ where
         }
         validation.check_home(org)?;
     }
-    federation
-        .journal_read(home, read.principal, read.after, space, reader, evidence)
-        .await
+    // A receipt is for its own signing home only. Do not reveal it to a
+    // different partner merely because both are pinned for this org.
+    let mut answers = futures::stream::FuturesUnordered::new();
+    for home in federation.homes(org) {
+        let key = federation.peer_key(home).ok_or_else(unavailable)?;
+        let theirs: Vec<_> = evidence
+            .iter()
+            .filter(|receipt| receipt.statement.validation.verify(&key).is_ok())
+            .cloned()
+            .collect();
+        if !theirs.is_empty() {
+            answers.push(federation.journal_read(
+                home,
+                read.principal,
+                read.after,
+                space,
+                reader,
+                theirs,
+            ));
+        }
+    }
+    let mut refusal = unavailable();
+    while let Some(result) = answers.next().await {
+        match result {
+            Ok(page) => return Ok(page),
+            Err(error) => refusal = error,
+        }
+    }
+    Err(refusal)
 }
 
 /// A home-signed historical validation and its named sequencer's completed admission

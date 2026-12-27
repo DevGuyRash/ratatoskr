@@ -560,7 +560,9 @@ pub(crate) fn end_device<P, J>(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert((principal, Some(device)));
-    shared.hub.close_all([device], &Outcome::PolicyDenied);
+    shared
+        .hub
+        .close_all([(principal, device)], &Outcome::PolicyDenied);
 }
 
 /// A peer's revocation of a principal it homes (§18.6). The principal's credential, verified

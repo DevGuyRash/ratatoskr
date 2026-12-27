@@ -120,6 +120,8 @@ pub mod wire;
 pub use broker::{Broker, BrokerBuilder, OperatorInclusion};
 pub use config::BrokerConfig;
 pub use context::Caller;
+/// Device identifiers are local to the enrolling principal (§4.4).
+pub type DeviceAddress = (rtk_types::PrincipalId, rtk_types::DeviceId);
 pub use directory::Directory;
 pub use error::{BrokerError, BrokerResult};
 pub use journal::{RestoreReport, ServingMode, WitnessedHeads};

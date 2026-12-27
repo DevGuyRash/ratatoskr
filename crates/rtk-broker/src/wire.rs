@@ -435,6 +435,58 @@ impl PartialEq for NoticeDeliver {
 impl Eq for NoticeDeliver {}
 
 impl NoticeDeliver {
+    /// Recover the signed position only for an unfamiliar top-level notice (§15.2).
+    /// RCE is not self-describing. In both supported envelopes the notice comes
+    /// first and the fixed-schema annotation follows it. Never skip an unknown
+    /// field inside a known notice or an envelope carrying a burn proof.
+    pub fn unknown_position(frame: &rtk_proto::Frame) -> Option<SignedAnnotation> {
+        if !frame.is::<Self>() {
+            return None;
+        }
+        let mut body = frame.body.as_slice();
+        let count = rtk_codec::read_uvarint(&mut body).ok()?;
+        if rtk_codec::read_bytes(&mut body).ok()? != b"notice" {
+            return None;
+        }
+        let body = match count {
+            2 => body,
+            3 => body.strip_suffix(b"\x0aburn_proof\x00")?,
+            _ => return None,
+        };
+        let mut payload = body;
+        rtk_codec::read_bytes(&mut payload).ok()?;
+        let tag = &body[..body.len() - payload.len()];
+        if !matches!(
+            rtk_codec::from_slice::<Notice>(tag),
+            Err(rtk_codec::Error::UnknownVariant(_))
+        ) {
+            return None;
+        }
+        // Even with maximal varints the signed annotation fits in 512 bytes.
+        // Check the canonical suffix, then bind every opaque byte before it
+        // to the digest signed by the sequencer. No scan over a large payload.
+        const KEY: &[u8] = b"\x0aannotation";
+        let start = body.len().saturating_sub(512 + KEY.len()).max(tag.len());
+        for (offset, key) in body[start..].windows(KEY.len()).enumerate() {
+            if key != KEY {
+                continue;
+            }
+            let boundary = start + offset;
+            let Ok(annotation) =
+                rtk_codec::from_slice::<SignedAnnotation>(&body[boundary + KEY.len()..])
+            else {
+                continue;
+            };
+            let mut input = Vec::new();
+            rtk_codec::write_bytes(&mut input, b"ratatoskr.broker.notice");
+            input.extend_from_slice(&body[..boundary]);
+            return (annotation.statement.header_digest
+                == HeaderDigest::from_bytes(rtk_crypto::sha256(&input)))
+            .then_some(annotation);
+        }
+        None
+    }
+
     /// Construct a notice in the proof-capable wire schema (§8.5–§8.6).
     pub fn new(
         annotation: SignedAnnotation,
