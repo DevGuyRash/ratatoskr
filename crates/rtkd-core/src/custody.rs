@@ -46,6 +46,9 @@ const CODE_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// The OAuth 2.0 authorization-code redemption an `exchange` creation performs (§7.11).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExchangeTarget {
+    /// The second independently signed policy in the activation decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<Box<rtk_secrets::policy::UsePolicy>>,
     /// The issuer's token endpoint.
     pub token_url: String,
     /// The OAuth client identifier.
@@ -63,6 +66,7 @@ pub struct ExchangeTarget {
 #[derive(Clone, Default)]
 pub(crate) struct StagedCodes(Arc<tokio::sync::Mutex<BTreeMap<SecretHandleId, StagedCode>>>);
 struct StagedCode {
+    second: Option<Box<StagedCode>>,
     code: Zeroizing<String>,
     verifier: Option<Zeroizing<String>>,
     staged: tokio::time::Instant,
@@ -81,37 +85,58 @@ impl StagedCodes {
         let Ok(text) = std::str::from_utf8(&value) else {
             return IngestAnswer::Refused(Outcome::Malformed);
         };
-        let (code, verifier) = match text.split_once('\n') {
-            Some((code, verifier)) => (code, Some(verifier)),
-            None => (text, None),
-        };
-        // RFC 6749 §4.1.2: a code is visible ASCII; RFC 7636 §4.1: a verifier is 43 to 128
-        // unreserved characters.
-        if code.is_empty()
-            || !code.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
-            || verifier.is_some_and(|verifier| {
-                !(43..=128).contains(&verifier.len())
-                    || !verifier.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
-                    })
+        fn parse(text: &str) -> Option<StagedCode> {
+            let (code, verifier) = match text.split_once('\n') {
+                Some((code, verifier)) => (code, Some(verifier)),
+                None => (text, None),
+            };
+            // RFC 6749 §4.1.2: a code is visible ASCII; RFC 7636 §4.1: a verifier is 43 to 128
+            // unreserved characters.
+            if code.is_empty()
+                || !code.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+                || verifier.is_some_and(|verifier| {
+                    !(43..=128).contains(&verifier.len())
+                        || !verifier.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+                        })
+                })
+            {
+                return None;
+            }
+
+            Some(StagedCode {
+                second: None,
+                code: Zeroizing::new(code.to_owned()),
+                verifier: verifier.map(|v| Zeroizing::new(v.to_owned())),
+                staged: tokio::time::Instant::now(),
             })
-        {
+        }
+        let wants_pair = bundle.policy.uses.iter().any(|c| c.twin.is_some());
+        let (first, second) = if wants_pair {
+            let Some((first, other)) = text.split_once("\n\n") else {
+                return IngestAnswer::Refused(Outcome::Malformed);
+            };
+            let Some(other) = parse(other) else {
+                return IngestAnswer::Refused(Outcome::Malformed);
+            };
+            (first, Some(Box::new(other)))
+        } else {
+            (text, None)
+        };
+        let Some(mut staged) = parse(first) else {
+            return IngestAnswer::Refused(Outcome::Malformed);
+        };
+        if second.as_ref().is_some_and(|s| s.code == staged.code) {
             return IngestAnswer::Refused(Outcome::Malformed);
         }
+        staged.second = second;
         let mut codes = self.0.lock().await;
         codes.retain(|_, staged| staged.staged.elapsed() < CODE_LIFETIME);
         let handle = bundle.policy.handle;
         if codes.len() >= MAX_STAGED_CODES && !codes.contains_key(&handle) {
             return IngestAnswer::Refused(Outcome::Overloaded);
         }
-        codes.insert(
-            handle,
-            StagedCode {
-                code: Zeroizing::new(code.to_owned()),
-                verifier: verifier.map(|verifier| Zeroizing::new(verifier.to_owned())),
-                staged: tokio::time::Instant::now(),
-            },
-        );
+        codes.insert(handle, staged);
         IngestAnswer::PendingActivation {
             exposure: vec![
                 "the authorization code reached only the custodian; once activated, the issuer and the custodian alone see the value".to_owned(),
@@ -623,6 +648,7 @@ enum Command {
         approval: Option<rtk_custodian::ingest::CreationApproval>,
         creator: rtk_custodian::protocol::CreatorContext,
         request: rtk_proto::IngestRequest,
+        companion: Option<Box<rtk_proto::IngestRequest>>,
         target: ExchangeTarget,
         attempt: rtk_types::AttemptId,
         ext_key: rtk_proto::ExtKey,
@@ -900,7 +926,10 @@ impl CustodianPeer {
     pub async fn exchange(
         &self,
         creator: rtk_custodian::protocol::CreatorContext,
-        request: rtk_proto::IngestRequest,
+        requests: (
+            rtk_proto::IngestRequest,
+            Option<Box<rtk_proto::IngestRequest>>,
+        ),
         approval: Option<rtk_custodian::ingest::CreationApproval>,
         target: ExchangeTarget,
         attempt: rtk_types::AttemptId,
@@ -911,7 +940,8 @@ impl CustodianPeer {
                 .command(encode(&Command::Exchange {
                     approval,
                     creator,
-                    request,
+                    request: requests.0,
+                    companion: requests.1,
                     target,
                     attempt,
                     ext_key,
@@ -1938,6 +1968,7 @@ impl Calls {
                 approval,
                 creator,
                 request,
+                companion,
                 target,
                 attempt,
                 ext_key,
@@ -1946,6 +1977,18 @@ impl Calls {
                     Ok(bundle) => self.codes.take(bundle.policy.handle).await,
                     Err(_) => None,
                 };
+                let mut staged = staged;
+                let second = staged.as_mut().and_then(|s| s.second.take());
+                let twin = companion.map(|request| {
+                    Box::new(rtk_custodian::protocol::TwinExchange {
+                        request: *request,
+                        code: second.as_ref().map_or("", |s| s.code.as_str()).into(),
+                        code_verifier: second
+                            .as_ref()
+                            .and_then(|s| s.verifier.as_ref())
+                            .map(|s| s.as_str().into()),
+                    })
+                });
                 let (code, code_verifier) = staged.map_or_else(
                     || (String::new().into(), None),
                     |staged| {
@@ -1966,7 +2009,7 @@ impl Calls {
                                 code,
                                 redirect_uri: target.redirect_uri,
                                 code_verifier,
-                                twin: None,
+                                twin,
                                 attempt_id: attempt,
                                 ext_key,
                                 settlement_url: target.settlement_url,

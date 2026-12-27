@@ -179,18 +179,48 @@ impl Custodian {
                 for record in state.handles.values() {
                     let policy = &record.bundle.policy;
                     let who = self.inner.keys.local_recipient(policy)?.principal;
+                    let mut standing_handle = policy.handle;
+                    if let Some(pair) = &record.bundle.pair {
+                        let proof = &pair.proof.statement;
+                        standing_handle = proof.primary;
+                        // The public gift names the primary. Back up its two
+                        // envelopes together, never a surviving half or a
+                        // quarantined gate without its rollback-protected history.
+                        let intact = [proof.primary, proof.second].iter().all(|id| {
+                            state.handles.get(id).is_some_and(|member| {
+                                member.bundle.pair == record.bundle.pair
+                                    && member.envelope.is_some()
+                                    && !member.revoked
+                                    && member.bundle.policy.budget.mode.backed_up()
+                                    && member.state.live(&member.bundle.policy, now, now).is_ok()
+                            })
+                        });
+                        if !intact
+                            || now >= proof.expires
+                            || !state
+                                .twins
+                                .get(&proof.primary)
+                                .is_some_and(|gate| !gate.fallback() && !gate.pending())
+                        {
+                            retired.push(policy.handle);
+                            omitted.insert(who);
+                            continue;
+                        }
+                    }
                     if record.state.live(policy, now, now).is_err()
                         || record.envelope.is_some() && !policy.budget.mode.backed_up()
                     {
                         retired.push(policy.handle);
                     } else if record.envelope.is_some()
-                        && standing.contains(&(who, policy.handle, policy.generation))
+                        && standing.contains(&(who, standing_handle, policy.generation))
                     {
                         kept.push((who, record.clone()));
                         continue;
                     }
                     omitted.insert(who);
                 }
+                // Restore internal companions before arming their primaries.
+                kept.sort_by_key(|(_, r)| r.twin.is_some());
                 Ok((kept, retired, omitted, state.meta.certifier))
             })
             .await?;
@@ -201,7 +231,14 @@ impl Custodian {
                 .envelope
                 .clone()
                 .ok_or_else(|| Error::failed("missing backup envelope"))?;
-            included.push((who, record.bundle.policy.handle, record.space));
+            if !record
+                .bundle
+                .pair
+                .as_ref()
+                .is_some_and(|pair| pair.proof.statement.second == record.bundle.policy.handle)
+            {
+                included.push((who, record.bundle.policy.handle, record.space));
+            }
             held.push(Held {
                 payload: SecretPayload {
                     handle: self.render(&record).await?,
@@ -303,7 +340,11 @@ impl Custodian {
         .await?;
         let mut count = 0;
         for Held { payload, facts } in held {
+            let companion = crate::PolicyBundle::decode(&payload.policy)?
+                .pair
+                .is_some_and(|p| p.proof.statement.second == payload.handle.id());
             match self.accept_restored(payload, facts).await {
+                Ok(_) if companion => {}
                 Ok(_) => count += 1,
                 Err(error) => {
                     tracing::warn!(outcome = %error.outcome, "a backed-up secret was not restored")

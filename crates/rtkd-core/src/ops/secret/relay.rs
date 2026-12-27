@@ -66,7 +66,7 @@ async fn target(
 /// Keep of `child` what `narrowing` also allows (§7.11: "the original policy intersected with any
 /// narrowing the relayer adds").
 fn narrow(child: &mut UsePolicy, narrowing: &rtk_api::dto::SecretPolicyInput) -> Result<()> {
-    let requested = use_clauses(narrowing)?;
+    let requested = use_clauses(narrowing, None)?;
     // Only identical routes intersect. In particular, an HTTP origin
     // alone is not a match for a different method, path or placement.
     child.uses.retain(|clause| {

@@ -191,6 +191,17 @@ pub(crate) struct AttemptBinding {
     /// Bind closure to the original OAuth client without retaining the identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_client: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<PairSettlement>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PairSettlement {
+    /// The first issue is certain before the second is attempted.
+    pub first_issued: bool,
+    pub second_issued: bool,
+    pub first_closed: Option<crate::protocol::ExchangeEnd>,
+    pub second_closed: Option<crate::protocol::ExchangeEnd>,
 }
 
 /// Where a bound effect stands on the custodian's side, in `rtk_delivery::AttemptState`'s

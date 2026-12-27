@@ -758,6 +758,7 @@ pub(crate) fn policy_bundle(
     let mut holder = [0u8; 32];
     rand_core::RngCore::fill_bytes(&mut OsRng, &mut holder);
     rtk_custodian::PolicyBundle {
+        pair: None,
         policy: policy.clone(),
         root: None,
         relays: Vec::new(),

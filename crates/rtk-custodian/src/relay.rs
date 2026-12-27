@@ -387,6 +387,7 @@ impl Custodian {
         // The creator's own statements go on unchanged: its signature of the root policy, whose
         // issuer that is, its activation, and the pass-through grants it made to each recipient.
         let bundle = PolicyBundle {
+            pair: None,
             policy: child.clone(),
             root: Some(parent.root.clone().unwrap_or_else(|| parent.policy.clone())),
             relays,

@@ -105,7 +105,9 @@ impl Custodian {
                     .handles
                     .values()
                     .filter(|record| {
-                        space.is_none_or(|space| record.space == space)
+                        !record.bundle.pair.as_ref().is_some_and(|pair| {
+                            pair.proof.statement.second == record.bundle.policy.handle
+                        }) && space.is_none_or(|space| record.space == space)
                             && self
                                 .inner
                                 .keys
@@ -243,6 +245,15 @@ impl Custodian {
         event: LedgerEvent,
         now: rtk_types::Timestamp,
     ) -> Result<()> {
+        if let Some(primary) = txn.handle(&handle)
+            && let Some(other) = primary.twin
+            && primary.bundle.pair.is_some()
+            && txn
+                .handle(&other)
+                .is_some_and(|t| t.bundle.pair == primary.bundle.pair && t.twin.is_none())
+        {
+            self.end_held(txn, state, other, event.clone(), now)?;
+        }
         if !matches!(event, LedgerEvent::Rotation) && txn.pending(&handle).is_some() {
             txn.remove_pending(handle);
         }
@@ -312,7 +323,7 @@ impl Custodian {
                 let UseForm::Bound { adapter, .. } = &clause.form else { return None; };
                 let adapter = self.inner.adapters.get(adapter)?;
                 Some((clause.name.clone(), crate::adapter::admission_metadata(
-                    adapter.manifest(), clause, self.inner.adapters.reviewed(adapter.manifest()),
+                    adapter.manifest(), clause, if clause.twin.is_some() { self.twin_reviewed(clause,record.bundle.pair.as_ref().map(|p|p.proof.statement.issuer.as_str())) } else { self.inner.adapters.reviewed(adapter.manifest()) },
                     &state.reflection, state.twins.get(&record.bundle.policy.handle),
                 )))
             }).collect();
@@ -354,7 +365,9 @@ impl Custodian {
                     labels.push(format!(
                         "{}: adapter {}",
                         u.name,
-                        review_label(self.inner.adapters.review_state(a.manifest()))
+                        review_label(if u.twin.is_some() && self.twin_reviewed(u,record.bundle.pair.as_ref().map(|p|p.proof.statement.issuer.as_str())) {
+                            crate::adapter::ReviewState::Reviewed
+                        } else {self.inner.adapters.review_state(a.manifest())})
                     ));
                 }
             }

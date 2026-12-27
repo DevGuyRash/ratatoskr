@@ -117,6 +117,14 @@ impl Custodian {
         };
         self.transact(|txn, _| {
             let record = txn.handle(&handle).ok_or(Outcome::NotFound)?;
+            if record
+                .bundle
+                .pair
+                .as_ref()
+                .is_some_and(|p| p.proof.statement.second == handle)
+            {
+                return Ok(GateAnswer::Done);
+            }
             let Some(envelope) = record.envelope.as_ref().filter(|_| !record.revoked) else {
                 return Ok(GateAnswer::Done);
             };
@@ -242,7 +250,10 @@ impl Custodian {
                 progress.next.cursors.clone_from(&page.cursors);
                 let mut end = None;
                 for r in &page.revoked_secrets {
-                    if r.handle == handle && r.issuer == policy.creator && r.space == record.space {
+                    if (r.handle == handle || record.twin == Some(r.handle))
+                        && r.issuer == policy.creator
+                        && r.space == record.space
+                    {
                         match r.through {
                             None => {
                                 end = Some(LedgerEvent::Revocation);
@@ -267,6 +278,17 @@ impl Custodian {
                     }
                     self.end_held(txn, &durable.state, handle, event, now)?;
                     return Ok((GateAnswer::Done, Some(through)));
+                }
+                // Both envelopes have the same recipients, device, creator and space.
+                // This very journal prefix was checked for both handles above.
+                let progress = progress.clone();
+                if let Some(other) = record.twin {
+                    let pair = record.bundle.pair.clone();
+                    let companion = txn.handle_mut(&other).ok_or(Outcome::PolicyInputStale)?;
+                    if pair.is_none() || companion.bundle.pair != pair {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
+                    companion.feed = Some(progress.clone());
                 }
                 Ok((
                     if progress.complete {
