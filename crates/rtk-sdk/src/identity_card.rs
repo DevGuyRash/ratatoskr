@@ -732,6 +732,7 @@ impl Endpoint {
             size: blob.size,
         };
         let expiry = rtk_broker::blob::BlobExpire {
+            introduction: true,
             space,
             blob: place.hash,
             until,

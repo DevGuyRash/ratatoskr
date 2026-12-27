@@ -92,6 +92,9 @@ pub struct BlobDelete {
 /// Delete a blob of this device at `until`, whatever becomes of the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobExpire {
+    /// Reserved for a newcomer’s cards, which have no message.
+    #[serde(default)]
+    pub introduction: bool,
     /// The space.
     pub space: SpaceId,
     /// The blob.
@@ -195,16 +198,23 @@ pub(crate) fn floors_key() -> rtk_proto::DedupKey {
     state_key("timed-blob-floors", b"")
 }
 
-async fn deadline(dir: &Path) -> BrokerResult<Option<Timestamp>> {
-    read_optional(&dir.join(UNTIL))
-        .await?
-        .map(|bytes| {
-            let value = bytes
-                .try_into()
-                .map_err(|_| BrokerError::Failed("invalid blob deadline"))?;
-            Ok(Timestamp::from_millis(u64::from_be_bytes(value)))
-        })
-        .transpose()
+// The marker and timer are published by one rename. Older eight-byte
+// records are ordinary timers and never grant access to other members.
+async fn deadline(dir: &Path) -> BrokerResult<(Option<Timestamp>, bool)> {
+    let Some(bytes) = read_optional(&dir.join(UNTIL)).await? else {
+        return Ok((None, false));
+    };
+    let (timer, introduction) = match bytes.as_slice() {
+        [1, timer @ ..] if timer.len() == 8 => (timer, true),
+        ordinary => (ordinary, false),
+    };
+    let value = timer
+        .try_into()
+        .map_err(|_| BrokerError::Failed("invalid blob deadline"))?;
+    Ok((
+        Some(Timestamp::from_millis(u64::from_be_bytes(value))),
+        introduction,
+    ))
 }
 
 // Until acceptance (including after rollback past the send), the upload
@@ -214,6 +224,7 @@ async fn upload_lifetime(
     dir: &Path,
     changes: &AttachmentFloors,
     original: Option<Timestamp>,
+    introduction: bool,
 ) -> BrokerResult<(Timestamp, Timestamp)> {
     let uploaded = read_optional(&dir.join(UPLOADED))
         .await?
@@ -221,7 +232,11 @@ async fn upload_lifetime(
         .map(decode)
         .transpose()?
         .unwrap_or_default();
-    Ok(changes.upload_lifetime(uploaded, original))
+    Ok(if introduction {
+        changes.introduction_lifetime(uploaded, original.ok_or_else(BrokerError::not_found)?)
+    } else {
+        changes.file_lifetime(uploaded, Default::default(), original)
+    })
 }
 
 fn directory_id<const N: usize>(path: &Path) -> Option<[u8; N]> {
@@ -430,7 +445,10 @@ impl BlobStore {
                 if !unique.insert(blob) || self.sealed(space, blob).await?.is_none() {
                     return Err(BrokerError::not_found());
                 }
-                let original = deadline(&self.path(space, blob)).await?;
+                let (original, introduction) = deadline(&self.path(space, blob)).await?;
+                if introduction {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
                 let key = binding_key(blob);
                 let previous = tx.get(StateTable::Registers, key).await?;
                 let mut binding = match previous {
@@ -453,7 +471,7 @@ impl BlobStore {
                         if self.owner(space, blob).await? != Some(header.sender_device) {
                             return Err(BrokerError::not_found());
                         }
-                        if upload_lifetime(&self.path(space, blob), &changes, original)
+                        if upload_lifetime(&self.path(space, blob), &changes, original, false)
                             .await?
                             .0
                             <= sent
@@ -495,7 +513,7 @@ impl BlobStore {
         reader: Option<DeviceId>,
     ) -> BrokerResult<(Timestamp, Timestamp)> {
         let dir = self.path(space, blob);
-        let original = deadline(&dir).await?;
+        let (original, introduction) = deadline(&dir).await?;
         let changes: AttachmentFloors = primary
             .read_register(space, floors_key())
             .await?
@@ -508,12 +526,12 @@ impl BlobStore {
             return Ok(binding.lifetime(&changes, original));
         }
         if let Some(device) = reader
-            && original.is_none()
+            && !introduction
             && self.owner(space, blob).await? != Some(device)
         {
             return Err(BrokerError::not_found());
         }
-        upload_lifetime(&dir, &changes, original).await
+        upload_lifetime(&dir, &changes, original, introduction).await
     }
 
     async fn ended(
@@ -571,21 +589,26 @@ impl BlobStore {
         if self.owner(expire.space, &expire.blob).await? != Some(device) {
             return Err(BrokerError::not_found());
         }
-        let until = expire.until.as_millis().to_be_bytes();
         let blob = self.path(expire.space, &expire.blob);
-        if deadline(&blob)
-            .await?
-            .is_some_and(|until| until <= expire.until)
-        {
+        let (previous, introduction) = deadline(&blob).await?;
+        if previous.is_some() && introduction != expire.introduction {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if previous.is_some_and(|until| until <= expire.until) {
             return Ok(());
         }
+        let mut until = Vec::with_capacity(9);
+        if expire.introduction {
+            until.push(1);
+        }
+        until.extend_from_slice(&expire.until.as_millis().to_be_bytes());
         // Once sequenced, a signed timer is immutable. A second request
         // must not shorten it underneath the space's legal hold.
         if let Some(bytes) = primary
             .read_register(expire.space, binding_key(&expire.blob))
             .await?
         {
-            if decode::<Binding>(&bytes)?.timed_until.is_some() {
+            if expire.introduction || decode::<Binding>(&bytes)?.timed_until.is_some() {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             if expire.until.max(now)

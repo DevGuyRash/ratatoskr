@@ -130,8 +130,11 @@ fn standalone_timers_survive_short_message_limits_and_stop_at_four_weeks() {
         day(0),
         RetentionClass::new(D::ZERO, Some(D::from_days(1))).unwrap(),
     );
-    assert_eq!(limits.upload_lifetime(day(1), None).0, day(2));
-    assert_eq!(limits.upload_lifetime(day(1), Some(day(35))).0, day(29));
+    assert_eq!(
+        limits.file_lifetime(day(1), Default::default(), None).0,
+        day(2)
+    );
+    assert_eq!(limits.introduction_lifetime(day(1), day(35)).0, day(29));
     limits.record(day(4), D::from_days(10));
-    assert_eq!(limits.upload_lifetime(day(1), Some(day(3))).0, day(3));
+    assert_eq!(limits.introduction_lifetime(day(1), day(3)).0, day(3));
 }

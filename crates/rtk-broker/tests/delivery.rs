@@ -2094,7 +2094,12 @@ async fn attachments(env: Env) {
         blobs.push(blob);
     }
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    let ends = |blob, until| rtk_broker::blob::BlobExpire { space, blob, until };
+    let ends = |blob, until| rtk_broker::blob::BlobExpire {
+        introduction: false,
+        space,
+        blob,
+        until,
+    };
     let soon = ends(blobs[0], now.saturating_add(DurationMs::from_secs(1)));
     let foreign = https
         .frames(vec![rtk_proto::Frame::wrap(2, &soon).unwrap()])
@@ -4250,8 +4255,13 @@ async fn upload_timed(
 ) -> [u8; 32] {
     let blob = upload_file(a, space).await;
     open_or_refusal::<Accepted>(
-        &a.call(&rtk_broker::blob::BlobExpire { space, blob, until })
-            .await,
+        &a.call(&rtk_broker::blob::BlobExpire {
+            introduction: false,
+            space,
+            blob,
+            until,
+        })
+        .await,
     )
     .unwrap();
 
@@ -4364,6 +4374,7 @@ async fn kept_uses(env: Env) {
     send.timed_blobs.push(timed);
     open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
     let expire = BlobExpire {
+        introduction: false,
         space,
         blob,
         until: clock.now().saturating_add(DurationMs::from_secs(5)),
@@ -4556,6 +4567,7 @@ async fn upload_floor(env: Env) {
         Outcome::BurnConflictsRetentionFloor
     );
     let expire = rtk_broker::blob::BlobExpire {
+        introduction: false,
         space,
         blob,
         until: clock.now(),
@@ -4804,7 +4816,32 @@ async fn unbound_sweep(env: Env, timer: DurationMs, floor: DurationMs) {
     let space = create_space(&mut a).await;
     open_or_refusal::<AuthorityAck>(&a.call_frame(floor_frame(&owner, space, floor)).await)
         .unwrap();
-    let blob = upload_timed(&mut a, space, clock.now().saturating_add(timer)).await;
+    let blob = upload_file(&mut a, space).await;
+    let introduction = timer == DurationMs::from_days(28);
+    open_or_refusal::<Accepted>(
+        &a.call(&rtk_broker::blob::BlobExpire {
+            space,
+            blob,
+            until: clock.now().saturating_add(timer),
+            introduction,
+        })
+        .await,
+    )
+    .unwrap();
+    if introduction {
+        let mut send = message(
+            &owner,
+            space,
+            0,
+            &Spec {
+                policy_generation: Generation(2),
+                ..Spec::text()
+            },
+            b"not a message file",
+        );
+        send.ordinary_blobs.push(blob);
+        assert_eq!(refused(&a.call(&send).await), Outcome::PolicyDenied);
+    }
     a.close().await;
     broker.stop().await;
     clock.advance(DurationMs::from_millis(floor.as_millis() - 1));
@@ -5077,7 +5114,8 @@ async fn restored_upload(env: Env) {
     )
     .unwrap();
     let blob = upload_file(&mut a, space).await;
-    let short = upload_file(&mut a, space).await;
+    let timer = clock.now().saturating_add(DurationMs::from_secs(30));
+    let short = upload_timed(&mut a, space, timer).await;
     a.close().await;
     broker.stop().await;
     let backup = older_primary(&env).await;
@@ -5094,12 +5132,24 @@ async fn restored_upload(env: Env) {
                 DurationMs::from_secs(floor),
                 Some(DurationMs::from_secs(cap)),
             )
-            .unwrap();
+            .unwrap()
+            .with_attachment_deadline((file == short).then_some(timer));
         });
         let mut send = message_with(header, space, 1, b"later");
-        send.ordinary_blobs.push(file);
+        if file == short {
+            send.timed_blobs.push(file);
+        } else {
+            send.ordinary_blobs.push(file);
+        }
         open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
     }
+    let relabel = rtk_broker::blob::BlobExpire {
+        space,
+        blob,
+        until: timer,
+        introduction: true,
+    };
+    assert_eq!(refused(&a.call(&relabel).await), Outcome::PolicyDenied);
     clock.advance(DurationMs::from_secs(3));
     let get = |blob| BlobGet {
         space,
@@ -5124,10 +5174,13 @@ async fn restored_upload(env: Env) {
         open_or_refusal::<BlobChunk>(&a.call(&get(file)).await).unwrap();
     }
     open_or_refusal::<Accepted>(&a.call(&BlobDelete { space, blob }).await).unwrap();
+    clock.advance(DurationMs::from_secs(3));
+    assert_eq!(refused(&b.call(&get(short)).await), Outcome::NotFound);
+    assert_eq!(refused(&a.call(&get(short)).await), Outcome::NotFound);
     a.close().await;
     b.close().await;
     broker.stop().await;
-    clock.advance(DurationMs::from_secs(2));
+
     let path = env
         .path("state")
         .join("blobs")

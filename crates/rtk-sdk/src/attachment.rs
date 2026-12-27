@@ -77,6 +77,7 @@ impl PreparedAttachment {
         let _: rtk_broker::wire::Accepted = broker
             .request(
                 &rtk_broker::blob::BlobExpire {
+                    introduction: false,
                     space: self.space,
                     blob: self.attachment.sealed.ciphertext_hash,
                     until: at,

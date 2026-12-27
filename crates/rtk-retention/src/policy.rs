@@ -238,15 +238,15 @@ impl AttachmentFloors {
         self.limits(sent, class.floor(), class.ceiling(), deadline, true)
     }
 
-    /// An unbound upload with its own timer (including introductions)
-    /// follows that timer and live holds, independently of message ceilings.
-    pub fn upload_lifetime(
+    /// Introductions follow their own timer and live holds, independently
+    /// of the maximum age of messages.
+    pub fn introduction_lifetime(
         &self,
         uploaded: Timestamp,
-        timer: Option<Timestamp>,
+        until: Timestamp,
     ) -> (Timestamp, Timestamp) {
-        let deadline = timer.map(|at| at.min(uploaded.saturating_add(DurationMs::from_days(28))));
-        self.limits(uploaded, DurationMs::ZERO, None, deadline, timer.is_none())
+        let deadline = until.min(uploaded.saturating_add(DurationMs::from_days(28)));
+        self.limits(uploaded, DurationMs::ZERO, None, Some(deadline), false)
     }
 
     /// Return the effective end and the earliest permitted explicit deletion.

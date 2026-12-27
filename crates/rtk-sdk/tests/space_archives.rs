@@ -1079,6 +1079,7 @@ where
     world.clock.advance(DurationMs::from_millis(1));
     let delete = rtk_broker::blob::BlobDelete { space, blob };
     let expire = rtk_broker::blob::BlobExpire {
+        introduction: false,
         space,
         blob,
         until: world.clock.now(),
@@ -1233,6 +1234,7 @@ where
         let body = member.endpoint.body(message).await.unwrap();
         assert!(body.attachments.iter().all(|file| file.erased));
     }
+    refresh((&alice, &a)).await;
     // An ordinary draft that outlives the upload ceiling must surface
     // the refusal to the sending device, even before the hourly sweep.
     let generation = alice
@@ -1247,7 +1249,10 @@ where
             space,
             generation,
             rtk_sdk::space_management::PolicyChange {
-                retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(30))),
+                retention: RetentionClass::new(
+                    DurationMs::from_secs(10),
+                    Some(DurationMs::from_secs(30)),
+                ),
                 ..Default::default()
             },
         )
