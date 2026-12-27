@@ -44,14 +44,6 @@ pub(crate) struct Delivery {
 
 /// `rtk-cell-init`: run the cell once and end it.
 pub fn main() -> ! {
-    // The cell ends at its run budget even when the custodian that started it is gone and
-    // nothing destroys it from outside (CI-2).
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(
-            crate::hypervisor::RUN_BUDGET_MS,
-        ));
-        std::process::exit(0)
-    });
     let channel = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -73,6 +65,14 @@ fn serve(channel: &mut std::fs::File) -> Option<u64> {
     let mut termios = tcgetattr(&*channel).ok()?;
     cfmakeraw(&mut termios);
     tcsetattr(&*channel, SetArg::TCSANOW, &termios).ok()?;
+    // The cell ends at its run budget even when the custodian that started it is gone and
+    // nothing destroys it from outside (CI-2).
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(
+            crate::cells::RUN_BUDGET_MS,
+        ));
+        std::process::exit(0)
+    });
     channel.write_all(READY).ok()?;
     channel.flush().ok()?;
     let mut magic = [0u8; 4];

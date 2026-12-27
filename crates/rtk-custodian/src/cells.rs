@@ -33,6 +33,8 @@ use std::collections::BTreeMap;
     all(feature = "cell-hypervisor", target_os = "linux")
 ))]
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// A veiled program the test backend runs: the value and its argument list in, one symbol of
 /// the declared alphabet out. It is given nothing else.
@@ -91,6 +93,16 @@ pub enum CellBackend {
     /// The in-process test stand-in, with programs by executable digest.
     #[cfg(feature = "cell-test-backend")]
     Test(Arc<BTreeMap<[u8; 32], VeiledProgram>>),
+    /// Exercise the real start and run deadlines with simulated guest delays.
+    #[cfg(feature = "cell-test-backend")]
+    TimedTest {
+        /// Delay before readiness.
+        start: Duration,
+        /// Delay before the program answers.
+        run: Duration,
+        /// Answer if the program finishes.
+        symbol: u64,
+    },
 }
 
 /// Whether veiled use is available, as the custodian reports it.
@@ -121,7 +133,7 @@ impl CellBackend {
                 reason: format!("T-CELL unavailable: {reason}; veiled use is refused"),
             },
             #[cfg(feature = "cell-test-backend")]
-            Self::Test(_) => TCellStatus::TestBackend,
+            Self::Test(_) | Self::TimedTest { .. } => TCellStatus::TestBackend,
             #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
             Self::Hypervisor(hypervisor) => TCellStatus::Hypervisor {
                 construction: hypervisor.construction(),
@@ -176,59 +188,135 @@ impl CellBackend {
         !matches!(self, Self::Unavailable | Self::Unconstructed(_))
     }
 
-    /// How long after admission a veiled run's symbol is emitted: the cell's run budget.
-    pub(crate) fn run_budget_ms(&self) -> u64 {
-        match self {
-            #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
-            Self::Hypervisor(_) => crate::hypervisor::RUN_BUDGET_MS,
-            _ => VEILED_RUN_BUDGET_MS,
+    /// Start only trusted init. A failure here precedes any delivery or observation.
+    pub(crate) async fn start(&self, digest: &[u8; 32]) -> Option<ReadyCell> {
+        match tokio::time::timeout(Duration::from_secs(40), self.boot(digest)).await {
+            Ok(Ok(cell)) => Some(cell),
+            Ok(Err(reason)) => {
+                tracing::warn!(reason, "veiled cell unavailable");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("veiled cell startup timed out");
+                None
+            }
         }
     }
 
-    /// Run one veiled computation. Every failure is the fixed error symbol 1.
-    #[cfg_attr(
-        not(all(feature = "cell-hypervisor", target_os = "linux")),
-        allow(unused_variables)
-    )]
-    #[cfg_attr(not(feature = "cell-test-backend"), allow(unused_variables))]
+    async fn boot(&self, _digest: &[u8; 32]) -> std::result::Result<ReadyCell, &'static str> {
+        match self {
+            Self::Unavailable | Self::Unconstructed(_) => Err("no cell backend"),
+            #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+            Self::Hypervisor(vm) => {
+                let guest = vm.clone().start(*_digest).await?;
+                Ok(ReadyCell::new(
+                    RUN_BUDGET_MS,
+                    Machine::Guest(Box::new(guest)),
+                ))
+            }
+            #[cfg(feature = "cell-test-backend")]
+            Self::Test(programs) => {
+                let program = programs.get(_digest).ok_or("no program")?;
+                Ok(ReadyCell::new(
+                    VEILED_RUN_BUDGET_MS,
+                    Machine::Test(program.clone()),
+                ))
+            }
+            #[cfg(feature = "cell-test-backend")]
+            Self::TimedTest { start, run, symbol } => {
+                tokio::time::sleep(*start).await;
+                Ok(ReadyCell::new(RUN_BUDGET_MS, Machine::Timed(*run, *symbol)))
+            }
+        }
+    }
+}
+
+/// The in-process stand-in's short run budget.
+pub const VEILED_RUN_BUDGET_MS: u64 = 300;
+#[cfg(any(
+    feature = "cell-test-backend",
+    all(feature = "cell-hypervisor", target_os = "linux")
+))]
+pub(crate) const RUN_BUDGET_MS: u64 = 15_000;
+
+enum Machine {
+    #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+    Guest(Box<crate::hypervisor::Guest>),
+    #[cfg(feature = "cell-test-backend")]
+    Test(VeiledProgram),
+    #[cfg(feature = "cell-test-backend")]
+    Timed(Duration, u64),
+}
+
+pub(crate) struct ReadyCell {
+    machine: Machine,
+    deadline: Instant,
+    pub(crate) budget_ms: u64,
+}
+
+impl ReadyCell {
+    #[cfg(any(
+        feature = "cell-test-backend",
+        all(feature = "cell-hypervisor", target_os = "linux")
+    ))]
+    fn new(budget_ms: u64, machine: Machine) -> Self {
+        Self {
+            machine,
+            deadline: Instant::now() + Duration::from_millis(budget_ms),
+            budget_ms,
+        }
+    }
+
+    /// Commit at the same boundary for a quick answer, bad output, crash or timeout.
     pub(crate) async fn run(
-        &self,
-        digest: &[u8; 32],
+        self,
         value: &SecretValue,
         placement: Option<Placement>,
         args: &[String],
         symbols: u64,
     ) -> u64 {
-        match self {
-            Self::Unavailable | Self::Unconstructed(_) => 1,
+        let deadline = self.deadline;
+        let slot = tokio::time::sleep_until(deadline);
+        tokio::pin!(slot);
+        let symbol = tokio::select! {
+            biased;
+            () = &mut slot => return 1,
+            answer = self.execute(value, placement, args, symbols) => answer,
+        };
+        slot.await;
+        if (2..symbols).contains(&symbol) {
+            symbol
+        } else {
+            1
+        }
+    }
+
+    async fn execute(
+        self,
+        _value: &SecretValue,
+        _placement: Option<Placement>,
+        _args: &[String],
+        _symbols: u64,
+    ) -> u64 {
+        match self.machine {
             #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
-            Self::Hypervisor(hypervisor) => match placement {
-                Some(placement) => {
-                    hypervisor
-                        .run(digest, value, placement, args, symbols)
-                        .await
-                }
+            Machine::Guest(guest) => match _placement {
+                Some(placement) => guest
+                    .run(_value, placement, _args, _symbols)
+                    .await
+                    .unwrap_or(1),
                 None => 1,
             },
             #[cfg(feature = "cell-test-backend")]
-            Self::Test(programs) => match programs.get(digest) {
-                Some(program) => {
-                    let symbol = program(value.expose(), args);
-                    if (2..symbols).contains(&symbol) {
-                        symbol
-                    } else {
-                        1
-                    }
-                }
-                None => 1,
-            },
+            Machine::Test(program) => program(_value.expose(), _args),
+            #[cfg(feature = "cell-test-backend")]
+            Machine::Timed(delay, symbol) => {
+                tokio::time::sleep(delay).await;
+                symbol
+            }
         }
     }
 }
-
-/// The run budget of the in-process stand-in: its observable is emitted this long after
-/// admission.
-pub const VEILED_RUN_BUDGET_MS: u64 = 300;
 
 impl Custodian {
     /// Register an E cell the launcher started, or an L cell, and attest its passport key.
@@ -426,13 +514,22 @@ impl Custodian {
             .await?;
         let result = async {
             rtk_env::failpoint!("custodian.release.after_reserve")?;
-            let symbol = match admission {
-                Admission::Compute | Admission::Adopt => compute.await,
-                Admission::Sealed => 0,
+            let (symbol, waited) = match admission {
+                Admission::Compute | Admission::Adopt => (
+                    compute.await,
+                    admitted.class() == rtk_types::UseClass::Veiled,
+                ),
+                Admission::Sealed => (0, false),
             };
             self.commit_release(release, fence, symbol).await?;
             rtk_env::failpoint!("custodian.release.after_commit")?;
-            self.emit_release(release, fence, &channel).await
+            // A live veiled run waited on its monotonic deadline before committing.
+            // Sealed slots and recovery still use the persisted schedule.
+            if waited {
+                self.emit_stored(release, fence, channel.emits_at(0)?).await
+            } else {
+                self.emit_release(release, fence, &channel).await
+            }
         }
         .await;
         if result.is_err() {
@@ -519,6 +616,10 @@ impl Custodian {
             ))
             .await;
         }
+        self.emit_stored(release, fence, at).await
+    }
+
+    async fn emit_stored(&self, release: ReleaseId, fence: u64, at: Timestamp) -> Result<[u8; 16]> {
         self.transact(|txn, _| {
             let bytes = txn.releases_mut().emit(release, fence, at)?;
             txn.remove_open_release(release);

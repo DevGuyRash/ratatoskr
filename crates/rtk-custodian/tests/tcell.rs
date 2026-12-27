@@ -269,8 +269,7 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    // The run ends at its budget although the program never does; the symbol then waits for
-    // its slot (on this test's manual clock, a second budget).
+    // The program never ends. Its one slot includes the run timeout.
     let started = Instant::now();
     let (answer, threads) = tokio::join!(
         custodian.use_secret(run("veiled:FOREVER")),

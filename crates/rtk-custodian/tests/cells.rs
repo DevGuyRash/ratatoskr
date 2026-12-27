@@ -168,3 +168,68 @@ async fn unavailable_program_refuses_before_any_observation() {
         0.0
     );
 }
+
+/// Drive the same deadlines as KVM, with virtual time and the normal durable ledger.
+async fn timed_use(start: u64, run: u64, result: u64, expected: Option<u64>) -> Duration {
+    let env = Env::new();
+    let mut config = env.config();
+    config.cells = CellBackend::TimedTest {
+        start: Duration::from_millis(start),
+        run: Duration::from_millis(run),
+        symbol: result,
+    };
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let policy = veiled_policy(&creator, &custodian, &env);
+    import(&custodian, &creator, &policy, &random32(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let call = cell.call(
+        &creator,
+        &policy,
+        "veiled:check",
+        &params(&[]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    let began = tokio::time::Instant::now();
+    let answer = custodian.use_secret(call).await;
+    let elapsed = began.elapsed();
+    let spent = custodian.explain(policy.handle).await.unwrap().spent_bits;
+    if let Some(expected) = expected {
+        let output = done(&answer);
+        assert_eq!(output.len(), 16);
+        assert_eq!(symbol(&output), expected);
+        assert_eq!(spent, 2.0);
+    } else {
+        assert_eq!(refusal(&answer), Outcome::CapabilityAbsent);
+        assert!(answer.before_call);
+        assert_eq!(spent, 0.0);
+    }
+    elapsed
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_timeout_refuses_without_an_observation() {
+    let elapsed = timed_use(90_000, 0, 2, None).await;
+    assert!(
+        (40_000..40_010).contains(&elapsed.as_millis()),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_boot_leaves_a_full_run_and_one_slot_for_every_end() {
+    let quick = timed_use(30_000, 1, 2, Some(2)).await;
+    assert!((45_000..45_010).contains(&quick.as_millis()), "{quick:?}");
+    // A late valid answer, invalid output, guest error and timeout all use that slot.
+    for (run, result, expected) in [
+        (14_990, 3, 3),
+        (500, 9, 1),
+        (10, 1, 1),
+        (15_000, 2, 1),
+        (60_000, 3, 1),
+    ] {
+        assert_eq!(timed_use(30_000, run, result, Some(expected)).await, quick);
+    }
+}

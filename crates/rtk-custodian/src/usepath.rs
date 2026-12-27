@@ -50,6 +50,7 @@ const PARAM_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
 /// The adapter work a use was admitted for.
 pub(crate) struct Prepared {
     scope: crate::LedgerScope,
+    ready: Option<crate::cells::ReadyCell>,
     #[cfg(feature = "egress-proxy")]
     contained: Option<crate::sidecar::ContainedPlan>,
     model_reservation: Option<crate::model::ModelReservation>,
@@ -76,6 +77,8 @@ pub(crate) struct Prepared {
 
 /// What admission decided.
 enum Admitted {
+    /// Eligible for a fresh guest. Only the passport nonce was consumed.
+    Start,
     /// A reserve-only preflight found this use's winner or its bound attempt already held here.
     Ready,
     Reserved,
@@ -443,7 +446,7 @@ impl Custodian {
                 Ok((record, cell_id, principal))
             })
             .await?;
-        let prepared = self
+        let mut prepared = self
             .prepare_use(&record, principal, &request, content, &call.facts, now)
             .await?;
         // One cell has one ordered release channel. Queue its charged uses before
@@ -480,25 +483,45 @@ impl Custodian {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
-        let now = self.now();
-        let admit = async || {
-            self.admit_use(
-                call,
-                &request,
-                content,
-                &prepared,
-                cell_id,
-                now,
-                reserve_only,
-            )
-            .await
-        };
-        let admitted = match admit().await? {
-            Admitted::Reserved => admit().await?,
-            decision => decision,
+        let mut now = self.now();
+        let mut reserved = false;
+        let admitted = loop {
+            let admission = self
+                .admit_use(
+                    call,
+                    &request,
+                    content,
+                    &prepared,
+                    record.version,
+                    cell_id,
+                    now,
+                    reserve_only,
+                )
+                .await?;
+            if matches!(admission, Admitted::Reserved) && !reserved {
+                reserved = true;
+                continue;
+            }
+            if !matches!(admission, Admitted::Start) {
+                break admission;
+            }
+            let Destination::Executable { digest, .. } = &prepared.clause.destination else {
+                return Err(Error::denied("veiled use needs an executable destination"));
+            };
+            let Some(ready) = self.inner.cells.start(digest).await else {
+                let outcome = Outcome::CapabilityAbsent;
+                let ledger = self.record_refusal(call, outcome.clone()).await?;
+                return Ok(Some(UseAnswer {
+                    before_call: true,
+                    ..refused(outcome, ledger)
+                }));
+            };
+            prepared.ready = Some(ready);
+            now = self.now();
         };
         match admitted {
             Admitted::Reserved => Err(Error::unknown("internal admission changed")),
+            Admitted::Start => Err(Error::denied("cell not started")),
             Admitted::Ready => Ok(None),
             Admitted::Answer(answer, charged) => {
                 if matches!(answer.result, UseResult::Done { .. }) {
@@ -592,6 +615,7 @@ impl Custodian {
                 .map_err(|_| outside())?;
         let mut prepared = Prepared {
             scope: record.scope(principal),
+            ready: None,
             #[cfg(feature = "egress-proxy")]
             contained: None,
             model_reservation: facts.model_reservation.clone(),
@@ -810,6 +834,7 @@ impl Custodian {
         request: &UseRequest,
         content: Option<&[u8]>,
         prepared: &Prepared,
+        version: rtk_secrets::VersionId,
         cell_id: CellId,
         now: Timestamp,
         reserve_only: bool,
@@ -827,6 +852,9 @@ impl Custodian {
                 .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
             self.check_feed(&record, self.now())?;
+            if prepared.ready.is_some() && record.version != version {
+                return Err(Error::denied("secret changed during cell startup"));
+            }
             let count_epoch = txn.meta().count_epoch;
             let command = epoch_count_command(request, count_epoch)?;
             // The winner this custodian proved for exactly this use's command, if any.
@@ -882,30 +910,23 @@ impl Custodian {
             };
             let mut scratch = PassportBook::default();
             let mut real = txn.passports().clone();
-            let passport = match &preflighted {
-                // The sequenced preflight already consumed this exact passport's nonce.
-                Some(p)
-                    if p.handle == request.handle
+            // A sequenced preflight or this same call before boot already consumed
+            // the nonce. Recheck the signed passport and current attestation either way.
+            let redeemed = prepared.ready.is_some()
+                || preflighted.as_ref().is_some_and(|p| {
+                    p.handle == request.handle
                         && p.command == command
                         && p.passport == passport_digest
-                        && p.internal.is_none_or(|digest| Some(digest) == internal) =>
-                {
-                    scratch.redeem(
-                        &call.passport,
-                        &attestation,
-                        cell.principal,
-                        request.request_id,
-                        now,
-                    )?
-                }
-                _ => real.redeem(
-                    &call.passport,
-                    &attestation,
-                    cell.principal,
-                    request.request_id,
-                    now,
-                )?,
-            };
+                        && p.internal.is_none_or(|digest| Some(digest) == internal)
+                });
+            let book = if redeemed { &mut scratch } else { &mut real };
+            let passport = book.redeem(
+                &call.passport,
+                &attestation,
+                cell.principal,
+                request.request_id,
+                now,
+            )?;
             *txn.passports_mut() = real;
             let signers = record.signers();
             let verification = PolicyVerification {
@@ -1269,6 +1290,11 @@ impl Custodian {
             match decision {
                 // Unreachable: without its winner a sequenced use stops at its spend.
                 Ok(_) if reserve_only => Err(Error::denied("reserve preflight admitted a use")),
+                // Keep the tentative count and release reservation local until the
+                // guest is ready. Never boot for a refusal, retry or register preflight.
+                Ok(_) if prepared.clause.form.is_veiled() && prepared.ready.is_none() => {
+                    Ok(Admitted::Start)
+                }
                 Ok(admitted) => {
                     if let Some(preflight) = &preflighted
                         && preflight.handle == request.handle
@@ -1426,24 +1452,28 @@ impl Custodian {
         // Veiled local execution: provision the value into a fresh L cell and release one
         // charged C1 symbol (T-CELL).
         if prepared.clause.form.is_veiled() {
-            let Destination::Executable { digest, arguments } = &prepared.clause.destination else {
+            let Destination::Executable { arguments, .. } = &prepared.clause.destination else {
                 return Err(Error::denied("veiled use needs an executable destination"));
             };
+            let ready = prepared
+                .ready
+                .take()
+                .ok_or_else(|| Error::denied("cell not started"))?;
             let symbols = admitted.response_alphabet().factor();
-            let backend = self.inner.cells.clone();
             let channel = channel(
                 ObservationClass::C1Declassified,
                 symbols,
                 now,
-                backend.run_budget_ms(),
+                ready.budget_ms,
             )?;
             let placement = crate::cells::Placement::of(&prepared.clause.form);
             let observable = self
-                .veiled_run(record, &admitted, channel, async move {
-                    backend
-                        .run(digest, &value, placement, arguments, symbols)
-                        .await
-                })
+                .veiled_run(
+                    record,
+                    &admitted,
+                    channel,
+                    ready.run(&value, placement, arguments, symbols),
+                )
                 .await?;
             return self
                 .finish_use(
