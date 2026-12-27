@@ -71,7 +71,7 @@ pub struct Counting<S> {
     generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
     generation_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
-    register_stall: Arc<Mutex<Option<RegisterStall>>>,
+    register_stall: Arc<Mutex<Vec<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
     begun_stall: Arc<Mutex<Option<ScopeStall>>>,
@@ -223,7 +223,7 @@ impl<S> Counting<S> {
     ) {
         let (observed, seen) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
-        *self.register_stall.lock().unwrap() = Some(RegisterStall {
+        self.register_stall.lock().unwrap().push(RegisterStall {
             space,
             observed,
             released,
@@ -421,12 +421,11 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             }
         }
         let stall = {
-            let mut stall = self.register_stall.lock().unwrap();
-            if stall.as_ref().is_some_and(|stall| stall.space == space) {
-                stall.take()
-            } else {
-                None
-            }
+            let mut stalls = self.register_stall.lock().unwrap();
+            stalls
+                .iter()
+                .position(|s| s.space == space)
+                .map(|i| stalls.remove(i))
         };
         let value = self.inner.read_register(space, key).await;
         if let Some(stall) = stall {

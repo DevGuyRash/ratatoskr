@@ -333,7 +333,7 @@ async fn feed_refresh_requires_a_roster_read_without_a_writer_session() {
 #[tokio::test]
 async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let (broker, _, journal) = counting::start(&env, Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
@@ -342,7 +342,9 @@ async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
         .await
         .unwrap();
     let removed = member.id.device;
-    let (seen, release) = primary.hold_next_register_read(space);
+    // The state register is read before the roster. Hold the page at
+    // the authorized journal head, after both snapshots are fixed.
+    let (seen, release) = journal.hold_journal_read(Scope::Space(space));
     let change = async {
         seen.await.unwrap();
         let removal = commit(
@@ -360,10 +362,7 @@ async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
     };
     let spaces = [space];
     let (pending, ()) = tokio::time::timeout(WAIT, async {
-        tokio::join!(
-            feeds(&mut member, &broker.key, &spaces, &initial.cursors),
-            change
-        )
+        tokio::join!(feeds(&mut member, &broker.key, &spaces, &[]), change)
     })
     .await
     .unwrap();
@@ -443,7 +442,13 @@ async fn feed_visibility_is_bounded_until_every_space_is_known() {
             } else {
                 (&mut stranger, own)
             };
-            let barrier = stalled.then(|| primary.hold_next_register_read(space));
+            // Block both the handler and the independent roster check.
+            let barriers = stalled.then(|| {
+                [
+                    primary.hold_next_register_read(space),
+                    primary.hold_next_register_read(space),
+                ]
+            });
             let start = tokio::time::Instant::now();
             let answer = tokio::time::timeout(Duration::from_secs(1), async {
                 if burn {
@@ -463,12 +468,12 @@ async fn feed_visibility_is_bounded_until_every_space_is_known() {
             .await
             .unwrap();
             assert!(start.elapsed() >= Duration::from_millis(250));
-            if let Some((mut seen, release)) = barrier {
-                seen.try_recv().unwrap();
-                assert!(release.is_closed());
-                assert_eq!(answer, Outcome::TargetUnavailable);
-            } else {
-                assert_eq!(answer, Outcome::NotFound);
+            assert_eq!(answer, Outcome::NotFound);
+            if let Some(barriers) = barriers {
+                for (mut seen, release) in barriers {
+                    seen.try_recv().unwrap();
+                    assert!(release.is_closed());
+                }
             }
         }
     }
