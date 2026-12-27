@@ -495,3 +495,27 @@ impl crate::Endpoint {
             .await
     }
 }
+
+#[test]
+fn stored_permission_from_main_survives_a_round_trip() {
+    #[derive(Serialize)]
+    struct Legacy {
+        until: Timestamp,
+        exchange: Option<Exchange>,
+        by_rule: bool,
+        ordered: Option<OutboxId>,
+    }
+
+    for ordered in [None, Some(OutboxId([7; 16]))] {
+        let old = Legacy {
+            until: Timestamp::from_millis(1234),
+            exchange: None,
+            by_rule: false,
+            ordered,
+        };
+        let bytes = rtk_codec::to_vec(&old).unwrap();
+        let held: Permission = crate::store::stored(PERMISSION, &bytes).unwrap();
+        assert_eq!(held.ordered(), ordered.map(Ordered::Commit));
+        assert_eq!(crate::store::encode(&held).unwrap(), bytes);
+    }
+}

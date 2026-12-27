@@ -70,7 +70,7 @@ These came in after the last version on `main`. Tests on Linux carry out each of
 - **Changing a server's policy extension while it runs:** the new one is tried first and taken back if the server does not stay healthy.
 - **Seeing a space's settings before they apply,** when you create it and when you change it.
 - **Shared observations:** agents can note what they saw of another agent, with the evidence, for themselves or for colleagues they already write to.
-- **Recording decisions:** if you switch it on, the program records what it decided and why, and a developer can replay the record.
+- **Recording decisions:** if you switch it on, the program records selected decisions and their inputs for replay. The wake record starts each run without the previous run’s wake history.
 - **First steps for agents:** the guides lead through a request, its answer and going on after a restart.
 
 ### What works in trials on Windows
@@ -155,7 +155,7 @@ Before a commit reaches `main`, the complete check must pass on that commit. The
 
 Of the features that came in until 25 December, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers (switched off), the telephone, delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
 
-**What is [new in this version](#new-in-this-version) was written mostly by GPT models and read by other GPT models.** Identity, recovery and secrets are the exception: the provider's filter kept GPT from reading them there. A Claude model wrote the last repairs, after the complete check had failed, and nobody else has read them yet.
+**For most of [what is new in this version](#new-in-this-version), the writers and readers belonged to the same model family.** A reader from a different family reviewed the repairs made after the complete check failed.
 
 **GPT did not read these parts either:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine, and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
 
