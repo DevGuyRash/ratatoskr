@@ -359,9 +359,10 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     }
     assert_eq!(sent, 1);
 
-    // A burn whose end is not published burns nothing yet, and says so.
+    // The broker has committed the burn before the daemon publishes the revocation.
+    assert!(desk.endpoint().visible_message(message).await.is_ok());
     cut("secret.end.before_publication");
-    let refused = desk
+    let pending = desk
         .daemon
         .call::<ops::Burn>(&BurnRequest {
             message,
@@ -369,17 +370,33 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         })
         .await
         .reply;
-    assert!(matches!(refused, Reply::Reported { .. }), "{refused:?}");
-    assert!(desk.endpoint().visible_message(message).await.is_ok());
-    // The journal has nothing of it, and the desk's own word in the space ends it all the same.
-    eventually("the end the desk says in the space", || async {
+    assert!(matches!(
+        pending,
+        Reply::Reported {
+            outcome: Outcome::DurablyQueued,
+            reason: Some(reason),
+            ..
+        } if reason.contains("The message is burned")
+    ));
+    assert!(matches!(
+        desk.endpoint().visible_message(message).await,
+        Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
+    ));
+    eventually("the burn on the laptop", || async {
         !has(&laptop, late).await
     })
     .await;
     failpoints::remove("secret.end.before_publication");
-    burn_by_daemon(&desk, message).await;
-    eventually("the burn on the laptop", || async {
-        !has(&laptop, late).await
+    // The next round must publish the end without a second burn request.
+    eventually("the server's confirmation of the end", || async {
+        matches!(
+            desk.daemon.call::<ops::SecretGet>(&SecretRequest { handle: late }).await.reply,
+            Reply::Reported {
+                outcome: Outcome::SecretUseDenied { .. },
+                reason: Some(reason),
+                ..
+            } if reason.contains("published by the server")
+        )
     })
     .await;
 
