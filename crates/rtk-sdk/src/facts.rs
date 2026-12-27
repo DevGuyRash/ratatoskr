@@ -2107,15 +2107,20 @@ pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks
     Ok(marks)
 }
 
-/// An agreed Add after a normal restart uses the replacement's live
-/// space comparison. Never clear the device-wide hold on new effects.
-/// Both sets of authority inputs must still be fresh.
-pub(crate) fn require_agreed_feeds(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
-    // The caller has verified the separate home check for this agreement.
+/// The revocation and burn inputs for this appointment only. The caller
+/// checks readiness and any separate home authority the action requires.
+/// This never clears a device-wide hold.
+pub(crate) fn require_appointed_feeds(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    if ctx.tx.exists(kind::SINGLETON, crate::partner::CONFLICT)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if crate::rejoin::restore_unresolved(ctx.tx, space)?
         || !crate::sequencer::followed(ctx, space)?
         || !feeds_fresh(&marks_in(ctx, space)?, ctx.now)
         || ctx.tx.exists("burn-sync-error", space.as_bytes())?
+        || ctx
+            .tx
+            .any_with_prefix("native-burn-pending", space.as_bytes())?
     {
         return Err(Outcome::PolicyInputStale.into());
     }

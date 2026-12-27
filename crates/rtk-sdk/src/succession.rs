@@ -632,7 +632,7 @@ pub(crate) fn require_agreed_add(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
         return Err(Outcome::PolicyInputStale.into());
     }
     fresh::require_home(ctx, &active.plan)?;
-    crate::facts::require_agreed_feeds(ctx, space)
+    crate::facts::require_appointed_feeds(ctx, space)
 }
 
 fn compared(ctx: &Ctx<'_>, space: SpaceId, key: VerifyingKey) -> bool {

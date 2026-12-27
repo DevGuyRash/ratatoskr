@@ -765,7 +765,7 @@ async fn interrupted_posts() {
         enroll: None,
     };
     let link = e
-        .prepare_link(input, origin.clone(), None)
+        .prepare_link(input.clone(), origin.clone(), None)
         .await
         .unwrap()
         .link;
@@ -846,6 +846,17 @@ async fn interrupted_posts() {
     let mut landed = Vec::new();
     let repeat = bodies[2].clone();
     for (i, bytes) in bodies.into_iter().enumerate() {
+        if i == 2 {
+            // Home is gone. After its heads age, the third post still
+            // reaches the old box but no new box can be created.
+            world.clock.set(6 * 60 * 1000);
+            a.client.refresh_authority().await.unwrap();
+            assert!(
+                e.prepare_link(input.clone(), origin.clone(), None)
+                    .await
+                    .is_err_and(|e| e.outcome() == Outcome::PolicyInputStale)
+            );
+        }
         let summary = a
             .client
             .link_get(space, link, origin.clone())
