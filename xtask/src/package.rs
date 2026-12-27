@@ -140,7 +140,12 @@ impl Program {
 /// Test fixtures in a resolved `cargo tree` (lines `name vX (…)|features`) of a shipped program.
 /// `rtk` alone carries the rehearsal harness and with it the reference adapter (§21.2).
 pub fn fixtures(program: &Program, tree: &str) -> Vec<String> {
-    const FEATURES: &[&str] = &["cell-test-backend", "adapter-reference", "test-support"];
+    const FEATURES: &[&str] = &[
+        "cell-test-backend",
+        "adapter-reference",
+        "test-support",
+        "test-clock",
+    ];
     let mut found = Vec::new();
     for line in tree.lines() {
         let Some((package, features)) = line.split_once('|') else {
@@ -149,7 +154,7 @@ pub fn fixtures(program: &Program, tree: &str) -> Vec<String> {
         let name = package.split_whitespace().next().unwrap_or_default();
         let features = features.trim_end_matches("(*)").trim();
         for feature in features.split(',').filter(|f| FEATURES.contains(f)) {
-            if program.name != "rtk" || feature == "cell-test-backend" {
+            if program.name != "rtk" || !matches!(feature, "adapter-reference" | "test-support") {
                 found.push(format!("{}: {name} with {feature}", program.name));
             }
         }
