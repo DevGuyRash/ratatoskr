@@ -423,3 +423,99 @@ async fn a_replayed_feed_cannot_refresh_kt_age() {
         "replaying a head must not attest that it is current now"
     );
 }
+
+/// §19: the backup contains the first message. The device read both messages and synchronized
+/// burns before the loss. At startup it reads burns again before resuming the message stream.
+async fn return_with_shorter_log(altered_journal: bool) {
+    use rtk_sdk::{BrokerClient, SpaceState};
+
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 3512, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(common::WAIT).await.unwrap();
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let send = async |text: &str| {
+        let id = endpoint
+            .send_text(space, thread, text.into())
+            .await
+            .unwrap();
+        client.wait_accepted(id, common::WAIT).await.unwrap()
+    };
+    let backup = send("before backup").await;
+    let held = send("after backup").await;
+    assert!(backup < held);
+    let offer = |through, hash| {
+        broker.burn_sync_page(
+            space,
+            Ok(rtk_broker::burn_feed::Page {
+                query: rtk_broker::burn_feed::Query {
+                    space,
+                    after: 0,
+                    nonce: [0; 32],
+                },
+                entries: vec![],
+                head: broker.signs(rtk_retention::feed::BurnFeedHead {
+                    space,
+                    journal: rtk_proto::FeedHead { position: 0, hash },
+                    through,
+                    at: pki.now(),
+                }),
+            }),
+        );
+    };
+    offer(held, [0; 32]);
+    client.synchronize_burns().await.unwrap();
+    client.close().await;
+
+    broker.end_record(space, Some(backup));
+    offer(backup, [u8::from(altered_journal); 32]);
+    let startup = BrokerClient::start_bootstrap(endpoint.clone(), broker.connector());
+    startup.connected(common::WAIT).await.unwrap();
+    startup.synchronize_burns().await.unwrap();
+    startup.close().await;
+    let trouble = endpoint.trouble(space).await.unwrap();
+    if altered_journal {
+        assert_eq!(trouble.contradiction.unwrap().0.kind, "burn head fork");
+        assert_eq!(
+            endpoint.space_info(space).await.unwrap().state,
+            SpaceState::Contradicted
+        );
+        return;
+    }
+    assert!(trouble.contradiction.is_none(), "{trouble:?}");
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    common::eventually(endpoint, || async { endpoint.broker_regressed() }).await;
+    let trouble = endpoint.trouble(space).await.unwrap();
+    assert_eq!(
+        trouble.regressions,
+        [(
+            rtk_sdk::Regression {
+                space: Some(space),
+                held: held.0,
+                broker: backup.0,
+            },
+            None
+        )]
+    );
+    assert_eq!(
+        endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Active
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn burn_sync_after_restore_reports_the_shorter_log() {
+    return_with_shorter_log(false).await;
+}
+
+#[tokio::test]
+async fn burn_sync_after_restore_still_detects_a_changed_journal() {
+    return_with_shorter_log(true).await;
+}
