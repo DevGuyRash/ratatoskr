@@ -2852,17 +2852,19 @@ where
         }
         let mut relayed = federation.relayed.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(current) = relayed.get(&(next, device)) {
-            // Only Ended, disconnect or the ordered retirement of the old
-            // home session may release this return path.
-            if current.from != from || current.home != home {
+            // This origin has passed the same checks as the first route.
+            // Another path for that session may ask but never redirects replies.
+            if current.home != home {
                 return refused(BrokerError::refused(Outcome::TargetUnavailable));
             }
-        } else if relayed.len() >= RELAYS {
-            return refused(BrokerError::Overloaded {
-                retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
-            });
+        } else {
+            if relayed.len() >= RELAYS {
+                return refused(BrokerError::Overloaded {
+                    retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
+                });
+            }
+            relayed.insert((next, device), Relay { from, home });
         }
-        relayed.insert((next, device), Relay { from, home });
     }
     let mut path = route.path.clone();
     path.push(federation.id);
@@ -3056,11 +3058,26 @@ where
                 && session.expires > shared.now()
                 && session.closer.reason().is_none()
             {
-                return Err(BrokerError::refused(Outcome::NotAdmitted));
+                // The earlier route may still own the old credential until
+                // disconnect or expiry. Retrying then is safe.
+                return Err(BrokerError::refused(Outcome::TargetUnavailable));
             }
             if existing.home != home {
                 for old_peer in &existing.peers {
                     federation.left(*old_peer, device, existing.home);
+                    if *old_peer != peer
+                        && let Some(link) = federation.link(*old_peer)
+                    {
+                        let ended = PeerMessage::Ended {
+                            device,
+                            session: existing.home,
+                        };
+                        // Losing this notification leaves a connected device
+                        // waiting forever. Link cleanup also forces a resume.
+                        if link.normal.try_send(ended).is_err() {
+                            link.reset.cancel();
+                        }
+                    }
                 }
             }
             session.closer.close(Outcome::TimedOut);

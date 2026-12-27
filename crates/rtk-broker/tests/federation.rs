@@ -88,6 +88,10 @@ on_both! {
     overlapping_links_end_only_the_old_sessions => overlap;
     two_routes_share_one_device_session => two_routes;
     a_new_session_over_another_route_replaces_the_old_one => another_route;
+    reader_an_older_request_over_another_route_tells_the_home => reader_silent_end;
+    reader_the_same_session_over_another_route_ends_nothing => reader_silent_end_control;
+    reader_a_renewed_credential_over_another_route_is_a_passing_refusal => reader_renewed;
+    reader_a_renewed_credential_over_the_same_route_is_served => reader_renewed_control;
     two_routes_end_before_a_late_lookup_returns => late_lookup;
     a_broker_in_the_middle_passes_nothing_on_for_an_ended_session => ended_in_the_middle;
     additions_leave_room_for_other_requests_at_a_partner => room_beside_additions;
@@ -2622,6 +2626,119 @@ async fn another_route(env: Env) {
     alice.close().await;
     drop((h, q));
     r.stop().await;
+}
+
+/// The later session is served through H. Then a request of `other` session arrives through Q. The later
+/// one is either still served or its home hears that it ended.
+async fn reader_after_a_request_of(env: Env, other_session: bool) {
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
+    let bob = org.identity();
+    let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let through = Seq(add_members(&mut alice, space, 0, &[&bob]).await);
+    let home = h.id;
+    let later = SessionId::from_bytes(random16());
+    let earlier = SessionId::from_bytes(random16());
+    let ask = || {
+        let read = CursorRead {
+            after: through,
+            ..read(space)
+        };
+        Frame::wrap(7, &read).unwrap()
+    };
+    h.send(&forwarded(1, route(home, 1), space, later, &bob, ask()))
+        .await;
+    response(&mut h, 1).await[0]
+        .open::<rtk_proto::CursorEnd>()
+        .unwrap();
+    let mut path = route(home, 2);
+    path.path.push(q.id);
+    path.hops_left -= 1;
+    let through_q = if other_session { earlier } else { later };
+    q.send(&forwarded(2, path, space, through_q, &bob, ask()))
+        .await;
+    response(&mut q, 2).await[0]
+        .open::<rtk_proto::CursorEnd>()
+        .unwrap();
+    // A message for the device, which H's session must get, or H must hear why not.
+    let sent = send_text(&mut alice, space, 1, b"for the later session").await;
+    let _ = sent;
+    let mut heard = false;
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Some(message) = h
+        .recv(until.saturating_duration_since(tokio::time::Instant::now()))
+        .await
+    {
+        heard |= matches!(&message, PeerMessage::Ended { session, .. } if *session == later);
+    }
+    h.send(&forwarded(3, route(home, 3), space, later, &bob, ask()))
+        .await;
+    let frames = response(&mut h, 3).await;
+    let served = frames[0].open::<Refused>().is_err();
+    assert!(
+        heard || served,
+        "the later session is refused ({:?}) and its home was not told",
+        refused(&frames[0])
+    );
+    alice.close().await;
+    drop((h, q));
+    r.stop().await;
+}
+
+async fn reader_silent_end(env: Env) {
+    reader_after_a_request_of(env, true).await;
+}
+
+async fn reader_silent_end_control(env: Env) {
+    reader_after_a_request_of(env, false).await;
+}
+
+async fn reader_renewed_credential(env: Env, another: bool) {
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
+    let mut bob = org.identity();
+    let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let through = Seq(add_members(&mut alice, space, 0, &[&bob]).await);
+    let home = h.id;
+    for id in 1..=2u8 {
+        let mut path = route(home, id);
+        let peer = if id == 2 && another {
+            path.path.push(q.id);
+            path.hops_left -= 1;
+            &mut q
+        } else {
+            &mut h
+        };
+        if id == 2 {
+            let mut renewed = bob.credential.statement.clone();
+            renewed.issued_at = rtk_types::Timestamp::from_millis(1_000);
+            bob.credential = org.sign_credential(renewed);
+        }
+        let read = CursorRead {
+            after: through,
+            ..read(space)
+        };
+        let frame = Frame::wrap(7, &read).unwrap();
+        let session = SessionId::from_bytes(random16());
+        peer.send(&forwarded(id.into(), path, space, session, &bob, frame))
+            .await;
+        let frames = response(peer, id.into()).await;
+        if frames[0].open::<Refused>().is_ok() {
+            assert_eq!(refused(&frames[0]), Outcome::TargetUnavailable);
+            assert!(id == 2 && another);
+        }
+    }
+    alice.close().await;
+    drop((h, q));
+    r.stop().await;
+}
+
+async fn reader_renewed(env: Env) {
+    reader_renewed_credential(env, true).await;
+}
+
+async fn reader_renewed_control(env: Env) {
+    reader_renewed_credential(env, false).await;
 }
 
 /// One request has reached Q and a second is looking for another space when H disconnects.
@@ -6069,15 +6186,16 @@ async fn relay_routes(env: Env) {
     // records, then a valid origin. Dave's delivery below still goes to F.
     let mut alternate = FakePeer::connect(&a_site, &ca, &alternate_cert, alternate_key, None).await;
     wait_peered(&a, alternate.id).await;
-    for (id, expected) in [
-        (61u8, Outcome::NotAdmitted),
-        (62, Outcome::TargetUnavailable),
-    ] {
+    for id in 61u8..=63 {
         let mut request = forwarded(
             id.into(),
             route(alternate.id, id),
             space,
-            home,
+            if id == 63 {
+                SessionId::from_bytes(random16())
+            } else {
+                home
+            },
             &dave,
             Frame::wrap(7, &read(space)).unwrap(),
         );
@@ -6087,10 +6205,19 @@ async fn relay_routes(env: Env) {
             origin.credential = f_org.identity().credential;
         }
         alternate.send(&request).await;
-        assert_eq!(
-            refused(&response(&mut alternate, id.into()).await[0]),
-            expected
-        );
+        let frames = response(&mut alternate, id.into()).await;
+        match id {
+            61 => assert_eq!(refused(&frames[0]), Outcome::NotAdmitted),
+            62 => {
+                let end = frames
+                    .last()
+                    .unwrap()
+                    .open::<rtk_proto::CursorEnd>()
+                    .unwrap();
+                assert_eq!((end.space, end.through), (space, Seq(added)));
+            }
+            _ => assert_eq!(refused(&frames[0]), Outcome::TargetUnavailable),
+        }
     }
     drop(alternate);
     let send = |corr: u64, body: &[u8]| {
