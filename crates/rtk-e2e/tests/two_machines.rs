@@ -924,6 +924,42 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     running.stop();
 }
 
+/// §13.9. The operator sees actual enrollments, including their own, even before
+/// sharing a space. Neither an unused invitation nor a former member is on the list.
+#[test]
+fn only_the_operator_can_page_through_org_members() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (member, daemon, id) = server.enroll_undecided_agent();
+    let operator = &server.machine;
+    let own = operator.done(&["up"])["principal"].clone();
+    let _unused = server.invitation(&[]);
+    let list = ["org-root", "members"];
+    let refused = member.rtk(&list);
+    assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+    assert!(!refused.to_string().contains(own.as_str().unwrap()));
+
+    let all = operator.done(&list);
+    let rows = all["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{all}");
+    assert!(rows.iter().any(|row| row["principal"] == own));
+    assert!(rows.iter().any(|row| row["principal"] == id && row["kind"] == "agent"));
+    let first = operator.done(&["org-root", "members", "--args", r#"{"limit":1}"#]);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let args = json!({"limit": 1, "cursor": cursor}).to_string();
+    let last = operator.done(&["org-root", "members", "--args", &args]);
+    assert_eq!(first["items"], json!([rows[0]]));
+    assert_eq!(last["items"], json!([rows[1]]));
+    assert!(last["next_cursor"].is_null());
+
+    operator.expel(&id);
+    let after = operator.done(&list);
+    assert_eq!(after["items"].as_array().unwrap().len(), 1, "{after}");
+    assert_eq!(after["items"][0]["principal"], own);
+    daemon.stop();
+    running.stop();
+}
+
 /// The operator gives a stolen root up (§18.6). Whoever joins afterwards trusts the new one, with a
 /// file whose fingerprint is another.
 #[test]
