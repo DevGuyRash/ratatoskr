@@ -1136,13 +1136,12 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
                         .errors()
                         .lines()
                         .filter(|line| {
-                            line.contains("rtk_join")
-                                || line.contains("admission key")
+                            line.contains("admission key")
                                 || line.contains("policy publication")
                                 || line.contains("transparency")
                                 || line.contains("witness")
                         })
-                        .take(20)
+                        .take(6)
                     {
                         eprintln!("{line}");
                     }

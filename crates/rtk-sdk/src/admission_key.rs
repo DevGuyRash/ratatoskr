@@ -361,9 +361,6 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
     }
     let me = ctx.principal()?;
     let visibility = record.policy.policy.discoverability;
-    if visibility != rtk_types::Discoverability::Private {
-        tracing::debug!(target:"rtk_join", %space, cursor = record.cursor.0, "checking admission key");
-    }
     let Some(broker) = ctx
         .tx
         .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
@@ -379,7 +376,6 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
         });
     }
     let holder = holds(ctx, &record, me);
-    tracing::debug!(target:"rtk_join", %space, holder, publisher, card = broker.card.is_some(), "received policy");
     if !holder && !publisher {
         return Ok(Step::Idle);
     }
@@ -389,10 +385,7 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
         && crate::outbox::load(ctx.tx, id)?.is_some_and(|entry| match entry.state {
             crate::outbox::EntryState::Queued | crate::outbox::EntryState::Prepared { .. } => true,
             crate::outbox::EntryState::Accepted { seq, .. } => record.cursor < seq,
-            crate::outbox::EntryState::Failed(outcome) => {
-                tracing::debug!(target:"rtk_join", %outcome, "failed admission control");
-                false
-            }
+            crate::outbox::EntryState::Failed(_) => false,
         })
     {
         return Ok(Step::Idle);
@@ -455,11 +448,7 @@ impl Endpoint {
         client: &crate::BrokerClient,
         space: SpaceId,
     ) -> Result<()> {
-        let action = self.run(move |ctx| step(ctx, space)).await?;
-        if action != Step::Idle {
-            tracing::debug!(target:"rtk_join", %space, ?action, "maintaining admission key");
-        }
-        match action {
+        match self.run(move |ctx| step(ctx, space)).await? {
             Step::Idle => Ok(()),
             Step::Card => self.publish_managed_policy(client, space).await,
             step => {
