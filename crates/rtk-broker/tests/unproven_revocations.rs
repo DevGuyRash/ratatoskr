@@ -1604,3 +1604,115 @@ async fn proof_bytes_are_shared_per_peer_and_waiting_ends_with_the_link() {
     owner.stop().await;
     other.stop().await;
 }
+
+/// A successful standing read can be older than the cursor when the session
+/// becomes visible. No further journal activity should be needed to close it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registration_overlapping_an_applied_page_cannot_miss_it() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let (owner, other, primary, _) = nodes(&env, &partner, &second).await;
+    let local = env.org.identity();
+    let spare = env.org.device_of(local.principal);
+    let mut client = Client::connect(owner.addr, &env.ca, &local).await;
+    let (checked, publish) = primary.hold_standing(Scope::Principal(local.principal));
+    let revoke = rtk_broker::wire::RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: local.principal,
+            device: spare.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let (admission, ()) = tokio::join!(
+        Client::establish(other.addr, &env.ca, &spare, Binding::Exporter),
+        async {
+            reached(checked, "standing read before the removal").await;
+            open_or_refusal::<AuthorityAck>(&client.call(&revoke).await).unwrap();
+            let polls = primary.revocation_reads().0;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while primary.revocation_reads().0 < polls + 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the watcher advanced beyond the removal");
+            publish.send(()).unwrap();
+        }
+    );
+    match admission {
+        Err(reason) => assert_eq!(reason, rtk_types::Outcome::PolicyDenied),
+        Ok(mut session) => assert_eq!(
+            session.ended(Duration::from_secs(4)).await,
+            Some(Some(rtk_types::Outcome::PolicyDenied))
+        ),
+    }
+    client.close().await;
+    other.stop().await;
+    owner.stop().await;
+}
+
+/// §19 step 4 is common to space authority and execution evidence. Stop the
+/// same server with an unapplied space creation and an unapplied E3 attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_space_journals_outlast_their_writer() {
+    use rtk_types::{EffectClass, Generation, SpaceId};
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let options = Start {
+        node: true,
+        ..partner.options(&env, partner.org.anchor.clone())
+    };
+    let peers = vec![partner.pin.clone()];
+    let (owner, _, authority, evidence) =
+        counting::start_site_journals(&env, &partner.site, peers.clone(), options.clone()).await;
+    let (other, primary, _) = counting::start_site(&env, &second, peers, options).await;
+    let mut creator = Client::connect(owner.addr, &env.ca, &env.org.identity()).await;
+    let mut worker = Client::connect(owner.addr, &env.ca, &env.org.identity()).await;
+    let (busy, _) = space_with(&mut creator, &mut [&mut worker]).await;
+    let request = request_and_claim(&mut worker, busy, EffectClass::E3).await;
+    let open = attempt(&worker.id, busy, request, Generation(1), EffectClass::E3);
+    let new = SpaceId::from_bytes(random16());
+    let create = rtk_broker::wire::SpaceCreate {
+        space: new,
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(creator.id.principal),
+    };
+    let (created, _a) = authority.hold_after_append(Scope::Space(new));
+    let (attempted, _e) = evidence.hold_after_append(Scope::Space(busy));
+    let frame = worker.frame(&open);
+    worker.send_frames(vec![frame]).await;
+    reached(attempted, "evidence committed").await;
+    let frame = creator.frame(&create);
+    creator.send_frames(vec![frame]).await;
+    reached(created, "authority committed").await;
+    tokio::time::timeout(Duration::from_secs(25), owner.stop())
+        .await
+        .expect("writer stopped");
+    tokio::time::timeout(Duration::from_secs(18), async {
+        for (kind, db, space) in [
+            (JournalKind::Authority, Db::Authority, new),
+            (JournalKind::Evidence, Db::Evidence, busy),
+        ] {
+            let scope = Scope::Space(space);
+            let committed = env.journal_head(db, scope).await;
+            assert!(committed.position > 0);
+            loop {
+                let applied = primary.applied_head(kind, scope).await.unwrap();
+                if applied.position == committed.position {
+                    assert_eq!(applied.hash, committed.hash);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    })
+    .await
+    .expect("both journals applied without another write");
+    other.stop().await;
+}

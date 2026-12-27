@@ -372,6 +372,21 @@ pub async fn start_site(
     Counting<rtk_store_pg::PostgresPrimaryStore>,
     Counting<rtk_store_pg::PostgresJournalStore>,
 ) {
+    let (broker, primary, authority, _) = start_site_journals(env, site, peers, options).await;
+    (broker, primary, authority)
+}
+
+pub async fn start_site_journals(
+    env: &Env,
+    site: &super::peers::Site,
+    peers: Vec<rtk_broker::federation::Peer>,
+    options: Start,
+) -> (
+    TestBroker,
+    Counting<rtk_store_pg::PostgresPrimaryStore>,
+    Counting<rtk_store_pg::PostgresJournalStore>,
+    Counting<rtk_store_pg::PostgresJournalStore>,
+) {
     let pg = env.pg.as_ref().unwrap();
     let pool = pg.pool(&site.stores.primary, 16);
     let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool)
@@ -391,7 +406,7 @@ pub async fn start_site(
         .run(
             counted.clone(),
             authority.clone(),
-            evidence,
+            evidence.clone(),
             options,
             true,
             site.seed,
@@ -400,7 +415,7 @@ pub async fn start_site(
         )
         .await
         .unwrap();
-    (broker, counted, authority)
+    (broker, counted, authority, evidence)
 }
 
 impl<S: PrimaryStore> PrimaryStore for Counting<S> {
