@@ -481,6 +481,17 @@ async fn deployment_with_faults(
         if known.is_empty() && *separated {
             let posture = declared(&identities[index], &root, now);
             endpoint.record_posture(posture).await.unwrap();
+            if moderator == Some(index) {
+                // The direct pair's owner also previews an email notice.
+                // This does not approve contact or bypass the DM airlock.
+                endpoint
+                    .set_agent_policy(rtk_policy::AgentConsentPolicy {
+                        approved_destinations: ["email".to_owned()].into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
         } else if !known.is_empty() {
             for (facts, identity) in known.iter().zip(&identities) {
                 endpoint.record_principal(facts.clone()).await.unwrap();

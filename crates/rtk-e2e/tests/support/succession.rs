@@ -99,20 +99,23 @@ pub fn replacement_config<'a>(
         .unwrap()
         .strip_suffix("/v1/ws")
         .unwrap();
-    let text = fs::read_to_string(state.join("broker.toml"))
-        .unwrap()
-        .replace("127.0.0.1:0", address)
+    let text = returning_config(&state, address)
         .replace("Example Operator", "Replacement Operator")
         .replace("[state]\n", "[state]\nsuccessor = 2\n");
-    fs::write(
-        &replacement,
-        text.lines()
-            .filter(|line| !line.starts_with("bootstrap_kt"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-    .unwrap();
+    fs::write(&replacement, text).unwrap();
     (state, replacement, address)
+}
+
+/// Bootstrap entries are for an empty hosted log. On a restart the
+/// broker loads the current entries that changed during introductions.
+pub fn returning_config(state: &std::path::Path, address: &str) -> String {
+    fs::read_to_string(state.join("broker.toml"))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("bootstrap_kt"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("127.0.0.1:0", address)
 }
 
 pub async fn group(a: &Daemon) -> rtk_types::SpaceId {

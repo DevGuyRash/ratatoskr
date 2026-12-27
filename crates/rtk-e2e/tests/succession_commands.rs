@@ -915,13 +915,7 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
     fs::write(&vote, serde_json::to_vec(&ballot).unwrap()).unwrap();
 
     let returning = state.join("returning.toml");
-    fs::write(
-        &returning,
-        fs::read_to_string(state.join("broker.toml"))
-            .unwrap()
-            .replace("127.0.0.1:0", address),
-    )
-    .unwrap();
+    fs::write(&returning, succession::returning_config(&state, address)).unwrap();
     let (mut old, _, _) = Process::broker(&returning, &env.path("captures"), None, false).await;
     done(
         &other,
@@ -1015,9 +1009,7 @@ async fn earlier_ending(
     last: rtk_types::Seq,
 ) -> (Process, Vec<std::path::PathBuf>) {
     let (state, _, address) = replacement_config(env, remote);
-    let original = fs::read_to_string(state.join("broker.toml"))
-        .unwrap()
-        .replace("127.0.0.1:0", address);
+    let original = succession::returning_config(&state, address);
     let restored = state.join("restored.toml");
     fs::write(&restored, &original).unwrap();
     let mut continued = original;

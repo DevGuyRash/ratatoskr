@@ -325,35 +325,42 @@ const THIRD: [u8; 32] = [92; 32];
 
 // The failpoint registry is process-wide. Use the shipped worker stack
 // for the real broker and keep the journey off the test thread's stack.
-fn run_journey(journey: impl Future<Output = ()>) {
+fn run_journey<F: Future<Output = ()>>(journey: impl FnOnce() -> F + Send + 'static) {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _alone = ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .thread_stack_size(rtk_env::STACK)
-        .enable_all()
-        .build()
+    std::thread::Builder::new()
+        .stack_size(rtk_env::STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(rtk_env::STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(journey()))
+        })
         .unwrap()
-        .block_on(Box::pin(journey));
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
 #[test]
 fn only_both_members_can_move_the_intact_direct_space() {
-    run_journey(async {
+    run_journey(|| async {
         journey(World::new().await, false).await;
     });
 }
 
 #[test]
 fn interrupted_deposits_survive_the_move() {
-    run_journey(interrupted_posts());
+    run_journey(interrupted_posts);
 }
 
 #[test]
 fn conflicts_before_and_after_voting() {
-    run_journey(async {
+    run_journey(|| async {
         conflict_at_vote(false).await;
         conflict_at_vote(true).await;
     });
@@ -361,32 +368,32 @@ fn conflicts_before_and_after_voting() {
 
 #[test]
 fn interrupted_removal_after_succession() {
-    run_journey(interrupted_removal());
+    run_journey(interrupted_removal);
 }
 
 #[test]
 fn old_anchors_and_renewed_agreements() {
-    run_journey(long_tail());
+    run_journey(long_tail);
 }
 
 #[test]
 fn administrator_expires_before_transfer() {
-    run_journey(temporary_administrator(true));
+    run_journey(|| temporary_administrator(true));
 }
 
 #[test]
 fn administrator_expires_after_transfer() {
-    run_journey(temporary_administrator(false));
+    run_journey(|| temporary_administrator(false));
 }
 
 #[test]
 fn postgres_direct_space_transfer() {
-    run_journey(postgres_journey(false));
+    run_journey(|| postgres_journey(false));
 }
 
 #[test]
 fn postgres_pending_transfer_requires_quorum() {
-    run_journey(postgres_journey(true));
+    run_journey(|| postgres_journey(true));
 }
 
 async fn name_successor(a: &Seat, space: SpaceId) {
@@ -830,9 +837,17 @@ async fn interrupted_posts() {
         .await
         .unwrap();
     a.connect(&world, space, second.local_addr()).await;
+    a.client.refresh_authority().await.unwrap();
     let mut landed = Vec::new();
     let repeat = bodies[2].clone();
-    for bytes in bodies {
+    for (i, bytes) in bodies.into_iter().enumerate() {
+        let summary = a
+            .client
+            .link_get(space, link, origin.clone())
+            .await
+            .unwrap();
+        assert_eq!(summary.redemptions, 2);
+        assert_eq!(summary.state, rtk_links::machine::State::Live);
         let drive = async {
             loop {
                 a.client.drive_deposits().await.unwrap();
@@ -840,7 +855,7 @@ async fn interrupted_posts() {
             }
         };
         let annotation = tokio::select! {
-            result = e.post_deposit(link, bytes, &network) => result.unwrap(),
+            result = e.post_deposit(link, bytes, &network) => result.unwrap_or_else(|error| panic!("deposit {i}: {error}")),
             () = drive => unreachable!(),
         };
         landed.push(annotation.statement.message_ref());
@@ -2058,8 +2073,19 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         .link_list(space, None, 32, "https://localhost".into())
         .await
         .unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].declaration.link, link);
+    // Inventory advertises live links. The creator's list retains ended links too.
+    use rtk_links::machine::State;
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .any(|l| l.declaration.link == link && l.state == State::Live)
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|l| l.declaration.link == other.link && l.state == State::ServingRevoked)
+    );
     // Control requests about other spaces cannot use this connection.
     let outside = SpaceId::from_bytes([188; 16]);
     let refused: rtk_sdk::Result<rtk_proto::CursorEnd> = a
