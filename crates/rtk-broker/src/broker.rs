@@ -680,6 +680,10 @@ where
                 }
             });
         }
+        shared.tracker.spawn(crate::unproven::run_proven(
+            shared.clone(),
+            sessions.clone(),
+        ));
         shared.tracker.spawn(serve(server, listener));
         let federation_addr = match peer_listener {
             Some((peer_listener, addr)) => {

@@ -1993,18 +1993,19 @@ where
 /// where another node has to.
 pub(crate) async fn apply<P, J>(
     shared: &Arc<Shared<P, J>>,
-    federation: &Federation,
+    sessions: &Sessions,
     entry: &ForeignRevocation,
 ) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let sessions = &federation.sessions;
     let applied =
         crate::authority::apply_foreign(shared, sessions, &entry.credential, &entry.event).await;
     // Also where another node applies it, which may not have this node's peers.
-    federation.pass_on(entry);
+    if let Some(federation) = &shared.federation {
+        federation.pass_on(entry);
+    }
     applied
 }
 

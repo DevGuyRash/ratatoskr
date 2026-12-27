@@ -16,8 +16,9 @@
 //!
 //! A proven revocation is never among them. Where another node of this deployment holds the lease of
 //! the person, it goes into one list of the whole deployment, whichever peer it came from, and the node
-//! that has or gets the lease applies it. The proof is not asked for again, because the key may be
-//! gone. There are no more of these than real revocations.
+//! that has or gets the lease applies it. That may be a node without peers, so every node looks at the
+//! list. The proof is not asked for again, because the key may be gone. There are no more of these than
+//! real revocations.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -32,6 +33,7 @@ use crate::authority::Foreign;
 use crate::context::Shared;
 use crate::error::BrokerResult;
 use crate::federation::{Federation, Route};
+use crate::session::Sessions;
 use crate::wire::{decode, encode};
 
 /// The most revocations kept for one peer.
@@ -112,7 +114,7 @@ where
         Foreign::Applied | Foreign::Ignored => return Ok(true),
         Foreign::Proven => {}
     }
-    let applied = crate::federation::apply(shared, federation, entry).await;
+    let applied = crate::federation::apply(shared, &federation.sessions, entry).await;
     if !matches!(applied, Ok(true)) {
         // Also after a failure: when it is tried again, the key that proved it may be gone.
         change(shared, proven(), |waiting| {
@@ -309,29 +311,28 @@ where
 }
 
 /// Apply the proven ones whose lease this node has or gets. Tried in every round, because the node that
-/// has it may stop first.
-async fn apply_proven<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    federation: &Arc<Federation>,
-) -> BrokerResult<()>
+/// has it may stop first. Whether none is left.
+async fn apply_proven<P, J>(shared: &Arc<Shared<P, J>>, sessions: &Sessions) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let mut settled = Vec::new();
     let mut failed = Ok(());
-    for entry in waiting(shared, proven()).await? {
+    let entries = waiting(shared, proven()).await?;
+    let count = entries.len();
+    for entry in entries {
         if shared.cancel.is_cancelled() {
             break;
         }
-        match crate::federation::apply(shared, federation, &entry).await {
+        match crate::federation::apply(shared, sessions, &entry).await {
             Ok(true) => settled.push(entry),
             Ok(false) => {}
             Err(error) => failed = Err(error),
         }
     }
     forget(shared, proven(), &settled).await?;
-    failed
+    failed.map(|()| settled.len() == count)
 }
 
 /// Judge what is kept for `peer` unless the last look (`judged`) still holds, and have what was turned
@@ -367,8 +368,7 @@ where
 }
 
 /// Judge what is kept at the start, whenever [`Federation::judge_unproven`] asks for it and when the
-/// keys that count or the entries kept are others than before, and every [`LOOK_AGAIN`]. Apply the
-/// proven ones that wait in every round.
+/// keys that count or the entries kept are others than before, and every [`LOOK_AGAIN`].
 pub(crate) async fn run<P, J>(shared: Arc<Shared<P, J>>, federation: Arc<Federation>)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -383,12 +383,32 @@ where
                 tracing::warn!(%error, ?peer, "revocations of a peer that wait here could not all be judged; tried again soon");
             }
         }
-        if let Err(error) = apply_proven(&shared, &federation).await {
-            tracing::warn!(%error, "proven revocations of peers could not all be applied; tried again soon");
-        }
         tokio::select! {
             () = shared.cancel.cancelled() => return,
             () = federation.keys_changed.notified() => judged.clear(),
+            () = tokio::time::sleep(RETRY) => {}
+        }
+    }
+}
+
+/// Apply the proven ones that wait in the list of the deployment, whether or not this node has peers.
+/// Without peers and with stores of its own nothing is added to it, and one that is empty is done.
+pub(crate) async fn run_proven<P, J>(shared: Arc<Shared<P, J>>, sessions: Arc<Sessions>)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let grows = shared.federation.is_some() || shared.leases.renew_interval().is_some();
+    loop {
+        match apply_proven(&shared, &sessions).await {
+            Ok(true) if !grows => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "proven revocations of peers could not all be applied; tried again soon");
+            }
+        }
+        tokio::select! {
+            () = shared.cancel.cancelled() => return,
             () = tokio::time::sleep(RETRY) => {}
         }
     }

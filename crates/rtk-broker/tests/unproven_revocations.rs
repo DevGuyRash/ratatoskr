@@ -44,6 +44,34 @@ struct Entry {
     message: PeerMessage,
 }
 
+impl Entry {
+    /// What it revokes.
+    fn target(&self) -> RevocationTarget {
+        let PeerMessage::Authority { event, .. } = &self.message else {
+            unreachable!("an entry is an authority event");
+        };
+        let AuthorityEvent::Revocation { target, .. } = &**event else {
+            unreachable!("an entry is a revocation");
+        };
+        target.clone()
+    }
+}
+
+/// Wait until `there`, with `fake` heard from meanwhile, as a broker is.
+async fn talk_until(fake: &mut FakePeer, what: &str, there: impl AsyncFn() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        let mut beat = tokio::time::interval(Duration::from_secs(1));
+        while !there().await {
+            tokio::select! {
+                _ = beat.tick() => fake.send(&PeerMessage::Ping).await,
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    })
+    .await
+    .expect(what);
+}
+
 /// Up to where the broker that `fake` connected to has the partner's journal of `principal`.
 fn has(fake: &FakePeer, principal: PrincipalId) -> Option<u64> {
     let resumed = fake.resumed.get(&Scope::Principal(principal));
@@ -238,8 +266,20 @@ impl Partner {
         }
         fake.send(&PeerMessage::AuthoritySynced).await;
         fake.finish_sync().await.expect("the replay handshake");
-        // The broker takes the barrier after everything before it.
-        wait_peered(broker, fake.id).await;
+        // The broker writes each entry down for good before the next, which takes as long as its disk does.
+        for entry in entries {
+            if let target @ RevocationTarget::Device { .. } = entry.target() {
+                let authority = broker.running.authority();
+                let revoked = async || authority.revoked(target.clone()).await.unwrap();
+                talk_until(&mut fake, "the replay goes on", revoked).await;
+            }
+        }
+        // It takes the barrier after everything before it.
+        let id = fake.id;
+        talk_until(&mut fake, "the link is up", async || {
+            broker.running.peered(id)
+        })
+        .await;
         fake
     }
 }
@@ -266,12 +306,7 @@ async fn in_force(broker: &TestBroker, principal: PrincipalId) -> bool {
 
 /// Wait until what `entry` revokes is.
 async fn wait_revoked(broker: &TestBroker, entry: &Entry) {
-    let PeerMessage::Authority { event, .. } = &entry.message else {
-        unreachable!("an entry is an authority event");
-    };
-    let AuthorityEvent::Revocation { target, .. } = &**event else {
-        unreachable!("an entry is a revocation");
-    };
+    let target = entry.target();
     tokio::time::timeout(WAIT, async {
         let authority = broker.running.authority();
         while !authority.revoked(target.clone()).await.unwrap() {
@@ -442,6 +477,16 @@ async fn nodes(
     (first, other, primary, journal)
 }
 
+/// Whether the node at `site` has the lease of `principal`.
+async fn has_lease(env: &Env, site: &Site, principal: PrincipalId) -> bool {
+    let pg = env.pg.as_ref().unwrap();
+    let leases = pg.cluster.connect(&pg.leases).await;
+    let scope = rtk_codec::to_vec(&Scope::Principal(principal)).unwrap();
+    let holder = "SELECT holder FROM broker_leases WHERE scope = $1";
+    let row = leases.query_one(holder, &[&scope]).await.unwrap();
+    row.get::<_, Vec<u8>>(0) == site.id().as_bytes()
+}
+
 /// The key comes to the node with the lease while the other, which judged the revocation without it,
 /// has not written it down yet. Nothing changes after that, and it takes effect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -505,6 +550,46 @@ async fn a_revocation_at_the_node_without_the_lease_takes_effect() {
     other.stop().await;
 }
 
+/// The node with the lease has no peers at all: it trusts the partner's organization, and took what
+/// that says of the person. A proven revocation that comes to the other node is in force there too,
+/// while both run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_reaches_a_node_without_peers_that_has_the_lease() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let options = Start {
+        node: true,
+        ..partner.options(&env, partner.org.anchor.clone())
+    };
+    let (alone, peered) = (&partner.site, &second);
+    let first = env
+        .start_with(&alone.stores, alone.seed, options.clone(), None)
+        .await;
+    let other = peered.start(&env, vec![partner.pin.clone()], options).await;
+
+    let person = partner.proven();
+    let mut alice = Client::connect(first.addr, &env.ca, &env.org.identity()).await;
+    let status = partner.org.principal_status(person.principal, 1, false);
+    let taken = alice.call(&status).await;
+    let _: AuthorityAck = open_or_refusal(&taken).unwrap();
+    alice.close().await;
+    assert!(has_lease(&env, alone, person.principal).await);
+
+    let mut fake = partner.replay_to(peered, &other, &[]).await;
+    fake.send(&person.message).await;
+    wait_in_force(&first, person.principal).await;
+    assert!(
+        has_lease(&env, alone, person.principal).await,
+        "the other node could not apply it"
+    );
+    assert!(other.running.peered(fake.id), "on the link it came over");
+    drop(fake);
+    first.stop().await;
+    other.stop().await;
+}
+
 /// One node keeps a revocation and holds the lease of the person. The other takes the key in, and
 /// may not apply it. The first does, with the link it has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -521,21 +606,16 @@ async fn a_key_taken_by_another_node_proves_what_this_one_keeps() {
     let mut fake = partner.replay(&first, &entries).await;
     wait_revoked(&first, &entries[0]).await;
     assert!(!in_force(&first, unproven).await, "nothing proves it");
-    let holder = "SELECT holder FROM broker_leases WHERE scope = $1";
-    let scope = rtk_codec::to_vec(&Scope::Principal(unproven)).unwrap();
-    let pg = env.pg.as_ref().unwrap();
-    let leases = pg.cluster.connect(&pg.leases).await;
-    let held_by_first = || async {
-        let row = leases.query_one(holder, &[&scope]).await.unwrap();
-        row.get::<_, Vec<u8>>(0) == partner.site.id().as_bytes()
-    };
-    assert!(held_by_first().await);
+    assert!(has_lease(&env, &partner.site, unproven).await);
 
     let mut alice = Client::connect(other.addr, &env.ca, &env.org.identity()).await;
     partner.rotate(&mut alice).await;
     alice.close().await;
     wait_in_force(&first, unproven).await;
-    assert!(held_by_first().await, "the other node could not apply it");
+    assert!(
+        has_lease(&env, &partner.site, unproven).await,
+        "the other node could not apply it"
+    );
     fake.send(&PeerMessage::Ping).await;
     assert!(first.running.peered(fake.id), "on the link it came over");
     drop(fake);
