@@ -2066,9 +2066,13 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
             continue;
         }
         let spread = u64::from_be_bytes(ctx.random()) % 5_000;
-        let retry = if floor > ctx.now {
+        // Lifting a hold wakes every member on the same policy notice.
+        let lifted = waiting_for.is_some_and(|old| old > floor);
+        let retry = if floor > ctx.now || lifted {
             (
-                floor.saturating_add(DurationMs::from_millis(spread)),
+                floor
+                    .max(ctx.now)
+                    .saturating_add(DurationMs::from_millis(spread)),
                 attempts,
                 Some(floor),
             )

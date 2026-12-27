@@ -2244,8 +2244,15 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
                 );
             }
             floor(DurationMs::ZERO).await;
+            // The policy notification schedules a spread across devices.
+            assert_eq!(relay.burn_copies().await.unwrap(), 0);
+            eventually(&team.alice.endpoint, || async {
+                relay.burn_copies().await.unwrap() == 1
+            })
+            .await;
+        } else {
+            assert_eq!(relay.burn_copies().await.unwrap(), 1);
         }
-        assert_eq!(relay.burn_copies().await.unwrap(), 1);
     }
     assert_eq!(relay.burn_copies().await.unwrap(), 0);
     let signer = if moderator {
