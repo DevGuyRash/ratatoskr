@@ -87,24 +87,6 @@ async fn notify_preview(
     }
 }
 
-async fn wait_for_audit(state: &std::path::Path, space: rtk_types::SpaceId) {
-    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap();
-    until("signed audit prefix", async || {
-        let db = rusqlite::Connection::open_with_flags(
-            state.join("audit.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM audit_records WHERE scope=?1)",
-            [&scope],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap()
-    })
-    .await;
-}
-
 // Let the recipient publish its introduction card, then answer in its
 // own airlock. An invitation still waiting is never sent a second time.
 async fn direct(
@@ -231,7 +213,7 @@ async fn journey(env: Env) {
     receives(&a, "agreed").await;
     notify_preview(&a, owner.solo.space, space.parse().unwrap(), false).await;
     // Wait for the signed collector, then lose the process and its signing key.
-    wait_for_audit(&state, space.parse().unwrap()).await;
+    succession::wait_for_audit(&state, space.parse().unwrap()).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
@@ -518,6 +500,7 @@ async fn group_journey(env: Env) {
         people.try_into().unwrap_or_else(|_| panic!("five people"));
     let ka = provisioned::device_key(&mut a).await;
     let kb = provisioned::device_key(&mut b).await;
+    let kd = provisioned::device_key(&mut d).await;
     let owner = up(&a, &remote).await;
     let deputy = up(&b, &remote).await;
     let absent = up(&c, &remote).await;
@@ -654,7 +637,7 @@ async fn group_journey(env: Env) {
     // exporting a bundle. A stale bundle can carry no policy notices.
     a.restart().await;
     assert_eq!(up(&a, &remote).await.device, owner.device);
-    wait_for_audit(&state, group).await;
+    succession::wait_for_audit(&state, group).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
@@ -806,7 +789,7 @@ async fn group_journey(env: Env) {
         d.cli(&["space", "successors", space], None).await.1["reply"]["result"]["current"] == id
     })
     .await;
-    succession::send_once(&d, space, "moved together").await;
+    succession::send_after_growth(&d, &kd, ordinary.device, space, "moved together").await;
     receives(&a, "moved together").await;
     receives(&b, "moved together").await;
     assert!(!still_inside(&a).await && !still_inside(&b).await);
@@ -879,7 +862,7 @@ async fn group_journey(env: Env) {
         async || readers().await == (epoch + 1, false),
     )
     .await;
-    succession::send_once(&a, space, "after removal").await;
+    succession::send_after_growth(&a, &ka, owner.device, space, "after removal").await;
     receives(&b, "after removal").await;
     assert_eq!(readers().await, (epoch + 1, false));
 }
@@ -911,7 +894,7 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
     )
     .await;
     receives(&a, "first stretch").await;
-    wait_for_audit(&state, team).await;
+    succession::wait_for_audit(&state, team).await;
     let inspect = [
         "operator",
         "succession",
@@ -1226,7 +1209,7 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         .message
         .seq;
     assert!(omitted > last);
-    wait_for_audit(&state, space).await;
+    succession::wait_for_audit(&state, space).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);

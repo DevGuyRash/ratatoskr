@@ -143,6 +143,24 @@ pub async fn group(a: &Daemon) -> rtk_types::SpaceId {
     .space
 }
 
+pub async fn wait_for_audit(state: &std::path::Path, space: rtk_types::SpaceId) {
+    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap();
+    until("signed audit prefix", async || {
+        let db = rusqlite::Connection::open_with_flags(
+            state.join("audit.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_records WHERE scope=?1)",
+            [&scope],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    })
+    .await;
+}
+
 pub async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(120), async {
         while !check().await {

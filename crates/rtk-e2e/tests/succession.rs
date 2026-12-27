@@ -2212,6 +2212,13 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     .await;
     // If the second broker stopped now, a and b still know exactly
     // which records the first and second servers signed. Inspect only.
+    // Reopening a writer can advance its lease without appending any
+    // events. The next appointment follows the live journal generation.
+    let at_inspection = authority.head(scope).await.unwrap();
+    assert_eq!(
+        at_inspection.generation,
+        evidence.head(scope).await.unwrap().generation
+    );
     let replacement = world.propose(space, THIRD).await.unwrap();
     let inspection = rtk_proto::Signed::sign(
         rtk_broker::succession::Offer {
@@ -2243,10 +2250,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         assert!(pending.is_err());
         assert_eq!(plan.statement.anchor.seq, fourth);
         assert_eq!(plan.previous, second.broker_id());
-        assert_eq!(
-            plan.statement.generation.0,
-            installed.statement.0.generation.0 + 1
-        );
+        assert_eq!(plan.statement.generation.0, at_inspection.generation.0 + 1);
     }
     // The intact transfer still works after inspection and catch-up.
     b.connect(&world, space, second.local_addr()).await;
