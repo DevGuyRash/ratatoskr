@@ -4858,28 +4858,42 @@ where
         // available but authority writes are closed. Keep the entire
         // batch on the primary path there, including deletion receipts.
         let journal_deletions = self.shared.journals.mode() == crate::journal::ServingMode::Serving;
-        let mut claims = Vec::new();
+        let mut pending = BTreeMap::new();
         for signed in &receipts {
             if journal_deletions
                 && signed.statement.kind() == ReceiptKind::Burned
                 && let ReceiptSubject::Message(target) = signed.statement.subject()
-                && let Some(sender) = crate::reports::sender(&mut txn, target, true).await?
+                && !pending.contains_key(target)
+                && let Some(sender) =
+                    crate::reports::sender(&mut txn, target, true, Some((device, &self.roster)))
+                        .await?
             {
-                claims.push((sender, signed.clone()));
+                pending.insert(*target, (sender, signed));
             }
         }
-        if !claims.is_empty() {
+        let mut claims = Vec::new();
+        if !pending.is_empty() {
             drop(txn);
-            for (sender, signed) in &claims {
+            for (target, (sender, signed)) in pending {
                 let event = rtk_proto::AuthorityEvent::DeletionClaim {
                     space,
-                    sender: *sender,
+                    sender,
                     receipt: Box::new(signed.clone()),
                 };
-                self.shared
+                // A new observation time cannot make the same device delete
+                // the same copy again. Keep and forward only the first claim.
+                let key = rtk_proto::DedupKey(rtk_proto::tagged_digest(
+                    "ratatoskr.broker.deletion-claim",
+                    &(target, device),
+                )?);
+                let outcome = self
+                    .shared
                     .journals
-                    .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
+                    .commit_authority_keyed(lease, &event, key, |_| Box::pin(async { Ok(()) }))
                     .await?;
+                if !matches!(outcome, rtk_store::AppendOutcome::Deduplicated(_)) {
+                    claims.push((sender, signed.clone()));
+                }
             }
             txn = self.begin(lease).await?;
             state = self.sync(&mut txn).await?;
@@ -4892,7 +4906,14 @@ where
                 continue;
             }
             if let ReceiptSubject::Message(reference) = signed.statement.subject()
-                && let Some(sender) = crate::reports::sender(&mut txn, reference, true).await?
+                && let Some(sender) = crate::reports::sender(
+                    &mut txn,
+                    reference,
+                    true,
+                    (signed.statement.kind() == ReceiptKind::Burned)
+                        .then_some((device, &self.roster)),
+                )
+                .await?
             {
                 if matches!(
                     signed.statement.kind(),
@@ -5025,7 +5046,7 @@ where
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
-        let sender = crate::reports::sender(&mut txn, &denial.message, false)
+        let sender = crate::reports::sender(&mut txn, &denial.message, false, None)
             .await?
             .ok_or_else(BrokerError::not_found)?;
         crate::reports::keep(&mut txn, sender, &[denial.clone().into()]).await?;

@@ -81,6 +81,7 @@ pub(crate) async fn sender<T: SequencedTxn>(
     txn: &mut T,
     message: &MessageRef,
     after_burn: bool,
+    deletion: Option<(DeviceId, &crate::wire::Roster)>,
 ) -> BrokerResult<Option<DeviceId>> {
     let Some(item) = txn.ciphertext(message.seq).await? else {
         if !after_burn {
@@ -96,11 +97,20 @@ pub(crate) async fn sender<T: SequencedTxn>(
             .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
             .transpose()?;
         return Ok(history
-            .filter(|h| h.target == *message)
-            .and_then(|h| h.claim.map(|(sender, _)| sender)));
+            .filter(|h| {
+                h.target == *message
+                    && deletion.is_none_or(|(device, _)| h.delivered.contains(&device))
+            })
+            .and_then(|h| h.claim.map(|(sender, _)| sender))
+            .filter(|sender| deletion.is_none_or(|(device, _)| device != *sender)));
     };
     let record = LogRecord::decode(&item)?;
     if record.digest()? != message.header_digest {
+        return Ok(None);
+    }
+    if let Some((device, roster)) = deletion
+        && !crate::acknowledgment::audience(&record, message.seq, roster).contains(&device)
+    {
         return Ok(None);
     }
     Ok(record.sender())

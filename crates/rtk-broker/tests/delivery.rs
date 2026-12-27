@@ -4035,6 +4035,25 @@ async fn expiry_reports(env: Env) {
             open_or_refusal(&alice.call(&message_with(header, space, 1, body)).await).unwrap();
         messages.push(accepted.annotation.statement.message_ref());
     }
+    // The author is a member but isn't a recipient.
+    let scope = rtk_proto::Scope::Space(space);
+    let before = env.journal_head(Db::Authority, scope).await;
+    let own = Receipt::new(
+        ReceiptKind::Burned,
+        ReceiptSubject::Message(messages[0]),
+        Issuer::Device(author.device),
+        clock.now(),
+    )
+    .unwrap();
+    open_or_refusal::<Accepted>(
+        &alice
+            .call(&Receipts {
+                receipts: vec![Signed::sign(own, &author.key).unwrap()],
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(env.journal_head(Db::Authority, scope).await, before);
     alice.close().await;
     // All three reached the transport. Only the last two have endpoint evidence.
     let _ = items_through(&mut bob, messages[2].seq.0, WAIT).await;
@@ -4067,13 +4086,26 @@ async fn expiry_reports(env: Env) {
             max: 10,
         })
         .await;
+    let first = signed(1, ReceiptKind::Burned);
     open_or_refusal::<Accepted>(
         &bob.call(&Receipts {
-            receipts: vec![signed(1, ReceiptKind::Burned)],
+            receipts: vec![first.clone()],
         })
         .await,
     )
     .unwrap();
+    let after = env.journal_head(Db::Authority, scope).await;
+    clock.advance(DurationMs::from_secs(1));
+    let later = signed(1, ReceiptKind::Burned);
+    assert_ne!(first, later);
+    open_or_refusal::<Accepted>(
+        &bob.call(&Receipts {
+            receipts: vec![later.clone(), later],
+        })
+        .await,
+    )
+    .unwrap();
+    assert_eq!(env.journal_head(Db::Authority, scope).await, after);
     bob.close().await;
     broker.stop().await;
     let broker = env.start(options()).await;
@@ -4106,6 +4138,8 @@ async fn expiry_reports(env: Env) {
                 assert_eq!(id, reader.device);
                 claim.verify(&reader.key.verifying_key()).unwrap();
                 assert_eq!(*target, messages[1]);
+                assert!(!recipient);
+                assert_eq!(claim, first);
                 recipient = true;
             }
         }
@@ -4151,11 +4185,7 @@ async fn expiry_reports(env: Env) {
     let replay: KeptReports =
         open_or_refusal(&alice.call(&ReportsRead { space, taken: 0 }).await).unwrap();
     assert_eq!(replay.reports.len(), 4);
-    assert!(
-        replay
-            .reports
-            .contains(&Report::Receipt(signed(1, ReceiptKind::Burned)))
-    );
+    assert!(replay.reports.contains(&Report::Receipt(first)));
     alice.close().await;
     broker.stop().await;
 }
