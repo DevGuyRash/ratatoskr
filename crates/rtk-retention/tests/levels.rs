@@ -82,3 +82,12 @@ fn cited_attachment_must_last_through_dispute_close_even_under_a_longer_live_pol
         }
     }
 }
+
+#[test]
+fn a_lower_ceiling_caps_an_old_message_floor() {
+    let sent = RetentionClass::new(D::from_secs(80), Some(D::from_secs(120))).unwrap();
+    let current = RetentionClass::new(D::ZERO, Some(D::from_secs(60))).unwrap();
+    let effective = rtk_retention::policy::live_retention(current, sent).unwrap();
+    assert_eq!(effective.floor(), D::from_secs(60));
+    assert_eq!(effective.ceiling(), Some(D::from_secs(60)));
+}
