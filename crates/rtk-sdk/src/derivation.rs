@@ -914,7 +914,8 @@ pub(crate) fn seed_fork(
         )?;
         let burn = manifest.burn.clone();
         let binding = manifest.binding.ok_or(Outcome::Malformed)?;
-        let copy = carry(ctx, manifest, payloads, source, destination.to_string())?;
+        let event = rtk_types::RequestId::from_bytes(ctx.random()).to_string();
+        let copy = carry(ctx, manifest, payloads, source, event)?;
         let mut compose = Compose::new(destination, thread, Payload::External(copy));
         bind_burn(binding, &mut compose, &plan.sources)?;
         compose.inherit(burn);
@@ -936,8 +937,10 @@ pub(crate) fn seed_fork(
     last.ok_or_else(|| Outcome::Malformed.into())
 }
 
-fn unnamed_key(space: SpaceId, statement: &ProjectionManifest) -> Result<Vec<u8>> {
-    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.copy-provenance", statement)?;
+// Two drafts can have identical public statements, including the timestamp.
+// Their distinct event IDs survive attachment preparation and restart.
+fn unnamed_key(space: SpaceId, statement: &ProjectionManifest, event: &str) -> Result<Vec<u8>> {
+    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.copy-provenance", &(event, statement))?;
     Ok([space.as_bytes().as_slice(), &digest].concat())
 }
 
@@ -980,8 +983,11 @@ fn carry(
     let (source, manifest) = if open {
         let shown = manifest.without_source();
         let full = Signed::sign(manifest, signer.signing())?;
-        ctx.tx
-            .put(PROVENANCE, &unnamed_key(destination, &shown)?, &full)?;
+        ctx.tx.put(
+            PROVENANCE,
+            &unnamed_key(destination, &shown, &event_id)?,
+            &full,
+        )?;
         (rtk_delivery::UNNAMED_SOURCE.to_owned(), shown)
     } else {
         (format!("ratatoskr:space/{source}"), manifest)
@@ -999,7 +1005,11 @@ fn carry(
 }
 
 /// The statement of a copy this endpoint makes, with its source.
-fn full_statement(ctx: &Ctx<'_>, content: &DerivedContent) -> Result<Signed<ProjectionManifest>> {
+fn full_statement(
+    ctx: &Ctx<'_>,
+    content: &DerivedContent,
+    event: &str,
+) -> Result<Signed<ProjectionManifest>> {
     let statement = &content.manifest.statement;
     if !statement.is_without_source() {
         return Ok(content.manifest.clone());
@@ -1007,29 +1017,30 @@ fn full_statement(ctx: &Ctx<'_>, content: &DerivedContent) -> Result<Signed<Proj
     ctx.tx
         .get(
             PROVENANCE,
-            &unnamed_key(statement.selection.destination, statement)?,
+            &unnamed_key(statement.selection.destination, statement, event)?,
         )?
         .ok_or(SdkError::Outcome(Outcome::DependencyMissing))
 }
 
 /// Forget the source of a copy this device will not send.
 pub(crate) fn forget_draft(tx: &crate::store::Tx<'_>, body: &SealedBody) -> Result<()> {
-    let Some(content) = unnamed(body)? else {
+    let Some((content, event)) = unnamed(body)? else {
         return Ok(());
     };
     let statement = &content.manifest.statement;
     tx.delete(
         PROVENANCE,
-        &unnamed_key(statement.selection.destination, statement)?,
+        &unnamed_key(statement.selection.destination, statement, event)?,
     )
 }
 
 /// The content of a copy that does not say where it came from.
-fn unnamed(body: &SealedBody) -> Result<Option<DerivedContent>> {
+fn unnamed(body: &SealedBody) -> Result<Option<(DerivedContent, &str)>> {
     match &body.payload {
-        Payload::External(value) if value.source == rtk_delivery::UNNAMED_SOURCE => {
-            Ok(Some(DerivedContent::decode(&value.content)?))
-        }
+        Payload::External(value) if value.source == rtk_delivery::UNNAMED_SOURCE => Ok(Some((
+            DerivedContent::decode(&value.content)?,
+            &value.event_id,
+        ))),
         _ => Ok(None),
     }
 }
@@ -1046,15 +1057,15 @@ struct Provenance {
 /// at the latest: it carries the same limits, and burns with it at everyone who holds it
 /// ([`receive_provenance`]).
 pub(crate) fn tell_members(ctx: &mut Ctx<'_>, copy: MessageRef, body: &SealedBody) -> Result<()> {
-    let Some(content) = unnamed(body)? else {
+    let Some((content, event)) = unnamed(body)? else {
         return Ok(());
     };
-    let key = unnamed_key(copy.space, &content.manifest.statement)?;
+    let key = unnamed_key(copy.space, &content.manifest.statement, event)?;
     let Some(statement) = ctx.tx.get::<Signed<ProjectionManifest>>(PROVENANCE, &key)? else {
         return Ok(());
     };
-    ctx.tx.delete(PROVENANCE, &key)?;
     attribute(ctx, copy, copy, &statement)?;
+    ctx.tx.delete(PROVENANCE, &key)?;
     let held = crate::receive::held(ctx.tx, copy)?;
     let record = crate::space::load(ctx.tx, copy.space)?;
     let (burn, retention) = crate::ops::limits_of(ctx, &record, &held)?;
@@ -1102,8 +1113,8 @@ pub(crate) fn receive_provenance(
     if !held.has_content() || crate::facts::burn_notice(ctx.tx, copy.space, copy.seq)?.is_some() {
         return Err(Outcome::TargetBurned.into());
     }
-    let shown = unnamed(&crate::receive::held_body(ctx.tx, &held)?)?;
-    if shown.is_none_or(|shown| shown.manifest.statement != full.without_source()) {
+    let body = crate::receive::held_body(ctx.tx, &held)?;
+    if unnamed(&body)?.is_none_or(|(shown, _)| shown.manifest.statement != full.without_source()) {
         return Err(Outcome::TargetMismatch.into());
     }
     attribute(ctx, copy, note, &statement)?;
@@ -1603,8 +1614,8 @@ pub(crate) fn source_spaces(ctx: &Ctx<'_>, body: &SealedBody) -> Result<BTreeSet
         .iter()
         .map(|source| source.space)
         .collect();
-    if let Some(copy) = unnamed(body)? {
-        let full = full_statement(ctx, &copy)?;
+    if let Some((copy, event)) = unnamed(body)? {
+        let full = full_statement(ctx, &copy, event)?;
         spaces.extend(
             full.statement
                 .selection
@@ -1793,7 +1804,9 @@ impl Endpoint {
                     return Err(Outcome::Malformed.into());
                 };
                 let content: DerivedContent = crate::store::stored("fork draft", &value.content)?;
-                let plan = full_statement(ctx, &content)?.statement.selection;
+                let plan = full_statement(ctx, &content, &value.event_id)?
+                    .statement
+                    .selection;
                 if plan.destination != destination || entry.space != destination {
                     return Err(Outcome::TargetMismatch.into());
                 }
@@ -1827,7 +1840,7 @@ impl Endpoint {
                 return Err(Outcome::Malformed.into());
             };
             let content: DerivedContent = crate::store::stored("fork draft", &value.content)?;
-            let mut manifest = full_statement(ctx, &content)?.statement;
+            let mut manifest = full_statement(ctx, &content, &value.event_id)?.statement;
             if manifest.selection != plan {
                 return Err(Outcome::TargetMismatch.into());
             }
@@ -1835,6 +1848,12 @@ impl Endpoint {
             let source = plan.sources.first().ok_or(Outcome::Malformed)?.space;
             let event = value.event_id.clone();
             let opening = manifest.binding.ok_or(Outcome::Malformed)?.opening;
+            if content.manifest.statement.is_without_source() {
+                ctx.tx.delete(
+                    PROVENANCE,
+                    &unnamed_key(destination, &content.manifest.statement, &event)?,
+                )?;
+            }
             *value = carry(ctx, manifest, content.payloads, source, event)?;
             body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
             let Some(rtk_proto::StateChange::FollowBurn { files, .. }) =
@@ -2435,7 +2454,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
         return Ok(());
     }
     let content: DerivedContent = rtk_codec::from_slice(&value.content)?;
-    let full = full_statement(ctx, &content)?.statement;
+    let full = full_statement(ctx, &content, &value.event_id)?.statement;
     let plan = &full.selection;
     let source = plan.sources.first().ok_or(Outcome::Malformed)?.space;
     let new_fork = ctx
