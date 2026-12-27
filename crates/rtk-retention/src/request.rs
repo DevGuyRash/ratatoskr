@@ -310,11 +310,22 @@ impl RequestTimeline {
         self.record(StateChange::Cancel, decline, at);
     }
 
+    /// A signed objection holds evidence until an authorized resolution (§8.4).
+    pub fn open_dispute(&self) -> bool {
+        self.disputed.is_some() && self.resolved.is_none()
+    }
+
     /// Add the change `header` claims, sequenced at `at`. A dead-lettered request can be redriven
     /// and close again: its acceptance and dispute then run from the latest close.
     pub fn record(&mut self, change: StateChange, header: HeaderDigest, at: Timestamp) {
         let transition = Some((header, at));
         match change {
+            StateChange::Complete | StateChange::Cancel | StateChange::DeadLetter
+                if self.open_dispute() =>
+            {
+                // A later report cannot settle a dispute, even after a forced close.
+                self.operational.get_or_insert((header, at));
+            }
             StateChange::Complete | StateChange::Cancel | StateChange::DeadLetter => {
                 *self = Self {
                     operational: transition,
