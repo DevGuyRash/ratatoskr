@@ -29,6 +29,8 @@ struct Acme {
     reflect: bool,
     /// Override `get_order`'s reply for each credential independently.
     read_replies: BTreeMap<String, serde_json::Value>,
+    /// Of every four reads the first two disagree and the last two fail.
+    failing_reissue: Option<usize>,
     /// `create_order` returns this as the order `id`.
     echo: Option<String>,
     redirect: bool,
@@ -103,6 +105,12 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
             return Reply::Hangup;
         }
         let reply = if let Some(order) = seen.path.strip_prefix("/v1/orders/") {
+            if let Some(count) = s.failing_reissue.as_mut() {
+                *count += 1;
+                if (*count - 1) % 4 >= 2 {
+                    return Reply::Json(500, json!({"error": "unavailable"}));
+                }
+            }
             if let Some(body) = s.read_replies.get(&key) {
                 return Reply::Json(200, body.clone());
             }
@@ -5485,4 +5493,48 @@ async fn a_high_value_read_never_releases_a_single_unpriced_response() {
     world.acme.lock().unwrap().reflect = false;
     refusal(&world.custodian.use_secret(call()).await);
     assert_eq!(reads(), 6);
+}
+
+#[tokio::test]
+async fn a_mismatch_is_remembered_when_the_reissue_fails() {
+    let world = World::start(true).await;
+    let (primary, twin) = exchanged_pair(&world).await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    {
+        let mut acme = world.acme.lock().unwrap();
+        acme.reflect = true;
+        acme.failing_reissue = Some(0);
+    }
+    let call = || {
+        cell.call(
+            &world.creator,
+            &primary,
+            "bound:acme-http:get_order",
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            world.env.now(),
+        )
+    };
+    refusal(&world.custodian.use_secret(call()).await);
+    let reads = || {
+        world
+            .fake
+            .seen()
+            .iter()
+            .filter(|s| s.path == "/v1/orders/o1")
+            .count()
+    };
+    assert_eq!(reads(), 4);
+    assert_eq!(
+        done(&world.custodian.use_secret(call()).await),
+        rtk_custodian::protocol::SEALED
+    );
+    assert_eq!(reads(), 6);
+    for handle in [primary.handle, twin.handle] {
+        assert_eq!(
+            world.custodian.explain(handle).await.unwrap().spent_bits,
+            1.0
+        );
+    }
 }
