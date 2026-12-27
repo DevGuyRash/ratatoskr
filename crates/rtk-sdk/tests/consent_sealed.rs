@@ -680,6 +680,11 @@ async fn a_later_refusal_stands(seed: u64, anew: bool) {
     let lift = lifting(&two.desk, bob).await;
     submits(&two.desk, &two.d, lift.clone()).await;
     assert!(!refuses(&two.desk, bob).await);
+    assert_eq!(
+        manifest(&two.desk).await.version,
+        lift.statement.body.next_manifest().unwrap().version,
+        "a lift and its signed replacement are one version"
+    );
     let again = if anew {
         reset_now(&two.desk, &denies(bob)).await
     } else {

@@ -374,8 +374,12 @@ pub(crate) fn keep_denials(
 ) -> Result<ConsentManifest> {
     let mut denials = denials(ctx)?;
     if ctx.tx.exists(SUBMITTED_HERE, &statement.digest()?)? {
-        // Which blocks it lifts is the same on every device ([`crate::blocks::settle`]).
-        denials.retain(|rule| next.rules.contains(rule) || crate::blocks::is_block(rule));
+        // Do not add a block just to remove it again in a second
+        // version. Peers can receive the next statement before the lift.
+        let lifted = crate::blocks::lifted_by(ctx, statement.digest()?)?;
+        denials.retain(|rule| {
+            next.rules.contains(rule) || crate::blocks::is_block(rule) && !lifted.contains(rule)
+        });
         ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
     }
     for rule in denials {

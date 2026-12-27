@@ -251,6 +251,22 @@ pub(crate) fn lifts(
     Ok(())
 }
 
+/// At installation of a local statement, fold its own lifts into that
+/// version. A block made again while the statement waited has a new
+/// count and no longer names the statement.
+pub(crate) fn lifted_by(ctx: &Ctx<'_>, digest: [u8; 32]) -> Result<Vec<ConsentRule>> {
+    Ok(all(ctx)?
+        .into_values()
+        .filter_map(|blocks| {
+            if blocks.iter().all(|b| b.lifted.contains(&digest)) {
+                blocks.into_iter().next().map(|b| b.rule)
+            } else {
+                None
+            }
+        })
+        .collect())
+}
+
 /// Bring what this device refuses in line with the blocks it knows. Without `state`, this principal's
 /// identity as its journal has it, only what stands for certain counts.
 pub(crate) fn settle(ctx: &Ctx<'_>, state: Option<&IdentityState>) -> Result<()> {
