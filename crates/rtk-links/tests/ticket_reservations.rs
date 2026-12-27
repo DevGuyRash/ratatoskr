@@ -2,172 +2,24 @@
 //! asks to consume (PRD §13.4, §13.5, §13.8; docs/notes/join-links.md).
 mod common;
 
-use common::*;
-use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use common::{redeemers::*, *};
+use rtk_crypto::SeededRng;
 use rtk_env::Clock as _;
-use rtk_links::{
-    LinkLevel, LinkVerb, linkbox, machine::*, serving::*, ticket, tickets, urls, wire,
-};
-use rtk_proto::{KeyPackageRef, Signed};
-use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SqliteJournalStore};
+use rtk_links::{LinkVerb, machine::*, ticket, tickets};
+use rtk_store::SqliteJournalStore;
 use rtk_types::*;
 
-type Store<'a> = LinkStore<'a, rtk_store::SqlitePrimaryStore, SqliteJournalStore>;
 const HOUR: DurationMs = DurationMs::from_hours(1);
-
-/// A redeemer of the test's link.
-struct Guest(SigningKey, u8);
-impl Guest {
-    fn new(n: u8) -> Self {
-        let mut rng = SeededRng::from_u64(n.into());
-        Self(SigningKey::generate(&mut rng, KeyClass::Device), n)
-    }
-    /// Its redemption, for a join with the KeyPackage `package`.
-    fn redemption(&self, link: LinkId, package: Option<u8>) -> Signed<ticket::Redemption> {
-        self.nth(link, package, 0)
-    }
-    /// The one it makes as its `nth`, so many milliseconds later.
-    fn nth(&self, link: LinkId, package: Option<u8>, nth: u8) -> Signed<ticket::Redemption> {
-        let made_at = NOW.saturating_add(DurationMs::from_millis(nth.into()));
-        let (principal, device) = (
-            PrincipalId::from_bytes([self.1; 16]),
-            DeviceId::from_bytes([self.1; 16]),
-        );
-        let package = package.map(|n| KeyPackageRef([n; 32]));
-        ticket::Redemption::sign(link, principal, device, package, made_at, &self.0).unwrap()
-    }
-}
-/// The link of a test, whose box holds the first bytes of the stream of `seed`.
-struct Ticket(Declaration, ticket::TicketCredential);
-async fn ticket(store: &Store<'_>, n: u8, verb: LinkVerb) -> Ticket {
-    let mut spec = spec(n, LinkLevel::L1, verb);
-    spec.expiry = Some(NOW.saturating_add(DurationMs::from_days(3)));
-    let (link, _) = activate(spec);
-    let declaration = link.declaration().clone();
-    let sealed = ticket::seal_box(
-        &urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap()),
-        None,
-        linkbox::Provenance {
-            link: id(n),
-            creator: creator(),
-            device: device(),
-            created_at: NOW,
-            source_label: ConfidentialityLabel::Sealed,
-            level: LinkLevel::L1,
-            content_digest: [0; 32],
-        },
-        b"",
-        &signer(),
-        &mut SeededRng::from_u64(n.into()),
-    );
-    let row = NewLink::ticket(link, sealed.unwrap()).unwrap();
-    store.create(row, vec![1]).await.unwrap();
-    let credential = ticket::TicketCredential::generate(&mut SeededRng::from_u64(n.into()));
-    Ticket(declaration, credential)
-}
-impl Ticket {
-    async fn reserve(
-        &self,
-        store: &Store<'_>,
-        redemption: &Signed<ticket::Redemption>,
-    ) -> Result<tickets::Reservation, Outcome> {
-        let submission =
-            tickets::TicketSubmission::new(&self.1, redemption.clone(), b"claim".to_vec());
-        let facts = ready_facts(&facts());
-        let pool = pool();
-        let answer = store.reserve_ticket(submission, IpClass::Public, facts, &pool);
-        answer.await.map_err(|error| error.outcome())
-    }
-    /// The answer to `from`, which asks for the use `redemption` holds.
-    async fn consume(
-        &self,
-        store: &Store<'_>,
-        redemption: &Signed<ticket::Redemption>,
-        from: (DeviceId, &SigningKey),
-    ) -> Result<(), Outcome> {
-        self.consume_while(store, (redemption, 0), from, facts())
-            .await
-    }
-    /// The answer to the creator, whose request is about the reservation `turn` of `redemption`.
-    async fn use_turn(
-        &self,
-        store: &Store<'_>,
-        redemption: &Signed<ticket::Redemption>,
-        turn: u64,
-    ) -> Result<(), Outcome> {
-        let from = (device(), &signer());
-        self.consume_while(store, (redemption, turn), from, facts())
-            .await
-    }
-    async fn consume_while(
-        &self,
-        store: &Store<'_>,
-        (redemption, turn): (&Signed<ticket::Redemption>, u64),
-        from: (DeviceId, &SigningKey),
-        facts: ActionFacts,
-    ) -> Result<(), Outcome> {
-        let key = SigningKey::generate(&mut SeededRng::from_u64(4), KeyClass::Broker);
-        let broker = BrokerSigner {
-            id: store.lease.holder,
-            key: &key,
-            compute: pool(),
-        };
-        let consume = wire::ConsumeTicket {
-            device: from.0,
-            space: space(),
-            redemption: redemption.statement.clone(),
-            expiry: self.0.expiry,
-            declaration_digest: rtk_proto::tagged_digest("ratatoskr.link.grant/1", &self.0)
-                .unwrap(),
-            turn,
-        };
-        let consume = Signed::sign(consume, from.1).unwrap();
-        let certificate = rtk_proto::DeviceCertificate {
-            device: from.0,
-            device_key: from.1.verifying_key(),
-            ..certificate()
-        };
-        let consume = tickets::TicketConsume {
-            consume,
-            reply: None,
-        };
-        let facts = ready_facts(&facts);
-        let answer = store.consume_ticket(consume, certificate, facts, &broker);
-        answer.await.map_err(|error| error.outcome())
-    }
-}
 
 /// Run `$body` with a store whose clock it moves.
 macro_rules! with_store {
     (|$store:ident, $clock:ident| $body:block) => {
-        let primary = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
-        let journal = SqliteJournalStore::in_memory().unwrap();
-        with_store!(primary, journal, 1, |$store, $clock| $body)
+        with_store!(World::in_memory().await, |$store, $clock| $body)
     };
-    ($primary:expr, $journal:expr, $start:expr, |$store:ident, $clock:ident| $body:block) => {
-        let (primary, journal) = ($primary, $journal);
-        let holder = rtk_proto::BrokerId::from_bytes([1; 32]);
-        let lease = rtk_store::SequencerLease::new(Generation($start), holder);
-        let $clock = rtk_env::ManualClock::new(NOW);
-        let scope = rtk_proto::Scope::Space(space());
-        let advanced = primary.advance_generation(space(), lease.generation, holder);
-        advanced.await.unwrap();
-        let advanced = journal.advance_generation(scope, lease.generation, holder);
-        advanced.await.unwrap();
-        let $store = LinkStore {
-            primary: &primary,
-            authority: &journal,
-            space: space(),
-            lease,
-            restore: &rtk_store::RestoreDecision::Serve,
-            clock: &$clock,
-            apply: apply_authority::<<rtk_store::SqlitePrimaryStore as JournalApplier>::ApplyTxn>,
-        };
-        // A bound of the test's own, as the broker sets one around a request.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-        rtk_links::serving::lookup_until(deadline, async $body)
-            .await
-            .expect("nothing about a ticket waits inside the store");
+    ($world:expr, |$store:ident, $clock:ident| $body:block) => {
+        let world = $world;
+        let ($store, $clock) = (world.store(), &world.clock);
+        world.within(async $body).await;
     };
 }
 
@@ -342,16 +194,6 @@ async fn an_enrolling_device_that_comes_back_holds_the_link_again() {
     });
 }
 
-/// The creator lets the device of `redemption` go, for good if `bar`.
-fn refusal(redemption: &Signed<ticket::Redemption>, bar: bool) -> tickets::TicketRefuse {
-    tickets::TicketRefuse {
-        bar,
-        space: space(),
-        redemption: redemption.statement.clone(),
-        turn: 0,
-    }
-}
-
 /// A join's reservation that is over stays so, however it ended. A copy of its redemption that comes
 /// late gets nothing and takes nothing from the redemption its device made since.
 #[tokio::test]
@@ -422,7 +264,7 @@ async fn an_earlier_redemption_that_arrives_after_a_later_one_is_refused() {
     };
     let mut links = Vec::new();
     let (primary, journal) = open();
-    with_store!(primary, journal, 1, |store, _clock| {
+    with_store!(World::open(primary, journal, 1).await, |store, _clock| {
         for n in [81, 82, 83] {
             let verb = [LinkVerb::JoinGuest, LinkVerb::Enroll][usize::from(n == 82)];
             let link = ticket(&store, n, verb).await;
@@ -440,7 +282,7 @@ async fn an_earlier_redemption_that_arrives_after_a_later_one_is_refused() {
         }
     });
     let (primary, journal) = open();
-    with_store!(primary, journal, 2, |store, clock| {
+    with_store!(World::open(primary, journal, 2).await, |store, clock| {
         for (n, link, held) in &links {
             let [a, b, c] = [1, 2, 3].map(|k| made(*n, k));
             let a_stays_out = async || {
