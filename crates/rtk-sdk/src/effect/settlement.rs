@@ -14,7 +14,8 @@ pub(super) struct ExtensionLookup {
     pub destination: [u8; 32],
     pub retention: DurationMs,
     pub shown: Option<Resolution>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // In memory until PB1. The attempt log never owns the saved input.
+    #[serde(skip)]
     pub replay: Option<Replay>,
 }
 
