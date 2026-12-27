@@ -964,7 +964,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         )
         .unwrap();
         assert_eq!(
-            reserve(&credential, &other, &claim).await.unwrap(),
+            reserve(&credential, &other, &claim).await.unwrap().answer,
             tickets::TicketAnswer::Reserved
         );
         assert_eq!(
@@ -993,7 +993,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         );
         store.refuse_ticket(&refuse, device()).await.unwrap();
         assert_eq!(
-            reserve(&credential, &other, &claim).await.unwrap(),
+            reserve(&credential, &other, &claim).await.unwrap().answer,
             tickets::TicketAnswer::Reserved
         );
         refuse.bar = true;
@@ -1003,7 +1003,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         // A lost answer is fetched again with the same bytes.
         for _ in 0..2 {
             assert_eq!(
-                reserve(&credential, &proof, &claim).await.unwrap(),
+                reserve(&credential, &proof, &claim).await.unwrap().answer,
                 tickets::TicketAnswer::Reserved
             );
         }
@@ -1258,7 +1258,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         }
         // Only the redeemer's own bytes are answered now, and with what the creator left for it.
         assert_eq!(
-            reserve(&credential, &proof, &claim).await.unwrap(),
+            reserve(&credential, &proof, &claim).await.unwrap().answer,
             tickets::TicketAnswer::Consumed { reply }
         );
         assert!(reserve(&credential, &other, &claim).await.is_err());

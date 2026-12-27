@@ -41,7 +41,7 @@ where
             return Err(BrokerError::not_found());
         }
         let facts = facts(shared, declaration).await?;
-        let answer = store
+        let reservation = store
             .reserve_ticket(submission, ip, async { Ok(facts) }, &signer.compute)
             .await
             .map_err(refused)?;
@@ -54,7 +54,7 @@ where
                     request: redemption.exchange().map_err(refused)?,
                     requester: (redemption.principal, redemption.device),
                     approver: (declaration.creator, declaration.device),
-                    expires: declaration.expiry,
+                    expires: reservation.until,
                     reply,
                 },
                 rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
@@ -63,7 +63,7 @@ where
                 .await
                 .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
         }
-        Ok(rtk_codec::to_vec(&answer)?)
+        Ok(rtk_codec::to_vec(&reservation.answer)?)
     }
 
     /// The redemption of a device that holds a session: its own, and nobody else's. The redeemer

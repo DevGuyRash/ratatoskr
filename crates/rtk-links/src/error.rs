@@ -43,6 +43,10 @@ impl Error {
     pub(crate) fn hidden() -> Self {
         Self::new(Outcome::NotFound, "not found")
     }
+    /// For the creator of a ticket alone: the use it asks for was not taken and cannot be any more.
+    pub(crate) fn unused() -> Self {
+        Self::new(Outcome::NotAdmitted, "the ticket was not used")
+    }
     fn is_missing(&self) -> bool {
         self.reason == LINK_MISSING
     }
