@@ -555,7 +555,7 @@ async fn failed_recording_sink_is_held_without_stopping_playback() {
     use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
     let mut fixture = CallFixture::new();
     let (mut forwarder, address) = start_forwarder(&fixture, 800, "").await;
-    let directory = tempfile::tempdir().unwrap();
+    let directory = rtk_testkit::private_tempdir().unwrap();
     let sink = directory.path().join("recording");
     let mut listener = connect_media(&mut fixture, &mut forwarder, address, 1, 802).await;
     assert!(matches!(
@@ -798,7 +798,7 @@ proptest::proptest! {
 #[tokio::test(flavor = "current_thread")]
 #[cfg_attr(
     windows,
-    ignore = "not measured on Windows yet (docs/FOLLOWUPS.md, Calls)"
+    ignore = "run separately on a quiet Windows host (docs/FOLLOWUPS.md, Calls)"
 )]
 async fn hidden_packet_timing_does_not_follow_content_dependent_encode_cost() {
     use rtk_calls::media::Forwarder;
