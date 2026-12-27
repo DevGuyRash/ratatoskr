@@ -116,7 +116,10 @@ async fn a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down()
     let lost = done(&issuer, &admit).await;
     let approval = done(&issuer, &admit).await;
     assert_eq!(lost["approval"], approval["approval"]);
-    assert!(text(&approval["note"]).contains(BLOCKS_GONE), "{approval}");
+    assert!(
+        text(&approval["note"]).contains("their blocks are gone"),
+        "{approval}"
+    );
     take_on(&mut new, &approval["approval"], &endpoint).await;
     let devices = done(
         &new,

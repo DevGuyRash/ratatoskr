@@ -2057,7 +2057,9 @@ pub(crate) async fn enroll_link(
             } else {
                 (
                     None,
-                    format!("{ANNOUNCED} {}", crate::recovery::BLOCKS_GONE),
+                    format!(
+                        "{ANNOUNCED} Tell the person recovering this account that if they have neither another device nor a backup, their blocks are gone. People they blocked can reach them again. They can restore a backup or block those people again with `rtk consent block`."
+                    ),
                 )
             };
             completed(
