@@ -63,7 +63,7 @@ pub enum QuorumProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuorumRecord {
     /// Private conditions never leave this endpoint.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
     /// The condition.
     pub watch: QuorumWatch,
