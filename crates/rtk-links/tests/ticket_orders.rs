@@ -67,7 +67,8 @@ async fn hold(world: &World, redemption: &Signed<Redemption>, point: &'static st
 }
 
 /// A guest looks whether its reservation is over while the creator takes the last use of the link
-/// for it. It hears no no, wherever its look is at that moment.
+/// for it. Before the reservation's end it is not told that it is over, wherever its look is at that
+/// moment.
 async fn polling_while_the_last_use_is_taken(point: &'static str) {
     let _alone = POINTS_IN_USE.lock().await;
     let world = World::in_memory().await;

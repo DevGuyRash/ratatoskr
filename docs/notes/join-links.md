@@ -74,7 +74,7 @@ One reservation has a record at each of three places. The **broker** holds `tick
 | Restart, at any point | everything is stored | goes on from its stored step | goes on from its stored step |
 | The answer is lost, or the look-up took too long | the same request gets the same answer | asks again | asks for the use, and says its yes or its no, again |
 
-A look of the redeemer that overlaps the consume which takes its use hears nothing new. It never hears that its reservation is over.
+A look of the redeemer that overlaps the consume which takes its use hears nothing new. Before T it never hears that its reservation is over. The broker can judge a consume just before T and store it just after. A look between the two, at T or later, still finds the use reserved and hears that it is over: the redeemer stops, and the place is spent.
 
 One place can know more than another for a while. These four states are reached without anybody doing anything unusual, by a stop, a lost answer or a person who takes their time:
 
