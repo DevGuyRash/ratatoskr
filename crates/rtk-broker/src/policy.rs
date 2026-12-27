@@ -133,7 +133,7 @@ const OWNER: &str = "owner";
 
 /// The broker-enforced policy of one space.
 ///
-/// Later fields are left out while it says what a policy without it meant, so
+/// Later fields are omitted at their original defaults so
 /// a policy stored before them is read, and written again as it was (§19).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]

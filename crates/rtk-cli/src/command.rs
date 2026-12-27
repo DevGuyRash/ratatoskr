@@ -2192,9 +2192,14 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
         verified_within: None,
     };
     if args.preview {
-        let preview = PreflightRequest { action: PreflightAction::Space(request), cached_only: true };
-        return Ok(Invocation::new(OperationId::Preflight,
-            serde_json::to_vec(&preview).map_err(|_| SurfaceError::Malformed)?));
+        let preview = PreflightRequest {
+            action: PreflightAction::Space(request),
+            cached_only: true,
+        };
+        return Ok(Invocation::new(
+            OperationId::Preflight,
+            serde_json::to_vec(&preview).map_err(|_| SurfaceError::Malformed)?,
+        ));
     }
     Ok(Invocation::new(
         operation,

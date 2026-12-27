@@ -2194,10 +2194,15 @@ where
         let policy = create.policy;
         policy.validate(self.space)?;
         if let Some(default) = &policy.default_burn {
-            let retention = create.retention.ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
-            rtk_retention::policy::Envelope { retention, generation: policy.generation }
-                .validate_default(default, now)
-                .map_err(|e| BrokerError::from_outcome(&e))?;
+            let retention = create
+                .retention
+                .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
+            rtk_retention::policy::Envelope {
+                retention,
+                generation: policy.generation,
+            }
+            .validate_default(default, now)
+            .map_err(|e| BrokerError::from_outcome(&e))?;
         }
         let creator_rights = policy.rights_of(caller.principal);
         if policy.generation != Generation(1)

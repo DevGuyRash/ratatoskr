@@ -305,7 +305,10 @@ fn plan_named(
     }
     if let Some(trigger) = options.default_burn {
         planned.policy.default_burn.triggers = BurnClass::new([trigger]);
-        planned.policy.envelope()?.validate_default(&planned.policy.default_burn, ctx.now)?;
+        planned
+            .policy
+            .envelope()?
+            .validate_default(&planned.policy.default_burn, ctx.now)?;
     }
     planned.group.profile = options.group.profile;
     planned.group.history = options.group.history;
@@ -980,7 +983,8 @@ impl Endpoint {
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
                 policy.webhooks = record.policy.policy.webhooks_allowed;
-    policy.default_burn = (!record.policy.default_burn.triggers.is_none()).then(|| record.policy.default_burn.clone());
+                policy.default_burn = (!record.policy.default_burn.triggers.is_none())
+                    .then(|| record.policy.default_burn.clone());
                 let mut policy = crate::local_broker::project_rights(ctx, &record, &policy)?;
                 crate::join::apply_listing(ctx, &record, Some(&stored), &mut policy)?;
                 if snapshot.retention == Some(retention) && stored == policy {

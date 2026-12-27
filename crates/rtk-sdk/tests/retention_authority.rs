@@ -240,29 +240,58 @@ async fn creation_publishes_the_default_and_ceiling_in_generation_one() {
     let world = world::world().await;
     let endpoint = &world.alice.endpoint;
     let retention = RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(60)));
-    let create = |retention| endpoint.create_named_space(
-        world.pki.template(rtk_policy::SpaceTemplate::Team),
-        SpaceKind::Group,
-        CreationOptions {
-            name: "brief".into(),
-            policy: None,
-            confidentiality: Confidentiality::Sealed,
-            discoverability: Discoverability::Private,
-            retention,
-            default_burn: Some(BurnTrigger::AfterAck),
-            group: Default::default(),
-            witness_k: None,
-            kt_max_staleness: None,
-            verified_within: None,
-        },
-    );
+    let create = |retention| {
+        endpoint.create_named_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+            CreationOptions {
+                name: "brief".into(),
+                policy: None,
+                confidentiality: Confidentiality::Sealed,
+                discoverability: Discoverability::Private,
+                retention,
+                default_burn: Some(BurnTrigger::AfterAck),
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+    };
     let rejected = create(None).await.unwrap_err();
-    assert!(matches!(rejected.outcome(), Outcome::ProhibitedCombination { rule } if rule.as_str()=="PC-11"));
+    assert!(
+        matches!(rejected.outcome(), Outcome::ProhibitedCombination { rule } if rule.as_str()=="PC-11")
+    );
     let space = create(retention).await.unwrap();
-    endpoint.publish_space(&world.client,space).await.unwrap();
-    let current:Current = world.client.request(&Read{space},WAIT).await.unwrap();
-    assert_eq!(current.policy.generation,Generation(1));
-    assert_eq!(current.retention,retention);
-    assert_eq!(current.policy.default_burn.unwrap().triggers.triggers(), &[BurnTrigger::AfterAck]);
+    endpoint.publish_space(&world.client, space).await.unwrap();
+    let current: Current = world.client.request(&Read { space }, WAIT).await.unwrap();
+    assert_eq!(current.policy.generation, Generation(1));
+    assert_eq!(current.retention, retention);
+    assert_eq!(
+        current.policy.default_burn.unwrap().triggers.triggers(),
+        &[BurnTrigger::AfterAck]
+    );
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
+    let (_reader, client) = world::second_member(&world, space, 319).await;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let send = endpoint
+        .send_text(space, thread, "brief note".into())
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(send, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert!(
+        !endpoint
+            .backup_history(Some(space))
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.seq == seq)
+    );
+    client.close().await;
     world::shutdown(world).await;
 }
