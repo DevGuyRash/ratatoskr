@@ -76,7 +76,8 @@ async fn derivatives<P, J>(
     pki: &Pki,
     broker: &common::TestBroker<P, J>,
     ahead: Option<common::OffClock>,
-    polling: Option<(Poll, common::OffClock)>,
+    clock: common::OffClock,
+    polling: Option<Poll>,
 ) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -464,7 +465,7 @@ async fn derivatives<P, J>(
         .find(|d| d.annotation.statement.message_ref() == copy)
         .unwrap()
         .header;
-    if let Some((case, clock)) = polling {
+    if let Some(case) = polling {
         use rtk_broker::wire::{ProjectionStatus, ops};
         use std::sync::{
             Arc,
@@ -610,6 +611,7 @@ async fn derivatives<P, J>(
             Err(Outcome::PolicyDenied)
         }),
     );
+    clock.advance(DurationMs::from_secs(65));
     assert_eq!(c.burn_copies().await.unwrap(), 0);
     let (question, bytes) = seen.lock().unwrap().take().unwrap();
     assert_eq!(question.sources, plan.sources);
@@ -841,26 +843,28 @@ async fn derivatives<P, J>(
 async fn projections_on_sqlite() {
     // Only the sequencer runs ahead. The projector must use the source's
     // sequenced date even when its own clock has not reached that date yet.
-    let mut pki = common::system_pki();
+    let readers = common::OffClock::default();
+    let mut pki = Pki::new(std::sync::Arc::new(readers.clone()));
     let ahead = common::OffClock::default();
     let clock = std::mem::replace(&mut pki.clock, std::sync::Arc::new(ahead.clone()));
     let broker = pki.sqlite_broker();
     pki.clock = clock;
-    derivatives(&pki, &broker, Some(ahead), None).await;
+    derivatives(&pki, &broker, Some(ahead), readers, None).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projections_on_postgresql() {
-    let pki = common::system_pki();
+    let readers = common::OffClock::default();
+    let pki = Pki::new(std::sync::Arc::new(readers.clone()));
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    derivatives(&pki, &broker, None, None).await;
+    derivatives(&pki, &broker, None, readers, None).await;
 }
 
 async fn poll(case: Poll) {
     let clock = common::OffClock::default();
     let pki = Pki::new(std::sync::Arc::new(clock.clone()));
-    derivatives(&pki, &pki.sqlite_broker(), None, Some((case, clock))).await;
+    derivatives(&pki, &pki.sqlite_broker(), None, clock, Some(case)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

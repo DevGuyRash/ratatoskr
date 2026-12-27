@@ -1089,7 +1089,7 @@ pub(crate) fn tell_members(ctx: &mut Ctx<'_>, copy: MessageRef, body: &SealedBod
 /// Take what a member says, in `note`, about the source of its copy. A copy that burned has no
 /// source any more, and the note is refused with it.
 pub(crate) fn receive_provenance(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     note: MessageRef,
     sender: PrincipalId,
     bytes: &[u8],
@@ -1123,7 +1123,7 @@ pub(crate) fn receive_provenance(
 
 /// Record where the copy at `reference` came from.
 fn attribute(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     reference: MessageRef,
     arrival: MessageRef,
     manifest: &Signed<ProjectionManifest>,
@@ -1183,7 +1183,10 @@ fn attribute(
         let at = seq_key(reference.space, reference.seq);
         if !ctx.tx.exists(WATCH, &at)? && !ctx.tx.exists(VERIFIED, &at)? {
             ctx.tx.put(WATCH, &at, &(copy, binding))?;
-            schedule(ctx.tx, &at, None)?;
+            // A shared host sees both deliveries and the original references
+            // in a query. Spread the first check independently per reader.
+            let delay = DurationMs::from_millis(5_000 + u64::from_be_bytes(ctx.random()) % 55_000);
+            schedule(ctx.tx, &at, ctx.now.saturating_add(delay))?;
         }
     }
     ctx.tx
@@ -1534,7 +1537,7 @@ impl ExternalSystem for ExportSystem {
 }
 
 pub(crate) fn record(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     reference: MessageRef,
     sender: PrincipalId,
     body: &SealedBody,
@@ -2096,9 +2099,14 @@ fn unwatch(tx: &crate::store::Tx<'_>, key: &[u8]) -> Result<()> {
     tx.delete(WATCH, key)
 }
 
-fn schedule(tx: &crate::store::Tx<'_>, key: &[u8], at: Option<Timestamp>) -> Result<()> {
+fn next_check(at: Timestamp) -> Timestamp {
+    let third = rtk_types::defaults::BURN_SYNC_MAX_STALENESS.as_millis() / 3;
+    at.saturating_add(DurationMs::from_millis(third + 1))
+}
+
+fn schedule(tx: &crate::store::Tx<'_>, key: &[u8], due: Timestamp) -> Result<()> {
     unschedule(tx, key)?;
-    let stamp = at.map_or(0, |t| t.as_millis().saturating_add(1));
+    let stamp = due.as_millis();
     tx.put(LAST, key, &stamp)?;
     tx.put(ORDER, &order_key(key, stamp), &stamp)
 }
@@ -2107,11 +2115,9 @@ fn due_copies<T: Serialize + serde::de::DeserializeOwned>(
     tx: &crate::store::Tx<'_>,
     now: Timestamp,
 ) -> Result<Vec<T>> {
-    let interval =
-        DurationMs::from_millis(rtk_types::defaults::BURN_SYNC_MAX_STALENESS.as_millis() / 3);
     let mut copies = Vec::new();
     for (ordered, stamp) in tx.scan_after::<u64>(ORDER, &[], None, 32)? {
-        if stamp != 0 && now.saturating_since(Timestamp::from_millis(stamp - 1)) <= interval {
+        if stamp > now.as_millis() {
             break;
         }
         let key = ordered
@@ -2167,7 +2173,7 @@ impl BrokerClient {
                     return Ok(None);
                 }
                 let held = crate::receive::held(ctx.tx, target)?;
-                schedule(ctx.tx, &key, Some(ctx.now))?;
+                schedule(ctx.tx, &key, next_check(ctx.now))?;
                 Ok(Some(held.header))
             })
             .await?
@@ -2217,7 +2223,7 @@ impl BrokerClient {
                             return Ok(None);
                         }
                         ctx.tx.put(CHECKED, &key, &at)?;
-                        schedule(ctx.tx, &key, Some(at))?;
+                        schedule(ctx.tx, &key, next_check(at))?;
                     }
                     Err(error) => {
                         ctx.tx.put(UNCONFIRMED, &key, &())?;
@@ -2641,7 +2647,7 @@ fn a_backlog_cannot_extend_a_source_check() {
         let now = Timestamp::from_millis(1_000_000);
         for index in 1_u64..=3608 {
             tx.put(WATCH, &index.to_be_bytes(), &index)?;
-            schedule(tx, &index.to_be_bytes(), None)?;
+            schedule(tx, &index.to_be_bytes(), Timestamp::UNIX_EPOCH)?;
         }
         let last = 3608_u64.to_be_bytes();
         tx.put(CHECKED, &last, &Timestamp::from_millis(99_999))?;
@@ -2650,7 +2656,7 @@ fn a_backlog_cannot_extend_a_source_check() {
             let batch = due_copies::<u64>(tx, now)?;
             assert_eq!(batch.len(), 32);
             for id in batch {
-                schedule(tx, &id.to_be_bytes(), Some(now))?;
+                schedule(tx, &id.to_be_bytes(), next_check(now))?;
             }
         }
         assert!(!fresh_check(tx, &last, now)?);
@@ -2698,7 +2704,7 @@ fn only_overdue_copies_are_polled_oldest_first() {
             tx.put(WATCH, &key, &copy)?;
             let checked = Timestamp::from_millis(1_000_000 - age);
             tx.put(CHECKED, &key, &checked)?;
-            schedule(tx, &key, Some(checked))?;
+            schedule(tx, &key, next_check(checked))?;
         }
         assert_eq!(due_copies::<u64>(tx, now)?, [3, 2]);
         Ok(())
