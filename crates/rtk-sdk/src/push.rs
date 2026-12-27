@@ -57,7 +57,6 @@ impl BrokerClient {
             .wake
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .endpoint
             .pings
             .admit(self.endpoint.now());
         if decision == PingDecision::RateLimited {

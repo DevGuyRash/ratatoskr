@@ -74,16 +74,17 @@ pub struct InboxEntry {
     /// Bundle transport cannot wake, including after a hold or an explicit read (§5.1).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bundled: bool,
-    /// A successful charge follows the inbox item through handling retries (§10.1).
+    /// The first admission decision. A positive level is paid, an explicit
+    /// `Some(None)` is settled without a charge. Neither is a fresh wake on read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid_wake: Option<WakeLevel>,
+    /// A grant awaiting its first decision keeps this interval alive (§11.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_window: Option<rtk_types::Timestamp>,
 }
 
 impl InboxEntry {
     fn dispatched(&mut self, level: WakeLevel) {
-        if level != WakeLevel::None {
-            self.paid_wake.get_or_insert(level);
-        }
         self.state = InboxState::Dispatched(level);
     }
 }
@@ -168,16 +169,11 @@ impl Default for WakeLimits {
     }
 }
 
-/// The wake state that lasts across dispatches (§11.5): replay deduplication by message ID, one
-/// wake-cycle detector per space, the wake budgets and the mention flood limit. Inbox states
-/// carry deduplication across restarts; budgets and cycle observations start afresh with the
-/// process.
+/// Process settings and traffic limiters. Semantic wake accounting is durable.
 pub(crate) struct WakeRuntime {
-    /// The operator's ceiling for this endpoint's wakes (§11.2 local policy).
     pub ceiling: WakeLevel,
-    pub endpoint: rtk_wake::EndpointWakeState,
-    pub cycles: std::collections::BTreeMap<SpaceId, rtk_wake::WakeCycleDetector>,
-    pub budgets: rtk_wake::WakeBudgetLedger,
+    pub pings: rtk_wake::PingLimiter,
+    pub limits: WakeLimits,
     pub mentions: rtk_wake::MentionRateLimiter,
 }
 
@@ -185,15 +181,11 @@ impl WakeRuntime {
     pub(crate) fn new(limits: WakeLimits) -> Self {
         WakeRuntime {
             ceiling: DEFAULT_WAKE_CEILING,
-            endpoint: rtk_wake::EndpointWakeState::new(
-                rtk_wake::WakeBudget::new(limits.per_recipient, limits.window),
-                1 << 20,
-            ),
-            cycles: std::collections::BTreeMap::new(),
-            budgets: rtk_wake::WakeBudgetLedger::new(
-                rtk_wake::WakeBudget::new(limits.per_sender, limits.window),
-                rtk_wake::WakeBudget::new(limits.per_recipient, limits.window),
-            ),
+            limits,
+            pings: rtk_wake::PingLimiter::new(rtk_wake::WakeBudget::new(
+                limits.per_recipient,
+                limits.window,
+            )),
             mentions: rtk_wake::MentionRateLimiter::new(rtk_wake::WakeBudget::new(
                 limits.per_sender,
                 limits.window,
@@ -347,19 +339,31 @@ pub(crate) fn enqueue(
     if !history_only {
         crate::activation::mark_unread(ctx.tx, message)?;
     }
+    let mut entry = InboxEntry {
+        message,
+        sender,
+        thread: header.thread,
+        kind: header.kind.clone(),
+        state,
+        mentioned,
+        replied_to,
+        bundled,
+        paid_wake: None,
+        pending_window: None,
+    };
+    let annotation = &validated.annotation().statement;
+    if !bundled && entry.state == InboxState::Pending && annotation.wake_granted != WakeLevel::None
+    {
+        register_window(
+            ctx.tx,
+            &mut entry,
+            annotation.delivered_at,
+            annotation.wake_window,
+        )?;
+    }
     index_entry(
         ctx.tx,
-        &InboxEntry {
-            message,
-            sender,
-            thread: header.thread,
-            kind: header.kind.clone(),
-            state,
-            mentioned,
-            replied_to,
-            bundled,
-            paid_wake: None,
-        },
+        &entry,
         validated.annotation().statement.wake_granted >= WakeLevel::Urgent,
     )
 }
@@ -490,6 +494,7 @@ pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
     crate::activation::clear_unread(ctx.tx, space, seq)?;
     crate::handling::activation_settled_at(ctx.tx, space, seq)?;
     if let Some(mut entry) = ctx.tx.get::<InboxEntry>(kind::INBOX, &key)? {
+        finish_window(ctx.tx, &mut entry, false)?;
         // A progress badge stands for live work only. Keep its signed history,
         // not an empty placeholder in the coalesced inbox (§6.9).
         if entry.kind == Kind::Progress {
@@ -909,33 +914,135 @@ enum Gate {
     Settled(InboxState),
 }
 
+pub(crate) const CYCLES: &str = "wake-cycles";
+const LOCAL_CHARGES: &str = "wake-local-charges";
+
+pub(crate) fn budgets(tx: &Tx<'_>, limits: WakeLimits) -> Result<rtk_wake::WakeBudgetLedger> {
+    let history: rtk_wake::WakeHistory = tx
+        .get(kind::SINGLETON, LOCAL_CHARGES.as_bytes())?
+        .unwrap_or_default();
+    Ok(history
+        .restore(
+            rtk_wake::WakeBudget::new(limits.per_sender, limits.window),
+            rtk_wake::WakeBudget::new(limits.per_recipient, limits.window),
+            rtk_types::DurationMs::ZERO,
+        )
+        .0)
+}
+
 const ROLE_CHARGES: &str = "wake-role-charges";
 
-/// A single indexed lookup handles late dispatch and restart without putting
-/// the history of earlier windows in the operator's in-memory ledger.
-fn role_window(
-    ctx: &Ctx<'_>,
-    entry: &InboxEntry,
+#[derive(Serialize, Deserialize)]
+struct Charges {
+    window: rtk_wake::DispatchWindow,
+    pending: u64,
+}
+
+fn sender_key(entry: &InboxEntry) -> Vec<u8> {
+    [
+        entry.message.space.as_bytes().as_slice(),
+        entry.sender.as_bytes(),
+    ]
+    .concat()
+}
+
+fn window_key(entry: &InboxEntry, end: rtk_types::Timestamp) -> Vec<u8> {
+    let mut key = sender_key(entry);
+    key.extend_from_slice(&end.as_millis().to_be_bytes());
+    key
+}
+
+/// Delivery is sequenced. Only the latest interval can receive more grants.
+/// Older ones live exactly as long as there are undecided inbox items in them.
+pub(crate) fn register_window(
+    tx: &Tx<'_>,
+    entry: &mut InboxEntry,
     at: rtk_types::Timestamp,
     interval: Option<(rtk_types::Timestamp, rtk_types::DurationMs)>,
-) -> Result<Option<(Vec<u8>, rtk_wake::DispatchWindow)>> {
+) -> Result<()> {
     let Some((start, duration)) = interval else {
-        return Ok(None);
+        return Ok(());
     };
-    let mut prefix = entry.message.space.as_bytes().to_vec();
-    prefix.extend_from_slice(entry.sender.as_bytes());
-    let key = |time: rtk_types::Timestamp| {
-        let mut key = prefix.clone();
-        key.extend_from_slice(&time.as_millis().to_be_bytes());
-        key
+    let prior = tx.last::<Charges>(ROLE_CHARGES, &sender_key(entry))?;
+    let Some(window) = rtk_wake::DispatchWindow::select(
+        at,
+        start,
+        duration,
+        prior
+            .as_ref()
+            .map(|(_, c)| c.window)
+            .filter(|w| w.end() > start),
+    ) else {
+        return Ok(());
     };
-    let next = ctx
-        .tx
-        .scan_after(ROLE_CHARGES, &prefix, Some(&key(start)), 1)?
-        .pop()
-        .map(|(_, window)| window);
-    Ok(rtk_wake::DispatchWindow::select(at, start, duration, next)
-        .map(|window| (key(window.end()), window)))
+    let mut pending = 0;
+    if let Some((key, old)) = prior {
+        if old.window.end() == window.end() {
+            pending = old.pending;
+        } else if old.pending == 0 {
+            tx.delete(ROLE_CHARGES, &key)?;
+        }
+    }
+    entry.pending_window = Some(window.end());
+    tx.put(
+        ROLE_CHARGES,
+        &window_key(entry, window.end()),
+        &Charges {
+            window,
+            pending: pending.saturating_add(1),
+        },
+    )
+}
+
+fn finish_window(tx: &Tx<'_>, entry: &mut InboxEntry, paid: bool) -> Result<()> {
+    let Some(end) = entry.pending_window.take() else {
+        return Ok(());
+    };
+    let key = window_key(entry, end);
+    let Some(mut charges) = tx.get::<Charges>(ROLE_CHARGES, &key)? else {
+        return Err(crate::store::corrupt("missing wake interval"));
+    };
+    charges.pending = charges
+        .pending
+        .checked_sub(1)
+        .ok_or_else(|| crate::store::corrupt("wake interval"))?;
+    if charges.pending == 0
+        && !tx
+            .scan_after::<Charges>(ROLE_CHARGES, &sender_key(entry), Some(&key), 1)?
+            .is_empty()
+    {
+        return tx.delete(ROLE_CHARGES, &key);
+    }
+    if paid {
+        charges.window = charges.window.charged();
+    }
+    tx.put(ROLE_CHARGES, &key, &charges)
+}
+
+/// Share the savepoint boundary between automatic dispatch, explicit reads and
+/// claim rehearsals. Reload the entry on rollback, including a failure writing
+/// the admission itself. Storage failures in the boundary abort the transaction.
+fn attempt(
+    ctx: &mut Ctx<'_>,
+    entry: &mut InboxEntry,
+    explicit: bool,
+    part: u64,
+    tier: Option<rtk_types::WakeTier>,
+) -> Result<std::result::Result<Gate, Outcome>> {
+    ctx.tx.raw().execute_batch("SAVEPOINT dispatch_item")?;
+    match gate(ctx, entry, explicit, part, tier) {
+        Ok(result) => {
+            ctx.tx.raw().execute_batch("RELEASE dispatch_item")?;
+            Ok(Ok(result))
+        }
+        Err(error) => {
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO dispatch_item; RELEASE dispatch_item")?;
+            *entry = inbox_entry(ctx.tx, entry.message)?.ok_or(Outcome::NotFound)?;
+            Ok(Err(error.outcome()))
+        }
+    }
 }
 
 /// Steps 6 and 7 for one pending entry. `explicit` is a read of this one message; otherwise
@@ -944,7 +1051,7 @@ fn role_window(
 /// there is room for the content is known only later, so no limited view is spent on it (§8.4).
 fn gate(
     ctx: &mut Ctx<'_>,
-    entry: &InboxEntry,
+    entry: &mut InboxEntry,
     explicit: bool,
     part: u64,
     tier: Option<rtk_types::WakeTier>,
@@ -1125,82 +1232,72 @@ fn gate(
     } else {
         crate::activation::joined(ctx.tx, message, handling_retry)?
     };
-    let mut wake = ctx
-        .inner
-        .wake
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let runtime = &mut *wake;
-    let paid = entry.paid_wake.unwrap_or(WakeLevel::None);
-    let reuse = handling_retry && paid != WakeLevel::None;
-    let local_ceiling = local_ceiling.min(runtime.ceiling);
-    let mut local_ceiling = if reuse {
-        local_ceiling.min(paid)
-    } else {
-        local_ceiling
+    let (ceiling, limits) = {
+        let wake = ctx
+            .inner
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (wake.ceiling, wake.limits)
     };
-    let interval = joined
-        .as_ref()
-        .map_or(annotation.wake_window, |join| join.statement.wake_window);
-    let window = role_window(ctx, entry, annotation.delivered_at, interval)?;
-    if window.is_none()
+    let reuse = entry.paid_wake.is_some();
+    local_ceiling = local_ceiling.min(ceiling);
+    if let Some(paid) = entry.paid_wake {
+        local_ceiling = local_ceiling.min(paid);
+    }
+    let window = match entry.pending_window {
+        Some(end) => ctx
+            .tx
+            .get::<Charges>(ROLE_CHARGES, &window_key(entry, end))?
+            .map(|c| c.window),
+        None => None,
+    };
+    if !reuse
+        && window.is_none()
         && (annotation.wake_granted != WakeLevel::None || (joined.is_some() && rights.budgeted()))
     {
         local_ceiling = WakeLevel::None;
     }
-    rtk_wake::DispatchWindow::limit_dispatch(window.as_ref().map(|(_, w)| *w), &mut rights, reuse);
+    rtk_wake::DispatchWindow::limit_dispatch(window, &mut rights, reuse);
     let asked = if request.wake_targets().contains(&me) {
         request.wake_requested()
     } else {
         WakeLevel::None
     };
-    let level_under = |granted| {
-        rtk_wake::minimum_dispatch_level(
-            asked,
-            Some(granted),
-            consent_ceiling,
-            local_ceiling,
-            &rights,
-            me,
-            Some(message.seq),
-        )
-    };
     let granted = joined
         .as_ref()
         .map_or(annotation.wake_granted, |join| join.statement.level);
-    let cycles = runtime.cycles.entry(message.space).or_default();
-    let dispatch = rtk_wake::dispatch_wake(
-        &mut runtime.endpoint,
-        DispatchInput {
-            message_id: validated.digest(),
-            request: &request,
-            target: me,
-            sender: entry.sender,
-            cycles,
-            broker_grant: Some(granted),
-            consent_ceiling,
-            local_policy_ceiling: local_ceiling,
-            role_proof: &rights,
-            message_seq: Some(message.seq),
-            validation: MessageValidation {
-                signature_valid: true,
-                sender_admitted: true,
-                header_honest: true,
-            },
-            gate: DispatchGate::Ready,
-            flags: NotificationFlags {
-                mentioned: entry.mentioned,
-                replied_to: entry.replied_to,
-            },
-            now: ctx.now,
-            interrupt_deadline: interrupt.map_or(ctx.now, |payload| payload.deadline),
-            // Replays within a day are refused here; older ones find their inbox entry settled.
-            expires_at: ctx.now.saturating_add(rtk_types::DurationMs::from_days(1)),
+    let mut cycles: rtk_wake::WakeCycleDetector = ctx
+        .tx
+        .get(CYCLES, message.space.as_bytes())?
+        .unwrap_or_default();
+    let dispatch = rtk_wake::dispatch_validated(&DispatchInput {
+        message_id: validated.digest(),
+        request: &request,
+        target: me,
+        sender: entry.sender,
+        cycles: &cycles,
+        broker_grant: Some(granted),
+        consent_ceiling,
+        local_policy_ceiling: local_ceiling,
+        role_proof: &rights,
+        message_seq: Some(message.seq),
+        validation: MessageValidation {
+            signature_valid: true,
+            sender_admitted: true,
+            header_honest: true,
         },
-    )?;
+        gate: DispatchGate::Ready,
+        flags: NotificationFlags {
+            mentioned: entry.mentioned,
+            replied_to: entry.replied_to,
+        },
+        now: ctx.now,
+        interrupt_deadline: interrupt.map_or(ctx.now, |payload| payload.deadline),
+        expires_at: ctx.now.saturating_add(rtk_types::DurationMs::from_days(1)),
+    })?;
     let mut level = match dispatch {
         DispatchDecision::Discarded { outcome } => {
-            drop(wake);
             ctx.tx.put(kind::COPY, &key, &copy)?;
             return Ok(Gate::Settled(match outcome {
                 Outcome::BurnedBeforeDelivery => InboxState::BurnedBeforeDelivery,
@@ -1210,11 +1307,6 @@ fn gate(
         // A wake-loop participant is quarantined (§11.5): its wakes stop, and the message stays
         // readable without one.
         DispatchDecision::Held { .. } => WakeLevel::None,
-        DispatchDecision::Duplicate
-            if reuse && !cycles.is_quarantined(entry.sender) && !cycles.is_quarantined(me) =>
-        {
-            level_under(granted)
-        }
         DispatchDecision::Duplicate | DispatchDecision::InboxOnly { .. } => WakeLevel::None,
         DispatchDecision::Wake { level, .. } => level,
         DispatchDecision::Interrupt { .. } => WakeLevel::Interrupt,
@@ -1224,37 +1316,52 @@ fn gate(
         // Retrying the same logical message is not a new wake or a new cycle edge (§10.1).
         // Each sender and this recipient have a wake budget (§11.5): past it the message is
         // delivered without a wake (`wake-downgraded: rate-limit`).
-        if !runtime
-            .budgets
-            .try_consume(ctx.now, entry.sender, me, Some(message.space), None)
-        {
+        let mut ledger = budgets(ctx.tx, limits)?;
+        if !ledger.try_consume(ctx.now, entry.sender, me, Some(message.space), None) {
             level = WakeLevel::None;
-        } else if let Ok(rtk_wake::CycleDecision::Quarantine(_)) =
-            cycles.record_edge(ctx.now, entry.sender, me)
-        {
-            tracing::warn!(target: "rtk_sdk", "wake cycle detected; its participants are quarantined");
-            level = WakeLevel::None;
-            looped = true;
-        } else if let Some((key, window)) = window {
-            ctx.tx.put(ROLE_CHARGES, &key, &window.charged())?;
+        } else {
+            looped = matches!(
+                cycles.record_edge(ctx.now, entry.sender, me)?,
+                rtk_wake::CycleDecision::Quarantine(_)
+            );
+            ctx.tx.put(CYCLES, message.space.as_bytes(), &cycles)?;
+            if looped {
+                level = WakeLevel::None;
+            } else {
+                let history = rtk_wake::WakeHistory::capture(
+                    &ledger,
+                    &rtk_wake::WakeCoalescer::new(rtk_types::DurationMs::ZERO),
+                    &Default::default(),
+                    ctx.now,
+                );
+                ctx.tx
+                    .put(kind::SINGLETON, LOCAL_CHARGES.as_bytes(), &history)?;
+            }
         }
     }
-    drop(wake);
-    if asked != WakeLevel::None
-        && level < granted
-        && !matches!(entry.state, InboxState::Dispatched(_))
-    {
+    if !reuse && asked != WakeLevel::None && level < granted {
         let receipt = rtk_proto::Receipt::new(
             ReceiptKind::Validated,
             rtk_proto::ReceiptSubject::Message(message),
             rtk_proto::Issuer::Device(ctx.inner.device),
-            ctx.now,
+            annotation.delivered_at,
         )?
         .with_reduced_wake(level)?;
         queue_receipt(ctx, Signed::sign(receipt, ctx.inner.keys().signing())?)?;
     }
     if looped {
         crate::reputation::quarantined(ctx, message)?;
+    }
+    if !reuse && asked != WakeLevel::None {
+        finish_window(ctx.tx, entry, level != WakeLevel::None)?;
+        entry.paid_wake = Some(level);
+        store_entry(ctx.tx, entry)?;
+        // Everything admitted so far belongs to the inbox. A later failure rolls
+        // back only the attempt (including any limited view), never half a charge.
+        // A rehearsal or an outer transaction rollback still undoes both together.
+        ctx.tx
+            .raw()
+            .execute_batch("RELEASE dispatch_item; SAVEPOINT dispatch_item")?;
     }
     if level == WakeLevel::None && !explicit {
         ctx.tx.put(kind::COPY, &key, &copy)?;
@@ -1517,21 +1624,14 @@ pub(crate) fn next(
                 after = Some(skip);
                 continue;
             }
-            ctx.tx.raw().execute_batch("SAVEPOINT dispatch_item")?;
-            let result = match gate(ctx, &entry, false, 0, tier) {
-                Ok(gated) => {
-                    ctx.tx.raw().execute_batch("RELEASE dispatch_item")?;
-                    gated
-                }
-                Err(error) => {
-                    ctx.tx
-                        .raw()
-                        .execute_batch("ROLLBACK TO dispatch_item; RELEASE dispatch_item")?;
-                    tracing::warn!(message = %entry.message.seq.0, outcome = %error.outcome(), "stored dispatch copy failed");
+            let result = match attempt(ctx, &mut entry, false, 0, tier)? {
+                Ok(gated) => gated,
+                Err(outcome) => {
+                    tracing::warn!(message = %entry.message.seq.0, %outcome, "stored dispatch copy failed");
                     Gate::Settled(crate::handling::dispatch_failed(
                         ctx,
                         entry.message,
-                        error.outcome(),
+                        outcome,
                     )?)
                 }
             };
@@ -1591,7 +1691,11 @@ pub(crate) fn component(
     if let Some(outcome) = refused {
         return Ok(Err(outcome));
     }
-    match gate(ctx, &entry, true, part, None)? {
+    let gated = match attempt(ctx, &mut entry, true, part, None)? {
+        Ok(gated) => gated,
+        Err(outcome) => return Ok(Err(outcome)),
+    };
+    match gated {
         Gate::Dispatch(dispatched) => {
             entry.dispatched(dispatched.level);
             store_entry(ctx.tx, &entry)?;

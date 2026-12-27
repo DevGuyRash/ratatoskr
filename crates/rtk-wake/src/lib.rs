@@ -1103,6 +1103,20 @@ pub fn dispatch_wake(
     if state.seen.contains_key(&input.message_id) {
         return Ok(DispatchDecision::Duplicate);
     }
+    let decision = dispatch_validated(&input)?;
+    if matches!(decision, DispatchDecision::Held { .. }) {
+        return Ok(decision);
+    }
+    if state.seen.len() >= state.capacity {
+        return Err(WakeError::Overloaded);
+    }
+    state.seen.insert(input.message_id, input.expires_at);
+    Ok(decision)
+}
+
+/// Apply the wake rules to an already validated, ready message. Drivers with a
+/// durable inbox deduplicate there, atomically with the charge (§11.4).
+pub fn dispatch_validated(input: &DispatchInput<'_>) -> Result<DispatchDecision, WakeError> {
     if input.cycles.is_quarantined(input.sender) || input.cycles.is_quarantined(input.target) {
         return Ok(DispatchDecision::Held { flags: input.flags });
     }
@@ -1122,10 +1136,6 @@ pub fn dispatch_wake(
     if level == WakeLevel::Interrupt && input.interrupt_deadline <= input.now {
         return Err(WakeError::InvalidHeader);
     }
-    if state.seen.len() >= state.capacity {
-        return Err(WakeError::Overloaded);
-    }
-    state.seen.insert(input.message_id, input.expires_at);
     Ok(match level {
         WakeLevel::None => DispatchDecision::InboxOnly { flags: input.flags },
         WakeLevel::Normal | WakeLevel::Urgent => DispatchDecision::Wake {
@@ -1304,7 +1314,7 @@ pub fn validate_hop_count(
 }
 
 /// Cycle detection over authenticated wakes, scoped to one space. Drivers record each non-duplicate granted wake once. Self-wakes are ignored; a cycle must repeat every edge at least `min_traversals` times without an inactivity gap of `window` on that edge. State exhaustion fails closed with `overloaded`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeCycleDetector {
     edges: BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u64)>>,
     quarantined: BTreeSet<PrincipalId>,

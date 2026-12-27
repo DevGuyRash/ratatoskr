@@ -209,6 +209,17 @@ pub(crate) fn arrived(
             annotation,
         )
     {
+        if let Some(mut entry) = dispatch::inbox_entry(ctx.tx, annotation.message_ref())?
+            && entry.state == InboxState::Pending
+        {
+            dispatch::register_window(
+                ctx.tx,
+                &mut entry,
+                annotation.delivered_at,
+                join.statement.wake_window,
+            )?;
+            dispatch::store_entry(ctx.tx, &entry)?;
+        }
         ctx.tx
             .put(JOINED, &key, &(join, taken(ctx.tx, annotation.space)?))?;
     }
