@@ -1296,6 +1296,78 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     ) -> Result<()> {
         let mut tx = self.begin_kt().await?;
         let record = self.operator(&command, &mut tx).await?;
+        self.adopt_record(tx, record, crate::DeviceHistory::default())
+            .await
+    }
+
+    /// Adopt an enrollment together with its signed sequence of code changes.
+    /// The record starts with the first code. Each recovery spends the code
+    /// immediately after its own certificate, before any ordinary changes there.
+    pub async fn adopt_with_codes(
+        &self,
+        command: Signed<
+            OperatorCommand<(PrincipalRecord, Vec<rtk_identity::history::RecoveryChange>)>,
+        >,
+    ) -> Result<()> {
+        let mut tx = self.begin_kt().await?;
+        let (mut record, changes) = self.operator(&command, &mut tx).await?;
+        if !record.recoveries.is_empty() {
+            return Err(denied());
+        }
+        let mut history = crate::DeviceHistory {
+            first_code: record.recovery_key,
+            ..Default::default()
+        };
+        let mut changes = changes.into_iter().peekable();
+        for (index, certificate) in record.devices.iter().enumerate() {
+            let after = index + 1;
+            if matches!(
+                certificate.statement.admitted_by,
+                Admitter::RecoverySigner(_)
+            ) {
+                let change = changes
+                    .next_if(|c| {
+                        c.after_certificates == after
+                            && c.signer == certificate.statement.device_key
+                    })
+                    .ok_or_else(denied)?;
+                let signer = record
+                    .recovery_key
+                    .replace(change.rotation.statement.new_key)
+                    .ok_or_else(denied)?;
+                record.recoveries.push(Recovery {
+                    signer,
+                    certificate: certificate.clone(),
+                    rotation: change.rotation,
+                    device_signature: change.device_signature,
+                    announcement: None,
+                    controllers: None,
+                });
+            }
+            while let Some(change) = changes.next_if(|c| c.after_certificates == after) {
+                record.recovery_key = Some(change.rotation.statement.new_key);
+                history.changes.push(crate::PlacedChange {
+                    after_certificates: after,
+                    change: DeviceSetChange::RecoveryRotated {
+                        rotation: change.rotation,
+                        device_signature: change.device_signature,
+                        signer: change.signer,
+                    },
+                });
+            }
+        }
+        if changes.next().is_some() {
+            return Err(denied());
+        }
+        self.adopt_record(tx, record, history).await
+    }
+
+    async fn adopt_record(
+        &self,
+        mut tx: Transaction,
+        record: PrincipalRecord,
+        history: crate::DeviceHistory,
+    ) -> Result<()> {
         let principal = record.enrollment.credential.statement.principal_id;
         rtk_identity::verify_principal_credential(
             &record.enrollment.credential,
@@ -1312,10 +1384,17 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
-        rtk_identity::history::check_devices(
+        let recovered = rtk_identity::history::check_devices(
             record.devices.iter().map(|c| c.statement.admitted_by),
         )?;
-        let set = self.device_set(&record).await?.ok_or_else(denied)?;
+        if recovered != record.recoveries.len() {
+            return Err(denied());
+        }
+        rtk_identity::history::check_codes(history.changes.len(), 0)?;
+        let set = self
+            .rebuild_device_set(&record, &history)
+            .await?
+            .ok_or_else(denied)?;
         if set.principal() != principal {
             return Err(denied());
         }
@@ -1343,6 +1422,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         key("device-public-key", &device.statement.device_key)?,
                         &principal,
                     )
+                    .await?,
+            );
+        }
+        if !history.changes.is_empty() {
+            tx.changes.push(
+                self.db
+                    .change(key("device-history", &principal)?, &history)
                     .await?,
             );
         }
@@ -1482,6 +1568,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     ) -> Result<Option<rtk_identity::DeviceSet>> {
         let principal = record.enrollment.credential.statement.principal_id;
         let history = self.device_history(principal).await?;
+        self.rebuild_device_set(record, &history).await
+    }
+
+    async fn rebuild_device_set(
+        &self,
+        record: &PrincipalRecord,
+        history: &crate::DeviceHistory,
+    ) -> Result<Option<rtk_identity::DeviceSet>> {
         let first_code = history.first_code.or(record.first_recovery_key());
         let Some(mut set) = self.initial_set(record, first_code).await? else {
             // Earlier records predate approval publication. They retain the existing
@@ -1489,7 +1583,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Ok(None);
         };
         let mut recoveries = record.recoveries.iter();
-        let mut changes = history.changes.into_iter().peekable();
+        let mut changes = history.changes.iter().peekable();
         for (index, certificate) in record.devices.iter().enumerate() {
             if index > 0 {
                 let signer = match certificate.statement.admitted_by {
@@ -1518,7 +1612,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             while let Some(placed) =
                 changes.next_if(|placed| placed.after_certificates == index + 1)
             {
-                match placed.change {
+                match placed.change.clone() {
                     // A device may be removed before it is there.
                     DeviceSetChange::Removed { removal, signer } => {
                         if set.device(removal.statement.device).is_some() {

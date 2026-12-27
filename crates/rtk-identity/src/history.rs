@@ -185,8 +185,9 @@ impl DeviceLists {
     }
 }
 
-fn check_codes(codes: usize, recovered: usize) -> std::result::Result<(), HistoryLimit> {
-    if codes > LONGEST - RECOVERIES + recovered {
+/// Each recovery uses a reserved slot for its own code change.
+pub fn check_codes(codes: usize, recovered: usize) -> std::result::Result<(), HistoryLimit> {
+    if codes.saturating_sub(recovered) > LONGEST - RECOVERIES {
         return Err(HistoryLimit::Codes);
     }
     Ok(())

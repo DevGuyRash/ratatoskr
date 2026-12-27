@@ -314,53 +314,31 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
             .identity_facts(runtime.principal())
             .await
             .map_err(domain)?;
-        // Each device a code admitted, with the rotation that spent the code.
-        let recoveries = facts
-            .chain
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.certificate.statement.admitted_by,
-                    rtk_proto::Admitter::RecoverySigner(_)
-                )
-            })
-            .zip(&facts.recovery_changes)
-            .map(|(entry, change)| rtk_authority::Recovery {
-                signer: entry.signer,
-                certificate: entry.certificate.clone(),
-                rotation: change.rotation.clone(),
-                device_signature: change.device_signature,
-                announcement: None,
-                controllers: None,
-            })
-            .collect::<Vec<_>>();
+        let record = PrincipalRecord {
+            authority_certificate: identity.authority,
+            enrollment: rtk_authority::EnrollmentResult {
+                credential: identity.credential,
+                certificate: identity.certificate,
+                admitted_by_label: None,
+            },
+            recovery_key: facts.recovery_key,
+            recovery_binding: facts.recovery_binding,
+            recoveries: Vec::new(),
+            revoked: false,
+            revoked_devices: Default::default(),
+            reissued_from: None,
+            high_risk_withheld_until: None,
+            devices: facts
+                .chain
+                .into_iter()
+                .map(|entry| entry.certificate)
+                .collect(),
+        };
         authority
-            .adopt_principal(command(
+            .adopt_with_codes(command(
                 authority.configuration().org,
                 &operator()?,
-                PrincipalRecord {
-                    authority_certificate: identity.authority,
-                    enrollment: rtk_authority::EnrollmentResult {
-                        credential: identity.credential,
-                        certificate: identity.certificate,
-                        admitted_by_label: None,
-                    },
-                    recovery_key: recoveries
-                        .last()
-                        .map(|recovery| recovery.rotation.statement.new_key)
-                        .or(facts.recovery_key),
-                    recovery_binding: facts.recovery_binding,
-                    recoveries,
-                    revoked: false,
-                    revoked_devices: Default::default(),
-                    reissued_from: None,
-                    high_risk_withheld_until: None,
-                    devices: facts
-                        .chain
-                        .into_iter()
-                        .map(|entry| entry.certificate)
-                        .collect(),
-                },
+                (record, facts.recovery_changes),
                 runtime.endpoint().now(),
             )?)
             .await
