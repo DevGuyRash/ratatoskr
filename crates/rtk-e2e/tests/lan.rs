@@ -240,7 +240,13 @@ async fn exercise(scenario: Scenario) {
     let (_, repeated) = daemon.cli(&retry, None).await;
     assert_eq!(repeated["reply"]["result"]["idempotency_key"], key);
     let announcement = if restart {
-        std::fs::write(&config, text).unwrap();
+        // First-use assertions can conflict with the principal's newer
+        // publications. Reopen the hosted log without seeding it again.
+        let resumed: String = text
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("bootstrap_kt = "))
+            .collect();
+        std::fs::write(&config, resumed).unwrap();
         let mut command = std::process::Command::new(daemon.executable());
         command
             .args(["broker", "--announce-lan", "--config"])
@@ -297,10 +303,13 @@ async fn exercise(scenario: Scenario) {
         ("broker", &broker),
     ] {
         let log = process.stderr();
-        eprintln!(
-            "{role}: {}",
-            String::from_utf8_lossy(&log[..log.len().min(24000)])
-        );
+        if restart {
+            for line in String::from_utf8_lossy(&log).lines() {
+                if !line.contains("outbox pass") || line.contains("ready=1 ") {
+                    eprintln!("{role}: {line}");
+                }
+            }
+        }
     }
     if delivery.is_err() {
         let (_, status) = daemon.cli(&["daemon", "status"], None).await;
