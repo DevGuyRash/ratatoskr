@@ -620,6 +620,22 @@ fn queue_decision(
     if !ctx.tx.exists(SCHEDULED, &digest)? {
         return Ok(None);
     }
+    // Every device reads the principal's journal, but only a device
+    // in the target space can publish this control.
+    let space = match decision.statement.body.opened() {
+        ControllerStatementBody::DerivativeRelax { target, .. } => target.space,
+        ControllerStatementBody::DerivativeLoosen { space, .. } => *space,
+        _ => return Err(Outcome::Malformed.into()),
+    };
+    if crate::space::find(ctx.tx, space)?.is_none_or(|record| {
+        matches!(
+            record.state,
+            crate::SpaceState::Removed | crate::SpaceState::Leaving | crate::SpaceState::Closed
+        )
+    }) {
+        ctx.tx.delete(SCHEDULED, &digest)?;
+        return Ok(None);
+    }
     if !crate::governance::counts_at_once(ctx, &decision)?
         && !crate::identity_journal::unopposed(ctx, &decision, ctx.now)?
     {
