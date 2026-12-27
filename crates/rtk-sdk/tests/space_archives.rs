@@ -1233,6 +1233,56 @@ where
         let body = member.endpoint.body(message).await.unwrap();
         assert!(body.attachments.iter().all(|file| file.erased));
     }
+    // An ordinary draft that outlives the upload ceiling must surface
+    // the refusal to the sending device, even before the hourly sweep.
+    let generation = alice
+        .endpoint
+        .managed_policy(space)
+        .await
+        .unwrap()
+        .generation;
+    let (id, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            generation,
+            rtk_sdk::space_management::PolicyChange {
+                retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(30))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let file = alice
+        .endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(b"draft".to_vec()),
+            "draft.txt".into(),
+            "text/plain".into(),
+            5,
+            a.as_ref(),
+        )
+        .await
+        .unwrap();
+    let mut draft = Compose::new(
+        space,
+        alice.endpoint.space_info(space).await.unwrap().main_thread,
+        Payload::Text(TextPayload {
+            text: "late draft".into(),
+            supersedes: None,
+        }),
+    );
+    draft.attachments.push(file);
+    close_broker_client(a).await;
+    let id = alice.endpoint.send(draft).await.unwrap();
+    world.clock.advance(DurationMs::from_secs(31));
+    let a = world.deployment.client(&alice).await;
+    assert_eq!(
+        a.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
     close_broker_client(a).await;
     close_broker_client(b).await;
     close_broker_client(c).await;

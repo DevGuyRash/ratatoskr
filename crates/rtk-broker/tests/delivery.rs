@@ -44,6 +44,7 @@ on_both! {
     attachments_move_as_encrypted_chunks => attachments;
     kept_files_survive_expiry_and_sweep_until_the_last_use => kept_uses;
     kept_files_do_not_revive_between_equal_policy_timestamps => same_tick;
+    file_repair_restored_upload => restored_upload;
     file_repair_stored_introductions => stored_introductions;
     file_repair_unbound_deadline => unbound_deadline;
     file_repair_replaced_file => replaced_file;
@@ -4169,6 +4170,14 @@ async fn timed_blob_holds(env: Env) {
             .delivered_at
             .saturating_add(floor);
         clock.advance(DurationMs::from_millis(offset));
+        let read = |blob| BlobGet {
+            space,
+            blob,
+            index: 0,
+        };
+        if offset >= 5000 {
+            assert_eq!(refused(&a.call(&read(uploads[1])).await), Outcome::NotFound);
+        }
         if publish {
             let frame = floor_frame(&owner, space, floor);
             open_or_refusal::<AuthorityAck>(&a.call_frame(frame).await).unwrap();
@@ -4195,13 +4204,8 @@ async fn timed_blob_holds(env: Env) {
             }
         }
         clock.advance(DurationMs::from_millis(2));
-        let read = |blob| BlobGet {
-            space,
-            blob,
-            index: 0,
-        };
-        assert_eq!(refused(&a.call(&read(uploads[1])).await), Outcome::NotFound);
         if authorized && offset < 5000 {
+            open_or_refusal::<BlobChunk>(&a.call(&read(uploads[1])).await).unwrap();
             open_or_refusal::<BlobChunk>(&a.call(&read(uploads[0])).await).unwrap();
             assert_eq!(
                 refused(
@@ -4214,7 +4218,9 @@ async fn timed_blob_holds(env: Env) {
                 Outcome::BurnConflictsRetentionFloor
             );
             retained.push((read(uploads[0]), held_until));
+            retained.push((read(uploads[1]), held_until));
         } else {
+            assert_eq!(refused(&a.call(&read(uploads[1])).await), Outcome::NotFound);
             assert_eq!(refused(&a.call(&read(uploads[0])).await), Outcome::NotFound);
         }
         a.close().await;
@@ -5041,5 +5047,66 @@ async fn file_repair_live_sweep_does_not_block_upload() {
     drop(writer);
     sent.unwrap();
     a.close().await;
+    broker.stop().await;
+}
+
+async fn restored_upload(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let broker = env.start(start()).await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+    policy.generation = Generation(2);
+    let class =
+        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(10))).unwrap();
+    open_or_refusal::<AuthorityAck>(
+        &a.call_frame(envelope_frame(&owner, space, policy, class))
+            .await,
+    )
+    .unwrap();
+    let blob = upload_file(&mut a, space).await;
+    a.close().await;
+    broker.stop().await;
+    let backup = older_primary(&env).await;
+    clock.advance(DurationMs::from_secs(5));
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let spec = Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let header = altered_header(&owner, space, &spec, b"later", |h| {
+        h.retention_class = class
+    });
+    let mut send = message_with(header, space, 0, b"later");
+    send.ordinary_blobs.push(blob);
+    open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
+    clock.advance(DurationMs::from_secs(5));
+    // The accepted file counts from the send, not the upload.
+    open_or_refusal::<BlobChunk>(
+        &a.call(&BlobGet {
+            space,
+            blob,
+            index: 0,
+        })
+        .await,
+    )
+    .unwrap();
+    a.close().await;
+    broker.stop().await;
+    let path = env
+        .path("state")
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&blob));
+    assert!(path.join("0").exists());
+    let broker = env.start_with(&backup, env.seed, start(), None).await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    wait_for_sweep(&path).await;
     broker.stop().await;
 }
