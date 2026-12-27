@@ -3196,7 +3196,7 @@ where
                 .await?;
             let chunk = shared
                 .blobs
-                .get(&shared.journals.primary, &get, shared.now())
+                .get(&shared.journals.primary, &get, caller.device, shared.now())
                 .await?;
             Ok(vec![Frame::wrap(0, &chunk)?])
         }

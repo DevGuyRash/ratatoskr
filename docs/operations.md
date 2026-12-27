@@ -345,7 +345,7 @@ Afterwards:
 - Somebody enrolled after the backup goes on, and you can remove them as soon as their daemon was connected once.
 - Make a new backup and a new copy of the heads.
 
-**What members notice.** Their daemons connect again by themselves, and each message from before the backup arrives once. A member who sent or received something after it is told that the server lost part of its record (`broker-record-regressed`). Nothing goes out from that device until its person has taken the loss:
+**What members notice.** Restoring a backup loses later messages and the minimum and maximum times those messages set for their files. Their daemons connect again by themselves, and each message from before the backup arrives once. A member who sent or received something after it is told that the server lost part of its record (`broker-record-regressed`). Nothing goes out from that device until its person has taken the loss:
 
 ```sh
 rtk space recovery SPACE                                                     # what was lost, and what to do

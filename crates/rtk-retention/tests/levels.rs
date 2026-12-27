@@ -120,3 +120,18 @@ fn ordinary_files_follow_live_holds_but_never_reopen_after_the_ceiling() {
     changes.record(at(2200), D::from_millis(5000));
     assert_eq!(lifetime(&changes), (at(2200), at(2100)));
 }
+
+#[test]
+fn standalone_timers_survive_short_message_limits_and_stop_at_four_weeks() {
+    use rtk_retention::policy::AttachmentFloors;
+    let day = |days| Timestamp::UNIX_EPOCH.saturating_add(D::from_days(days));
+    let mut limits = AttachmentFloors::default();
+    limits.publish(
+        day(0),
+        RetentionClass::new(D::ZERO, Some(D::from_days(1))).unwrap(),
+    );
+    assert_eq!(limits.upload_lifetime(day(1), None).0, day(2));
+    assert_eq!(limits.upload_lifetime(day(1), Some(day(35))).0, day(29));
+    limits.record(day(4), D::from_days(10));
+    assert_eq!(limits.upload_lifetime(day(1), Some(day(3))).0, day(3));
+}

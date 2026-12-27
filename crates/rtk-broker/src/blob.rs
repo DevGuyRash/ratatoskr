@@ -221,7 +221,7 @@ async fn upload_lifetime(
         .map(decode)
         .transpose()?
         .unwrap_or_default();
-    Ok(changes.file_lifetime(uploaded, Default::default(), original))
+    Ok(changes.upload_lifetime(uploaded, original))
 }
 
 fn directory_id<const N: usize>(path: &Path) -> Option<[u8; N]> {
@@ -492,6 +492,7 @@ impl BlobStore {
         primary: &impl PrimaryStore,
         space: SpaceId,
         blob: &BlobName,
+        reader: Option<DeviceId>,
     ) -> BrokerResult<(Timestamp, Timestamp)> {
         let dir = self.path(space, blob);
         let original = deadline(&dir).await?;
@@ -504,8 +505,13 @@ impl BlobStore {
             .unwrap_or_default();
         if let Some(bytes) = primary.read_register(space, binding_key(blob)).await? {
             let binding: Binding = decode(&bytes)?;
-            let (end, floor) = binding.lifetime(&changes, original);
-            return Ok((end, floor));
+            return Ok(binding.lifetime(&changes, original));
+        }
+        if let Some(device) = reader
+            && original.is_none()
+            && self.owner(space, blob).await? != Some(device)
+        {
+            return Err(BrokerError::not_found());
         }
         upload_lifetime(&dir, &changes, original).await
     }
@@ -517,7 +523,7 @@ impl BlobStore {
         blob: &BlobName,
         now: Timestamp,
     ) -> BrokerResult<bool> {
-        Ok(self.lifetime(primary, space, blob).await?.0 <= now)
+        Ok(self.lifetime(primary, space, blob, None).await?.0 <= now)
     }
 
     /// Chunk `index` of a sealed blob that has not ended, with the blob's chunk count.
@@ -525,9 +531,15 @@ impl BlobStore {
         &self,
         primary: &impl PrimaryStore,
         get: &BlobGet,
+        device: DeviceId,
         now: Timestamp,
     ) -> BrokerResult<BlobChunk> {
-        if self.ended(primary, get.space, &get.blob, now).await? {
+        if self
+            .lifetime(primary, get.space, &get.blob, Some(device))
+            .await?
+            .0
+            <= now
+        {
             return Err(BrokerError::not_found());
         }
         let Some(chunks) = self.sealed(get.space, &get.blob).await? else {
@@ -576,9 +588,16 @@ impl BlobStore {
             if decode::<Binding>(&bytes)?.timed_until.is_some() {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
-            if expire.until.max(now) < self.lifetime(primary, expire.space, &expire.blob).await?.1 {
+            if expire.until.max(now)
+                < self
+                    .lifetime(primary, expire.space, &expire.blob, None)
+                    .await?
+                    .1
+            {
                 return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
             }
+        } else if self.ended(primary, expire.space, &expire.blob, now).await? {
+            return Err(BrokerError::refused(Outcome::TargetBurned));
         }
         write_atomic(&blob.join(UNTIL), &until).await
     }
@@ -664,7 +683,7 @@ impl BlobStore {
         if owner != device && !burn {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        let (end, floor) = self.lifetime(primary, space, blob).await?;
+        let (end, floor) = self.lifetime(primary, space, blob, None).await?;
         if floor > now {
             return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
         }

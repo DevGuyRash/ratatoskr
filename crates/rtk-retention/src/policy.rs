@@ -235,7 +235,18 @@ impl AttachmentFloors {
         class: RetentionClass,
         deadline: Option<Timestamp>,
     ) -> (Timestamp, Timestamp) {
-        self.limits(sent, class.floor(), class.ceiling(), deadline)
+        self.limits(sent, class.floor(), class.ceiling(), deadline, true)
+    }
+
+    /// An unbound upload with its own timer (including introductions)
+    /// follows that timer and live holds, independently of message ceilings.
+    pub fn upload_lifetime(
+        &self,
+        uploaded: Timestamp,
+        timer: Option<Timestamp>,
+    ) -> (Timestamp, Timestamp) {
+        let deadline = timer.map(|at| at.min(uploaded.saturating_add(DurationMs::from_days(28))));
+        self.limits(uploaded, DurationMs::ZERO, None, deadline, timer.is_none())
     }
 
     /// Return the effective end and the earliest permitted explicit deletion.
@@ -245,7 +256,7 @@ impl AttachmentFloors {
         original: Timestamp,
         minimum: DurationMs,
     ) -> (Timestamp, Timestamp) {
-        self.limits(sent, minimum, None, Some(original))
+        self.limits(sent, minimum, None, Some(original), true)
     }
 
     fn limits(
@@ -254,12 +265,14 @@ impl AttachmentFloors {
         signed_floor: DurationMs,
         signed_ceiling: Option<DurationMs>,
         deadline: Option<Timestamp>,
+        apply_ceiling: bool,
     ) -> (Timestamp, Timestamp) {
         let bounds = |minimum: DurationMs, limit: Option<DurationMs>| {
             // A legal hold can raise the old signed ceiling (§8.3).
             // A ceiling in the current space policy remains absolute.
             let signed = signed_ceiling.map(|c| c.max(minimum));
             let ceiling = limit
+                .filter(|_| apply_ceiling)
                 .into_iter()
                 .chain(signed)
                 .min()

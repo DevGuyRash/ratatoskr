@@ -2006,6 +2006,10 @@ async fn attachments(env: Env) {
         .await;
     open_or_refusal::<Accepted>(&reply).unwrap();
 
+    assert_eq!(refused(&bob.call(&get).await), Outcome::NotFound);
+    let mut send = message(&alice_id, space, 1, &Spec::text(), b"files");
+    send.ordinary_blobs.push(blob);
+    open_or_refusal::<SendAccepted>(&alice.call(&send).await).unwrap();
     // Bob downloads over HTTPS request/response.
     bob.close().await;
     let mut https = Https::new(broker.addr, &env.ca);
@@ -5059,7 +5063,10 @@ async fn restored_upload(env: Env) {
     let broker = env.start(start()).await;
     let owner = env.org.identity();
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
-    let space = create_space(&mut a).await;
+    let reader = env.org.identity();
+    let mut b = Client::connect(broker.addr, &env.ca, &reader).await;
+    let (space, _) = space_with(&mut a, &mut [&mut b]).await;
+    b.close().await;
     let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
     policy.generation = Generation(2);
     let class =
@@ -5070,6 +5077,7 @@ async fn restored_upload(env: Env) {
     )
     .unwrap();
     let blob = upload_file(&mut a, space).await;
+    let short = upload_file(&mut a, space).await;
     a.close().await;
     broker.stop().await;
     let backup = older_primary(&env).await;
@@ -5080,30 +5088,51 @@ async fn restored_upload(env: Env) {
         policy_generation: Generation(2),
         ..Spec::text()
     };
-    let header = altered_header(&owner, space, &spec, b"later", |h| {
-        h.retention_class = class
-    });
-    let mut send = message_with(header, space, 0, b"later");
-    send.ordinary_blobs.push(blob);
-    open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
-    clock.advance(DurationMs::from_secs(5));
-    // The accepted file counts from the send, not the upload.
-    open_or_refusal::<BlobChunk>(
-        &a.call(&BlobGet {
-            space,
-            blob,
-            index: 0,
-        })
-        .await,
-    )
-    .unwrap();
+    for (file, floor, cap) in [(short, 0, 2), (blob, 8, 10)] {
+        let header = altered_header(&owner, space, &spec, b"later", |h| {
+            h.retention_class = rtk_types::RetentionClass::new(
+                DurationMs::from_secs(floor),
+                Some(DurationMs::from_secs(cap)),
+            )
+            .unwrap();
+        });
+        let mut send = message_with(header, space, 1, b"later");
+        send.ordinary_blobs.push(file);
+        open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
+    }
+    clock.advance(DurationMs::from_secs(3));
+    let get = |blob| BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    let mut b = Client::connect(broker.addr, &env.ca, &reader).await;
+    assert_eq!(refused(&b.call(&get(short)).await), Outcome::NotFound);
+    open_or_refusal::<BlobChunk>(&b.call(&get(blob)).await).unwrap();
+    assert_eq!(
+        refused(&a.call(&BlobDelete { space, blob }).await),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    b.close().await;
     a.close().await;
     broker.stop().await;
+    let broker = env.start_with(&backup, env.seed, start(), None).await;
+    let mut b = Client::connect(broker.addr, &env.ca, &reader).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    for file in [short, blob] {
+        assert_eq!(refused(&b.call(&get(file)).await), Outcome::NotFound);
+        open_or_refusal::<BlobChunk>(&a.call(&get(file)).await).unwrap();
+    }
+    open_or_refusal::<Accepted>(&a.call(&BlobDelete { space, blob }).await).unwrap();
+    a.close().await;
+    b.close().await;
+    broker.stop().await;
+    clock.advance(DurationMs::from_secs(2));
     let path = env
         .path("state")
         .join("blobs")
         .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
-        .join(data_encoding::HEXLOWER.encode(&blob));
+        .join(data_encoding::HEXLOWER.encode(&short));
     assert!(path.join("0").exists());
     let broker = env.start_with(&backup, env.seed, start(), None).await;
     assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
