@@ -482,6 +482,12 @@ When a partner changes its root, its witnesses or its address, repeat steps 3 to
 
 A server that passes requests on between two others checks each sender itself, so it needs the root of the sender's organization too, pinned as in step 3. Without it, it answers `not-admitted`.
 
+**How long can a retired device keep using a partner's space?** With a working link, a known signing key and no backlog, expect a few seconds. Each server acts after applying the journal entry. A link checks for applied changes at least once per second when idle. A receiving server that needs another writer hands the request to it. That writer looks again after one second and processes up to 16 eligible requests per round. Each server checks for newly applied removals affecting its idle sessions after one second. The ordinary two-organization test requires application at the partner within five seconds of submission.
+
+If a writer stops just after appending, another running server can take over when the lease expires (10 seconds by default). A server checks up to 128 changed scopes per journal per round, with a one-second pause between rounds. The two-server PostgreSQL test allows 18 seconds after the writer stops for both partner notification and idle session closure. These test limits assume responsive stores and a short queue.
+
+There is no finite worst-case delay. A partition, unavailable lease coordinator, failed store or missing proof can last indefinitely. After a failed connection the next dial can take another 30 seconds to start. Backlogs, slow storage, replay and retries add time. Each partner can queue 256 verified requests with up to 8 MiB of encoded payloads in total. When either limit is reached that partner waits and its replay checkpoint stays behind the waiting request.
+
 Your server believes a partner's word that somebody lost their standing only if the partner's identity authority proves it. If the log says `a peer's revocation is not in force`, your server does not hold the key that signed that person's credential. It names the person, keeps the revocation, takes in whatever follows, and tries again when it starts and when the partner's keys change. Get the partner's present files and repeat steps 3 to 5. Until then, remove the person from your spaces with `rtk space remove` if you must be sure.
 
 **A space holds people of at most two organizations.** Whoever runs a space's server sees who is in it, who writes and when, as in a space of your own organization. `rtk` does not say yet that this is another organization's server.
