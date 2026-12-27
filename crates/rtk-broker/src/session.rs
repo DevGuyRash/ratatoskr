@@ -3237,8 +3237,8 @@ where
                 .blobs
                 .delete(
                     &shared.journals.primary,
-                    delete.space,
-                    &delete.blob,
+                    &shared.leases,
+                    &delete,
                     caller.device,
                     crate::policy::holds(&rights, crate::policy::rights::BURN),
                     shared.now(),

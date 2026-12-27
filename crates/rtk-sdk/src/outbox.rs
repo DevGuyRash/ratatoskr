@@ -804,6 +804,9 @@ pub(crate) fn send_envelope(
 /// As [`queue`], for wake targets that were checked when they were named. The sequencer's answer
 /// names one that has left since.
 pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
+    if compose.attachments.len() > rtk_proto::MAX_ATTACHMENTS {
+        return Err(Outcome::Malformed.into());
+    }
     crate::ops::prepare_quote(ctx, &mut compose)?;
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);

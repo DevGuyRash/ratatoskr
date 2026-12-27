@@ -62,7 +62,7 @@ pub(super) async fn draft(
     compose.automatic = automatic;
     compose.quote = excerpt.map(quote).transpose()?;
     compose.retention = retention;
-    if attachments.len() > MAX_ATTACHMENTS {
+    if attachments.len() > rtk_proto::MAX_ATTACHMENTS {
         return Err(Error::malformed("attachments"));
     }
     compose.mentions = mentions(direct, role_mentions);
@@ -669,8 +669,6 @@ pub(super) async fn dispatch(
     }
 }
 
-/// The most attachments one message carries.
-const MAX_ATTACHMENTS: usize = 64;
 /// The largest attachment a local API send encrypts.
 pub(super) const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 

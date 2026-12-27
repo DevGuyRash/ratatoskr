@@ -418,11 +418,14 @@ impl BlobStore {
                 let previous = tx.get(StateTable::Registers, key).await?;
                 let mut binding = match previous {
                     Some(bytes) => {
-                        let existing: Binding = decode(&bytes)?;
+                        let mut existing: Binding = decode(&bytes)?;
                         if timed || existing.timed_until.is_some() {
                             return Err(BrokerError::refused(Outcome::CasConflict));
                         }
-                        if existing.lifetime(&changes, original).0 <= sent {
+                        existing.uses.retain(|&(at, class)| {
+                            changes.file_lifetime(at, class, original).0 > sent
+                        });
+                        if existing.uses.is_empty() {
                             return Err(BrokerError::refused(Outcome::TargetBurned));
                         }
                         existing
@@ -638,12 +641,14 @@ impl BlobStore {
     pub(crate) async fn delete(
         &self,
         primary: &impl PrimaryStore,
-        space: SpaceId,
-        blob: &BlobName,
+        leases: &crate::lease::Leases,
+        request: &BlobDelete,
         device: DeviceId,
         burn: bool,
         now: Timestamp,
     ) -> BrokerResult<()> {
+        let space = request.space;
+        let blob = &request.blob;
         let owner = self
             .owner(space, blob)
             .await?
@@ -651,11 +656,28 @@ impl BlobStore {
         if owner != device && !burn {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        if self.lifetime(primary, space, blob).await?.1 > now {
+        let (end, floor) = self.lifetime(primary, space, blob).await?;
+        if floor > now {
             return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
         }
+        // Remove bytes first. A failed cleanup must never expose a file
+        // without the policy that protected it. Expired bindings remain
+        // tombstones so a later upload cannot resurrect a deleted file.
         match tokio::fs::remove_dir_all(self.path(space, blob)).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let key = binding_key(blob);
+                if end.is_some_and(|at| at > now)
+                    && primary.read_register(space, key).await?.is_some()
+                {
+                    let lease = leases
+                        .held(rtk_proto::Scope::Space(space))
+                        .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+                    let mut tx = primary.sequenced(space, lease).await?;
+                    tx.delete(StateTable::Registers, key).await?;
+                    tx.commit().await?;
+                }
+                Ok(())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Err(BrokerError::not_found())
             }

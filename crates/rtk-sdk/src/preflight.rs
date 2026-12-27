@@ -273,6 +273,9 @@ fn send_in(
     mut compose: crate::Compose,
     attachment_deadlines: Vec<rtk_types::Timestamp>,
 ) -> Result<(SendPreview, Delivery)> {
+    if compose.attachments.len().max(attachment_deadlines.len()) > rtk_proto::MAX_ATTACHMENTS {
+        return Err(Outcome::Malformed.into());
+    }
     let space = compose.space;
     let to = compose.thread;
     let record = crate::space::load(ctx.tx, space)?;

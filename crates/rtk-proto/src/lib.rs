@@ -184,8 +184,8 @@ pub use effect::{
 pub use error::ProtoError;
 pub use frame::{
     AttemptAck, AttemptAppend, CursorEnd, CursorRead, Deliver, Denial, Frame, FrameBody,
-    FrameTransport, JoinedDelivery, MAX_FRAME_LEN, MemoryTransport, Overloaded, Receipts, Refused,
-    SendAccepted, SendMessage, TransportError, caps, ops,
+    FrameTransport, JoinedDelivery, MAX_ATTACHMENTS, MAX_FRAME_LEN, MemoryTransport, Overloaded,
+    Receipts, Refused, SendAccepted, SendMessage, TransportError, caps, ops,
 };
 pub use header::{
     AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink,

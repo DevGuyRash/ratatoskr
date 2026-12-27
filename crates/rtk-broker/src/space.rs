@@ -2564,6 +2564,14 @@ where
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
+        if message
+            .ordinary_blobs
+            .len()
+            .saturating_add(message.timed_blobs.len())
+            > rtk_proto::MAX_ATTACHMENTS
+        {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
         let header = message.header.statement.clone();
         let digest = message.header.digest()?;
         let (epoch, body) = self.read_content(&caller, &message).await?;

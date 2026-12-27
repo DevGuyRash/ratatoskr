@@ -155,6 +155,9 @@ pub mod ops {
     pub const OVERLOADED: &str = "overloaded";
 }
 
+/// Maximum total attachments on one message, checked before upload (§7.9).
+pub const MAX_ATTACHMENTS: usize = 64;
+
 /// Submit a message (§5): the sender-signed header and the MLS message. The device's monotonic
 /// state generation rides along, signed with the frame batch (§4.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
