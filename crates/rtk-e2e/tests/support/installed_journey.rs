@@ -1,5 +1,5 @@
-//! One organization, two installed services and a friend, through the shipped programs alone
-//! (PRD §17.3, §17.5, §17.6, §7.11, §25 E3 and F2).
+//! One or two organizations, two installed services and a friend, through the shipped programs alone
+//! (PRD §18.7, §17.3, §17.5, §17.6, §7.11, §25 E3 and F2).
 //!
 //! The organization's operator runs the server. The endpoint and the Slack bridge are installed
 //! under identities of their own and join it with invitations. Each principal has a second device,
@@ -194,26 +194,34 @@ impl Someone {
 struct Server {
     directory: PathBuf,
     fingerprint: String,
-    process: std::process::Child,
+    process: Option<std::process::Child>,
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = nix::sys::signal::kill(
-            Pid::from_raw(self.process.id() as i32),
-            nix::sys::signal::Signal::SIGTERM,
-        );
-        let _ = self.process.wait();
+        self.stop();
     }
 }
 impl Server {
-    fn start() -> Self {
-        let directory = Path::new("/home/server/server").to_owned();
+    fn stop(&mut self) {
+        let Some(mut process) = self.process.take() else {
+            return;
+        };
+        let _ = nix::sys::signal::kill(
+            Pid::from_raw(process.id() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        );
+        let _ = process.wait();
+    }
+}
+impl Server {
+    fn start(path: &str, domain: &str, address: &str) -> Self {
+        let directory = Path::new(path).to_owned();
         let said = must(
             as_user(SERVER, program("rtkd"))
                 .args(["server", "init", "--dir"])
                 .arg(&directory)
-                .args(["--domain", "example.org", "--address", ADDRESS])
-                .args(["--listen", ADDRESS, "--member-address", "127.0.0.1"])
+                .args(["--domain", domain, "--address", address])
+                .args(["--listen", address, "--member-address", "127.0.0.1"])
                 .args(["--operator", "Example Org", "--jurisdiction", "NL"])
                 .args(["--infrastructure", "our own rack"]),
         );
@@ -223,24 +231,75 @@ impl Server {
             .unwrap_or_else(|| panic!("{said}"))
             .trim()
             .to_owned();
+        let mut server = Self {
+            directory,
+            fingerprint,
+            process: None,
+        };
+        server.run();
+        server
+    }
+    fn run(&mut self) {
         let process = as_user(SERVER, program("rtkd"))
             .args(["server", "run", "--dir"])
-            .arg(&directory)
+            .arg(&self.directory)
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
-        let server = Self {
-            directory,
-            fingerprint,
-            process,
-        };
+        self.process = Some(process);
         eventually("the server", || {
-            let status = server.operator(&["daemon", "status"]);
+            let status = self.operator(&["daemon", "status"]);
             (status["reply"]["status"] == "completed")
                 .then_some(())
                 .ok_or_else(|| status.to_string())
         });
-        server
+    }
+    fn list(&self) -> PathBuf {
+        self.directory.join("partners.rce")
+    }
+    fn open_peering(&self, address: &str) {
+        must(
+            as_user(SERVER, program("rtkd"))
+                .args(["server", "peer", "open", "--dir"])
+                .arg(&self.directory)
+                .args(["--listen", address, "--address", address]),
+        );
+    }
+    fn pin(&self, partner: &Self) {
+        must(
+            as_user(SERVER, program("rtkd"))
+                .args(["server", "peer", "add", "--dir"])
+                .arg(&self.directory)
+                .arg("--connection")
+                .arg(partner.directory.join("connection.toml"))
+                .arg("--peering")
+                .arg(partner.directory.join("peering.toml"))
+                .arg("--fingerprint")
+                .arg(&partner.fingerprint),
+        );
+    }
+    fn sign(&self, partner: &Self) {
+        use std::io::{BufRead, BufReader};
+        let mut child = as_user(SERVER, program("rtkd"))
+            .args(["org-root", "partners", "--state-dir"])
+            .arg(self.directory.join("operator"))
+            .arg("--out")
+            .arg(self.list())
+            .arg(partner.directory.join("connection.toml"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut typed = child.stdin.take().unwrap();
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if let Some(code) = value["code"].as_str() {
+                assert!(value["rendered"].as_str().unwrap().contains("home broker"));
+                writeln!(typed, "CONFIRM {code}").unwrap();
+            }
+        }
+        assert!(child.wait().unwrap().success());
+        result(self.operator(&["install", "--partner-orgs", self.list().to_str().unwrap()]));
     }
     fn operator(&self, words: &[&str]) -> Value {
         let state = self.directory.join("operator");
@@ -318,7 +377,7 @@ fn approve_destination(service: Service, platform: &str) {
     systemctl(&["restart", &service.unit()]);
 }
 
-pub async fn journey(report: &mut Report) {
+pub async fn journey(report: &mut Report, across: bool) {
     for (name, id) in [
         ("operator", OPERATOR),
         ("phone", PHONE),
@@ -341,7 +400,22 @@ pub async fn journey(report: &mut Report) {
     let slack = Service::parse("bridge-slack").unwrap();
 
     // ---- An organization, and two services that join it ----
-    let server = Server::start();
+    let mut server = Server::start("/home/server/server", "example.org", ADDRESS);
+    let partner = across.then(|| {
+        let mut peer = Server::start("/home/server/partner", "example.net", "127.0.0.1:8444");
+        server.open_peering("127.0.0.1:9445");
+        peer.open_peering("127.0.0.1:9446");
+        server.pin(&peer);
+        peer.pin(&server);
+        server.stop();
+        peer.stop();
+        server.sign(&peer);
+        peer.sign(&server);
+        server.run();
+        peer.run();
+        peer.connect(OPERATOR, "/home/operator/partner");
+        peer
+    });
     server.connect(OPERATOR, "/home/operator/connected");
     let network = env.path("slack.network");
     fs::write(
@@ -382,10 +456,23 @@ pub async fn journey(report: &mut Report) {
     options.extend(release.trust());
     options.extend(configured(&[]));
     for service in ["endpoint", "bridge-slack"] {
+        let foreign = across && service == "bridge-slack";
+        let source = if foreign {
+            "/home/operator/partner"
+        } else {
+            "/home/operator/connected"
+        };
+        if let Some(peer) = &partner {
+            let list = if foreign { peer.list() } else { server.list() };
+            options.extend([
+                "--partner-orgs".to_owned(),
+                format!("{service}={}", list.display()),
+            ]);
+        }
         for (option, file) in [
-            ("--broker", "/home/operator/connected/remote-broker.rce"),
-            ("--kt-trust", "/home/operator/connected/kt-trust.rce"),
-            ("--network", network.to_str().unwrap()),
+            ("--broker", format!("{source}/remote-broker.rce")),
+            ("--kt-trust", format!("{source}/kt-trust.rce")),
+            ("--network", network.to_str().unwrap().to_owned()),
         ] {
             options.extend([option.to_owned(), format!("{service}={file}")]);
         }
@@ -393,6 +480,11 @@ pub async fn journey(report: &mut Report) {
     installed(&options);
     let operated: &[&str] = &["--operated-by", "Acme Bridges"];
     for (service, kind) in [(Service::Endpoint, [].as_slice()), (slack, operated)] {
+        let server = if service == slack {
+            partner.as_ref().unwrap_or(&server)
+        } else {
+            &server
+        };
         let name = service.name();
         let ask = |words: &[&str]| rtk(OPERATOR, &[&["--service", &name], words].concat(), b"");
         if service == slack {
@@ -414,10 +506,26 @@ pub async fn journey(report: &mut Report) {
         hold_controllers(service);
         earns_sc2(&name);
     }
-    report.step("an endpoint and a bridge, installed as services, join one organization with invitations and earn SC-2 there; the bridge takes only one that names its operator");
+    report.step(if across {"the installed bridge joins the partner organization and the endpoint joins the home organization"} else {"the installed endpoint and bridge join one organization and earn SC-2"});
 
     // ---- A friend, with a device of their own ----
     server.connect(FRIEND, "/home/friend/state");
+    if across {
+        let list = "/home/friend/partners.rce";
+        fs::copy(server.list(), list).unwrap();
+        chown(list, Some(FRIEND), Some(FRIEND)).unwrap();
+        result(rtk(
+            FRIEND,
+            &[
+                "--state-dir",
+                "/home/friend/state",
+                "install",
+                "--partner-orgs",
+                list,
+            ],
+            b"",
+        ));
+    }
     let friend = Someone {
         user: FRIEND,
         daemon: ["--state-dir".into(), "/home/friend/state".into()],
@@ -648,6 +756,12 @@ pub async fn journey(report: &mut Report) {
         ),
         "{message}"
     );
+    if across {
+        report.step(
+            "the installed partner bridge mirrors both ways and the recipient sees its provenance",
+        );
+        return;
+    }
     // Slack ends a connection after some hours, and the next one is at another host.
     platform.fake.disconnect(false);
     // What is said before that can still come over the old connection.

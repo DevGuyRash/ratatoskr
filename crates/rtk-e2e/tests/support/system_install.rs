@@ -640,8 +640,8 @@ pub fn guest() {
 
 async fn part(name: &str, report: &mut Report) {
     // Everything in the journey is made by the people in it, from an empty machine on.
-    if name == "journey" {
-        return Box::pin(installed_journey::journey(report)).await;
+    if matches!(name, "journey" | "partner-bridge") {
+        return Box::pin(installed_journey::journey(report, name == "partner-bridge")).await;
     }
     let world = World::restore().await;
     match name {
