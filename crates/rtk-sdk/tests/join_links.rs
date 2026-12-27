@@ -951,6 +951,29 @@ async fn a_stranger_sees_no_member_but_the_creator_before_it_joins() {
     shutdown(world).await;
 }
 
+/// As in the first-device command, retry only an unavailable lookup here.
+/// `Endpoint::enrollment_link_answer` hides a slow lookup and a refusal alike
+/// until expiry (§13.4). A pending answer must reach the test immediately.
+async fn enrollment_answer(
+    device: &Endpoint,
+    link: LinkId,
+    network: &rtk_net::Network,
+) -> Option<rtk_sdk::LinkAnswer> {
+    use rtk_types::HasOutcome;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match device.enrollment_link_answer(link, network).await {
+                Err(error) if error.outcome() == Outcome::TargetUnavailable => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                result => return result.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("the enrollment lookup stayed unavailable")
+}
+
 /// A device that belongs to nobody yet.
 async fn new_device(world: &World, seed: u64) -> Endpoint {
     new_device_at(world, seed, world.pki.clock.clone()).await
@@ -1180,7 +1203,7 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
         let (principal, seen) = redeem_enrollment(&world, &device, &url).await;
         let network = world.holder();
         let request = seen.request;
-        let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+        let answer = enrollment_answer(&device, link, &network).await;
         assert!(answer.is_none());
         bob.endpoint.drive_pending_joins(&bob_client).await.unwrap();
         let taken = bob_client.approved_enrollments(authority).await.unwrap();
@@ -1198,8 +1221,19 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
             "expired" => clock.advance(DurationMs::from_days(8)),
             _ => {
                 let alice = &world.alice.endpoint;
+                // Taking the use does not synchronize Alice's reader. Her removal
+                // must use the epoch selected by the ordered space log (§7.1).
+                world.client.read_through(space, WAIT).await.unwrap();
                 let removed = alice.remove_device(space, bob.device).await.unwrap();
                 world.client.wait_accepted(removed, WAIT).await.unwrap();
+                assert!(
+                    !alice
+                        .space_info(space)
+                        .await
+                        .unwrap()
+                        .devices
+                        .contains(&bob.device)
+                );
             }
         }
         // What the creator's daemon does all the time, and after a start.
@@ -1319,10 +1353,7 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
     let device = new_device(&world, 441).await;
     let (first, url) = create(&world, input.clone()).await;
     redeem_enrollment(&world, &device, &url).await;
-    device
-        .enrollment_link_answer(first, &network)
-        .await
-        .unwrap();
+    assert!(enrollment_answer(&device, first, &network).await.is_none());
     alice.drive_pending_joins(&world.client).await.unwrap();
     let taken = world.client.approved_enrollments(authority).await.unwrap();
     let made = alice.enroll_redeemer(&taken[0], authority.clone());
@@ -1331,8 +1362,8 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
     input.expiry = input.expiry.saturating_add(DurationMs::from_mins(1));
     let (second, url) = create(&world, input).await;
     redeem_enrollment(&world, &device, &url).await;
-    let answer = device.enrollment_link_answer(second, &network).await;
-    assert!(answer.unwrap().is_none());
+    let answer = enrollment_answer(&device, second, &network).await;
+    assert!(answer.is_none());
     alice.drive_pending_joins(&world.client).await.unwrap();
     let taken = world.client.approved_enrollments(authority).await.unwrap();
     assert_eq!(taken.len(), 1, "only the first is still to be answered");
@@ -1346,8 +1377,8 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
     let (_, _, mut forged) = present(&world, &forger, &url).await;
     forged.recovery.as_mut().unwrap().bound_at = rtk_types::Timestamp::from_millis(0);
     forger.redeem_enrollment_link(second, forged).await.unwrap();
-    let answer = forger.enrollment_link_answer(second, &network).await;
-    assert!(answer.unwrap().is_none());
+    let answer = enrollment_answer(&forger, second, &network).await;
+    assert!(answer.is_none());
     alice.drive_pending_joins(&world.client).await.unwrap();
     let taken = world.client.approved_enrollments(authority).await.unwrap();
     assert_eq!(taken.len(), 1);
@@ -1358,8 +1389,8 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
 
     let other = new_device(&world, 442).await;
     redeem_enrollment(&world, &other, &url).await;
-    let answer = other.enrollment_link_answer(second, &network).await;
-    assert!(answer.unwrap().is_none());
+    let answer = enrollment_answer(&other, second, &network).await;
+    assert!(answer.is_none());
     alice.drive_pending_joins(&world.client).await.unwrap();
     let taken = world.client.approved_enrollments(authority).await.unwrap();
     assert_eq!(taken.len(), 2);
