@@ -712,6 +712,7 @@ pub(crate) fn relaxed(
     before: Option<rtk_types::Seq>,
 ) -> Result<Option<DerivativePolicy>> {
     let prefix = rtk_proto::tagged_digest("ratatoskr.derivative-relax", &reference)?;
+    let mut unopposed = None;
     let mut after = before.map(|seq| relaxation_key(&prefix, seq));
     loop {
         let rows = ctx
@@ -721,36 +722,34 @@ pub(crate) fn relaxed(
             return Ok(None);
         }
         for (key, held) in rows {
-            if let Some(policy) = applicable(ctx, &held, reference, author, before)? {
-                return Ok(Some(policy));
-            }
             after = Some(key);
+            if held.decision.statement.principal != author {
+                continue;
+            }
+            let ControllerStatementBody::DerivativeRelax { target, policy } =
+                held.decision.statement.body.opened()
+            else {
+                continue;
+            };
+            if *target != reference {
+                continue;
+            }
+            if !crate::governance::counts_at_once(ctx, &held.decision)? {
+                let times = match &unopposed {
+                    Some(times) => times,
+                    None => {
+                        unopposed.insert(crate::identity_journal::unopposed_times(ctx, author)?)
+                    }
+                };
+                if times
+                    .get(&held.decision.digest()?)
+                    .is_none_or(|at| *at > held.at)
+                {
+                    continue;
+                }
+            }
+            return Ok(Some(policy.clone()));
         }
-    }
-}
-
-fn applicable(
-    ctx: &Ctx<'_>,
-    held: &Relaxation,
-    reference: MessageRef,
-    author: PrincipalId,
-    before: Option<rtk_types::Seq>,
-) -> Result<Option<DerivativePolicy>> {
-    if before.is_some_and(|seq| seq <= held.publication.seq)
-        || held.decision.statement.principal != author
-    {
-        return Ok(None);
-    }
-    if !crate::governance::counts_at_once(ctx, &held.decision)?
-        && !crate::identity_journal::unopposed(ctx, &held.decision, held.at)?
-    {
-        return Ok(None);
-    }
-    match held.decision.statement.body.opened() {
-        ControllerStatementBody::DerivativeRelax { target, policy } if *target == reference => {
-            Ok(Some(policy.clone()))
-        }
-        _ => Ok(None),
     }
 }
 

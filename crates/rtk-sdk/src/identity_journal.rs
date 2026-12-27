@@ -89,21 +89,35 @@ pub(crate) fn unopposed(
     decision: &SignedControllerStatement,
     by: Timestamp,
 ) -> Result<bool> {
-    let principal = decision.statement.principal;
+    Ok(unopposed_times(ctx, decision.statement.principal)?
+        .get(&decision.digest()?)
+        .is_some_and(|at| *at <= by))
+}
+
+/// One replay for all decisions by the same author in a transaction.
+pub(crate) fn unopposed_times(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+) -> Result<std::collections::BTreeMap<[u8; 32], Timestamp>> {
     let Some(read) = completed_at(ctx, principal)? else {
-        return Ok(false);
+        return Ok(Default::default());
     };
     let through = read_through(ctx, principal)?;
-    let digest = decision.digest()?;
     let Ok(state) = crate::receive::verdict(state_of(ctx, principal))? else {
-        return Ok(false);
+        return Ok(Default::default());
     };
-    Ok(state.statements.iter().any(|r| {
-        r.digest == digest
-            && r.position <= through
-            && matches!(r.state, StatementState::Applied { at } if at <= read && at <= by)
-    }))
+    Ok(state
+        .statements
+        .iter()
+        .filter_map(|record| match record.state {
+            StatementState::Applied { at } if record.position <= through && at <= read => {
+                Some((record.digest, at))
+            }
+            _ => None,
+        })
+        .collect())
 }
+
 /// The controller set each principal's journal put in force here.
 const IN_FORCE: &str = "controllers-in-force";
 /// The peer directory this endpoint's broker signed last.
