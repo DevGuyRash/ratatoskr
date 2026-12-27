@@ -34,6 +34,20 @@ impl DispatchContext {
     pub async fn run_secret_reception(self: Arc<Self>) {
         let stop = self.lifecycle.shutdown.clone();
         let mut agents = tokio::task::JoinSet::new();
+        if self.lifecycle.custody_failure().is_some()
+            && let (Some(peer), Some(endpoint)) = (self.custodian.clone(), self.endpoint.clone())
+        {
+            let lifecycle = self.lifecycle.clone();
+            agents.spawn(async move {
+                while lifecycle.custody_failure().is_some() {
+                    tokio::select! {
+                        () = lifecycle.shutdown.cancelled() => break,
+                        () = tokio::time::sleep(NEW_AGENTS) => {}
+                    }
+                    lifecycle.prepare_custody(&peer, &endpoint).await;
+                }
+            });
+        }
         agents.spawn(self.clone().keep_secrets());
         let mut kept = std::collections::BTreeSet::new();
         while !stop.is_cancelled() {
@@ -62,51 +76,78 @@ impl DispatchContext {
         else {
             return;
         };
-        let mut changes = endpoint.endpoint().changes();
-        let mut certified = false;
-        let mut refreshed: Option<tokio::time::Instant> = None;
-        let mut told = crate::secret_ends::Told::new();
-        while !stop.is_cancelled() {
-            // The custodian's key and class can change while it runs.
-            let round = refreshed.is_none_or(|at| at.elapsed() >= ROUND);
-            if !certified || round {
-                certified = state_custodian(&self, &endpoint, &custodian).await;
-            }
-            if let Err(error) = repair_deliveries(&endpoint, &custodian, round).await {
-                tracing::warn!(target:"rtk_service",%error,"delivery repair waits");
-            }
-            if let Err(error) = receive(&self, &endpoint, &custodian).await {
-                tracing::warn!(target: "rtk_service", %error, "received secrets wait");
-            }
-            // Revocation reaches the custodian on its own within the feed's freshness bound (§3.9),
-            // not only when something here is next used.
-            if round {
-                refreshed = Some(tokio::time::Instant::now());
+        // One refresh pass per endpoint at a time. The broker can take
+        // as long as it needs without delaying a locally known end.
+        let feeds = async {
+            loop {
                 if let Err(error) = refresh(&self, &endpoint).await {
                     tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
                 }
-                if let Err(error) = refresh_held(&self, &endpoint, &custodian).await {
-                    tracing::info!(target:"rtk_service",outcome=%error.outcome(),"custodian feed refresh waits");
+                refresh_held(&self, &endpoint, &custodian).await;
+                tokio::time::sleep(ROUND).await;
+            }
+        };
+        // Delivery repair and acceptance can also wait on a remote
+        // authority. Keep their wakeups independent of local retirement.
+        let receiving = async {
+            let mut changes = endpoint.endpoint().changes();
+            let mut certified = false;
+            let mut refreshed: Option<tokio::time::Instant> = None;
+            while !stop.is_cancelled() {
+                // The custodian's key and class can change while it runs.
+                let round = refreshed.is_none_or(|at| at.elapsed() >= ROUND);
+                if !certified || round {
+                    certified = state_custodian(&self, &endpoint, &custodian).await;
                 }
-                crate::secret_ends::next_round(&mut told);
+                if round {
+                    refreshed = Some(tokio::time::Instant::now());
+                }
+                if let Err(error) = repair_deliveries(&endpoint, &custodian, round).await {
+                    tracing::warn!(target:"rtk_service",%error,"delivery repair waits");
+                }
+                if let Err(error) = receive(&self, &endpoint, &custodian).await {
+                    tracing::warn!(target: "rtk_service", %error, "received secrets wait");
+                }
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    changed = changes.changed() => if changed.is_err() { break; },
+                    () = tokio::time::sleep(ROUND) => {}
+                }
             }
-            if let Err(error) =
-                crate::secret_ends::settle(&self, &endpoint, &custodian, &mut told).await
-            {
-                tracing::warn!(target: "rtk_service", %error, "ended secrets wait");
+        };
+        let keeping = async {
+            let mut changes = endpoint.endpoint().changes();
+            let mut told = crate::secret_ends::Told::new();
+            let mut refreshed: Option<tokio::time::Instant> = None;
+            while !stop.is_cancelled() {
+                if refreshed.is_none_or(|at| at.elapsed() >= ROUND) {
+                    refreshed = Some(tokio::time::Instant::now());
+                    crate::secret_ends::next_round(&mut told);
+                }
+                if let Err(error) =
+                    crate::secret_ends::settle(&self, &endpoint, &custodian, &mut told).await
+                {
+                    tracing::warn!(target: "rtk_service", %error, "ended secrets wait");
+                }
+                if let Err(error) = drain_uses(&endpoint, &custodian).await {
+                    tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "use ledger publication waits");
+                }
+                // After that, so that it vouches for nothing this daemon knows to be over.
+                if let Err(error) = endpoint.endpoint().vouch_for_secrets().await {
+                    tracing::warn!(target: "rtk_service", %error, "the word on given secrets waits");
+                }
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    changed = changes.changed() => if changed.is_err() { break; },
+                    () = tokio::time::sleep(ROUND) => {}
+                }
             }
-            if let Err(error) = drain_uses(&endpoint, &custodian).await {
-                tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "use ledger publication waits");
-            }
-            // After that, so that it vouches for nothing this daemon knows to be over.
-            if let Err(error) = endpoint.endpoint().vouch_for_secrets().await {
-                tracing::warn!(target: "rtk_service", %error, "the word on given secrets waits");
-            }
-            tokio::select! {
-                () = stop.cancelled() => break,
-                changed = changes.changed() => if changed.is_err() { break; },
-                () = tokio::time::sleep(ROUND) => {}
-            }
+        };
+        // Dropping the read loop leaves each custodian-owned cursor at
+        // its last committed page. The next pass resumes from there.
+        tokio::select! {
+            _ = async { tokio::join!(keeping, Box::pin(receiving)) } => {},
+            () = feeds => {},
         }
     }
 }
@@ -499,11 +540,21 @@ pub(crate) fn at_first_use(
     creator == endpoint.principal() && matches!(custodian, CustodianPeer::Local(_))
 }
 
-async fn refresh_held(
-    context: &DispatchContext,
-    endpoint: &EndpointRuntime,
-    peer: &CustodianPeer,
-) -> Result<()> {
+// Reuse the SDK's verified page loop. Only its request for a challenge
+// differs during maintenance, where the custodian can defer a fresh one.
+struct Scheduled<'a>(&'a CustodianPeer);
+impl crate::bound_use::UseGate for Scheduled<'_> {
+    async fn ask(&self, call: GateCall) -> Result<GateAnswer> {
+        self.0
+            .gate(match call {
+                GateCall::Feed { handle } => GateCall::RefreshFeed { handle },
+                call => call,
+            })
+            .await
+    }
+}
+
+async fn refresh_held(context: &DispatchContext, endpoint: &EndpointRuntime, peer: &CustodianPeer) {
     for handle in
         secret_state::created(&context.state_dir).chain(secret_state::received(&context.state_dir))
     {
@@ -514,13 +565,12 @@ async fn refresh_held(
                 continue;
             }
         };
-        if let Err(error) = carry_feed(endpoint, peer, handle).await
+        if let Err(error) = carry_feed(endpoint, &Scheduled(peer), handle).await
             && error.outcome() != Outcome::NotFound
         {
             tracing::info!(target:"rtk_service",outcome=%error.outcome(),"a custodian journal page waits");
         }
     }
-    Ok(())
 }
 
 /// Neither an endpoint's own cursors nor its observation of an empty feed

@@ -59,7 +59,7 @@ impl Gate for CustodianPeer {
 }
 
 // A target belongs to its platform account, independently of the registration,
-// credential version and notice body. Other operations stay on the control stream.
+// credential version and notice body. Other uses are ordered by handle.
 fn platform_destination(call: &UseCall) -> Result<Option<[u8; 32]>> {
     if !call.passport.statement.use_name.starts_with(CLAUSE) {
         return Ok(None);

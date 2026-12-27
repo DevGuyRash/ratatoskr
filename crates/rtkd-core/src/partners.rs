@@ -263,3 +263,19 @@ pub fn pin_custodian(
         .pin_partners(home.anchor.org, pins)
         .map_err(domain)
 }
+
+/// At startup the home feed is already pinned. A fresh custodian installs
+/// all partners atomically or keeps its initial empty set. An explicit
+/// installation request still reports a bad list to the operator.
+pub(crate) fn start_custodian(
+    custodian: &rtk_custodian::Custodian,
+    home: &crate::endpoint::RemoteBrokerProvision,
+    list: Result<Option<Signed<PartnerList>>>,
+) {
+    if let Err(error) = list.and_then(|list| match list {
+        Some(list) => pin_custodian(custodian, home, list),
+        None => Ok(()),
+    }) {
+        tracing::warn!(target: "rtk_service", %error, "the custodian rejected the installed partner list and trusts no partner organization");
+    }
+}

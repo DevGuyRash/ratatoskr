@@ -149,6 +149,8 @@ pub struct BackupCoverage {
     pub included: Vec<(PrincipalId, SecretHandleId, SpaceId)>,
     /// Principals with at least one omitted secret, including pending imports.
     pub omitted: BTreeSet<PrincipalId>,
+    /// Handles left out, including records whose recipient cannot be read.
+    pub omitted_secrets: BTreeSet<SecretHandleId>,
 }
 
 impl Custodian {
@@ -168,7 +170,7 @@ impl Custodian {
         let own = backup_key(&seed).public_key();
         let keys = self.inner.keys.backup(own, declaration)?;
         let now = self.now();
-        let (records, retired, omitted, certifier) = self
+        let (records, retired, mut omitted, mut omitted_secrets, pending, certifier) = self
             .read(|state, _| {
                 let (mut kept, mut retired) = (Vec::new(), Vec::new());
                 let mut omitted: BTreeSet<_> = state
@@ -176,10 +178,18 @@ impl Custodian {
                     .values()
                     .map(|pending| pending.principal)
                     .collect();
-                for record in state.handles.values() {
+                // Key rotation can carry an unopened envelope. It is not
+                // an accepted record and cannot enter a backup either.
+                for deferred in state.deferred.values() {
+                    if let Ok(who) = self.inner.keys.local_recipient(&deferred.policy) {
+                        omitted.insert(who.principal);
+                    }
+                }
+                let mut omitted_secrets = BTreeSet::new();
+                for (&handle, record) in &state.handles {
                     let policy = &record.bundle.policy;
-                    let who = self.inner.keys.local_recipient(policy)?.principal;
-                    let mut standing_handle = policy.handle;
+                    let recipient = self.inner.keys.local_recipient(policy);
+                    let mut standing_handle = handle;
                     if let Some(pair) = &record.bundle.pair {
                         let proof = &pair.proof.statement;
                         standing_handle = proof.primary;
@@ -203,7 +213,10 @@ impl Custodian {
                                 .is_some_and(|gate| !gate.fallback() && !gate.pending())
                         {
                             retired.push(policy.handle);
-                            omitted.insert(who);
+                            omitted_secrets.insert(standing_handle);
+                            if let Ok(who) = recipient {
+                                omitted.insert(who.principal);
+                            }
                             continue;
                         }
                     }
@@ -212,53 +225,85 @@ impl Custodian {
                     {
                         retired.push(policy.handle);
                     } else if record.envelope.is_some()
-                        && standing.contains(&(who, standing_handle, policy.generation))
+                        && let Ok(who) = &recipient
+                        && handle == policy.handle
+                        && standing.contains(&(who.principal, standing_handle, policy.generation))
                     {
-                        kept.push((who, record.clone()));
+                        kept.push((who.principal, standing_handle, record.clone()));
                         continue;
                     }
-                    omitted.insert(who);
+                    omitted_secrets.insert(standing_handle);
+                    if let Ok(who) = recipient {
+                        omitted.insert(who.principal);
+                    }
                 }
                 // Restore internal companions before arming their primaries.
-                kept.sort_by_key(|(_, r)| r.twin.is_some());
-                Ok((kept, retired, omitted, state.meta.certifier))
+                kept.sort_by_key(|(_, _, r)| r.twin.is_some());
+                Ok((
+                    kept,
+                    retired,
+                    omitted,
+                    omitted_secrets,
+                    state
+                        .pending
+                        .keys()
+                        .chain(state.deferred.keys())
+                        .copied()
+                        .collect::<Vec<_>>(),
+                    state.meta.certifier,
+                ))
             })
             .await?;
         let mut held = Vec::with_capacity(records.len());
         let mut included = Vec::with_capacity(records.len());
-        for (who, record) in records {
+        for (who, public, record) in records {
             let envelope = record
                 .envelope
                 .clone()
                 .ok_or_else(|| Error::failed("missing backup envelope"))?;
-            if !record
-                .bundle
-                .pair
-                .as_ref()
-                .is_some_and(|pair| pair.proof.statement.second == record.bundle.policy.handle)
-            {
-                included.push((who, record.bundle.policy.handle, record.space));
+            let id = record.bundle.policy.handle;
+            let (Ok(handle), Ok(policy)) = (self.render(&record).await, record.bundle.encode())
+            else {
+                // A halted store still refuses the entire operation.
+                self.read(|_, _| Ok(())).await?;
+                omitted.insert(who);
+                omitted_secrets.insert(public);
+                continue;
+            };
+            if public == id {
+                included.push((who, public, record.space));
             }
-            held.push(Held {
-                payload: SecretPayload {
-                    handle: self.render(&record).await?,
-                    envelopes: vec![envelope],
-                    policy: record.bundle.encode()?,
-                    authority: record.authority.clone(),
+            held.push((
+                public,
+                Held {
+                    payload: SecretPayload {
+                        handle,
+                        envelopes: vec![envelope],
+                        policy,
+                        authority: record.authority.clone(),
+                    },
+                    facts: AcceptFacts {
+                        creator_root: record.creator_root,
+                        space: record.space,
+                        sequencer: record.sequencer,
+                        twin_of: None,
+                        origin: record.origin,
+                        relay_signers: record.relay_signers.clone(),
+                        activation: None,
+                        recipient_root: record.recipient_root,
+                        held_before: false,
+                    },
                 },
-                facts: AcceptFacts {
-                    creator_root: record.creator_root,
-                    space: record.space,
-                    sequencer: record.sequencer,
-                    twin_of: None,
-                    origin: record.origin,
-                    relay_signers: record.relay_signers.clone(),
-                    activation: None,
-                    recipient_root: record.recipient_root,
-                    held_before: false,
-                },
-            });
+            ));
         }
+        // Either member can be unreadable, even after the other rendered.
+        // Pending imports may share a handle with a valid active generation.
+        included.retain(|(_, id, _)| !omitted_secrets.contains(id));
+        let held = held
+            .into_iter()
+            .filter_map(|(id, entry)| (!omitted_secrets.contains(&id)).then_some(entry))
+            .collect();
+        omitted_secrets.extend(pending);
         let held = Contents {
             held,
             retired,
@@ -282,7 +327,11 @@ impl Custodian {
                 keys: keys.envelope,
                 secrets,
             },
-            BackupCoverage { included, omitted },
+            BackupCoverage {
+                included,
+                omitted,
+                omitted_secrets,
+            },
         ))
     }
 

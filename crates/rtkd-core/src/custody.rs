@@ -1357,6 +1357,12 @@ impl CustodianPeer {
             }
             return remote.call(request).await;
         }
+        // Uses never occupy the control stream needed by cancellation,
+        // burn or revoke. Platform posts already use their destination key.
+        if let (Self::Local(role), GateCall::Use(call)) = (self, &request) {
+            let key = rtk_crypto::sha256(call.passport.statement.handle.as_bytes());
+            return decode(&role.platform_call(key, encode(&request)?).await?);
+        }
         match decode(
             &self
                 .command(encode(&Command::Gate(Box::new(request)))?)
@@ -1470,7 +1476,8 @@ impl Separated {
 /// and both sides refuse S2. Ingest and cells stay on the custodian's own host.
 #[cfg(feature = "remote-custodian")]
 pub struct RemoteCustodian {
-    client: rtk_custodian::remote::RemoteClient,
+    config: crate::config::RemoteCustodian,
+    client: tokio::sync::OnceCell<rtk_custodian::remote::RemoteClient>,
     /// Whether a test's custodian vouches for the keys this daemon names.
     vouched: bool,
     standing: std::sync::Mutex<Standing>,
@@ -1494,16 +1501,20 @@ impl RemoteCustodian {
     /// without its keys took, leaves the daemon without S2 until it answers: no call is sent to
     /// anybody else. Only a configuration that cannot be used is an error.
     pub async fn connect(config: &crate::config::RemoteCustodian) -> Result<Self> {
-        let remote = Self::open(config)?;
+        let remote = Self::configured(config.clone());
+        remote.client().await?;
         if let Err(error) = remote.describe().await {
             tracing::warn!(target: "rtk_service", %error, "the remote custodian does not answer");
         }
         Ok(remote)
     }
-    fn open(config: &crate::config::RemoteCustodian) -> Result<Self> {
-        let (client, _) = config.open().map_err(domain)?;
-        Ok(Self {
-            client,
+    /// Select this remote before opening its files. A missing file can
+    /// then be restored while the daemon is serving messages. There is
+    /// never a local fallback.
+    pub fn configured(config: crate::config::RemoteCustodian) -> Self {
+        Self {
+            config,
+            client: Default::default(),
             standing: std::sync::Mutex::new(Standing {
                 checks_keys: false,
                 accepted: Err("the remote custodian has not answered with its own keys yet"),
@@ -1512,8 +1523,24 @@ impl RemoteCustodian {
                 clocks_apart: false,
             }),
             vouched: false,
-        })
+        }
     }
+
+    async fn client(&self) -> Result<&rtk_custodian::remote::RemoteClient> {
+        self.client
+            .get_or_try_init(|| async {
+                let config = self.config.clone();
+                let (client, _) = tokio::task::spawn_blocking(move || config.open())
+                    .await
+                    .map_err(|_| {
+                        Error::refused(Outcome::Failed, "opening the remote custodian connection")
+                    })?
+                    .map_err(|error| Error::refused(error.outcome(), error.reason))?;
+                Ok(client)
+            })
+            .await
+    }
+
     /// Let it seal to the keys this daemon names, as a fixture whose custodian vouches for them.
     #[cfg(feature = "test-support")]
     pub fn assume_vouched(mut self) -> Self {
@@ -1532,7 +1559,8 @@ impl RemoteCustodian {
     async fn exchange(&self, call: GateCall) -> Result<(GateAnswer, rtk_custodian::remote::Seen)> {
         let published = self.established();
         let (answer, seen) = self
-            .client
+            .client()
+            .await?
             .call(call, published)
             .await
             .map_err(|error| Error::refused(error.outcome(), "the remote custodian"))?;
@@ -2340,9 +2368,11 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     match crate::endpoint::load_remote_provision(&state)? {
         Some(provision) => {
             custodian.pin_feed(provision.broker).map_err(domain)?;
-            if let Some(list) = crate::partners::installed(&state) {
-                crate::partners::pin_custodian(&custodian, &provision, list)?;
-            }
+            crate::partners::start_custodian(
+                &custodian,
+                &provision,
+                Ok(crate::partners::installed(&state)),
+            );
         }
         None => custodian
             .pin_feed(rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?)

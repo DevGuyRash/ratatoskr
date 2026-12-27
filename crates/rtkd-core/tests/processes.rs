@@ -209,12 +209,17 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
     context.ready()?;
     let rendezvous = Arc::new(tokio::sync::Barrier::new(4));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
     let mut workers = tokio::task::JoinSet::new();
     for mut stream in context.platforms {
+        let release = release.clone();
         let done = done.clone();
         let barrier = rendezvous.clone();
         workers.spawn(async move {
             while let Ok(frame) = stream.recv().await {
+                if frame == b"outside" {
+                    release.notified().await;
+                }
                 if frame.starts_with(b"hold") {
                     barrier.wait().await;
                 }
@@ -242,10 +247,15 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
             }
             b"crash" => std::process::exit(23),
             b"clean-exit" => return Ok(()),
+            b"cancel" => {
+                release.notify_one();
+                context.channel.send(b"cancelled").await?;
+            }
             b"slow" => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 context.channel.send(b"completed").await?;
             }
+            b"hung" => std::thread::park(),
             b"wait-for-stop" => {
                 context.cancellation.cancelled().await;
                 return Ok(());
@@ -487,22 +497,45 @@ async fn supervisor_deadlines_and_start_failures_are_visible() {
         SupervisorPlan::user(std::env::current_exe().unwrap()),
         RestartPolicy {
             max_restarts: 0,
-            call_timeout: Duration::from_millis(20),
+            call_timeout: Duration::from_millis(250),
             ..Default::default()
         },
         Arc::new(rtk_env::SystemClock),
     )
     .unwrap();
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
-    role.wait_running().await.unwrap();
+    let running = role.wait_running().await.unwrap();
+    let unknown = Outcome::OutcomeUnknown { reason: None };
     assert_eq!(
-        role.call(b"slow".to_vec())
+        role.platform_call([1; 32], b"outside".to_vec())
             .await
             .unwrap_err()
-            .outcome()
-            .to_string(),
-        "timed-out (state unknown)"
+            .outcome(),
+        unknown
     );
+    // Even after the caller's deadline the external service has not
+    // answered. Another destination and the control channel still work.
+    assert_eq!(
+        role.platform_call([2; 32], b"other".to_vec())
+            .await
+            .unwrap(),
+        b"other"
+    );
+    assert_eq!(role.call(b"cancel".to_vec()).await.unwrap(), b"cancelled");
+    assert_eq!(
+        role.platform_call([1; 32], b"next".to_vec()).await.unwrap(),
+        b"next"
+    );
+    assert_eq!(role.state(), running);
+
+    // A child that never answers is still reaped.
+    assert_eq!(
+        role.call(b"hung".to_vec()).await.unwrap_err().outcome(),
+        unknown
+    );
+    while role.state() == running {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
         role.wait_running().await.unwrap_err().outcome(),
         Outcome::TimedOut

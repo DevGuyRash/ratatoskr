@@ -117,6 +117,28 @@ impl DispatchContext {
         }
         classes
     }
+    /// Exercise authenticated dispatch as an activated run in an in-process
+    /// deployment, using the same binding and withdrawal as the agent worker.
+    #[cfg(feature = "test-support")]
+    pub async fn dispatch_as_run(self: &Arc<Self>, request: Request) -> Result<Value> {
+        let binding = crate::api::RunBinding {
+            endpoint: self.endpoint()?,
+            state_dir: self.state_dir.clone(),
+            class: rtk_adapters::activation::RunClass::UNCONFINED,
+        };
+        let token = self.agents.lend_run(&self.tokens, binding).await?;
+        let caller = ApiCaller {
+            uid: rtk_ipc::current_user_id(),
+            token: token.id(),
+            frontend: None,
+            administrator: false,
+        };
+        let result =
+            dispatch_with_caller(Some(caller), request.operation(), request, self.clone()).await;
+        self.agents.withdraw_run(&self.tokens, token.id()).await;
+        result
+    }
+
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
         for (_, driver) in drivers {
@@ -184,9 +206,12 @@ impl DispatchContext {
     }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         self.lifecycle.require_endpoint()?;
-        // The optional authority and enrollment broker do not gate local endpoint operations.
+        // Check optional peers only on the operations that need them.
         for (role, peer) in &self.peers {
-            if !matches!(role, ProcessRole::Authority | ProcessRole::Broker) {
+            if !matches!(
+                role,
+                ProcessRole::Authority | ProcessRole::Broker | ProcessRole::Custodian
+            ) {
                 peer.check()?;
             }
         }
@@ -363,11 +388,20 @@ async fn dispatch_scoped(
             // really has (PRD §12.6).
             // A run borrows the woken principal's endpoint. It does not own
             // the principal's secrets, even when its state directory is shared.
-            if operation == OperationId::SecretRevoke {
-                return Err(Error::refused(
-                    Outcome::PolicyDenied,
-                    "a run cannot revoke the principal's secret",
-                ));
+            let ends_secret = match &request {
+                Request::SecretRevoke(_) => true,
+                Request::SecretPut(input) => input.rotates.is_some(),
+                Request::Burn(input) => run
+                    .endpoint
+                    .endpoint()
+                    .secret_ended_by_burning(input.message)
+                    .await
+                    .map_err(domain)?
+                    .is_some(),
+                _ => false,
+            };
+            if ends_secret {
+                return Err(Error::denied("a run cannot end the principal's secret"));
             }
             activated = Some(run.endpoint.principal());
             scoped.endpoint = Some(run.endpoint);

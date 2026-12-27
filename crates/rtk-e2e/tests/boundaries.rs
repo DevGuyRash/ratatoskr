@@ -4887,3 +4887,173 @@ async fn secret_put_and_confirmation_show_the_spaces_earlier_deadline() {
     assert_eq!(view.handle.decode().unwrap().expiry(), deadline);
     fixture.stop().await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_outage_does_not_stop_messages_and_recovers() {
+    let state = tempfile::tempdir().unwrap();
+    let broken = state.path().join("custodian-network.rce");
+    std::fs::create_dir(&broken).unwrap();
+    let binary = support::binary("rtkd", "rtkd").await;
+    let daemon = Daemon::launch_local(state, binary, None, false).await;
+    let up = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    let (_, report) = daemon.cli(&["doctor"], None).await;
+    let why = report["reply"]["result"]["secrets_unavailable"]
+        .as_str()
+        .unwrap();
+    assert!(why.contains("custodian"), "{why}");
+    assert!(
+        String::from_utf8_lossy(&daemon.process.as_ref().unwrap().stderr())
+            .contains("secrets unavailable")
+    );
+    let space = up.solo.space.to_string();
+    let (_, sent) = daemon
+        .cli(
+            &["send", "--space", &space, "--text", "still sending"],
+            None,
+        )
+        .await;
+    assert!(
+        sent["reply"]["status"] == "completed" || sent["reply"]["outcome"] == "durably-queued",
+        "{sent}"
+    );
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            let found = completed(
+                daemon
+                    .call::<ops::MessageSearch>(&SearchRequest {
+                        space: Some(up.solo.space),
+                        query: "still sending".into(),
+                        page: PageRequest {
+                            space: Some(up.solo.space),
+                            limit: 10,
+                            cursor: None,
+                        },
+                    })
+                    .await,
+            );
+            if found
+                .items
+                .iter()
+                .any(|item| item.text.as_deref() == Some("still sending"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("message sequenced while the custodian was down");
+    std::fs::remove_dir(broken).unwrap();
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            let (_, status) = daemon.cli(&["doctor"], None).await;
+            if status["reply"]["status"] == "completed"
+                && status["reply"]["result"]["secrets_unavailable"].is_null()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    completed(
+        daemon
+            .call::<ops::CustodianGet>(&CustodianKeyRequest::default())
+            .await,
+    );
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_leftovers_are_removed_at_restart_and_end() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let directory = fixture.daemon.state.path().join("secret-policies");
+    let record = directory.join(format!("{}.rce", handle.to_bare_string()));
+    let leftover = || {
+        let (_, path) = tempfile::NamedTempFile::new_in(&directory)
+            .unwrap()
+            .keep()
+            .unwrap();
+        std::fs::copy(&record, &path).unwrap();
+        path
+    };
+    let unrelated = directory.join(".tmp-not-a-record");
+    std::fs::write(&unrelated, []).unwrap();
+    let first = leftover();
+    fixture.restart(None).await;
+    assert!(!first.exists());
+    let second = leftover();
+    completed(
+        fixture
+            .daemon
+            .call::<ops::SecretRevoke>(&SecretRequest { handle })
+            .await,
+    );
+    assert!(!second.exists());
+    assert!(record.exists() && unrelated.exists());
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_backup_names_unreadable_records_and_keeps_the_rest() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "none"});
+        })
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    assert!(ran(&use_once(&fixture, handle).await));
+    let damaged = rtk_types::SecretHandleId::from_bytes([19; 16]);
+    let path = fixture
+        .daemon
+        .state
+        .path()
+        .join("secret-policies")
+        .join(format!("{}.rce", damaged.to_bare_string()));
+    std::fs::write(path, b"truncated").unwrap();
+    let arguments = custody_backup(
+        fixture.up.principal,
+        fixture.phone.code(),
+        rtk_custodian::keys::BACKUP_DECLARATION,
+    );
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["secret", "backup", "--args", &arguments], None)
+        .await;
+    assert!(
+        status.success(),
+        "backup failed: {}",
+        answer["reply"]["outcome"]
+    );
+    let result = &answer["reply"]["result"];
+    assert_eq!(result["secrets"], serde_json::json!([handle]));
+    assert_eq!(
+        result["omitted_principals"],
+        serde_json::json!([fixture.up.principal])
+    );
+    assert_eq!(result["omitted_secrets"], serde_json::json!([damaged]));
+    fixture.stop().await;
+}

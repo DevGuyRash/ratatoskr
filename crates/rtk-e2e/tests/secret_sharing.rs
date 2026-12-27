@@ -202,8 +202,28 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
 /// ends the value for whoever it leaves out, and the person's burn and revocation end it for
 /// everybody, also one asked for while the broker was out of reach and carried out after a restart.
 /// Leaving the space ends the rest, and the value is in nothing an endpoint or the broker stored.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back() {
+#[test]
+fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back() {
+    // The nested member daemons and brokers need the same debug stack
+    // as the partner custody journey, including on the test thread.
+    const STACK: usize = 16 * 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(giving_and_ending())
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn giving_and_ending() {
     let rtkd = support::binary("rtkd", "rtkd").await;
     let world = deployment::Deployment::start().await;
     let agent = async |seed| {
@@ -361,6 +381,39 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         },
     )
     .await;
+
+    // A run borrows the very principal that holds secret:create and
+    // authored this message. None of its three requests can end the gift.
+    let message = message_of(&person, space, handle).await;
+    let rotation = SecretPutRequest {
+        source: Default::default(),
+        metadata: serde_json::from_value(credential(
+            space,
+            VALUE_LEN,
+            &[(who(&b), 10), (who(&c), 5)],
+            &[],
+        ))
+        .unwrap(),
+        generate: None,
+        exchange: None,
+        rotates: Some(handle),
+    };
+    for request in [
+        rtk_api::Request::SecretRevoke(SecretRequest { handle }),
+        rtk_api::Request::SecretPut(rotation),
+        rtk_api::Request::Burn(BurnRequest {
+            message,
+            preserve_for_report: Some(false),
+        }),
+    ] {
+        let operation = request.operation();
+        let result = person.daemon.context.dispatch_as_run(request).await;
+        assert!(
+            matches!(result, Err(ref error) if error.outcome() == Outcome::PolicyDenied),
+            "{operation:?} must be refused at dispatch"
+        );
+    }
+    assert_eq!(message_of(&person, space, handle).await, message);
 
     // The creator and both recipients see the grants. The fourth member sees
     // the later secret message and has therefore caught up through those controls.

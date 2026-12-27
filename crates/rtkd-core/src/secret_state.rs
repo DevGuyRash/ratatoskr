@@ -458,6 +458,52 @@ pub(crate) fn find(state: &Path, matches: impl Fn(&Record) -> bool) -> Result<Op
     }
     Ok(None)
 }
+// Different handles can be written concurrently. A sweep of the old
+// anonymous files must never unlink a live writer's file before persist.
+const STAGE_PREFIX: &str = ".tmp";
+const STAGE_RANDOM: usize = 6;
+static STAGING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Only these private record directories use the reserved tempfile names.
+/// An end or a restart must not wait for a damaged directory to be repaired
+/// before erasing the other copies.
+pub(crate) fn clear_staging(state: &Path) {
+    let _sweep = STAGING.write().unwrap_or_else(PoisonError::into_inner);
+    for directory in [RECORDS, RECEIVED, ROTATIONS, ENDS] {
+        if let Err(error) = sweep(&state.join(directory)) {
+            tracing::warn!(target: "rtk_service", %directory, %error, "temporary secret records could not all be removed");
+        }
+    }
+}
+
+fn sweep(directory: &Path) -> Result<()> {
+    match directory.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(meta) if !meta.is_dir() => return Err(Error::denied("secret record directory")),
+        Ok(_) => {}
+    }
+    let mut changed = false;
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if let Some(tail) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(STAGE_PREFIX))
+            && tail.len() == STAGE_RANDOM
+            && tail.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && entry.file_type()?.is_file()
+        {
+            std::fs::remove_file(entry.path())?;
+            changed = true;
+        }
+    }
+    if changed {
+        rtk_crypto::private_fs::sync_directory(directory)?;
+    }
+    Ok(())
+}
+
 fn save_in<T: Serialize>(
     state: &Path,
     directory: &str,
@@ -468,11 +514,15 @@ fn save_in<T: Serialize>(
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let bytes = rtk_codec::to_vec(record).map_err(super::custody::domain)?;
     let path = directory.join(format!("{}.rce", handle.to_bare_string()));
+    let _stage = STAGING.read().unwrap_or_else(PoisonError::into_inner);
     write_durably(&directory, &path, &bytes)
 }
 /// Replace the file `path` of `directory` as a whole; it survives a crash once this returns.
 pub(crate) fn write_durably(directory: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .rand_bytes(STAGE_RANDOM)
+        .tempfile_in(directory)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| Error::Io(error.error))?;

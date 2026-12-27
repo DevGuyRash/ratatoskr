@@ -5603,6 +5603,13 @@
               "$ref": "#/components/schemas/DaemonRole"
             },
             "type": "array"
+          },
+          "secrets_unavailable": {
+            "description": "Why the custodian cannot serve secrets while messaging continues.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -30695,6 +30702,13 @@
             "description": "Principals with at least one secret left out, even if others were included.",
             "items": {
               "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "omitted_secrets": {
+            "description": "Handles left out, including unreadable records and partitioned slices.",
+            "items": {
+              "$ref": "#/components/schemas/SecretHandleId"
             },
             "type": "array"
           },

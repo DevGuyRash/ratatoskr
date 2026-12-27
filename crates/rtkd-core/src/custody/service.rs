@@ -152,9 +152,11 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     }
     if let Some(broker) = crate::service::feed_broker(service)? {
         custodian.pin_feed(broker.broker).map_err(super::domain)?;
-        if let Some(list) = crate::service::partner_list(service)? {
-            crate::partners::pin_custodian(&custodian, &broker, list)?;
-        }
+        crate::partners::start_custodian(
+            &custodian,
+            &broker,
+            crate::service::partner_list(service),
+        );
     }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone)]
 pub struct Lifecycle {
     endpoint_running: Arc<AtomicBool>,
+    custody_failure: Arc<std::sync::Mutex<Option<String>>>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub(super) reminders: Arc<tokio::sync::Notify>,
     /// What each local agent's adapter is doing.
@@ -16,6 +17,7 @@ impl Default for Lifecycle {
     fn default() -> Self {
         Self {
             endpoint_running: Arc::new(AtomicBool::new(true)),
+            custody_failure: Default::default(),
             shutdown: Default::default(),
             reminders: Default::default(),
             adapters: Default::default(),
@@ -24,6 +26,64 @@ impl Default for Lifecycle {
     }
 }
 impl Lifecycle {
+    pub(crate) fn custody_failure(&self) -> Option<String> {
+        self.custody_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether veiled use is unavailable. Only the installation's own
+    /// device provisions its local custodian. It can repeat this after a
+    /// lost answer without creating a second device.
+    pub async fn prepare_custody(&self, peer: &CustodianPeer, endpoint: &EndpointRuntime) -> bool {
+        let check = async {
+            if let CustodianPeer::Local(role) = peer {
+                role.clone().first_start().await?;
+                peer.provision(endpoint).await?;
+            }
+            peer.describe().await
+        };
+        let result = tokio::time::timeout(
+            crate::supervisor::RestartPolicy::default().call_timeout,
+            check,
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::refused(
+                Outcome::TimedOut,
+                "custodian startup deadline",
+            ))
+        });
+        let mut failure = self
+            .custody_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match result {
+            Ok(info) => {
+                if failure.take().is_some() {
+                    tracing::info!(target: "rtk_service", "custodian available again");
+                }
+                if let Some(reason) = info.veiled_unavailable() {
+                    tracing::warn!(%reason, "veiled use is unavailable");
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(error) => {
+                let reason = format!(
+                    "The custodian is unavailable ({error}). Messages still work. The daemon will retry."
+                );
+                if failure.as_ref() != Some(&reason) {
+                    tracing::warn!(target: "rtk_service", %reason, "secrets unavailable");
+                    *failure = Some(reason);
+                }
+                true
+            }
+        }
+    }
+
     pub(super) fn require_endpoint(&self) -> Result<()> {
         if !self.endpoint_running.load(Ordering::Acquire) {
             return Err(Error::refused(
@@ -133,6 +193,7 @@ pub(super) async fn dispatch(
 }
 async fn status(operation: OperationId, context: &DispatchContext) -> Result<Value> {
     let mut running = context.running.clone();
+    let mut secrets_unavailable = context.lifecycle.custody_failure();
     if context.lifecycle.require_endpoint().is_err() {
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Endpoint);
     }
@@ -147,6 +208,11 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             running.retain(|candidate| candidate != &role);
             if peer.check().is_ok() {
                 running.push(role);
+            } else if role == rtk_api::dto::DaemonRole::Custodian && secrets_unavailable.is_none() {
+                secrets_unavailable = Some(format!(
+                    "The custodian is not running ({:?}). Messages still work.",
+                    peer.state()
+                ));
             }
         }
     }
@@ -154,8 +220,12 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Some(peer @ crate::custody::CustodianPeer::Service(_)) = &context.custodian {
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Custodian);
-        if peer.describe().await.is_ok() {
-            running.push(rtk_api::dto::DaemonRole::Custodian);
+        match peer.describe().await {
+            Ok(_) => running.push(rtk_api::dto::DaemonRole::Custodian),
+            Err(error) => {
+                secrets_unavailable =
+                    Some(format!("The installed custodian is unavailable ({error})."))
+            }
         }
     }
     if !context
@@ -320,6 +390,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 .is_some_and(|e| e.endpoint().disclosure_retirement_overdue())
                 || context.agents.disclosure_retirement_overdue().await,
             running,
+            secrets_unavailable,
             classes: context.current_classes().await,
             held,
             expiring,

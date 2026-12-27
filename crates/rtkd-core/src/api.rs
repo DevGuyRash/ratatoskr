@@ -537,6 +537,10 @@ impl AgentDirectory {
                 .map_err(|_| Error::refused(Outcome::Failed, "agent identity directory"))?;
             state.reopen(tokens, &entry.path(), &installation).await;
         }
+        crate::secret_state::clear_staging(state_dir);
+        for (_, _, path) in state.agents.values() {
+            crate::secret_state::clear_staging(path);
+        }
         drop(state);
         Ok(directory)
     }

@@ -548,3 +548,21 @@ async fn somebody_of_another_server_asks_to_join() {
     bob.says(&space, "from the other side").await;
     alice.hears("from the other side").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_partner_list_leaves_local_custody_running() {
+    let (mut home, other) = partners().await;
+    drop(home.daemon.process.take());
+    // A well-formed list whose signer is not the current home root.
+    std::fs::copy(
+        other.env.path("partners.rce"),
+        home.daemon.state.path().join(rtkd_core::partners::FILE),
+    )
+    .unwrap();
+    home.start_daemon().await;
+    let status = home.done(&["daemon", "status"]).await;
+    assert!(status["partners_refused"].is_object(), "{status}");
+    assert!(status["partners"].is_null() || status["partners"] == json!([]));
+    let refused = asks_to_join(&home, open_space(&other).await).await;
+    assert_eq!(refused["outcome"], "not-admitted", "{refused}");
+}

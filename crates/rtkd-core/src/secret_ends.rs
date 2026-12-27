@@ -122,6 +122,7 @@ pub(crate) async fn end(
     });
     end.burned |= burned;
     secret_state::save_end(state, handle, &end)?;
+    secret_state::clear_staging(state);
     secret_state::remove_rotation(state, handle)?;
     failpoint("secret.end.written")?;
     let withdrawn = match context.endpoint() {
@@ -631,6 +632,7 @@ pub(crate) async fn standing_here(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
     custodian: &CustodianPeer,
+    omitted: &mut BTreeSet<SecretHandleId>,
 ) -> Result<BTreeSet<(SecretHandleId, Generation)>> {
     let client = endpoint.sequencer().await?;
     client.refresh_authority().await.map_err(domain)?;
@@ -638,31 +640,49 @@ pub(crate) async fn standing_here(
         tracing::warn!(target: "rtk_service", %error, "ended secrets wait before a custody backup");
     }
     let state = &context.state_dir;
-    let mut gifts = Vec::new();
-    for handle in secret_state::created(state) {
-        let created = secret_state::load(state, handle?)?;
-        if created.payload.is_some() {
-            gifts.push(created.gift()?);
-        }
-    }
-    for handle in secret_state::received(state) {
-        if let Some(received) = secret_state::load_received(state, handle?)?
-            && received.payload.is_some()
-        {
-            gifts.push(received.gift);
-        }
-    }
     let mut stands = BTreeSet::new();
-    for gift in gifts {
-        if secret_state::load_end(state, gift.handle)?.is_none()
-            && matches!(
-                standing(endpoint, gift).await?,
-                SecretStanding::Stands { .. }
-            )
-        {
-            stands.insert((gift.handle, gift.generation));
+    let created = secret_state::created(state).map(|entry| (entry, true));
+    let received = secret_state::received(state).map(|entry| (entry, false));
+    for (entry, own) in created.chain(received) {
+        // A directory failure is not attributable to a single handle.
+        let handle = entry?;
+        let assess = async {
+            let gift = if own {
+                let record = secret_state::load(state, handle)?;
+                record
+                    .payload
+                    .is_some()
+                    .then(|| record.gift())
+                    .transpose()?
+            } else {
+                secret_state::load_received(state, handle)?
+                    .filter(|record| record.payload.is_some())
+                    .map(|record| record.gift)
+            };
+            let Some(gift) = gift else { return Ok(None) };
+            if gift.handle != handle || secret_state::load_end(state, handle)?.is_some() {
+                return Ok(None);
+            }
+            match standing(endpoint, gift).await? {
+                SecretStanding::Stands { .. } => Ok(Some(gift.generation)),
+                SecretStanding::Ended(_) => Ok(None),
+                SecretStanding::Unknown => {
+                    Err(Error::refused(Outcome::PolicyInputStale, "secret standing"))
+                }
+            }
+        };
+        match assess.await {
+            Ok(Some(generation)) => {
+                stands.insert((handle, generation));
+            }
+            Ok(None) => {}
+            Err(_) => {
+                omitted.insert(handle);
+            }
         }
     }
+    // A second copy must not vouch for a handle with unreadable state.
+    stands.retain(|(handle, _)| !omitted.contains(handle));
     Ok(stands)
 }
 
@@ -698,6 +718,7 @@ async fn drop_envelopes(context: &DispatchContext, handle: SecretHandleId) -> Re
 /// The signed obligation survives even a crash between erasure and durable enqueue.
 async fn drop_created(context: &DispatchContext, record: &mut Record) -> Result<()> {
     if record.payload.is_some() || record.disclosure.revealed.is_some() {
+        secret_state::clear_staging(&context.state_dir);
         record.payload = None;
         record.disclosure.revealed = None;
         secret_state::save(&context.state_dir, record)?;
@@ -716,6 +737,7 @@ async fn drop_received(
     received: &mut secret_state::Received,
 ) -> Result<()> {
     if received.payload.take().is_some() || received.disclosure.revealed.is_some() {
+        secret_state::clear_staging(&context.state_dir);
         received.disclosure.revealed = None;
         secret_state::save_received(&context.state_dir, received)?;
     }
