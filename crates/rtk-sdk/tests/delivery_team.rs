@@ -4148,7 +4148,7 @@ async fn handling_retries_keep_a_borrowed_wake_but_a_distinct_request_needs_anot
             team.carol.principal,
             rtk_sdk::AuthorityRules {
                 rights: Some(
-                    ["read", "send", "claim"]
+                    ["read", "send", "claim", "request:root"]
                         .into_iter()
                         .map(|r| rtk_policy::Right::new(r).unwrap())
                         .collect(),
