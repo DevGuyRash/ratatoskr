@@ -254,7 +254,6 @@ async fn extension_calls(
             continue;
         };
         if effect.effect_class != Some(EffectClass::E2)
-            || effect.evidence_gap
             || !effect.may_reconcile
             || !waits.due(effect.request)
         {

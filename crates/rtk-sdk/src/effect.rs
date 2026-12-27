@@ -1214,7 +1214,9 @@ impl EffectRunner {
     ) -> Result<EffectOutcome> {
         let _guard = self.lock(space, request).await;
         if let Some(asked) = resume {
-            let Some((current, None)) = self.question(client, space, request).await? else {
+            let Some((current, settlement::Question::Open)) =
+                self.question(client, space, request).await?
+            else {
                 return Err(Outcome::Fenced.into());
             };
             let Some((_, source, sends)) = system.extension_replay() else {
@@ -1256,13 +1258,13 @@ impl EffectRunner {
         // primary's restore decision before acting on a recovered outcome.
         let synchronized =
             log.claim_generation == Generation(1) || client.evidence_is_whole(space, request).await;
-        if self
-            .endpoint
-            .run(move |ctx| Ok(crate::evidence::marked(ctx, space)?.contains(&request)))
-            .await?
-        {
+        let marked = self.marked(space, request).await?;
+        if marked && classification.class() != EffectClass::E2 {
             return Ok(EffectOutcome::unknown(true));
         }
+        // A signed gap permits only the lookup path, even on the first
+        // holder with its own copy of an outcome or an unsent attempt.
+        let synchronized = synchronized && !marked;
         if !synchronized {
             log.evidence_gap = true;
         }
@@ -1472,7 +1474,7 @@ impl EffectRunner {
 
         let step = async {
             // A reconciler's resolution decides first.
-            if let Some(resolution) = deciding(&log).cloned() {
+            if !marked && let Some(resolution) = deciding(&log).cloned() {
                 match resolution.statement.resolution {
                     Resolution::ConfirmedDone => {
                         log.response.get_or_insert_with(ExternalResponse::none);
@@ -1509,7 +1511,7 @@ impl EffectRunner {
             }
 
             // A recorded outcome: finish its append, then act on it.
-            if let Some(outcome) = log.outcome.clone() {
+            if !marked && let Some(outcome) = log.outcome.clone() {
                 self.ensure_outcome(client, &mut log, &outcome).await?;
                 return match outcome.statement.status {
                     OutcomeStatus::Done => run.finish(log, ResultStatus::Completed).await,
@@ -1522,11 +1524,11 @@ impl EffectRunner {
 
             if let Some(record) = log.record.clone() {
                 // An attempt whose append was not acknowledged: resend the same event.
-                if !log.record_acked {
+                if !marked && !log.record_acked {
                     return run.journal_and_call(log, machine).await;
                 }
                 // The call provably never left: a new attempt under the same key is not ambiguous.
-                if log.not_sent == Some(record.statement.attempt_id) {
+                if !marked && log.not_sent == Some(record.statement.attempt_id) {
                     return run.attempt(log, machine).await;
                 }
                 // Journaled with no outcome: the machine decides (§10.3 recovery).
@@ -1633,6 +1635,84 @@ impl EffectRunner {
                 .await?;
         }
         Ok(outcome)
+    }
+
+    async fn marked(&self, space: SpaceId, request: RequestId) -> Result<bool> {
+        self.endpoint
+            .run(move |ctx| Ok(crate::evidence::marked(ctx, space)?.contains(&request)))
+            .await
+    }
+
+    /// Seal the outcome details as a sequenced space message; its sequence is the record's
+    /// reference.
+    async fn seal_details(
+        &self,
+        client: &BrokerClient,
+        audience: Option<&RequestRecord>,
+        log: &AttemptLog,
+        attempt_id: AttemptId,
+        response: &ExternalResponse,
+    ) -> Result<Seq> {
+        let mut compose = Compose::new(
+            log.space,
+            log.thread,
+            Payload::Control(ControlPayload::OutcomeDetails {
+                attempt_id,
+                details: rtk_codec::to_vec(response)?,
+            }),
+        );
+        // Where the call was private there is no answer in it, and everybody reads how it ended.
+        if let Some(request) = audience {
+            compose.audience = request.audience();
+        }
+        let id = self.endpoint.send(compose).await?;
+        client.wait_accepted(id, WAIT).await
+    }
+
+    /// PB4 is shared by the call and a later positive E2 lookup (§19 step 4).
+    async fn persist_outcome(
+        &self,
+        client: &BrokerClient,
+        held: &RequestRecord,
+        log: &mut AttemptLog,
+        machine: &mut EffectMachine,
+        outcome: OutcomeRecord,
+        response: ExternalResponse,
+    ) -> Result<AttemptState> {
+        let signed = Signed::sign(outcome, self.endpoint.keys().signing())?;
+        let checks = self.checks(held, log).await?;
+        let event = machine.record_outcome(
+            signed.clone(),
+            &self.binding_of_self(),
+            &checks,
+            self.endpoint.now(),
+        )?;
+        log.outcome = Some(signed);
+        log.outcome_acked = false;
+        log.response = Some(response);
+        self.save(log).await?;
+        let dedup = event.dedup_key()?;
+        let (journaled, _) = self.append(client, log.space, event).await?;
+        let state = machine.journal_result(dedup, journaled)?;
+        log.outcome_acked = true;
+        self.save(log).await?;
+        rtk_env::failpoint!("executor.pb4")?;
+        if state == AttemptState::Done
+            && log.evidence_gap
+            && self.marked(log.space, log.request).await?
+        {
+            // No result until a new signed snapshot confirms that the broker
+            // applied this lookup and retired the restore mark.
+            if !client.evidence_is_whole(log.space, log.request).await {
+                return Err(Outcome::OutcomeUnknown {
+                    reason: Some(UnknownReason::EvidenceGap),
+                }
+                .into());
+            }
+            log.evidence_gap = false;
+            self.save(log).await?;
+        }
+        Ok(state)
     }
 
     /// Resume the exact signed PB4 append before publishing its result.
@@ -3466,30 +3546,21 @@ impl<S: ExternalSystem> Run<'_, S> {
         }
     }
 
-    /// Seal the outcome details as a sequenced space message; its sequence is the record's
-    /// reference.
     async fn seal_details(
         &self,
         log: &AttemptLog,
         attempt_id: AttemptId,
         response: &ExternalResponse,
     ) -> Result<Seq> {
-        let mut compose = Compose::new(
-            log.space,
-            log.thread,
-            Payload::Control(ControlPayload::OutcomeDetails {
+        self.runner
+            .seal_details(
+                self.client,
+                (!self.system.private()).then_some(&self.held),
+                log,
                 attempt_id,
-                details: rtk_codec::to_vec(
-                    &self.posted_response(&self.retained_response(response)),
-                )?,
-            }),
-        );
-        // Where the call was private there is no answer in it, and everybody reads how it ended.
-        if !self.system.private() {
-            compose.audience = self.held.audience();
-        }
-        let id = self.endpoint().send(compose).await?;
-        self.client.wait_accepted(id, WAIT).await
+                &self.posted_response(&self.retained_response(response)),
+            )
+            .await
     }
 
     /// PB4: the sealed details, then the coarse outcome record, journal-first.
@@ -3517,27 +3588,21 @@ impl<S: ExternalSystem> Run<'_, S> {
         outcome: OutcomeRecord,
         response: ExternalResponse,
     ) -> Result<RunStep> {
-        let signed = Signed::sign(outcome, self.endpoint().keys().signing())?;
-        let checks = self.runner.checks(&self.held, &log).await?;
-        let event = machine.record_outcome(
-            signed.clone(),
-            &self.runner.binding_of_self(),
-            &checks,
-            self.endpoint().now(),
-        )?;
-        log.outcome = Some(signed.clone());
-        log.outcome_acked = false;
-        log.response = Some(self.retained_response(&response));
+        let retained = self.retained_response(&response);
         if self.artifact_response() {
             self.artifact = Some(response);
         }
-        self.runner.save(&mut log).await?;
-        let dedup = event.dedup_key()?;
-        let (journaled, _) = self.runner.append(self.client, log.space, event).await?;
-        let state = machine.journal_result(dedup, journaled)?;
-        log.outcome_acked = true;
-        self.runner.save(&mut log).await?;
-        rtk_env::failpoint!("executor.pb4")?;
+        let state = self
+            .runner
+            .persist_outcome(
+                self.client,
+                &self.held,
+                &mut log,
+                &mut machine,
+                outcome,
+                retained,
+            )
+            .await?;
         match state {
             AttemptState::Done => self.finish(log, ResultStatus::Completed).await,
             AttemptState::FailedDefinite => {

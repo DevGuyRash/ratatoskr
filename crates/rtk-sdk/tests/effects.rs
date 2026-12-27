@@ -1065,6 +1065,72 @@ async fn a_replacement_reports_the_duplicate_when_the_provider_forgot_its_key() 
     takeover(CHARGE_E2, e2_target, ExternalMode::NonConforming).await;
 }
 
+/// §19 step 4. Restoring a missing journal reopens lookup, never a POST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marked_e2_recovers_by_key_only_on_positive_evidence() {
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    let _serial = FAILPOINTS.lock().await;
+    for found in [true, false] {
+        let t = team(3180, PrincipalKind::Agent).await;
+        t.broker.serve_evidence();
+        let ca = TestCa::new();
+        let mode = if found {
+            ExternalMode::Conforming {
+                retention: Duration::from_secs(30 * 86400),
+            }
+        } else {
+            ExternalMode::NonConforming
+        };
+        let fake = ExternalFake::start(&ca, mode).await;
+        let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+        let space = t.space;
+        let request =
+            effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, CHARGE_E2, 7).await;
+        let first = EffectRunner::new(t.bob.endpoint.clone());
+        first
+            .claim(&t.b, space, request, Generation(1))
+            .await
+            .unwrap();
+        failpoints::set("executor.pb3", Action::Error);
+        let interrupted = first.run(&t.b, space, request, &system).await;
+        failpoints::remove("executor.pb3");
+        assert!(interrupted.is_err());
+        t.b.close().await;
+        t.broker.mark_evidence_gap(request);
+        t.clock.advance(DurationMs::from_mins(11));
+        let endpoint = &t.carol.endpoint;
+        endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+        let next = EffectRunner::new(endpoint.clone());
+        next.claim(&t.c, space, request, Generation(2))
+            .await
+            .unwrap();
+        let result = next.run(&t.c, space, request, &system).await.unwrap();
+        assert!(matches!(fake.requests().as_slice(), [Send(Some(a)), Lookup(b)] if a == b));
+        if found {
+            assert!(matches!(result, EffectOutcome::Done { .. }));
+        } else {
+            assert_eq!(
+                result,
+                EffectOutcome::OutcomeUnknown {
+                    reason: Some(rtk_types::UnknownReason::EvidenceGap)
+                }
+            );
+        }
+        t.c.synchronize_evidence(space).await.unwrap();
+        let inbox = endpoint.unknown_effects(Some(space)).await.unwrap();
+        assert_eq!(
+            inbox
+                .effects
+                .iter()
+                .any(|e| e.request == request && e.evidence_gap),
+            !found
+        );
+        t.a.close().await;
+        t.c.close().await;
+    }
+}
+
 /// §21.3. Two executors stop after their POSTs and the provider
 /// retains neither key. The third has no local log of either call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5054,6 +5120,7 @@ async fn an_unknown_effect_is_settled_by_its_own_key_and_never_called_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
     extension_handover(End::Interrupted).await;
+    extension_handover(End::Marked).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5115,6 +5182,7 @@ async fn second_holder_with_the_answer_finishes_after_the_third_disappears() {
 enum End {
     Resume,
     Interrupted,
+    Marked,
     Settled,
     Outage,
     Returning,
@@ -5138,6 +5206,7 @@ async fn extension_handover(end: End) {
         End::Abandoned => ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None }),
         End::Resume
         | End::Interrupted
+        | End::Marked
         | End::Settled
         | End::Outage
         | End::Returning
@@ -5148,6 +5217,7 @@ async fn extension_handover(end: End) {
     let performed = u64::from(matches!(
         end,
         End::Interrupted
+            | End::Marked
             | End::Settled
             | End::Outage
             | End::Returning
@@ -5342,7 +5412,10 @@ async fn extension_handover(end: End) {
     );
     t.clock.advance(DurationMs::from_mins(11));
     t.carol.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
-    if !matches!(end, End::Interrupted | End::Resume) {
+    if end == End::Marked {
+        t.broker.mark_evidence_gap(request);
+    }
+    if !matches!(end, End::Interrupted | End::Marked | End::Resume) {
         t.c.synchronize_evidence(space).await.unwrap();
         assert!(
             t.carol
@@ -5405,9 +5478,18 @@ async fn extension_handover(end: End) {
     } else {
         if matches!(
             end,
-            End::Interrupted | End::Settled | End::Outage | End::SecondReturns
+            End::Interrupted | End::Marked | End::Settled | End::Outage | End::SecondReturns
         ) {
             let permit = question.unwrap();
+            if end == End::Marked {
+                assert!(
+                    replacement
+                        .extension_replay(&t.c, &permit)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
             if end == End::Interrupted {
                 let saved = replacement
                     .extension_replay(&t.c, &permit)
@@ -5753,11 +5835,11 @@ async fn extension_handover(end: End) {
                 Some(rtk_proto::EvidenceEvent::Reconciliation(_))
             ))
             .count(),
-        usize::from(!pb4),
+        usize::from(!pb4 && end != End::Marked),
         "the replacement must not settle the same attempt again"
     );
     let lookups = match end {
-        End::Interrupted | End::Returning | End::ReturningAfterThird => 1,
+        End::Interrupted | End::Marked | End::Returning | End::ReturningAfterThird => 1,
         End::Settled | End::Outage | End::SecondReturns => 2,
         _ => 0,
     };

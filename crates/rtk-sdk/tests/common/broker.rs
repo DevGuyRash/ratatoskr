@@ -2576,6 +2576,43 @@ where
             &apply_nothing::<P::ApplyTxn>,
         )
         .await;
+        if let Ok(AppendOutcome::Committed(_)) = &result {
+            match &append.event {
+                EvidenceEvent::Reconciliation(record) => {
+                    self.inner
+                        .gaps
+                        .lock()
+                        .unwrap()
+                        .remove(&record.statement.request_id);
+                }
+                EvidenceEvent::Outcome(outcome)
+                    if outcome.statement.status == rtk_proto::OutcomeStatus::Done
+                        && self
+                            .inner
+                            .gaps
+                            .lock()
+                            .unwrap()
+                            .contains(&outcome.statement.request_id) =>
+                {
+                    let entries = self.evidence_entries(append.space).await;
+                    if entries.iter().any(|entry| {
+                        matches!(
+                            EvidenceEvent::from_body(entry.body()),
+                            Ok(EvidenceEvent::Attempt(a))
+                                if a.record().statement.effect_class == rtk_types::EffectClass::E2
+                                    && outcome.statement.matches_attempt(&a.record().statement)
+                        )
+                    }) {
+                        self.inner
+                            .gaps
+                            .lock()
+                            .unwrap()
+                            .remove(&outcome.statement.request_id);
+                    }
+                }
+                _ => {}
+            }
+        }
         if result.is_ok()
             && matches!(append.event, EvidenceEvent::Attempt(_))
             && let Some((clock, by)) = self.inner.after_attempt.lock().unwrap().take()

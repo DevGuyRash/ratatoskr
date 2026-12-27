@@ -995,6 +995,7 @@ where
         }
         self.ensure_registered(JournalKind::Evidence, Scope::Space(space))
             .await?;
+        let submitted = event.dedup_key()?;
         rtk_store::commit_evidence_event(
             &self.primary,
             &self.evidence,
@@ -1003,7 +1004,7 @@ where
             event,
             self.compute.clone(),
             validate,
-            &apply_evidence::<P::ApplyTxn>,
+            &move |tx, entry| apply_entry(tx, entry, entry.dedup_key() == submitted),
         )
         .await
         .map_err(journal_error)
@@ -1976,10 +1977,11 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
 
 /// §6.6, §9.3. An intent alone says nothing about completion. Match the signed
 /// result to the original executor's attempt before attributing an export.
-async fn record_export<T: ApplyTxn>(
+async fn record_success<T: ApplyTxn>(
     tx: &mut T,
     entry: &JournalEntry,
     event: &EvidenceEvent,
+    submitted: bool,
 ) -> Result<(), StoreError> {
     let (attempt, request, effect, time, executor) = match event {
         EvidenceEvent::Outcome(o) if o.statement.status == rtk_proto::OutcomeStatus::Done => {
@@ -2004,9 +2006,22 @@ async fn record_export<T: ApplyTxn>(
         return Ok(());
     };
     let original: AttemptSummary = rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+    if original.request != request || original.effect_id != effect {
+        return Ok(());
+    }
+    // §19 step 4. Only a newly submitted positive E2 outcome, fenced by
+    // the store against the current holder, resolves a restore mark. Mere
+    // replay of old outcomes during journal repair never does.
+    if submitted
+        && original.effect_class == rtk_types::EffectClass::E2
+        && executor.is_some_and(|(device, generation)| {
+            generation > original.claim_generation
+                || (generation == original.claim_generation && device == original.executor)
+        })
+    {
+        tx.delete(evidence_gap_id(request)).await?;
+    }
     if original.external_delivery
-        && original.request == request
-        && original.effect_id == effect
         && executor.is_none_or(|owner| owner == (original.executor, original.claim_generation))
     {
         rtk_store::audit::Observation {
@@ -2098,6 +2113,14 @@ fn reconciliation_key(record: &rtk_proto::ReconciliationRecord) -> rtk_proto::De
 /// The evidence apply handler: record broker-visible attempt metadata, outcomes, reconciler
 /// resolutions (which clear an evidence-gap mark) and approval consumptions.
 fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
+    apply_entry(tx, entry, false)
+}
+
+fn apply_entry<'a, T: ApplyTxn>(
+    tx: &'a mut T,
+    entry: &'a JournalEntry,
+    submitted: bool,
+) -> ApplyFuture<'a> {
     Box::pin(async move {
         if let Ok(envelope) = decode::<crate::e1::Envelope>(entry.body()) {
             return crate::e1::apply(tx, envelope.e1).await;
@@ -2113,7 +2136,7 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
                 .await;
         }
         let event = EvidenceEvent::from_body(entry.body()).map_err(store_invalid)?;
-        record_export(tx, entry, &event).await?;
+        record_success(tx, entry, &event, submitted).await?;
         match &event {
             EvidenceEvent::Attempt(attempt) => {
                 let record = &attempt.record().statement;
