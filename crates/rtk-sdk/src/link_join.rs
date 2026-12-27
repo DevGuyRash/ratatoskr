@@ -972,6 +972,35 @@ impl Endpoint {
         })
         .await
     }
+
+    /// Test support: be in the middle of exactly `count` admissions to `space` for the next hour, as
+    /// far as the permissions on record go.
+    pub async fn hold_admissions(&self, space: SpaceId, count: u64) -> Result<()> {
+        const HELD: &str = "identity-join-permission";
+        self.run_changed(move |ctx| {
+            let identity = ctx.identity()?;
+            let sequencer = crate::sequencer::id(ctx, space)?;
+            type Held = Signed<rtk_broker::identity_admission::JournalPermission>;
+            for (key, _) in ctx.tx.scan::<Held>(HELD, &[])? {
+                ctx.tx.delete(HELD, &key)?;
+            }
+            for n in 0..count {
+                let permission = rtk_broker::identity_admission::JournalPermission {
+                    principal: identity.certificate.statement.principal,
+                    org: identity.credential.statement.org,
+                    device: ctx.inner.device,
+                    space,
+                    sequencer,
+                    expires: ctx.now.saturating_add(DurationMs::from_hours(1)),
+                    consent: None,
+                };
+                let permission = Signed::sign(permission, ctx.inner.keys().signing())?;
+                ctx.tx.put(HELD, &n.to_be_bytes(), &permission)?;
+            }
+            Ok(())
+        })
+        .await
+    }
 }
 
 /// Guests of a link that are on their way out, by space and link.

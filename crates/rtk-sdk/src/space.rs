@@ -4601,6 +4601,8 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         {
             return Err(Outcome::NotAdmitted.into());
         }
+        // This runs twice for a guest of a link, before the use of its ticket and for the Add.
+        let own = crate::native_broker::permission_key(&offer.consent)?;
         let pending = ctx
             .tx
             .scan_after::<Signed<rtk_broker::identity_admission::JournalPermission>>(
@@ -4613,18 +4615,14 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         for (key, held) in pending {
             if held.statement.expires <= ctx.now {
                 ctx.tx.delete("identity-join-permission", &key)?;
-            } else {
+            } else if key != own {
                 live += 1;
             }
         }
         if live >= 128 {
             return Err(Outcome::Overloaded.into());
         }
-        ctx.tx.put(
-            "identity-join-permission",
-            &crate::native_broker::permission_key(&offer.consent)?,
-            permission,
-        )?;
+        ctx.tx.put("identity-join-permission", &own, permission)?;
     }
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;

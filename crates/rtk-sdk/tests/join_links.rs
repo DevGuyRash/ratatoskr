@@ -767,6 +767,48 @@ async fn a_made_up_redeemer_leaves_nothing_behind() {
     shutdown(world).await;
 }
 
+/// A device admits 128 at a time. The guest it is admitting is one of them, once: beside 127 others
+/// it comes in, and beside 128 it waits until one of those is through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_counts_once_among_those_being_admitted() {
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let alice = &world.alice.endpoint;
+    let mut clients = vec![bob_client];
+    for (seed, others) in [(494, 127), (495, 128)] {
+        let (guest, client) = stranger(&world, seed).await;
+        let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+        alice.hold_admissions(space, others).await.unwrap();
+        if others == 128 {
+            let seen = redeem(&world, &guest, &url).await.unwrap();
+            let parties = [(&guest.endpoint, &client), (alice, &world.client)];
+            drive(&parties, "the redemption", || async {
+                !alice.link_redeemers(link).await.unwrap().is_empty()
+            })
+            .await;
+            decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+            drive(&parties, "the guest waits", || async {
+                let progress = alice.join_progress(seen.request).await.unwrap().unwrap();
+                assert_eq!(progress.status, JoinStatus::Pending);
+                progress.waiting.as_deref() == Some("the next try, after `overloaded`")
+            })
+            .await;
+            alice.hold_admissions(space, 127).await.unwrap();
+            drive(&parties, "the guest joins", || async {
+                status(&guest.endpoint, &seen).await == JoinStatus::Admitted
+            })
+            .await;
+        } else {
+            admit(&world, link, &url, &guest, &client).await;
+        }
+        clients.push(client);
+    }
+    for client in clients {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
 /// A guest that was removed does not come back by itself through a link that still admits others
 /// without asking (§13.8), and is not told that it is in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
