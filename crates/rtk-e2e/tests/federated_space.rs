@@ -735,7 +735,13 @@ async fn redemption_after_restart() {
         .now()
         .saturating_add(rtk_types::DurationMs::from_mins(30));
     let (link, url) = guest_link(&world, &alice, space, expiry).await;
-    let (dead, dead_url) = guest_link(&world, &alice, space, expiry.saturating_add(rtk_types::DurationMs::from_mins(1))).await;
+    let (dead, dead_url) = guest_link(
+        &world,
+        &alice,
+        space,
+        expiry.saturating_add(rtk_types::DurationMs::from_mins(1)),
+    )
+    .await;
     assert_ne!(link, dead);
     let visitor = &bob.member.endpoint;
     let first = visitor

@@ -1158,7 +1158,11 @@ fn join_view(
         next_step: {
             let step = rtk_api::dto::JoinView::next_step(&request.state);
             if guest_of.is_some() {
-                Some(format!("{} {}", rtk_sdk::GUEST_ROUTE, step.unwrap_or_default()).trim_end().to_owned())
+                Some(
+                    format!("{} {}", rtk_sdk::GUEST_ROUTE, step.unwrap_or_default())
+                        .trim_end()
+                        .to_owned(),
+                )
             } else {
                 step
             }
