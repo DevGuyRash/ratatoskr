@@ -233,6 +233,9 @@ impl State {
                     let Engine::Forwarder(forwarder) = &mut self.engine else {
                         return Err(Error::PolicyDenied);
                     };
+                    // Exercise a stalled forwarder without platform-specific process signals.
+                    #[cfg(feature = "test-support")]
+                    rtk_env::failpoint!("calls.forwarder_sync").map_err(|_| Error::Transport)?;
                     forwarder.sync_call(call)?;
                     Response::Ack
                 }
