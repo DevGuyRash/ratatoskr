@@ -2919,3 +2919,61 @@ async fn another_device_can_retry_when_the_first_lapses() {
     bob_client.stop().await.ok();
     shutdown(world).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_admin_can_decline_the_guests_other_device() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, bob, bob_client) = open_room(&world).await;
+    let (mut carol, client) = stranger(&world, 476).await;
+    let phone = carol.link_device(&world.pki, 477).await;
+    let mobile = second_session(&world, &carol, &phone).await;
+    common::introduce(&world.alice, &phone).await;
+    common::introduce(&bob, &phone).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], false)).await;
+    admit(&world, link, &url, &carol, &client).await;
+    empower(&world, space, &bob, &["invite", "space:admin"]).await;
+    common::eventually(alice, || async {
+        let _ = bob.endpoint.maintain_admission_keys(&bob_client).await;
+        let _ = alice.maintain_admission_keys(&world.client).await;
+        alice.admission_public_key(space).await.is_ok()
+            && bob.endpoint.admission_public_key(space).await.is_ok()
+    })
+    .await;
+    let key = alice.admission_public_key(space).await.unwrap();
+    let id = rtk_types::RequestId::from_bytes([47; 16]);
+    let sealed = phone
+        .endpoint
+        .prepare_join_request_with_key(space, id, key, "please".into())
+        .await
+        .unwrap();
+    bob.endpoint
+        .receive_join_request(sealed.clone())
+        .await
+        .unwrap();
+    alice.receive_join_request(sealed).await.unwrap();
+    alice.decide_join(Some(space), id, true).await.unwrap();
+    world.client.flush();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.join_request(id).await.unwrap().approved
+    })
+    .await;
+    bob.endpoint
+        .decide_join(Some(space), id, false)
+        .await
+        .unwrap();
+    bob_client.flush();
+    common::eventually(alice, || async {
+        !alice.join_request(id).await.unwrap().approved
+    })
+    .await;
+    assert_eq!(
+        alice.link_guests(space, link).await.unwrap(),
+        vec![carol.principal]
+    );
+    for session in [mobile, client, bob_client] {
+        session.stop().await.ok();
+    }
+    shutdown(world).await;
+}
