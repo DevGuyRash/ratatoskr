@@ -693,16 +693,47 @@ async fn repeated_and_over_budget_replies_stay_visible_without_another_badge() {
 async fn a_reply_still_arrives_after_consent_manifests_are_withdrawn() {
     let t = Team::new(Arc::new(SystemClock), 491).await;
     let original = t.bob_sends(text(t.space, t.thread, "question")).await;
-    let withdrawal = rtk_policy::CapabilityWithdrawal {
-        capability: "consent.manifest".parse().unwrap(),
-        withdrawn_at: t.pki.now(),
-        reason: "retired locally".into(),
-    };
-    t.bob
+    let id = t
+        .bob
         .endpoint
-        .withdraw_capability(rtk_proto::Signed::sign(withdrawal, &t.pki.release).unwrap())
+        .publish_contact_consent(t.space)
         .await
         .unwrap();
+    t.delivered(&t.bob, &t.b, id, &t.alice).await;
+    let prediction = async || {
+        let (_, preview) = t
+            .alice
+            .endpoint
+            .preview_message(
+                rtk_sdk::SendPreviewInput {
+                    attachment_deadlines: Vec::new(),
+                    space: t.space,
+                    thread: Some(t.thread),
+                    wake: WakeLevel::None,
+                    wake_targets: Default::default(),
+                    burn: None,
+                    reply_to: Some(original),
+                    quote: None,
+                },
+                "answer".into(),
+                Vec::new(),
+                Some(false),
+                None,
+            )
+            .await
+            .unwrap();
+        preview
+            .report
+            .recipients
+            .into_iter()
+            .find(|row| row.principal == t.bob.principal)
+            .unwrap()
+            .notification
+    };
+    assert_eq!(prediction().await, Some(rtk_wake::NotificationLevel::Flag));
+    t.bob.withdraw_manifest(&t.pki).await;
+    t.alice.withdraw_manifest(&t.pki).await;
+    assert_eq!(prediction().await, None);
     let id = t
         .alice
         .endpoint
@@ -837,5 +868,49 @@ async fn space_classes_use_the_members_signed_posture_without_a_directory_card()
     );
     assert_eq!(remote.declared_wake_tier, Some(rtk_types::WakeTier::E));
     assert_eq!(remote.endpoint_reach, rtk_types::ReachClass::R3);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_cannot_admit_a_member() {
+    let t = Team::new(Arc::new(SystemClock), 493).await;
+    let space = t
+        .alice
+        .endpoint
+        .create_space(t.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let invite = t
+        .alice
+        .endpoint
+        .invite(space, t.bob.principal)
+        .await
+        .unwrap();
+    t.bob.withdraw_manifest(&t.pki).await;
+    let decision = t.bob.endpoint.consider_invitation(invite).await.unwrap();
+    assert!(!matches!(decision, rtk_sdk::JoinDecision::Offer(_)));
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_cannot_publish_availability() {
+    let t = Team::new(Arc::new(SystemClock), 495).await;
+    t.bob.withdraw_manifest(&t.pki).await;
+    t.bob
+        .endpoint
+        .declare_availability(true, false)
+        .await
+        .unwrap();
+    t.bob_sends(text(t.space, t.thread, "after declaration"))
+        .await;
+    assert!(
+        t.alice
+            .endpoint
+            .member_availability(t.space)
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.principal != t.bob.principal)
+    );
     t.close().await;
 }

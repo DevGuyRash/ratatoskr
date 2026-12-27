@@ -931,6 +931,18 @@ impl Member {
 }
 
 impl Member {
+    pub async fn withdraw_manifest(&self, pki: &Pki) {
+        let withdrawal = rtk_policy::CapabilityWithdrawal {
+            capability: "consent.manifest".parse().unwrap(),
+            withdrawn_at: pki.now(),
+            reason: "retired locally".into(),
+        };
+        self.endpoint
+            .withdraw_capability(rtk_proto::Signed::sign(withdrawal, &pki.release).unwrap())
+            .await
+            .unwrap();
+    }
+
     /// Narrow this member's consent manifest (version 1 → 2): the enrollment allowances for
     /// `keep` stay, within their original expiry, and `rules` are added (a deny for a subject,
     /// or an ask that replaces an allowance left out of `keep`).
