@@ -42,23 +42,26 @@ impl Member {
             state: tempfile::tempdir().unwrap(),
             workspace: tempfile::tempdir().unwrap(),
         };
-        std::fs::write(
-            member.state.path().join("remote-broker.rce"),
-            rtk_codec::to_vec(provision).unwrap(),
-        )
-        .unwrap();
-        // As `rtk connect` leaves a machine that joins: each daemon it starts attaches there.
-        let config = rtkd_core::config::DaemonConfig::default()
-            .with_broker_endpoint(&provision.endpoint)
+        // This local log has no independent witnesses. Join using the operator's
+        // connection file and fingerprint, which explicitly declare that policy.
+        let connection = rtk_sdk::provision::Connection {
+            broker: provision.clone(),
+            kt: kt.clone(),
+            witness_routes: Default::default(),
+        };
+        let file = member.workspace.path().join("connection.toml");
+        std::fs::write(&file, connection.to_toml().unwrap()).unwrap();
+        let output = member
+            .command(&[
+                "connect",
+                "connection.toml",
+                "--fingerprint",
+                &connection.fingerprint().unwrap(),
+            ])
+            .output()
             .unwrap();
-        std::fs::write(
-            member.state.path().join("daemon.toml"),
-            config.to_toml().unwrap(),
-        )
-        .unwrap();
-        let bundle = member.workspace.path().join("public-kt.rce");
-        std::fs::write(&bundle, rtk_codec::to_vec(kt).unwrap()).unwrap();
-        member.done(&["install", "--kt-trust", bundle.to_str().unwrap()]);
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["installed"], true, "{reply}");
         member
     }
     fn command(&self, args: &[&str]) -> Command {
@@ -74,13 +77,18 @@ impl Member {
     }
     fn run(&self, args: &[&str]) -> Value {
         let output = self.command(args).output().unwrap();
-        let value: Value = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&output.stderr)));
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{:?}: {}",
+                args.first(),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
         value["reply"].clone()
     }
     fn done(&self, args: &[&str]) -> Value {
         let reply = self.run(args);
-        assert_eq!(reply["status"], "completed", "{args:?}: {reply}");
+        assert_eq!(reply["status"], "completed", "{:?}: {reply}", args.first());
         reply["result"].clone()
     }
     /// Stop the daemon and wait until it let go of its keys, which it does after it answered.
@@ -715,11 +723,8 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
     // very same request and proof must still work, even on another server start.
     let pending = new.run(&present);
     assert_eq!(pending["outcome"], "not-admitted", "{pending}");
-    let connection = rtk_sdk::provision::Connection {
-        broker: provision.clone(),
-        kt: kt.clone(),
-        witness_routes: Default::default(),
-    };
+    let connection =
+        rtkd_core::connection::read(&lost.state.path().join("connection.toml")).unwrap();
     check_device_history(&lost, &connection, &human, &org, &running).await;
     drop(lost);
     running.stop().await;
