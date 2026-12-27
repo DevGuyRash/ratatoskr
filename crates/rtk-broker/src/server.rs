@@ -175,7 +175,7 @@ where
         .export_keying_material(&mut exporter, EXPORTER_LABEL, None)
         .map_err(|_| BrokerError::Failed("TLS exporter"))?;
     let conn = Conn {
-        ip: peer.ip(),
+        ip: peer.ip().to_canonical(),
         exporter,
         permit: Arc::new(std::sync::Mutex::new(Some(permit))),
     };
@@ -958,15 +958,16 @@ where
         return not_found();
     };
     let shared = &server.shared;
+    let aggregate = relayed && server.relay_lookups.contains_key(&ip);
     let rate = shared.rates.feeds;
     let rate = crate::config::Rate {
         count: rate
             .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+            .saturating_mul(if aggregate { RELAY_RATE_MULTIPLIER } else { 1 }),
         ..rate
     };
     if !shared.limiter.allow(
-        if relayed { "ohttp-feed" } else { "feed" },
+        if aggregate { "ohttp-feed" } else { "feed" },
         &[(Subject::Address(ip), rate)],
         shared.now(),
     ) {
@@ -1013,15 +1014,16 @@ where
     J: JournalStore + Clone + 'static,
 {
     let shared = &server.shared;
+    let aggregate = relayed && server.relay_lookups.contains_key(&ip);
     let rate = shared.rates.directory_searches;
     let rate = crate::config::Rate {
         count: rate
             .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+            .saturating_mul(if aggregate { RELAY_RATE_MULTIPLIER } else { 1 }),
         ..rate
     };
     if !shared.limiter.allow(
-        if relayed {
+        if aggregate {
             "ohttp-directory-search"
         } else {
             "directory-search"
@@ -1135,7 +1137,11 @@ where
         &[(
             Subject::Address(conn.ip),
             crate::config::Rate {
-                count: rate.count.saturating_mul(RELAY_RATE_MULTIPLIER),
+                count: if server.relay_lookups.contains_key(&conn.ip) {
+                    rate.count.saturating_mul(RELAY_RATE_MULTIPLIER)
+                } else {
+                    rate.count
+                },
                 per_ms: rate.per_ms,
             },
         )],
@@ -1700,15 +1706,16 @@ where
     {
         return not_found();
     }
+    let aggregate = relayed && server.relay_lookups.contains_key(&ip);
     let rate = shared.rates.link_fetches;
     let rate = crate::config::Rate {
         count: rate
             .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+            .saturating_mul(if aggregate { RELAY_RATE_MULTIPLIER } else { 1 }),
         ..rate
     };
     if !shared.limiter.allow(
-        if relayed { "ohttp-links" } else { "links" },
+        if aggregate { "ohttp-links" } else { "links" },
         &[(Subject::Address(ip), rate)],
         shared.now(),
     ) {

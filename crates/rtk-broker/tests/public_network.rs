@@ -174,6 +174,19 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
     };
     assert!(error.to_string().contains("seed must match"), "{error}");
     config.operator.gateway_configs[0].key_config_digest = valid_digest;
+    // The declared egress uses its mapped spelling, the listener sees IPv4.
+    config
+        .oblivious_gateway
+        .as_mut()
+        .unwrap()
+        .relay_lookups
+        .insert(
+            std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+            rtk_broker::config::Rate {
+                count: 2,
+                per_ms: 60_000,
+            },
+        );
     config.rate.link_fetches.count = 0;
     config.rate.oblivious_requests.count = 1;
     config.rate.directory_searches.count = 1;
@@ -284,15 +297,13 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
     // Each miss spends one slot. Two declared egresses and direct traffic stay independent.
     config.rate.lookups.count = 1;
     let gateway_config = config.oblivious_gateway.as_mut().unwrap();
-    for address in [[127, 0, 0, 1], [127, 0, 0, 2]] {
-        gateway_config.relay_lookups.insert(
-            address.into(),
-            rtk_broker::config::Rate {
-                count: 2,
-                per_ms: 60_000,
-            },
-        );
-    }
+    gateway_config.relay_lookups.insert(
+        [127, 0, 0, 2].into(),
+        rtk_broker::config::Rate {
+            count: 2,
+            per_ms: 60_000,
+        },
+    );
     let broker = rtk_broker::launch(&config, false).await.unwrap();
     let first = Https::new(broker.local_addr, &env.ca);
     let mut second = Https::new(broker.local_addr, &env.ca);
@@ -316,6 +327,18 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
         404
     );
     assert_eq!(relayed_lookup(&ordinary, keys).await.0, 404);
+    assert_eq!(
+        ordinary
+            .request(
+                "POST",
+                "/v1/ohttp",
+                vec![0],
+                &[("content-type", "message/ohttp-req".into())]
+            )
+            .await
+            .status,
+        429
+    );
     let refusal = ordinary
         .request("POST", "/v1/kt/lookup", missing_handle(), &[])
         .await;

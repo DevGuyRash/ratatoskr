@@ -164,9 +164,20 @@ where
     }
 
     #[cfg(feature = "ohttp")]
-    pub(crate) fn relay_lookups(mut self, gateway: &crate::config::ObliviousGatewayConfig) -> Self {
-        self.relay_lookups.clone_from(&gateway.relay_lookups);
-        self
+    pub(crate) fn relay_lookups(
+        mut self,
+        gateway: &crate::config::ObliviousGatewayConfig,
+    ) -> crate::BrokerResult<Self> {
+        for (address, &rate) in &gateway.relay_lookups {
+            if self
+                .relay_lookups
+                .insert(address.to_canonical(), rate)
+                .is_some()
+            {
+                return Err(crate::BrokerError::Config("duplicate relay address".into()));
+            }
+        }
+        Ok(self)
     }
 
     /// Serve anonymous fetches through the same handlers as direct reads (§5, A4).

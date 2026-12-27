@@ -815,7 +815,7 @@ where
                     "relay lookup windows must be positive".into(),
                 ));
             }
-            broker.oblivious_gateways(gateways).relay_lookups(gateway)
+            broker.oblivious_gateways(gateways).relay_lookups(gateway)?
         }
         None => broker,
     };
