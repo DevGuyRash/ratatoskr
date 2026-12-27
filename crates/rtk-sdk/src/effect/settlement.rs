@@ -348,9 +348,7 @@ impl EffectRunner {
                         let log = log.clone();
                         move |ctx| {
                             if marked {
-                                return Ok(crate::evidence::holds(ctx, space, attempt)?
-                                    && crate::evidence::complete(ctx, space)?
-                                    && !needs_person(ctx, space, request, Some(attempt))?);
+                                return may_confirm_lookup(ctx, space, request, attempt);
                             }
                             covered(ctx, &log)
                         }
@@ -532,8 +530,12 @@ impl EffectRunner {
             .endpoint
             .run(move |ctx| {
                 if !holds_reconcile(ctx, space)?
-                    || (needs_person(ctx, space, request, Some(attempt))?
-                        && recovered_decision(ctx, space, request, attempt)?.is_none())
+                    || if marked {
+                        !may_confirm_lookup(ctx, space, request, attempt)?
+                    } else {
+                        needs_person(ctx, space, request, Some(attempt))?
+                            && recovered_decision(ctx, space, request, attempt)?.is_none()
+                    }
                 {
                     return Ok(None);
                 }
@@ -990,6 +992,30 @@ pub(super) fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option
         }
         _ => None,
     })
+}
+
+/// An unfinished attempt or a PB4 success can be confirmed by lookup.
+/// A different decision still needs a person (§19 step 4, §20.1).
+fn may_confirm_lookup(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<bool> {
+    if !crate::evidence::complete(ctx, space)?
+        || !crate::evidence::holds(ctx, space, attempt)?
+        || crate::rejoin::resync_held(ctx.tx, space)?
+        || missing_attempt(
+            ctx,
+            space,
+            request,
+            crate::outbound::effect_id(ctx.tx, space, request)?,
+        )?
+    {
+        return Ok(false);
+    }
+    Ok(!contradicts(ctx, space, request, attempt)?
+        || recovered_decision(ctx, space, request, attempt)? == Some(Resolution::ConfirmedDone))
 }
 
 /// Only recover an answer that agrees with a decision in the current signed
