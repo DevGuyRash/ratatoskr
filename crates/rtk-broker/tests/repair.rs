@@ -180,14 +180,11 @@ async fn scenario(env: Env) {
     broker.stop().await;
 }
 
-async fn close_during_pause(https: &Https, pause: failpoints::SleepHandle) {
+async fn close_during_pause(https: &Https, pause: &failpoints::SleepHandle) {
     use rtk_proto::Frame;
-    let pause = tokio::task::spawn_blocking(move || {
-        assert!(pause.wait_until_held(WAIT));
-        pause
-    })
-    .await
-    .unwrap();
+    // The serial driver runs on the test thread, outside the worker pool.
+    // Wait here before doing any database I/O on the paused runtime.
+    assert!(pause.wait_until_held(WAIT));
     https
         .frames(vec![
             Frame::wrap(2, &rtk_proto::SessionClose { reason: None }).unwrap(),
@@ -224,19 +221,14 @@ async fn cancelled_authority(env: Env) {
     };
     let pending =
         tokio::spawn(async move { client.frames(vec![Frame::wrap(1, &change).unwrap()]).await });
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while env
-        .query_count(Db::Authority, sql, std::slice::from_ref(&scope))
-        .await
-        == before
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "authority append becomes durable"
-        );
-        tokio::task::yield_now().await;
-    }
-    close_during_pause(&https, pause).await;
+    close_during_pause(&https, &pause).await;
+    assert!(
+        env.query_count(Db::Authority, sql, std::slice::from_ref(&scope))
+            .await
+            > before,
+        "commit is durable before release"
+    );
+    assert!(pause.is_held());
     failpoints::remove("journal.after_append");
     pending.await.unwrap();
     let response = member
@@ -778,9 +770,9 @@ async fn cancelled_send(env: Env) {
     let pending =
         tokio::spawn(async move { caller.frames(vec![Frame::wrap(1, &request).unwrap()]).await });
     let seq = before.annotation.statement.seq.0 + 1;
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while env
-        .query_count(
+    close_during_pause(&https, &pause).await;
+    assert!(
+        env.query_count(
             Db::Primary,
             "SELECT count(*) FROM space_log WHERE space_id = $1 AND seq = $2",
             &[
@@ -789,12 +781,10 @@ async fn cancelled_send(env: Env) {
             ],
         )
         .await
-        == 0
-    {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
-    close_during_pause(&https, pause).await;
+            > 0,
+        "commit is durable before release"
+    );
+    assert!(pause.is_held());
     failpoints::remove("broker.after_send_commit");
     pending.await.unwrap();
     let delivered = items_through(&mut online, seq, WAIT).await;
