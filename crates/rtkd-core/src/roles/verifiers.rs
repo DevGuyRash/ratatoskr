@@ -13,7 +13,9 @@ use rtk_broker::witnessing::WitnessNetwork;
 use rtk_crypto::{FileKeyStore, KeyStore, SigningKey, VerifyingKey};
 use rtk_custodian::{
     Custodian, CustodianConfig, StoreConfig,
-    verifier::{AuthorizeVote, Certificate, Installation, OnlineRequest, principal},
+    verifier::{
+        AuthorizeRequest, AuthorizeVote, Certificate, Installation, OnlineRequest, principal,
+    },
 };
 use rtk_env::{Clock, SystemClock};
 use rtk_proto::Signed;
@@ -253,12 +255,52 @@ impl Service {
 struct Progress {
     counter: u64,
     head: Option<AnchoredHead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step: Option<Signed<AuthorizeVote>>,
     frozen: Option<[u8; 32]>,
     accepted: Option<[u8; 32]>,
     activated: bool,
     halted: bool,
 }
 impl Progress {
+    /// Sign the exact epoch step before adopting its counter, even after
+    /// missing a boundary. The vote and head share one journal transaction.
+    fn enter(
+        &mut self,
+        config: rtk_secrets::ConfigId,
+        target: Epoch,
+        step: Option<&Signed<AuthorizeRequest>>,
+        signer: &SigningKey,
+    ) -> Result<bool> {
+        let current = self
+            .step
+            .as_ref()
+            .and_then(|v| v.statement.request.advance_to)
+            .unwrap_or(0);
+        if target.config != config || target.counter < current {
+            return Err(stale());
+        }
+        if target.counter == current {
+            return Ok(false);
+        }
+        let request = &step.ok_or_else(stale)?.statement;
+        if request.epoch.config != config || request.advance_to != Some(target.counter) {
+            return Err(stale());
+        }
+        check_step(request)?;
+        self.step = Some(
+            Signed::sign(
+                AuthorizeVote {
+                    verifier: principal(&signer.verifying_key()),
+                    request: request.clone(),
+                },
+                signer,
+            )
+            .map_err(domain)?,
+        );
+        Ok(true)
+    }
+
     fn live(&self, service: &Service) -> bool {
         !self.halted && self.frozen.is_none() && (service.previous.is_none() || self.activated)
     }
@@ -347,7 +389,7 @@ struct Member {
     db: Connection,
     service: Service,
     pins: Installation,
-    epoch: Epoch,
+    config: rtk_secrets::ConfigId,
 }
 impl Member {
     fn load(state: &Path) -> Result<Self> {
@@ -359,47 +401,44 @@ impl Member {
             .map_err(storage)?;
         let service: Service = rtk_codec::from_slice(&config).map_err(domain)?;
         let pins = service.validate(&signer.verifying_key())?;
-        let epoch = Epoch {
-            config: pins.set().map_err(domain)?.id,
-            counter: 0,
-        };
+        let config = pins.set().map_err(domain)?.id;
         Ok(Self {
             keys,
             signer,
             db,
             service,
             pins,
-            epoch,
+            config,
         })
     }
-    fn decide(&mut self, body: &[u8]) -> Result<Vec<u8>> {
-        let online: OnlineRequest = rtk_codec::from_slice_with_limits(
-            body,
-            rtk_codec::Limits {
-                max_size: 65536,
-                max_depth: 24,
-                max_seq_len: 256,
-            },
-        )
-        .map_err(domain)?;
-        let request = online
-            .request
-            .verify(&self.service.custodian)
-            .map_err(domain)?;
-        if request.epoch != self.epoch {
-            return Err(stale());
+    fn decide(&mut self, online: OnlineRequest) -> Result<Vec<u8>> {
+        let request = &online.request.statement;
+        if request.advance_to.is_some() {
+            check_step(request)?;
         }
         let (tx, mut progress) = Progress::load(&mut self.db, &self.keys)?;
         if !progress.live(&self.service) {
             return Err(stale());
         }
-        let mut changed = false;
+        let mut changed = progress.enter(
+            self.config,
+            request.epoch,
+            online.step.as_ref(),
+            &self.signer,
+        )?;
         if let Some(proposal) = &request.anchor {
             let previous = &proposal.previous;
             if request.release.is_some()
-                || previous.epoch != self.epoch
+                || previous.epoch.config != self.config
+                || previous.epoch > request.epoch
+                || (previous.epoch != request.epoch
+                    && (previous.digest != proposal.next_digest
+                        || online.step.as_ref().is_none_or(|s| {
+                            s.statement.epoch != previous.epoch
+                                || s.statement.advance_to != Some(request.epoch.counter)
+                        })))
                 || AnchorGuard::new(previous.clone())
-                    .commit_command(proposal.next_digest, self.epoch)
+                    .commit_command(proposal.next_digest, request.epoch)
                     .map_err(domain)?
                     != request.command
             {
@@ -408,6 +447,7 @@ impl Member {
             let next = AnchoredHead {
                 sequence: Seq(previous.sequence.0.checked_add(1).ok_or_else(stale)?),
                 digest: proposal.next_digest,
+                epoch: request.epoch,
                 ..previous.clone()
             };
             if progress.head.as_ref() != Some(&next) {
@@ -456,6 +496,22 @@ impl Member {
     }
 }
 
+/// The custodian clock can propose an hour, but it cannot advance a
+/// verifier beyond that verifier's own hour. A slow clock costs availability.
+fn check_step(request: &AuthorizeRequest) -> Result<()> {
+    let target = request.advance_to.ok_or_else(stale)?;
+    let hour = SystemClock.now().as_millis() / rtk_types::DurationMs::from_hours(1).as_millis();
+    if request.anchor.is_some()
+        || request.release.is_some()
+        || target <= request.epoch.counter
+        || target > hour
+        || request.command != request.epoch.command(target).map_err(domain)?
+    {
+        return Err(stale());
+    }
+    Ok(())
+}
+
 fn follow(
     pins: &Installation,
     known: Option<&AnchoredHead>,
@@ -500,6 +556,7 @@ fn follow(
 }
 #[derive(Clone)]
 struct Server {
+    custodian: VerifyingKey,
     member: Arc<Mutex<Member>>,
     compute: Arc<rtk_crypto::ComputePool>,
 }
@@ -509,7 +566,22 @@ async fn post_vote(
 ) -> std::result::Result<Vec<u8>, StatusCode> {
     server
         .compute
-        .submit(move || server.member.lock().map_err(|_| stale())?.decide(&body))
+        .submit(move || {
+            let online: OnlineRequest = rtk_codec::from_slice_with_limits(
+                &body,
+                rtk_codec::Limits {
+                    max_size: 65536,
+                    max_depth: 24,
+                    max_seq_len: 256,
+                },
+            )
+            .map_err(domain)?;
+            online.request.verify(&server.custodian).map_err(domain)?;
+            if let Some(step) = &online.step {
+                step.verify(&server.custodian).map_err(domain)?;
+            }
+            server.member.lock().map_err(|_| stale())?.decide(online)
+        })
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -520,6 +592,7 @@ pub async fn serve(state: &Path) -> Result<()> {
     let tls = member.service.listener.tls()?;
     let listener = tokio::net::TcpListener::bind(member.service.listener.listen).await?;
     let server = Server {
+        custodian: member.service.custodian,
         member: Arc::new(Mutex::new(member)),
         compute: custody::pool()?,
     };

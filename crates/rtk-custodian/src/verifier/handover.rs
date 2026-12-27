@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 pub struct Barrier {
     pub head: AnchoredHead,
     pub digest: TransitionDigest,
+    pub step: Option<Signed<super::AuthorizeRequest>>,
 }
 impl Statement for Barrier {
     fn statement_class(&self) -> StatementClass {
@@ -94,7 +95,8 @@ impl Custodian {
         &self,
         successor: VerifierSet,
     ) -> Result<(Signed<Barrier>, Certificate)> {
-        let durable = self.inner.durable.lock().await;
+        let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
         if let Some(reason) = &durable.halted {
             return Err(reason.clone().into());
         }
@@ -113,8 +115,9 @@ impl Custodian {
             },
         )?;
         let keys = self.inner.keys.clone();
+        let step = durable.step.clone();
         let signed = self
-            .compute(move || Signed::sign(Barrier { head, digest }, keys.device()))
+            .compute(move || Signed::sign(Barrier { head, digest, step }, keys.device()))
             .await??;
         Ok((signed, durable.certificate.clone()))
     }
@@ -170,9 +173,11 @@ impl Custodian {
         verifier.adopt(&digest, &signers, true)?;
         let counter = self.next_counter(&durable);
         let write = Write {
-            expected: Some((b.head.sequence.0, b.head.fencing)),
+            expected: Some(durable.head_record()),
             head: HeadRecord {
                 anchored: b.genesis()?,
+                pending: None,
+                step: None,
                 counter,
                 certificate: Vec::new(),
             },

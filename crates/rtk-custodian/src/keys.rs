@@ -229,10 +229,7 @@ impl CustodianKeys {
             )
             .map_err(|_| Error::new(Outcome::DecryptFailed, "custodian seeds do not open"))?;
         let seeds: Seeds = rtk_codec::from_slice(&plain).map_err(Error::unreadable)?;
-        let keys = Self::from_seeds(seeds, wrapped.wrap)?;
-        // A rotation that stopped before or after its commit left one wrapping key too many.
-        keys.destroy_replaced(store)?;
-        Ok(keys)
+        Self::from_seeds(seeds, wrapped.wrap)
     }
 
     fn wrap(
@@ -275,8 +272,7 @@ impl CustodianKeys {
         seeds.earlier.insert(0, current.public);
         seeds.first.get_or_insert(current.public);
         seeds.earlier.truncate(MAX_EARLIER);
-        // Left by a rotation that never committed: nothing was ever sealed under it.
-        store.remove(&wrap_name(index))?;
+        // A prepared rotation may still need this wrapping key after a restart.
         let wrapped = Self::wrap(&seeds, index, store, rng)?;
         Ok((Recipient::new(&seeds, index)?, wrapped))
     }
@@ -297,15 +293,19 @@ impl CustodianKeys {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
     }
 
-    /// Destroy the wrapping keys beside the one in force: with the last of them goes every way
-    /// to a replaced recipient key.
+    /// Adopt a verified rotation that finished during recovery.
+    pub(crate) fn recover_recipient(&self, recovered: &Self) {
+        *self
+            .recipient
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = recovered.recipient();
+    }
+
+    /// A prepared rotation still needs its next key. Only retire the previous one.
     pub(crate) fn destroy_replaced(&self, store: &dyn KeyStore) -> Result<()> {
         let index = self.recipient().wrap;
         if let Some(replaced) = index.checked_sub(1) {
             store.remove(&wrap_name(replaced))?;
-        }
-        if let Some(unused) = index.checked_add(1) {
-            store.remove(&wrap_name(unused))?;
         }
         Ok(())
     }

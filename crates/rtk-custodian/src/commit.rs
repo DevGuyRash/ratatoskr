@@ -4,8 +4,8 @@
 //! obtains a one-shot V authorization for exactly that root under the current anchored head,
 //! redeems it through `AnchorGuard::commit`, and writes records, head and V state in one store
 //! transaction that compare-and-sets the head's sequence and fencing token. Only after that
-//! write succeeds does the staged state become the custodian's state; a failed write discards
-//! it. At start the custodian recomputes the root from the stored records and halts when it is
+//! write succeeds does the staged state become the custodian's state. For installed V,
+//! the predecessor reserves exactly one sealed write before the first binding vote. At start the custodian recomputes the root from the stored records and halts when it is
 //! not the anchored digest (rollback or fork below the anchored head).
 use crate::error::{Error, Result};
 use crate::keys::CustodianKeys;
@@ -34,6 +34,7 @@ pub(crate) struct Txn<'s> {
     releases: Option<ReleaseBook>,
     reflection: Option<ReflectionBook>,
     issuance: Option<IssuanceState>,
+    deferred: BTreeMap<SecretHandleId, Option<Deferred>>,
     handles: BTreeMap<SecretHandleId, Option<HandleRecord>>,
     cells: BTreeMap<CellId, Option<CellRecord>>,
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
@@ -49,6 +50,7 @@ pub(crate) struct Txn<'s> {
     /// V authorizations the staged transitions need besides the anchored commit itself
     /// (registrations, activations, release commits), redeemed against the staged V state.
     pub(crate) verifier: Option<VerifierState>,
+    pub(crate) step: Option<Signed<crate::verifier::AuthorizeRequest>>,
 }
 
 macro_rules! single {
@@ -101,6 +103,7 @@ impl<'s> Txn<'s> {
             releases: None,
             reflection: None,
             issuance: None,
+            deferred: BTreeMap::new(),
             handles: BTreeMap::new(),
             cells: BTreeMap::new(),
             attempts: BTreeMap::new(),
@@ -114,6 +117,7 @@ impl<'s> Txn<'s> {
             authority: BTreeMap::new(),
             ledger: Vec::new(),
             verifier: None,
+            step: None,
         }
     }
     single!(meta, meta_mut, meta, Meta);
@@ -125,6 +129,15 @@ impl<'s> Txn<'s> {
         self.issuance
             .get_or_insert_with(|| self.base.issuance.clone())
     }
+    keyed!(
+        deferred,
+        deferred_mut,
+        put_deferred,
+        remove_deferred,
+        deferred,
+        SecretHandleId,
+        Deferred
+    );
     keyed!(
         handle,
         handle_mut,
@@ -300,6 +313,7 @@ impl<'s> Txn<'s> {
             releases: self.releases,
             reflection: self.reflection,
             issuance: self.issuance,
+            deferred: self.deferred,
             handles: self.handles,
             cells: self.cells,
             attempts: self.attempts,
@@ -313,6 +327,7 @@ impl<'s> Txn<'s> {
             authority: self.authority,
             ledger: self.ledger,
             verifier: self.verifier,
+            step: self.step,
         }
     }
 }
@@ -325,6 +340,7 @@ pub(crate) struct Changes {
     releases: Option<ReleaseBook>,
     reflection: Option<ReflectionBook>,
     issuance: Option<IssuanceState>,
+    deferred: BTreeMap<SecretHandleId, Option<Deferred>>,
     handles: BTreeMap<SecretHandleId, Option<HandleRecord>>,
     cells: BTreeMap<CellId, Option<CellRecord>>,
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
@@ -338,6 +354,7 @@ pub(crate) struct Changes {
     authority: BTreeMap<SecretHandleId, Option<AuthorityWatch>>,
     ledger: Vec<Signed<UseLedgerEntry>>,
     verifier: Option<VerifierState>,
+    step: Option<Signed<crate::verifier::AuthorizeRequest>>,
 }
 
 impl Changes {
@@ -348,6 +365,7 @@ impl Changes {
             && self.releases.is_none()
             && self.reflection.is_none()
             && self.issuance.is_none()
+            && self.deferred.is_empty()
             && self.handles.is_empty()
             && self.cells.is_empty()
             && self.attempts.is_empty()
@@ -376,6 +394,7 @@ mod key {
     pub(super) const RELEASES: &str = "releases";
     pub(super) const ISSUANCE: &str = "issuance";
     pub(super) const REFLECTION: &str = "reflection";
+    pub(super) const DEFERRED: &str = "deferred/";
     pub(super) const HANDLE: &str = "handle/";
     pub(super) const CELL: &str = "cell/";
     pub(super) const ATTEMPT: &str = "attempt/";
@@ -409,31 +428,71 @@ pub(crate) struct PendingCommit {
 }
 impl PendingCommit {
     pub(crate) async fn authorize(mut self, custodian: &crate::Custodian) -> Result<Prepared> {
-        // Avoid stranding a minority on a new head when a partition is already known.
-        if custodian
-            .inner
-            .verifier
-            .as_ref()
-            .is_some_and(|v| v.installed)
-        {
-            custodian.probe(&self.prepared.verifier).await?;
-        }
         let command = self
             .prepared
             .anchor
             .commit_command(self.digest, self.prepared.verifier.epoch())?;
-        let (authorization, proof) = custodian
-            .authorize_v(
-                &mut self.prepared.verifier,
+        let proposal = crate::verifier::CommitProposal {
+            previous: self.prepared.anchor.head().clone(),
+            next_digest: self.digest,
+        };
+        let (authorization, proof) = if custodian.installed() {
+            let request = crate::verifier::AuthorizeRequest {
+                custodian: custodian.identity().custodian_key,
+                id: AuthorizationId(custodian.random()),
+                epoch: self.prepared.verifier.epoch(),
                 command,
-                None,
-                Some(crate::verifier::CommitProposal {
-                    previous: self.prepared.anchor.head().clone(),
-                    next_digest: self.digest,
-                }),
-                &mut self.prepared.write.head.certificate,
-            )
-            .await?;
+                release: None,
+                anchor: Some(proposal),
+                advance_to: None,
+            };
+            let keys = custodian.inner.keys.clone();
+            let request = custodian
+                .compute(move || Signed::sign(request, keys.device()))
+                .await??;
+            let write = &mut self.prepared.write;
+            let mut head = write
+                .expected
+                .clone()
+                .ok_or_else(|| Error::failed("missing predecessor"))?;
+            let sealed = seal(
+                custodian.keys(),
+                INTENT,
+                &(&*write, &request),
+                custodian.rng().as_mut(),
+            )?;
+            head.pending = Some(sealed.into());
+            // Refuse an intent that the store's bounded decoder could not read back.
+            if rtk_codec::to_vec(&head)?.len() > rtk_codec::Limits::DEFAULT.max_size {
+                return Err(Error::new(Outcome::Overloaded, "prepared write too large"));
+            }
+            custodian
+                .inner
+                .store
+                .commit(Write {
+                    expected: write.expected.take(),
+                    head: head.clone(),
+                    puts: Vec::new(),
+                    deletes: Vec::new(),
+                    verifier: Vec::new(),
+                    seeds: None,
+                })
+                .await?;
+            write.expected = Some(head);
+            custodian
+                .vote(request, &mut self.prepared.verifier, write)
+                .await?
+        } else {
+            custodian
+                .authorize_v(
+                    &mut self.prepared.verifier,
+                    command,
+                    None,
+                    Some(proposal),
+                    None,
+                )
+                .await?
+        };
         rtk_env::failpoint!("custodian.commit.after_v_authorization")?;
         self.prepared.anchor.commit(
             self.presented,
@@ -448,6 +507,85 @@ impl PendingCommit {
     }
 }
 
+const INTENT: &str = "ratatoskr.custodian.prepared/1";
+
+impl crate::Custodian {
+    pub(crate) fn installed(&self) -> bool {
+        self.inner.verifier.as_ref().is_some_and(|v| v.installed)
+    }
+
+    async fn vote(
+        &self,
+        request: Signed<crate::verifier::AuthorizeRequest>,
+        verifier: &mut VerifierState,
+        write: &mut Write,
+    ) -> Result<(Authorization, QuorumEvidence)> {
+        self.inner
+            .verifier
+            .as_ref()
+            .filter(|v| v.installed)
+            .ok_or(Outcome::EpochStale)?
+            .client
+            .collect(
+                request,
+                verifier,
+                Some(&mut write.head.certificate),
+                write.head.step.as_ref(),
+            )
+            .await
+    }
+
+    /// Any deployment member can relay the original signed request. This
+    /// never re-runs the caller's decision or delivers the caller's result.
+    pub(crate) async fn finish_pending(
+        &self,
+        durable: &Durable,
+        mut head: HeadRecord,
+    ) -> Result<()> {
+        let sealed = head
+            .pending
+            .take()
+            .ok_or_else(|| Error::failed("missing intent"))?;
+        let (mut write, request): (Write, Signed<crate::verifier::AuthorizeRequest>) =
+            unseal(self.keys(), INTENT, &sealed)?;
+        if write.expected.as_ref() != Some(&head) || head != durable.head_record() {
+            return Err(Error::policy(
+                "prepared write does not match the anchored head",
+            ));
+        }
+        let mut digests = durable.digests.clone();
+        for (key, bytes) in &write.puts {
+            digests.insert(key.clone(), rtk_crypto::sha256(bytes));
+        }
+        for key in &write.deletes {
+            digests.remove(key);
+        }
+        let digest = root(&digests)?;
+        let mut anchor = AnchorGuard::new(write.head.anchored.clone());
+        let presented = anchor.head().fencing;
+        let mut verifier: VerifierState =
+            rtk_codec::from_slice(&write.verifier).map_err(Error::unreadable)?;
+        if verifier.epoch().config != durable.verifier.epoch().config
+            || request.statement.command != anchor.commit_command(digest, verifier.epoch())?
+        {
+            return Err(Outcome::EpochStale.into());
+        }
+        head.pending = Some(sealed);
+        write.expected = Some(head);
+        let (authorization, proof) = self.vote(request, &mut verifier, &mut write).await?;
+        anchor.commit(
+            presented,
+            digest,
+            &mut verifier,
+            &authorization,
+            Some(&proof),
+        )?;
+        write.head.anchored = anchor.head().clone();
+        write.verifier = rtk_codec::to_vec(&verifier)?;
+        self.inner.store.commit(write).await
+    }
+}
+
 /// The durable custodian: committed state, record digests, anchor and bootstrap V.
 pub(crate) struct Durable {
     pub state: State,
@@ -455,6 +593,7 @@ pub(crate) struct Durable {
     pub anchor: AnchorGuard,
     pub verifier: VerifierState,
     pub certificate: crate::verifier::Certificate,
+    pub step: Option<Signed<crate::verifier::AuthorizeRequest>>,
     /// The key-store counter value the anchored head records. Every commit records the next
     /// value and then advances the key store's monotonic counter to it, so a database restored
     /// behind the key store is detected at its next start (§4.6).
@@ -462,6 +601,8 @@ pub(crate) struct Durable {
     /// Why this custodian stopped committing, if it did: fenced off by a takeover, or a
     /// rollback or fork below its anchored head. A halted custodian refuses every operation.
     pub halted: Option<Outcome>,
+    /// COMMIT may still be in flight. Serialize with it before trusting a snapshot.
+    pub uncertain: bool,
 }
 
 pub(crate) fn verifier_set(keys: &CustodianKeys) -> Result<VerifierSet> {
@@ -560,6 +701,16 @@ fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
 }
 
 impl Durable {
+    pub(crate) fn head_record(&self) -> HeadRecord {
+        HeadRecord {
+            anchored: self.anchor.head().clone(),
+            certificate: self.certificate.clone(),
+            counter: self.counter,
+            step: self.step.clone(),
+            pending: None,
+        }
+    }
+
     /// A fresh custodian's first state: genesis head at sequence 0, fencing token 1.
     pub(crate) fn genesis(
         keys: &CustodianKeys,
@@ -572,7 +723,9 @@ impl Durable {
         })?;
         let digests = BTreeMap::new();
         let head = HeadRecord {
+            pending: None,
             certificate: Vec::new(),
+            step: None,
             anchored: rtk_secrets::epoch::AnchoredHead {
                 epoch: verifier.epoch(),
                 sequence: rtk_types::Seq(0),
@@ -585,11 +738,13 @@ impl Durable {
             Self {
                 state: State::new(keys.custodian_key()),
                 certificate: Vec::new(),
+                step: None,
                 digests,
                 anchor: AnchorGuard::new(head.anchored.clone()),
                 verifier,
                 counter,
                 halted: None,
+                uncertain: false,
             },
             head,
         ))
@@ -626,7 +781,9 @@ impl Durable {
             verifier,
             counter: head.counter,
             certificate: head.certificate,
+            step: head.step,
             halted,
+            uncertain: false,
         })
     }
 
@@ -647,7 +804,10 @@ impl Durable {
             key::REFLECTION => state.reflection = unseal(keys, name, sealed)?,
             key::ISSUANCE => state.issuance = unseal(keys, name, sealed)?,
             _ => {
-                if let Some(id) = local.strip_prefix(key::HANDLE) {
+                if let Some(id) = local.strip_prefix(key::DEFERRED) {
+                    let id = SecretHandleId::from_bytes(parse_hex(id)?);
+                    state.deferred.insert(id, unseal(keys, name, sealed)?);
+                } else if let Some(id) = local.strip_prefix(key::HANDLE) {
                     let id = SecretHandleId::from_bytes(parse_hex(id)?);
                     state.handles.insert(id, unseal(keys, name, sealed)?);
                 } else if let Some(id) = local.strip_prefix(key::CELL) {
@@ -751,7 +911,7 @@ impl Durable {
         let mut digests = self.digests.clone();
         let mut put = |name: String, sealed: Vec<u8>, digests: &mut BTreeMap<String, [u8; 32]>| {
             digests.insert(name.clone(), rtk_crypto::sha256(&sealed));
-            puts.push((name, sealed));
+            puts.push((name, sealed.into()));
         };
         macro_rules! single {
             ($field:ident, $key:expr) => {
@@ -786,6 +946,9 @@ impl Durable {
                 }
             };
         }
+        keyed!(deferred, key::DEFERRED, |id: &SecretHandleId| hex(
+            id.as_bytes()
+        ));
         keyed!(handles, key::HANDLE, |id: &SecretHandleId| hex(
             id.as_bytes()
         ));
@@ -831,8 +994,10 @@ impl Durable {
             None => previous.fencing,
         };
         let write = Write {
-            expected: Some((previous.sequence.0, previous.fencing)),
+            expected: Some(self.head_record()),
             head: HeadRecord {
+                pending: None,
+                step: changes.step.clone().or_else(|| self.step.clone()),
                 certificate: self.certificate.clone(),
                 anchored: anchor.head().clone(),
                 counter,
@@ -871,11 +1036,12 @@ impl Durable {
             counter,
         } = prepared;
         let certificate = write.head.certificate.clone();
+        let step = write.head.step.clone();
         if let Err(e) = store.commit(write).await {
             // Never serve a possibly stale view if a lost COMMIT reply
-            // could not be resolved under the head lock. Reopen verifies it.
+            // could not be resolved under the head lock. The next call rechecks.
             if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) {
-                self.halted = Some(e.outcome.clone());
+                self.uncertain = true;
             }
             if e.outcome == Outcome::Fenced {
                 tracing::warn!("custodian fenced off: another custodian holds the anchored head");
@@ -884,6 +1050,7 @@ impl Durable {
             return Err(e);
         }
         self.certificate = certificate;
+        self.step = step;
         self.publish(changes, digests, anchor, verifier);
         self.counter = counter;
         Ok(())
@@ -927,6 +1094,7 @@ impl Durable {
                 }
             }
         }
+        apply(&mut state.deferred, changes.deferred);
         apply(&mut state.handles, changes.handles);
         apply(&mut state.cells, changes.cells);
         apply(&mut state.attempts, changes.attempts);

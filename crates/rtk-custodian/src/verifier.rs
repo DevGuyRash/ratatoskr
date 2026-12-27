@@ -26,6 +26,8 @@ pub struct AuthorizeRequest {
     pub command: [u8; 32],
     pub release: Option<ReleaseId>,
     pub anchor: Option<CommitProposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advance_to: Option<u64>,
 }
 /// The signed anchor proposal lets V enforce its own single-headed CAS. The commit
 /// command is recomputed from these fields; opaque command hashes alone cannot fence forks.
@@ -62,7 +64,7 @@ pub struct VerifierEndpoint {
 /// never resets stored authorization history: a configuration mismatch returns epoch-stale.
 pub struct VerifierConfig {
     pub(crate) set: rtk_secrets::epoch::VerifierSet,
-    client: VClient,
+    pub(crate) client: VClient,
     pub(crate) installed: bool,
 }
 impl VerifierConfig {
@@ -116,14 +118,15 @@ impl VClient {
         request: Signed<AuthorizeRequest>,
         state: &mut VerifierState,
     ) -> Result<(Authorization, QuorumEvidence)> {
-        self.collect(request, state, None).await
+        self.collect(request, state, None, None).await
     }
 
-    async fn collect(
+    pub(crate) async fn collect(
         &self,
         request: Signed<AuthorizeRequest>,
         state: &mut VerifierState,
         certificate: Option<&mut Certificate>,
+        step: Option<&Signed<AuthorizeRequest>>,
     ) -> Result<(Authorization, QuorumEvidence)> {
         if request.statement.epoch != state.epoch() {
             return Err(Outcome::EpochStale.into());
@@ -142,6 +145,7 @@ impl VClient {
             Some(previous) => rtk_codec::to_vec(&OnlineRequest {
                 request: request.clone(),
                 previous: previous.to_vec(),
+                step: step.cloned(),
             })?,
         };
         let expected = request.statement;
@@ -227,7 +231,7 @@ impl crate::Custodian {
         command: [u8; 32],
         release: Option<ReleaseId>,
         anchor: Option<CommitProposal>,
-        certificate: &mut Certificate,
+        step: Option<&Signed<AuthorizeRequest>>,
     ) -> Result<(Authorization, QuorumEvidence)> {
         match &self.inner.verifier {
             Some(config) => {
@@ -238,14 +242,21 @@ impl crate::Custodian {
                     command,
                     release,
                     anchor,
+                    advance_to: None,
                 };
                 let keys = self.inner.keys.clone();
                 let request = self
                     .compute(move || Signed::sign(request, keys.device()))
                     .await??;
+                let mut certificate = Vec::new();
                 config
                     .client
-                    .collect(request, state, config.installed.then_some(certificate))
+                    .collect(
+                        request,
+                        state,
+                        config.installed.then_some(&mut certificate),
+                        step,
+                    )
                     .await
             }
             None => crate::commit::authorize(
@@ -274,6 +285,7 @@ pub type Certificate = Vec<Signed<AuthorizeVote>>;
 pub struct OnlineRequest {
     pub request: Signed<AuthorizeRequest>,
     pub previous: Certificate,
+    pub step: Option<Signed<AuthorizeRequest>>,
 }
 
 /// Public pins written by the offline installer after A3 declaration checks. The
@@ -386,22 +398,20 @@ impl Installation {
 impl crate::Custodian {
     /// Fresh, non-redeemable online probe. Never persists a test authorization.
     pub async fn check_verifiers(&self) -> Result<(Epoch, usize)> {
-        let durable = self.inner.durable.lock().await;
+        let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
         if let Some(outcome) = &durable.halted {
             return Err(outcome.clone().into());
         }
         if self.inner.verifier.is_none() {
             return Err(Outcome::EpochStale.into());
         }
-        Ok((
-            durable.verifier.epoch(),
-            self.probe(&durable.verifier).await?,
-        ))
+        Ok((durable.verifier.epoch(), self.probe(&durable).await?))
     }
-    pub(crate) async fn probe(&self, verifier: &VerifierState) -> Result<usize> {
-        let mut state = verifier.clone();
+    async fn probe(&self, durable: &crate::commit::Durable) -> Result<usize> {
+        let mut state = durable.verifier.clone();
         let (_, proof) = self
-            .authorize_v(&mut state, self.random(), None, None, &mut Vec::new())
+            .authorize_v(&mut state, self.random(), None, None, durable.step.as_ref())
             .await?;
         Ok(proof.signers.len())
     }

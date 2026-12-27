@@ -20,9 +20,18 @@ const INFO: &[u8] = b"ratatoskr.daemon.secret-policy-issuer";
 static WRITERS: std::sync::Mutex<BTreeMap<SecretHandleId, Weak<tokio::sync::Mutex<()>>>> =
     std::sync::Mutex::new(BTreeMap::new());
 
+/// Rotation takes the exclusive side from inventory through the key change.
+/// All ordinary writers can still proceed independently.
+pub(crate) static ROTATION: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Hold the writer lock of one secret's record across the custodian and broker calls of its
 /// ceremony or reveal. Writers of other secrets, and every other proposal, never wait on it.
-pub(crate) async fn lock(handle: SecretHandleId) -> tokio::sync::OwnedMutexGuard<()> {
+pub(crate) async fn lock(
+    handle: SecretHandleId,
+) -> (
+    tokio::sync::RwLockReadGuard<'static, ()>,
+    tokio::sync::OwnedMutexGuard<()>,
+) {
     let writer = {
         let mut writers = WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
         writers.retain(|_, writer| writer.strong_count() > 0);
@@ -35,7 +44,8 @@ pub(crate) async fn lock(handle: SecretHandleId) -> tokio::sync::OwnedMutexGuard
             }
         }
     };
-    writer.lock_owned().await
+    let guard = writer.lock_owned().await;
+    (ROTATION.read().await, guard)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -341,6 +351,54 @@ fn proposals(state: &Path) -> impl Iterator<Item = Result<Record>> {
                 .transpose()
         })
     })
+}
+
+/// Keep the sealed copy until first use. In particular a local custodian
+/// may only accept it later, for a confined execution cell.
+pub(crate) fn unopened(
+    state: &Path,
+    key: rtk_crypto::X25519Public,
+) -> Result<Vec<(UsePolicy, SecretEnvelope)>> {
+    let mut copies = Vec::new();
+    let mut bytes = 0usize;
+    let mut add = |policy: UsePolicy, payload: Option<SecretPayload>| -> Result<()> {
+        let Some(envelope) =
+            payload.and_then(|p| p.envelopes.into_iter().find(|e| e.custodian_key == key))
+        else {
+            return Ok(());
+        };
+        if load_end(state, policy.handle)?.is_some() {
+            return Ok(());
+        }
+        let copy = (policy, envelope);
+        bytes = bytes.saturating_add(
+            rtk_codec::to_vec(&copy)
+                .map_err(crate::custody::domain)?
+                .len(),
+        );
+        if bytes > rtk_custodian::protocol::MAX_CALL_BYTES {
+            return Err(Error::refused(
+                Outcome::Overloaded,
+                "too many unopened envelopes for one rotation; use or retire secrets first",
+            ));
+        }
+        copies.push(copy);
+        Ok(())
+    };
+    for entry in proposals(state) {
+        let record = entry?;
+        if !record.held {
+            add(record.policy, record.payload)?;
+        }
+    }
+    for handle in received(state) {
+        if let Some(record) = load_received(state, handle?)?
+            && !record.facts.held_before
+        {
+            add(record.policy, record.payload)?;
+        }
+    }
+    Ok(copies)
 }
 
 /// The secrets with an exchange nobody has finished, and its request.

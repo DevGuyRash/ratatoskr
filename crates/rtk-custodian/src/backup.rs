@@ -178,6 +178,13 @@ impl Custodian {
                     .values()
                     .map(|pending| pending.principal)
                     .collect();
+                // Key rotation can carry an unopened envelope. It is not
+                // an accepted record and cannot enter a backup either.
+                for deferred in state.deferred.values() {
+                    if let Ok(who) = self.inner.keys.local_recipient(&deferred.policy) {
+                        omitted.insert(who.principal);
+                    }
+                }
                 let mut omitted_secrets = BTreeSet::new();
                 for (&handle, record) in &state.handles {
                     let policy = &record.bundle.policy;
@@ -237,7 +244,12 @@ impl Custodian {
                     retired,
                     omitted,
                     omitted_secrets,
-                    state.pending.keys().copied().collect::<Vec<_>>(),
+                    state
+                        .pending
+                        .keys()
+                        .chain(state.deferred.keys())
+                        .copied()
+                        .collect::<Vec<_>>(),
                     state.meta.certifier,
                 ))
             })
@@ -331,10 +343,14 @@ impl Custodian {
     /// [`Custodian::resume_without_restore`] when the restore could not be kept.
     pub async fn stop_for_restore(&self) -> Result<()> {
         let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
         if let Some(outcome) = &durable.halted {
             return Err(Error::new(outcome.clone(), "custodian halted"));
         }
-        if !durable.state.handles.is_empty() || !durable.state.pending.is_empty() {
+        if !durable.state.handles.is_empty()
+            || !durable.state.pending.is_empty()
+            || !durable.state.deferred.is_empty()
+        {
             return Err(Error::new(
                 Outcome::PolicyDenied,
                 "a restore goes only into a custodian that holds no secret",
