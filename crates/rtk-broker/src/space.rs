@@ -6189,6 +6189,7 @@ where
             if !value.asked_by(&caller) && !value.approved_by(&caller) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
+            #[cfg(feature = "gateway-links")]
             if value.asked_by(&caller)
                 && value.phase == JoinPhase::AwaitApproval
                 && value.sealed.is_empty()

@@ -358,17 +358,24 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
     let broker = rtk_broker::launch(&config, false).await.unwrap();
     let mut ordinary = Https::new(broker.local_addr, &env.ca);
     ordinary.local_address = Some([127, 0, 0, 3].into());
-    let mut statuses = Vec::new();
-    for path in ["/v1/directory", "/l/missing"] {
-        for _ in 0..2 {
-            statuses.push(relayed_read(&ordinary, keys, "GET", path).await.0);
+    for (path, first) in [
+        ("/v1/directory", 200),
+        #[cfg(feature = "gateway-links")]
+        ("/l/missing", 404),
+    ] {
+        for expected in [first, 429] {
+            assert_eq!(
+                relayed_read(&ordinary, keys, "GET", path).await.0,
+                expected,
+                "{path}"
+            );
         }
     }
     // Feeds are outside the gateway allowlist, even with a well-formed space ID.
     let feed = "/v1/feeds/00000000000000000000000000000001.json";
-    for _ in 0..2 {
+    for direct in [404, 429] {
         let (encrypted, _) = encapsulate(keys, "GET", feed, false, false);
-        statuses.push(
+        assert_eq!(
             ordinary
                 .request(
                     "POST",
@@ -378,8 +385,12 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
                 )
                 .await
                 .status,
+            404
         );
-        statuses.push(ordinary.request("GET", feed, vec![], &[]).await.status);
+        assert_eq!(
+            ordinary.request("GET", feed, vec![], &[]).await.status,
+            direct
+        );
     }
     broker.shutdown().await;
 
@@ -390,15 +401,10 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
         let broker = rtk_broker::launch(&config, false).await.unwrap();
         let client = Https::new(([127, 0, 0, 1], broker.local_addr.port()).into(), &env.ca);
         for _ in 0..2 {
-            statuses.push(relayed_lookup(&client, keys).await.0);
+            assert_eq!(relayed_lookup(&client, keys).await.0, 404);
         }
         broker.shutdown().await;
     }
-    let mut expected = vec![200, 429, 404, 429, 404, 404, 404, 429];
-    if cfg!(target_os = "linux") {
-        expected.extend([404, 404]);
-    }
-    assert_eq!(statuses, expected);
 }
 
 #[tokio::test]
