@@ -1463,12 +1463,10 @@ impl Endpoint {
                 let (device, key, handoff) = match (opened, kt) {
                     // Its sender may have sent it before it knew that the log shows it. What the
                     // log says now decides, not how old the proof in the card is.
-                    (Err(error), Some(kt)) if error.outcome() == Outcome::NotAdmitted => {
-                        let asked = rtk_kt::LookupIdentifier::Principal(sender);
-                        let asked = rtk_codec::to_vec(&asked)?;
-                        let proof =
-                            crate::transparency::fetch_proof_of(&kt.network, &kt.broker, asked)
-                                .await?;
+                    (Err(error), Some(kt))
+                        if matches!(error.outcome(), Outcome::NotAdmitted | Outcome::PolicyInputStale) =>
+                    {
+                        let (_, proof) = self.proof_of_stranger(kt, sender).await?;
                         self.run_changed(move |ctx| open(ctx, id, sender, &bytes, Some(proof)))
                             .await?
                     }

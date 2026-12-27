@@ -1623,12 +1623,13 @@ fn read_file(receiver: &Machine, space: &str, name: &str, bytes: &[u8]) {
     assert_eq!(chunk["data"], data_encoding::BASE64.encode(bytes));
 }
 
-fn accept_partner_group(guest: &Machine, controller: &second_device::SecondDevice, space: &str) {
+fn accept_partner_group(guest: &Machine, sender: &str, controller: &second_device::SecondDevice, space: &str) {
     let proposal = guest.wait_within(INTRODUCED, &["airlock", "list"], |airlock| {
         let invitation = airlock["held"]
             .as_array()?
             .iter()
             .find(|held| held["space"] == space)?;
+        assert_eq!(invitation["sender"], sender);
         invitation["proposal"].as_str().map(str::to_owned)
     });
     let ask = json!({"proposal": proposal}).to_string();
@@ -1679,7 +1680,7 @@ fn partner_guest(
         "/join/redeemers/0",
         view["code"].as_str().unwrap(),
     );
-    accept_partner_group(guest, controller, space);
+    accept_partner_group(guest, host.done(&["up"])["principal"].as_str().unwrap(), controller, space);
     say(guest, space, "one guest from another server");
     hears(host, "one guest from another server");
     say(host, space, "hello to our visitor");
@@ -1824,7 +1825,10 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
         made["space"].as_str().map(str::to_owned)
     });
     here.machine.done(&["invite", &group, &nils_id]);
-    accept_partner_group(&nils, &controller, &group);
+    // The operator just linked a phone. A card sent before witnesses cover
+    // that update must become usable without a second invitation.
+    let sender = here.machine.done(&["up"]);
+    accept_partner_group(&nils, sender["principal"].as_str().unwrap(), &controller, &group);
     say(&nils, &group, "a member of both spaces");
     hears(&here.machine, "a member of both spaces");
     here.machine.done(&["space", "remove", &group, &nils_id]);
