@@ -633,7 +633,12 @@ async fn seat_in(world: &World, of_b: bool, seed: u64) -> Seat {
     Seat { member, client }
 }
 
-async fn guest_link(world: &World, alice: &Seat, space: SpaceId) -> (rtk_types::LinkId, String) {
+async fn guest_link(
+    world: &World,
+    alice: &Seat,
+    space: SpaceId,
+    expiry: rtk_types::Timestamp,
+) -> (rtk_types::LinkId, String) {
     use rtk_sdk::links::{JoinSpec, LinkCreate, LinkCredential};
     let host = &alice.member.endpoint;
     let main = host.space_info(space).await.unwrap().main_thread;
@@ -643,9 +648,7 @@ async fn guest_link(world: &World, alice: &Seat, space: SpaceId) -> (rtk_types::
         verb: rtk_links::LinkVerb::JoinGuest,
         mode: rtk_links::RetrievalMode::Once,
         messages: vec![],
-        expiry: host
-            .now()
-            .saturating_add(rtk_types::DurationMs::from_mins(30)),
+        expiry,
         rights: Default::default(),
         paste: false,
         drop: None,
@@ -712,9 +715,28 @@ async fn redemption_after_restart() {
     alice.client.register_endpoint_state().await.unwrap();
     let port = world.alices().addr.port();
     let network = sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[port]);
-    let (link, url) = guest_link(&world, &alice, space).await;
-    let (dead, dead_url) = guest_link(&world, &alice, space).await;
-    let (visitor, other) = (&bob.member.endpoint, &carol.member.endpoint);
+    let host = &alice.member.endpoint;
+    let expiry = host
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_secs(10));
+    let (expired, url) = guest_link(&world, &alice, space, expiry).await;
+    let other = &carol.member.endpoint;
+    let ticket = other.open_join_ticket(&url, None, &network).await.unwrap();
+    assert!(other.now() < expiry);
+    while other.now() < expiry {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let Err(error) = other.redeem_join_ticket(ticket).await else {
+        panic!("an expired ticket was accepted");
+    };
+    assert_eq!(error.outcome(), Outcome::NotAdmitted);
+    assert!(host.link_redeemers(expired).await.unwrap().is_empty());
+    let expiry = host
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(30));
+    let (link, url) = guest_link(&world, &alice, space, expiry).await;
+    let (dead, dead_url) = guest_link(&world, &alice, space, expiry).await;
+    let visitor = &bob.member.endpoint;
     let first = visitor
         .open_join_ticket(&url, None, &network)
         .await
@@ -791,7 +813,14 @@ async fn guest_ticket() {
     )
     .await;
     alice.client.register_endpoint_state().await.unwrap();
-    let (link, url) = guest_link(&world, &alice, space).await;
+    let (link, url) = guest_link(
+        &world,
+        &alice,
+        space,
+        host.now()
+            .saturating_add(rtk_types::DurationMs::from_mins(30)),
+    )
+    .await;
     let port = world.alices().addr.port();
     let network = sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[port]);
     let ticket = visitor
