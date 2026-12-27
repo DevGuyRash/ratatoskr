@@ -2690,6 +2690,9 @@ async fn acceptance_clock_skew(offset_millis: i64) {
             .state,
         RequestState::OperationallyClosed
     );
+    // The broker is busy once, so the acceptance goes out again after a while.
+    let sent = team.broker.send_attempts();
+    team.broker.overload_sends(1, false);
     let id = team
         .alice
         .endpoint
@@ -2700,8 +2703,17 @@ async fn acceptance_clock_skew(offset_millis: i64) {
         )
         .await
         .unwrap();
+    // It was previewed and signed with the clocks exactly that far apart. From here on this one
+    // runs, because on a clock that stands still that while never passes.
+    let runs = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            local_clock.advance(DurationMs::from_millis(20));
+        }
+    });
     team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
         .await;
+    assert!(team.broker.send_attempts() >= sent + 2);
     for member in [&team.alice, &team.bob, &team.carol] {
         let snapshot = member
             .endpoint
@@ -2715,6 +2727,7 @@ async fn acceptance_clock_skew(offset_millis: i64) {
         );
     }
     team.close().await;
+    runs.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
