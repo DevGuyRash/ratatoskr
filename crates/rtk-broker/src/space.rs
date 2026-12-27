@@ -689,6 +689,8 @@ fn refuse(command: Command, error: BrokerError) {
 /// A request's ancestry record, kept so children can be checked against it (§6.4).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RequestRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submitted_epoch: Option<u64>,
     digest: AncestryDigest,
     hop_count: u32,
     effect_class: Option<EffectClass>,
@@ -3411,6 +3413,7 @@ where
                 .await?;
         }
         let record = RequestRecord {
+            submitted_epoch: Some(self.state.epoch),
             sibling,
             first_child: None,
             digest: header.ancestry_digest,
@@ -3456,7 +3459,10 @@ where
         };
         let own = record.principal == caller.principal;
         let mut children = false;
+        // The sealed handoff can prune an edge at any epoch change. Only a root
+        // submitted since the last cut guarantees the entire path is still shared.
         if own
+            && record.submitted_epoch == Some(self.state.epoch)
             && matches!(
                 header.claimed_state_change,
                 Some(StateChange::Cancel | StateChange::CancelDescendants)
