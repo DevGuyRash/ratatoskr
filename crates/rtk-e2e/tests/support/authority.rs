@@ -239,6 +239,10 @@ impl Daemon {
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
         let errors = tempfile::tempfile().unwrap();
         let mut child = tokio::process::Command::new(binary)
+            .env(
+                "RUST_LOG",
+                "off,rtk_service=warn,rtk_sdk=warn,rtk_join=debug",
+            )
             .args(["run", "--state-dir"])
             .arg(state)
             .arg("--token-stdin")

@@ -1113,6 +1113,7 @@ async fn join(
             ),
             _ => domain(error),
         })?;
+    tracing::debug!(target:"rtk_join", %space, "verified the space card");
     // The request introduces this principal to an approver that may never have met it.
     if let Some(kt) = &kt {
         endpoint
@@ -1121,11 +1122,13 @@ async fn join(
             .await
             .map_err(domain)?;
     }
+    tracing::debug!(target:"rtk_join", %space, "refreshed the requester");
     let sealed = endpoint
         .endpoint()
         .prepare_join_request_with_key(space, request, key, input.note)
         .await
         .map_err(domain)?;
+    tracing::debug!(target:"rtk_join", %space, "prepared the request");
     let asked = endpoint.endpoint().join_request(request).await;
     let code = asked.map_err(domain)?.code;
     let progress = endpoint
