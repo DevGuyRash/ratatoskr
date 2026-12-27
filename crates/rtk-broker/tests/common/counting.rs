@@ -84,6 +84,8 @@ pub struct Counting<S> {
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
+    fail_after_fence: Arc<Mutex<Option<(Scope, bool)>>>,
+    heads: Arc<Mutex<Vec<Scope>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, StandingReads>>>,
@@ -108,6 +110,8 @@ impl<S> Counting<S> {
             reads: Arc::default(),
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
+            fail_after_fence: Arc::default(),
+            heads: Arc::default(),
             scopes_before_failure: Arc::default(),
             unavailable: Arc::default(),
             standing_reads: Arc::default(),
@@ -181,6 +185,18 @@ impl<S> Counting<S> {
 
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
         std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+
+    pub fn withhold_after_fence(&self, scope: Scope) {
+        *self.fail_after_fence.lock().unwrap() = Some((scope, false));
+    }
+
+    pub fn restore_reads(&self) {
+        *self.fail_after_fence.lock().unwrap() = None;
+    }
+
+    pub fn take_heads(&self) -> Vec<Scope> {
+        std::mem::take(&mut *self.heads.lock().unwrap())
     }
 
     pub fn fail_scopes_after(&self, successes: usize) {
@@ -638,6 +654,7 @@ impl<S: JournalStore> JournalStore for Counting<S> {
     }
 
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
+        self.heads.lock().unwrap().push(scope);
         let stall = self
             .head_stall
             .lock()
@@ -650,14 +667,17 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.head(scope).await
     }
 
-    fn read_from(
+    async fn read_from(
         &self,
         scope: Scope,
         position: u64,
         max: usize,
-    ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send {
+    ) -> StoreResult<Vec<JournalEntry>> {
+        if *self.fail_after_fence.lock().unwrap() == Some((scope, true)) {
+            return Err(StoreError::Unavailable);
+        }
         self.reads.lock().unwrap().push((scope, position));
-        self.inner.read_from(scope, position, max)
+        self.inner.read_from(scope, position, max).await
     }
 
     fn find_dedup(
@@ -668,13 +688,20 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.find_dedup(scope, key)
     }
 
-    fn advance_generation(
+    async fn advance_generation(
         &self,
         scope: Scope,
         generation: Generation,
         holder: BrokerId,
-    ) -> impl Future<Output = StoreResult<()>> + Send {
-        self.inner.advance_generation(scope, generation, holder)
+    ) -> StoreResult<()> {
+        self.inner
+            .advance_generation(scope, generation, holder)
+            .await?;
+        let mut failure = self.fail_after_fence.lock().unwrap();
+        if *failure == Some((scope, false)) {
+            *failure = Some((scope, true));
+        }
+        Ok(())
     }
 
     async fn append_cas(
@@ -686,6 +713,9 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         dedup_key: DedupKey,
         body: Vec<u8>,
     ) -> StoreResult<AppendOutcome> {
+        if *self.fail_after_fence.lock().unwrap() == Some((scope, true)) {
+            return Err(StoreError::Unavailable);
+        }
         if matches!(scope, Scope::Space(_)) {
             // The caller already owns the apply fence, including the PG row lock.
             rtk_env::failpoints::rendezvous("broker.space_journal_append").await;
