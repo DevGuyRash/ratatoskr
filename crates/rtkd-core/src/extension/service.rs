@@ -53,7 +53,7 @@ const GRANT_WINDOW: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60)
 struct State {
     generation: Generation,
     // An automatic daemon restart can finish already journaled host work.
-    // Explicit installations and swaps retire that permission.
+    // Removals and swaps retire that permission.
     #[serde(default)]
     continuations_from: Option<Generation>,
     module_hash: Option<[u8; 32]>,
@@ -459,7 +459,7 @@ impl Extensions {
                 declaration: live.declaration,
             });
         }
-        self.start_instance(endpoint, client, namespace, &instance, false)
+        self.start_instance(endpoint, client, namespace, &instance)
             .await
     }
 
@@ -469,11 +469,10 @@ impl Extensions {
         client: &BrokerClient,
         namespace: &str,
         instance: &Instance,
-        recovering: bool,
     ) -> Result<Installation> {
         instance.role.clone().start().await?;
         let result = self
-            .install_locked(endpoint, client, namespace, instance, recovering)
+            .install_locked(endpoint, client, namespace, instance)
             .await;
         if result.is_err() {
             // A child that took part in a failed installation is never reused: the next
@@ -489,7 +488,6 @@ impl Extensions {
         client: &BrokerClient,
         namespace: &str,
         instance: &Instance,
-        recovering: bool,
     ) -> Result<Installation> {
         let space = instance.space;
         // The generation is durable before anything is installed under it, so a grant made
@@ -497,7 +495,7 @@ impl Extensions {
         let (generation, module_hash, checkpoint) = self
             .update(endpoint, space, instance.id, |state| {
                 state.generation.next().map(|next| {
-                    if recovering {
+                    if state.module_hash.is_some() {
                         state.continuations_from.get_or_insert(state.generation);
                     } else {
                         state.continuations_from = Some(next);
@@ -1536,12 +1534,13 @@ impl Extensions {
         let id = Self::instance_id(endpoint.device(), space, namespace)?;
         let eligible = |state: &State| {
             state.module_hash.is_some()
-                && admitted.generation >= state.continuations_from.unwrap_or(state.generation)
-                && admitted.generation <= state.generation
+                // Only the grant issuer's installation uses this counter.
                 && (permit.executor != endpoint.device()
-                    || state.outstanding.iter().any(|entry| {
-                        entry.request == permit.request && entry.generation == admitted.generation
-                    }))
+                    || (admitted.generation >= state.continuations_from.unwrap_or(state.generation)
+                        && admitted.generation <= state.generation
+                        && state.outstanding.iter().any(|entry| {
+                            entry.request == permit.request && entry.generation == admitted.generation
+                        })))
         };
         if !eligible(&Self::state(endpoint, space, id).await?) {
             return Err(fenced());
@@ -1577,7 +1576,7 @@ impl Extensions {
                 .statement
                 .principal;
             require_install_right(endpoint, space, principal).await?;
-            self.start_instance(endpoint, client, namespace, &instance, true)
+            self.start_instance(endpoint, client, namespace, &instance)
                 .await?;
         }
         let live = instance.running().ok_or_else(fenced)?;
@@ -1589,7 +1588,6 @@ impl Extensions {
                 .operation(&admitted.operation.name)
                 .map_err(domain)?
                 != &admitted.operation
-            || live.declaration.generation < admitted.generation
         {
             return Err(fenced());
         }
