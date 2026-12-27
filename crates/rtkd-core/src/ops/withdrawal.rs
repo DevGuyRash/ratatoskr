@@ -10,10 +10,9 @@ pub(super) async fn local(context: &DispatchContext, request: &Request) -> Resul
     let mechanism = match request {
         Request::Confirm(_) | Request::BridgeConfirm(_) => "ceremony.cli",
         Request::ConsentBridgeOptIn(_) => "consent.bridge-opt-in",
-        Request::ConsentReplace(_)
-        | Request::ConsentLoosen(_)
-        | Request::ConsentNarrow(_)
-        | Request::ConsentPublish(_) => "consent.manifest",
+        Request::ConsentReplace(_) | Request::ConsentLoosen(_) | Request::ConsentPublish(_) => {
+            "consent.manifest"
+        }
         Request::ConsentBrokerFilter(input) if !input.rules.is_empty() => "consent.manifest",
         Request::GatewayStart(_) | Request::GatewayExamine(_) => "reach.r1",
         Request::SecretReserve(_) => "secret.budget.sequenced",
