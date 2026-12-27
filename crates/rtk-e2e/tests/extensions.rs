@@ -3308,6 +3308,7 @@ async fn interrupted_e2_resumes_the_original_post_under_the_same_key() {
         .await;
     assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
     k.installation = k.e.install_namespace("test.net").await;
+    k.fake.set_lookup_outage(true);
     k.fake.queue(rtk_testkit::Disposition::FailBefore(503));
     let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
     assert!(matches!(
@@ -3316,6 +3317,9 @@ async fn interrupted_e2_resumes_the_original_post_under_the_same_key() {
     ));
     k.e.daemon.restart().await;
     assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let fresh = k.e.install_namespace("test.net").await;
+    assert!(fresh.generation > k.installation.generation);
+    k.fake.set_lookup_outage(false);
     k.result_with_duplicates(
         request,
         rtk_proto::ResultStatus::Completed,

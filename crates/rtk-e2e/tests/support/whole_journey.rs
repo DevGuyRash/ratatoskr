@@ -1124,7 +1124,7 @@ async fn continued_by_another_device(first: u32, replacement: u32) {
             attach(&b.daemon, &remote).await;
         }
         held = b.install_namespace("test.net").await.generation;
-        assert_eq!(held.0 as u64, u64::from(i + 1));
+        assert_eq!(held.0, u64::from(i + 1));
     }
     let request = b
         .submit_to(KEYED, 10, serde_json::json!({"order": ARGUMENT}))
