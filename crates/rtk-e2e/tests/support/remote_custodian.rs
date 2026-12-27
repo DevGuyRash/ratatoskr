@@ -106,48 +106,7 @@ fn records(directory: &Path, rtkd: &Path) {
 /// Connect the daemon in `state` to a custodian this machine itself runs, with the same commands:
 /// it works, and separates nothing.
 pub fn beside(rtkd: &Path, custodian: &Path, state: &Path) -> (support::Process, Value) {
-    let work = tempfile::tempdir_in(custodian).unwrap();
-    records(work.path(), rtkd);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let home = custodian.join("custodian");
-    let record = |name: &str| work.path().join("records").join(name).display().to_string();
-    let made = step(
-        rtkd,
-        &[
-            "init",
-            "--url",
-            &format!("https://127.0.0.1:{port}"),
-            "--address",
-            "127.0.0.1",
-        ],
-        &home,
-        None,
-    );
-    assert_eq!(made["states"], "SC-3", "without the records: {made}");
-    let recorded = step(
-        rtkd,
-        &[
-            "records",
-            "--release-trust",
-            &record("release-trust.rce"),
-            "--conformance",
-            &record("conformance.rce"),
-        ],
-        &home,
-        None,
-    );
-    assert_eq!(recorded["states"], "SC-1", "{recorded}");
-    let request = step(rtkd, &["request"], state, None);
-    let answer = step(
-        rtkd,
-        &["admit", "--code", request["code"].as_str().unwrap()],
-        &home,
-        request["handover"].as_str(),
-    );
+    let (home, port, answer) = provision(rtkd, rtkd, custodian, state);
     let mut serve = Command::new(rtkd);
     serve
         .args(["remote-custodian", "serve", "--state-dir"])
@@ -316,4 +275,58 @@ impl Drop for Machine {
             let _ = guest.join();
         }
     }
+}
+
+/// Register the build that will serve and admit this daemon.
+pub fn provision(
+    rtkd: &Path,
+    executable: &Path,
+    custodian: &Path,
+    state: &Path,
+) -> (PathBuf, u16, Value) {
+    let work = tempfile::tempdir_in(custodian).unwrap();
+    records(work.path(), executable);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let home = custodian.join("custodian");
+    let record = |name: &str| work.path().join("records").join(name).display().to_string();
+    let made = step(
+        rtkd,
+        &[
+            "init",
+            "--url",
+            &format!("https://127.0.0.1:{port}"),
+            "--address",
+            "127.0.0.1",
+        ],
+        &home,
+        None,
+    );
+    assert_eq!(made["states"], "SC-3", "without the records: {made}");
+    let recorded = step(
+        rtkd,
+        &[
+            "records",
+            "--release-trust",
+            &record("release-trust.rce"),
+            "--conformance",
+            &record("conformance.rce"),
+        ],
+        &home,
+        None,
+    );
+    if executable == rtkd {
+        assert_eq!(recorded["states"], "SC-1", "{recorded}");
+    }
+    let request = step(rtkd, &["request"], state, None);
+    let answer = step(
+        rtkd,
+        &["admit", "--code", request["code"].as_str().unwrap()],
+        &home,
+        request["handover"].as_str(),
+    );
+    (home, port, answer)
 }

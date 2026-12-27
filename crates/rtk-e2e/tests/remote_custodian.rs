@@ -212,3 +212,162 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
     tokio::task::block_in_place(|| machine.stop());
     remote::write_proof(&rtkd);
 }
+
+/// PRD §7.11. Only the machine marks are simulated. The daemon, both CLI invocations,
+/// TLS gate, local ingest, separate confirmation and signing adapter all run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_entry_at_the_remote_custodian() {
+    let unrelated = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &unrelated).await;
+    let rtkd = desk.binary.clone();
+    let cli = support::binary("rtk-cli", "rtk").await;
+    let mut metadata = documented_key();
+    metadata["origin"] = "import".into();
+    metadata["space"] = json!(desk.up.solo.space);
+    metadata["recipients"] = json!([desk.up.principal]);
+    metadata["policy"]["expiry"] = json!(
+        rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(rtk_types::DurationMs::from_days(1))
+    );
+    let plan = async |daemon: &Daemon| {
+        rtk(
+            daemon,
+            &[
+                "secret",
+                "put",
+                "--at-custodian",
+                "--metadata",
+                &metadata.to_string(),
+            ],
+        )
+        .await
+    };
+    let local = plan(&desk.daemon).await;
+    assert_eq!(local["outcome"], "capability-absent", "{local}");
+
+    drop(desk.daemon.process.take());
+    let state = desk.daemon.state.path();
+    let directory = rtk_testkit::private_tempdir().unwrap();
+    let (home, port, answer) = tokio::task::block_in_place(|| {
+        remote::provision(
+            &rtkd,
+            &std::env::current_exe().unwrap(),
+            directory.path(),
+            state,
+        )
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = home.clone();
+    let serving = tokio::spawn(async move {
+        rtkd_core::custody::remote_host::serve_fixture(&server, async {
+            let _ = stopped.await;
+        })
+        .await
+    });
+    eventually("the custodian listener", async || {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            Ok(())
+        } else {
+            Err(json!({"server_stopped": serving.is_finished()}))
+        }
+    })
+    .await;
+    let connected = tokio::task::block_in_place(|| {
+        remote::step(
+            &rtkd,
+            &["connect", "--code", answer["code"].as_str().unwrap()],
+            state,
+            answer["handover"].as_str(),
+        )
+    });
+    assert_eq!(connected["reached"], true, "{connected}");
+    desk.restart(None).await;
+    reports(&desk.daemon, CustodianClass::Sc1).await;
+    let prepared = plan(&desk.daemon).await;
+    assert_eq!(prepared["status"], "completed", "{prepared}");
+    let result = &prepared["result"];
+    assert!(result.get("custodian_socket").is_none());
+    let proposal = serde_json::from_value(result["proposal"].clone()).unwrap();
+    let view = completed(
+        desk.daemon
+            .call::<ops::ProposalGet>(&ProposalRequest { proposal })
+            .await,
+    );
+    let proposal = view.proposal.decode().unwrap();
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+    let handle = policy.handle;
+
+    let mut random = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+    let seed = zeroize::Zeroizing::new(data_encoding::HEXLOWER.encode(&random).into_bytes());
+    let key = ed25519_dalek::SigningKey::from_bytes(seed.as_slice().try_into().unwrap());
+    let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();
+    let file = home.join("seed");
+    std::fs::write(&file, &*seed).unwrap();
+    let enter = |id: &str| {
+        let answer = std::process::Command::new(&cli)
+            .env_clear()
+            .args(["--json", "--state-dir"])
+            .arg(&home)
+            .args(["secret", "put", "--entry", id, "--value-file"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        for bytes in [&answer.stdout, &answer.stderr] {
+            assert!(
+                !bytes
+                    .windows(seed.len())
+                    .any(|chunk| chunk == seed.as_slice())
+            );
+        }
+        let reply: Value = serde_json::from_slice(&answer.stdout).unwrap();
+        reply["reply"].clone()
+    };
+    let other = rtk_types::RequestId::from_bytes([0; 16]).to_string();
+    assert_eq!(enter(&other)["outcome"], "not-found");
+    let entry = result["entry"].as_str().unwrap();
+    let pending = enter(entry);
+    assert_eq!(
+        pending["outcome"], "imported, pending-activation",
+        "{pending}"
+    );
+    assert!(pending["reason"].as_str().unwrap().contains("backup"));
+    assert_eq!(pending["proposal_id"], result["proposal"]);
+    assert_eq!(enter(entry)["outcome"], "not-found");
+    let space = desk.up.solo.space;
+    assert_ne!(
+        signs(&desk.daemon, space, handle).await["status"],
+        "completed"
+    );
+    let confirmation = desk.confirm(&proposal).await;
+    completed(desk.daemon.call::<ops::Confirm>(&confirmation).await);
+    let used = signs(&desk.daemon, space, handle).await;
+    assert_eq!(used["status"], "completed", "{used}");
+    let (body, signature) = used["result"]["output"]["token"]
+        .as_str()
+        .unwrap()
+        .rsplit_once('.')
+        .unwrap();
+    let signature = data_encoding::BASE64URL_NOPAD
+        .decode(signature.as_bytes())
+        .unwrap();
+    key.verifying_key()
+        .verify_strict(
+            body.as_bytes(),
+            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+        )
+        .unwrap();
+    secret::scan_endpoint(&scanner, desk.daemon.process.as_ref().unwrap().child.id());
+    desk.stop().await;
+    assert!(
+        scanner
+            .scan_dir(desk.daemon.state.path())
+            .unwrap()
+            .is_empty()
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+}

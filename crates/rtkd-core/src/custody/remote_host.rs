@@ -413,6 +413,23 @@ pub async fn connect(state: &Path, typed: &str) -> Result<()> {
 
 /// Serve the custodian's use API until `stop`.
 pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
+    serve_on(state, stop, crate::second_device::host_mark).await
+}
+
+/// Exercise the server with a simulated second machine in the process tests.
+#[cfg(feature = "test-support")]
+pub async fn serve_fixture(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
+    serve_on(state, stop, |name| {
+        rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another"))
+    })
+    .await
+}
+
+async fn serve_on(
+    state: &Path,
+    stop: impl Future<Output = ()>,
+    mark: fn(rtk_types::PrincipalId) -> rtk_identity::HostMark,
+) -> Result<()> {
     let files = directory(state);
     let host: Host = load(&files.join(HOST), "remote custodian")?;
     let client = match std::fs::read(files.join(CLIENT)) {
@@ -444,7 +461,7 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
         server,
         TrustRoots::Private(vec![client.clone().into()]),
         vec![pin(&client)?],
-        crate::second_device::host_mark,
+        mark,
         stop,
     );
     let result = tokio::select! {
