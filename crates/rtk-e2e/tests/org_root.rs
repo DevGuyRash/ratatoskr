@@ -4,6 +4,8 @@
 #![cfg(unix)]
 #[path = "support/org_commands.rs"]
 mod org_commands;
+#[path = "support/witness.rs"]
+mod witness;
 use org_commands::{host, step};
 #[path = "support/authority.rs"]
 #[allow(dead_code)]
@@ -37,7 +39,8 @@ struct Member {
     workspace: tempfile::TempDir,
 }
 impl Member {
-    fn new(provision: &RemoteBrokerProvision, kt: &rtk_sdk::KtTrust) -> Self {
+    fn new(provision: &RemoteBrokerProvision, watched: &Watched) -> Self {
+        let kt = &watched.kt;
         let member = Self {
             state: tempfile::tempdir().unwrap(),
             workspace: tempfile::tempdir().unwrap(),
@@ -59,6 +62,17 @@ impl Member {
         let bundle = member.workspace.path().join("public-kt.rce");
         std::fs::write(&bundle, rtk_codec::to_vec(kt).unwrap()).unwrap();
         member.done(&["install", "--kt-trust", bundle.to_str().unwrap()]);
+        // The same private witness routes that connect installs alongside the pins.
+        let connection = rtk_sdk::provision::Connection {
+            broker: provision.clone(),
+            kt: kt.clone(),
+            witness_routes: watched.routes.clone(),
+        };
+        std::fs::write(
+            member.state.path().join("connection.toml"),
+            connection.to_toml().unwrap(),
+        )
+        .unwrap();
         member
     }
     fn command(&self, args: &[&str]) -> Command {
@@ -237,8 +251,15 @@ impl Offline {
     }
 }
 
+/// Each witness runs the shipped role with its own keys and state.
+struct Watched {
+    kt: rtk_sdk::KtTrust,
+    routes: std::collections::BTreeMap<String, rtk_sdk::provision::WitnessRoute>,
+    _roles: Vec<(rtkd_core::supervisor::Supervisor, tempfile::TempDir)>,
+}
+
 /// Certify the fixture's org with the shipped steps, its broker beside it.
-fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, rtk_sdk::KtTrust, PathBuf) {
+async fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, Watched, PathBuf) {
     let directory = tempfile::tempdir().unwrap();
     let path = |name: &str| directory.path().join(name);
     let make = |name: &str, signer: bool| {
@@ -305,11 +326,43 @@ fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, rtk_sdk::KtTrust
         anchor,
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
     };
-    let kt = rtk_sdk::KtTrust {
-        origin: format!("rtk.{}/kt/1", pins.namespace),
-        log_key: pins.kt_log,
-        vrf: pins.kt_vrf,
-        witnesses: rtk_sdk::local_broker::kt_trust(&broker).unwrap().witnesses,
+    let origin = format!("rtk.{}/kt/1", pins.namespace);
+    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
+    let ca = rtk_testkit::TestCa::new();
+    let mut roles = Vec::new();
+    let mut routes = std::collections::BTreeMap::new();
+    let mut records = Vec::new();
+    for seed in [71, 72] {
+        let registration = rtkd_core::roles::WitnessLogRegistration {
+            origin: origin.clone(),
+            key: pins.kt_log.clone(),
+        };
+        let (dir, role, record, address) = witness::witness(&binary, seed, registration, &ca).await;
+        routes.insert(
+            rtk_sdk::provision::witness_origin(&record).unwrap(),
+            rtk_sdk::provision::WitnessRoute {
+                addresses: vec![address.ip()],
+                ca: ca.cert_der().as_ref().to_vec(),
+            },
+        );
+        records.push(record);
+        roles.push((role, dir));
+    }
+    let host = rtk_sdk::local_broker::kt_trust(&broker)
+        .unwrap()
+        .witnesses
+        .host_operator;
+    let witnesses = rtk_kt::WitnessPolicy::new(2, records, host).unwrap();
+    witnesses.validate_pins().unwrap();
+    let kt = Watched {
+        kt: rtk_sdk::KtTrust {
+            origin,
+            log_key: pins.kt_log,
+            vrf: pins.kt_vrf,
+            witnesses,
+        },
+        routes,
+        _roles: roles,
     };
     let offline = Offline { directory, trust };
     // The fixture signed a configuration for another root; the tool's replaces it whole.
@@ -337,7 +390,7 @@ async fn learns(member: &Member, what: &str, holds: impl Fn(&Value) -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned_again() {
     let mut org = Org::new();
-    let (mut offline, mut provision, kt, broker) = certified(&mut org);
+    let (mut offline, mut provision, kt, broker) = certified(&mut org).await;
     let first = hex(provision.anchor.root);
     let running = host(&org).await;
     let publisher = Member::new(&provision, &kt);
@@ -549,7 +602,7 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority() {
     let mut org = Org::new();
-    let (offline, provision, kt, broker) = certified(&mut org);
+    let (offline, provision, kt, broker) = certified(&mut org).await;
     let running = host(&org).await;
     let lost = Member::new(&provision, &kt);
     let human = lost.enroll(&mut org, &running, 2).await;
@@ -627,7 +680,7 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
     let mut org = Org::new();
-    let (_offline, provision, kt, _broker) = certified(&mut org);
+    let (_offline, provision, kt, _broker) = certified(&mut org).await;
     let running = host(&org).await;
     let home = Member::new(&provision, &kt);
     let human = home.enroll(&mut org, &running, 2).await;
@@ -733,7 +786,7 @@ async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
 async fn the_orgs_own_authority_renews_its_members_and_nobody_it_revoked() {
     use rtk_types::DurationMs;
     let mut org = Org::new();
-    let (offline, provision, kt, _broker) = certified(&mut org);
+    let (offline, provision, kt, _broker) = certified(&mut org).await;
     let running = host(&org).await;
     let [present, away, revoked] = [(); 3].map(|()| Member::new(&provision, &kt));
     let start = SystemClock.now();
@@ -786,7 +839,7 @@ async fn the_authoritys_certificate_is_renewed_under_the_same_root() {
     use rtk_crypto::KeyStore;
     use rtk_types::DurationMs;
     let mut org = Org::new();
-    let (mut offline, mut provision, kt, broker) = certified(&mut org);
+    let (mut offline, mut provision, kt, broker) = certified(&mut org).await;
     // The same org a year later: its certificate has a minute left.
     let ends = SystemClock.now().saturating_add(DurationMs::from_mins(1));
     let mut trust = trust_of(&offline.trust);
@@ -901,7 +954,7 @@ impl Offline {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invited_person_fetches_the_backup_before_and_after_the_authority_restarts() {
     let mut org = Org::new();
-    let (offline, provision, kt, _) = certified(&mut org);
+    let (offline, provision, kt, _) = certified(&mut org).await;
     let running = host(&org).await;
     let home = Member::new(&provision, &kt);
     let (principal, code) = offline.invite(&org, &home);
@@ -960,7 +1013,7 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
     use serde_json::json;
     use std::time::Duration;
     let mut org = Org::new();
-    let (offline, provision, kt, _) = certified(&mut org);
+    let (offline, provision, kt, _) = certified(&mut org).await;
     let host = host(&org).await;
     let operator = |action: &str, args: &[&str]| {
         org_commands::operator(&org, &offline.path("operator"), action, args)
