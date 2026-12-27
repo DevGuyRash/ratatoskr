@@ -2292,9 +2292,11 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     match crate::endpoint::load_remote_provision(&state)? {
         Some(provision) => {
             custodian.pin_feed(provision.broker).map_err(domain)?;
-            if let Some(list) = crate::partners::installed(&state) {
-                crate::partners::pin_custodian(&custodian, &provision, list)?;
-            }
+            crate::partners::start_custodian(
+                &custodian,
+                &provision,
+                Ok(crate::partners::installed(&state)),
+            );
         }
         None => custodian
             .pin_feed(rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?)
