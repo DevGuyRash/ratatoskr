@@ -27,8 +27,12 @@ impl crate::Endpoint {
 
 impl BrokerClient {
     /// Only the agreeing organizer can request a new home check.
-    pub async fn check_opening_home(&self, destination: SpaceId) -> Result<()> {
-        let id = self
+    pub async fn check_opening_home(
+        &self,
+        destination: SpaceId,
+        directory: &crate::KtSource,
+    ) -> Result<()> {
+        let (id, members) = self
             .endpoint
             .run(move |ctx| {
                 let plan = prepared(ctx, destination)?.ok_or(Outcome::NotAdmitted)?;
@@ -38,9 +42,36 @@ impl BrokerClient {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 crate::identity_journal::require_high_risk(ctx)?;
-                agreement_id(&plan)
+                let id = agreement_id(&plan)?;
+                let active = super::live(ctx.tx, destination)?.is_some();
+                let mut members = Vec::new();
+                for person in plan.members {
+                    if person != plan.organizer
+                        && (!active
+                            || super::agreed_add(
+                                ctx.tx,
+                                destination,
+                                ctx.inner.device,
+                                person,
+                                None,
+                            )?)
+                    {
+                        members.push(person);
+                    }
+                }
+                Ok((id, members))
             })
             .await?;
+        // A current signed head alone does not renew a device's
+        // inclusion proof. Refresh at the pinned directory (§4.3).
+        if self
+            .endpoint
+            .refresh_old_lookups(directory, members)
+            .await?
+            != 0
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         crate::secret_gate::read_organizer_home(self, destination, id).await
     }
 }

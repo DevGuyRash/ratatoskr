@@ -37,6 +37,29 @@ pub async fn start_durable_node(cluster: &mut rtk_testkit::PgCluster, name: &str
     }
 }
 
+pub fn local_https(ca: Vec<u8>, origin: &str) -> rtk_net::Network {
+    use rtk_net::{Destination, InternalDestination, Network, NetworkPolicy, Protocol};
+    use std::sync::Arc;
+    let destination = Destination::parse(origin).unwrap();
+    let mut policy = NetworkPolicy::default();
+    policy.allowed_origins.insert(destination.origin().clone());
+    policy
+        .allowed_ports
+        .insert((Protocol::Https, destination.port()));
+    policy.internal_destinations.push(InternalDestination {
+        origin: destination.origin().clone(),
+        addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
+    });
+    let tls = rtk_net::tls::ClientTls::new(
+        rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
+        None,
+        None,
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls)
+}
+
 pub async fn binary(package: &'static str, name: &'static str) -> PathBuf {
     tokio::task::spawn_blocking(move || rtk_testkit::bin_path(package, name))
         .await

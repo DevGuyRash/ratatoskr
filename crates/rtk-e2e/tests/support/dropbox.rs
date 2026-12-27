@@ -1,31 +1,10 @@
 //! A holder posts to an existing plain drop box and a member sees it (§13.5).
+pub use crate::support::local_https as holder_trusting;
 use crate::support::{self, Daemon, completed};
 use rtk_api::{dto::*, ops};
 use rtk_links::urls::OpenUrl;
-use rtk_net::{Destination, InternalDestination, Network, NetworkPolicy, Protocol};
+use rtk_net::{Destination, Network};
 use rtk_types::{HasOutcome, Outcome};
-use std::sync::Arc;
-
-pub fn holder_trusting(ca: Vec<u8>, origin: &str) -> Network {
-    let destination = Destination::parse(origin).unwrap();
-    let mut policy = NetworkPolicy::default();
-    policy.allowed_origins.insert(destination.origin().clone());
-    policy
-        .allowed_ports
-        .insert((Protocol::Https, destination.port()));
-    policy.internal_destinations.push(InternalDestination {
-        origin: destination.origin().clone(),
-        addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
-    });
-    let tls = rtk_net::tls::ClientTls::new(
-        rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
-        None,
-        None,
-        Arc::new(rtk_env::SystemClock),
-    )
-    .unwrap();
-    Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls)
-}
 
 pub async fn creator(daemon: &Daemon, up: &UpResult) -> rtk_identity::DeviceCertificate {
     let devices = completed(

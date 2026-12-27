@@ -1368,13 +1368,20 @@ impl EndpointRuntime {
             ));
         }
         let route = provisioned_route(home, None).await?;
-        let client = rtk_sdk::BrokerClient::start_bootstrap(
-            self.endpoint.clone(),
-            routed_connector(&route)?,
-        );
+        let connector = routed_connector(&route)?;
+        let directory = match self.kt_source().await {
+            Some(source) => source,
+            None => {
+                let broker = route.origin()?;
+                let network =
+                    route.network(&rtk_net::Destination::parse(&broker).map_err(domain)?)?;
+                rtk_sdk::KtSource { broker, network }
+            }
+        };
+        let client = rtk_sdk::BrokerClient::start_bootstrap(self.endpoint.clone(), connector);
         let check = async {
             client.connected(std::time::Duration::from_secs(5)).await?;
-            client.check_opening_home(destination).await
+            client.check_opening_home(destination, &directory).await
         }
         .await;
         let _ = client.stop().await;

@@ -521,7 +521,18 @@ pub async fn separate_home(env: &Env, state: &std::path::Path) {
     let dir = env.path("home");
     let anchor = rtk_codec::from_slice(&fs::read(state.join("org.rce")).unwrap()).unwrap();
     let stores = Stores::named(env, "home").await;
-    crate::common::write_config_for(env, &dir, &stores, &[&anchor], "");
+    let config = crate::common::write_config_for(env, &dir, &stores, &[&anchor], "");
+    if fs::read_to_string(state.join("broker.toml"))
+        .unwrap()
+        .contains("member_operated_log = true")
+    {
+        let settings = fs::read_to_string(&config).unwrap();
+        fs::write(
+            config,
+            settings.replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1),
+        )
+        .unwrap();
+    }
     fs::rename(state.join("broker.seed"), dir.join("broker.seed")).unwrap();
     let holder = rtk_broker::BrokerKeys::load_or_create(&dir, rtk_broker::KT_KEY_NAME)
         .unwrap()

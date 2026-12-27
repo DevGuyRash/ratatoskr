@@ -436,7 +436,9 @@ async fn deployment_with_faults(
     }
     // Strangers know each other by the broker's own log alone, which its operator hands out with the
     // broker's address, as for a shipped server.
-    let log = (!introduced).then(|| {
+    // The mixed team must still be able to obtain witnessed lookups
+    // after several days. Use the actual service throughout that journey.
+    let log = (!introduced || agent.is_some()).then(|| {
         let text = std::fs::read_to_string(&broker_config).unwrap();
         let own = text.replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1);
         assert_ne!(text, own);
@@ -468,7 +470,7 @@ async fn deployment_with_faults(
             rtk_codec::to_vec(&remote).unwrap(),
         )
         .unwrap();
-        if !known.is_empty() {
+        if !known.is_empty() && log.is_none() {
             static_kt::pin(state.path());
         }
         if let Some(log) = &log {
@@ -494,8 +496,23 @@ async fn deployment_with_faults(
                     .unwrap();
             }
         } else if !known.is_empty() {
+            let live = log.as_ref().map(|_| {
+                let broker = format!("https://{address}");
+                let network = crate::support::local_https(remote.ca.clone(), &broker);
+                rtk_sdk::KtSource { broker, network }
+            });
             for (facts, identity) in known.iter().zip(&identities) {
-                endpoint.record_principal(facts.clone()).await.unwrap();
+                let mut facts = facts.clone();
+                if live.is_some() {
+                    facts.kt.clear();
+                }
+                endpoint.record_principal(facts).await.unwrap();
+                if let Some(log) = &live {
+                    endpoint
+                        .refresh_principal_kt(log, identity.credential.statement.principal_id)
+                        .await
+                        .unwrap();
+                }
                 // The mixed team tests a delayed Welcome. The controller
                 // declaration outlasts its one-day deputy assignment.
                 let days = if agent.is_some() { 4 } else { 1 };
