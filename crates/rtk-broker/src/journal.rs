@@ -1316,6 +1316,78 @@ where
         })
     }
 
+    /// Burn order need not be send order. An intervening settlement may also
+    /// be in the evidence journal, which is applied second. Only on a gap,
+    /// index the unapplied, chain-checked suffixes before retrying authority.
+    /// Domain writes and applied heads still follow their own journal order.
+    async fn replay_out_of_order(&self, space: SpaceId) -> rtk_store::StoreResult<()> {
+        let scope = Scope::Space(space);
+        let mut slots = ReplaySlots::new();
+        for kind in [JournalKind::Authority, JournalKind::Evidence] {
+            let journal = self.journal(kind);
+            let mut cursor = self.primary.applied_head(kind, scope).await?;
+            let end = journal.head(scope).await?;
+            while cursor.position < end.position {
+                let entries = journal.read_from(scope, cursor.position + 1, 128).await?;
+                let before = cursor.position;
+                for entry in entries
+                    .iter()
+                    .take_while(|entry| entry.position() <= end.position)
+                {
+                    cursor = rtk_proto::verify_chain(&cursor, std::slice::from_ref(entry))
+                        .map_err(store_invalid)?;
+                    let (seq, slot) = match kind {
+                        JournalKind::Authority => {
+                            let (AuthorityEvent::Burn(notice), data) =
+                                authority_record(entry.body()).map_err(store_invalid)?
+                            else {
+                                continue;
+                            };
+                            let Some(proof) = data.burn_proof else {
+                                continue;
+                            };
+                            check_burn(scope, &notice, &proof)?;
+                            (
+                                notice.seq,
+                                ReplaySlot::Burn(
+                                    proof.1.statement.epoch,
+                                    Box::new(proof.0.statement.signed_header),
+                                ),
+                            )
+                        }
+                        JournalKind::Evidence => {
+                            let Ok(record) = decode::<crate::e1::Envelope>(entry.body()) else {
+                                continue;
+                            };
+                            if record.e1.item.space != space {
+                                return Err(StoreError::EvidenceGap);
+                            }
+                            (record.e1.item.seq, ReplaySlot::Settlement)
+                        }
+                    };
+                    if slots.insert(seq, slot).is_some() {
+                        return Err(StoreError::EvidenceGap);
+                    }
+                }
+                if cursor.position == before {
+                    return Err(StoreError::EvidenceGap);
+                }
+            }
+            if cursor.hash != end.hash || cursor.generation > end.generation {
+                return Err(StoreError::EvidenceGap);
+            }
+        }
+        let slots = Arc::new(slots);
+        replay_journal(
+            &self.primary,
+            &self.authority,
+            JournalKind::Authority,
+            scope,
+            &|tx, entry| apply_with_slots(tx, entry, Some(slots.clone())),
+        )
+        .await
+    }
+
     /// Replay one scope past `applied_through` and inspect its chain, against its last
     /// witnessed head when there is one.
     async fn repair_scope(
@@ -1347,6 +1419,19 @@ where
                 .await
             }
         };
+        let replayed = match (kind, scope, replayed) {
+            (JournalKind::Authority, Scope::Space(space), Err(StoreError::EvidenceGap)) => {
+                self.replay_out_of_order(space).await
+            }
+            (_, _, result) => result,
+        };
+        if matches!(replayed, Err(StoreError::EvidenceGap)) {
+            tracing::warn!(
+                ?scope,
+                ?kind,
+                "missing space history during replay, restore a newer primary covering the missing positions"
+            );
+        }
         let applied = match self.primary.applied_head(kind, scope).await {
             Ok(head) => head.position,
             Err(_) => return JournalHealth::unavailable(),
@@ -1708,20 +1793,56 @@ pub(crate) fn store_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreErro
     rtk_codec::to_vec(value).map_err(store_invalid)
 }
 
+pub(crate) enum ReplaySlot {
+    Burn(u64, Box<rtk_proto::SignedHeader>),
+    Settlement,
+}
+
+pub(crate) type ReplaySlots = BTreeMap<rtk_types::Seq, ReplaySlot>;
+
+fn check_burn(
+    scope: Scope,
+    notice: &rtk_proto::BurnNotice,
+    proof: &(
+        rtk_proto::Signed<rtk_proto::Tombstone>,
+        rtk_proto::SignedAnnotation,
+    ),
+) -> rtk_store::StoreResult<()> {
+    let tombstone = &proof.0.statement;
+    if scope != Scope::Space(notice.space)
+        || tombstone.notice().map_err(store_invalid)? != *notice
+        || proof.1.statement.message_ref() != tombstone.message_ref().map_err(store_invalid)?
+    {
+        return Err(StoreError::EvidenceGap);
+    }
+    Ok(())
+}
+
 /// An assigned number is no proof of what occupied earlier slots (§19).
+/// Account for intervening senders in sequence order. The caller's burn or
+/// append raises the SQL counter in this same transaction.
 pub(crate) async fn replay_state(
     tx: &mut impl ApplyTxn,
     seq: rtk_types::Seq,
+    slots: Option<&ReplaySlots>,
 ) -> rtk_store::StoreResult<SpaceState> {
     let bytes = tx
         .get_sequenced(StateTable::Registers, space_state_key())
         .await?
         .ok_or(StoreError::EvidenceGap)?;
-    let state: SpaceState = rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
-    if seq.0 == 0 || seq > state.next_seq {
-        tracing::warn!(scope = ?tx.head().scope, expected = state.next_seq.0, found = seq.0,
-            "missing space history during replay, restore a primary covering the missing positions");
+    let mut state: SpaceState = rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+    if seq.0 == 0 {
         return Err(StoreError::EvidenceGap);
+    }
+    while state.next_seq < seq {
+        match slots.and_then(|slots| slots.get(&state.next_seq)) {
+            Some(ReplaySlot::Burn(epoch, header)) if *epoch == state.epoch => {
+                replay_sender(tx, header).await?;
+            }
+            Some(ReplaySlot::Settlement) => {}
+            _ => return Err(StoreError::EvidenceGap),
+        }
+        state.next_seq.0 += 1;
     }
     Ok(state)
 }
@@ -1750,6 +1871,14 @@ pub(crate) async fn replay_sender(
 pub(crate) fn apply_authority<'a, T: ApplyTxn>(
     tx: &'a mut T,
     entry: &'a JournalEntry,
+) -> ApplyFuture<'a> {
+    apply_with_slots(tx, entry, None)
+}
+
+fn apply_with_slots<'a, T: ApplyTxn>(
+    tx: &'a mut T,
+    entry: &'a JournalEntry,
+    slots: Option<Arc<ReplaySlots>>,
 ) -> ApplyFuture<'a> {
     Box::pin(async move {
         if let Ok(record) = decode::<crate::wire::PrincipalStatusSubmit>(entry.body()) {
@@ -1865,21 +1994,18 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 crate::read_claim::apply(tx, *space, counter).await
             }
             AuthorityEvent::SpaceClosed { space, record } => {
-                crate::closure::apply(tx, *space, record).await
+                crate::closure::apply(tx, *space, record, slots.as_deref()).await
             }
             AuthorityEvent::Burn(notice) => {
-                let mut state = replay_state(tx, notice.seq).await?;
+                let mut state = replay_state(tx, notice.seq, slots.as_deref()).await?;
                 // A backup can predate the message itself. Only the next missing
                 // slot can be restored, and only from its matching signed header.
                 // Older targets already contributed to the sender's chain.
                 if notice.seq == state.next_seq {
                     let proof = data.burn_proof.as_ref().ok_or(StoreError::EvidenceGap)?;
                     let tombstone = &proof.0.statement;
-                    if tombstone.notice().map_err(store_invalid)? != *notice
-                        || proof.1.statement.message_ref()
-                            != tombstone.message_ref().map_err(store_invalid)?
-                        || proof.1.statement.epoch != state.epoch
-                    {
+                    check_burn(tx.head().scope, notice, proof)?;
+                    if proof.1.statement.epoch != state.epoch {
                         return Err(StoreError::EvidenceGap);
                     }
                     replay_sender(tx, &tombstone.signed_header).await?;

@@ -2649,6 +2649,51 @@ pub async fn send_text(
     open_or_refusal::<SendAccepted>(&reply).unwrap()
 }
 
+pub async fn feed_page(
+    client: &mut Client,
+    key: &rtk_crypto::VerifyingKey,
+    space: SpaceId,
+) -> rtk_broker::burn_feed::Page {
+    use rtk_broker::burn_feed::{Page, Query};
+    let mut nonce = [0; 32];
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
+    let query = Query {
+        space,
+        after: 0,
+        nonce,
+    };
+    let frame = client.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "burn.sync".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(query, &client.id.key).unwrap()).unwrap(),
+    });
+    let response = client.call_frame(frame).await;
+    let page: Signed<Page> = rtk_codec::from_slice(&response.body).unwrap();
+    page.verify(key).unwrap();
+    page.statement
+}
+
+pub async fn delete_message(
+    owner: &mut Client,
+    sent: &SendAccepted,
+) -> rtk_broker::wire::AuthorityAck {
+    use rtk_broker::wire::BurnSubmit;
+    let target = sent.annotation.statement.message_ref();
+    let burn = BurnSubmit {
+        request: Signed::sign(
+            rtk_proto::BurnRequest {
+                target,
+                requester: owner.id.device,
+                requested_at: now(),
+            },
+            &owner.id.key,
+        )
+        .unwrap(),
+    };
+    open_or_refusal(&owner.call(&burn).await).unwrap()
+}
+
 /// Subscribe the client to `space` after `after`.
 pub async fn resume(client: &mut Client, space: SpaceId, after: u64) {
     let reply = client

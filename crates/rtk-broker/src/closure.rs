@@ -121,6 +121,7 @@ pub(crate) async fn apply(
     tx: &mut impl rtk_store::ApplyTxn,
     space: SpaceId,
     bytes: &[u8],
+    slots: Option<&crate::journal::ReplaySlots>,
 ) -> rtk_store::StoreResult<()> {
     use crate::delivery_outcome::{audience_key, candidates_key};
     use crate::journal::{space_state_key, store_encode, store_invalid};
@@ -137,7 +138,7 @@ pub(crate) async fn apply(
         ));
     }
     let seq = send.item.seq;
-    let before = crate::journal::replay_state(tx, seq).await?;
+    let before = crate::journal::replay_state(tx, seq, slots).await?;
     if before.next_seq != seq {
         return Err(rtk_store::StoreError::EvidenceGap);
     }

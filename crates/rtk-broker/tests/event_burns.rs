@@ -2,7 +2,6 @@
 //! and receipts, burns what waited for it, and publishes what lets a member check the burn.
 mod common;
 use common::*;
-use rtk_broker::burn_feed::{Page, Query};
 use rtk_proto::{
     BurnAuthorization, Frame, HeaderBurnClass, Issuer, Receipt, ReceiptKind, ReceiptSubject,
     Receipts, SendAccepted, Signed, StateChange,
@@ -67,37 +66,14 @@ async fn burned(
     broker: &rtk_crypto::VerifyingKey,
     target: MessageRef,
 ) -> Option<BurnAuthorization> {
-    let query = Query {
-        space: target.space,
-        after: 0,
-        nonce: random32(),
-    };
-    let frame = client.corr_frame(Frame {
-        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
-        op: "burn.sync".into(),
-        corr: 0,
-        body: rtk_codec::to_vec(&Signed::sign(query, &client.id.key).unwrap()).unwrap(),
-    });
-    let response = client.call_frame(frame).await;
-    let page: Signed<Page> = rtk_codec::from_slice(&response.body).unwrap();
-    page.verify(broker)
-        .unwrap()
-        .entries
-        .iter()
-        .find_map(|entry| {
-            let (tombstone, _) = entry.verify(broker).unwrap().proof.as_ref()?;
-            assert!(tombstone.statement.time <= page.statement.head.statement.at);
-            (tombstone.statement.seq == target.seq)
-                .then(|| tombstone.statement.burn_authorization.clone())
-        })
+    let page = feed_page(client, broker, target.space).await;
+    page.entries.iter().find_map(|entry| {
+        let (tombstone, _) = entry.verify(broker).unwrap().proof.as_ref()?;
+        assert!(tombstone.statement.time <= page.head.statement.at);
+        (tombstone.statement.seq == target.seq)
+            .then(|| tombstone.statement.burn_authorization.clone())
+    })
 }
-fn random32() -> [u8; 32] {
-    let mut bytes = [0; 32];
-    bytes[..16].copy_from_slice(&random16());
-    bytes[16..].copy_from_slice(&random16());
-    bytes
-}
-
 async fn burns(
     client: &mut Client,
     broker: &rtk_crypto::VerifyingKey,
@@ -931,24 +907,6 @@ async fn feed_time(
         .at
 }
 
-async fn feed_page(client: &mut Client, key: &rtk_crypto::VerifyingKey, space: SpaceId) -> Page {
-    let query = Query {
-        space,
-        after: 0,
-        nonce: random32(),
-    };
-    let frame = client.corr_frame(Frame {
-        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
-        op: "burn.sync".into(),
-        corr: 0,
-        body: rtk_codec::to_vec(&Signed::sign(query, &client.id.key).unwrap()).unwrap(),
-    });
-    let response = client.call_frame(frame).await;
-    let page: Signed<Page> = rtk_codec::from_slice(&response.body).unwrap();
-    page.verify(key).unwrap();
-    page.statement
-}
-
 async fn idle_feed(env: Env) {
     let start = now();
     let clock = Arc::new(rtk_env::ManualClock::new(start));
@@ -1019,7 +977,7 @@ async fn missing_predecessor(env: Env, burn: bool) {
         let lost = add_members(&mut owner, space, 0, &[&env.org.identity()]).await;
         let sent = send_text(&mut owner, space, 1, b"after admission").await;
         assert_eq!(sequenced(&sent).0.seq.0, lost + 1);
-        delete_message(&mut owner, &id, &sent).await;
+        delete_message(&mut owner, &sent).await;
         lost
     } else {
         let sent = send_text(&mut owner, space, 0, b"ordinary message").await;
@@ -1092,13 +1050,15 @@ async fn restore_burns(env: Env, several: bool) {
     } else {
         None
     };
-    let first = delete_message(&mut owner, &id, &sent).await;
-    let notice = if let Some(second) = second {
-        let repeated = delete_message(&mut owner, &id, &sent).await;
+    // Journal order deliberately differs from the sender chain.
+    let first_target = second.as_ref().unwrap_or(&sent);
+    let first = delete_message(&mut owner, first_target).await;
+    let notice = if second.is_some() {
+        let repeated = delete_message(&mut owner, first_target).await;
         assert!(repeated.deduplicated);
         assert_eq!(repeated.position, first.position);
-        delete_message(&mut owner, &id, &second).await;
-        delete_message(&mut owner, &id, &old).await;
+        delete_message(&mut owner, &sent).await;
+        delete_message(&mut owner, &old).await;
         // Two missing messages, then three distinct notices.
         target.seq.0 + 4
     } else {
@@ -1144,25 +1104,4 @@ async fn restore_burns(env: Env, several: bool) {
     assert_eq!(sequenced(&next).0.seq.0, notice + 1);
     owner.close().await;
     broker.stop().await;
-}
-
-async fn delete_message(
-    owner: &mut Client,
-    id: &Identity,
-    sent: &SendAccepted,
-) -> rtk_broker::wire::AuthorityAck {
-    use rtk_broker::wire::BurnSubmit;
-    let target = sequenced(sent).0;
-    let burn = BurnSubmit {
-        request: Signed::sign(
-            rtk_proto::BurnRequest {
-                target,
-                requester: id.device,
-                requested_at: now(),
-            },
-            &id.key,
-        )
-        .unwrap(),
-    };
-    open_or_refusal(&owner.call(&burn).await).unwrap()
 }

@@ -8,6 +8,7 @@ use rtk_proto::{
 use rtk_types::{EffectClass, Generation, Outcome, RequestId, SpaceId};
 
 on_both! {
+    a_burn_can_follow_a_settlement_in_the_other_journal => settlement_before_burn;
     e1_replay_cannot_skip_a_missing_reservation => missing_reservation;
     concurrent_attempts_cannot_consume_one_approval_twice => consume_once;
     approval_consumption_survives_a_crash_before_apply => crash_consumption;
@@ -378,5 +379,54 @@ async fn missing_reservation(env: Env) {
         rtk_proto::Scope::Space(space),
         rtk_store::RestoreFailure::HashChainGap
     )));
+    broker.stop().await;
+}
+
+async fn settlement_before_burn(env: Env) {
+    use rtk_broker::wire::BudgetSettled;
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = funded(&mut client, &id).await;
+    let request = reserve(&mut client, &id, space).await;
+    client.close().await;
+    broker.stop().await;
+    let restored = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let operation = e1_settle(space, request, ApprovalDigest([9; 32]));
+    let settled = open_or_refusal::<BudgetSettled>(&client.call(&operation).await).unwrap();
+    let spec = Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let sent = message(&id, space, 0, &spec, b"after settlement");
+    let sent = open_or_refusal::<SendAccepted>(&client.call(&sent).await).unwrap();
+    assert_eq!(sent.annotation.statement.seq.0, settled.seq.0 + 1);
+    delete_message(&mut client, &sent).await;
+    client.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let page = feed_page(&mut client, &broker.key, space).await;
+    assert_eq!(
+        page.head.verify(&broker.key).unwrap().through.0,
+        settled.seq.0 + 2
+    );
+    let retry = open_or_refusal::<BudgetSettled>(&client.call(&operation).await).unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(retry.seq, settled.seq);
+    let spec = Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let next = message(&id, space, 0, &spec, b"after restore");
+    let next = open_or_refusal::<SendAccepted>(&client.call(&next).await).unwrap();
+    assert_eq!(next.annotation.statement.seq.0, settled.seq.0 + 3);
+    client.close().await;
     broker.stop().await;
 }
