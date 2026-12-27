@@ -97,6 +97,27 @@ async fn late_approval() {
         rtk_codec::to_vec(&provision).unwrap(),
     )
     .unwrap();
+    // The custodian verifies the feed of this deployment's broker.
+    let broker = rtkd_core::endpoint::RemoteBrokerProvision {
+        endpoint: format!("wss://127.0.0.1:{}/v1/ws", world.port),
+        ca: world.ca.cert_der().to_vec(),
+        broker: world.pki.broker.verifying_key(),
+        addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        anchor: rtk_sdk::local_broker::TrustAnchor {
+            org: world.pki.org,
+            root: world.pki.root.verifying_key(),
+            authorities: vec![world.pki.authority_cert.clone()],
+            namespace: None,
+            probationary: false,
+            generation: 0,
+            signers: None,
+        },
+    };
+    std::fs::write(
+        state.path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&broker).unwrap(),
+    )
+    .unwrap();
     let supervisor = Supervisor::start_in(
         SupervisorPlan::user(&binary),
         RestartPolicy {
@@ -155,7 +176,10 @@ async fn late_approval() {
     let plan = put(&owner, metadata).await.unwrap();
     let handle = give(&owner, &phone, plan, value.value()).await;
     let input = RunRequest {
-        command: vec!["/usr/bin/sh".into(),"-c".into(),r#"curl --fail --silent --show-error -H "Authorization: Bearer $CREDENTIAL" "$1/resource""#.into(),"tool".into(),api.origin()],
+        command: vec![
+"/usr/bin/sh".into(),
+"-c".into(),
+r#"curl --fail --silent --show-error -H "Authorization: Bearer $CREDENTIAL" "$1/resource""#.into(),"tool".into(),api.origin()],
         secrets:vec![SecretMount{environment_name:"CREDENTIAL".into(),handle,destination:api.origin()}],
         enforcement:EnforcementClass::X2,budget:None,
     };
