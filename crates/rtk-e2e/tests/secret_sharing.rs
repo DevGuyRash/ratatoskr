@@ -405,12 +405,16 @@ async fn giving_and_ending() {
             message,
             preserve_for_report: Some(false),
         }),
+        rtk_api::Request::SpaceLeave(SpaceLeaveRequest {
+            space,
+            leave_unadministered: true,
+        }),
     ] {
         let operation = request.operation();
         let result = person.daemon.context.dispatch_as_run(request).await;
         assert!(
             matches!(result, Err(ref error) if error.outcome() == Outcome::PolicyDenied),
-            "{operation:?} must be refused at dispatch"
+            "{operation:?} must be refused at dispatch, and it answered {result:?}"
         );
     }
     assert_eq!(message_of(&person, space, handle).await, message);
