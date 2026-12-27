@@ -1,5 +1,7 @@
 //! Probes of role wake limits between devices and a real broker (PRD §11.2, §11.3, §12.2).
 mod common;
+#[path = "common/retry.rs"]
+mod retry;
 #[path = "common/world.rs"]
 mod world;
 
@@ -559,13 +561,14 @@ impl Probe {
 }
 
 /// A dispatch that fails after its wake was admitted is tried again and still wakes.
-async fn retry_after_late_failure(damage: bool) -> Option<MessageRef> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_a_late_failure_is_retried() {
     let p = probe().await;
     let bob = &p.bob.endpoint;
     let target = p.say(WakeLevel::None, None).await;
     assert!(bob.next_dispatch().await.unwrap().is_none());
     let reply = p.say(WakeLevel::Normal, Some(target)).await;
-    if damage {
+    {
         let key = [p.space.as_bytes().as_slice(), &target.seq.0.to_be_bytes()].concat();
         let db = rusqlite::Connection::open(&p.bob.db).unwrap();
         let read = "SELECT value FROM sdk_records WHERE kind='copy' AND key=?1";
@@ -585,21 +588,13 @@ async fn retry_after_late_failure(damage: bool) -> Option<MessageRef> {
         p.clock.advance(DurationMs::from_secs(10));
     }
     let next = bob.next_dispatch().await.unwrap().map(|d| d.message);
-    println!(
-        "PROBE late failure damage={damage}: {next:?} {:?}",
-        bob.inbox_entry(reply).await.unwrap().unwrap().state
-    );
+    assert_eq!(next, Some(reply));
     p.close().await;
-    next.filter(|message| *message == reply)
 }
 
+/// Opening the first wake after a restart leaves the second slot available.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn regression_a_late_failure_is_retried() {
-    assert!(retry_after_late_failure(true).await.is_some());
-}
-
-/// Two lawful wakes in one interval; the first is opened again, with or without a restart.
-async fn opened_again(restart: bool) -> WakeLevel {
+async fn regression_opening_again_after_a_restart_costs_nothing() {
     let mut p = probe().await;
     let two = Some(Constraint::WakeBudget(2));
     p.role("two", &["send"], two, &p.world.alice).await;
@@ -608,19 +603,11 @@ async fn opened_again(restart: bool) -> WakeLevel {
     let second = p.say(WakeLevel::Normal, None).await;
     let level = p.bob.endpoint.dispatch(first).await.unwrap().level;
     assert_eq!(level, WakeLevel::Normal);
-    if restart {
-        p.restart_bob().await;
-    }
+    p.restart_bob().await;
     p.bob.endpoint.dispatch(first).await.unwrap();
     let level = p.bob.endpoint.dispatch(second).await.unwrap().level;
-    println!("PROBE opened again restart={restart}: {level:?}");
+    assert_eq!(level, WakeLevel::Normal);
     p.close().await;
-    level
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn regression_opening_again_after_a_restart_costs_nothing() {
-    assert_eq!(opened_again(true).await, WakeLevel::Normal);
 }
 
 /// Reading a lowered message much later tells its sender nothing new.
@@ -636,6 +623,8 @@ async fn regression_reading_later_is_not_reported() {
     p.b = world::connect(&p.world, &p.bob);
     p.b.connected(WAIT).await.unwrap();
     let message = p.say(WakeLevel::Normal, None).await;
+    let delivered = p.clock.now();
+    p.clock.advance(DurationMs::from_secs(10));
     assert!(p.bob.endpoint.next_dispatch().await.unwrap().is_none());
     let alice = &p.world.alice.endpoint;
     let seen = async || {
@@ -650,13 +639,14 @@ async fn regression_reading_later_is_not_reported() {
     p.b.flush();
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     let after = seen().await;
-    println!("PROBE reading later: {before:?} {after:?}");
     assert_eq!(before, after);
+    assert_eq!(before, Some(delivered));
     p.close().await;
 }
 
 /// Bob takes a permanent wake right from the space's creator, who still holds a grant of it.
-async fn permanent_to_temporary(with_grant: bool) -> (Result<bool, Outcome>, WakeLevel) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_a_permanent_right_becomes_temporary() {
     let p = probe().await;
     let rights = ["role:create", "role:edit", "grant:issue", "wake:urgent"];
     p.role("lead", &rights, None, &p.bob).await;
@@ -689,7 +679,7 @@ async fn permanent_to_temporary(with_grant: bool) -> (Result<bool, Outcome>, Wak
     );
     settle(write.await.unwrap()).await;
     assert_eq!(p.align(&p.bob, &p.b).await, Ok(true), "PROBE SETUP");
-    if with_grant {
+    {
         let mut granted = false;
         for _ in 0..100 {
             let expiry = p.clock.now().saturating_add(DurationMs::from_mins(20));
@@ -704,10 +694,10 @@ async fn permanent_to_temporary(with_grant: bool) -> (Result<bool, Outcome>, Wak
                     granted = true;
                     break;
                 }
-                Err(error) => {
-                    println!("PROBE grant: {error:?}");
+                Err(error) if error.outcome() == Outcome::Fenced => {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
+                Err(error) => panic!("{error:?}"),
             }
         }
         assert!(granted, "PROBE SETUP");
@@ -717,19 +707,13 @@ async fn permanent_to_temporary(with_grant: bool) -> (Result<bool, Outcome>, Wak
     let answer = p.align(&p.bob, &p.b).await;
     p.clock.advance(DurationMs::from_mins(21));
     let later = p.wake(&p.carol, WakeLevel::Urgent).await.0;
-    println!("PROBE permanent to temporary grant={with_grant}: {answer:?}, later {later:?}");
+    assert_eq!((answer, later), (Ok(true), WakeLevel::Normal));
     p.close().await;
-    (answer, later)
 }
 
+/// A new interval uses the same monotone time as the signed delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn regression_a_permanent_right_becomes_temporary() {
-    let done = (Ok(true), WakeLevel::Normal);
-    assert_eq!(permanent_to_temporary(true).await, done);
-}
-
-/// The broker's clock is set back past a sender's last interval.
-async fn clock_back(back: bool) -> (WakeLevel, WakeLevel) {
+async fn regression_clock_is_set_back() {
     let p = probe().await;
     let start = p.clock.now();
     let first = p.say(WakeLevel::Normal, None).await;
@@ -737,21 +721,12 @@ async fn clock_back(back: bool) -> (WakeLevel, WakeLevel) {
     assert_eq!(level, WakeLevel::Normal);
     p.clock.advance(DurationMs::from_secs(200));
     p.say(WakeLevel::None, None).await;
-    if back {
-        p.clock.set(start.saturating_add(DurationMs::from_secs(90)));
-    }
+    p.clock.set(start.saturating_add(DurationMs::from_secs(90)));
     let (granted, message) = p.wake(&p.bob, WakeLevel::Normal).await;
     p.arrived(message).await;
     let level = p.bob.endpoint.dispatch(message).await.unwrap().level;
-    println!("PROBE clock back={back}: granted {granted:?}, dispatched {level:?}");
+    assert_eq!((granted, level), (WakeLevel::Normal, WakeLevel::Normal));
     p.close().await;
-    (granted, level)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn regression_clock_is_set_back() {
-    let both = (WakeLevel::Normal, WakeLevel::Normal);
-    assert_eq!(clock_back(true).await, both);
 }
 
 /// A short operator interval cannot release the space's role limit.
@@ -897,6 +872,182 @@ async fn regression_one_refused_target_does_not_hide_another_reduction() {
         Some(Outcome::WakeDowngraded {
             reason: Some(rtk_types::WakeReason::RecipientPolicy)
         })
+    );
+    p.close().await;
+}
+
+/// Let the real sequencer take the grant, then lose the answer and stay offline
+/// past the retry horizon. No other write goes through this connection.
+struct CutAfterGrant<T>(T, ManualClock);
+
+impl rtk_sdk::Connector for CutAfterGrant<Option<rtk_sdk::WssConnector>> {
+    type Transport = CutAfterGrant<rtk_sdk::WssTransport>;
+
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let mut connector = self.0.take().ok_or(rtk_proto::TransportError::Closed)?;
+        let (inner, exporter) = rtk_sdk::Connector::connect(&mut connector).await?;
+        Ok((CutAfterGrant(inner, self.1.clone()), exporter))
+    }
+}
+
+impl rtk_proto::FrameTransport for CutAfterGrant<rtk_sdk::WssTransport> {
+    fn max_frame_len(&self) -> usize {
+        rtk_proto::FrameTransport::max_frame_len(&self.0)
+    }
+
+    async fn send(&mut self, frame: rtk_proto::Frame) -> Result<(), rtk_proto::TransportError> {
+        rtk_proto::FrameTransport::send(&mut self.0, frame).await
+    }
+
+    async fn recv(&mut self) -> Result<rtk_proto::Frame, rtk_proto::TransportError> {
+        let frame = rtk_proto::FrameTransport::recv(&mut self.0).await?;
+        if frame.open::<rtk_proto::SendAccepted>().is_ok() {
+            self.1.advance(DurationMs::from_secs(2));
+            return Err(rtk_proto::TransportError::Closed);
+        }
+        Ok(frame)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_unanswered_grant_can_be_revoked_by_the_returned_reference() {
+    let mut p = probe().await;
+    p.role("lender", &["grant:issue", "wake:urgent"], None, &p.bob)
+        .await;
+    p.b.stop().await.unwrap();
+    retry::set_retry_policy(
+        &p.bob,
+        rtk_delivery::RetryPolicy {
+            base: DurationMs::from_secs(1),
+            cap: DurationMs::from_secs(4),
+            horizon: DurationMs::from_secs(1),
+            max_attempts: 100,
+            poison_after: 2,
+        },
+    );
+    let port = p.world.port;
+    let connector = rtk_sdk::WssConnector::new(
+        common::loopback_network(&p.world.ca, p.world.pki.clock.clone(), &[port]),
+        rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+        rtk_net::Limits::default(),
+    );
+    p.b = BrokerClient::start_bootstrap(
+        p.bob.endpoint.clone(),
+        CutAfterGrant(Some(connector), p.clock.clone()),
+    );
+    p.b.connected(WAIT).await.unwrap();
+    p.b.flush();
+    let alice = &p.world.alice;
+    let start = p.clock.now();
+    let issued =
+        p.b.issue_grant(
+            p.space,
+            alice.principal,
+            alice.endpoint.device_key(),
+            [Right::new("wake:urgent").unwrap()].into(),
+            start.saturating_add(DurationMs::from_mins(20)),
+            None,
+        )
+        .await;
+    assert!(p.clock.now() > start, "the broker accepted the grant");
+    let capability = issued.unwrap();
+    p.b.stop().await.ok();
+    p.b = world::connect(&p.world, &p.bob);
+    p.b.connected(WAIT).await.unwrap();
+    for endpoint in [&alice.endpoint, &p.bob.endpoint] {
+        eventually(endpoint, || async {
+            endpoint.grant_records(p.space).await.unwrap().len() == 1
+        })
+        .await;
+        assert_eq!(
+            endpoint.grant_records(p.space).await.unwrap()[0].capability,
+            capability
+        );
+    }
+    let queued = p
+        .bob
+        .endpoint
+        .queue_grant_revocation(p.space, capability)
+        .await
+        .unwrap();
+    p.b.wait_accepted(queued, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .grant_records(p.space)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    p.close().await;
+}
+
+/// The same editor may make the signed window longer, but shortening it
+/// needs an administrator. All sends use a broker with the ordinary one-minute operator limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_window_edits_follow_the_limit_and_keep_current_charges() {
+    let p = probe().await;
+    p.role(
+        "editor",
+        &["role:edit", "role:create", "send"],
+        None,
+        &p.bob,
+    )
+    .await;
+    let edit = async |version, millis: u64| {
+        let constraint: Constraint = serde_json::from_value(serde_json::json!({
+            "WakeBudgetOver": {"maximum":1,"window":millis}
+        }))
+        .unwrap();
+        let write = RoleWrite {
+            role: "interval".into(),
+            expected: Generation(version),
+            rights: [Right::new("send").unwrap()].into(),
+            constraints: [constraint].into(),
+            holders: [p.world.alice.principal].into(),
+            parents: vec![],
+            expires: None,
+            reason: "adjust wake interval".into(),
+            stop: vec![],
+        };
+        let mutation = if version == 0 {
+            RoleMutation::Create
+        } else {
+            RoleMutation::Edit
+        };
+        let id = p
+            .bob
+            .endpoint
+            .write_role(p.space, write, mutation)
+            .await
+            .unwrap();
+        let seq = p.b.wait_accepted(id, WAIT).await.unwrap();
+        let alice = &p.world.alice.endpoint;
+        eventually(alice, || async {
+            alice.space_info(p.space).await.unwrap().cursor >= seq
+        })
+        .await;
+        p.align(&p.bob, &p.b).await
+    };
+    assert_eq!(edit(0, 10_000).await, Ok(true));
+    let first = p.say(WakeLevel::Normal, None).await;
+    assert_eq!(
+        p.bob.endpoint.dispatch(first).await.unwrap().level,
+        WakeLevel::Normal
+    );
+    p.clock.advance(DurationMs::from_secs(3));
+    assert_eq!(edit(1, 30_000).await, Ok(true));
+    assert_eq!(p.wake(&p.bob, WakeLevel::Normal).await.0, WakeLevel::None);
+    p.clock.advance(DurationMs::from_secs(9));
+    assert_eq!(p.wake(&p.bob, WakeLevel::Normal).await.0, WakeLevel::None);
+    assert_eq!(edit(2, 10_000).await, Err(Outcome::PolicyDenied));
+    assert_eq!(p.wake(&p.bob, WakeLevel::Normal).await.0, WakeLevel::None);
+    assert_eq!(p.align(&p.world.alice, &p.world.client).await, Ok(true));
+    let next = p.say(WakeLevel::Normal, None).await;
+    assert_eq!(
+        p.bob.endpoint.dispatch(next).await.unwrap().level,
+        WakeLevel::Normal
     );
     p.close().await;
 }
