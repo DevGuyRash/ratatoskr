@@ -2414,7 +2414,7 @@ async fn two_homes(env: Env) {
     use rtk_broker::wire::{
         AcrossRequest, IntroductionAcross, IntroductionCards, IntroductionStep, IntroductionSubmit,
     };
-    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
     let alice_id = env.org.identity();
     let mut alice = Client::connect(r.addr, &env.ca, &alice_id).await;
     let bob = org.identity();
@@ -2590,7 +2590,7 @@ async fn two_routes(env: Env) {
 /// The home server lost its direct link, which this broker has not noticed. The device connected to
 /// it anew, and its requests come through the forwarding peer from now on.
 async fn another_route(env: Env) {
-    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
     let bob = org.identity();
     let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
     let space = create_space(&mut alice).await;
