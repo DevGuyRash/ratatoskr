@@ -2464,6 +2464,9 @@ async fn an_attachment_keeps_its_device_name_across_a_root_rotation() {
     let since = posture.at.saturating_add(DurationMs::from_millis(1));
     given.posture = Some(Signed::sign(posture, &t.pki.authority).unwrap());
 
+    // The fixture's introductions carry the first root's posture. Meet Dave
+    // before the rotation but admit him only after the announcement.
+    let (dave, d) = person(&t, 10_356, &[&t.alice, &t.bob, &bridge]).await;
     let (erin, e) = person(&t, 10_354, &[&bridge]).await;
     let elsewhere = erin
         .endpoint
@@ -2502,7 +2505,6 @@ async fn an_attachment_keeps_its_device_name_across_a_root_rotation() {
     t.a.wait_accepted(sent, WAIT).await.unwrap();
     let members = [&t.alice, &t.bob, &bridge];
     t.attached(&members, &[id]).await;
-    let (dave, d) = person(&t, 10_356, &members).await;
     t.admit(&dave).await;
     t.confirmed(&dave).await;
     t.attached(&[&dave], &[id]).await;
