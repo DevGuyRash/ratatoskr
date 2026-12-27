@@ -694,9 +694,10 @@ fn held_pass(
             }
             let held = reached(pause);
             if held {
+                // Also a failure in here lets the pass go on, which the scope waits for.
+                let _pause = pause.take();
                 runtime.block_on(meanwhile);
                 assert!(!pass.is_finished());
-                drop(pause.take());
             }
             pass.join().unwrap().unwrap();
             held
