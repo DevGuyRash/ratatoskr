@@ -62955,6 +62955,7 @@
           "bound-violated",
           "capability-absent",
           "capability-withdrawn",
+          "cas-conflict",
           "failed",
           "malformed",
           "not-admitted",

@@ -1074,7 +1074,7 @@
     "schema": "cli.json.paste/6"
   },
   "preflight": {
-    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "outcomes": "5ee0f60f2238a845aa47f644ed7c3d7474601f8a93d5998baf6b3d3b02bc2e58",
     "request": "a45e895303eb39a289a90f5f94aebc98e10df844a77500f596a081976caba5f3",
     "response": "3e116ad35330e3c1ae5db5448b5156daf0bc1e03fa2883bcf1ad7de8211d86cd",
     "schema": "cli.json.preflight/15"

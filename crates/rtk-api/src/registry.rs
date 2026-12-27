@@ -310,7 +310,10 @@ impl OperationSpec {
         ) {
             result.push(F::DurablyQueued);
         }
-        if matches!(self.id, MessageSend | MessageEdit | DefectReport) {
+        if matches!(
+            self.id,
+            MessageSend | MessageEdit | DefectReport | Preflight
+        ) {
             // A caller retry key may name only one intent in the SDK's durable outbox.
             result.push(F::CasConflict);
         }
