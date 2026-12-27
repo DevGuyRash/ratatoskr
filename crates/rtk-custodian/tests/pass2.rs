@@ -3565,6 +3565,40 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         .accept(payload, creator.facts(rtk_proto::IngestOrigin::Generate))
         .await
         .unwrap();
+    // Both credentials are provisioned locally. Once serving remotely,
+    // this installation requires independent evidence for another principal.
+    let mac = random32();
+    let mut verify = bound(
+        "webhook-verify",
+        "verify",
+        "standard-webhooks-hmac",
+        executable(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    verify.charged = true;
+    verify.response_alphabet = rtk_secrets::ledger::Charge::bits(2).unwrap();
+    verify.parameters = BTreeMap::from([
+        ("msg_id".into(), fixed("event1")),
+        (
+            "timestamp".into(),
+            ParameterRule::Integer {
+                min: 0,
+                max: 17179869184,
+            },
+        ),
+        ("signature".into(), ParameterRule::Text { max_bytes: 2048 }),
+    ]);
+    content_rule(&mut verify);
+    let p2 = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::MacKey,
+        vec![verify.clone()],
+        Some(1),
+        env.now(),
+    );
+    import(&custodian, &creator, &p2, &mac, env.now()).await;
     let cell = Cell::register(&custodian, env.now()).await;
     let ca = rtk_testkit::TestCa::new();
     let server_cert = ca.issue_localhost();
@@ -3711,38 +3745,6 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     );
     // A charged operation deliberately takes a 20-second slot; the remote transport must
     // allow the full slot instead of inheriting a short ordinary HTTP request deadline.
-    let mac = random32();
-    let mut verify = bound(
-        "webhook-verify",
-        "verify",
-        "standard-webhooks-hmac",
-        executable(),
-        MraClass::Mra3,
-        EffectClass::E1,
-    );
-    verify.charged = true;
-    verify.response_alphabet = rtk_secrets::ledger::Charge::bits(2).unwrap();
-    verify.parameters = BTreeMap::from([
-        ("msg_id".into(), fixed("event1")),
-        (
-            "timestamp".into(),
-            ParameterRule::Integer {
-                min: 0,
-                max: 17179869184,
-            },
-        ),
-        ("signature".into(), ParameterRule::Text { max_bytes: 2048 }),
-    ]);
-    content_rule(&mut verify);
-    let p2 = policy(
-        &creator,
-        custodian.identity().custodian_key,
-        SecretKind::MacKey,
-        vec![verify.clone()],
-        Some(1),
-        env.now(),
-    );
-    import(&custodian, &creator, &p2, &mac, env.now()).await;
     fixture_feed(&custodian, p2.handle, &broker, env.now()).await;
     let signature = format!(
         "v1,{}",
