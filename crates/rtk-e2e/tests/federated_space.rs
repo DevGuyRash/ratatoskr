@@ -2208,3 +2208,99 @@ async fn replaced_route() {
     );
     world.close([alice, bob]).await;
 }
+
+/// Two brokers home the same organization. The ticket names the second, and the first
+/// answers discovery questions but must never receive the redemption.
+#[test]
+fn only_the_named_home_receives_a_partner_ticket() {
+    on_stack(second_home);
+}
+
+async fn second_home() {
+    let mut world = World::peered().await;
+    world.b.take().unwrap().stop().await;
+    let [(issuer, _), (home, pinned)] = world.sites.as_ref().unwrap();
+    let key = FakePeer::key_below(issuer.id().min(home.id()));
+    let first = Peer {
+        key: key.verifying_key(),
+        name: "first.peers.test".into(),
+        address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+        handle_domains: Default::default(),
+        ..pinned.clone()
+    };
+    let cert = world.ca.issue(&first.name);
+    world.b = Some(
+        home.start(
+            &world.env,
+            vec![first, pinned.clone()],
+            trusting(&world.a_pki, &world.b_pki),
+        )
+        .await,
+    );
+    let mut earlier = FakePeer::connect(home, &world.ca, &cert, key, None).await;
+    wait_peered(world.bobs(), earlier.id).await;
+    wait_peered(world.bobs(), issuer.id()).await;
+    wait_peered(world.alices(), home.id()).await;
+    assert!(earlier.id < issuer.id());
+    let visit = async {
+        let (alice, bob) = seated(&world).await;
+        let [a, b] = world.partners();
+        let host = &alice.member.endpoint;
+        host.trust_partners(Some(a)).await.unwrap();
+        bob.member.endpoint.trust_partners(Some(b)).await.unwrap();
+        let space = opened(
+            &world,
+            &alice,
+            rtk_policy::SpaceTemplate::Team,
+            SpaceKind::Group,
+        )
+        .await;
+        alice.client.register_endpoint_state().await.unwrap();
+        let expiry = host
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_mins(30));
+        let (link, url) = guest_link(&world, &alice, space, expiry).await;
+        assert_eq!(
+            complete_guest(&world, &alice, &bob, space, link, &url, true).await,
+            rtk_sdk::JoinStatus::Admitted
+        );
+        assert_eq!(
+            host.link_guests(space, link).await.unwrap(),
+            [bob.member.principal]
+        );
+        [alice, bob]
+    };
+    let watch = async {
+        loop {
+            match earlier
+                .recv(PATIENCE)
+                .await
+                .expect("first home remains connected")
+            {
+                PeerMessage::Request { id, frame, .. } => {
+                    assert_ne!(frame.op, rtk_links::tickets::REDEEM);
+                    let refused = rtk_proto::Refused {
+                        outcome: Outcome::NotFound,
+                    };
+                    earlier
+                        .send(&PeerMessage::Response {
+                            id,
+                            frames: vec![rtk_proto::Frame::wrap(frame.corr, &refused).unwrap()],
+                        })
+                        .await;
+                }
+                PeerMessage::Locate { id, .. } => {
+                    earlier
+                        .send(&PeerMessage::Located { id, relays: None })
+                        .await
+                }
+                _ => {}
+            }
+        }
+    };
+    let seats = tokio::select! {
+        seats = visit => seats,
+        () = watch => unreachable!(),
+    };
+    world.close(seats).await;
+}
