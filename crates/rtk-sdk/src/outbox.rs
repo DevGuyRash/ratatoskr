@@ -1846,6 +1846,37 @@ fn secret_refusal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>>
         .then_some(Outcome::SecretUseDenied { reason: None }))
 }
 
+// Both inner signatures have to match the key recipients check at
+// sequencing. A rotation can leave a queued item signed by an earlier key.
+fn send_audit(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    payload: &Payload,
+) -> Result<Option<rtk_proto::SendAudit>> {
+    // Fences and disclosure intents cannot establish either decision.
+    let key = ctx.inner.keys().signing().verifying_key();
+    Ok(match payload {
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+            if name == crate::governance::GRANT_CONTROL =>
+        {
+            let issued: crate::governance::Conferral<crate::governance::GrantIssuance> =
+                rtk_codec::from_slice(body)?;
+            let grant = issued.statement.verify(&key)?;
+            (grant.device == ctx.inner.device && grant.space == space)
+                .then_some(rtk_proto::SendAudit::GrantIssued)
+        }
+        Payload::External(value) if value.source.starts_with(rtk_delivery::UNNAMED_SOURCE) => {
+            let copy: rtk_delivery::DerivedContent = rtk_codec::from_slice(&value.content)?;
+            let manifest = copy.manifest.verify(&key)?;
+            (manifest.projector == ctx.inner.device
+                && manifest.selection.destination == space
+                && manifest.declassified)
+                .then_some(rtk_proto::SendAudit::Declassified)
+        }
+        _ => None,
+    })
+}
+
 /// Both transports stop at a held or unlinked send. The suffix may need
 /// new chain links before a later pass can send it.
 pub(crate) fn for_release(
@@ -1870,34 +1901,18 @@ pub(crate) fn for_release(
     {
         let body = crate::store::stored_body(&bytes)?;
         let record = space::load(ctx.tx, entry.space)?;
-        // Fences and disclosure intents cannot establish either decision.
-        let key = ctx.inner.keys().signing().verifying_key();
-        audit = match &body.payload {
-            Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
-                if name == crate::governance::GRANT_CONTROL =>
-            {
-                let issued: crate::governance::Conferral<crate::governance::GrantIssuance> =
-                    rtk_codec::from_slice(body)?;
-                let grant = issued.statement.verify(&key)?;
-                (grant.device == ctx.inner.device && grant.space == entry.space)
-                    .then_some(rtk_proto::SendAudit::GrantIssued)
-            }
-            Payload::External(value) if value.source.starts_with(rtk_delivery::UNNAMED_SOURCE) => {
-                let copy: rtk_delivery::DerivedContent = rtk_codec::from_slice(&value.content)?;
-                let manifest = copy.manifest.verify(&key)?;
-                (manifest.projector == ctx.inner.device
-                    && manifest.selection.destination == entry.space
-                    && manifest.declassified)
-                    .then_some(rtk_proto::SendAudit::Declassified)
-            }
-            _ => None,
-        };
         for source in crate::derivation::source_spaces(ctx, &body)? {
             if crate::receive::waiting_at_cursor(ctx.tx, source)? {
                 return Ok(None);
             }
         }
-        refusal = verdict(check_mechanisms(ctx, &record, &body.payload, &body.refs))?.err();
+        match verdict(
+            check_mechanisms(ctx, &record, &body.payload, &body.refs)
+                .and_then(|()| send_audit(ctx, entry.space, &body.payload)),
+        )? {
+            Ok(event) => audit = event,
+            Err(outcome) => refusal = Some(outcome),
+        }
     }
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
