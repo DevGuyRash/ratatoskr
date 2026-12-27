@@ -180,13 +180,17 @@ async fn scenario(env: Env) {
     broker.stop().await;
 }
 
+// The blocked worker must hand its local tasks and I/O driver back to
+// Tokio before signalling arrival. The close uses a new TLS connection.
+fn hold_commit(name: &str) -> failpoints::SleepHandle {
+    failpoints::set_sleep_with(name, 60_000, |wait| tokio::task::block_in_place(wait))
+}
+
 async fn close_during_pause(https: &Https, pause: &failpoints::SleepHandle) {
     use rtk_proto::Frame;
     // The serial driver runs on the test thread, outside the worker pool.
     // Wait here before doing any database I/O on the paused runtime.
     assert!(pause.wait_until_held(WAIT));
-    // Wake another worker in case the one held was next to drive sockets.
-    tokio::spawn(async {}).await.unwrap();
     https
         .frames(vec![
             Frame::wrap(2, &rtk_proto::SessionClose { reason: None }).unwrap(),
@@ -219,7 +223,7 @@ async fn cancelled_authority(env: Env) {
     let before = env
         .query_count(Db::Authority, sql, std::slice::from_ref(&scope))
         .await;
-    let pause = failpoints::set_sleep("journal.after_append", 60_000);
+    let pause = hold_commit("journal.after_append");
     let client = https.clone();
     let change = PolicyChange {
         space,
@@ -771,7 +775,7 @@ async fn cancelled_send(env: Env) {
     let https = Arc::new(https);
     let spec = Spec::text().wake(rtk_types::WakeLevel::Normal, [offline_id.principal]);
     let request = message(&owner_id, space, 1, &spec, b"committed before close");
-    let pause = failpoints::set_sleep("broker.after_send_commit", 60_000);
+    let pause = hold_commit("broker.after_send_commit");
     let caller = https.clone();
     let pending =
         tokio::spawn(async move { caller.frames(vec![Frame::wrap(1, &request).unwrap()]).await });

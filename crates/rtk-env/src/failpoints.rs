@@ -183,6 +183,7 @@ struct State {
 /// same name is reused. Dropping a handle does not change the configuration.
 #[derive(Clone)]
 pub struct SleepHandle {
+    run: fn(&dyn Fn()),
     duration: Duration,
     shared: Arc<(Mutex<State>, Condvar)>,
 }
@@ -238,12 +239,19 @@ fn replace(name: String, entry: Entry) {
 
 /// Install a sleep with a hang guard in milliseconds and observe its first worker.
 pub fn set_sleep(name: &str, millis: u64) -> SleepHandle {
-    ENV_LOADED.call_once(load_env);
-    install_sleep(name.to_owned(), millis)
+    set_sleep_with(name, millis, |wait| wait())
 }
 
-fn install_sleep(name: String, millis: u64) -> SleepHandle {
+/// As [`set_sleep`], with a synchronous blocking region supplied by
+/// the test runtime. `run` must call the wait once before returning.
+pub fn set_sleep_with(name: &str, millis: u64, run: fn(&dyn Fn())) -> SleepHandle {
+    ENV_LOADED.call_once(load_env);
+    install_sleep(name.to_owned(), millis, run)
+}
+
+fn install_sleep(name: String, millis: u64, run: fn(&dyn Fn())) -> SleepHandle {
     let handle = SleepHandle {
+        run,
         duration: Duration::from_millis(millis),
         shared: Arc::default(),
     };
@@ -256,7 +264,7 @@ fn insert(name: String, action: Action) {
         Action::Crash => replace(name, Entry::Crash),
         Action::Error => replace(name, Entry::Error),
         Action::Sleep(ms) => {
-            install_sleep(name, ms);
+            install_sleep(name, ms, |wait| wait());
         }
     }
 }
@@ -298,7 +306,7 @@ pub fn eval(name: &str) -> Result<(), FailpointError> {
             name: name.to_owned(),
         }),
         Some(Entry::Sleep(handle)) => {
-            handle.block();
+            (handle.run)(&|| handle.block());
             Ok(())
         }
         Some(Entry::Crash) => {
