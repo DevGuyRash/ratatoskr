@@ -2920,6 +2920,14 @@ async fn strangers_complete_a_join_request() {
     assert_eq!(waiting[0].kind, PrincipalKind::Human);
     assert_eq!(waiting[0].key_custody, rtk_types::KeyCustody::PrincipalHeld);
     assert_eq!(waiting[0].note, note);
+    // The host learns who asked to join which space, and not what they wrote (§3.3).
+    let host = |value: &[u8]| {
+        let canary = rtk_testkit::canary::Canary::new(value).unwrap();
+        let scanner = rtk_testkit::canary::CanaryScanner::new([canary]).unwrap();
+        scanner.scan_dir(world._dir.path()).unwrap().len()
+    };
+    assert!(host(carol.principal.as_bytes()) > 0);
+    assert_eq!(host(note.as_bytes()), 0, "the host has the note");
     assert_eq!(
         alice.space_info(space).await.unwrap().members,
         [world.alice.principal].into(),

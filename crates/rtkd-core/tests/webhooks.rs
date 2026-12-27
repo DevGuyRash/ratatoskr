@@ -2194,6 +2194,12 @@ async fn egress() {
     r.says("after the removal", |_| {}).await;
     tokio::time::sleep(ROUND).await;
     assert_eq!(r.sink.deliveries().len(), 5);
+    // The host knows the space, and neither what the sink received nor who runs it (§3.3).
+    let host = r.base.world.dir.path();
+    assert!(holds(host, r.base.space.as_bytes()));
+    for sealed in ["the build is green", "Acme Operations", r.url.as_str()] {
+        assert!(!holds(host, sealed.as_bytes()), "the host has {sealed:?}");
+    }
     r.close().await;
 }
 
