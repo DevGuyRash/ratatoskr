@@ -257,7 +257,7 @@ fn apply(
     store(ctx, space, &lifecycle)
 }
 
-/// Take the change that a signed header claims, where this endpoint has no body to take it from. A
+/// Apply an authenticated header transition for a missing body or linked child. A
 /// statement burns with the closure it brings (§8.4), so it can be gone before a member read it,
 /// and a member that never learned of the closure would keep what the closure deletes.
 ///
@@ -275,7 +275,11 @@ pub(crate) fn follow(
     let Some(held) = crate::request::load(ctx.tx, header.space, request)? else {
         return Ok(());
     };
-    if held.history_only {
+    if held.history_only
+        || (change == StateChange::Cancel
+            && held.claim.is_none()
+            && !crate::effect::unresolved_attempts(ctx, header.space, request)?.is_empty())
+    {
         return Ok(());
     }
     let mut lifecycle = load(ctx, &held)?;

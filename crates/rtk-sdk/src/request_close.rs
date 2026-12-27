@@ -186,7 +186,8 @@ pub(crate) fn record(
     }
     // Header-only replay never restores a note or evidence. All signers
     // must have been members allowed to post at the transition's position.
-    let replay = crate::receive::message(ctx.tx, space, annotated.seq)?.is_some_and(|item| {
+    let item = crate::receive::message(ctx.tx, space, annotated.seq)?;
+    let replay = item.as_ref().is_some_and(|item| {
         matches!(
             item.status,
             MessageStatus::Burned | MessageStatus::Withheld | MessageStatus::NotAddressed
@@ -201,13 +202,15 @@ pub(crate) fn record(
         }
         crate::request_lifecycle::follow(ctx, statement, request, change, sender, at)?;
     }
-    if sender == parties.requester()
-        && active(ctx.tx, space, request)?
+    let cancels_tree = sender == parties.requester()
         && matches!(
             change,
             rtk_proto::StateChange::Cancel | rtk_proto::StateChange::CancelDescendants
-        )
-    {
+        );
+    if cancels_tree && replay {
+        crate::safety::stop_known(ctx, space, request)?;
+    }
+    if cancels_tree && active(ctx.tx, space, request)? {
         let mut pending = vec![request];
         let mut seen = std::collections::BTreeSet::new();
         while let Some(parent) = pending.pop() {
@@ -224,7 +227,9 @@ pub(crate) fn record(
                     && party.holder().is_none()
                 {
                     force(ctx.tx, space, id, annotated.header_digest, at)?;
-                    if replay {
+                    // A local stop alone never closes a child across a cut.
+                    // Both live and header-only cancellations use these edges.
+                    if replay || item.as_ref().is_some_and(MessageRecord::has_content) {
                         crate::request_lifecycle::follow(
                             ctx,
                             statement,

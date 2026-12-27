@@ -129,6 +129,24 @@ fn tree(
     }
     Ok(CancellationTree::from_rows(rows)?)
 }
+/// The requester signed a cancellation whose body is unavailable (§14.4).
+/// Keep the execution gate closed without reconstructing cleanup or reasons.
+pub(crate) fn stop_known(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    if crate::request::load(ctx.tx, space, request)?.is_none()
+        && !ctx
+            .tx
+            .exists(HEADER_INDEX, &crate::request::key(space, request))?
+    {
+        return Ok(());
+    }
+    let mut known = tree(ctx, space, request, true)?;
+    if known.cancellation(request).is_none() {
+        known.cancel(request, Ok(()))?;
+        store_tree(ctx, space, &known)?;
+    }
+    Ok(())
+}
+
 fn store_tree(ctx: &Ctx<'_>, space: SpaceId, tree: &CancellationTree) -> Result<()> {
     for (id, _, cancellation) in tree.rows() {
         let old = node(ctx.tx, space, id)?;
@@ -338,7 +356,12 @@ pub(crate) fn boundary_for_result(
     tree.check_boundary(request)?;
     Ok(())
 }
-fn requester(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, sender: PrincipalId) -> Result<()> {
+fn requester(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    sender: PrincipalId,
+) -> Result<bool> {
     let requester = if let Some(held) = crate::request::load(ctx.tx, space, request)? {
         held.requester
     } else {
@@ -353,7 +376,7 @@ fn requester(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, sender: Principa
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    Ok(())
+    Ok(requester == sender)
 }
 fn holder(
     ctx: &Ctx<'_>,
@@ -366,7 +389,7 @@ fn holder(
 ) -> Result<()> {
     let held = crate::request::require(ctx.tx, space, request)?;
     if held.claim.is_none() && generation == Generation(0) {
-        return requester(ctx, space, request, sender);
+        return requester(ctx, space, request, sender).map(drop);
     }
     if held.claim.is_none_or(|claim| {
         claim.device != device || claim.generation != generation || claim.expires() <= at
@@ -406,7 +429,7 @@ pub(crate) fn apply(
             cleanup,
             reason,
         } => {
-            requester(ctx, space, request, sender)?;
+            let by_requester = requester(ctx, space, request, sender)?;
             if reason.trim().is_empty()
                 || reason.len() > 4096
                 || cleanup.len() > 1024
@@ -447,6 +470,12 @@ pub(crate) fn apply(
                             ) => {}
                         Err(error) => return Err(error.into()),
                     }
+                }
+                // For a requester's cancellation, request_close follows only
+                // the child edges shared by all members. An administrator's
+                // cancellation is local to holders of this sealed control.
+                if id != request && by_requester {
+                    continue;
                 }
                 let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
                 if lifecycle.state() == rtk_delivery::RequestState::Submitted {
