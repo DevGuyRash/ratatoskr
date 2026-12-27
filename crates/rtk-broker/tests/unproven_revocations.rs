@@ -418,7 +418,7 @@ async fn beside(env: &Env) -> (Partner, Site) {
     (partner, second)
 }
 
-/// Start both nodes of [`beside`], which share their leases as well, the second with its store counted.
+/// Start both nodes of [`beside`], which share their leases as well, the second with its stores counted.
 async fn nodes(
     env: &Env,
     partner: &Partner,
@@ -427,6 +427,7 @@ async fn nodes(
     TestBroker,
     TestBroker,
     counting::Counting<rtk_store_pg::PostgresPrimaryStore>,
+    counting::Counting<rtk_store_pg::PostgresJournalStore>,
 ) {
     let options = Start {
         node: true,
@@ -437,8 +438,8 @@ async fn nodes(
         .site
         .start(env, peers.clone(), options.clone())
         .await;
-    let (other, primary) = counting::start_site(env, second, peers, options).await;
-    (first, other, primary)
+    let (other, primary, journal) = counting::start_site(env, second, peers, options).await;
+    (first, other, primary, journal)
 }
 
 /// The key comes to the node with the lease while the other, which judged the revocation without it,
@@ -449,7 +450,7 @@ async fn a_revocation_kept_after_the_key_came_is_judged_by_the_node_with_the_lea
         return;
     };
     let (partner, second) = beside(&env).await;
-    let (first, other, primary) = nodes(&env, &partner, &second).await;
+    let (first, other, primary, _) = nodes(&env, &partner, &second).await;
     let [device, person] = partner.unproven();
     let mut to_first = partner.replay(&first, &[]).await;
     to_first.send(&device.message).await;
@@ -484,7 +485,7 @@ async fn a_revocation_at_the_node_without_the_lease_takes_effect() {
         return;
     };
     let (partner, second) = beside(&env).await;
-    let (first, other, _) = nodes(&env, &partner, &second).await;
+    let (first, other, ..) = nodes(&env, &partner, &second).await;
     let known = partner.org.identity().credential;
     let [device, person] = partner.device_and_person(&known, &known);
     let mut to_first = partner.replay(&first, &[]).await;
@@ -512,7 +513,7 @@ async fn a_key_taken_by_another_node_proves_what_this_one_keeps() {
         return;
     };
     let (partner, second) = beside(&env).await;
-    let (first, other, _) = nodes(&env, &partner, &second).await;
+    let (first, other, ..) = nodes(&env, &partner, &second).await;
 
     // The device's revocation is in force, which gives the first node the lease.
     let entries = partner.unproven();
@@ -584,6 +585,81 @@ async fn what_is_kept_is_not_judged_over_and_over() {
     broker.stop().await;
 }
 
+/// The key that proves a revocation is replaced after one node verified it and before that node finds
+/// that the other has the lease. The proof counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proof_outlasts_its_key() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let (first, other, _, journal) = nodes(&env, &partner, &second).await;
+    let known = partner.org.identity().credential;
+    let [device, person] = partner.device_and_person(&known, &known);
+    let mut to_first = partner.replay(&first, &[]).await;
+    to_first.send(&device.message).await;
+    wait_revoked(&first, &device).await;
+
+    let mut fake = partner.replay_to(&second, &other, &[]).await;
+    // The first read of the person's journal by this node is the one for the lease.
+    let (verified, go_on) = journal.hold_head(Scope::Principal(person.principal));
+    fake.send(&person.message).await;
+    verified
+        .await
+        .expect("it is verified and about to be applied");
+    let mut alice = Client::connect(first.addr, &env.ca, &env.org.identity()).await;
+    partner.rotate(&mut alice).await;
+    alice.close().await;
+    go_on.send(()).unwrap();
+    wait_in_force(&first, person.principal).await;
+    assert!(other.running.peered(fake.id), "on the link it came over");
+    drop((to_first, fake));
+    first.stop().await;
+    other.stop().await;
+}
+
+/// Two servers speak for the partner's organization, and each node pins another one. The node with the
+/// lease does not know the server that sends the revocation to the other node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proven_revocation_reaches_a_node_that_does_not_know_its_peer() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let key = FakePeer::key_below(partner.site.id());
+    let cert = partner.ca.issue("q.peers.test");
+    let pin = Peer {
+        key: key.verifying_key(),
+        name: "q.peers.test".into(),
+        ..partner.pin.clone()
+    };
+    let options = Start {
+        node: true,
+        ..partner.options(&env, partner.org.anchor.clone())
+    };
+    let first = partner.site.start(&env, vec![pin], options.clone()).await;
+    let peers = vec![partner.pin.clone()];
+    let (other, ..) = counting::start_site(&env, &second, peers, options).await;
+
+    let known = partner.org.identity().credential;
+    let [mut device, person] = partner.device_and_person(&known, &known);
+    let mut to_first = FakePeer::connect(&partner.site, &partner.ca, &cert, key, None).await;
+    wait_peered(&first, to_first.id).await;
+    if let PeerMessage::Authority { route, .. } = &mut device.message {
+        route.path = vec![to_first.id];
+    }
+    to_first.send(&device.message).await;
+    wait_revoked(&first, &device).await;
+
+    let mut fake = partner.replay_to(&second, &other, &[]).await;
+    fake.send(&person.message).await;
+    wait_in_force(&first, person.principal).await;
+    assert!(other.running.peered(fake.id), "on the link it came over");
+    drop((to_first, fake));
+    first.stop().await;
+    other.stop().await;
+}
+
 /// The store holds as many unprovable revocations as it takes. A proven one comes only to the node that
 /// may not apply it, and finds its way all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -592,7 +668,7 @@ async fn a_proven_revocation_needs_no_room_among_the_unproven() {
         return;
     };
     let (partner, second) = beside(&env).await;
-    let (first, other, _) = nodes(&env, &partner, &second).await;
+    let (first, other, ..) = nodes(&env, &partner, &second).await;
     let known = partner.org.identity().credential;
     let [device, person] = partner.device_and_person(&known, &known);
     let mut entries: Vec<_> = (0..KEPT).flat_map(|_| partner.unproven()).collect();
@@ -654,7 +730,7 @@ async fn two_nodes_do_not_both_fill_the_last_place() {
         return;
     };
     let (partner, second) = beside(&env).await;
-    let (first, other, _) = nodes(&env, &partner, &second).await;
+    let (first, other, ..) = nodes(&env, &partner, &second).await;
     let nodes = [(&partner.site, first), (&second, other)];
     let entries: Vec<_> = (1..KEPT).flat_map(|_| partner.unproven()).collect();
     drop(partner.replay(&nodes[0].1, &entries).await);

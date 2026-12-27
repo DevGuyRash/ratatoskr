@@ -1257,6 +1257,20 @@ impl Federation {
         }
     }
 
+    /// Relay a peer's revocation that is in force here, the first time.
+    fn pass_on(&self, entry: &ForeignRevocation) {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let first = seen.check(entry.route.message).is_none();
+        drop(seen);
+        if first {
+            self.relay_authority(&entry.route, |route| PeerMessage::Authority {
+                route,
+                credential: entry.credential.clone(),
+                event: entry.event.clone(),
+            });
+        }
+    }
+
     pub(crate) fn pinned(&self) -> impl Iterator<Item = BrokerId> + '_ {
         self.peers.keys().copied()
     }
@@ -1931,14 +1945,12 @@ enum ForeignEvent {
     Position(BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>),
 }
 
-/// Judge a peer's revocation: apply it and pass it on, or say why it takes no effect. An error is a
-/// passing one. `proven` is for [`crate::authority::apply_foreign`].
+/// Judge a peer's revocation, without applying it. An error is a passing one.
 pub(crate) async fn judge<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
     entry: &ForeignRevocation,
-    proven: bool,
 ) -> BrokerResult<Foreign>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1947,7 +1959,7 @@ where
     let claimed = &entry.credential.statement;
     // One that was kept outlasts a change of the peer's pinned orgs. The peer may get this org back,
     // and with it a checkpoint that lies behind the entry.
-    if !proven && !federation.speaks_for(peer, claimed.org) {
+    if !federation.speaks_for(peer, claimed.org) {
         return Ok(Foreign::Unproven);
     }
     if crate::identity::of_another_org(shared, claimed.principal_id, claimed.org).await? {
@@ -1970,30 +1982,31 @@ where
             return Ok(Foreign::Ignored);
         }
     }
-    let judged = crate::authority::apply_foreign(
-        shared,
-        &federation.sessions,
-        &entry.credential,
-        (*entry.event).clone(),
-        proven,
-    )
-    .await?;
+    let judged = crate::authority::prove_foreign(shared, &entry.credential, &entry.event).await?;
     if judged == Foreign::Applied {
-        let first = federation
-            .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .check(entry.route.message)
-            .is_none();
-        if first {
-            federation.relay_authority(&entry.route, |route| PeerMessage::Authority {
-                route,
-                credential: entry.credential.clone(),
-                event: entry.event.clone(),
-            });
-        }
+        federation.pass_on(entry);
     }
     Ok(judged)
+}
+
+/// Apply a proven revocation, whichever peer of this deployment it came from, and pass it on. `false`
+/// where another node has to.
+pub(crate) async fn apply<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    federation: &Federation,
+    entry: &ForeignRevocation,
+) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let sessions = &federation.sessions;
+    let applied =
+        crate::authority::apply_foreign(shared, sessions, &entry.credential, &entry.event).await?;
+    if applied {
+        federation.pass_on(entry);
+    }
+    Ok(applied)
 }
 
 /// Serve an authenticated link until it ends: the priority lane always first, then ordinary

@@ -574,36 +574,24 @@ pub(crate) enum Foreign {
     Ignored,
     /// No authority key held here proves the credential it came with. One learned later may.
     Unproven,
-    /// It is proven, but another node of this deployment holds the lease of the person's scope and has
-    /// to apply it.
-    Elsewhere,
+    /// An authority key held here proves it, which is final: [`apply_foreign`] follows, and needs no
+    /// proof again, though the key may be gone by then.
+    Proven,
 }
 
-impl Foreign {
-    /// Whether it still has to take effect.
-    pub(crate) fn waits(self) -> bool {
-        matches!(self, Self::Unproven | Self::Elsewhere)
-    }
-}
-
-/// A peer's revocation of a principal it homes (§18.6). The principal's credential, verified
+/// Judge a peer's revocation of a principal it homes (§18.6). The principal's credential, verified
 /// under its org's pinned root, shows which org it belongs to (the caller checked the peer homes
-/// that org). The revocation is committed journal-first to this broker's own authority journal
-/// (deduplicated by the event, so a repeat after a partition is a no-op), then enforced here
-/// like a local one. With `proven` a node of this deployment has verified the credential before, and
-/// the key that proved it may be gone since.
-pub(crate) async fn apply_foreign<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    sessions: &Sessions,
+/// that org).
+pub(crate) async fn prove_foreign<P, J>(
+    shared: &Shared<P, J>,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
-    event: AuthorityEvent,
-    proven: bool,
+    event: &AuthorityEvent,
 ) -> BrokerResult<Foreign>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let AuthorityEvent::Revocation { target, .. } = &event else {
+    let AuthorityEvent::Revocation { target, .. } = event else {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     };
     // A secret's revocation is for the members of its space, who read it from the broker that
@@ -623,12 +611,9 @@ where
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
     };
-    let target = target.clone();
     // The credential shows whose principal it is, as of its issuance: a revocation only takes
     // authority away, so one of a principal whose credential has since expired still applies.
-    let verified = if proven {
-        credential.statement.clone()
-    } else {
+    let verified =
         match crate::session::verify_credential(shared, credential, credential.statement.issued_at)
             .await
         {
@@ -645,12 +630,31 @@ where
                 });
             }
             Err(error) => return Err(error),
-        }
-    };
+        };
     if verified.principal_id != principal {
         tracing::warn!(%principal, credential = %verified.principal_id, "a peer's revocation came with somebody else's credential; ignored");
         return Ok(Foreign::Ignored);
     }
+    Ok(Foreign::Proven)
+}
+
+/// Apply a peer's revocation that some node of this deployment found [`Foreign::Proven`]. It is
+/// committed journal-first to this broker's own authority journal (deduplicated by the event, so a
+/// repeat after a partition is a no-op), then enforced here like a local one. `false` where another
+/// node holds the lease of its scope and has not applied it.
+pub(crate) async fn apply_foreign<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+    event: &AuthorityEvent,
+) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let AuthorityEvent::Revocation { target, .. } = event else {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    };
     let scope = event.scope();
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
@@ -662,26 +666,26 @@ where
         };
         shared
             .journals
-            .commit_authority_data(lease, &event, event.dedup_key()?, data, |_| {
+            .commit_authority_data(lease, event, event.dedup_key()?, data, |_| {
                 Box::pin(async { Ok(()) })
             })
             .await
     }
     .await;
-    match committed {
+    let applied = match committed {
         // Another node writes this scope. It may have applied the same entry.
         Err(BrokerError::Refused(Outcome::Fenced)) => {
-            if !shared.journals.holds(scope, event.dedup_key()?).await? {
-                return Ok(Foreign::Elsewhere);
-            }
+            shared.journals.holds(scope, event.dedup_key()?).await?
         }
         committed => {
             committed?;
+            tracing::info!("a peer's revocation committed and enforced");
+            true
         }
-    }
-    enforce(shared, sessions, &target);
-    tracing::info!("a peer's revocation committed and enforced");
-    Ok(Foreign::Applied)
+    };
+    // It is proven, so the sessions here need not wait for the other node.
+    enforce(shared, sessions, target);
+    Ok(applied)
 }
 
 /// A secret revocation runs in the space actor. Whoever is in the space may have one journaled
