@@ -10,13 +10,13 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rtk_crypto::{Signature, VerifyingKey};
-use rtk_types::{DeviceId, DurationMs, PrincipalId, Timestamp};
+use rtk_proto::Admitter;
+use rtk_types::{DeviceId, DurationMs, PrincipalId};
 
 use crate::controller::{OBJECTION_CHECKS, objects_with};
 use crate::core::{DeviceSet, DeviceSetEntryKind, JournalPoint, KeySince};
-use crate::error::IdentityError;
 use crate::journal::{
-    DeviceSetChange, IdentityEvent, IdentityRecord, JournaledIdentity, codes_behind,
+    DeviceSetChange, IdentityEvent, IdentityRecord, JournaledIdentity, earliest_objection,
     recovery_by_code,
 };
 use crate::recovery::{RecoveryEvent, RecoveryEventKind};
@@ -41,9 +41,9 @@ impl<'a> JournalIndex<'a> {
             }
         }
         Self {
+            steps: Cell::new(entries.len()),
             entries,
             signed,
-            steps: Cell::new(0),
         }
     }
 
@@ -54,8 +54,8 @@ impl<'a> JournalIndex<'a> {
         entries.map(|index| self.entries[*index])
     }
 
-    /// How often anything of the journal was gone through or tried, which [`Self::step`] counts. This
-    /// says how much work a journal makes, whatever else the machine does.
+    /// Indexed entries and replay visits. This does not measure time spent
+    /// verifying signatures or the cost of a map lookup.
     pub fn steps(&self) -> usize {
         self.steps.get()
     }
@@ -65,34 +65,139 @@ impl<'a> JournalIndex<'a> {
         self.steps.set(self.steps.get() + 1);
     }
 
-    /// The first entry that has the chain entry `kind`.
-    pub(crate) fn first(&self, kind: &DeviceSetEntryKind) -> Option<usize> {
+    /// The entries that have the chain entry `kind`, in order.
+    fn holding(&self, kind: &DeviceSetEntryKind) -> impl Iterator<Item = usize> {
         let signature = match kind {
-            DeviceSetEntryKind::Certificate(held) => held.signature,
-            DeviceSetEntryKind::Removal(held) => held.signature,
-            DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => recovery.signature,
-            DeviceSetEntryKind::DeviceKeyRotation(held) => held.old_signature,
+            DeviceSetEntryKind::Certificate(held) => Some(held.signature),
+            DeviceSetEntryKind::Removal(held) => Some(held.signature),
+            DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => Some(recovery.signature),
+            DeviceSetEntryKind::DeviceKeyRotation(held) => Some(held.old_signature),
             // No entry brings one.
-            DeviceSetEntryKind::RecoveryRemoval(_) => return None,
+            DeviceSetEntryKind::RecoveryRemoval(_) => None,
         };
-        let mut entries = self.signed.get(&signature.to_bytes())?.iter().copied();
-        entries.find(|index| journals(self.entries[*index], kind))
+        let entries = signature.and_then(|signature| self.signed.get(&signature.to_bytes()));
+        let entries = entries.into_iter().flatten().copied();
+        entries.filter(|index| journals(self.entries[*index], kind))
     }
 
-    /// `device_set` read against this journal: each key rotation and removal in force for what the
-    /// journal holds after it, never from the time its signer put in it (§4.11), and one the journal
-    /// does not hold in force at no point of it. An announcement, a veto or a revocation is thereby
-    /// checked against the keys and members the set had at its own journal position, so a change
-    /// journaled after it, whatever time it claims or shares with it, never decides it, and one
-    /// journaled before it always does.
-    pub(crate) fn sequenced(&self, device_set: &DeviceSet) -> DeviceSet {
+    /// The first entry that has the chain entry `kind`.
+    fn first(&self, kind: &DeviceSetEntryKind) -> Option<usize> {
+        self.holding(kind).next()
+    }
+
+    /// Where each removal and each change of the recovery code in `device_set` counts, by its place in
+    /// the chain: where the last of what it names comes, as [`crate::history::History`] takes it on.
+    /// One that no entry has is left out.
+    pub(crate) fn counted(&self, device_set: &DeviceSet) -> BTreeMap<u64, Counted> {
+        let mut counted = BTreeMap::new();
+        // Since when each device has its current key.
+        let mut keyed: HashMap<DeviceId, u64> = HashMap::new();
+        // The code in force, since when each was, and the one before each.
+        let mut code = device_set.first_code();
+        let mut coded: HashMap<VerifyingKey, u64> = HashMap::new();
+        let mut before: HashMap<VerifyingKey, VerifyingKey> = HashMap::new();
+        for entry in device_set.entries() {
+            let signer = match entry.admitted_by {
+                Admitter::Device(by) => keyed.get(&by).copied().unwrap_or(0),
+                _ => 0,
+            };
+            let place = |since: u64| {
+                let first = self.first(&entry.kind)?;
+                Some(self.entries[first].position.max(since))
+            };
+            if let DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } = &entry.kind {
+                let next = recovery.statement.new_key;
+                before.extend(code.replace(next).map(|code| (next, code)));
+            }
+            // The code with which the entry at `index` settled, if that is a settlement. Somebody may
+            // have put one together that does not check.
+            let settled = |index: usize| match &self.entries[index].event {
+                IdentityEvent::Record(IdentityRecord::Settlement(held)) => {
+                    let rotation = &held.rotation.statement;
+                    let used = before.get(&rotation.new_key).copied();
+                    let used = rotation.old_key.or(used).or(code);
+                    let checks = |used: &_| {
+                        device_set.had_code(used)
+                            && held.checks_with(entry.admitted_by, device_set, used)
+                    };
+                    Some(used.filter(checks))
+                }
+                _ => None,
+            };
+            // Since where the code that this needs is in force.
+            let since = |code: Option<&VerifyingKey>| {
+                code.and_then(|code| coded.get(code)).copied().unwrap_or(0)
+            };
+            let first = || {
+                let mut holding = self.holding(&entry.kind);
+                let checks = holding.find(|index| settled(*index) != Some(None));
+                checks.or_else(|| self.first(&entry.kind))
+            };
+            match &entry.kind {
+                DeviceSetEntryKind::Certificate(held) => {
+                    let place = place(signer).unwrap_or(0);
+                    keyed.insert(held.statement.device, place);
+                }
+                DeviceSetEntryKind::DeviceKeyRotation(held) => {
+                    keyed.insert(held.device, place(signer).unwrap_or(0));
+                }
+                DeviceSetEntryKind::Removal(_) => {
+                    // Only the signer and any settlement code need to be present.
+                    if let Some(first) = first() {
+                        let used = settled(first).flatten();
+                        let position = self.entries[first].position.max(signer);
+                        let position = position.max(since(used.as_ref()));
+                        let settles = used.is_some();
+                        counted.insert(entry.position, Counted { position, settles });
+                    }
+                }
+                DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
+                    let next = recovery.statement.new_key;
+                    if let Some(first) = first() {
+                        let position = self.entries[first].position.max(signer);
+                        let position = position.max(since(before.get(&next)));
+                        let settles = settled(first).flatten().is_some();
+                        counted.insert(entry.position, Counted { position, settles });
+                        coded.insert(next, position);
+                    }
+                }
+                DeviceSetEntryKind::RecoveryRemoval(_) => {}
+            }
+        }
+        counted
+    }
+
+    /// `device_set` read against this journal: each change in force for what the journal holds after
+    /// it, never from the time its signer put in it (§4.11), and one the journal does not hold in force
+    /// at no point of it. An announcement, a veto or a revocation is thereby checked against the keys
+    /// and members the set had at its own journal position, so a change journaled after it, whatever
+    /// time it claims or shares with it, never decides it, and one journaled before it always does.
+    ///
+    /// A device and a key speak for themselves from where they stand. What takes a device away or
+    /// changes the recovery code does so where it `counted`.
+    pub(crate) fn sequenced(
+        &self,
+        device_set: &DeviceSet,
+        counted: &BTreeMap<u64, Counted>,
+    ) -> DeviceSet {
         let entries = device_set.entries().iter();
         let sequenced = entries.filter_map(|entry| {
-            let first = self.first(&entry.kind)?;
-            Some((entry.position, self.entries[first].position))
+            let place = match counted.get(&entry.position) {
+                Some(counted) => counted.position,
+                None => self.entries[self.first(&entry.kind)?].position,
+            };
+            Some((entry.position, place))
         });
         device_set.sequenced_by(sequenced.collect())
     }
+}
+
+/// Where a removal or a change of the recovery code counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Counted {
+    pub(crate) position: u64,
+    /// Whether a settlement brought it.
+    pub(crate) settles: bool,
 }
 
 /// The signatures of the changes `entry` has.
@@ -184,8 +289,6 @@ struct Announcements<'a> {
     entries: Vec<&'a JournaledIdentity>,
     /// How many of them were found to count for nothing.
     refused: usize,
-    /// The first one that counts.
-    recovery: Option<Recovery>,
 }
 
 /// A recovery that counts, and who objected to it.
@@ -202,7 +305,7 @@ struct Recovery {
     checked: usize,
     checks: usize,
     /// The first one that counts, by its place among them, and its position.
-    met: Option<(usize, u64)>,
+    met: Option<(usize, JournalPoint)>,
 }
 
 /// What came into the chain behind an objection that the journal has after it.
@@ -223,14 +326,13 @@ pub struct Objections<'a> {
     window: DurationMs,
     /// How many entries were read.
     read: usize,
-    /// The time of the last one, and whether the times ever ran backwards.
-    latest: Option<Timestamp>,
-    backwards: bool,
     /// How many entries of the chain were looked up in the journal, and those that it has further on
     /// than it was read.
     placed: usize,
     ahead: BTreeMap<usize, Vec<u64>>,
     announced: BTreeMap<DeviceId, Announcements<'a>>,
+    /// Only these devices need updates on each change. The others wait by ID.
+    recoveries: BTreeMap<DeviceId, Recovery>,
     /// The devices with announcements that were not judged yet.
     unheard: BTreeSet<DeviceId>,
     /// The objections by what they name, in order.
@@ -247,11 +349,10 @@ impl<'a> Objections<'a> {
             owner,
             window,
             read: 0,
-            latest: None,
-            backwards: false,
             placed: 0,
             ahead: BTreeMap::new(),
             announced: BTreeMap::new(),
+            recoveries: BTreeMap::new(),
             unheard: BTreeSet::new(),
             named: HashMap::new(),
             last: None,
@@ -269,46 +370,35 @@ impl<'a> Objections<'a> {
         changed: bool,
         set: &mut DeviceSet,
         contested: &mut ContestedDevices,
-    ) -> Result<Option<u64>, IdentityError> {
+    ) -> Option<u64> {
         for entry in &self.index.entries[self.read.min(index + 1)..=index] {
             self.note(entry);
         }
         self.read = self.read.max(index + 1);
         let objects = target(self.index.entries[index]).is_some();
         if self.announced.is_empty() || self.last.is_none() || !(changed || objects) {
-            return Ok(None);
+            return None;
         }
-        if self.backwards {
-            return Err(IdentityError::Invalid("identity journal order"));
-        }
-
         let late = self.place(index, set);
         let mut news = false;
-        for held in self.announced.values_mut() {
-            if let Some(recovery) = &mut held.recovery
-                && let Some(named) = self.named.get(&recovery.digest)
-            {
+        for recovery in self.recoveries.values_mut() {
+            if let Some(named) = self.named.get(&recovery.digest) {
                 news |= recovery.judge(named, &late, set, self.index);
             }
         }
         for device in self.announce(set) {
             news = true;
-            if let Some(held) = self.announced.get_mut(&device)
-                && let Some(recovery) = &mut held.recovery
+            if let Some(recovery) = self.recoveries.get_mut(&device)
                 && let Some(named) = self.named.get(&recovery.digest)
             {
                 recovery.judge(named, &Late::default(), set, self.index);
             }
         }
-        Ok(news.then(|| self.gather(set, contested)).flatten())
+        news.then(|| self.gather(set, contested)).flatten()
     }
 
     fn note(&mut self, entry: &'a JournaledIdentity) {
         self.index.step();
-        if !entry.states() {
-            self.backwards |= self.latest.is_some_and(|last| entry.sequenced_at < last);
-            self.latest = self.latest.max(Some(entry.sequenced_at));
-        }
         if let Some(target) = target(entry) {
             self.last = Some(entry.position);
             if entry.event.principal() == self.owner {
@@ -341,6 +431,7 @@ impl<'a> Objections<'a> {
             self.index.step();
             let entry = &set.entries()[entry];
             let place = match self.index.first(&entry.kind) {
+                _ if set.placed(entry.position).is_some() => set.placed(entry.position),
                 Some(first) if first <= index => {
                     let place = self.index.entries[first].position;
                     places.push((entry.position, place));
@@ -369,10 +460,8 @@ impl<'a> Objections<'a> {
                 }
             };
             late.devices |= before.is_some();
-            for held in self.announced.values_mut() {
-                if let Some(recovery) = &mut held.recovery {
-                    recovery.stale.insert(device);
-                }
+            for recovery in self.recoveries.values_mut() {
+                recovery.stale.insert(device);
             }
             // The key that a recovery has to be announced with may be another one now.
             if let Some(held) = self.announced.get_mut(&device) {
@@ -389,31 +478,34 @@ impl<'a> Objections<'a> {
         let mut new = Vec::new();
         let unheard = std::mem::take(&mut self.unheard);
         for device in unheard {
+            self.index.step();
             let Some(held) = self.announced.get_mut(&device) else {
                 continue;
             };
-            if set.device(device).is_none() {
-                self.unheard.insert(device);
+            // place() puts this ID back when its certificate arrives.
+            if set.device(device).is_none() || self.recoveries.contains_key(&device) {
                 continue;
             }
-            while held.recovery.is_none()
-                && let Some(entry) = held.entries.get(held.refused)
-            {
+            while let Some(entry) = held.entries.get(held.refused) {
                 self.index.step();
                 let event = recovery_by_code(entry, set, self.window);
                 match event.and_then(|event| Some((event.digest().ok()?, event))) {
                     Some((digest, event)) => {
-                        held.recovery = Some(Recovery {
-                            event,
-                            digest,
-                            at: entry.point(),
-                            keys: Vec::new(),
-                            stale: set.ever().collect(),
-                            checked: 0,
-                            checks: 0,
-                            met: None,
-                        });
+                        self.recoveries.insert(
+                            device,
+                            Recovery {
+                                event,
+                                digest,
+                                at: entry.point(),
+                                keys: Vec::new(),
+                                stale: set.ever().collect(),
+                                checked: 0,
+                                checks: 0,
+                                met: None,
+                            },
+                        );
                         new.push(device);
+                        break;
                     }
                     None => held.refused += 1,
                 }
@@ -424,20 +516,16 @@ impl<'a> Objections<'a> {
 
     /// Everybody whose recovery met an objection, or who came of such a one, joins `contested`.
     fn gather(&self, set: &DeviceSet, contested: &mut ContestedDevices) -> Option<u64> {
-        let met = |device: &DeviceId| -> Option<u64> {
-            let recovery = self.announced.get(device)?.recovery.as_ref()?;
-            recovery.met.map(|(_, position)| position)
+        let met = |device| {
+            let recovery = self.recoveries.get(&device)?;
+            recovery.met.map(|(_, point)| point)
         };
         let mut new: Option<u64> = None;
-        for (device, held) in &self.announced {
-            if held.recovery.is_none() {
-                continue;
-            }
-            let behind = codes_behind(*device, set).filter_map(|by| met(&by));
-            if let Some(since) = met(device).into_iter().chain(behind).min()
-                && contested.add(*device, since)
+        for device in self.recoveries.keys() {
+            if let Some(point) = earliest_objection(*device, set, met)
+                && contested.add(*device, point.position)
             {
-                new = Some(new.map_or(since, |known| known.min(since)));
+                new = Some(new.map_or(point.position, |known| known.min(point.position)));
             }
         }
         new
@@ -465,15 +553,15 @@ impl Recovery {
         }
 
         let fresh = self.renew(set);
-        for index in 0..end {
-            let entry = named[index];
+        // Only these two dates matter. The server's clock may have been set back in between.
+        let (at, ends) = (self.at.position, self.event.window_ends());
+        let in_time = |entry: &JournaledIdentity| entry.position > at && entry.sequenced_at < ends;
+        let start = if again { 0 } else { checked };
+        for (index, entry) in named.iter().enumerate().take(end).skip(start) {
             let new = index >= checked;
-            if !new && !again {
-                continue;
-            }
             journal.step();
             self.checked = self.checked.max(index + 1);
-            if !(self.event.sequenced_at..self.event.window_ends()).contains(&entry.sequenced_at) {
+            if !in_time(entry) {
                 continue;
             }
             let counts = match &entry.event {
@@ -498,14 +586,12 @@ impl Recovery {
                 _ => false,
             };
             if counts {
-                self.met = Some((index, entry.position));
+                self.met = Some((index, entry.point()));
                 break;
             }
             if self.checks > OBJECTION_CHECKS {
-                let window = self.event.sequenced_at..self.event.window_ends();
-                let mut named = named.iter().enumerate();
-                let first = named.find(|(_, entry)| window.contains(&entry.sequenced_at));
-                self.met = first.map(|(index, entry)| (index, entry.position));
+                let first = named.iter().enumerate().find(|(_, entry)| in_time(entry));
+                self.met = first.map(|(index, entry)| (index, entry.point()));
                 break;
             }
         }

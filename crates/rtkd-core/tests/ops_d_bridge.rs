@@ -1121,14 +1121,17 @@ async fn with_a_lost_device(
     let first = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY);
     let mut facts = member.facts.clone();
     facts.kt.push(base.world.pki.kt(second.clone()));
+    let certificate = Signed::sign(second, first.as_ref().unwrap().as_ref().unwrap()).unwrap();
     facts.chain.push(rtk_sdk::ChainEntry {
-        certificate: member.endpoint.certify_device(second).await.unwrap(),
+        proof: rtk_identity::DeviceProof::direct(&certificate, &key).unwrap(),
+        certificate,
         signer,
     });
     facts.removals.push(rtk_sdk::DeviceRemoval {
         after_certificates: 2,
         removal: Signed::sign(removal, &first.unwrap().unwrap()).unwrap(),
         signer,
+        signed_after: None,
     });
     facts
 }

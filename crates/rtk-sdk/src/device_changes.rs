@@ -10,6 +10,8 @@
 //!   precede the removal of that device and its next key.
 //! - A new key of a device that was removed changes nothing and stands against nothing. It is checked
 //!   all the same, because it counts again where that removal turns out to count for nothing.
+//! - A device can be removed before it is there. Then the removal follows the device's certificate and
+//!   says where its signer decided it, and the signer has to be there at that place.
 //!
 //! Every order that keeps to this leads to the same devices, keys and code.
 
@@ -29,6 +31,8 @@ use rtk_identity::history::check_of_removed;
 #[derive(Default)]
 pub(crate) struct Changes<'a> {
     pub(crate) removals: VecDeque<&'a DeviceRemoval>,
+    /// The removals decided here of devices that come later.
+    pub(crate) ahead: VecDeque<&'a DeviceRemoval>,
     pub(crate) codes: VecDeque<&'a RecoveryChange>,
     pub(crate) keys: Vec<&'a DeviceKeyRotation>,
 }
@@ -44,6 +48,11 @@ impl<'a> ByCertificate<'a> {
 
     /// Those of `facts` that `held` has too, and those that are new.
     pub(crate) fn since(facts: &'a PrincipalFacts, held: Option<&PrincipalFacts>) -> [Self; 2] {
+        // One decided at an earlier place goes in there, among what is held.
+        let held = held.filter(|held| {
+            let mut new = facts.removals.iter().skip(held.removals.len());
+            new.all(|new| new.signed_after.is_none())
+        });
         let [removals, codes, keys] = held.map_or([0; 3], |held| {
             [
                 held.removals.len().min(facts.removals.len()),
@@ -71,6 +80,9 @@ impl<'a> ByCertificate<'a> {
         for held in removals {
             let after = by.entry(held.after_certificates).or_default();
             after.removals.push_back(held);
+            if let Some(decided) = held.signed_after {
+                by.entry(decided).or_default().ahead.push_back(held);
+            }
         }
         for held in codes {
             let after = by.entry(held.after_certificates).or_default();
@@ -103,7 +115,9 @@ impl Changes<'_> {
     fn apply(mut self, set: &mut DeviceSet, of_removed: &mut KeysOfRemoved) -> Result<()> {
         // How many changes each key signed that are not applied yet.
         let mut signed: HashMap<VerifyingKey, usize> = HashMap::new();
-        let removals = self.removals.iter().map(|change| change.signer);
+        let removals = self.removals.iter();
+        let removals = removals.filter(|change| change.signed_after.is_none());
+        let removals = (removals.chain(&self.ahead)).map(|change| change.signer);
         for signer in removals.chain(self.codes.iter().map(|change| change.signer)) {
             *signed.entry(signer).or_default() += 1;
         }
@@ -123,10 +137,21 @@ impl Changes<'_> {
                 set.rotate_recovery_key(rotation, change.device_signature, &change.signer)?;
                 signed.entry(change.signer).and_modify(|left| *left -= 1);
                 change.signer
+            } else if let Some(change) =
+                (self.ahead).pop_front_if(|change| set.active_with(&change.signer).is_some())
+            {
+                set.remove_later(change.removal.clone(), &change.signer)?;
+                signed.entry(change.signer).and_modify(|left| *left -= 1);
+                change.signer
             } else if let Some(index) = self.next_key(&mut next, &signed, set) {
                 set.apply_device_key_rotation(self.keys[index].clone())?;
                 applied[index] = true;
                 self.keys[index].new_key
+            } else if let Some(change) = self.removals.pop_front_if(|c| c.signed_after.is_some()) {
+                if !set.remove_ahead(change.removal.statement.device) {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                change.signer
             } else if let Some(change) = self.removals.pop_front() {
                 set.remove(change.removal.clone(), &change.signer)?;
                 signed.entry(change.signer).and_modify(|left| *left -= 1);
@@ -142,7 +167,7 @@ impl Changes<'_> {
                     .filter(|index| !applied[**index]),
             );
         }
-        if !self.codes.is_empty() {
+        if !self.codes.is_empty() || !self.ahead.is_empty() {
             return Err(Outcome::NotAdmitted.into());
         }
         let left = self

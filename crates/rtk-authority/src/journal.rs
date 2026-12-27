@@ -28,14 +28,13 @@ use rtk_types::{DeviceId, PrincipalId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// The most devices a principal's record holds.
-const DEVICES: usize = 256;
-
 /// The changes of a principal's device set that its journal holds, beside the certificates in its
 /// [`PrincipalRecord`]: what an authority needs to build the set again.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceHistory {
-    /// The recovery signer the set began with, where the [`PrincipalRecord`] no longer says it.
+    /// First eligible journal evidence, independent of the registration and the current signer.
+    pub journal_binding: Option<Signed<rtk_identity::RecoveryBinding>>,
+    /// The independent signer the authority started with, even across ordinary rotations.
     pub first_code: Option<VerifyingKey>,
     /// Removals, key rotations and changes of the recovery code, in order.
     pub changes: Vec<PlacedChange>,
@@ -85,6 +84,7 @@ pub struct JournalStanding {
 struct Walk {
     set: DeviceSet,
     devices: Vec<Signed<DeviceCertificate>>,
+    proofs: std::collections::BTreeMap<DeviceId, rtk_identity::DeviceProof>,
     recoveries: Vec<crate::Recovery>,
     changes: Vec<PlacedChange>,
 }
@@ -112,7 +112,7 @@ fn walk(
     initial: DeviceSet,
     record: &PrincipalRecord,
     entries: &[JournaledIdentity],
-    others: &BTreeSet<DeviceId>,
+    others: &BTreeSet<u64>,
     root: &rtk_identity::OrgRoot,
     now: rtk_types::Timestamp,
 ) -> Result<Walk> {
@@ -128,9 +128,12 @@ fn walk(
             })) => {
                 let device = certificate.statement.device;
                 linked.insert(device);
-                !others.contains(&device)
+                !others.contains(&entry.position)
                     && matches!(certificate.statement.admitted_by, Admitter::Device(_))
             }
+            IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+                ..
+            })) => !others.contains(&entry.position),
             IdentityEvent::Record(
                 word @ IdentityRecord::Recovery {
                     certificate: Some(certificate),
@@ -174,6 +177,7 @@ fn walk(
     let first = record.enrollment.certificate.clone();
     let index = rtk_identity::JournalIndex::of(&journal);
     let base = ChainEntry {
+        proof: rtk_identity::DeviceProof::Enrollment,
         signer: first.statement.device_key,
         certificate: first.clone(),
     };
@@ -199,6 +203,7 @@ fn walk(
         {
             let told = rtk_identity::history::Told {
                 change: DeviceSetChange::Admitted {
+                    proof: record.proofs.get(&c.device).ok_or_else(denied)?.clone(),
                     certificate: certificate.clone(),
                     signer,
                 },
@@ -216,12 +221,16 @@ fn walk(
         }
     }
     let mut devices = vec![first];
+    let mut proofs = std::collections::BTreeMap::new();
     let mut changes = Vec::new();
     let mut recoveries = Vec::new();
     let mut spent = None;
     for (_, change) in history.applied {
         match change {
-            DeviceSetChange::Admitted { certificate, .. } => {
+            DeviceSetChange::Admitted {
+                certificate, proof, ..
+            } => {
+                proofs.insert(certificate.statement.device, proof);
                 if matches!(
                     certificate.statement.admitted_by,
                     Admitter::RecoverySigner(_)
@@ -239,20 +248,19 @@ fn walk(
             DeviceSetChange::RecoveryRotated { ref rotation, .. } if spent == Some(rotation) => {
                 spent = None
             }
-            DeviceSetChange::KeyRotated { ref rotation, .. }
-                if !history.set.had(rotation.device, &rotation.new_key) => {}
+            // A device that never came.
+            DeviceSetChange::Removed { ref removal, .. }
+                if history.set.device(removal.statement.device).is_none() => {}
             change => changes.push(PlacedChange {
                 after_certificates: devices.len(),
                 change,
             }),
         }
     }
-    if devices.len() > DEVICES {
-        return Err(denied());
-    }
     Ok(Walk {
         set: history.set,
         devices,
+        proofs,
         changes,
         recoveries,
     })
@@ -305,12 +313,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         });
         let entries = current.as_ref();
         let history = self.device_history(principal).await?;
-        let binding =
-            rtk_identity::history::first_binding(entries, &held.enrollment.certificate.statement);
-        let first_code = match binding {
-            Some((_, binding, alone)) => alone.then_some(binding.statement.key),
-            None => history.first_code.or(held.first_recovery_key()),
-        };
+        // Never start the authority's chain from a journal assertion. A conflicting
+        // or absent binding cannot displace the owner's registration.
+        let first_code = history.first_code.or(held.first_recovery_key());
+        let journal_binding =
+            rtk_identity::history::first_binding(entries, &held.enrollment.certificate.statement)
+                .and_then(|(_, binding, alone)| alone.then(|| binding.clone()));
         let Some(initial) = self.initial_set(&held, first_code).await? else {
             return Ok(None);
         };
@@ -353,9 +361,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .transpose()?;
 
         let mut record = held.clone();
-        if let Some((_, binding, alone)) = binding {
-            record.recovery_binding = alone.then(|| binding.clone());
-        }
         // A code that the controllers in force ended admits nobody any more.
         record.recovery_key = walked.set.recovery_key().filter(|code| {
             state
@@ -381,9 +386,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .copied()
             .collect();
         record.devices = walked.devices;
+        record.proofs = walked.proofs;
         record.recoveries = walked.recoveries;
         let next = DeviceHistory {
-            first_code: first_code.filter(|_| record.first_recovery_key() != first_code),
+            first_code,
+            journal_binding,
             changes: walked.changes,
             removed,
         };
@@ -436,6 +443,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     certificate.clone(),
                 )));
         }
+        self.index_rotations(&mut tx, principal, &next).await?;
         tx.changes.push(self.db.change(pk, &standing.record).await?);
         tx.changes.push(
             self.db
@@ -456,27 +464,51 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         Ok(Some(standing))
     }
 
-    /// The devices that `entries` link to `principal` though they, or their keys, are another's.
+    /// Keep even the keys learned after removal, so direct admission and recovery
+    /// consult the same ownership evidence as the journal.
+    pub(crate) async fn index_rotations(
+        &self,
+        tx: &mut crate::persistence::Transaction,
+        principal: PrincipalId,
+        history: &DeviceHistory,
+    ) -> Result<()> {
+        for placed in &history.changes {
+            if let DeviceSetChange::KeyRotated { rotation, .. } = &placed.change {
+                let public = key("device-public-key", &rotation.new_key)?;
+                match self.db.read::<PrincipalId>(public).await? {
+                    Some(owner) if owner != principal => return Err(denied()),
+                    Some(_) => {}
+                    None => tx.changes.push(self.db.change(public, &principal).await?),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exclude just the conflicting entry. A later change of that device may count.
     async fn devices_of_others(
         &self,
         principal: PrincipalId,
         entries: &[JournaledIdentity],
-    ) -> Result<BTreeSet<DeviceId>> {
+    ) -> Result<BTreeSet<u64>> {
         let mut others = BTreeSet::new();
         for entry in entries {
-            let IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
-                certificate,
-                ..
-            })) = &entry.event
-            else {
+            let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = &entry.event else {
                 continue;
             };
-            let c = &certificate.statement;
-            let public = key("device-public-key", &c.device_key)?;
-            for owned in [key("device", &c.device)?, public] {
+            let (device, public) = match change {
+                DeviceSetChange::Admitted { certificate, .. } => {
+                    let c = &certificate.statement;
+                    (Some(c.device), c.device_key)
+                }
+                DeviceSetChange::KeyRotated { rotation, .. } => (None, rotation.new_key),
+                _ => continue,
+            };
+            let id = device.map(|id| key("device", &id)).transpose()?;
+            for owned in id.into_iter().chain([key("device-public-key", &public)?]) {
                 let owner: Option<PrincipalId> = self.db.read(owned).await?;
                 if owner.is_some_and(|owner| owner != principal) {
-                    others.insert(c.device);
+                    others.insert(entry.position);
                 }
             }
         }

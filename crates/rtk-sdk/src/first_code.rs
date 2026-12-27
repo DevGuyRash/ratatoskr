@@ -77,23 +77,6 @@ pub(crate) enum FirstCode {
     Counts(Box<Signed<RecoveryBinding>>),
 }
 
-/// Why no code is held of the principal of `facts`.
-pub(crate) fn why_none(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<&'static str> {
-    if ahead(ctx, facts)? {
-        return Ok("its journal is not read as far as this yet");
-    }
-    Ok(match journaled(ctx, facts)? {
-        FirstCode::Unnamed => {
-            "this device was told of no recovery code of it, and its journal names none"
-        }
-        FirstCode::Unread => "its journal is not read as far as its recovery code yet",
-        FirstCode::Late => {
-            "its first recovery code was journaled after a further device, so it does not count"
-        }
-        FirstCode::Counts(_) => "its first recovery code was read after this",
-    })
-}
-
 /// Whether some of the journal of the principal of `facts` arrived ahead of what was read of it in
 /// order, so that entries may be missing in between.
 pub(crate) fn ahead(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<bool> {
@@ -114,7 +97,8 @@ fn named<'a>(
     journal: &'a [JournaledIdentity],
     facts: &'a PrincipalFacts,
 ) -> impl Iterator<Item = (&'a JournaledIdentity, &'a Signed<RecoveryBinding>)> {
-    journal.iter().filter_map(|entry| {
+    let mut seen = std::collections::HashSet::new();
+    journal.iter().filter_map(move |entry| {
         let IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound {
             binding,
         })) = &entry.event
@@ -123,7 +107,8 @@ fn named<'a>(
         };
         let first = &facts.chain.first()?.certificate.statement;
         check_binding(binding, facts.principal(), first).ok()?;
-        Some((entry, binding))
+        seen.insert(binding.statement.key)
+            .then_some((entry, binding))
     })
 }
 
@@ -157,9 +142,18 @@ pub(crate) fn contradicted(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<bool
         FirstCode::Counts(binding) => facts
             .recovery_binding
             .as_ref()
-            .is_some_and(|held| *held != *binding),
+            .is_some_and(|held| held.statement.key != binding.statement.key),
         _ => false,
     })
+}
+
+/// Whether `principal` is this device's own, and its journal goes by a first code that nobody
+/// accepted here although this device made another. Then somebody else has had this device's key, and
+/// this device lets nobody in with that code.
+pub(crate) fn displaced(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    Ok(principal == ctx.principal()?
+        && foreign(ctx)?.is_some()
+        && crate::recovery_handoff::made_here(ctx, principal)?.is_some())
 }
 
 /// The first code that the history of a principal goes by.
@@ -167,6 +161,8 @@ pub(crate) struct InForce {
     pub binding: Option<Signed<RecoveryBinding>>,
     /// Whether the journal names another one ([`contradicted`]).
     pub contradicted: bool,
+    /// Explanation shared by all ignored recoveries in this derivation.
+    pub why_none: &'static str,
 }
 
 /// The first code that counts for the principal of `held`, by `journal` as far as it was read in
@@ -185,6 +181,20 @@ pub(crate) fn in_force(
     if own {
         report_foreign(ctx, held, journal, &journaled)?;
     }
+    let why_none = if journal.last().is_some_and(|last| last.position > through) {
+        "its journal is not read as far as this yet"
+    } else {
+        match journaled {
+            FirstCode::Unnamed => {
+                "this device was told of no recovery code of it, and its journal names none"
+            }
+            FirstCode::Unread => "its journal is not read as far as its recovery code yet",
+            FirstCode::Late => {
+                "its first recovery code was journaled after a further device, so it does not count"
+            }
+            FirstCode::Counts(_) => "its first recovery code was read after this",
+        }
+    };
     let contradicted = journaled == FirstCode::Unread;
     let binding = match journaled {
         FirstCode::Counts(named) => Some(*named),
@@ -194,6 +204,7 @@ pub(crate) fn in_force(
     Ok(InForce {
         binding,
         contradicted,
+        why_none,
     })
 }
 
@@ -218,7 +229,7 @@ fn report_foreign(
             ctx,
             MonitorAlert::UnexpectedRecoveryKey {
                 key,
-                counts: matches!(journaled, FirstCode::Counts(counts) if **counts == *binding),
+                counts: matches!(journaled, FirstCode::Counts(counts) if counts.statement.key == key),
                 recorded_at: entry.sequenced_at,
             },
         )?;
@@ -253,12 +264,17 @@ fn queue(ctx: &Ctx<'_>) -> Result<()> {
         binding: binding.clone(),
     };
     if first.certificate.statement.device != ctx.inner.device
-        || named(&journal(ctx, &facts)?, &facts).any(|(_, held)| held == binding)
+        || named(&journal(ctx, &facts)?, &facts)
+            .any(|(_, held)| held.statement.key == binding.statement.key)
         || ctx
             .tx
             .scan::<DeviceSetChange>(kind::DEVICE_SET_PENDING, &[])?
             .iter()
-            .any(|(_, pending)| *pending == change)
+            .any(|(_, pending)| {
+                matches!(pending, DeviceSetChange::RecoveryBound { binding: other }
+                if other.statement.key == binding.statement.key &&
+                check_binding(other, principal, &first.certificate.statement).is_ok())
+            })
     {
         return Ok(());
     }
@@ -363,14 +379,18 @@ impl Endpoint {
                 return Ok(None);
             };
             let journal = crate::identity_journal::entries(ctx.tx, principal, true)?;
+            if let Some(facts) = crate::facts::load(ctx.tx, principal)?
+                && facts.recovery_key == Some(key)
+            {
+                return Ok(named(&journal, &facts)
+                    .find(|(_, binding)| binding.statement.key == key)
+                    .map(|(entry, _)| (key, entry.sequenced_at)));
+            }
             let recorded = journal.iter().find(|entry| {
                 let IdentityEvent::Record(record) = &entry.event else {
                     return false;
                 };
                 let put_in_force = match record {
-                    IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound { binding }) => {
-                        binding.statement.key
-                    }
                     IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated {
                         rotation,
                         ..
@@ -398,7 +418,7 @@ impl Endpoint {
             Ok(match facts {
                 Some(facts) if facts.chain.len() == 1 => match &facts.recovery_binding {
                     Some(binding) => {
-                        matches!(journaled(ctx, &facts)?, FirstCode::Counts(counts) if *counts == *binding)
+                        matches!(journaled(ctx, &facts)?, FirstCode::Counts(counts) if counts.statement.key == binding.statement.key)
                     }
                     None => true,
                 },

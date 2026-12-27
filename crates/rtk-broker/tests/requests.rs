@@ -2770,7 +2770,8 @@ async fn key_rotation(env: Env) {
             rotating
         };
     let sign = |device, old: &rtk_crypto::SigningKey| {
-        rtk_identity::DeviceKeyRotation::sign(device, old, next.verifying_key(), now()).unwrap()
+        rtk_identity::DeviceKeyRotation::sign(alice_id.principal, device, old, &next, now())
+            .unwrap()
     };
     let own = sign(alice_id.device, &alice_id.key);
     for (rotation, certificate, refusal) in [

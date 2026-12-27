@@ -259,6 +259,8 @@ pub(super) enum Reply {
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
 #[error("{outcome}")]
 pub struct AuthorityFailure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_limit: Option<rtk_identity::history::HistoryLimit>,
     pub outcome: Outcome,
     /// Rate-limit and capacity refusals say when to retry.
     pub retry_after: Option<DurationMs>,
@@ -278,6 +280,10 @@ impl From<Error> for AuthorityFailure {
 impl From<rtk_authority::Error> for AuthorityFailure {
     fn from(error: rtk_authority::Error) -> Self {
         Self {
+            history_limit: match &error {
+                rtk_authority::Error::HistoryFull(limit) => Some(*limit),
+                _ => None,
+            },
             retry_after: error.retry_after(),
             proposal: match &error {
                 rtk_authority::Error::CeremonyRequired { proposal } => Some(*proposal),
@@ -291,6 +297,7 @@ impl AuthorityFailure {
     pub(super) fn of(outcome: Outcome) -> Self {
         Self {
             outcome,
+            history_limit: None,
             retry_after: None,
             proposal: None,
         }

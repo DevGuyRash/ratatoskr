@@ -45,34 +45,24 @@ impl Member {
             state: tempfile::tempdir().unwrap(),
             workspace: tempfile::tempdir().unwrap(),
         };
-        std::fs::write(
-            member.state.path().join("remote-broker.rce"),
-            rtk_codec::to_vec(provision).unwrap(),
-        )
-        .unwrap();
-        // As `rtk connect` leaves a machine that joins: each daemon it starts attaches there.
-        let config = rtkd_core::config::DaemonConfig::default()
-            .with_broker_endpoint(&provision.endpoint)
-            .unwrap();
-        std::fs::write(
-            member.state.path().join("daemon.toml"),
-            config.to_toml().unwrap(),
-        )
-        .unwrap();
-        let bundle = member.workspace.path().join("public-kt.rce");
-        std::fs::write(&bundle, rtk_codec::to_vec(kt).unwrap()).unwrap();
-        member.done(&["install", "--kt-trust", bundle.to_str().unwrap()]);
-        // The same private witness routes that connect installs alongside the pins.
         let connection = rtk_sdk::provision::Connection {
             broker: provision.clone(),
             kt: kt.clone(),
             witness_routes: watched.routes.clone(),
         };
-        std::fs::write(
-            member.state.path().join("connection.toml"),
-            connection.to_toml().unwrap(),
-        )
-        .unwrap();
+        let file = member.workspace.path().join("connection.toml");
+        std::fs::write(&file, connection.to_toml().unwrap()).unwrap();
+        let output = member
+            .command(&[
+                "connect",
+                "connection.toml",
+                "--fingerprint",
+                &connection.fingerprint().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["installed"], true, "{reply}");
         member
     }
     fn command(&self, args: &[&str]) -> Command {
@@ -612,6 +602,146 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
     running.stop().await;
 }
 
+/// §4.3–§4.6. Submit from the same account concurrently. The sequencer's
+/// receipts determine the order independently of the order the endpoint learns.
+async fn check_device_history(
+    member: &Member,
+    connection: &rtk_sdk::provision::Connection,
+    human: &support::Human,
+    org: &Org,
+    running: &Daemon,
+) {
+    use rtk_broker::wire::{IdentityReceipt, IdentitySubmit, KtCurrent, KtRead};
+    use rtk_identity::{DeviceProof, DeviceSetChange, IdentityEvent, IdentityRecord};
+    use rtk_proto::{Admitter, DeviceCertificate, Signed};
+    use rtk_sdk::{BrokerClient, ChainEntry, IdentityNotice};
+    use rtkd_core::endpoint::EndpointRuntime;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    let principal = human.principal;
+    let connect = async |runtime: &EndpointRuntime| {
+        let client = BrokerClient::start(
+            runtime.endpoint().clone(),
+            connection
+                .connector(std::sync::Arc::new(SystemClock))
+                .unwrap(),
+        );
+        client.connected(Duration::from_secs(30)).await.unwrap();
+        client
+    };
+    let runtime = EndpointRuntime::open(member.state.path()).await.unwrap();
+    let endpoint = runtime.endpoint();
+    let client = connect(&runtime).await;
+    assert!(endpoint.journal_first_code(&client).await.unwrap());
+    assert_eq!(
+        endpoint.recovery_code_recorded().await.unwrap().unwrap().0,
+        rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
+            .unwrap()
+            .verifying_key()
+    );
+    let mut card = endpoint.identity_facts(principal).await.unwrap();
+    let key =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let submit = async |n| {
+        let certificate = Signed::sign(
+            DeviceCertificate {
+                device: rtk_types::DeviceId::from_bytes([n; 16]),
+                device_key: key.verifying_key(),
+                admitted_by: Admitter::Device(human.device),
+                issued_at: SystemClock.now(),
+                ..card.chain[0].certificate.statement.clone()
+            },
+            &human.device_key,
+        )
+        .unwrap();
+        let proof = DeviceProof::direct(&certificate, &key).unwrap();
+        let signer = human.device_key.verifying_key();
+        let change = DeviceSetChange::Admitted {
+            certificate: certificate.clone(),
+            signer,
+            proof: proof.clone(),
+        };
+        let event = IdentityEvent::Record(IdentityRecord::DeviceSet(change))
+            .to_authority()
+            .unwrap();
+        let request = IdentitySubmit {
+            event,
+            authority: None,
+        };
+        let response: IdentityReceipt = client
+            .request(&request, Duration::from_secs(30))
+            .await
+            .unwrap();
+        (
+            ChainEntry {
+                certificate,
+                signer,
+                proof,
+            },
+            IdentityNotice {
+                receipt: response.receipt,
+                event: request.event,
+            },
+        )
+    };
+    let (a, b) = tokio::join!(submit(171), submit(172));
+    let mut entries = [a, b];
+    entries.sort_by_key(|(_, notice)| notice.receipt.statement.position);
+    let [(winner, earlier), (loser, later)] = entries;
+    assert!(earlier.receipt.statement.position < later.receipt.statement.position);
+    let expected = BTreeMap::from([
+        (human.device, human.device_key.verifying_key()),
+        (winner.certificate.statement.device, key.verifying_key()),
+    ]);
+    let listed = |devices: Vec<DeviceCertificate>| {
+        assert_eq!(devices.len(), expected.len());
+        devices
+            .into_iter()
+            .map(|c| (c.device, c.device_key))
+            .collect::<BTreeMap<_, _>>()
+    };
+    card.chain.push(loser.clone());
+    endpoint.record_principal(card).await.unwrap();
+    let held = endpoint.identity_facts(principal).await.unwrap();
+    assert_eq!(held.chain.last(), Some(&loser));
+    endpoint.take_identity_notices(vec![later]).await.unwrap();
+    client.stop().await.unwrap();
+    drop(client);
+    drop(runtime);
+
+    // The earlier receipt arrives after a restart. Then the endpoint reads the
+    // complete journal in sequence, including the entries it heard separately.
+    let runtime = EndpointRuntime::open(member.state.path()).await.unwrap();
+    let endpoint = runtime.endpoint();
+    endpoint.take_identity_notices(vec![earlier]).await.unwrap();
+    let check = async || {
+        let facts = endpoint.identity_facts(principal).await.unwrap();
+        assert_eq!(facts.chain.last(), Some(&winner));
+        assert_eq!(
+            listed(
+                facts
+                    .chain
+                    .into_iter()
+                    .map(|entry| entry.certificate.statement)
+                    .collect()
+            ),
+            expected
+        );
+    };
+    check().await;
+    let client = connect(&runtime).await;
+    endpoint.sync_identity(&client).await.unwrap();
+    check().await;
+    let logged: KtCurrent = client
+        .request(&KtRead { principal }, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(listed(logged.entry.unwrap().devices), expected);
+    assert_eq!(listed(org.kt_devices(running, principal).await), expected);
+    client.stop().await.unwrap();
+}
+
 /// §4.6: where the org runs its own authority, a member who lost every device comes back with one
 /// command on the new one. The authority is away when it is first asked; asked again it admits the
 /// device once, and the code is spent. The fixture enrolls the member and names its recovery
@@ -644,27 +774,7 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
             .call(AuthorityRequest::BindRecoverySigner(binding))
             .await
             .unwrap();
-        let connection =
-            rtkd_core::connection::read(&lost.state.path().join("connection.toml")).unwrap();
-        let client = rtk_sdk::BrokerClient::start(
-            endpoint.clone(),
-            connection
-                .connector(std::sync::Arc::new(SystemClock))
-                .unwrap(),
-        );
-        client
-            .connected(std::time::Duration::from_secs(30))
-            .await
-            .unwrap();
-        assert!(endpoint.journal_first_code(&client).await.unwrap());
-        assert_eq!(
-            endpoint.recovery_code_recorded().await.unwrap().unwrap().0,
-            key
-        );
-        client.stop().await.unwrap();
     }
-    drop(lost);
-
     let principal = human.principal.to_string();
     let new = Member::new(&provision, &kt);
     let request = new.done(&["enroll", "--recover", &principal]);
@@ -675,6 +785,14 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
 
     let (genuine, following) = recovered_with(&written(&human.recovery_code), &request);
     let present = ["enroll", "--recovery-proof", genuine.as_str()];
+    // Private registration alone cannot spend the code. After publication the
+    // very same request and proof must still work, even on another server start.
+    let pending = new.run(&present);
+    assert_eq!(pending["outcome"], "not-admitted", "{pending}");
+    let connection =
+        rtkd_core::connection::read(&lost.state.path().join("connection.toml")).unwrap();
+    check_device_history(&lost, &connection, &human, &org, &running).await;
+    drop(lost);
     running.stop().await;
     assert_ne!(new.run(&present)["status"], "completed");
     let running = host(&org).await;

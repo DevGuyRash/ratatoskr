@@ -108,9 +108,10 @@ pub(crate) fn start(ctx: &mut Ctx<'_>, device: DeviceId) -> Result<()> {
     let mut facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let rotation = DeviceKeyRotation::sign(
+        principal,
         device,
         current.signing(),
-        next.verifying_key(),
+        next.signing(),
         facts.next_change_at(ctx.now),
     )?;
     let change = DeviceSetChange::KeyRotated {
@@ -311,7 +312,7 @@ pub(crate) fn receive(ctx: &Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Resul
     if notice.principal != sender {
         return Err(Outcome::PolicyDenied.into());
     }
-    notice.rotation.verify()?;
+    notice.rotation.verify(sender)?;
     crate::device_history::hear(
         ctx,
         DeviceSetChange::KeyRotated {

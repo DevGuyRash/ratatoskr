@@ -42,6 +42,11 @@ fn marker(principal: PrincipalId) -> Vec<u8> {
     [RECOVERY, principal.as_bytes()].concat()
 }
 
+/// Keep the original signed registration independently of journal-derived facts.
+fn registration(principal: PrincipalId) -> Vec<u8> {
+    [b"recovery-registration/".as_slice(), principal.as_bytes()].concat()
+}
+
 /// Generate `principal`'s recovery signer on this device (§4.2, §4.6), once: its code stays
 /// sealed under the endpoint wrap key until a separated ceremony hands it to the human. Returns
 /// the signer's public key and whether it was generated now.
@@ -117,14 +122,17 @@ impl Endpoint {
                     }
                     let (key, _) = generate(ctx, principal)?;
                     facts.recovery_key = Some(key);
-                    facts.recovery_binding = Some(Signed::sign(
+                    let binding = Signed::sign(
                         crate::RecoveryBinding {
                             principal,
                             key,
                             bound_at: facts.next_change_at(ctx.now),
                         },
                         ctx.inner.keys().signing(),
-                    )?);
+                    )?;
+                    ctx.tx
+                        .put(kind::SINGLETON, &registration(principal), &binding)?;
+                    facts.recovery_binding = Some(binding);
                     facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                     ctx.tx.put(kind::PEER, principal.as_bytes(), &facts)?;
                     key
@@ -158,10 +166,15 @@ impl Endpoint {
                 .chain
                 .first()
                 .is_some_and(|entry| entry.certificate.statement.device == ctx.inner.device);
-            let recorded = ctx.tx.get::<VerifyingKey>(kind::SINGLETON, RECORDED)?;
-            Ok(facts
-                .recovery_binding
-                .filter(|binding| first && recorded != Some(binding.statement.key)))
+            if !first || ctx.tx.exists(kind::SINGLETON, RECORDED)? {
+                return Ok(None);
+            }
+            if let Some(binding) = facts.recovery_binding
+                && crate::first_code::is_accepted(ctx, binding.statement.key)?
+            {
+                return Ok(Some(binding));
+            }
+            ctx.tx.get(kind::SINGLETON, &registration(principal))
         })
         .await
     }
@@ -266,6 +279,7 @@ impl Endpoint {
                 let rotation = rtk_identity::RecoveryKeyRotation {
                     principal,
                     new_key: next,
+                    old_key: Some(key),
                     rotated_at: facts.next_change_at(ctx.now),
                 };
                 let keys = ctx.inner.keys();
@@ -470,6 +484,13 @@ pub(crate) fn enrolled(
     ctx: &Ctx<'_>,
     presentation: &rtk_identity::TicketPresentation,
 ) -> Result<()> {
+    let principal = presentation.certificate.statement.principal;
+    if let Some(binding) = crate::identity_ticket::binding_of(principal, presentation)
+        && made_here(ctx, principal)? == Some(binding.statement.key)
+    {
+        ctx.tx
+            .put(kind::SINGLETON, &registration(principal), &binding)?;
+    }
     if presentation.ceremony.is_some() {
         ctx.tx.put(kind::SINGLETON, FIRST_DEVICE, presentation)?;
     }

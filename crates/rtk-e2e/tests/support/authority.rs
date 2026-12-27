@@ -1076,6 +1076,7 @@ pub async fn install_person(
             credential: result.credential.clone(),
             authority: authority.clone(),
             chain: vec![rtk_sdk::ChainEntry {
+                proof: rtk_identity::DeviceProof::Enrollment,
                 certificate: result.certificate.clone(),
                 signer,
             }],

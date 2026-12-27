@@ -804,6 +804,7 @@ impl Member {
             credential,
             authority: pki.authority_cert.clone(),
             chain: vec![ChainEntry {
+                proof: rtk_identity::DeviceProof::Enrollment,
                 certificate,
                 signer: certificate_signer,
             }],
@@ -837,9 +838,8 @@ impl Member {
     pub async fn link_device(&mut self, pki: &Pki, seed: u64) -> Member {
         use rtk_proto::{Admitter, DeviceCertificate};
         let made = NewDevice::create(pki, seed).await;
-        let certificate = self
-            .endpoint
-            .certify_device(DeviceCertificate {
+        let certificate = rtk_proto::Signed::sign(
+            DeviceCertificate {
                 device: made.endpoint.device(),
                 principal: self.principal,
                 device_key: made.endpoint.device_key(),
@@ -847,11 +847,21 @@ impl Member {
                 key_custody: KeyCustody::PrincipalHeld,
                 admitted_by: Admitter::Device(self.device),
                 issued_at: self.endpoint.now(),
-            })
-            .await
-            .unwrap();
+            },
+            &rtk_crypto::KeyStore::signing_key(&*self.keystore, rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         let mut facts = self.facts.clone();
         facts.chain.push(ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(
+                &certificate,
+                &rtk_crypto::KeyStore::signing_key(&*made.keystore, rtk_sdk::DEVICE_KEY)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap(),
             certificate: certificate.clone(),
             signer: self.endpoint.device_key(),
         });
@@ -1146,6 +1156,7 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
     };
     agent.facts.kt = vec![pki.kt_entry(entry(&first.statement))];
     agent.facts.chain = vec![ChainEntry {
+        proof: rtk_identity::DeviceProof::Enrollment,
         certificate: first,
         signer,
     }];
@@ -1158,24 +1169,27 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
         .await
         .unwrap();
     let device = endpoint.device();
-    let second = agent
-        .endpoint
-        .certify_device(DeviceCertificate {
+    let second = rtk_proto::Signed::sign(
+        DeviceCertificate {
             device,
             device_key: endpoint.device_key(),
             admitted_by: Admitter::Device(agent.device),
             issued_at: pki.now(),
             ..agent.facts.chain[0].certificate.statement.clone()
-        })
-        .await
-        .unwrap();
+        },
+        &rtk_crypto::KeyStore::signing_key(&*agent.keystore, rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     let certificate_signer = agent.endpoint.device_key();
     let mut facts = agent.facts.clone();
+    let device_key = keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
     facts.chain.push(ChainEntry {
+        proof: rtk_identity::DeviceProof::direct(&second, &device_key).unwrap(),
         certificate: second.clone(),
         signer: certificate_signer,
     });
-    let device_key = keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
     facts.removals = vec![rtk_sdk::DeviceRemoval {
         after_certificates: 2,
         removal: Signed::sign(
@@ -1188,6 +1202,7 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
         )
         .unwrap(),
         signer: device_key.verifying_key(),
+        signed_after: None,
     }];
     facts.kt.push(pki.kt_entry(entry(&second.statement)));
     endpoint.record_principal(facts.clone()).await.unwrap();

@@ -432,9 +432,17 @@ pub struct TransparencyLog<S: LogStore> {
     storage: S,
     tree: MemoryBackedTree<Sha256, Vec<u8>>,
     latest: BTreeMap<[u8; 32], LogLeaf>,
+    devices: BTreeMap<PrincipalId, Listings>,
     map_nodes: BTreeMap<(u16, [u8; 32]), [u8; 32]>,
     empty_hashes: [[u8; 32]; 257],
     checkpoint: Option<Vec<u8>>,
+}
+
+/// One view per device and key, in first publication order (§4.5).
+#[derive(Default)]
+struct Listings {
+    seen: std::collections::HashSet<(rtk_types::DeviceId, rtk_crypto::VerifyingKey)>,
+    devices: Vec<DeviceCertificate>,
 }
 
 fn value_hash(entry: &KtEntry, salt: &[u8; 32]) -> Result<[u8; 32], KtError> {
@@ -483,6 +491,7 @@ impl<S: LogStore> TransparencyLog<S> {
             storage,
             tree: MemoryBackedTree::new(),
             latest: BTreeMap::new(),
+            devices: BTreeMap::new(),
             map_nodes: BTreeMap::new(),
             empty_hashes,
             checkpoint: None,
@@ -508,6 +517,7 @@ impl<S: LogStore> TransparencyLog<S> {
                 return Err(KtError::SignatureInvalid);
             }
             Self::cache_map_path(&mut log.map_nodes, key, path);
+            Self::remember(&mut log.devices, &record);
             log.latest.insert(key, record);
             let leaf = to_vec(&checkpoint)?;
             log.tree.push(leaf.clone());
@@ -515,6 +525,24 @@ impl<S: LogStore> TransparencyLog<S> {
             Ok(())
         })?;
         Ok(log)
+    }
+
+    fn remember(devices: &mut BTreeMap<PrincipalId, Listings>, record: &LogLeaf) {
+        if let LookupIdentifier::Principal(principal) = &record.identifier {
+            let listed = devices.entry(*principal).or_default();
+            for cert in &record.entry.devices {
+                if listed.seen.insert((cert.device, cert.device_key)) {
+                    listed.devices.push(cert.clone());
+                }
+            }
+        }
+    }
+
+    /// Historical evidence for a principal, including devices and keys no longer current.
+    pub fn device_history(&self, principal: PrincipalId) -> &[DeviceCertificate] {
+        self.devices
+            .get(&principal)
+            .map_or(&[], |listed| &listed.devices)
     }
 
     // Present and absent queries read the same 256 sibling positions. Only non-empty nodes
@@ -662,6 +690,7 @@ impl<S: LogStore> TransparencyLog<S> {
         let leaf = to_vec(&record.checkpoint)?;
         self.storage.append_leaf(&self.origin, position, &bytes)?;
         Self::cache_map_path(&mut self.map_nodes, key, path);
+        Self::remember(&mut self.devices, &record);
         self.latest.insert(key, record);
         self.tree.push(leaf.clone());
         self.checkpoint = Some(leaf.clone());

@@ -4336,9 +4336,10 @@ async fn journal_access_after_rotation(env: Env) {
     let mut rotated = commit(&alice_id, space, 1, Generation(1), &[], &[]);
     rotated.rotation = Some(Box::new(rtk_broker::wire::KeyRotation {
         rotation: rtk_identity::DeviceKeyRotation::sign(
+            alice_id.principal,
             alice_id.device,
             &alice_id.key,
-            next.verifying_key(),
+            &next,
             now(),
         )
         .unwrap(),

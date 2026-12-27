@@ -4546,7 +4546,7 @@ async fn a_device_rotates_its_key_through_its_spaces_and_kt() {
         (rotation.device, rotation.old_key, rotation.new_key),
         (device, old, new)
     );
-    rotation.verify().unwrap();
+    rotation.verify(principal).unwrap();
     let shown = rtk_identity::rotation_text(&principal.to_string(), rotation);
     let mut seen = false;
     for entry in f.members[1].endpoint().history(f.space).await.unwrap() {
@@ -5074,9 +5074,10 @@ async fn kt_lists_a_rotated_key_only_once_the_rotation_is_journaled() {
     facts.rotations.push(rtk_sdk::KeyRotationRecord {
         after_certificates: facts.chain.len(),
         rotation: rtk_identity::DeviceKeyRotation::sign(
+            principal,
             device,
             &f.devices[0],
-            next.verifying_key(),
+            &next,
             member.now(),
         )
         .unwrap(),

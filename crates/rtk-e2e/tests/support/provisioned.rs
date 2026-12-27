@@ -127,6 +127,7 @@ fn directory(identities: &[rtk_sdk::Identity], now: Timestamp) -> Vec<PrincipalF
                 credential: identity.credential.clone(),
                 authority: identity.authority.clone(),
                 chain: vec![rtk_sdk::ChainEntry {
+                    proof: rtk_identity::DeviceProof::Enrollment,
                     certificate: identity.certificate.clone(),
                     signer: identity.certificate_signer,
                 }],

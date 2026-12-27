@@ -69,6 +69,7 @@ impl RawDevice {
             credential,
             authority: pki.authority_cert.clone(),
             chain: vec![ChainEntry {
+                proof: rtk_identity::DeviceProof::Enrollment,
                 certificate: certificate.clone(),
                 signer: signer.verifying_key().unwrap(),
             }],

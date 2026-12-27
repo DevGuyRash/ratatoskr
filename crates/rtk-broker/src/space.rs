@@ -4456,7 +4456,7 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
             rotation
-                .verify()
+                .verify(caller.principal)
                 .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
             rotated.certificate.verify(&rotation.new_key)?;
         }

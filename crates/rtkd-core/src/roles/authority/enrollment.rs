@@ -321,13 +321,7 @@ async fn recover<P: JournalApplier, J: JournalStore>(
         crate::recovery::offered()?;
     }
     let certificate = admission.certificate.clone();
-    // The new device can check its principal's first signer only by the first device's own word.
-    // Refused before the code is spent.
-    let known = service.principal(certificate.statement.principal).await?;
-    if known.recovery_binding.is_none() {
-        return Err(denied());
-    }
-    let record = service.recover_device(admission).await?;
+    let record = service.recover_journaled(admission).await?;
     let history = service
         .device_history(certificate.statement.principal)
         .await?;
@@ -350,6 +344,8 @@ async fn recover<P: JournalApplier, J: JournalStore>(
     let mut changes = history.changes.iter().peekable();
     // The key each device signs with at this point of the history.
     let mut keys = std::collections::BTreeMap::new();
+    // The removals of devices that come later.
+    let mut ahead = std::collections::BTreeMap::new();
     for held in &record.devices {
         keys.insert(held.statement.device, held.statement.device_key);
         let signer = match held.statement.admitted_by {
@@ -376,20 +372,46 @@ async fn recover<P: JournalApplier, J: JournalStore>(
                 }
             },
         };
+        let evidence = if chain.is_empty() {
+            rtk_identity::DeviceProof::Enrollment
+        } else {
+            record
+                .proofs
+                .get(&held.statement.device)
+                .ok_or_else(denied)?
+                .clone()
+        };
         chain.push(rtk_sdk::ChainEntry {
+            proof: evidence,
             certificate: held.clone(),
             signer,
         });
+        if let Some(removal) = ahead.remove(&held.statement.device) {
+            removals.push(rtk_sdk::DeviceRemoval {
+                after_certificates: chain.len(),
+                ..removal
+            });
+        }
         while let Some(placed) = changes.next_if(|placed| placed.after_certificates == chain.len())
         {
             use rtk_identity::DeviceSetChange as Change;
             let after_certificates = placed.after_certificates;
             match placed.change.clone() {
-                Change::Removed { removal, signer } => removals.push(rtk_sdk::DeviceRemoval {
-                    after_certificates,
-                    removal,
-                    signer,
-                }),
+                Change::Removed { removal, signer } => {
+                    let device = removal.statement.device;
+                    let there = keys.contains_key(&device);
+                    let removal = rtk_sdk::DeviceRemoval {
+                        after_certificates,
+                        removal,
+                        signer,
+                        signed_after: (!there).then_some(after_certificates),
+                    };
+                    if there {
+                        removals.push(removal);
+                    } else {
+                        ahead.insert(device, removal);
+                    }
+                }
                 Change::KeyRotated { rotation, .. } => {
                     keys.insert(rotation.device, rotation.new_key);
                     rotations.push(rtk_sdk::KeyRotationRecord {
@@ -427,7 +449,7 @@ async fn recover<P: JournalApplier, J: JournalStore>(
         authority: authority.clone(),
         chain,
         recovery_key,
-        recovery_binding: record.recovery_binding,
+        recovery_binding: history.journal_binding,
         recovery_changes,
         kt: vec![rtk_sdk::KtProof {
             checkpoint,
@@ -492,10 +514,16 @@ pub(crate) async fn recover_here(
         Ok(_) => Err(Error::malformed("recovery approval")),
         // The broker has no such route.
         Err(failure) if failure.outcome == Outcome::NotFound => Ok(None),
-        Err(failure) => Err(Error::refused(
-            failure.outcome,
-            "the organization's authority did not admit this device",
-        )),
+        Err(failure) => match failure.history_limit {
+            Some(limit) => Err(Error::Explained {
+                outcome: failure.outcome,
+                reason: limit.explanation(),
+            }),
+            None => Err(Error::refused(
+                failure.outcome,
+                "the organization's authority did not admit this device",
+            )),
+        },
     }
 }
 
@@ -986,6 +1014,7 @@ pub(crate) async fn enroll_person(
         credential: result.credential.clone(),
         authority: *authority.clone(),
         chain: vec![rtk_sdk::ChainEntry {
+            proof: rtk_identity::DeviceProof::Enrollment,
             certificate: first.clone(),
             signer,
         }],

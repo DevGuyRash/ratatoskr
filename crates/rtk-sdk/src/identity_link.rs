@@ -111,12 +111,16 @@ pub(crate) fn complete_link(
         },
         ctx.inner.keys().signing(),
     )?;
-    set.admit_certificate_linked(certificate.clone(), &own_key, &approved, ctx.now)?;
+    rtk_identity::verify_link_offer(invitation, offer, ctx.now)?;
+    let proof = rtk_identity::DeviceProof::link(invitation, offer);
+    set.admit_certificate_linked(certificate.clone(), &own_key, &approved, &proof, ctx.now)?;
     let entry = ChainEntry {
+        proof,
         certificate: certificate.clone(),
         signer: own_key,
     };
     let change = rtk_identity::DeviceSetChange::Admitted {
+        proof: entry.proof.clone(),
         certificate: entry.certificate.clone(),
         signer: own_key,
     };
@@ -170,6 +174,7 @@ pub(crate) fn receive(ctx: &Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Resul
     crate::device_history::hear(
         ctx,
         rtk_identity::DeviceSetChange::Admitted {
+            proof: notice.entry.proof,
             certificate: notice.entry.certificate,
             signer: notice.entry.signer,
         },

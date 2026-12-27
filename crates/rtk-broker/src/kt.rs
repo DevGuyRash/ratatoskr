@@ -225,6 +225,16 @@ impl KtLog {
         }
     }
 
+    pub(crate) fn device_history(
+        &self,
+        principal: PrincipalId,
+    ) -> BrokerResult<Vec<rtk_proto::DeviceCertificate>> {
+        if self.incomplete() {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
+        self.with(|log| Ok(log.device_history(principal).to_vec()))
+    }
+
     /// The current head.
     pub fn head(&self) -> LogHead {
         self.with(|log| Ok(log.head())).unwrap_or_else(|_| LogHead {

@@ -516,6 +516,9 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
 /// A two-principal MLS fixture. The receipt driver signs with the fixture's own broker key;
 /// admission uses real certificates, witnessed proofs, consent, commits and Welcome processing.
 pub(crate) struct OrderedReceipts {
+    // The pair fixture supplies the issuer of a later sibling certificate.
+    #[allow(dead_code)]
+    pub(crate) first: rtk_crypto::SigningKey,
     pub(crate) key: rtk_crypto::SigningKey,
     franking: rtk_crypto::BrokerFrankingKey,
     next: u64,
@@ -1319,6 +1322,7 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         &machine,
     )
     .unwrap();
+    let first = keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
     keys.remove(rtk_sdk::DEVICE_KEY).unwrap();
     keys.remove(rtk_sdk::WRAP_KEY).unwrap();
     let root = keys.signing_key("daemon-org-root").unwrap().unwrap();
@@ -1328,8 +1332,8 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
     if sibling {
         let a = alice.runtime.endpoint();
         let identity = a.identity().await.unwrap();
-        let certificate = a
-            .certify_device(rtk_proto::DeviceCertificate {
+        let certificate = rtk_proto::Signed::sign(
+            rtk_proto::DeviceCertificate {
                 device: runtime.device(),
                 principal: alice.runtime.principal(),
                 device_key: runtime.endpoint().device_key(),
@@ -1337,11 +1341,19 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
                 key_custody: identity.certificate.statement.key_custody.clone(),
                 issued_at: a.now(),
                 admitted_by: rtk_proto::Admitter::Device(a.device()),
-            })
+            },
+            &first,
+        )
+        .unwrap();
+        let mut facts = a.identity_facts(alice.runtime.principal()).await.unwrap();
+        let invitation = a.link_invitation().await.unwrap();
+        let (offer, _) = runtime
+            .endpoint()
+            .link_offer(invitation.clone())
             .await
             .unwrap();
-        let mut facts = a.identity_facts(alice.runtime.principal()).await.unwrap();
         facts.chain.push(rtk_sdk::ChainEntry {
+            proof: rtk_identity::DeviceProof::link(&invitation, &offer),
             certificate: certificate.clone(),
             signer: a.device_key(),
         });
@@ -1392,6 +1404,7 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         rtk_crypto::KeyClass::Broker,
     );
     let mut receipts = OrderedReceipts {
+        first,
         key: broker,
         franking: rtk_crypto::BrokerFrankingKey::from_bytes(derive(b"franking")),
         next: 0,

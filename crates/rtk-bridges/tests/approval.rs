@@ -804,9 +804,17 @@ async fn device_removal(s: &Scenario) -> Vec<rtk_identity::IdentityRecord> {
         device: s.alice.device,
         removed_at: now,
     };
+    let certificate = rtk_proto::Signed::sign(
+        second,
+        &rtk_crypto::KeyStore::signing_key(&*s.alice.keystore, rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     vec![
         IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
-            certificate: s.alice.endpoint.certify_device(second).await.unwrap(),
+            proof: rtk_identity::DeviceProof::direct(&certificate, &key).unwrap(),
+            certificate,
             signer: s.alice.endpoint.device_key(),
         }),
         IdentityRecord::DeviceSet(DeviceSetChange::Removed {

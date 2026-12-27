@@ -161,9 +161,7 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
     }
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
     let due = held.due(now, &record.revoked_devices);
-    if held.through >= head {
-        held.complete = Some(now);
-    }
+    held.complete = (held.through >= head).then_some(now);
     let news = if held.through < head {
         None
     } else if due {
@@ -351,5 +349,68 @@ mod tests {
         assert!(!held.due(now, &[first].into()));
         assert!(held.due(now, &[first, second].into()));
         assert!(held.due(now.saturating_add(AGAIN), &[first].into()));
+    }
+
+    /// Exercise the broker's encoded page interface against a real authority.
+    #[tokio::test]
+    async fn an_incomplete_page_withdraws_readiness_and_a_lost_revocation_is_repeated() {
+        use rtk_crypto::KeyStore;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::endpoint::EndpointRuntime::open(dir.path())
+            .await
+            .unwrap();
+        let service = crate::identity_authority::open(&runtime, dir.path())
+            .await
+            .unwrap();
+        let principal = runtime.principal();
+        let mut journals = Journals::default();
+        let follow = async |journals: &mut Journals, after, through, head| {
+            let page = rtk_codec::to_vec(&JournalStep::Follow {
+                principal,
+                after,
+                through,
+                head,
+                entries: vec![],
+            })
+            .unwrap();
+            let AuthorityResponse::Followed { news, .. } =
+                journal(&service, journals, &page).await.unwrap()
+            else {
+                panic!()
+            };
+            news
+        };
+        follow(&mut journals, 0, 0, 0).await.unwrap();
+        assert!(journals.read(principal).is_some());
+        assert!(follow(&mut journals, 0, 1, 2).await.is_none());
+        assert!(journals.read(principal).is_none());
+        assert!(follow(&mut journals, 1, 2, 2).await.is_none());
+        assert!(journals.read(principal).is_some());
+        let key = runtime
+            .identity_keys()
+            .unwrap()
+            .signing_key(crate::second_device::CONTROLLER_KEYS[0])
+            .unwrap()
+            .unwrap();
+        let revoke = rtk_authority::Revoke {
+            id: rtk_proto::RevocationId::from_bytes([7; 16]),
+            target: rtk_proto::RevocationTarget::Device {
+                principal,
+                device: runtime.device(),
+            },
+            compromised_since: None,
+        };
+        let command = crate::identity_authority::command(
+            service.configuration().org,
+            &key,
+            revoke,
+            runtime.endpoint().now(),
+        )
+        .unwrap();
+        service.revoke(command).await.unwrap();
+        let lost = follow(&mut journals, 2, 2, 2).await.unwrap();
+        assert_eq!(lost.expelled.len(), 1);
+        let retry = follow(&mut journals, 2, 2, 2).await.unwrap();
+        assert_eq!(retry.expelled, lost.expelled);
     }
 }

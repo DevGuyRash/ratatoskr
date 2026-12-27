@@ -151,6 +151,7 @@ impl DeviceHistory {
         {
             return Err(Outcome::NotAdmitted.into());
         }
+        DeviceLists::check_limits(&shown.chain, shown.recovery_changes.len(), &shown.rotations)?;
         let facts = PrincipalFacts {
             chain: shown.chain.clone(),
             recovery_key: shown.recovery_key,
@@ -489,11 +490,29 @@ impl PrincipalFacts {
             && self.recovery_changes.starts_with(&earlier.recovery_changes)
     }
 
+    fn verify_first_code(&self) -> Result<()> {
+        let first = self
+            .chain
+            .first()
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        match (&self.recovery_key, &self.recovery_binding) {
+            (None, None) => {}
+            (Some(key), Some(binding)) if binding.statement.key == *key => {
+                check_binding(binding, self.principal(), &first.certificate.statement)?;
+            }
+            _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
+        }
+        Ok(())
+    }
+
     /// Who hears of a first recovery code learns it from the journal (`crate::first_code`), one member
     /// after the other. So facts without one say nothing against the one held, and facts that name one
     /// where none is held are taken without it. Where a device or a later code rests on it, they are
     /// left as they are, for [`record`] to refuse until the journal is read.
-    pub(crate) fn keep_first_code(&mut self, held: &Self) {
+    pub(crate) fn keep_first_code(&mut self, held: &Self) -> Result<()> {
+        // Even when two statements name the same key, verify the incoming evidence
+        // before retaining the original statement and its date.
+        self.verify_first_code()?;
         let unnamed = self.recovery_key.is_none() && self.recovery_binding.is_none();
         let rests_on_it = !self.recovery_changes.is_empty()
             || self.chain.iter().any(|entry| {
@@ -502,10 +521,14 @@ impl PrincipalFacts {
                     rtk_proto::Admitter::RecoverySigner(_)
                 )
             });
-        if unnamed || (held.recovery_key.is_none() && !rests_on_it) {
+        if unnamed
+            || self.recovery_key == held.recovery_key
+            || (held.recovery_key.is_none() && !rests_on_it)
+        {
             self.recovery_key = held.recovery_key;
             self.recovery_binding = held.recovery_binding.clone();
         }
+        Ok(())
     }
 
     pub(crate) fn device_history(&self) -> DeviceHistory {
@@ -554,14 +577,14 @@ impl PrincipalFacts {
         root: Result<OrgRoot>,
         held: Option<&Self>,
     ) -> Result<DeviceSet> {
-        if self
+        if self.removals.iter().any(|r| {
+            r.after_certificates == 0
+                || r.after_certificates > self.chain.len()
+                || (r.signed_after).is_some_and(|at| at == 0 || at >= r.after_certificates)
+        }) || self
             .removals
-            .iter()
-            .any(|r| r.after_certificates == 0 || r.after_certificates > self.chain.len())
-            || self
-                .removals
-                .windows(2)
-                .any(|pair| pair[0].after_certificates > pair[1].after_certificates)
+            .windows(2)
+            .any(|pair| pair[0].after_certificates > pair[1].after_certificates)
         {
             return Err(SdkError::Outcome(Outcome::Malformed));
         }
@@ -569,12 +592,9 @@ impl PrincipalFacts {
             .chain
             .split_first()
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-        match (&self.recovery_key, &self.recovery_binding) {
-            (None, None) => {}
-            (Some(key), Some(binding)) if binding.statement.key == *key => {
-                check_binding(binding, self.principal(), &first.certificate.statement)?;
-            }
-            _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
+        self.verify_first_code()?;
+        if first.proof != rtk_identity::DeviceProof::Enrollment {
+            return Err(Outcome::NotAdmitted.into());
         }
         // A set its own first device began needs no org's root.
         let mut set = if matches!(
@@ -634,7 +654,7 @@ impl PrincipalFacts {
                 changes.apply(position, &mut set, &mut of_removed)?;
             }
             if let Some(entry) = rest.get(position - 1) {
-                set.admit_certificate(entry.certificate.clone(), &entry.signer, now)?;
+                set.admit_certificate(entry.certificate.clone(), &entry.signer, &entry.proof, now)?;
             }
         }
         if set.principal() != self.principal() {
@@ -771,17 +791,13 @@ impl PrincipalFacts {
     /// Refuse `change`, which this device is about to make, where nobody would count it
     /// ([`DeviceLists::has_room`]).
     pub(crate) fn require_room(&self, change: &DeviceSetChange) -> Result<()> {
-        if self.device_lists().has_room(change) {
-            return Ok(());
-        }
-        tracing::warn!(target: "rtk_sdk", principal = %self.principal(), "an identity went through so many changes that it takes no more of this kind; only its organization can issue it anew");
-        Err(Outcome::NotAdmitted.into())
+        self.device_lists().require_room(change)?;
+        Ok(())
     }
 
     /// The date of a change this device adds to this history at `now`: after everything the history
     /// holds, also what a clock that ran ahead dated. A later change of the code or of a device's key is
-    /// refused with an earlier date, and earlier versions of this program order by date all the
-    /// changes made between the same two certificates.
+    /// refused with an earlier date.
     pub(crate) fn next_change_at(&self, now: Timestamp) -> Timestamp {
         self.chain
             .iter()
@@ -1270,6 +1286,7 @@ fn record_verified(
     if facts.kt.len() > LONGEST || facts.too_long() {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
+    DeviceLists::check_limits(&facts.chain, facts.recovery_changes.len(), &facts.rotations)?;
     let log = crate::partner::log_of(tx, trust, credential.org)?;
     // Never discard an existing history on a different org's say-so.
     if old
@@ -1279,7 +1296,7 @@ fn record_verified(
         return Err(Outcome::NotAdmitted.into());
     }
     if let Some(old) = &old {
-        facts.keep_first_code(old);
+        facts.keep_first_code(old)?;
     }
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != log.kt.origin
@@ -1342,18 +1359,11 @@ fn record_verified(
                 .recovery_changes
                 .iter()
                 .skip(old.recovery_changes.len())
-                .any(|r| {
-                    r.after_certificates < old.chain.len()
-                        || !old.device_lists().code_may_change_at(
-                            r.after_certificates,
-                            r.rotation.statement.rotated_at,
-                        )
-                })
+                .any(|r| r.after_certificates < old.chain.len())
         {
             return Err(Outcome::PolicyInputStale.into());
         }
         if old.recovery_key != facts.recovery_key
-            || old.recovery_binding != facts.recovery_binding
             || !facts.recovery_changes.starts_with(&old.recovery_changes)
         {
             return Err(Outcome::PolicyInputStale.into());

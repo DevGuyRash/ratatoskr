@@ -7,6 +7,9 @@ use rtk_types::{HasOutcome, Outcome, Timestamp};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SdkError {
+    /// An identity history reached a lifetime limit.
+    #[error("identity history full ({0})")]
+    HistoryFull(#[from] rtk_identity::history::HistoryLimit),
     /// The installation predates the current endpoint layout.
     #[error(
         "This installation comes from an incompatible development build. Set it up anew in a new state directory."
@@ -195,6 +198,7 @@ impl HasOutcome for SdkError {
     /// nothing after it ran.
     fn outcome(&self) -> Outcome {
         match self {
+            Self::HistoryFull(_) => Outcome::NotAdmitted,
             SdkError::Kt(error) => error.outcome(),
             SdkError::Outcome(outcome) => outcome.clone(),
             SdkError::Store(error) => error.outcome(),
@@ -237,6 +241,7 @@ impl HasOutcome for SdkError {
         match self {
             SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check reply_review in rtk daemon status with your controller. Return a result without reply_to if only the work needs closing.".into()),
+            Self::HistoryFull(limit) => Some(limit.explanation()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::Store(error) => error.explanation(),
             SdkError::Codec(error) => error.explanation(),

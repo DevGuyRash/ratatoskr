@@ -2322,6 +2322,8 @@ struct Given {
     device: rtk_types::DeviceId,
     ceremony: Option<Ceremony>,
     devices: History,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posture: Option<Signed<rtk_sdk::MemberPosture>>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Ceremony {
@@ -2407,9 +2409,13 @@ async fn nobody_takes_an_attachment_no_human_approved() {
     certificate.device = t.alice.device;
     certificate.device_key = device_key(&t.alice).verifying_key();
     certificate.admitted_by = rtk_proto::Admitter::Device(t.bob.device);
-    slipped.devices.chain.push(rtk_sdk::ChainEntry {
-        certificate: Signed::sign(certificate, &device_key(&t.alice)).unwrap(),
-        signer: device_key(&t.alice).verifying_key(),
+    slipped.devices.chain.push({
+        let certificate = Signed::sign(certificate, &device_key(&t.alice)).unwrap();
+        rtk_sdk::ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &device_key(&t.alice)).unwrap(),
+            certificate,
+            signer: device_key(&t.alice).verifying_key(),
+        }
     });
     let mut own = said.clone();
     own.device = t.alice.device;

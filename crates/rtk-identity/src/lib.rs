@@ -78,13 +78,14 @@ pub use core::{
     verify_custodian_key_certificate, verify_principal_credential,
 };
 pub use enrollment::{
-    DEVICE_LINK_OFFER, DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentAuthentication,
-    EnrollmentClaim, EnrollmentMode, EnrollmentProof, EnrollmentTicket, EnrollmentTicketId,
-    EnrollmentToken, FIRST_DEVICE_AUTHENTICATION, FirstDeviceAuthentication, FirstDeviceCeremony,
-    HumanEnrollmentPlan, LinkApproval, LinkInvitation, LinkOffer, RecoveryAdmission, RecoveryProof,
-    RecoveryRequest, RecoverySignerBinding, TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT,
-    TicketClaim, TicketGrant, TicketIssuer, TicketPresentation, link_comparison, link_transcript,
-    prepare_human_enrollment, validate_device_link, verify_link_offer,
+    DEVICE_LINK_OFFER, DeviceAdmissionProof, DeviceLinkRequest, DeviceProof, ENROLLMENT_PROOF,
+    EnrollmentAuthentication, EnrollmentClaim, EnrollmentMode, EnrollmentProof, EnrollmentTicket,
+    EnrollmentTicketId, EnrollmentToken, FIRST_DEVICE_AUTHENTICATION, FirstDeviceAuthentication,
+    FirstDeviceCeremony, HumanEnrollmentPlan, LinkApproval, LinkEvidence, LinkInvitation,
+    LinkOffer, RecoveryAdmission, RecoveryProof, RecoveryRequest, RecoverySignerBinding,
+    TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT, TicketClaim, TicketGrant, TicketIssuer,
+    TicketPresentation, link_comparison, link_transcript, prepare_human_enrollment,
+    validate_device_link, verify_link_offer,
 };
 pub use error::{AdmissionCheck, IdentityError};
 pub use external::*;

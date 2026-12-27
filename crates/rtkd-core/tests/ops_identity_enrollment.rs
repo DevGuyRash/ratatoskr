@@ -44,6 +44,7 @@ macro_rules! on_daemon_stack {
 }
 
 on_daemon_stack! {
+    order_review_adoption_after_a_code_change_and_a_recovery
     an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_once
     a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_code_once
     a_new_device_recovers_with_the_recovery_code_once_in_an_objection_window
@@ -727,6 +728,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         principal,
         new_key: next.verifying_key(),
         rotated_at: now,
+        old_key: None,
     };
     let recover = enroll(EnrollLink::RecoverWithKey {
         certificate: Rce::new(&Signed {
@@ -804,6 +806,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         principal,
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
+        old_key: None,
     };
     let admit = |code: &RecoveryCode, rotation: &RecoveryKeyRotation| {
         let admission = admitted_with(&thief, &stolen, code, rotation);
@@ -1245,6 +1248,7 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
         principal: first.principal(),
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
+        old_key: None,
     };
     let admission = admitted_with(&key, &recovered, &code, &rotation);
     api::completed(
@@ -1423,6 +1427,7 @@ async fn a_daemon_lets_nobody_in_with_a_code_that_came_before_its_own() {
         principal: first.principal(),
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
+        old_key: None,
     };
     let admission = admitted_with(&key, &thief, &code, &rotation);
     let admit = enroll(EnrollLink::AdmitRecovery { admission });
@@ -3070,4 +3075,77 @@ async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_jour
             .await,
         Outcome::SeparationRequired,
     );
+}
+
+/// §4.6. The first handle request opens the local authority. It adopts the
+/// recovery following an ordinary change, including the code that change made.
+async fn order_review_adoption_after_a_code_change_and_a_recovery() {
+    let dir = rtk_testkit::private_tempdir().unwrap();
+    let runtime = support::open_runtime(dir.path()).await;
+    let endpoint = runtime.endpoint();
+    endpoint.prepare_recovery_handoff().await.unwrap().unwrap();
+    let first = endpoint.unsaved_recovery_code().await.unwrap().unwrap();
+    let first = RecoveryCode::from_bytes(&first).unwrap();
+    drop(runtime);
+    let device = rtk_crypto::KeyStore::signing_key(
+        support::keys(dir.path()).await.as_ref(),
+        rtk_sdk::DEVICE_KEY,
+    )
+    .unwrap()
+    .unwrap();
+    let runtime = std::sync::Arc::new(support::open_runtime(dir.path()).await);
+    let principal = runtime.principal();
+    let endpoint = runtime.endpoint();
+    let mut rng = SeededRng::from_u64(39170);
+    let second = RecoveryCode::generate(&mut rng);
+    let rotation = RecoveryKeyRotation {
+        principal,
+        old_key: Some(first.verifying_key()),
+        new_key: second.verifying_key(),
+        rotated_at: endpoint.now(),
+    };
+    let approval = device
+        .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+        .unwrap();
+    let signed = Signed {
+        signature: first.sign(&rotation).unwrap(),
+        statement: rotation,
+    };
+    endpoint
+        .record_recovery_change(signed, approval, device.verifying_key())
+        .await
+        .unwrap();
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let recovered = DeviceCertificate {
+        device: DeviceId::from_bytes([85; 16]),
+        principal,
+        device_key: key.verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::RecoverySigner(principal),
+        issued_at: endpoint.now(),
+    };
+    let next = RecoveryKeyRotation {
+        principal,
+        old_key: Some(second.verifying_key()),
+        new_key: RecoveryCode::generate(&mut rng).verifying_key(),
+        rotated_at: recovered.issued_at,
+    };
+    let admission = admitted_with(&key, &recovered, &second, &next)
+        .decode()
+        .unwrap();
+    let authority = endpoint.identity().await.unwrap().authority.key;
+    endpoint
+        .admit_recovered_device(admission, authority)
+        .await
+        .unwrap();
+    let api = api::Api::start(dir.path(), runtime).await;
+    let request = HandleIssueRequest {
+        principal,
+        handle: "restored@local.invalid".into(),
+    };
+    let result = api::completed(api.call::<ops::HandleIssue>(&request).await);
+    assert_eq!(result.principal, principal);
+    api.close().await;
 }

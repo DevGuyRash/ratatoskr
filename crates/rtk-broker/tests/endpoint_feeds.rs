@@ -417,9 +417,10 @@ async fn across_rotation(env: Env) {
         .issued_at
         .saturating_add(DurationMs::from_millis(1));
     let rotation = DeviceKeyRotation::sign(
+        alice_id.principal,
         alice_id.device,
         &alice_id.key,
-        new.verifying_key(),
+        &new,
         rotated_at,
     )
     .unwrap();

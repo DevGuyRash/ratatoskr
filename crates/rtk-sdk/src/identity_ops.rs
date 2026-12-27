@@ -458,6 +458,7 @@ impl Endpoint {
                     after_certificates: facts.chain.len(),
                     removal: removal.clone(),
                     signer: ctx.inner.keys().verifying_key(),
+                    signed_after: None,
                 });
                 facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 ctx.tx
