@@ -487,6 +487,22 @@ async fn past(member: &Member, space: SpaceId, epoch: u64) {
     .await;
 }
 
+/// Let `clock` run on while `wait` does. A send is refused once in a while, for one because another
+/// member's commit came first. Its sender tries again after a time by its own clock, and that never
+/// passes on one that stands still.
+async fn running<T>(clock: &rtk_env::ManualClock, wait: impl Future<Output = T>) -> T {
+    const STEP: u64 = 20;
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            done = &mut wait => return done,
+            () = tokio::time::sleep(std::time::Duration::from_millis(STEP)) => {
+                clock.advance(DurationMs::from_millis(STEP));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum DeliveryWriteFailure {
     Cancellation,
@@ -1297,6 +1313,8 @@ async fn offline_catch_up_uses_the_same_operational_close_and_acceptance_clock()
         RequestState::OperationallyClosed
     );
     team.clock.advance(DurationMs::from_mins(5));
+    let sent = team.broker.send_attempts();
+    team.broker.refuse_sends(1, Outcome::EpochStale);
     let id = team
         .alice
         .endpoint
@@ -1307,7 +1325,9 @@ async fn offline_catch_up_uses_the_same_operational_close_and_acceptance_clock()
         )
         .await
         .unwrap();
-    let seq = team.a.wait_accepted(id, WAIT).await.unwrap();
+    let accepted = running(&team.clock, team.a.wait_accepted(id, WAIT)).await;
+    let seq = accepted.unwrap();
+    assert!(team.broker.send_attempts() >= sent + 2);
     through(&team.bob, space, seq).await;
     team.clock.advance(DurationMs::from_mins(40));
     team.c = BrokerClient::start(team.carol.endpoint.clone(), team.broker.connector());
@@ -2152,7 +2172,7 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
         team.clock.advance(DurationMs::from_secs(5 << (failed - 1)));
     }
     assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
-    eventually(&team.alice.endpoint, || async {
+    let closed = eventually(&team.alice.endpoint, || async {
         team.alice
             .endpoint
             .request_snapshot(team.space, request)
@@ -2161,8 +2181,8 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
             .unwrap()
             .state
             == RequestState::OperationallyClosed
-    })
-    .await;
+    });
+    running(&team.clock, closed).await;
     // The executor derives a signal from the quarantine (§13.3), and the sender is shown it.
     let quarantine = |views: Vec<rtk_sdk::ReputationView>| {
         views
@@ -2188,7 +2208,7 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
         ),
         expected
     );
-    eventually(&team.alice.endpoint, || async {
+    let told = eventually(&team.alice.endpoint, || async {
         quarantine(
             team.alice
                 .endpoint
@@ -2196,8 +2216,8 @@ async fn handling_retries_reach_quarantine_after_exhausting_the_senders_wake_buc
                 .await
                 .unwrap(),
         ) == expected
-    })
-    .await;
+    });
+    running(&team.clock, told).await;
     assert!(
         team.carol
             .endpoint
@@ -2278,8 +2298,8 @@ async fn automatic_retries_survive_crashes_quarantine_and_redrive_on_the_executo
         .redrive_request(space, request)
         .await
         .unwrap();
-    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
-        .await;
+    let accepted = running(&team.clock, team.b.wait_accepted(id, WAIT)).await;
+    team.through(accepted.unwrap()).await;
     assert_eq!(
         team.bob
             .endpoint
@@ -2304,8 +2324,8 @@ async fn automatic_retries_survive_crashes_quarantine_and_redrive_on_the_executo
         .send_text(space, thread, "redrive sequencing barrier".into())
         .await
         .unwrap();
-    team.through(team.b.wait_accepted(barrier, WAIT).await.unwrap())
-        .await;
+    let accepted = running(&team.clock, team.b.wait_accepted(barrier, WAIT)).await;
+    team.through(accepted.unwrap()).await;
     for member in [&team.alice, &team.bob, &team.carol] {
         assert_eq!(
             member
@@ -2327,7 +2347,7 @@ async fn automatic_retries_survive_crashes_quarantine_and_redrive_on_the_executo
             .state(),
         rtk_delivery::DeliveryState::Quarantined
     );
-    eventually(&team.alice.endpoint, || async {
+    let closed = eventually(&team.alice.endpoint, || async {
         team.alice
             .endpoint
             .request_snapshot(space, request)
@@ -2336,8 +2356,8 @@ async fn automatic_retries_survive_crashes_quarantine_and_redrive_on_the_executo
             .unwrap()
             .state
             == RequestState::OperationallyClosed
-    })
-    .await;
+    });
+    running(&team.clock, closed).await;
     assert_eq!(
         team.alice
             .endpoint
@@ -2353,8 +2373,8 @@ async fn automatic_retries_survive_crashes_quarantine_and_redrive_on_the_executo
         .redrive_request(space, request)
         .await
         .unwrap();
-    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
-        .await;
+    let accepted = running(&team.clock, team.b.wait_accepted(id, WAIT)).await;
+    team.through(accepted.unwrap()).await;
     assert_eq!(
         team.bob
             .endpoint
@@ -2594,7 +2614,8 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
             .is_err()
     );
     team.a.flush();
-    team.a.wait_accepted(later, WAIT).await.unwrap();
+    let accepted = running(&team.clock, team.a.wait_accepted(later, WAIT)).await;
+    accepted.unwrap();
     let db = rusqlite::Connection::open(&team.alice.db).unwrap();
     assert_eq!(
         db.query_row::<u32, _, _>(
@@ -2690,9 +2711,8 @@ async fn acceptance_clock_skew(offset_millis: i64) {
             .state,
         RequestState::OperationallyClosed
     );
-    // The broker is busy once, so the acceptance goes out again after a while.
     let sent = team.broker.send_attempts();
-    team.broker.overload_sends(1, false);
+    team.broker.refuse_sends(1, Outcome::EpochStale);
     let id = team
         .alice
         .endpoint
@@ -2703,16 +2723,9 @@ async fn acceptance_clock_skew(offset_millis: i64) {
         )
         .await
         .unwrap();
-    // It was previewed and signed with the clocks exactly that far apart. From here on this one
-    // runs, because on a clock that stands still that while never passes.
-    let runs = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            local_clock.advance(DurationMs::from_millis(20));
-        }
-    });
-    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
-        .await;
+    // It was previewed and signed with the clocks exactly that far apart.
+    let accepted = running(&local_clock, team.a.wait_accepted(id, WAIT)).await;
+    team.through(accepted.unwrap()).await;
     assert!(team.broker.send_attempts() >= sent + 2);
     for member in [&team.alice, &team.bob, &team.carol] {
         let snapshot = member
@@ -2727,7 +2740,6 @@ async fn acceptance_clock_skew(offset_millis: i64) {
         );
     }
     team.close().await;
-    runs.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2976,7 +2988,7 @@ async fn a_refused_redrive_restores_the_dead_letter_and_can_be_retried() {
             .unwrap();
         team.clock.advance(DurationMs::from_secs(5));
     }
-    eventually(&team.alice.endpoint, || async {
+    let closed = eventually(&team.alice.endpoint, || async {
         team.alice
             .endpoint
             .request_snapshot(team.space, request)
@@ -2985,8 +2997,8 @@ async fn a_refused_redrive_restores_the_dead_letter_and_can_be_retried() {
             .unwrap()
             .state
             == RequestState::OperationallyClosed
-    })
-    .await;
+    });
+    running(&team.clock, closed).await;
     let quarantined_at = team
         .bob
         .endpoint
@@ -3008,14 +3020,8 @@ async fn a_refused_redrive_restores_the_dead_letter_and_can_be_retried() {
         .advance(rtk_sdk::CLAIM_LEASE.saturating_add(DurationMs::from_secs(1)));
     team.b = BrokerClient::start(team.bob.endpoint.clone(), team.broker.connector());
     team.b.connected(WAIT).await.unwrap();
-    assert_eq!(
-        team.b
-            .wait_accepted(redrive, WAIT)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::Fenced
-    );
+    let refused = running(&team.clock, team.b.wait_accepted(redrive, WAIT)).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::Fenced);
     assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
     let row = team
         .bob
@@ -3034,18 +3040,16 @@ async fn a_refused_redrive_restores_the_dead_letter_and_can_be_retried() {
         .apply_feeds(team.pki.feeds(2))
         .await
         .unwrap();
-    runner
-        .claim(&team.b, team.space, request, Generation(2))
-        .await
-        .unwrap();
+    let claim = runner.claim(&team.b, team.space, request, Generation(2));
+    running(&team.clock, claim).await.unwrap();
     let redrive = team
         .bob
         .endpoint
         .redrive_request(team.space, request)
         .await
         .unwrap();
-    team.through(team.b.wait_accepted(redrive, WAIT).await.unwrap())
-        .await;
+    let accepted = running(&team.clock, team.b.wait_accepted(redrive, WAIT)).await;
+    team.through(accepted.unwrap()).await;
     let dispatched = team.bob.endpoint.next_dispatch().await.unwrap().unwrap();
     assert_eq!(dispatched.message, row.item().message);
     team.bob
@@ -3130,7 +3134,7 @@ async fn corrupt_handling_and_closure_rows_do_not_block_recovery_or_dispatch() {
     );
     team.b = BrokerClient::start(team.bob.endpoint.clone(), team.broker.connector());
     team.b.connected(WAIT).await.unwrap();
-    eventually(&team.alice.endpoint, || async {
+    let closed = eventually(&team.alice.endpoint, || async {
         team.alice
             .endpoint
             .request_snapshot(team.space, recovering)
@@ -3139,8 +3143,8 @@ async fn corrupt_handling_and_closure_rows_do_not_block_recovery_or_dispatch() {
             .unwrap()
             .state
             == RequestState::OperationallyClosed
-    })
-    .await;
+    });
+    running(&team.clock, closed).await;
     assert_eq!(
         team.bob
             .endpoint
