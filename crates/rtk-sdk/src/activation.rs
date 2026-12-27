@@ -349,7 +349,7 @@ fn newer_receipt_key(
         rtk_proto::Issuer::Broker(broker) => key.extend_from_slice(broker.as_bytes()),
     }
     // A delayed validation must not overwrite its dispatch update, even at equal times.
-    if receipt.reduced_wake().is_some() {
+    if receipt.wake_decision().is_some() {
         key.push(0xff);
     }
     key.push(
@@ -365,15 +365,20 @@ fn newer_receipt_key(
         .then_some(key))
 }
 
-/// Only a named target can report a device reduction. Keep the broker's
-/// original signed grant intact and combine observations for the sender (§11.2).
-pub(crate) fn reduced_wake(tx: &Tx<'_>, message: MessageRef) -> Result<Option<WakeLevel>> {
-    Ok(tx
-        .scan::<Signed<Receipt>>(RECEIPT_SEEN, &seq_key(message.space, message.seq))?
-        .into_iter()
-        .filter(|(_, receipt)| *receipt.statement.subject() == ReceiptSubject::Message(message))
-        .filter_map(|(_, receipt)| receipt.statement.reduced_wake())
-        .min())
+/// A principal wakes if any of its devices admits the wake. Across principals
+/// retain the lowest level and independently report every reduction (§11.2).
+pub(crate) fn wake_summary(tx: &Tx<'_>, message: MessageRef) -> Result<(Option<WakeLevel>, bool)> {
+    let mut targets = BTreeMap::<PrincipalId, WakeLevel>::new();
+    let mut reduced = false;
+    for (_, receipt) in tx.scan::<Signed<Receipt>>(RECEIPT_SEEN, &seq_key(message.space, message.seq))? {
+        if *receipt.statement.subject() == ReceiptSubject::Message(message)
+            && let Some((target, granted, admitted)) = receipt.statement.wake_decision()
+        {
+            reduced |= admitted < granted;
+            targets.entry(target).and_modify(|level| *level = (*level).max(admitted)).or_insert(admitted);
+        }
+    }
+    Ok((targets.into_values().min(), reduced))
 }
 
 /// Keep a locally issued receipt for `explain`.
@@ -427,15 +432,15 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
             Entry::Vacant(open) => open.insert(space::roster(ctx, message.space)?),
         };
         let member = roster.iter().find(|member| member.device == device);
-        if receipt.statement.reduced_wake().is_some() {
+        if let Some((named, granted, _)) = receipt.statement.wake_decision() {
             let Some(target) = member
                 .map(|m| m.principal)
                 .or(crate::facts::principal_of(ctx.tx, device)?)
             else {
                 continue;
             };
-            if !receive::message(ctx.tx, message.space, message.seq)?
-                .is_some_and(|held| held.header.statement.wake_targets.contains(&target))
+            if target != named || !receive::message(ctx.tx, message.space, message.seq)?
+                .is_some_and(|held| granted <= held.header.statement.wake_requested && held.header.statement.wake_targets.contains(&target))
             {
                 continue;
             }

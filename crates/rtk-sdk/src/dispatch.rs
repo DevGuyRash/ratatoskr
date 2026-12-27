@@ -1339,14 +1339,14 @@ fn gate(
             }
         }
     }
-    if !reuse && asked != WakeLevel::None && level < granted {
+    if !reuse && asked != WakeLevel::None && granted != WakeLevel::None {
         let receipt = rtk_proto::Receipt::new(
             ReceiptKind::Validated,
             rtk_proto::ReceiptSubject::Message(message),
             rtk_proto::Issuer::Device(ctx.inner.device),
             annotation.delivered_at,
         )?
-        .with_reduced_wake(level)?;
+        .with_wake_decision(me, granted, level)?;
         queue_receipt(ctx, Signed::sign(receipt, ctx.inner.keys().signing())?)?;
     }
     if looped {

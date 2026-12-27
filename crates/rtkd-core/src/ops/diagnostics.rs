@@ -1476,7 +1476,12 @@ fn receipt_trace(receipt: &rtk_proto::Receipt) -> Result<rtk_api::dto::ReceiptTr
         device,
         tier: receipt.tier(),
         at: receipt.observed_at(),
-        meaning: rtk_retention::receipts::meaning(receipt.kind()).to_owned(),
+        meaning: match receipt.wake_decision() {
+            Some((_, granted, admitted)) if admitted < granted =>
+                format!("This device lowered the wake from {granted} to {admitted} (recipient-policy)."),
+            Some((_, _, admitted)) => format!("This device admitted a {admitted} wake."),
+            None => rtk_retention::receipts::meaning(receipt.kind()).to_owned(),
+        },
     })
 }
 

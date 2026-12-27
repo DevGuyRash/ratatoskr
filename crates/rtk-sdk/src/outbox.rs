@@ -304,7 +304,7 @@ pub(crate) fn note_wake(tx: &Tx<'_>, id: OutboxId, outcome: Option<Outcome>) -> 
 pub(crate) fn wake_outcome(tx: &Tx<'_>, id: OutboxId) -> Result<Option<Outcome>> {
     if let Some(entry) = load(tx, id)?
         && let EntryState::Accepted { annotation, .. } = entry.state
-        && effective_wake(tx, &annotation.statement)? < annotation.statement.wake_granted
+        && crate::activation::wake_summary(tx, annotation.statement.message_ref())?.1
     {
         return Ok(Some(Outcome::WakeDowngraded {
             reason: Some(rtk_types::WakeReason::RecipientPolicy),
@@ -318,7 +318,7 @@ pub(crate) fn effective_wake(
     annotation: &rtk_proto::DeliveryAnnotation,
 ) -> Result<WakeLevel> {
     Ok(
-        crate::activation::reduced_wake(tx, annotation.message_ref())?
+        crate::activation::wake_summary(tx, annotation.message_ref())?.0
             .map_or(annotation.wake_granted, |level| {
                 level.min(annotation.wake_granted)
             }),
