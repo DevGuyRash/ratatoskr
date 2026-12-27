@@ -14396,7 +14396,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.explain/6:request",
+      "$id": "urn:ratatoskr:cli.json.explain/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read-only explanation of any of the seventeen PRD target kinds.",
@@ -19738,7 +19738,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.list/3:request",
+      "$id": "urn:ratatoskr:cli.json.consent.list/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read the consent projection for a principal and optional space.",
@@ -21326,7 +21326,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.get/3:request",
+      "$id": "urn:ratatoskr:cli.json.controller.get/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {

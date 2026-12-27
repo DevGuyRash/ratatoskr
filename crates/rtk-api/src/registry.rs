@@ -817,7 +817,7 @@ catalogue! {
     DefectReport: "defect.report", 1, DefectReportRequest => SendResult, Send, false, "Send a structured defect report to the space's owner role.";
     ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
-    Explain: "explain", 6, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
+    Explain: "explain", 8, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
     SecurityAnswer: "security.answer", 3, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
     Preflight: "preflight", 15, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic scenarios locally with rtk rehearse. The daemon returns target-unavailable.";
@@ -830,7 +830,7 @@ catalogue! {
     GrantRevoke: "grant.revoke", 3, GrantRevokeRequest => Committed, Identity, false, "Revoke a grant journal-first.";
     GrantList: "grant.list", 2, PageRequest => Page<GrantView>, Read, false, "List authorized grant metadata.";
     ConsentPublish: "consent.publish", 1, SpaceRequest => Committed, Send, false, "Publish into a space the caller's consent rules about reaching it there, so members' preflights can answer.";
-    ConsentList: "consent.list", 3, ConsentRequest => ConsentView, Read, false, "Read a visible signed consent manifest; for the caller's own, list every standing allowance and flag those older than 30 days or that grow with membership.";
+    ConsentList: "consent.list", 4, ConsentRequest => ConsentView, Read, false, "Read a visible signed consent manifest; for the caller's own, list every standing allowance and flag those older than 30 days or that grow with membership.";
     AuthorityGet: "authority.get", 3, AuthorityRequest => AuthorityView, Read, false, "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.";
     AuthoritySet: "authority.set", 1, AuthoritySetRequest => AuthorityView, Identity, false, "As the space's policy issuer, state at the expected generation what one member may not do and which disclosures it may make; what the member's roles and grants confer stays.";
     CapabilityWithdraw: "capability.withdraw", 1, CapabilityWithdrawRequest => CapabilityWithdrawView, Identity, false, "Apply a release signer's signed withdrawal of a broken mechanism; the endpoint refuses the mechanism from then on and passes the withdrawal to its spaces.";
@@ -842,7 +842,7 @@ catalogue! {
     ConsentWithdraw: "consent.withdraw", 4, ConsentNarrowRequest => Committed, Identity, false, "Withdraw future consent without claiming recall of previous disclosures.";
     ConsentAnswer: "consent.answer", 3, ControllerStatementRequest => Committed, Identity, false, "Answer an airlock ask with the canonical controller statement.";
     ConsentDerivativeRelax: "consent.derivative-relax", 3, ControllerStatementRequest => Committed, Identity, false, "Authorize a relaxation for future derivatives only.";
-    ControllerGet: "controller.get", 3, PrincipalRequest => ControllerView, Read, false, "Read public controller keys, thresholds and pending proposals.";
+    ControllerGet: "controller.get", 4, PrincipalRequest => ControllerView, Read, false, "Read public controller keys, thresholds and pending proposals.";
     ControllerChange: "controller.change", 3, ControllerStatementRequest => Committed, Identity, false, "Propose or commit a threshold-verified controller-set change.";
     ControllerVeto: "controller.veto", 3, ControllerStatementRequest => Committed, Identity, false, "Veto a pending controller change with the canonical statement.";
     ControllerRevert: "controller.revert", 3, ControllerStatementRequest => Committed, Identity, false, "Revert a suspect controller range under recovery policy.";

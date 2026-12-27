@@ -884,7 +884,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.list/3"
+    "schema": "cli.json.consent.list/4"
   },
   "consent.loosen": {
     "operation": "consent.loosen",
@@ -959,7 +959,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.controller.get/3"
+    "schema": "cli.json.controller.get/4"
   },
   "controller.revert": {
     "operation": "controller.revert",
@@ -7749,7 +7749,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.explain/6"
+    "schema": "cli.json.explain/8"
   },
   "gateway.start": {
     "operation": "gateway.start",

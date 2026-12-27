@@ -4619,6 +4619,16 @@
             "$ref": "#/components/schemas/Rce",
             "description": "Canonical RCE artifact: Signed<ConsentManifest>. Signatures and authority are verified by the executor."
           },
+          "mention_pulls": {
+            "description": "Active on this device. Absent from a published projection.",
+            "items": {
+              "$ref": "#/components/schemas/MentionPullAllowance"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "version": {
             "description": "The version in force, which a narrowing or a withdrawal names as its `base_version`.",
             "format": "uint64",
@@ -12016,6 +12026,29 @@
           "target",
           "start",
           "end"
+        ],
+        "type": "object"
+      },
+      "MentionPullAllowance": {
+        "properties": {
+          "device": {
+            "$ref": "#/components/schemas/DeviceId"
+          },
+          "expiry": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "sender": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "sender",
+          "device",
+          "expiry"
         ],
         "type": "object"
       },
@@ -45552,7 +45585,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.list/3"
+                          "const": "cli.json.consent.list/4"
                         }
                       }
                     }
@@ -45577,7 +45610,7 @@
         },
         "summary": "Read a visible signed consent manifest; for the caller's own, list every standing allowance and flag those older than 30 days or that grow with membership.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.list/3",
+        "x-rtk-json-capability": "cli.json.consent.list/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -47099,7 +47132,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.get/3"
+                          "const": "cli.json.controller.get/4"
                         }
                       }
                     }
@@ -47124,7 +47157,7 @@
         },
         "summary": "Read public controller keys, thresholds and pending proposals.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.get/3",
+        "x-rtk-json-capability": "cli.json.controller.get/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -52085,7 +52118,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.explain/6"
+                          "const": "cli.json.explain/8"
                         }
                       }
                     }
@@ -52110,7 +52143,7 @@
         },
         "summary": "Explain an authorized item and optionally render Mermaid locally.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.explain/6",
+        "x-rtk-json-capability": "cli.json.explain/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
