@@ -1158,6 +1158,22 @@ async fn an_in_flight_relay_keeps_one_slice_across_rotation_and_late_copies() {
         assert_eq!(remaining(&carrier, &parent).await, Some(3));
     }
     carrier.custodian.burn(parent.handle).await.unwrap();
+    assert!(matches!(
+        answer_gate(
+            &carrier.custodian,
+            GateCall::Unposted {
+                principal,
+                after: 0
+            }
+        )
+        .await,
+        GateAnswer::Ledger(_)
+    ));
+    assert!(matches!(
+        answer_gate(&carrier.custodian, lookup()).await,
+        GateAnswer::RelayCopy(None)
+    ));
+    assert!(carrier.custodian.relay(call).await.is_err());
     assert_eq!(
         carrier
             .custodian

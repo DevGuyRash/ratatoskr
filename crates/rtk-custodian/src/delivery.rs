@@ -26,6 +26,46 @@ impl Delivery {
 }
 
 impl Custodian {
+    /// At ledger upkeep, discard obsolete seals but never permit a
+    /// retired relay request to debit another generation.
+    pub(crate) async fn prune_deliveries(&self) -> Result<()> {
+        let now = self.now();
+        let ended = |state: &crate::state::State, copy: &crate::protocol::RelayCopy| {
+            copy.handle.expiry() <= now
+                || state.handles.get(&copy.handle.id()).is_none_or(|parent| {
+                    parent.revoked
+                        || parent.envelope.is_none()
+                        || parent.bundle.policy.generation != copy.generation
+                })
+        };
+        if self
+            .read(|state, _| {
+                let saved = &state.issuance;
+                Ok(saved.relays.values().any(|copy| ended(state, copy))
+                    || saved
+                        .deliveries
+                        .values()
+                        .any(|row| row.policy.expires <= now))
+            })
+            .await?
+        {
+            self.transact(|txn, durable| {
+                let saved = txn.issuance_mut();
+                saved.deliveries.retain(|_, row| row.policy.expires > now);
+                saved.relays.retain(|id, copy| {
+                    if ended(&durable.state, copy) {
+                        saved.retired_relays.insert(*id);
+                        return false;
+                    }
+                    true
+                });
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn keep_delivery(
         &self,
         txn: &mut crate::commit::Txn<'_>,
@@ -200,7 +240,16 @@ impl Custodian {
             receipt.verify(&named.key)?;
         }
         self.transact(|txn, _| {
-            txn.issuance_mut().deliveries.remove(&id);
+            let saved = txn.issuance_mut();
+            saved.deliveries.remove(&id);
+            for copy in saved.relays.values_mut() {
+                if let Some(payload) = &copy.payload
+                    && let [envelope] = payload.envelopes.as_slice()
+                    && envelope.delivery_id()? == id
+                {
+                    copy.payload = None;
+                }
+            }
             Ok(())
         })
         .await

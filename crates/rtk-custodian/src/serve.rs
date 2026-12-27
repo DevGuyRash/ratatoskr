@@ -467,18 +467,25 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             })
             .await
             .unwrap_or_else(refused),
-        GateCall::Unposted { principal, after } => custodian
-            .read(|state, _| {
-                crate::lifecycle::ledger_page(
-                    state
-                        .unposted
-                        .range(after..)
-                        .filter(|(_, owner)| **owner == principal)
-                        .filter_map(|(seq, _)| state.ledger.get(seq)),
-                )
-            })
-            .await
-            .map_or_else(refused, GateAnswer::Ledger),
+        GateCall::Unposted { principal, after } => {
+            if after == 0
+                && let Err(error) = custodian.prune_deliveries().await
+            {
+                return refused(error);
+            }
+            custodian
+                .read(|state, _| {
+                    crate::lifecycle::ledger_page(
+                        state
+                            .unposted
+                            .range(after..)
+                            .filter(|(_, owner)| **owner == principal)
+                            .filter_map(|(seq, _)| state.ledger.get(seq)),
+                    )
+                })
+                .await
+                .map_or_else(refused, GateAnswer::Ledger)
+        }
         GateCall::Queued {
             principal,
             sequences,

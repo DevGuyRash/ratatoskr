@@ -501,6 +501,8 @@ pub(crate) struct IssuanceState {
     pub book: rtk_secrets::issuance::IssuanceBook,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deliveries: BTreeMap<[u8; 32], crate::delivery::Delivery>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired_relays: BTreeSet<(rtk_types::PrincipalId, rtk_types::RequestId)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub relays:
         BTreeMap<(rtk_types::PrincipalId, rtk_types::RequestId), crate::protocol::RelayCopy>,

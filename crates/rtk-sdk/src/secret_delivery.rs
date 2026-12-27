@@ -513,6 +513,21 @@ impl Endpoint {
     }
     pub async fn secret_delivery_requests(&self) -> Result<Vec<SecretDeliveryRequest>> {
         self.run(|ctx| {
+            for (id, (message, gift, _, _)) in ctx.tx.scan::<Sent>(SENT, &[])? {
+                // Keep the route until a pending request has been answered.
+                if gift.expires <= ctx.now
+                    || (!ctx.tx.exists(REQUESTS, &id)?
+                        && matches!(
+                            crate::secret_standing::standing(ctx, &gift)?,
+                            crate::SecretStanding::Ended(_)
+                        ))
+                {
+                    ctx.tx.delete(REFUSED, &rtk_codec::to_vec(&message)?)?;
+                    ctx.tx.delete(VIA, &id)?;
+                    ctx.tx.delete(SENT, &id)?;
+                    ctx.tx.delete(REQUESTS, &id)?;
+                }
+            }
             Ok(ctx
                 .tx
                 .scan::<SecretDeliveryRequest>(REQUESTS, &[])?
