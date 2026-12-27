@@ -191,19 +191,31 @@ pub fn declaration() -> crate::ExternalDeclaration {
     }
 }
 
-/// Interpret a private adapter response. A reconciler may establish that the
-/// effect happened without recovering its projection. That is a known result,
-/// not permission to call again or evidence of any particular adapter output.
+/// A reconciler can prove the effect without recovering its private output.
 pub fn projection(ended: crate::EffectOutcome) -> std::result::Result<Vec<u8>, rtk_types::Outcome> {
+    released_projection(ended, true)
+}
+
+/// Apply the current release decision only to a successful projection. An
+/// ambiguous transport reply retained across reconciliation is not one.
+pub fn released_projection(
+    ended: crate::EffectOutcome,
+    may_release: bool,
+) -> std::result::Result<Vec<u8>, rtk_types::Outcome> {
     use crate::EffectOutcome;
     use rtk_types::Outcome;
     match ended {
-        EffectOutcome::Done { response, .. } if !response.body.is_empty() => Ok(response.body),
-        EffectOutcome::Done { .. } => Ok(b"null".to_vec()),
+        EffectOutcome::Done { response, .. }
+            if may_release && response.status.is_none() && !response.body.is_empty() =>
+        {
+            Ok(response.body)
+        }
+        EffectOutcome::Done { .. } => Err(Outcome::OutcomeUnknown { reason: None }),
         EffectOutcome::Recovered { record } => match record.statement.status {
-            rtk_proto::OutcomeStatus::Done => Ok(b"null".to_vec()),
             rtk_proto::OutcomeStatus::FailedDefinite => Err(Outcome::Failed),
-            rtk_proto::OutcomeStatus::Unknown => Err(Outcome::OutcomeUnknown { reason: None }),
+            rtk_proto::OutcomeStatus::Done | rtk_proto::OutcomeStatus::Unknown => {
+                Err(Outcome::OutcomeUnknown { reason: None })
+            }
         },
         EffectOutcome::FailedDefinite { response, .. } => Err(std::str::from_utf8(&response.body)
             .ok()
