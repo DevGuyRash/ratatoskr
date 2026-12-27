@@ -23,6 +23,43 @@ pub(super) async fn dispatch(
                     .org
             }
         },
+        Request::OrgRootMembers(input) => {
+            crate::identity::require_founder(&runtime).await?;
+            if input.space.is_some() {
+                return Err(Error::malformed("organization membership takes no space"));
+            }
+            let authority = endpoint.identity().await.map_err(domain)?.authority.key;
+            let records = endpoint.org_members(authority).await.map_err(|error| {
+                if error.outcome() == Outcome::PolicyInputStale {
+                    Error::refused(Outcome::PolicyInputStale,
+                        "the list is incomplete while a removal finishes or members reconnect after a restore. Keep the operator daemon running and try again")
+                } else {
+                    domain(error)
+                }
+            })?;
+            let names = crate::api::agent_names(&context.state_dir);
+            let mut members = Vec::new();
+            for (held, elsewhere) in [(records.issued, false), (records.strangers, true)] {
+                for member in held {
+                    let principal = member.credential.principal_id;
+                    members.push(rtk_api::dto::OrgMember {
+                        principal,
+                        kind: crate::founded_root::kind(member.credential.kind).into(),
+                        name: names.get(&principal).cloned().or(member.credential.handle),
+                        first_device: member.device,
+                        warning: if elsewhere {
+                            Some("This organization's key signed the credential but this daemon has no record of issuing it. Check the principal ID with the member.".into())
+                        } else if member.altered {
+                            Some("The credential differs from the one issued here. Check the principal ID with the member.".into())
+                        } else {
+                            None
+                        },
+                    });
+                }
+            }
+            members.sort_by_key(|member| member.principal);
+            return crate::api::completed(operation, thread::page(members, &input)?);
+        }
         Request::OrgRootApply(input) => {
             let statement = input
                 .statement

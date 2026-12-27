@@ -13,7 +13,7 @@ use crate::store::kind;
 use crate::{BrokerClient, Endpoint, KtSource, Result};
 
 /// The principals the log lists that this endpoint has not met since it was put back.
-const UNMET: &str = "resumed-unmet-principal";
+pub(crate) const UNMET: &str = "resumed-unmet-principal";
 
 impl Endpoint {
     /// Go on from a copy of this endpoint. `logged` are the principals that the org's complete log
