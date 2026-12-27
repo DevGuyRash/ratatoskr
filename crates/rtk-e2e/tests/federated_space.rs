@@ -447,6 +447,32 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
     world.close([alice, bob]).await;
 }
 
+/// §3.6. Only the server sequencing the space can speak for its admission path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_independent_admission_needs_the_sequencers_statement() {
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, false).await;
+    let endpoint = &bob.member.endpoint;
+    let home = rtk_kt::sign_operator_statement(operator(), &world.b_pki.broker).unwrap();
+    endpoint
+        .record_broker_operator_statement(home, None, None)
+        .await
+        .unwrap();
+    let name = "host-independent admission";
+    let before = endpoint.checked_conditions(space).await.unwrap();
+    let host = rtk_kt::sign_operator_statement(operator(), &world.a_pki.broker).unwrap();
+    endpoint
+        .record_operator_statement(space, host, None, None)
+        .await
+        .unwrap();
+    let after = endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(
+        (before.conditions.get(name), after.conditions.get(name)),
+        (None, Some(&true))
+    );
+    world.close([alice, bob]).await;
+}
+
 /// Bob's device is off while Alice writes. After its restart it takes part again only once A's
 /// broker has said what it saw of the device, and then has everything. Removed, it gets nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

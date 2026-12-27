@@ -947,6 +947,38 @@ fn copy_state(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+/// §3.9. The shipped custodian has one operator-run verifier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bootstrap_verifier_names_the_unavailable_guarantees() {
+    let pair = pair().await;
+    let parameter = rtk_types::Param::VQuorum;
+    let report = completed(
+        pair.alice
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Bound(parameter),
+                diagram: false,
+            })
+            .await,
+    );
+    let ids = report
+        .bounds
+        .iter()
+        .map(|bound| {
+            assert_eq!(bound.parameter, Some(parameter));
+            bound.condition.split_once(" — ").unwrap().0
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        ids,
+        [
+            "authority-journal",
+            "secrets-budgets",
+            "secrets-opacity-veiled"
+        ]
+        .into()
+    );
+}
+
 /// What happened while a daemon was off reaches the person when it is on again: that a message of
 /// theirs arrived (PRD §9.2), and that they were removed from the space, by whom (§4.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
