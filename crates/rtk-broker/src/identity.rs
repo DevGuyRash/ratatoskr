@@ -1161,6 +1161,7 @@ where
         }
         _ => None,
     };
+    let revoking = revokes.is_some();
     let outcome = shared
         .journals
         .commit_authority_data(
@@ -1170,13 +1171,13 @@ where
             crate::journal::AuthorityData {
                 sequenced_at: Some(now),
                 present,
-                credential: revokes.clone(),
+                credential: revokes,
                 ..Default::default()
             },
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
-    if revokes.is_some() {
+    if revoking {
         if let Some(removal) = crate::journal::removal_in(event) {
             crate::authority::end_device(shared, principal, removal.statement.device);
         }

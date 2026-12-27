@@ -772,7 +772,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let scope = entry.head().scope;
+    let scope = entry.scope();
     let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
         return Ok(None);
     };
@@ -815,6 +815,8 @@ where
 /// Every revocation this broker holds (of its own principals, and those peers relayed to it)
 /// except those of a principal of one of `excluded`, the orgs the receiving peer speaks for,
 /// with the principal's credential, resuming each scope after the receiver's applied checkpoint.
+/// After the startup barrier, follow this link's cursor in the applied revocation index.
+/// A local write wakes the reader. The periodic read also covers other nodes and missed wakes.
 pub(crate) async fn replay_revocations<P, J>(
     shared: &Arc<Shared<P, J>>,
     wake: &tokio::sync::Notify,
@@ -838,6 +840,9 @@ where
     let mut checkpoints = std::collections::BTreeMap::new();
     let mut sent = 0;
     for scope in shared.journals.authority.scopes().await? {
+        if !matches!(scope, Scope::Principal(_)) {
+            continue;
+        }
         let end = primary
             .applied_head(rtk_store::JournalKind::Authority, scope)
             .await?
@@ -855,6 +860,7 @@ where
                 .first()
                 .is_some_and(|entry| entry.position() == applied && entry.hash() == hash)
             {
+                through.insert(scope, applied);
                 position = applied
                     .checked_add(1)
                     .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;

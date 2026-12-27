@@ -5,7 +5,7 @@
 //! the new one has not come here. It is kept in the primary, apart for each peer, before the
 //! checkpoint of the peer's replay may pass it, and the entries behind it apply. Each is judged
 //! again when this broker starts, when an org's authority keys change, at whichever node of the
-//! deployment, when others are kept than were judged last, and when a link comes up.
+//! deployment, and when the set of waiting entries changes.
 //!
 //! What is kept for a peer is bounded, and nothing kept gives way: that could drop a genuine one.
 //! Past the bound an entry is turned away, and from then on the link moves no checkpoint, so the peer,
@@ -39,8 +39,7 @@ use crate::wire::{decode, encode};
 const KEPT: usize = 256;
 /// The most bytes they take together.
 const KEPT_BYTES: usize = 512 * 1024;
-/// When to judge again after a passing failure, and how often to compare the keys and to try the
-/// proven ones while something waits.
+/// When to retry a failed judgment or compare the keys and waiting entries again.
 const RETRY: Duration = Duration::from_secs(10);
 
 /// When to judge what is kept, and ask for what was turned away, though nothing seems to have changed.
@@ -363,15 +362,11 @@ where
         .leases
         .available(pending.values().copied().collect())
         .await?;
-    let offset = pending
-        .keys()
-        .take_while(|key| after.is_some_and(|last| **key <= last))
-        .count();
+    let start = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
     let mut settled = Vec::new();
     for (&key, _) in pending
-        .iter()
-        .cycle()
-        .skip(offset)
+        .range((start, std::ops::Bound::Unbounded))
+        .chain(pending.iter())
         .take(pending.len())
         .filter(|(_, scope)| eligible.contains(*scope))
         .take(BATCH)
@@ -436,6 +431,7 @@ where
     let turned_away = federation.turned_away(peer);
     let kept = waiting(shared, unproven(peer)).await?;
     if kept.is_empty() && turned_away.is_none() {
+        *judged = None;
         return Ok(());
     }
     // Both are read before the judgement, so that a change during it leads to another.
@@ -446,8 +442,10 @@ where
         done = retry(shared, federation, peer).await;
         *judged = done.is_ok().then_some(now);
     }
-    if turned_away.is_some_and(|before| !before.holds(&now)) {
-        federation.fetch_turned_away(peer);
+    if let Some((before, reset)) = turned_away
+        && !before.holds(&now)
+    {
+        reset.cancel();
     }
     done
 }
@@ -476,7 +474,7 @@ where
     }
 }
 
-/// Apply the proven ones that wait in the list of the deployment, whether or not this node has peers.
+/// Process pending writes even on a node without peer links.
 /// Without peers and with stores of its own nothing is added to it, and one that is empty is done.
 pub(crate) async fn run_proven<P, J>(shared: Arc<Shared<P, J>>, sessions: Arc<Sessions>)
 where

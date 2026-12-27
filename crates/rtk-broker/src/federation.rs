@@ -1236,26 +1236,18 @@ impl Federation {
         self.keys_changed.notify_one();
     }
 
-    /// How things stood when the link to `peer` turned revocations away, if it did.
-    pub(crate) fn turned_away(&self, peer: BrokerId) -> Option<crate::unproven::Look> {
-        // Even a very long replay gets to finish before a periodic look asks for it again.
+    /// Only a fully synchronized link may restart to recover from overflow.
+    /// Capture its cancellation token so a later look cannot reset a replacement link.
+    pub(crate) fn turned_away(
+        &self,
+        peer: BrokerId,
+    ) -> Option<(crate::unproven::Look, tokio_util::sync::CancellationToken)> {
         let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-        let ready = &links.get(&peer)?.ready;
-        if !ready.incoming.load(Ordering::Acquire) {
+        let link = links.get(&peer)?;
+        if !link.ready.complete() {
             return None;
         }
-        ready.turned_away.get().copied()
-    }
-
-    /// A link that turned revocations away starts over, which brings them again.
-    pub(crate) fn fetch_turned_away(&self, peer: BrokerId) {
-        let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(link) = links.get(&peer)
-            && link.ready.incoming.load(Ordering::Acquire)
-            && link.ready.turned_away.get().is_some()
-        {
-            link.reset.cancel();
-        }
+        Some((*link.ready.turned_away.get()?, link.reset.clone()))
     }
 
     /// The orgs that `peer` speaks for.
@@ -1988,8 +1980,6 @@ where
             },
         );
     tracing::info!(?peer, "peer link up");
-    // Another node of this deployment may have learned new authority keys.
-    federation.judge_unproven();
     if priority
         .send(PeerMessage::AuthorityResume {
             positions: positions.clone(),
