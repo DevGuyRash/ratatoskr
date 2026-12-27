@@ -345,6 +345,10 @@ impl OperationSpec {
         if matches!(self.id, SpaceSuccession | SpaceRecover) {
             result.extend([F::DependencyMissing, F::HeaderMismatch]);
         }
+        if self.id == SpaceRecover {
+            // A recovered membership commit and its Welcome go through MLS.
+            result.extend([F::DecryptFailed, F::EpochStale]);
+        }
         if self.id == AttachmentRead {
             result.push(F::HeaderMismatch);
         }

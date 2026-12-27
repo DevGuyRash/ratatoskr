@@ -717,6 +717,15 @@ pub(crate) fn handover(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<bool> {
 }
 
 fn at_step(error: crate::SdkError, reason: &'static str) -> crate::SdkError {
+    if matches!(
+        error.outcome(),
+        Outcome::DecryptFailed | Outcome::EpochStale
+    ) {
+        return crate::SdkError::RecoveryStep {
+            outcome: error.outcome(),
+            reason: "The membership message failed its group or time checks. Check both device clocks and the current group epoch. Ask the organizer for the invitation or Welcome for this device’s own answer.",
+        };
+    }
     let outcome = error.outcome();
     if error.explanation().is_none()
         && matches!(

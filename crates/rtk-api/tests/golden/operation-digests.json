@@ -1476,7 +1476,7 @@
     "schema": "cli.json.space.policy.set_threshold/1"
   },
   "space.recover": {
-    "outcomes": "d7340dc7bcee63f72547b93784f4f83f7f2ff3e42d978f6176ac7ce772ee560f",
+    "outcomes": "d4cc44b25cfb4a613a067e8f1c3263613f2a0ef66ae6f5ae1cd90a3250db255b",
     "request": "41410226f0a7080535dad6ca66f0a4a100059dc74ba5a6be43dccc3990cf88b4",
     "response": "092cf697d6cd4d59763eef41420a742df641207ea7ed63a2a47c114659277235",
     "schema": "cli.json.space.recover/2"
