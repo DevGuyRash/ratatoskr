@@ -615,6 +615,28 @@ fn decide(ctx: &mut Ctx<'_>, mut waiting: Waiting, decision: Decision) -> Result
     Ok(progress)
 }
 
+/// A local no still counts while a lapsed invitation's exchange is being closed.
+/// An undecided request and a completed admission are not invitations.
+pub(crate) fn withdraw_invitations(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+) -> Result<bool> {
+    let mut found = false;
+    for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        if held.redemption.statement.principal == person
+            && rtk_links::ticket::target_space(&held.declaration) == space
+            && held.invited_until.is_some()
+            && matches!(held.decision, Some(Decision::Admit | Decision::Lapsed))
+            && join_flow::running(ctx, held.redemption.statement.exchange().map_err(mapped)?)?
+        {
+            refuse(ctx, held)?;
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
 /// Expiry or a new invitation may already have cleared the permission. The caller
 /// applies this control at its sequenced time, including after a restart.
 pub(crate) fn withdraw_earlier(

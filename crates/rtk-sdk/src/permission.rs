@@ -319,8 +319,8 @@ impl Permission {
 }
 
 /// End what this device permitted. `cas-conflict` while it admits somebody by exactly that: once
-/// they are in, only removing them helps.
-pub(crate) fn end(ctx: &Ctx<'_>, space: SpaceId, which: Which<'_>) -> Result<()> {
+/// they are in, only removing them helps. Returns whether an ordinary invitation or request was open.
+pub(crate) fn end(ctx: &Ctx<'_>, space: SpaceId, which: Which<'_>) -> Result<bool> {
     let prefix = match which {
         Which::Exchange(_) => space.as_bytes().to_vec(),
         Which::Invitation(person, invitation) => key(space, person, invitation),
@@ -336,8 +336,13 @@ pub(crate) fn end(ctx: &Ctx<'_>, space: SpaceId, which: Which<'_>) -> Result<()>
         })
         .collect();
     if ended.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    // The link decision counts its invitation separately. Its permission can
+    // outlive the Add until the Welcome has been handed off.
+    let open = ended
+        .iter()
+        .any(|(_, held)| ctx.now < held.until && held.exchange.is_none_or(|of| of.link.is_none()));
     let under_way = under_way(ctx, space)?;
     for (key, held) in ended {
         if under_way == Some(named(&key)?.1) {
@@ -348,7 +353,7 @@ pub(crate) fn end(ctx: &Ctx<'_>, space: SpaceId, which: Which<'_>) -> Result<()>
             _ => withdraw(ctx, &key, held)?,
         }
     }
-    Ok(())
+    Ok(open)
 }
 
 /// A person or a rule took this yes back. Record the no before another collection or the
@@ -404,14 +409,37 @@ struct AdmissionsEnded {
     person: PrincipalId,
 }
 
+/// A guest can still have an ordinary invitation or an approval for another device.
+/// A caller may already have closed one, or know of an approval on another device.
+fn end_person(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    known_open: bool,
+) -> Result<()> {
+    let invited = crate::link_join::withdraw_invitations(ctx, space, person)?;
+    let open = end(ctx, space, Which::Person(person))?;
+    if !known_open
+        && !invited
+        && !open
+        && space::find(ctx.tx, space)?.is_some_and(|record| record.policy.is_guest(person))
+    {
+        return Err(Outcome::CasConflict.into());
+    }
+    Ok(())
+}
+
 /// End every way into `space` that is open to `person`, whichever device opened it. A holder of
 /// `space:admin` ends everybody's, anybody else what this person's other devices permitted.
 /// `not-found` where no other device would heed it.
-pub(crate) fn end_elsewhere(ctx: &mut Ctx<'_>, space: SpaceId, person: PrincipalId) -> Result<()> {
+pub(crate) fn end_elsewhere(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    known_open: bool,
+) -> Result<()> {
     let (me, record) = (ctx.principal()?, space::load(ctx.tx, space)?);
-    if record.policy.is_guest(person) {
-        return Err(Outcome::CasConflict.into());
-    }
+    end_person(ctx, space, person, known_open)?;
     let everybodys = record.policy.holds_at(me, "space:admin", ctx.now);
     let heeded = space::roster(ctx, space)?
         .iter()
@@ -419,7 +447,6 @@ pub(crate) fn end_elsewhere(ctx: &mut Ctx<'_>, space: SpaceId, person: Principal
     if !heeded {
         return Err(Outcome::NotFound.into());
     }
-    end(ctx, space, Which::Person(person))?;
     // What they asked and nobody decided is no permission: it stays for whoever may decide it.
     let payload = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
         name: ENDED_CONTROL.into(),
@@ -549,20 +576,15 @@ impl crate::Endpoint {
             {
                 return Err(Outcome::CasConflict.into());
             }
-            end(ctx, space, Which::Invitation(invitee, &digest))
+            end(ctx, space, Which::Invitation(invitee, &digest)).map(drop)
         })
         .await
     }
     /// End every invitation of this device that lets `person` into `space`, and every approval of
-    /// what they asked. `cas-conflict` while they are being admitted or once they are a guest.
+    /// what they asked. `cas-conflict` during an Add or for a guest with nothing open.
     pub async fn end_invitations(&self, space: SpaceId, person: PrincipalId) -> Result<()> {
-        self.run_changed(move |ctx| {
-            if space::find(ctx.tx, space)?.is_some_and(|record| record.policy.is_guest(person)) {
-                return Err(Outcome::CasConflict.into());
-            }
-            end(ctx, space, Which::Person(person))
-        })
-        .await
+        self.run_changed(move |ctx| end_person(ctx, space, person, false))
+            .await
     }
 }
 

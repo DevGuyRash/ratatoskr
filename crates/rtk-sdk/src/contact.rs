@@ -1130,7 +1130,7 @@ impl Endpoint {
                 if !is_member(ctx, space)? {
                     return Err(Outcome::NotFound.into());
                 }
-                permission::end_elsewhere(ctx, space, recipient)?;
+                permission::end_elsewhere(ctx, space, recipient, false)?;
                 return Ok(Withdrawn::OnItsWay);
             };
             let phase = match sent.phase {
@@ -1146,7 +1146,7 @@ impl Endpoint {
             if !space::find(ctx.tx, space)?.is_some_and(|record| record.is_operational()) {
                 return Ok(Withdrawn::Here);
             }
-            match permission::end_elsewhere(ctx, space, recipient) {
+            match permission::end_elsewhere(ctx, space, recipient, true) {
                 Ok(()) => Ok(Withdrawn::OnItsWay),
                 Err(error) if error.outcome() == Outcome::NotFound => Ok(Withdrawn::Here),
                 Err(error) => Err(error),
