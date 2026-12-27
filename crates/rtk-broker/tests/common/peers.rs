@@ -383,6 +383,25 @@ impl FakePeer {
         synced: bool,
         positions: std::collections::BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>,
     ) -> Option<Self> {
+        let mut peer = Self::greet(site, ca, cert, key, receive_buffer, false).await?;
+        peer.send(&PeerMessage::AuthorityResume { positions }).await;
+        if !synced {
+            return Some(peer);
+        }
+        peer.send(&PeerMessage::AuthoritySynced).await;
+        peer.finish_sync().await?;
+        Some(peer)
+    }
+
+    /// Stop after the authenticated hello, before ordinary replay or a recovery request.
+    pub async fn greet(
+        site: &Site,
+        ca: &PeerCa,
+        cert: &PeerCert,
+        key: SigningKey,
+        receive_buffer: Option<u32>,
+        fetch: bool,
+    ) -> Option<Self> {
         let tls = peer_tls(site, ca.root(), Some(cert), receive_buffer)
             .await
             .unwrap();
@@ -403,6 +422,10 @@ impl FakePeer {
             checkpoint_batches: 0,
         };
         let hello = peer.hello(site.id(), exporter);
+        let hello = match hello {
+            PeerMessage::Hello(signed) if fetch => PeerMessage::FetchJournals(signed),
+            other => other,
+        };
         peer.send(&hello).await;
         match peer.recv(WAIT).await? {
             PeerMessage::Hello(hello) => {
@@ -412,12 +435,6 @@ impl FakePeer {
             }
             other => panic!("expected the broker's hello, got {other:?}"),
         }
-        peer.send(&PeerMessage::AuthorityResume { positions }).await;
-        if !synced {
-            return Some(peer);
-        }
-        peer.send(&PeerMessage::AuthoritySynced).await;
-        peer.finish_sync().await?;
         Some(peer)
     }
 

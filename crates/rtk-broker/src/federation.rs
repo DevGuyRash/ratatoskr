@@ -3618,26 +3618,11 @@ mod mirror_tests {
     use super::*;
 
     #[test]
-    fn mirror_budget_and_delays_are_bounded() {
-        let room = Room::new();
-        let _first = room.bundle.try_acquire().unwrap();
-        assert!(room.bundle.try_acquire().is_err());
+    fn mirror_retry_delays_are_bounded() {
         let mut pause = MirrorDelay::default();
         let delays: Vec<_> = (0..9).map(|_| pause.arm().as_secs()).collect();
         assert_eq!(delays, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
         pause.reset();
         assert_eq!(pause.arm().as_secs(), 5);
-    }
-
-    #[test]
-    fn mirror_fetch_places_are_per_partner_and_released_on_drop() {
-        let a = Room::new();
-        let b = Room::new();
-        let held = a.fetch.try_acquire().unwrap();
-        assert!(a.fetch.try_acquire().is_err());
-        assert!(b.fetch.try_acquire().is_ok());
-        assert_eq!(a.all.available_permits(), IN_FLIGHT);
-        drop(held);
-        assert!(a.fetch.try_acquire().is_ok());
     }
 }

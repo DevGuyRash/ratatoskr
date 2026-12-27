@@ -758,8 +758,53 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
         "{}.rce",
         data_encoding::HEXLOWER.encode(peer.id.as_bytes())
     ));
-    peer.send(&PeerMessage::JournalHeads(Box::new(snapshot.clone())))
-        .await;
+    // While verification holds the single bundle permit, a second assembled
+    // checkpoint cannot enter the queue. Locate is a barrier on the wire reader.
+    let boundary = Box::leak(
+        format!(
+            "mirror.verified.{}",
+            path.file_stem().unwrap().to_str().unwrap()
+        )
+        .into_boxed_str(),
+    );
+    let held = rtk_env::failpoints::pause(boundary);
+    let bundle = rtk_codec::to_vec(&(
+        &snapshot,
+        Vec::<rtk_proto::Signed<rtk_broker::mirror::Succession>>::new(),
+    ))
+    .unwrap();
+    peer.send(&PeerMessage::JournalPart {
+        checkpoint: true,
+        first: true,
+        last: true,
+        bytes: bundle,
+    })
+    .await;
+    tokio::time::timeout(WAIT, async {
+        while !held.entered() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    peer.send(&PeerMessage::JournalPart {
+        checkpoint: true,
+        first: true,
+        last: true,
+        bytes: vec![255],
+    })
+    .await;
+    peer.send(&PeerMessage::Locate {
+        id: 769,
+        space: rtk_types::SpaceId::from_bytes(random16()),
+        path: vec![peer.id],
+    })
+    .await;
+    while !matches!(
+        peer.recv(WAIT).await.unwrap(),
+        PeerMessage::Located { id: 769, .. }
+    ) {}
+    drop(held);
     tokio::time::timeout(WAIT, async {
         while !path.is_file() {
             assert!(
@@ -1760,4 +1805,156 @@ async fn journal_return(env: Env, large: bool) {
     holder.stop().await;
     s1.shutdown().await.unwrap();
     s2.shutdown().await.unwrap();
+}
+
+/// §19. An owner that stops reading occupies only its own recovery slot, and
+/// loses that slot after a blocked write even if it keeps its socket open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_fetch_expires_and_does_not_block_a_different_owner() {
+    use common::peers::{FakePeer, PeerCa, Site};
+    use rtk_broker::federation::{Peer, PeerMessage};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "mirror.peers.test", env.org.id, "mirror.example");
+    let first = Org::new(false);
+    let second = Org::new(false);
+    let mut pins = Vec::new();
+    let mut clients = Vec::new();
+    let folder = env.path("state/peer-heads");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (org, name) in [
+        (first.id, "first.peers.test"),
+        (second.id, "second.peers.test"),
+    ] {
+        let key = FakePeer::key_below(site.id());
+        let scope = rtk_proto::Scope::Deployment;
+        let entry = rtk_proto::JournalEntry::after(
+            &rtk_proto::JournalHead::genesis(scope),
+            rtk_types::Generation(1),
+            rtk_proto::DedupKey([194; 32]),
+            vec![1],
+        )
+        .unwrap();
+        let snapshot = witnessed(&[entry.head()], &log_key(7));
+        let mut kt = peer_kt([org]);
+        for trust in kt.values_mut() {
+            trust.witnesses = snapshot.policy.clone();
+        }
+        let id = rtk_proto::BrokerId::from_key(&key.verifying_key());
+        pins.push(Peer {
+            key: key.verifying_key(),
+            name: name.into(),
+            address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+            roots: vec![ca.root()],
+            orgs: [org].into(),
+            handle_domains: Default::default(),
+            kt,
+        });
+        let file = folder.join(data_encoding::HEXLOWER.encode(id.as_bytes()));
+        for extension in ["rce", "complete"] {
+            std::fs::write(
+                file.with_extension(extension),
+                rtk_codec::to_vec(&snapshot).unwrap(),
+            )
+            .unwrap();
+        }
+        // Fetch serves opaque retained bytes. Make the first record larger than the socket buffers.
+        let db = rusqlite::Connection::open(file.with_extension("db")).unwrap();
+        db.execute_batch("CREATE TABLE entries(stream BLOB, pos INTEGER, sealed BLOB)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO entries VALUES(?,1,zeroblob(16777216))",
+            [rtk_codec::to_vec(&(false, scope)).unwrap()],
+        )
+        .unwrap();
+        clients.push((key, ca.issue(name)));
+    }
+    let holder = site
+        .start(
+            &env,
+            pins,
+            Start {
+                trust: Some(vec![
+                    env.org.anchor.clone(),
+                    first.anchor.clone(),
+                    second.anchor.clone(),
+                ]),
+                ..Start::default()
+            },
+        )
+        .await;
+    let fetch = |index: usize| {
+        FakePeer::greet(
+            &site,
+            &ca,
+            &clients[index].1,
+            clients[index].0.clone(),
+            Some(4096),
+            true,
+        )
+    };
+    let mut stalled = fetch(0).await.unwrap();
+    while !matches!(
+        stalled.recv(WAIT).await.unwrap(),
+        PeerMessage::JournalCoverage(_)
+    ) {}
+    stalled.send(&PeerMessage::FetchEntries).await;
+    let began = tokio::time::Instant::now();
+    assert!(matches!(
+        stalled.recv(WAIT).await.unwrap(),
+        PeerMessage::JournalPart {
+            checkpoint: false,
+            ..
+        }
+    ));
+    assert!(fetch(0).await.is_none());
+    let mut independent = fetch(1).await.unwrap();
+    assert!(matches!(
+        independent.recv(WAIT).await.unwrap(),
+        PeerMessage::JournalPart {
+            checkpoint: true,
+            ..
+        }
+    ));
+    tokio::time::sleep_until(began + Duration::from_secs(8)).await;
+    assert!(fetch(0).await.is_none());
+    tokio::time::sleep_until(began + Duration::from_secs(14)).await;
+    assert!(fetch(0).await.is_some());
+    drop(stalled);
+    holder.stop().await;
+}
+
+/// §19. Measure the verification work between receiving the offer and reading
+/// the first entry. One authority and one evidence stream per space, each
+/// checked at the offered and independently retained position.
+#[test]
+fn checkpoint_preparation_cost_per_space() {
+    let heads: Vec<_> = (1..=32u128)
+        .map(|n| {
+            rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(
+                rtk_types::SpaceId::from_bytes(n.to_le_bytes()),
+            ))
+        })
+        .collect();
+    let snapshot = witnessed(&heads, &log_key(7));
+    let now = now();
+    let start = std::time::Instant::now();
+    for _ in 0..4 {
+        for head in &snapshot.authority {
+            rtk_kt::check_journal_mirror(
+                head,
+                &head.journal_head,
+                &snapshot.policy,
+                &snapshot.origin,
+                &snapshot.log_key,
+                now,
+            )
+            .unwrap();
+        }
+    }
+    let elapsed = start.elapsed();
+    eprintln!(
+        "32 spaces, 128 journal checks in {elapsed:?}, old ten-second threshold about {:.0} spaces",
+        320.0 / elapsed.as_secs_f64()
+    );
 }
