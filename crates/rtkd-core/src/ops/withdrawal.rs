@@ -62,7 +62,12 @@ pub async fn dispatch(
     if capability.as_str() == "webhook.ping" {
         // The local decision is durable even if disconnected. A repeat, or
         // the webhook worker after reconnect, finishes stopping delivery.
-        retire_pings(&endpoint).await?;
+        endpoint
+            .sequencer()
+            .await?
+            .retire_withdrawn_pings()
+            .await
+            .map_err(domain)?;
     }
     crate::api::completed(
         operation,
@@ -99,97 +104,4 @@ pub(crate) fn use_mechanisms(
         BudgetMode::None => {}
     }
     Ok(ids)
-}
-
-/// The broker sends and retries pings independently of the endpoint. Its
-/// final check reads RegistrationRemoved, including after broker recovery.
-/// Use the authority journal even if the sealed declaration already burned.
-/// Inspect distinguishes pings from other owners of the same journal kind.
-async fn retire_pings(runtime: &EndpointRuntime) -> Result<()> {
-    use rtk_broker::wire::{
-        PingHook, PingHookAction, PingHookStatus, WebhookRemove, WebhookRemoved,
-    };
-    use rtk_proto::{AuthorityEvent, RegistrationKind};
-    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-    let spaces = runtime.endpoint().spaces().await.map_err(domain)?;
-    if spaces.is_empty() {
-        return Ok(());
-    }
-    let client = runtime.sequencer().await?;
-    let mut failure = None;
-    for space in spaces {
-        let events = match super::diagnostics::authority_pages(
-            &client,
-            rtk_proto::Scope::Space(space),
-        )
-        .await
-        {
-            Ok(events) => events,
-            Err(error) => {
-                failure = Some(error);
-                continue;
-            }
-        };
-        let mut owned = std::collections::BTreeSet::new();
-        for (_, event) in events {
-            match event {
-                Some(AuthorityEvent::RegistrationDeclared {
-                    registration,
-                    registrant,
-                    kind: RegistrationKind::Webhook,
-                    ..
-                }) if registrant == runtime.principal() => {
-                    owned.insert(registration);
-                }
-                Some(AuthorityEvent::RegistrationRemoved { registration, .. }) => {
-                    owned.remove(&registration);
-                }
-                _ => {}
-            }
-        }
-        for registration in owned {
-            let inspect = PingHook {
-                space,
-                action: PingHookAction::Inspect(registration),
-            };
-            match client.request::<_, PingHookStatus>(&inspect, WAIT).await {
-                Ok(_) => {}
-                Err(error) if error.outcome() == Outcome::NotFound => continue,
-                Err(error) => {
-                    failure = Some(domain(error));
-                    continue;
-                }
-            }
-            if let Err(error) = client
-                .request::<_, WebhookRemoved>(
-                    &WebhookRemove {
-                        space,
-                        registration,
-                    },
-                    WAIT,
-                )
-                .await
-            {
-                failure = Some(domain(error));
-            }
-        }
-    }
-    failure.map_or(Ok(()), Err)
-}
-
-#[cfg(feature = "notify")]
-pub(crate) async fn reconcile_pings(context: &DispatchContext) -> Result<bool> {
-    let runtime = context.endpoint()?;
-    if !runtime
-        .endpoint()
-        .withdrawals()
-        .await
-        .map_err(domain)?
-        .iter()
-        .any(|statement| statement.statement.capability.as_str() == "webhook.ping")
-    {
-        return Ok(false);
-    }
-    retire_pings(&runtime).await?;
-    Ok(true)
 }

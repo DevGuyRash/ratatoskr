@@ -719,3 +719,97 @@ async fn local_mechanisms_are_checked_without_a_group_requirement() {
         matches!(endpoint.publish_contact_consent(space).await, Err(error) if error.outcome() == refused)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ping_retirement_pages_past_long_histories_and_skips_finished_and_left_spaces() {
+    use rtk_broker::wire::{AuthorityHeads, AuthorityHeadsRead, PingHook, PingHookAction, ops};
+    use rtk_proto::{AuthorityEvent, JournalHead, RegistrationKind, Scope};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9911, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9912, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..2 {
+        let space = alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        join(&pki, &alice, &a, &bob, space).await;
+        spaces.push(space);
+    }
+    a.close().await;
+    let leave = bob.endpoint.request_space_leave(spaces[0]).await.unwrap();
+    b.wait_accepted(leave, WAIT).await.unwrap();
+    let space = spaces[1];
+    let owner = bob.principal;
+    let id = rtk_types::RegistrationId::from_bytes([17; 16]);
+    let pages = Arc::new(AtomicUsize::new(0));
+    let reads = pages.clone();
+    broker.answer(
+        ops::AUTHORITY_HEADS,
+        Box::new(move |_, _, frame| {
+            let query = frame.open::<AuthorityHeadsRead>().unwrap();
+            assert_eq!(query.space, space, "a left space was queried");
+            reads.fetch_add(1, Ordering::SeqCst);
+            let mut page = AuthorityHeads {
+                heads: Vec::new(),
+                events: Vec::new(),
+            };
+            for position in query.after + 1..=(query.after + 128).min(100_001) {
+                let mut head = JournalHead::genesis(Scope::Space(space));
+                head.position = position;
+                page.heads.push(head);
+                if position == 100_001 {
+                    page.events.push((
+                        head,
+                        AuthorityEvent::RegistrationDeclared {
+                            space,
+                            registration: id,
+                            registrant: owner,
+                            kind: RegistrationKind::Webhook,
+                        },
+                    ));
+                }
+            }
+            Ok(rtk_codec::to_vec(&page).unwrap())
+        }),
+    );
+    let inspections = Arc::new(AtomicUsize::new(0));
+    let seen = inspections.clone();
+    broker.answer(ops::PING_HOOK, Box::new(move |_, _, frame| {
+        assert!(matches!(frame.open::<PingHook>().unwrap().action, PingHookAction::Inspect(registration) if registration == id));
+        seen.fetch_add(1, Ordering::SeqCst);
+        Err(Outcome::NotFound)
+    }));
+    bob.endpoint
+        .withdraw_capability(
+            Signed::sign(
+                CapabilityWithdrawal {
+                    capability: "webhook.ping".parse().unwrap(),
+                    withdrawn_at: pki.now(),
+                    reason: "retire".into(),
+                },
+                &pki.release,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    b.retire_withdrawn_pings().await.unwrap();
+    let completed = pages.load(Ordering::SeqCst);
+    assert!(completed >= 782);
+    assert_eq!(inspections.load(Ordering::SeqCst), 1);
+    b.retire_withdrawn_pings().await.unwrap();
+    assert_eq!(pages.load(Ordering::SeqCst), completed);
+    b.close().await;
+}

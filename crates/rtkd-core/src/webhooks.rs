@@ -586,13 +586,50 @@ impl WebhookWorker {
         gate: G,
     ) -> Self {
         let stop = CancellationToken::new();
-        let task = tokio::spawn(run(context, Arc::new(gate), stop.clone()));
+        let stopping = stop.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                () = run(context.clone(), Arc::new(gate), stopping.clone()) => {}
+                () = retire_pings(&context) => {}
+            }
+        });
         Self { stop, task }
     }
     /// Stop admitting rounds. A delivery in progress finishes.
     pub async fn shutdown(self) {
         self.stop.cancel();
         let _ = self.task.await;
+    }
+}
+
+// Run independently of delivery. Shutdown cancels pending journal reads.
+// The SDK remembers only completed spaces, so an interrupted pass can retry.
+async fn retire_pings(context: &DispatchContext) {
+    loop {
+        let pass = async {
+            let runtime = context.endpoint()?;
+            if !runtime
+                .endpoint()
+                .withdrawals()
+                .await
+                .map_err(crate::ops::domain)?
+                .iter()
+                .any(|w| w.statement.capability.as_str() == "webhook.ping")
+            {
+                return Ok::<_, Error>(false);
+            }
+            runtime
+                .sequencer()
+                .await?
+                .retire_withdrawn_pings()
+                .await
+                .map_err(crate::ops::domain)?;
+            Ok(true)
+        };
+        if matches!(pass.await, Ok(true)) {
+            return std::future::pending().await;
+        }
+        tokio::time::sleep(TICK).await;
     }
 }
 
@@ -631,7 +668,6 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
         tracing::warn!(outcome = %error.outcome(), "unfinished webhook files not deleted");
     }
     let mut listener = ingest::Listener::default();
-    let mut pings_retired = false;
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -639,15 +675,6 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
             biased;
             () = stop.cancelled() => break,
             _ = ticker.tick() => {}
-        }
-        // A withdrawal may have arrived in a sealed space, or before restart.
-        if !pings_retired {
-            match crate::ops::withdrawal::reconcile_pings(&context).await {
-                Ok(done) => pings_retired = done,
-                Err(error) => {
-                    tracing::debug!(outcome = %error.outcome(), "ping retirement pending")
-                }
-            }
         }
         listener.keep(&context, &gate, &custody).await;
         if let Err(error) = custody.tell_rejections(false).await {
