@@ -99,7 +99,10 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
     let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
-    let other = bob.id.principal;
+    // Others read their journal through a space once their device has permitted that.
+    let member = bob.id.clone();
+    upgrade_journal(&mut bob, &member, space, broker.id).await;
+    let other = member.principal;
     bob.close().await;
 
     let notify = RegistrationId::from_bytes(random16());
