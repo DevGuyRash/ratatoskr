@@ -32,8 +32,17 @@ async fn a_creator_can_reply_to_the_only_guest_without_treating_it_as_a_verifier
     let (link, url) = create(&world, request(&world, space, &[main], true)).await;
     admit(&world, link, &url, &guest, &client).await;
     hears(&world.alice, &guest, &client, text(space, main, "hello")).await;
-    hears(&guest, &world.alice, &world.client, text(space, main, "welcome")).await;
-    assert!(!matches!(host.peer_verification(space).await.unwrap(), rtk_kt::VerificationState::Verified { .. }));
+    hears(
+        &guest,
+        &world.alice,
+        &world.client,
+        text(space, main, "welcome"),
+    )
+    .await;
+    assert!(!matches!(
+        host.peer_verification(space).await.unwrap(),
+        rtk_kt::VerificationState::Verified { .. }
+    ));
     client.stop().await.ok();
     shutdown(world).await;
 }

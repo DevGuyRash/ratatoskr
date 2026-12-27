@@ -571,11 +571,20 @@ async fn joins(alice: &Seat, bob: &Seat, space: SpaceId) {
 /// existing session. Exercise this below operator provisioning (§13.8, §18.7).
 #[test]
 fn a_guest_ticket_reaches_the_partner_that_issued_it() {
-    std::thread::Builder::new().stack_size(rtk_env::STACK).spawn(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4).thread_stack_size(rtk_env::STACK)
-            .enable_all().build().unwrap().block_on(guest_ticket());
-    }).unwrap().join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    std::thread::Builder::new()
+        .stack_size(rtk_env::STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(rtk_env::STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(guest_ticket());
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
 async fn guest_ticket() {
@@ -684,7 +693,10 @@ async fn guest_ticket() {
     has(&alice, space, &["from a guest"]).await;
     say(&alice.member, &alice.client, space, "to a guest").await;
     has(&bob, space, &["from a guest", "to a guest"]).await;
-    assert!(!matches!(host.peer_verification(space).await.unwrap(), rtk_kt::VerificationState::Verified { .. }));
+    assert!(!matches!(
+        host.peer_verification(space).await.unwrap(),
+        rtk_kt::VerificationState::Verified { .. }
+    ));
     world.close([alice, bob]).await;
 }
 
@@ -721,17 +733,39 @@ async fn a_bridge_joins_from_its_own_organization() {
         SpaceKind::Group,
     )
     .await;
-    let mut rights = host.authority_view(space, alice.member.principal).await.unwrap().rights;
+    let mut rights = host
+        .authority_view(space, alice.member.principal)
+        .await
+        .unwrap()
+        .rights;
     rights.insert(rtk_policy::Right::new("bridge:attach").unwrap());
-    let grant = host.publish_authority(space, alice.member.principal, rtk_sdk::AuthorityRules {
-        rights: Some(rights), ..Default::default()
-    }).await.unwrap();
+    let grant = host
+        .publish_authority(
+            space,
+            alice.member.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     alice.client.wait_accepted(grant, sdk::WAIT).await.unwrap();
-    host.publish_managed_policy(&alice.client, space).await.unwrap();
+    host.publish_managed_policy(&alice.client, space)
+        .await
+        .unwrap();
     let registration = rtk_types::RegistrationId::from_bytes([37; 16]);
-    let _: rtk_broker::wire::AuthorityAck = alice.client.request(
-        &rtk_broker::wire::BridgeDeclare {space, registration}, sdk::WAIT
-    ).await.unwrap();
+    let _: rtk_broker::wire::AuthorityAck = alice
+        .client
+        .request(
+            &rtk_broker::wire::BridgeDeclare {
+                space,
+                registration,
+            },
+            sdk::WAIT,
+        )
+        .await
+        .unwrap();
     let invitation = host
         .invite_handoff(None, space, member.principal)
         .await

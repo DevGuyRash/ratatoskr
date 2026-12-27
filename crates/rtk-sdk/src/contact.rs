@@ -1464,7 +1464,10 @@ impl Endpoint {
                     // Its sender may have sent it before it knew that the log shows it. What the
                     // log says now decides, not how old the proof in the card is.
                     (Err(error), Some(kt))
-                        if matches!(error.outcome(), Outcome::NotAdmitted | Outcome::PolicyInputStale) =>
+                        if matches!(
+                            error.outcome(),
+                            Outcome::NotAdmitted | Outcome::PolicyInputStale
+                        ) =>
                     {
                         let (_, proof) = self.proof_of_stranger(kt, sender).await?;
                         self.run_changed(move |ctx| open(ctx, id, sender, &bytes, Some(proof)))

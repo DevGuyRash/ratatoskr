@@ -419,5 +419,9 @@ fn canonical_artifacts_preserve_record_version_refusals() {
 
 #[test]
 fn join_preserves_an_unlisted_ticket_origin_refusal() {
-    assert!(rtk_api::OperationId::Join.spec().allows(&rtk_types::Outcome::TargetMismatch));
+    assert!(
+        rtk_api::OperationId::Join
+            .spec()
+            .allows(&rtk_types::Outcome::TargetMismatch)
+    );
 }

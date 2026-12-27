@@ -449,15 +449,21 @@ fn open_direct(from: &Machine, to: &str) -> String {
 fn say(from: &Machine, space: &str, text: &str) {
     let sent = from.rtk(&["send", "--space", space, "--text", text]);
     assert!(
-        sent["reply"]["status"] == "completed" || matches!(sent["reply"]["outcome"].as_str(), Some("durably-queued" | "verification-stale")),
+        sent["reply"]["status"] == "completed"
+            || matches!(
+                sent["reply"]["outcome"].as_str(),
+                Some("durably-queued" | "verification-stale")
+            ),
         "{sent}"
     );
 }
 fn hears(machine: &Machine, text: &str) {
     let query = json!({"query": text, "page": {"limit": 10}}).to_string();
-    machine.wait_within(INTRODUCED, &["message", "search", "--args", &query], |found| {
-        found.to_string().contains(text).then_some(())
-    });
+    machine.wait_within(
+        INTRODUCED,
+        &["message", "search", "--args", &query],
+        |found| found.to_string().contains(text).then_some(()),
+    );
 }
 
 #[test]
@@ -1598,7 +1604,11 @@ fn send_file(sender: &Machine, space: &str, name: &str, bytes: &[u8]) {
     });
     let sent = sender.rtk(&["send", "--args", &send.to_string()]);
     assert!(
-        sent["reply"]["status"] == "completed" || matches!(sent["reply"]["outcome"].as_str(), Some("durably-queued" | "verification-stale")),
+        sent["reply"]["status"] == "completed"
+            || matches!(
+                sent["reply"]["outcome"].as_str(),
+                Some("durably-queued" | "verification-stale")
+            ),
         "{sent}"
     );
 }
@@ -1623,7 +1633,12 @@ fn read_file(receiver: &Machine, space: &str, name: &str, bytes: &[u8]) {
     assert_eq!(chunk["data"], data_encoding::BASE64.encode(bytes));
 }
 
-fn accept_partner_group(guest: &Machine, sender: &str, controller: &second_device::SecondDevice, space: &str) {
+fn accept_partner_group(
+    guest: &Machine,
+    sender: &str,
+    controller: &second_device::SecondDevice,
+    space: &str,
+) {
     let proposal = guest.wait_within(INTRODUCED, &["airlock", "list"], |airlock| {
         let invitation = airlock["held"]
             .as_array()?
@@ -1635,19 +1650,19 @@ fn accept_partner_group(guest: &Machine, sender: &str, controller: &second_devic
     let ask = json!({"proposal": proposal}).to_string();
     let deadline = Instant::now() + INTRODUCED;
     loop {
-    let proposal = guest.done(&["proposal", "get", "--args", &ask]);
-    let (shown, confirmation) = controller.confirm(&rtkd(), "confirm", &proposal.to_string());
-    assert!(
-        shown.to_string().contains("metadata for the entire space"),
-        "{shown}"
-    );
-    let accepted = guest.rtk(&["confirm", "--args", &confirmation]);
-    if accepted["reply"]["outcome"] == "separation-required" && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_secs(5));
-        continue;
-    }
-    assert_eq!(accepted["reply"]["outcome"], "durably-queued", "{accepted}");
-    break;
+        let proposal = guest.done(&["proposal", "get", "--args", &ask]);
+        let (shown, confirmation) = controller.confirm(&rtkd(), "confirm", &proposal.to_string());
+        assert!(
+            shown.to_string().contains("metadata for the entire space"),
+            "{shown}"
+        );
+        let accepted = guest.rtk(&["confirm", "--args", &confirmation]);
+        if accepted["reply"]["outcome"] == "separation-required" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(5));
+            continue;
+        }
+        assert_eq!(accepted["reply"]["outcome"], "durably-queued", "{accepted}");
+        break;
     }
     let query = json!({"space": space}).to_string();
     guest.wait_within(INTRODUCED, &["space", "get", "--args", &query], |view| {
@@ -1688,7 +1703,12 @@ fn partner_guest(
         "/join/redeemers/0",
         view["code"].as_str().unwrap(),
     );
-    accept_partner_group(guest, host.done(&["up"])["principal"].as_str().unwrap(), controller, space);
+    accept_partner_group(
+        guest,
+        host.done(&["up"])["principal"].as_str().unwrap(),
+        controller,
+        space,
+    );
     say(guest, space, "one guest from another server");
     hears(host, "one guest from another server");
     say(host, space, "hello to our visitor");
@@ -1836,7 +1856,12 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     // The operator just linked a phone. A card sent before witnesses cover
     // that update must become usable without a second invitation.
     let sender = here.machine.done(&["up"]);
-    accept_partner_group(&nils, sender["principal"].as_str().unwrap(), &controller, &group);
+    accept_partner_group(
+        &nils,
+        sender["principal"].as_str().unwrap(),
+        &controller,
+        &group,
+    );
     say(&nils, &group, "a member of both spaces");
     hears(&here.machine, "a member of both spaces");
     here.machine.done(&["space", "remove", &group, &nils_id]);

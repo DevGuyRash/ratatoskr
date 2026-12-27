@@ -182,7 +182,9 @@ pub(crate) fn epoch_started(
     // A guest cannot verify a member's view. Its independently provable
     // contradictions are still processed by observe.
     let policy = crate::space::load(ctx.tx, space)?.policy;
-    exchange.others = members.iter().any(|member| member.principal != me && !policy.is_guest(member.principal));
+    exchange.others = members
+        .iter()
+        .any(|member| member.principal != me && !policy.is_guest(member.principal));
     put_exchange(ctx.tx, space, &exchange)
 }
 
@@ -427,9 +429,9 @@ fn judged_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> 
             // Delisting a partner withdraws the log needed to judge a
             // saved view. Keep the comparison, but don't block other spaces.
             let state = match compare(ctx, &pair, pair.at) {
-                Err(SdkError::Outcome(Outcome::NotAdmitted)) => {
-                    VerificationState::Stale { last_verified: None }
-                }
+                Err(SdkError::Outcome(Outcome::NotAdmitted)) => VerificationState::Stale {
+                    last_verified: None,
+                },
                 other => other?,
             };
             if matches!(state, VerificationState::Verified { .. }) {
