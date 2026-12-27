@@ -236,9 +236,11 @@ impl Org {
 
     async fn is_in(&self, space: &str) {
         let ask = json!({ "space": space }).to_string();
-        eventually("the space opens", || async {
+        let last = std::sync::Mutex::new(Value::Null);
+        let opened = in_time(|| async {
             let reply = self.reply(&["space", "get", "--args", &ask]).await;
             if reply["status"] != "completed" {
+                *last.lock().unwrap() = reply;
                 return None;
             }
             let label = reply["result"]["label_text"].as_str().unwrap();
@@ -254,11 +256,26 @@ impl Org {
             Some(())
         })
         .await;
+        let last = last.into_inner().unwrap();
+        assert!(
+            opened.is_some(),
+            "{space} does not open for {}: {last}",
+            self.principal
+        );
     }
 }
 
 /// What `look` finds, which has to be there within two minutes.
 async fn eventually<T, F, Fut>(what: &str, look: F) -> T
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    in_time(look).await.unwrap_or_else(|| panic!("{what}"))
+}
+
+/// What `look` finds within two minutes.
+async fn in_time<T, F, Fut>(look: F) -> Option<T>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Option<T>>,
@@ -272,7 +289,7 @@ where
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("{what}"))
+    .ok()
 }
 
 /// What an operator writes down to peer a broker with another.
