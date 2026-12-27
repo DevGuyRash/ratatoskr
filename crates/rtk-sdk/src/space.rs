@@ -2787,7 +2787,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     let group_policy = planned.group.clone();
     let space = planned.space;
     crate::pair_service::bind(ctx, space, &planned.policy.kind)?;
-    with_mls(ctx, |p, v| {
+    crate::endpoint::with_space_mls(ctx, space, |p, v| {
         Group::create(p, space, signer, &cert, group_policy, v)?;
         Ok(())
     })?;
@@ -3852,7 +3852,7 @@ pub(crate) fn join_offer(
     } else {
         None
     };
-    let key_package = with_mls(ctx, |p, v| {
+    let key_package = crate::endpoint::with_space_mls(ctx, invitation.statement.space, |p, v| {
         let kp = match &named {
             Some(bytes) => KeyPackage::decode(bytes, p, v)?,
             None => KeyPackage::generate(p, signer, &cert, rtk_mls::KEY_PACKAGE_LIFETIME, v)?,
@@ -4896,7 +4896,7 @@ fn admit_device(
     let data_for_check = admission.clone();
     let record_for_check = record.clone();
     let me_for_check = me.clone();
-    let messages = with_mls(ctx, |p, v| {
+    let messages = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         let kp = KeyPackage::decode(&offer.key_package, p, v)?;
         let consent = rtk_mls::VerifiedJoinConsent::verify(
             offer.consent.clone(),
@@ -5192,7 +5192,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     let consented = authorized(&pending);
     let expected = statement.group.clone();
     let space = statement.space;
-    let joined = with_mls(ctx, |p, v| {
+    let joined = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         let v = &rtk_mls::Validation {
             now: commit.delivered_at,
             ..*v
@@ -5230,7 +5230,9 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         }
     }
     // The group joined is at the epoch the authenticated commit produced.
-    let epoch = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+    let epoch = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+        Ok(Group::from_space(space).info(p, v)?.epoch)
+    })?;
     if Some(epoch) != commit.epoch.checked_add(1) {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }

@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::andon::{Andon, AndonScope};
-use crate::endpoint::{Ctx, with_mls, with_mls_read};
+use crate::endpoint::{Ctx, with_mls_read, with_space_mls};
 use crate::outbox::{self, EntryState};
 use crate::space::{self, PolicyStatement, SpacePolicy, SpaceState};
 use crate::store::Tx;
@@ -527,7 +527,7 @@ fn handoff_key(
 ) -> Result<(AeadKey, Vec<u8>)> {
     let context = rtk_codec::to_vec(&(commit, newcomer))?;
     let secret =
-        with_mls(ctx, |p, v| {
+        with_space_mls(ctx, space, |p, v| {
             Ok(Group::from_space(space).export_secret(
                 p,
                 ExporterPurpose::StateHandoff,
@@ -826,7 +826,9 @@ pub(crate) fn receive_anchor(
     bytes: &[u8],
 ) -> Result<()> {
     let anchor: Anchor = rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
-    let current = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+    let current = with_space_mls(ctx, space, |p, v| {
+        Ok(Group::from_space(space).info(p, v)?.epoch)
+    })?;
     if anchor.epoch > current || anchor.epoch.saturating_add(EPOCHS) <= current {
         return Err(Outcome::EpochStale.into());
     }
@@ -1142,7 +1144,9 @@ impl Endpoint {
     /// that keeps to its story.
     pub async fn false_anchor(&self, space: SpaceId) -> Result<Vec<u8>> {
         self.run(move |ctx| {
-            let epoch = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+            let epoch = with_space_mls(ctx, space, |p, v| {
+                Ok(Group::from_space(space).info(p, v)?.epoch)
+            })?;
             let state = capture(ctx, space)?;
             let digest = falsified(ctx, space, state)?.digest()?;
             Ok(rtk_codec::to_vec(&Anchor {

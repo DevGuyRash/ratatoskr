@@ -602,7 +602,7 @@ pub(crate) fn require_ready(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     if retired(ctx.tx, space)? {
         return Err(Outcome::Fenced.into());
     }
-    if crate::recovery_evidence::require_ready(ctx).is_ok() {
+    if ctx.recovery_start == Some(space) || crate::recovery_evidence::require_ready(ctx).is_ok() {
         return Ok(());
     }
     if current(ctx.tx, space)?.is_some_and(|key| compared(ctx, space, key)) {

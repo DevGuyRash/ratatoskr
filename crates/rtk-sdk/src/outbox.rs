@@ -23,7 +23,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::endpoint::{Ctx, Endpoint, with_mls};
+use crate::endpoint::{Ctx, Endpoint, with_space_mls};
 use crate::error::{Result, SdkError};
 use crate::receive::verdict;
 use crate::space::{self, SpaceRecord};
@@ -1912,7 +1912,7 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let header = commit_header(ctx, &mut record)?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();
-    let commit = with_mls(ctx, |p, v| {
+    let commit = with_space_mls(ctx, space, |p, v| {
         Ok(Group::from_space(space).self_update(p, signer, &header, v)?)
     })?;
     let id = queue_commit(ctx, space, header, commit, space::CommitPurpose::Update)?;

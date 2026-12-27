@@ -272,7 +272,7 @@ pub(crate) fn checkpoint(
         heads.push(own);
     }
     heads.sort_by_key(|head| head.sender);
-    let epoch = crate::endpoint::with_mls(ctx, |p, v| {
+    let epoch = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
     })?;
     let epoch_authenticator = authenticator(ctx, space)?;
@@ -300,7 +300,7 @@ pub(crate) fn accept_checkpoint(
     position: Seq,
 ) -> Result<()> {
     let statement = checkpoint.verify(inviter_key)?;
-    let (epoch, authenticator) = crate::endpoint::with_mls(ctx, |p, v| {
+    let (epoch, authenticator) = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         let group = rtk_mls::Group::from_space(space);
         Ok((group.info(p, v)?.epoch, group.epoch_authenticator(p)?))
     })?;

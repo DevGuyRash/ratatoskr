@@ -238,6 +238,8 @@ pub(crate) struct Ctx<'a> {
     /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
     pub waiting: std::cell::Cell<crate::receive::Waiting>,
     pub opening: Option<crate::opening::Opening>,
+    /// Transaction-local permission to start an agreed, previously absent group.
+    pub recovery_start: Option<SpaceId>,
 }
 
 impl Ctx<'_> {
@@ -1217,6 +1219,7 @@ impl Inner {
                 unjudged: std::cell::Cell::new(false),
                 waiting: std::cell::Cell::default(),
                 opening: None,
+                recovery_start: None,
             };
             if ctx.preview.is_some() {
                 return apply(&mut ctx);

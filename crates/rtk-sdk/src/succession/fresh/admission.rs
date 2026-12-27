@@ -37,6 +37,20 @@ fn agreed_device(ctx: &Ctx<'_>, id: SpaceId, principal: PrincipalId) -> Result<D
         .ok_or(Outcome::NotAdmitted.into())
 }
 
+/// A group with no prior epoch cannot yet supply a live startup comparison.
+/// Only the verified appointment can authorize creating a KeyPackage or
+/// starting this exact group. Subsequent transactions need live comparison.
+fn authorize_start(ctx: &mut Ctx<'_>, dest: SpaceId, saved: &Archive) -> Result<()> {
+    if space::find(ctx.tx, dest)?.is_some()
+        || crate::verification::last_epoch(ctx.tx, dest)?.is_some()
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    super::ballot_ready(ctx, &saved.certificate.offer.statement)?;
+    ctx.recovery_start = Some(dest);
+    Ok(())
+}
+
 struct Initial {
     policy: SpacePolicy,
     group: rtk_mls::GroupPolicy,
@@ -335,6 +349,11 @@ impl Endpoint {
             if decision == ConsentDecision::Ask && !confirmed {
                 return Err(Outcome::CeremonyRequired.into());
             }
+            let saved: Archive = ctx
+                .tx
+                .get(ARCHIVE, destination.as_bytes())?
+                .ok_or(Outcome::NotAdmitted)?;
+            authorize_start(ctx, destination, &saved)?;
             match space::join_offer(ctx, invitation, confirmed)? {
                 JoinDecision::Offer(offer) => Ok(*offer),
                 _ => Err(Outcome::DeclinedByRecipientPolicy.into()),
@@ -463,6 +482,7 @@ fn activate(
         }
         Some(group)
     };
+    authorize_start(ctx, dest, &saved)?;
     let expected = opening.binding;
     let mut pending = rtk_broker::succession::Devices::new();
     let previous = space::shown_roster(ctx, source)?;
