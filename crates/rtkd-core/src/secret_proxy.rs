@@ -74,9 +74,12 @@ async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
     .map_err(|_| Error::refused(Outcome::TimedOut, "proxy control write"))??;
     Ok(())
 }
-async fn read<T: for<'de> Deserialize<'de> + Serialize>(stream: &mut UnixStream) -> Result<T> {
+async fn read<T: for<'de> Deserialize<'de> + Serialize>(
+    stream: &mut UnixStream,
+    wait: Duration,
+) -> Result<T> {
     let bytes = tokio::time::timeout(
-        WAIT,
+        wait,
         rtk_ipc::read_frame(stream, rtk_custodian::protocol::MAX_CALL_BYTES),
     )
     .await
@@ -130,7 +133,7 @@ impl ProxyConnection {
         .await
         .map_err(|_| Error::refused(Outcome::Failed, "proxy descriptor task"))??;
         let mut stream = UnixStream::from_std(std_stream)?;
-        let answer: std::result::Result<ProxyInfo, Outcome> = read(&mut stream).await?;
+        let answer: std::result::Result<ProxyInfo, Outcome> = read(&mut stream, WAIT).await?;
         let info = answer.map_err(|outcome| Error::refused(outcome, "proxy session"))?;
         Ok(Self {
             info,
@@ -139,7 +142,7 @@ impl ProxyConnection {
     }
     pub async fn next_event(&self) -> Result<ProxyEvent> {
         // No use is in progress here, so an ended session leaves none in doubt.
-        read(&mut *self.stream.lock().await)
+        read(&mut *self.stream.lock().await, WAIT)
             .await
             .map_err(|error| match error {
                 Error::Ipc(rtk_ipc::IpcError::UnexpectedEof) => Error::refused(
@@ -154,23 +157,26 @@ impl ProxyConnection {
         write(&mut stream, &Decision::Permit(Box::new(call))).await?;
         // A lost or unreadable reply after sending the permit cannot prove
         // whether the custodian performed the use.
-        read(&mut stream).await.map_err(|error| match error {
-            Error::Refused {
-                outcome: Outcome::TimedOut,
-                ..
-            } => error,
-            _ => Error::refused(
-                Outcome::OutcomeUnknown { reason: None },
-                "proxy use completion",
-            ),
-        })
+        read(&mut stream, self.info.request_deadline())
+            .await
+            .map_err(|error| match error {
+                Error::Refused {
+                    outcome: Outcome::TimedOut,
+                    ..
+                } => error,
+                _ => Error::refused(
+                    Outcome::OutcomeUnknown { reason: None },
+                    "proxy use completion",
+                ),
+            })
     }
     /// A sequenced use's reserve preflight for the pending request, whose content only the
     /// custodian's session holds: `None` when this use's winner is already held in custody.
     pub async fn preflight(&self, call: UseCall) -> Result<Option<UseAnswer>> {
         let mut stream = self.stream.lock().await;
         write(&mut stream, &Decision::Preflight(Box::new(call))).await?;
-        let answer: std::result::Result<Option<UseAnswer>, Outcome> = read(&mut stream).await?;
+        let answer: std::result::Result<Option<UseAnswer>, Outcome> =
+            read(&mut stream, WAIT).await?;
         answer.map_err(|outcome| Error::refused(outcome, "sequenced use preflight"))
     }
     pub async fn refuse(&self, outcome: Outcome) -> Result<()> {
@@ -250,6 +256,7 @@ impl ProxyServer {
                 &std::result::Result::<ProxyInfo, Outcome>::Ok(proxy.info().clone()),
             )
             .await?;
+            let completion_wait = proxy.info().request_deadline();
             // Only this session reads the tool's stdout and stderr; they leave it scrubbed.
             let collector = proxy.output_collector();
             let output = UnixStream::from_std(output)?;
@@ -290,7 +297,7 @@ impl ProxyServer {
                 // Preflights for this request run here, where its content is; then its one
                 // decision follows.
                 let decision = loop {
-                    match read(&mut stream).await? {
+                    match read(&mut stream, WAIT).await? {
                         Decision::Preflight(mut call) => {
                             let answer = if pending.credential_required
                                 && call.passport.statement.use_name == pending.use_name
@@ -331,7 +338,7 @@ impl ProxyServer {
                             // The tool went away before the handler received permission.
                             refused(Outcome::TargetUnavailable)
                         } else {
-                            match tokio::time::timeout(WAIT, pending.completed).await {
+                            match tokio::time::timeout(completion_wait, pending.completed).await {
                                 Ok(Ok(answer)) => answer,
                                 Ok(Err(_)) => refused(Outcome::OutcomeUnknown { reason: None }),
                                 Err(_) => refused(Outcome::TimedOut),

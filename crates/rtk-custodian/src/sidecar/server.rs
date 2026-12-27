@@ -68,6 +68,25 @@ pub struct ProxyInfo {
     pub address: SocketAddr,
     pub ca_der: Vec<u8>,
     pub placeholder: String,
+    veiled: bool,
+}
+
+impl ProxyInfo {
+    /// Keep the tool and both ends of the control channel open for the cell's
+    /// startup and run budgets, with five seconds for the surrounding work.
+    pub fn request_deadline(&self) -> std::time::Duration {
+        request_deadline(self.veiled)
+    }
+}
+
+fn request_deadline(veiled: bool) -> std::time::Duration {
+    if veiled {
+        crate::cells::START_BUDGET
+            + std::time::Duration::from_millis(crate::cells::RUN_BUDGET_MS)
+            + std::time::Duration::from_secs(5)
+    } else {
+        REQUEST_DEADLINE
+    }
 }
 
 /// How a session's credential requests reach the destination.
@@ -601,6 +620,7 @@ impl EgressProxy {
         let placeholder = placeholder(&custodian);
         let placeholder_scrubber = crate::scrub::Scrubber::new(placeholder.as_bytes());
         let info = ProxyInfo {
+            veiled,
             address: listener
                 .local_addr()
                 .map_err(|_| Error::failed("proxy listener"))?,
@@ -670,6 +690,7 @@ impl EgressProxy {
 async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result<()> {
     let (upgrade_tx, upgrade_rx) = oneshot::channel();
     let upgrade_tx = Arc::new(Mutex::new(Some(upgrade_tx)));
+    let deadline = request_deadline(session.veiled);
     let connection_session = session.clone();
     let service = service_fn(move |mut request: hyper::Request<Incoming>| {
         let tx = upgrade_tx.clone();
@@ -679,8 +700,7 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
                 && request.uri().authority().is_none()
                 && request.uri().path() == TYPED_USE_PATH
             {
-                let result =
-                    tokio::time::timeout(REQUEST_DEADLINE, typed_use(request, session)).await;
+                let result = tokio::time::timeout(deadline, typed_use(request, session)).await;
                 return Ok::<_, Infallible>(match result {
                     Ok(Ok(response)) => response,
                     Ok(Err(error)) => refusal(error.outcome),
@@ -726,7 +746,7 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
         .max_buf_size(MAX_HEADER_BYTES)
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
-    tokio::time::timeout(REQUEST_DEADLINE, connection)
+    tokio::time::timeout(deadline, connection)
         .await
         .map_err(|_| Error::from(Outcome::TimedOut))?
         .map_err(|_| Error::malformed("proxy CONNECT"))?;

@@ -190,7 +190,7 @@ impl CellBackend {
 
     /// Start only trusted init. A failure here precedes any delivery or observation.
     pub(crate) async fn start(&self, digest: &[u8; 32]) -> Option<ReadyCell> {
-        match tokio::time::timeout(Duration::from_secs(40), self.boot(digest)).await {
+        match tokio::time::timeout(START_BUDGET, self.boot(digest)).await {
             Ok(Ok(cell)) => Some(cell),
             Ok(Err(reason)) => {
                 tracing::warn!(reason, "veiled cell unavailable");
@@ -233,7 +233,9 @@ impl CellBackend {
 
 /// The in-process stand-in's short run budget.
 pub const VEILED_RUN_BUDGET_MS: u64 = 300;
+pub(crate) const START_BUDGET: Duration = Duration::from_secs(40);
 #[cfg(any(
+    feature = "egress-proxy",
     feature = "cell-test-backend",
     all(feature = "cell-hypervisor", target_os = "linux")
 ))]
