@@ -45,6 +45,7 @@ on_both! {
     kept_files_survive_expiry_and_sweep_until_the_last_use => kept_uses;
     kept_files_do_not_revive_between_equal_policy_timestamps => same_tick;
     kept_files_count_from_upload_until_accepted => upload_floor;
+    timed_files_keep_individual_deadlines_after_restart => durable_timers;
     timed_blob_holds_need_authority_and_a_live_file => timed_blob_holds;
     a_stalled_hold_leaves_other_spaces_timed_blobs_available => independent_deadlines;
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
@@ -4266,6 +4267,55 @@ async fn upload_file(a: &mut Client, space: rtk_types::SpaceId) -> [u8; 32] {
     )
     .unwrap();
     blob
+}
+
+async fn durable_timers(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let broker = env.start(start()).await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    let first = clock.now().saturating_add(DurationMs::from_secs(5));
+    let second = clock.now().saturating_add(DurationMs::from_secs(10));
+    let early = upload_timed(&mut a, space, first).await;
+    let late = upload_timed(&mut a, space, second).await;
+    let header = altered_header(&owner, space, &Spec::text(), b"two timers", |h| {
+        h.retention_class = h.retention_class.with_attachment_deadline(Some(first));
+    });
+    let mut send = message_with(header, space, 0, b"two timers");
+    send.timed_blobs = vec![early, late];
+    open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
+    a.close().await;
+    broker.stop().await;
+    let dir = env
+        .path("state")
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()));
+    for blob in [early, late] {
+        std::fs::remove_file(
+            dir.join(data_encoding::HEXLOWER.encode(&blob))
+                .join("until"),
+        )
+        .unwrap();
+    }
+    clock.advance(DurationMs::from_secs(6));
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let read = |blob| BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    assert_eq!(refused(&a.call(&read(early)).await), Outcome::NotFound);
+    open_or_refusal::<BlobChunk>(&a.call(&read(late)).await).unwrap();
+    clock.set(second);
+    assert_eq!(refused(&a.call(&read(late)).await), Outcome::NotFound);
+    a.close().await;
+    broker.stop().await;
 }
 
 async fn kept_uses(env: Env) {

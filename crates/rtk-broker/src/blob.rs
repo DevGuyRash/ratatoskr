@@ -155,7 +155,7 @@ async fn read_optional(path: &Path) -> BrokerResult<Option<Vec<u8>>> {
 /// matters. A later use with a lower floor cannot replace a stronger one.
 #[derive(Serialize, Deserialize)]
 struct Binding {
-    timed: bool,
+    timed_until: Option<Timestamp>,
     uses: Vec<(Timestamp, rtk_types::RetentionClass)>,
 }
 
@@ -165,6 +165,9 @@ impl Binding {
         changes: &AttachmentFloors,
         original: Option<Timestamp>,
     ) -> (Timestamp, Timestamp) {
+        // Each signed timer survives loss of the staging file. The
+        // header contains only the earliest timer among the siblings.
+        let original = self.timed_until.or(original);
         let mut end = Timestamp::UNIX_EPOCH;
         let mut floor = Timestamp::UNIX_EPOCH;
         for &(sent, class) in &self.uses {
@@ -392,7 +395,7 @@ impl BlobStore {
                 let mut binding = match previous {
                     Some(bytes) => {
                         let existing: Binding = decode(&bytes)?;
-                        if timed || existing.timed {
+                        if timed || existing.timed_until.is_some() {
                             return Err(BrokerError::refused(Outcome::CasConflict));
                         }
                         if existing.lifetime(&changes, original).0 <= sent {
@@ -410,7 +413,7 @@ impl BlobStore {
                             return Err(BrokerError::refused(Outcome::TargetBurned));
                         }
                         Binding {
-                            timed,
+                            timed_until: if timed { original } else { None },
                             uses: Vec::new(),
                         }
                     }
@@ -535,7 +538,7 @@ impl BlobStore {
         if let Some(bytes) = primary
             .read_register(expire.space, binding_key(&expire.blob))
             .await?
-            && decode::<Binding>(&bytes)?.timed
+            && decode::<Binding>(&bytes)?.timed_until.is_some()
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
