@@ -444,6 +444,19 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
     let endpoint = &bob.member.endpoint;
     endpoint.require_fresh_authority().await.unwrap();
     assert!(!endpoint.partners_due().await.unwrap());
+    // A forwarded session cannot register pings, but withdrawal must still
+    // reconcile the partner space, including an empty list.
+    let withdrawal = rtk_proto::Signed::sign(
+        rtk_policy::CapabilityWithdrawal {
+            capability: "webhook.ping".parse().unwrap(),
+            withdrawn_at: world.b_pki.now(),
+            reason: "retire".into(),
+        },
+        &world.b_pki.release,
+    )
+    .unwrap();
+    endpoint.withdraw_capability(withdrawal).await.unwrap();
+    bob.client.retire_withdrawn_pings().await.unwrap();
     world.close([alice, bob]).await;
 }
 

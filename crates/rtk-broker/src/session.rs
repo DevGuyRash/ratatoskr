@@ -3356,9 +3356,6 @@ where
         wire::ops::OWN_PINGS => {
             let input: wire::OwnPings = frame.open()?;
             member_of(shared, &caller, input.space).await?;
-            if session.origin.is_some() || caller.probationary {
-                return Err(BrokerError::refused(Outcome::PolicyDenied));
-            }
             let result = crate::ping_hook::own_pings(shared, &caller, input.space).await?;
             Ok(vec![Frame::wrap(0, &result)?])
         }

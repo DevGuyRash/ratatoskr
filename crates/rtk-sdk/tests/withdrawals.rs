@@ -815,8 +815,8 @@ async fn ping_without_read<
     primary: P,
 ) {
     use rtk_broker::wire::{
-        AuthorityHeads, AuthorityHeadsRead, OwnPings, OwnPingsResult, PingHook, PingHookAction,
-        PingHookStatus,
+        AuthorityAck, AuthorityHeads, AuthorityHeadsRead, OwnPings, OwnPingsResult, PingHook,
+        PingHookAction, PingHookStatus, PrincipalStatus, PrincipalStatusSubmit,
     };
     use rtk_testkit::{TestCa, WebhookSink};
     use rtk_types::{DurationMs, RegistrationId};
@@ -936,6 +936,22 @@ async fn ping_without_read<
         b.retire_withdrawn_pings().await.unwrap_err().outcome(),
         Outcome::TargetUnavailable
     );
+    // The owner can lose permission to register while offline. Cleanup must
+    // remain available through the new session.
+    let status = Signed::sign(
+        PrincipalStatus {
+            principal: bob.principal,
+            org: w.pki.org,
+            version: 1,
+            probationary: true,
+            issued_at: w.pki.now(),
+        },
+        &w.pki.authority,
+    )
+    .unwrap();
+    a.request::<_, AuthorityAck>(&PrincipalStatusSubmit { status }, WAIT)
+        .await
+        .unwrap();
     let b = world::connect(&w, &bob);
     b.connected(WAIT).await.unwrap();
     let listed: OwnPingsResult = b.request(&OwnPings { space }, WAIT).await.unwrap();
@@ -953,17 +969,6 @@ async fn ping_without_read<
         mine.deliveries().is_empty(),
         "withdrawn ping reached the sink"
     );
-    let status: PingHookStatus = b
-        .request(
-            &PingHook {
-                space,
-                action: PingHookAction::Inspect(own),
-            },
-            WAIT,
-        )
-        .await
-        .unwrap();
-    assert_eq!(status.state, rtk_webhooks::registration::State::Removed);
     let remaining: OwnPingsResult = b.request(&OwnPings { space }, WAIT).await.unwrap();
     assert!(remaining.registrations.is_empty());
     b.close().await;
