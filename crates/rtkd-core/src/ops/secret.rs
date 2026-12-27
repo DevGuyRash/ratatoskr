@@ -910,6 +910,14 @@ async fn plan_record(
                     .find(|destination| destination.origin == *origin);
                 // A destination only another custodian reaches is that custodian's to allow.
                 match destination {
+                    Some(destination)
+                        if *identity_pin != [0; 32] && *identity_pin != destination.spki =>
+                    {
+                        return Err(Error::refused(
+                            Outcome::PolicyDenied,
+                            "the creator and operator pinned different servers",
+                        ));
+                    }
                     Some(destination) => *identity_pin = destination.spki,
                     None if *local => {
                         return Err(Error::refused(

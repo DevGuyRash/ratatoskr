@@ -1382,7 +1382,7 @@ async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
         }))
         .unwrap(),
     ];
-    let policy = uploaded_policy(&daemon, metadata).await;
+    let policy = uploaded_policy(&daemon, metadata.clone()).await;
     let clause = policy.clause("bound:shlink:probe_begin").unwrap();
     assert_eq!(
         clause.destination,
@@ -1392,6 +1392,41 @@ async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
         }
     );
     assert!(!clause.parameters.contains_key("identity_pin"));
+
+    // A different operator pin cannot silently replace the creator's.
+    let provision = rtkd_core::custody::NetworkProvision {
+        ca: rtk_testkit::TestCa::new().cert_der().as_ref().to_vec(),
+        destinations: vec![rtkd_core::custody::PinnedDestination {
+            origin: "https://short.example".into(),
+            addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            spki: [0xcd; 32],
+        }],
+        postgres: None,
+    };
+    std::fs::write(
+        state.path().join("custodian-network.rce"),
+        rtk_codec::to_vec(&provision).unwrap(),
+    )
+    .unwrap();
+    metadata.display_name = "conflicting server".into();
+    assert_eq!(
+        reported(
+            daemon
+                .client
+                .call::<ops::SecretPut>(
+                    &SecretPutRequest {
+                        source: Default::default(),
+                        metadata,
+                        generate: None,
+                        exchange: None,
+                        rotates: None,
+                    },
+                    DEADLINE
+                )
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
     daemon.stop().await;
 }
 
