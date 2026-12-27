@@ -3534,8 +3534,13 @@ async fn interrupted_extension(
                 k.fake.counts().lookups,
                 u64::from(backend == common::Backend::Sqlite)
             );
+            let mut refused = serde_json::Value::Null;
             succession::until("the retired journal commits before the reply", async || {
-                let _ = recovery_step(daemon, review.clone()).await;
+                let reply = recovery_step(daemon, review.clone()).await;
+                if reply["status"] == "reported" && refused != reply["outcome"] {
+                    refused = reply["outcome"].clone();
+                    eprintln!("Waiting for settlement: {refused} {}", reply["reason"]);
+                }
                 replacement.child.try_wait().unwrap().is_some()
             })
             .await;
@@ -3557,7 +3562,14 @@ async fn interrupted_extension(
                 daemon.restart().await;
                 let mut answer = serde_json::Value::Null;
                 succession::until("same journal receipt", async || {
-                    answer = recovery_step(daemon, review.clone()).await;
+                    let reply = recovery_step(daemon, review.clone()).await;
+                    if reply["status"] == "reported" && answer["outcome"] != reply["outcome"] {
+                        eprintln!(
+                            "Waiting for the receipt: {} {}",
+                            reply["outcome"], reply["reason"]
+                        );
+                    }
+                    answer = reply;
                     answer["result"]["handovers"][0]["text"].is_string()
                 })
                 .await;

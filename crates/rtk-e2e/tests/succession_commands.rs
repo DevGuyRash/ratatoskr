@@ -415,19 +415,16 @@ async fn journey(env: Env) {
     let request = done(&a, &["request", "submit", "--args", &submit]).await;
     let trace =
         json!({"target":{"kind":"request","id":request["request"]},"diagram":false}).to_string();
-    let explained = done(&a, &["explain", "--args", &trace]).await;
-    assert!(
-        !explained["unknown"]
-            .to_string()
-            .contains("current attempt and outcome journal"),
-        "{explained}"
-    );
-    assert!(
-        !explained["unknown"]
-            .to_string()
-            .contains("authority journal positions"),
-        "{explained}"
-    );
+    // The local request can be visible while the authenticated session
+    // is reconnecting. Wait for both independent journal reads to finish.
+    until("the explanation includes both journals", async || {
+        let explained = done(&a, &["explain", "--args", &trace]).await;
+        let missing = explained["unknown"].to_string();
+        !missing.contains("current attempt and outcome journal")
+            && !missing.contains("authority journal positions")
+            && explained["authority"].is_array()
+    })
+    .await;
     // Force-close reads the journal before it checks the invoking member's
     // authority. Neither voter gains administrative rights from succession.
     let close = json!({"space":space,"request":request["request"]}).to_string();

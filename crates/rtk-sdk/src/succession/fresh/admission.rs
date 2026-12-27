@@ -719,7 +719,15 @@ pub(crate) fn handover(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<bool> {
 fn at_step(error: crate::SdkError, reason: &'static str) -> crate::SdkError {
     let outcome = error.outcome();
     if error.explanation().is_none()
-        && matches!(outcome, Outcome::PolicyInputStale | Outcome::NotAdmitted)
+        && matches!(
+            outcome,
+            Outcome::PolicyInputStale
+                | Outcome::NotAdmitted
+                | Outcome::TargetUnavailable
+                | Outcome::TimedOut
+                | Outcome::JournalUnavailable
+                | Outcome::OutcomeUnknown { .. }
+        )
     {
         crate::SdkError::RecoveryStep { outcome, reason }
     } else {
@@ -782,6 +790,30 @@ impl Endpoint {
                     .await?
                 {
                     return Err(Outcome::PolicyInputStale.into());
+                }
+                // The daemon remembers a route before the replacement has
+                // finished its startup comparison. Never queue a new Add
+                // on a connection that has not completed that check.
+                if let Err(error) = client.connected(std::time::Duration::from_secs(5)).await {
+                    let reason = match &*client.status().borrow() {
+                        crate::ClientStatus::Disconnected(Some(
+                            Outcome::Fenced | Outcome::PolicyInputStale,
+                        )) => {
+                            "The replacement and this device could not agree on the saved membership epoch. Ask the operator to check the installed appointment and queued commits before repeating admit."
+                        }
+                        crate::ClientStatus::Disconnected(Some(Outcome::NotAdmitted)) => {
+                            "The replacement does not recognize this device. Ask the operator to check the organizer’s saved certificate and active membership."
+                        }
+                        crate::ClientStatus::DeliveryHeld { .. }
+                        | crate::ClientStatus::SendHeld { .. }
+                        | crate::ClientStatus::SessionHeld { .. } => {
+                            "The organizer's daemon has stopped its session. Check its local log and resolve the outstanding operation before repeating admit."
+                        }
+                        _ => {
+                            "Ask the operator to start the appointed server at the agreed address. Wait for the organizer to connect and repeat admit with the same offer."
+                        }
+                    };
+                    return Err(at_step(error, reason));
                 }
                 client.refresh_authority().await.map_err(|e| at_step(e,
                     "The replacement could not confirm its revocation and burn records. Ask its operator to check the appointed group and authority journal, then repeat admit."))?;
