@@ -7,6 +7,8 @@
 //! each of its two tokens only where Slack does, and only the custodians hold them: a post that
 //! arrives was made by `rtkd run` or `rtkd bridge slack` through the installed custodian. Nothing here writes a state file.
 use super::{first_device::Enrolling, *};
+#[path = "journal_witness.rs"]
+mod journal_witness;
 use rtk_testkit::{
     TestCa,
     provider::{ProviderFake, known},
@@ -225,12 +227,7 @@ impl Server {
                 .args(["--operator", "Example Org", "--jurisdiction", "NL"])
                 .args(["--infrastructure", "our own rack"]),
         );
-        let fingerprint = said
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("Fingerprint"))
-            .unwrap_or_else(|| panic!("{said}"))
-            .trim()
-            .to_owned();
+        let fingerprint = Self::fingerprint(&said);
         let mut server = Self {
             directory,
             fingerprint,
@@ -238,6 +235,63 @@ impl Server {
         };
         server.run();
         server
+    }
+    fn fingerprint(said: &str) -> String {
+        said.lines()
+            .find_map(|line| line.trim().strip_prefix("Fingerprint"))
+            .unwrap_or_else(|| panic!("{said}"))
+            .trim()
+            .to_owned()
+    }
+    fn witnessed(&mut self) -> Vec<Process> {
+        self.stop();
+        let ca = TestCa::new();
+        let authority = self.directory.join("witnesses-ca.pem");
+        fs::write(&authority, ca.cert_pem()).unwrap();
+        let mut join = as_user(SERVER, program("rtkd"));
+        join.args(["server", "witnesses", "--dir"])
+            .arg(&self.directory);
+        let mut running = Vec::new();
+        for name in ["north", "south"] {
+            let dir = self.directory.join(name);
+            fs::create_dir(&dir).unwrap();
+            chown(&dir, Some(SERVER), Some(SERVER)).unwrap();
+            fs::copy(
+                self.directory.join("connection.toml"),
+                dir.join("connection.toml"),
+            )
+            .unwrap();
+            chown(dir.join("connection.toml"), Some(SERVER), Some(SERVER)).unwrap();
+            let record = journal_witness::configure(
+                as_user(SERVER, program("rtkd")),
+                &dir,
+                name,
+                &ca.issue_localhost(),
+            );
+            chown(
+                dir.join("witness/witness/tls-key.der"),
+                Some(SERVER),
+                Some(SERVER),
+            )
+            .unwrap();
+            let file = dir.join("record.json");
+            fs::write(&file, record).unwrap();
+            join.arg("--witness").arg(format!(
+                "{},address=127.0.0.1,authority={}",
+                file.display(),
+                authority.display()
+            ));
+            let mut witness = as_user(SERVER, program("rtkd"));
+            witness
+                .args(["witness", "--state-dir"])
+                .arg(dir.join("witness"));
+            running.push(Process::spawn(witness, &dir, "witness"));
+        }
+        let fingerprint = Self::fingerprint(&must(&mut join));
+        assert_ne!(self.fingerprint, fingerprint);
+        self.fingerprint = fingerprint;
+        self.run();
+        running
     }
     fn run(&mut self) {
         let process = as_user(SERVER, program("rtkd"))
@@ -401,8 +455,11 @@ pub async fn journey(report: &mut Report, across: bool) {
 
     // ---- An organization, and two services that join it ----
     let mut server = Server::start("/home/server/server", "example.org", ADDRESS);
+    let mut witnesses = Vec::new();
     let partner = across.then(|| {
         let mut peer = Server::start("/home/server/partner", "example.net", "127.0.0.1:8444");
+        witnesses.extend(server.witnessed());
+        witnesses.extend(peer.witnessed());
         server.open_peering("127.0.0.1:9445");
         peer.open_peering("127.0.0.1:9446");
         server.pin(&peer);
