@@ -231,6 +231,7 @@ impl OperationSpec {
         let mut result = self.profile.outcomes();
         use OperationId::*;
         match self.id {
+            Join => result.push(F::TargetMismatch),
             ThreadCreate => result.push(F::BurnConflictsRetentionFloor),
             MessageRead | AttachmentRead | Inbox | InboxWatch | MessageSearch | LocatorResolve
             | LinkOpen | LinkRedeem | NoticeList | MessageLineage | MentionResults => {

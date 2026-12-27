@@ -840,7 +840,7 @@
     "schema": "cli.json.introduction.send/2"
   },
   "join": {
-    "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
+    "outcomes": "e75425f700ae9e04e4866b97b40d8e150f37aaea592fc94f8119409e8f428f5d",
     "request": "af537c320b34e4d65ff12e6c1fe5cc353b2b38e6a1bc33851a3e91a0d0df6cfd",
     "response": "69a5b10553442067165919846a0ffed288041e8bc42c0a00564b9742894c29f4",
     "schema": "cli.json.join/5"
