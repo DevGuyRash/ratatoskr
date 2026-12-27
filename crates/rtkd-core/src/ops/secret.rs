@@ -1910,11 +1910,32 @@ pub fn render_activation(
     use std::fmt::Write;
     if let Some(relay) = &policy.relay {
         text.push_str("A carried copy shows the original space ID and log position, your identity and device, the recipient devices, this policy and deadline. Its recipient gets signed updates about this gift, including the last check time and whether it ended or was deleted. The updates contain no roster or records of other gifts.\n");
+        let unit = if relay.maximum_depth == 1 {
+            "hop"
+        } else {
+            "hops"
+        };
         let _ = writeln!(
             text,
-            "This secret may be passed on for up to {} hops to {:?}. Each transfer moves uses from the sender.",
-            relay.maximum_depth, relay.targets
+            "This secret may be passed on for up to {} {unit}. Allowed recipients follow.",
+            relay.maximum_depth
         );
+        for target in &relay.targets {
+            match target {
+                rtk_proto::RelayTarget::Principal(id) => {
+                    let _ = writeln!(text, "Principal {id}");
+                }
+                rtk_proto::RelayTarget::Role { space, role } => {
+                    let _ = writeln!(text, "Role {} in space {space}", role.escape_default());
+                }
+            }
+        }
+        if let Some(count) = policy.budget.count {
+            let _ = writeln!(
+                text,
+                "The total allowance is {count}. Each transfer reduces the sender’s remaining allowance by the amount sent."
+            );
+        }
     }
     if shared(&policy) || policy.relay.is_some() {
         let _ = writeln!(
