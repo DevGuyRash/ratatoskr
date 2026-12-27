@@ -964,10 +964,7 @@ impl Endpoint {
             let retry_key = key.clone();
             let shared = self
                 .run(move |ctx| {
-                    if let Some((until, _)) =
-                        ctx.tx.get::<(Timestamp, u64)>(DELETE_RETRY, &retry_key)?
-                        && until > ctx.now
-                    {
+                    if !deletion_due(ctx, &retry_key)? {
                         ctx.tx.put(DELETE_CURSOR, &[], &retry_key)?;
                         return Ok(None);
                     }
@@ -985,14 +982,7 @@ impl Endpoint {
                     Ok(()) => count += 1,
                     Err(error) if error.outcome() == Outcome::BurnConflictsRetentionFloor => {
                         self.run(move |ctx| {
-                            let seconds = ctx
-                                .tx
-                                .get::<(Timestamp, u64)>(DELETE_RETRY, &key)?
-                                .map_or(4, |(_, previous)| previous.saturating_mul(2).min(3600));
-                            let until = ctx
-                                .now
-                                .saturating_add(rtk_types::DurationMs::from_secs(seconds));
-                            ctx.tx.put(DELETE_RETRY, &key, &(until, seconds))?;
+                            defer_deletion(ctx, &key)?;
                             ctx.tx.put(DELETE_CURSOR, &[], &key)
                         })
                         .await?;
@@ -1005,13 +995,35 @@ impl Endpoint {
                 }
             }
             self.run(move |ctx| {
-                ctx.tx.delete(DELETE_RETRY, &key)?;
+                clear_deletion_retry(ctx, &key)?;
                 ctx.tx.delete(DELETE, &key)
             })
             .await?;
         }
         Ok(count)
     }
+}
+
+pub(crate) fn deletion_due(ctx: &Ctx<'_>, key: &[u8]) -> Result<bool> {
+    Ok(ctx
+        .tx
+        .get::<(Timestamp, u64)>(DELETE_RETRY, key)?
+        .is_none_or(|(until, _)| until <= ctx.now))
+}
+
+pub(crate) fn defer_deletion(ctx: &Ctx<'_>, key: &[u8]) -> Result<()> {
+    let seconds = ctx
+        .tx
+        .get::<(Timestamp, u64)>(DELETE_RETRY, key)?
+        .map_or(4, |(_, previous)| previous.saturating_mul(2).min(3600));
+    let until = ctx
+        .now
+        .saturating_add(rtk_types::DurationMs::from_secs(seconds));
+    ctx.tx.put(DELETE_RETRY, key, &(until, seconds))
+}
+
+pub(crate) fn clear_deletion_retry(ctx: &Ctx<'_>, key: &[u8]) -> Result<()> {
+    ctx.tx.delete(DELETE_RETRY, key)
 }
 
 const REFS: &str = "attachment-refs";

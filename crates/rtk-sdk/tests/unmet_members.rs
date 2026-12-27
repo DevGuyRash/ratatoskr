@@ -152,7 +152,7 @@ async fn stored_cards_need_a_confirmed_end_and_outlive_the_message_ceiling() {
     let clock = std::sync::Arc::new(common::OffClock::default());
     let pki = broker_pki_at(clock.clone());
     let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
-    let world = connect_world(pki, alice).await;
+    let mut world = connect_world(pki, alice).await;
     let (space, members, clients) = large_space(&world).await;
     let alice = &world.alice;
     let generation = alice
@@ -167,7 +167,10 @@ async fn stored_cards_need_a_confirmed_end_and_outlive_the_message_ceiling() {
             space,
             generation,
             rtk_sdk::space_management::PolicyChange {
-                retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(1))),
+                retention: RetentionClass::new(
+                    DurationMs::from_hours(1),
+                    Some(DurationMs::from_days(1)),
+                ),
                 ..Default::default()
             },
         )
@@ -197,6 +200,7 @@ async fn stored_cards_need_a_confirmed_end_and_outlive_the_message_ceiling() {
         rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
     }
     let result = prepare().await;
+    assert!(prepare().await.is_err());
     rtk_env::failpoints::remove(&retry);
     let error = result.unwrap_err();
     assert_eq!(error.outcome(), Outcome::TargetUnavailable);
@@ -211,7 +215,32 @@ async fn stored_cards_need_a_confirmed_end_and_outlive_the_message_ceiling() {
         .unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
     assert!(welcome.stored.is_some());
-    clock.advance(DurationMs::from_days(2));
+    let files = world._dir.path().join("state/blobs");
+    let count = || {
+        std::fs::read_dir(&files)
+            .unwrap()
+            .map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap().count())
+            .sum::<usize>()
+    };
+    alice
+        .endpoint
+        .drive_pending_joins(&world.client)
+        .await
+        .unwrap();
+    assert_eq!(count(), 3);
+    world.client.stop().await.unwrap();
+    world.alice.reopen(&world.pki).await;
+    clock.advance(DurationMs::from_hours(2));
+    world.client = connect(&world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+    world
+        .alice
+        .endpoint
+        .drive_pending_joins(&world.client)
+        .await
+        .unwrap();
+    assert_eq!(count(), 1);
+    clock.advance(DurationMs::from_hours(24));
     let client = session(&world, &carol).await;
     carol
         .endpoint

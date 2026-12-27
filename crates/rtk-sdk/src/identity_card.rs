@@ -50,6 +50,7 @@ const KEPT: DurationMs = DurationMs::from_days(28);
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The cards left at the broker for the newcomers of a space.
 const SNAPSHOT: &str = "introduction-card-snapshot";
+const UNCONFIRMED: &str = "unconfirmed-introductions";
 const STORED: &str = "stored-introductions";
 /// The members a Welcome introduces, by its commit.
 const FOR_WELCOME: &str = "welcome-introductions";
@@ -750,15 +751,11 @@ impl Endpoint {
         }
         if !confirmed || until < self.now().saturating_add(EXCHANGE) {
             // Never put an unconfirmed reference in a Welcome.
-            let _ = client
-                .request::<_, rtk_broker::wire::Accepted>(
-                    &rtk_broker::blob::BlobDelete {
-                        space,
-                        blob: place.hash,
-                    },
-                    WAIT,
-                )
-                .await;
+            // Record cleanup even when the broker is unavailable or
+            // a hold prevents deletion. Never cache the unused key.
+            let hash = place.hash;
+            self.run(move |ctx| ctx.tx.put(UNCONFIRMED, &hash, &space))
+                .await?;
             return if cards.len() <= MAX_WELCOME {
                 Ok(())
             } else {
@@ -790,21 +787,31 @@ impl Endpoint {
     pub(crate) async fn discard_introductions(&self, client: &BrokerClient) -> Result<()> {
         let lapsed = self
             .run(|ctx| {
-                Ok(ctx
-                    .tx
-                    .scan::<Stored>(STORED, &[])?
-                    .into_iter()
-                    .filter(|(_, stored)| stored.until <= ctx.now)
-                    .map(|(key, stored)| (key, stored.place.hash))
-                    .collect::<Vec<_>>())
+                let mut due = Vec::new();
+                for (key, stored) in ctx.tx.scan::<Stored>(STORED, &[])? {
+                    let hash = stored.place.hash;
+                    if stored.until <= ctx.now && crate::attachment::deletion_due(ctx, &hash)? {
+                        let space = SpaceId::from_bytes(crate::store::exact(
+                            key.get(..16).unwrap_or_default(),
+                            "stored introductions key",
+                        )?);
+                        due.push((Some(key), space, hash));
+                    }
+                }
+                for (key, space) in ctx.tx.scan::<SpaceId>(UNCONFIRMED, &[])? {
+                    if crate::attachment::deletion_due(ctx, &key)? {
+                        due.push((
+                            None,
+                            space,
+                            crate::store::exact(&key, "unconfirmed introductions")?,
+                        ));
+                    }
+                }
+                Ok(due)
             })
             .await?;
         let mut failure = None;
-        for (key, hash) in lapsed {
-            let space = SpaceId::from_bytes(crate::store::exact(
-                key.get(..16).unwrap_or_default(),
-                "stored introductions key",
-            )?);
+        for (key, space, hash) in lapsed {
             let gone: Result<rtk_broker::wire::Accepted> = client
                 .request(&rtk_broker::blob::BlobDelete { space, blob: hash }, WAIT)
                 .await;
@@ -812,10 +819,16 @@ impl Endpoint {
             if let Err(error) = gone
                 && !matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied)
             {
+                self.run(move |ctx| crate::attachment::defer_deletion(ctx, &hash))
+                    .await?;
                 failure.get_or_insert(error);
                 continue;
             }
             self.run(move |ctx| {
+                crate::attachment::clear_deletion_retry(ctx, &hash)?;
+                let Some(key) = key else {
+                    return ctx.tx.delete(UNCONFIRMED, &hash);
+                };
                 ctx.tx.delete(SNAPSHOT, &hash)?;
                 if ctx
                     .tx
