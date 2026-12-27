@@ -580,8 +580,6 @@ impl Clocked {
     }
 }
 
-/// §4.2: expiry stops a new admission, but a lost reply to the exact confirmed
-/// presentation must still install the original principal and release its working code.
 fn confirm_enrollment(
     device: &rtk_sdk::Endpoint,
     keys: &rtk_crypto::MemoryKeyStore,
@@ -608,6 +606,8 @@ fn confirm_enrollment(
     (confirmation, auth)
 }
 
+/// §4.2: expiry stops a new admission, but a lost reply to the exact confirmed
+/// presentation must still install the original principal and release its working code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_a_redeemed_first_device_can_finish_after_ticket_expiry() {
     use identity::{ORIGIN, RP_ID};
@@ -3611,49 +3611,49 @@ async fn a_re_established_controller_set_takes_effect_after_its_window_and_reach
     daemon.broker.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continuity() {
-    reissue(Reissue::Open).await;
+#[test]
+fn a_re_issued_principal_enrolls_after_an_unvetoed_window_without_continuity() {
+    reissue(Reissue::Open);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reissue_survives_a_cut_after_submission_and_expiry_of_the_unclaimed_ticket() {
-    reissue(Reissue::LostReply).await;
+#[test]
+fn reissue_survives_a_cut_after_submission_and_expiry_of_the_unclaimed_ticket() {
+    reissue(Reissue::LostReply);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reissue_survives_restoring_the_authority_during_the_window() {
-    reissue(Reissue::Restore).await;
+#[test]
+fn reissue_survives_restoring_the_authority_during_the_window() {
+    reissue(Reissue::Restore);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reissue_does_not_enroll_a_replacement_already_logged_since_the_copy() {
-    reissue(Reissue::AlreadyLogged).await;
+#[test]
+fn reissue_does_not_enroll_a_replacement_already_logged_since_the_copy() {
+    reissue(Reissue::AlreadyLogged);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reissue_cannot_be_claimed_after_expulsion() {
-    reissue(Reissue::Expelled).await;
+#[test]
+fn reissue_cannot_be_claimed_after_expulsion() {
+    reissue(Reissue::Expelled);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reissue_checks_expulsion_after_showing_the_first_device_ceremony() {
-    reissue(Reissue::DuringCeremony).await;
+#[test]
+fn reissue_checks_expulsion_after_showing_the_first_device_ceremony() {
+    reissue(Reissue::DuringCeremony);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reissue_restore_never_reuses_an_expelled_replacement() {
-    reissue(Reissue::Ended).await;
+#[test]
+fn reissue_restore_never_reuses_an_expelled_replacement() {
+    reissue(Reissue::Ended);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reissue_requested_after_the_backup_can_finish_after_restore() {
-    reissue(Reissue::AfterBackup).await;
+#[test]
+fn reissue_requested_after_the_backup_can_finish_after_restore() {
+    reissue(Reissue::AfterBackup);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reissue_started_and_redeemed_since_backup_cannot_be_repeated() {
-    reissue(Reissue::AfterBackupUsed).await;
+#[test]
+fn reissue_started_and_redeemed_since_backup_cannot_be_repeated() {
+    reissue(Reissue::AfterBackupUsed);
 }
 
 async fn expel(daemon: &Clocked, a: &api::Api, principal: PrincipalId) {
@@ -3731,7 +3731,25 @@ enum Reissue {
     AlreadyLogged,
 }
 
-async fn reissue(case: Reissue) {
+// Run the full enrollment and restore journey with the daemon's debug-build stack.
+fn reissue(case: Reissue) {
+    std::thread::Builder::new()
+        .stack_size(rtk_env::STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(rtk_env::STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_reissue(case));
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn run_reissue(case: Reissue) {
     let interrupted = matches!(case, Reissue::LostReply);
     use rtk_crypto::X25519Secret;
     let daemon = Clocked::start().await;
