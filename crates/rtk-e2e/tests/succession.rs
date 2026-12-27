@@ -323,61 +323,70 @@ fn signer(seed: &[u8; 32]) -> SigningKey {
 const SECOND: [u8; 32] = [91; 32];
 const THIRD: [u8; 32] = [92; 32];
 
-static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn only_both_members_can_move_the_intact_direct_space() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    journey(World::new().await, false).await;
+// The failpoint registry is process-wide. Use the shipped worker stack
+// for the real broker and keep the journey off the test thread's stack.
+fn run_journey(journey: impl Future<Output = ()>) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _alone = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(rtk_env::STACK)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(Box::pin(journey));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn interrupted_deposits_survive_the_move() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    interrupted_posts().await;
+#[test]
+fn only_both_members_can_move_the_intact_direct_space() {
+    run_journey(async {
+        journey(World::new().await, false).await;
+    });
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn conflicts_before_and_after_voting() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    conflict_at_vote(false).await;
-    conflict_at_vote(true).await;
+#[test]
+fn interrupted_deposits_survive_the_move() {
+    run_journey(interrupted_posts());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn interrupted_removal_after_succession() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    interrupted_removal().await;
+#[test]
+fn conflicts_before_and_after_voting() {
+    run_journey(async {
+        conflict_at_vote(false).await;
+        conflict_at_vote(true).await;
+    });
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn old_anchors_and_renewed_agreements() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    long_tail().await;
+#[test]
+fn interrupted_removal_after_succession() {
+    run_journey(interrupted_removal());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn administrator_expires_before_transfer() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    temporary_administrator(true).await;
+#[test]
+fn old_anchors_and_renewed_agreements() {
+    run_journey(long_tail());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn administrator_expires_after_transfer() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    temporary_administrator(false).await;
+#[test]
+fn administrator_expires_before_transfer() {
+    run_journey(temporary_administrator(true));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn postgres_direct_space_transfer() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    postgres_journey(false).await;
+#[test]
+fn administrator_expires_after_transfer() {
+    run_journey(temporary_administrator(false));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn postgres_pending_transfer_requires_quorum() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    postgres_journey(true).await;
+#[test]
+fn postgres_direct_space_transfer() {
+    run_journey(postgres_journey(false));
+}
+
+#[test]
+fn postgres_pending_transfer_requires_quorum() {
+    run_journey(postgres_journey(true));
 }
 
 async fn name_successor(a: &Seat, space: SpaceId) {
@@ -476,6 +485,14 @@ async fn interrupted_removal() {
         seat.client.stop().await.unwrap();
     }
     a.client.stop().await.unwrap();
+    // Complete the signed audit pass before stopping the original service.
+    assert!(
+        !first
+            .audit_records(Scope::Space(space), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     first.shutdown().await;
     let proposal = world.propose(space, SECOND).await.unwrap();
     let vote = a.vote(&proposal).await;
@@ -545,6 +562,14 @@ async fn conflict_at_vote(already_voted: bool) {
     let seq = a.say(space, "one position").await;
     a.sees(space, seq, &["one position"]).await;
     a.client.stop().await.unwrap();
+    // Complete the signed audit pass before stopping the original service.
+    assert!(
+        !first
+            .audit_records(Scope::Space(space), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     first.shutdown().await;
     let proposal = world.propose(space, SECOND).await.unwrap();
     let prior = if already_voted {
@@ -784,6 +809,14 @@ async fn interrupted_posts() {
     let original = external(e.history(space).await.unwrap());
     assert_eq!(original.len(), 1);
     a.client.stop().await.unwrap();
+    // Complete the signed audit pass before stopping the original service.
+    assert!(
+        !first
+            .audit_records(Scope::Space(space), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     first.shutdown().await;
     let proposal = world.propose(space, SECOND).await.unwrap();
     let vote = a.vote(&proposal).await;
@@ -1103,6 +1136,14 @@ async fn temporary_administrator(expire_before_transfer: bool) {
     b.sees(space, tip, &["before the deadline"]).await;
     a.client.stop().await.unwrap();
     b.client.stop().await.unwrap();
+    // Complete the signed audit pass before stopping the original service.
+    assert!(
+        !first
+            .audit_records(Scope::Space(space), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     first.shutdown().await;
     let proposal = world.propose(space, SECOND).await.unwrap();
     let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
@@ -1114,7 +1155,8 @@ async fn temporary_administrator(expire_before_transfer: bool) {
     if expire_before_transfer {
         world.clock.set(660_000);
         let refused = world.start(SECOND, Some(decision)).await;
-        assert_eq!(refused.err().unwrap().outcome(), Outcome::PolicyDenied);
+        let refusal = refused.err().unwrap();
+        assert_eq!(refusal.outcome(), Outcome::PolicyDenied, "{refusal:?}");
         let lease = SequencerLease::new(proposal.authority.generation, proposal.previous);
         drop(world.primary.sequenced(space, lease).await.unwrap());
         return;
@@ -1122,7 +1164,10 @@ async fn temporary_administrator(expire_before_transfer: bool) {
     failpoints::set("succession.after_primary", Action::Error);
     let interrupted = world.start(SECOND, Some(decision.clone())).await;
     failpoints::remove("succession.after_primary");
-    assert!(interrupted.is_err());
+    assert!(matches!(
+        interrupted,
+        Err(rtk_broker::BrokerError::Refused(Outcome::Fenced))
+    ));
     world.clock.set(660_000);
     let second = world.start(SECOND, None).await.unwrap();
     let installed = second.installed(space).await.unwrap();
