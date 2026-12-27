@@ -492,15 +492,21 @@ impl crate::BrokerClient {
     /// Refresh the endpoint's own authority before a decision in this space.
     /// No unrelated partner has to answer and this never refreshes the custodian.
     pub async fn refresh_secret_authority(&self, space: SpaceId) -> Result<()> {
-        self.refresh_authority().await?;
+        // The home connection also carries the partner's answers. A failed
+        // first round leaves the partner list just as unconfirmed as a failed
+        // second round. Check the route after the round, including on failure.
+        let home = self.refresh_authority().await;
         let at = self.endpoint.run(move |ctx| route(ctx, space)).await?;
         if let Some(peer) = at {
+            home.map_err(partner_error)?;
             read_feeds_of(&self.endpoint, self, Some(peer))
                 .await
                 .map_err(partner_error)?;
             self.synchronize_burns_in(vec![space])
                 .await
                 .map_err(partner_error)?;
+        } else {
+            home?;
         }
         Ok(())
     }

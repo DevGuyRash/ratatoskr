@@ -643,6 +643,35 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
         &[],
         now,
     );
+    // The carrier can explain a missing publication before asking the
+    // custodian, but must not treat a different signer or device as lag.
+    let root = org.pins().root;
+    let missing = swapped
+        .check_publication(&root, me, desktop.id, now)
+        .unwrap_err();
+    assert_eq!(missing.outcome, Outcome::PolicyInputStale);
+    assert!(missing.reason.contains("custodian"));
+    for (principal, id) in [(me, laptop.id), (principal(66), desktop.id)] {
+        assert_eq!(
+            swapped
+                .check_publication(&root, principal, id, now)
+                .unwrap_err()
+                .outcome,
+            Outcome::PolicyDenied
+        );
+    }
+    let mut wrong = swapped.clone();
+    wrong.named = Signed::sign(wrong.named.statement, &key(KeyClass::IdentityAuthority)).unwrap();
+    assert_eq!(
+        wrong
+            .check_publication(&root, me, desktop.id, now)
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyDenied
+    );
+    to_desktop
+        .check_publication(&root, me, desktop.id, now)
+        .unwrap();
     let both = [by_phone.clone(), to_desktop.clone()];
     let mut different = policy.clone();
     different.recipients[0].device = Some(laptop.id);

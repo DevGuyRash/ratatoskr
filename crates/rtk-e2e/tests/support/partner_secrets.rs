@@ -11,7 +11,7 @@ use rtk_crypto::{KeyStore, OsRng, X25519Secret};
 use rtk_custodian::Custodian;
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, PrincipalKind, Signed};
 use rtk_testkit::canary::{Canary, CanaryScanner};
-use rtk_types::{CustodianClass, DurationMs, EnforcementClass, Outcome, RequestId};
+use rtk_types::{CustodianClass, DurationMs, EnforcementClass, HasOutcome, Outcome, RequestId};
 use rtkd_core::{
     custody::{CustodianPeer, RemoteCustodian},
     process::ProcessRole,
@@ -20,8 +20,27 @@ use rtkd_core::{
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_gift_survives_both_restarts_and_a_change_of_key_but_not_withdrawal() {
+#[test]
+fn a_gift_survives_both_restarts_and_a_change_of_key_but_not_withdrawal() {
+    // Construct and poll the nested daemon and broker fixtures on the same
+    // stack size as the system installation journeys in debug builds.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(journey())
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn journey() {
     let binary = tokio::task::spawn_blocking(|| {
         rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["adapter-ci"])
     })
@@ -177,6 +196,8 @@ async fn a_gift_survives_both_restarts_and_a_change_of_key_but_not_withdrawal() 
     let address = sequencer.addr;
     sequencer.stop().await;
     let refused = b.daemon.call::<ops::SecretUse>(&request(1)).await.reply;
+    let stale = b.client.refresh_secret_authority(space).await.unwrap_err();
+    assert_eq!(stale.outcome(), Outcome::PolicyInputStale);
     assert!(
         matches!(&refused,Reply::Reported{outcome:Outcome::PolicyInputStale,reason:Some(reason),..} if reason.contains("revocation")),
         "{refused:?}"

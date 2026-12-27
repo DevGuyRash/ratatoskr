@@ -55,6 +55,67 @@ pub struct KeyEvidence {
     pub acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
 }
 
+impl KeyEvidence {
+    /// Preflight a lookup the SDK already verified. This provides a useful
+    /// diagnostic only. The custodian checks the proof under its own pins.
+    pub fn check_publication(
+        &self,
+        root: &OrgRoot,
+        principal: PrincipalId,
+        device: rtk_types::DeviceId,
+        now: rtk_types::Timestamp,
+    ) -> Result<()> {
+        let named =
+            NamedDevice::verify(&self.named, &self.authority, root, now).map_err(|error| {
+                if error.outcome() == Outcome::PolicyInputStale {
+                    Error::new(
+                        Outcome::PolicyInputStale,
+                        "the authority's device name is out of date",
+                    )
+                } else {
+                    Error::policy("the authority did not certify this name")
+                }
+            })?;
+        if named.principal != principal
+            || named.device != device
+            || self.lookup.entry.principal != principal
+        {
+            return Err(Error::policy(
+                "the name or log entry belongs to another device or principal",
+            ));
+        }
+        require_listed(named, &self.lookup.entry)
+    }
+}
+
+fn require_listed(named: &NamedDevice, entry: &rtk_kt::KtEntry) -> Result<()> {
+    let listed = entry
+        .devices
+        .iter()
+        .any(|listed| listed.device == named.device && listed.device_key == named.key);
+    // The authority may have named a key or a custodian that the log does not list yet.
+    let unlisted = |reason| Err(Error::new(Outcome::PolicyInputStale, reason));
+    if !listed {
+        return unlisted("the log does not list the named device's key");
+    }
+    if let Some(custodian) = &named.custodian
+        && !entry.custodian_keys.contains(&custodian.statement)
+    {
+        return unlisted("the log does not list the named custodian key");
+    }
+    // The name outlives a change of the controllers; the log's entry does not.
+    let in_force = |key: &rtk_proto::KeyMaterial| {
+        entry
+            .controller_set
+            .as_ref()
+            .is_some_and(|set| set.keys().contains(key))
+    };
+    if !named.controllers.iter().all(in_force) {
+        return unlisted("the named device holds controllers that are not in force");
+    }
+    Ok(())
+}
+
 fn kt(error: rtk_kt::KtError) -> Error {
     Error::new(error.outcome(), "key-transparency evidence of a named key")
 }
@@ -133,30 +194,7 @@ impl Custodian {
             now,
         )
         .map_err(kt)?;
-        let listed = entry
-            .devices
-            .iter()
-            .any(|listed| listed.device == named.device && listed.device_key == named.key);
-        // The authority may have named a key or a custodian that the log does not list yet.
-        let unlisted = |reason| Err(Error::new(Outcome::PolicyInputStale, reason));
-        if !listed {
-            return unlisted("the log does not list the named device's key");
-        }
-        if let Some(custodian) = &named.custodian
-            && !entry.custodian_keys.contains(&custodian.statement)
-        {
-            return Err(Error::policy("the log does not list the named custodian"));
-        }
-        // The name outlives a change of the controllers; the log's entry does not.
-        let in_force = |key: &rtk_proto::KeyMaterial| {
-            entry
-                .controller_set
-                .as_ref()
-                .is_some_and(|set| set.keys().contains(key))
-        };
-        if !named.controllers.iter().all(in_force) {
-            return unlisted("the named device holds controllers that are not in force");
-        }
+        require_listed(named, entry)?;
         self.accept_head(evidence.checkpoint.head(), partner)
             .await?;
         Ok(named.clone())
