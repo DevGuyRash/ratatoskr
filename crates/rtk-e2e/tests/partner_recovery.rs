@@ -220,6 +220,8 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
     );
     let summary = std::fs::read_to_string(directory.join("partner-return.txt")).unwrap();
     assert!(summary.contains("seconds old") && summary.contains("additional entries"));
+    let pending = directory.join("partner-recovery.rce");
+    let note = std::fs::read(&pending).unwrap();
     let launched = rtk_broker::launch(&config, true).await.unwrap();
     assert_eq!(launched.report.mode, rtk_broker::ServingMode::Serving);
     assert!(
@@ -243,6 +245,18 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
     assert!(again.is_err());
     bob.close().await;
     launched.shutdown().await;
+    // Recreate the durable cut after claiming the place but before unlinking the note.
+    assert!(!pending.exists());
+    std::fs::write(&pending, note).unwrap();
+    assert_eq!(
+        rtk_broker::place::standing(directory).unwrap(),
+        rtk_broker::place::Standing::Here
+    );
+    let resumed = rtk_broker::launch(&config, false).await.unwrap();
+    assert!(resumed.report.kt_complete);
+    resumed.shutdown().await;
+    assert!(!pending.exists());
+    assert!(!directory.join("partner-verified.rce").exists());
     let standalone =
         tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"))
             .await
@@ -261,6 +275,17 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
         steps[0].verify(&home.key).unwrap().to,
         "owner.example/journals/2"
     );
+    let mut next = configuration;
+    next.origin = "owner.example/journals/2".into();
+    next.retained_heads = independent.path().join("heads-2.rce");
+    std::fs::write(
+        directory.join("witnessing.rce"),
+        rtk_codec::to_vec(&next).unwrap(),
+    )
+    .unwrap();
+    let started = rtk_broker::launch(&config, false).await.unwrap();
+    assert_eq!(started.mode(), rtk_broker::ServingMode::Serving);
+    started.shutdown().await;
     holder.stop().await;
     s1.shutdown().await.unwrap();
     s2.shutdown().await.unwrap();

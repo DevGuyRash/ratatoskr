@@ -265,9 +265,12 @@ async fn launch_with(
         } else {
             claim(directory)?;
         }
+    }
+    // Claim and unlink are separate durable operations. A retry may already own the place.
+    if launched.mode() == ServingMode::Serving && launched.report.kt_complete {
         let pending = directory.join(crate::mirror::PENDING);
-        if launched.report.kt_complete && pending.try_exists().map_err(unusable)? {
-            std::fs::rename(pending, directory.join("partner-verified.rce")).map_err(unusable)?;
+        if pending.try_exists().map_err(unusable)? {
+            std::fs::remove_file(pending).map_err(unusable)?;
             rtk_crypto::private_fs::sync_directory(directory).map_err(unusable)?;
         }
     }
