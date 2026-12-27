@@ -2182,7 +2182,13 @@ async fn run_process_scenario(env: Env) {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-on_both! { standalone_gateway_with_handle => run_process_scenario; }
+async fn retirement_scenario(env: Env) {
+    Box::pin(gateway_use::retirement(env)).await;
+}
+on_both! {
+    standalone_gateway_with_handle => run_process_scenario;
+    refused_retirement_does_not_block_reception => retirement_scenario;
+}
 
 #[test]
 fn undeclared_binary_refuses_before_listening() {

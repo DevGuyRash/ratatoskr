@@ -580,3 +580,127 @@ pub fn check_files(scanner: &CanaryScanner, path: &std::path::Path) {
         }
     }
 }
+
+// Refuse the first retirement on every pass. All other calls reach the pinned custodian.
+struct Refusing {
+    client: custodian::remote::RemoteClient,
+    digest: [u8; 32],
+    attempts: Mutex<Vec<SecretHandleId>>,
+}
+impl rtk_sdk::secret_driver::Gate for Refusing {
+    async fn ask(
+        &self,
+        call: custodian::protocol::GateCall,
+    ) -> rtk_sdk::Result<custodian::protocol::GateAnswer> {
+        use custodian::protocol::{GateAnswer, GateCall};
+        if let GateCall::Retire { handle, .. } = &call {
+            let mut seen = self.attempts.lock().unwrap();
+            seen.push(*handle);
+            if seen.first() == Some(handle) {
+                return Ok(GateAnswer::Refused(rtk_types::Outcome::PolicyDenied));
+            }
+        }
+        Ok(self.client.call(call, Some(self.digest)).await.unwrap().0)
+    }
+}
+
+pub async fn retirement(mut env: super::Env) {
+    use super::group;
+    let group::Group {
+        broker,
+        pki,
+        member,
+        client,
+        space,
+    } = Box::pin(group::start(&mut env)).await;
+    let connection = group::broker_enrollment::connection(&env, &broker, &pki);
+    let sender = Box::pin(group::broker_enrollment::enroll(
+        &broker,
+        &pki,
+        &connection,
+        816,
+        rtk_types::KeyCustody::PrincipalHeld,
+    ))
+    .await;
+    let sending = Box::pin(group::enroll(
+        &env, &broker, &pki, &member, &client, space, &sender,
+    ))
+    .await;
+    group::allow_gifts(&member, &client, space, &sender).await;
+    let endpoint = &member.endpoint;
+    let (destination, network) = Destination::start(&pki).await;
+    let remote = Box::pin(Remote::start(&pki, endpoint, network)).await;
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(member.principal),
+            remote.entry.clone(),
+        )
+        .await;
+    let source = connection.kt_source(pki.clock.clone()).unwrap();
+    endpoint
+        .refresh_principal_kt(&source, member.principal)
+        .await
+        .unwrap();
+    let gate = Refusing {
+        client: remote.config.open().unwrap().0,
+        digest: remote.peer.statement().unwrap().statement.digest().unwrap(),
+        attempts: Mutex::default(),
+    };
+    let send = async |id| {
+        Box::pin(give(
+            &remote,
+            &destination,
+            &member,
+            (&sender, &sending),
+            space,
+            id,
+        ))
+        .await
+    };
+    let receive = async || {
+        client.refresh_authority().await.unwrap();
+        Box::pin(endpoint.receive_gateway_secrets(&gate, remote.peer.identity(), &source)).await
+    };
+    let first = send(31).await;
+    let second = send(32).await;
+    eventually(endpoint, || async {
+        receive().await.unwrap();
+        endpoint.gateway_secret(space, first).await.is_ok()
+            && endpoint.gateway_secret(space, second).await.is_ok()
+    })
+    .await;
+    for handle in [first, second] {
+        let gift = endpoint.gateway_secret(space, handle).await.unwrap().gift;
+        sending.revoke_secret(space, handle, None).await.unwrap();
+        eventually(endpoint, || async {
+            client.refresh_authority().await.unwrap();
+            matches!(
+                endpoint.secret_standing(gift).await.unwrap(),
+                rtk_sdk::SecretStanding::Ended(_)
+            )
+        })
+        .await;
+    }
+    let third = send(33).await;
+    eventually(endpoint, || async {
+        let _ = receive().await;
+        endpoint.gateway_secret(space, third).await.is_ok() && {
+            let seen = gate.attempts.lock().unwrap();
+            seen.contains(&first) && seen.contains(&second)
+        }
+    })
+    .await;
+    let refused = gate.attempts.lock().unwrap()[0];
+    gate.attempts.lock().unwrap().clear();
+    assert!(receive().await.is_err());
+    assert_eq!(*gate.attempts.lock().unwrap(), [refused]);
+    for handle in [first, second] {
+        assert!(endpoint.gateway_secret(space, handle).await.is_err());
+    }
+    sending.close().await;
+    client.close().await;
+    broker.stop().await;
+    remote.close().await;
+    destination.close().await;
+}

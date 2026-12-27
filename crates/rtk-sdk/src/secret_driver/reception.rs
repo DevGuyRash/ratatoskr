@@ -100,9 +100,15 @@ impl Endpoint {
         let active = self
             .run(|ctx| ctx.tx.scan::<SecretGift>(ACTIVE, &[]))
             .await?;
+        let mut refused = None;
         for (_, gift) in active {
             if matches!(self.secret_standing(gift).await?, SecretStanding::Ended(_)) {
-                retire(gate, gift).await?;
+                // Standing already blocks use. Keep this generation for another
+                // pass, and still hand unrelated retirements and gifts to custody.
+                if let Err(error) = retire(gate, gift).await {
+                    refused.get_or_insert(error);
+                    continue;
+                }
                 self.run_changed(move |ctx| {
                     if ctx.tx.get::<SecretGift>(ACTIVE, gift.handle.as_bytes())? == Some(gift) {
                         ctx.tx.delete(HELD, gift.handle.as_bytes())?;
@@ -123,7 +129,7 @@ impl Endpoint {
             }
             self.secret_handed_over(message).await?;
         }
-        Ok(())
+        refused.map_or(Ok(()), Err)
     }
 }
 
