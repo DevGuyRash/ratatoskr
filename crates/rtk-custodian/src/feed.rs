@@ -215,6 +215,17 @@ impl Custodian {
                     return Err(Outcome::NotAdmitted.into());
                 }
                 let signed: Signed<FeedSnapshot> = rtk_codec::from_slice(&bytes)?;
+                // A competing reader may have advanced the challenge before
+                // we read it above. As in the commit check below, refuse the
+                // old page as stale so the carrier can ask once more. Only
+                // the pinned sequencer can give that answer for this reader.
+                if signed.statement.nonce != query.nonce
+                    && signed.statement.device == query.device
+                    && signed.statement.spaces == query.spaces
+                {
+                    signed.verify(&key).map_err(|_| Outcome::SignatureInvalid)?;
+                    return Err(Outcome::PolicyInputStale.into());
+                }
                 let page = verified(&signed, &query, &key)?;
                 // This reader needs both heads over the entire requested
                 // prefix. The SDK can also ingest a single head separately.
