@@ -998,3 +998,28 @@ async fn registration_and_recovery_serialize_after_the_first_device_changed_keys
         changed.verifying_key()
     );
 }
+
+/// §4.6. Repeated replay preserves both choices. The ticket
+/// registered the original signer, even though the
+/// first device never sent a separate registration request.
+#[tokio::test]
+async fn the_first_journaled_code_does_not_supersede_a_private_one() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, registered) = Person::new(&mut f, &a, 2).await;
+    let code = RecoveryCode::generate(&mut f.rng);
+    let binding = first_binding(&person, &code, &f);
+    person.changes(
+        &f,
+        DeviceSetChange::RecoveryBound {
+            binding: binding.clone(),
+        },
+    );
+    for _ in 0..2 {
+        let record = person.read_by(&a).await.record;
+        assert_eq!(record.recovery_key, Some(registered.verifying_key()));
+        assert!(record.recovery_binding.is_none());
+        let history = a.device_history(person.principal).await.unwrap();
+        assert_eq!(history.journal_binding.as_ref(), Some(&binding));
+    }
+}
