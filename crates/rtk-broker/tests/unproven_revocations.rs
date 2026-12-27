@@ -1196,6 +1196,15 @@ async fn received(peer: &mut FakePeer, target: RevocationTarget, wait: Duration)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_revocation_reaches_an_idle_device_and_a_live_peer_at_another_node() {
+    local_revocation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_journaled_removal_outlasts_its_writer() {
+    local_revocation(true).await;
+}
+
+async fn local_revocation(stop: bool) {
     let Some(env) = Env::new(Backend::Postgres).await else {
         return;
     };
@@ -1226,7 +1235,47 @@ async fn a_local_revocation_reaches_an_idle_device_and_a_live_peer_at_another_no
         compromised_since: None,
         requested_at: now(),
     };
-    let (appended, apply) = journal.hold_after_append(Scope::Principal(local.principal));
+    let scope = Scope::Principal(local.principal);
+    let before = env.journal_head(Db::Authority, scope).await.position;
+    let (appended, apply) = journal.hold_after_append(scope);
+    if stop {
+        {
+            let call = client.call(&revoke);
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("answered before apply"),
+                () = reached(appended, "journaled") => {}
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(25), owner.stop())
+            .await
+            .expect("writer stopped");
+        assert_eq!(
+            env.journal_head(Db::Authority, scope).await.position,
+            before + 1
+        );
+        // One 10 s lease plus polling and scheduling margin. No retry, restart or new write.
+        let (told, ended) = tokio::join!(
+            async {
+                let mut peer = partner.replay_to(&second, &other, &[]).await;
+                received(&mut peer, target, Duration::from_secs(18)).await
+            },
+            idle.ended(Duration::from_secs(18))
+        );
+        assert!(
+            told,
+            "survivor did not tell the partner, session ended with {ended:?}"
+        );
+        assert_eq!(ended, Some(Some(rtk_types::Outcome::PolicyDenied)));
+        assert_eq!(
+            Client::establish(other.addr, &env.ca, &spare, Binding::Exporter)
+                .await
+                .err(),
+            Some(rtk_types::Outcome::PolicyDenied)
+        );
+        other.stop().await;
+        return;
+    }
     let (response, mut neighbor) = tokio::join!(client.call(&revoke), async {
         reached(appended, "the independent journal committed").await;
         let mut peer = partner.replay_to(&second, &other, &[]).await;
@@ -1400,4 +1449,29 @@ async fn the_byte_limit_includes_the_longer_count_at_128_entries() {
     }
     drop(fake);
     broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_sessions_share_one_applied_cursor() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let (owner, other, primary, _) = nodes(&env, &partner, &second).await;
+    let mut clients = Vec::new();
+    for _ in 0..64 {
+        let identity = env.org.identity();
+        clients.push(Client::connect(other.addr, &env.ca, &identity).await);
+    }
+    let before = primary.revocation_reads();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let after = primary.revocation_reads();
+    let queries = (after.0 - before.0, after.1 - before.1);
+    assert!(
+        matches!(queries, (1..=3, 0)),
+        "index and standing queries for 64 idle sessions: {queries:?}"
+    );
+    drop(clients);
+    other.stop().await;
+    owner.stop().await;
 }

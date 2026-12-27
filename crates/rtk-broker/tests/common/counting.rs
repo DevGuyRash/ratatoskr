@@ -66,6 +66,7 @@ pub struct Counting<S> {
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
+    index_reads: Arc<Mutex<usize>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
@@ -90,6 +91,7 @@ impl<S> Counting<S> {
             apply_calls: Arc::default(),
             scopes_before_failure: Arc::default(),
             unavailable: Arc::default(),
+            index_reads: Arc::default(),
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
             head_stall: Arc::default(),
@@ -107,6 +109,13 @@ impl<S> Counting<S> {
 
     pub fn refuse_standing(&self, scope: Scope) {
         *self.unavailable.lock().unwrap() = Some(scope);
+    }
+
+    pub fn revocation_reads(&self) -> (usize, usize) {
+        (
+            *self.index_reads.lock().unwrap(),
+            self.standing_reads.lock().unwrap().values().sum(),
+        )
     }
 
     pub fn standing_reads(&self, scope: Scope) -> usize {
@@ -570,6 +579,7 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         after: Option<u64>,
         limit: usize,
     ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        *self.index_reads.lock().unwrap() += 1;
         self.inner.revocations(after, limit).await
     }
     fn applied_head(
