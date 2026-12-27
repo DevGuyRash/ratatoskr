@@ -2584,7 +2584,7 @@ pub struct Departure {
     pub entry: RosterEntry,
     /// The position of the commit that removed it, the last item it may read.
     pub until: Seq,
-    /// Its unread stays before that, oldest first, at most [`MAX_UNREAD`]. The last may stand for
+    /// Its unread stays before that, oldest first, at most [`MAX_UNREAD`]. One may stand for
     /// several, each of which began with the commit that ended the one before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<Stay>,
@@ -2612,9 +2612,9 @@ impl Departure {
 
 /// How many unread stays before the latest a space remembers of one device. Each of them took a request
 /// of that device's own, and a device that is away makes none. So more take one that asks and never gets
-/// a Welcome. Further ones are kept as one with the last of these, as long as each began with the commit
-/// that ended the one before: whoever reads them tells them apart by those commits. A Welcome that comes
-/// late may begin any of them. One after a time in which the device was no member is left out.
+/// a Welcome. Then the latest two of which one began with the commit that ended the other are kept as
+/// one: whoever reads them tells them apart by that commit. A Welcome that comes late may begin any of
+/// them. One is left out only where the device was no member for a time between any two of them.
 const MAX_UNREAD: usize = 64;
 
 /// How many departures a roster names, latest first. The others stand in registers of their own.
@@ -2641,10 +2641,11 @@ impl Roster {
         let mut earlier: Vec<Stay> = before.iter().flat_map(Departure::stays).collect();
         earlier.retain(|stay| stay.until > read);
         if earlier.len() > MAX_UNREAD
-            && let [.., last, next] = earlier.as_mut_slice()
-            && last.until == next.joined_at
+            && let Some(at) = earlier
+                .windows(2)
+                .rposition(|two| two[0].until == two[1].joined_at)
         {
-            last.until = next.until;
+            earlier[at].until = earlier.remove(at + 1).until;
         }
         earlier.truncate(MAX_UNREAD);
         let left = Departure {
