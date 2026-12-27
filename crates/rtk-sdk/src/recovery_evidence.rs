@@ -304,6 +304,10 @@ impl Endpoint {
             // The broker's record of this device is older than its own state. Its human may have
             // taken that loss already.
             if decision == rtk_identity::SafeRejoinDecision::BrokerRegressed {
+                let prior = ctx.tx.any_with_prefix(CONFIRMED,&[])?;
+                let scoped = ctx.tx.exists(CONFIRMED,&ctx.inner.trust.broker.to_bytes())?;
+                let spaces = local.epochs.iter().map(|(space,_)| crate::space::load(ctx.tx,*space).map(|s| (s.policy.kind,s.cursor.0,s.chain_position))).collect::<Result<Vec<_>>>()?;
+                tracing::warn!(target:"rtk_service", prior, scoped, ?spaces, ?confirmed_before, local=local.generation, broker=value.generation, "startup comparison");
                 let of = crate::Regression {
                     space: None,
                     held: local.generation,
