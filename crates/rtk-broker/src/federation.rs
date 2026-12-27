@@ -3191,6 +3191,18 @@ where
                     return Ok(());
                 }
             }
+            Some(PeerMessage::MirrorStatus {
+                stored,
+                target,
+                problem,
+            }) => {
+                let directory = shared.mirror_directory.clone();
+                let now = shared.now();
+                let _ = tokio::task::spawn_blocking(move || {
+                    mirror::report(&directory, peer, stored, target, problem, now)
+                })
+                .await;
+            }
             Some(PeerMessage::JournalStored(digest)) => {
                 if waiting == Some(digest) {
                     waiting = None;
@@ -3220,15 +3232,10 @@ where
                         _ => mirror::Problem::Checkpoint,
                     };
                     tracing::warn!(?peer,%error,"mirror checkpoint unavailable");
-                    let _ = out
-                        .send(PeerMessage::MirrorStatus {
-                            stored: 0,
-                            target: 0,
-                            problem: Some(reason),
-                        })
-                        .await;
+                    let _ = out.send(replica.progress(Some(reason))).await;
                     continue;
                 }
+                let _ = out.send(replica.progress(None)).await;
                 if out.send(PeerMessage::JournalStored(digest)).await.is_err() {
                     return Ok(());
                 }
@@ -3282,7 +3289,13 @@ where
                 replica = state;
                 if let Err(error) = result {
                     tracing::warn!(?peer,%error,"mirror entry not retained; retrying");
+                    let _ = out
+                        .send(replica.progress(Some(mirror::Problem::Storage)))
+                        .await;
                     continue;
+                }
+                if replica.reporting() {
+                    let _ = out.send(replica.progress(None)).await;
                 }
                 request = None;
             }

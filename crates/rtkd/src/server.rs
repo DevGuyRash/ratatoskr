@@ -427,6 +427,13 @@ async fn check(dir: &Path) -> Result<()> {
         };
         println!("{mark} {}", finding.text);
     }
+    if let Ok(lines) = rtk_broker::BrokerConfig::load(&Layout::new(dir)?.broker_configuration())
+        .and_then(|config| rtk_broker::mirror::progress(&config))
+    {
+        for line in lines {
+            println!("{line}");
+        }
+    }
     println!("\nNothing was changed.");
     if findings
         .iter()

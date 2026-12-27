@@ -178,7 +178,7 @@ fn walk(
 ) -> BrokerResult<[u64; 2]> {
     use rtk_env::Clock;
     let file = path(&state.join("peer-heads"), BrokerId::from_key(key));
-    let heads = read_heads(&file)?;
+    let heads = read_heads(&file.with_extension("complete"))?;
     heads.check_extension(None, rtk_env::SystemClock.now())?;
     visit(&encode(&heads)?)?;
     let reader = Reader::open(&file)?;
@@ -208,7 +208,52 @@ pub enum Problem {
     Limit,
 }
 
+/// Last partner report. The peer can misreport progress, so recovery separately
+/// verifies the entire copy against independently retained positions.
+pub fn progress(config: &crate::BrokerConfig) -> BrokerResult<Vec<String>> {
+    let mut lines = Vec::new();
+    for peer in config.federation.iter().flat_map(|f| &f.peers) {
+        let id = BrokerId::from_key(&crate::launch::peer_key(&peer.key)?);
+        let file = path(&config.state.dir.join("peer-heads"), id).with_extension("progress");
+        let state = std::fs::read_to_string(file).unwrap_or_else(|_| "no report yet".into());
+        lines.push(format!(
+            "Journal mirror {} (last report): {state}",
+            peer.name
+        ));
+    }
+    Ok(lines)
+}
+
+pub(crate) fn report(
+    directory: &Path,
+    peer: BrokerId,
+    stored: u64,
+    target: u64,
+    problem: Option<Problem>,
+    now: Timestamp,
+) -> BrokerResult<()> {
+    let state = match problem {
+        Some(Problem::Checkpoint) => "stopped, incompatible checkpoint",
+        Some(Problem::Storage) => "stopped, storage or quota",
+        Some(Problem::MissingEntry) => "waiting for an entry",
+        Some(Problem::Limit) => "stopped, size limit",
+        None if stored == target => "caught up",
+        None => "catching up",
+    };
+    crate::witnessing::persist(
+        &path(directory, peer).with_extension("progress"),
+        format!(
+            "{stored}/{target} entries, {state}, Unix time {}",
+            now.as_millis() / 1000
+        )
+        .as_bytes(),
+    )
+}
+
 pub(crate) struct Replica {
+    digest: [u8; 32],
+    stored: u64,
+    target: u64,
     file: PathBuf,
     key: VerifyingKey,
     // Each scope occurs once per kind in a verified checkpoint.
@@ -217,6 +262,9 @@ pub(crate) struct Replica {
 impl Replica {
     pub(crate) fn new(directory: &Path, key: VerifyingKey) -> Self {
         Self {
+            digest: [0; 32],
+            stored: 0,
+            target: 0,
             file: path(directory, BrokerId::from_key(&key)),
             key,
             pending: VecDeque::new(),
@@ -282,6 +330,7 @@ impl Replica {
         }
         let db = database(&self.file)?;
         let mut pending = VecDeque::new();
+        let (mut stored, mut target) = (0u64, 0u64);
         for (kind, end) in streams(heads) {
             let stream = encode(&(kind, end.scope))?;
             let last: Option<Vec<u8>> = db
@@ -306,6 +355,8 @@ impl Replica {
             } else {
                 JournalHead::genesis(end.scope)
             };
+            stored = stored.checked_add(before.position).ok_or_else(invalid)?;
+            target = target.checked_add(end.position).ok_or_else(invalid)?;
             if before.position < end.position {
                 pending.push_back((kind, before, end));
             } else if before.hash != end.hash {
@@ -313,7 +364,30 @@ impl Replica {
             }
         }
         self.pending = pending;
+        self.stored = stored;
+        self.target = target;
+        self.digest = rtk_crypto::sha256(&encode(heads)?);
+        self.complete()
+    }
+    fn complete(&self) -> BrokerResult<()> {
+        if self.pending.is_empty() {
+            let bytes = std::fs::read(&self.file).map_err(|_| invalid())?;
+            if rtk_crypto::sha256(&bytes) != self.digest {
+                return Err(invalid());
+            }
+            crate::witnessing::persist(&self.file.with_extension("complete"), &bytes)?;
+        }
         Ok(())
+    }
+    pub(crate) fn progress(&self, problem: Option<Problem>) -> crate::federation::PeerMessage {
+        crate::federation::PeerMessage::MirrorStatus {
+            stored: self.stored,
+            target: self.target,
+            problem,
+        }
+    }
+    pub(crate) fn reporting(&self) -> bool {
+        self.pending.is_empty() || self.stored.is_multiple_of(128)
     }
     pub(crate) fn want(&self) -> Option<(bool, JournalHead)> {
         self.pending.front().map(|(kind, head, _)| (*kind, *head))
@@ -338,11 +412,12 @@ impl Replica {
                 return Err(invalid());
             }
         }
+        self.stored += 1;
         self.pending.pop_front();
         if next.position < end.position {
             self.pending.push_back((kind, next, end));
         }
-        Ok(())
+        self.complete()
     }
 }
 
@@ -404,7 +479,7 @@ impl Reader {
     }
 }
 pub(crate) fn reader(file: &Path) -> BrokerResult<(WitnessedHeads, Reader)> {
-    let heads = read_heads(file)?;
+    let heads = read_heads(&file.with_extension("complete"))?;
     Ok((heads, Reader::open(file)?))
 }
 
