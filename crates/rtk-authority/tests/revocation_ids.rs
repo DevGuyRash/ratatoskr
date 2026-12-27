@@ -132,16 +132,15 @@ async fn collision<P: JournalApplier, J: JournalStore>(
             &key,
         )
         .unwrap();
-        certificates.push(next);
         for certificate in certificates.iter().take(4) {
             a.publish_custodian(certificate.clone()).await.unwrap();
         }
+        // Force the first flood write to finish before the veto can revoke the device.
+        let error = a.publish_custodian(next.clone()).await.unwrap_err();
+        assert_eq!(error.outcome(), Outcome::Overloaded);
         let flood = || async {
             for _ in 0..20 {
-                let error = a
-                    .publish_custodian(certificates[4].clone())
-                    .await
-                    .unwrap_err();
+                let error = a.publish_custodian(next.clone()).await.unwrap_err();
                 assert!(matches!(
                     error.outcome(),
                     Outcome::Overloaded | Outcome::NotAdmitted
