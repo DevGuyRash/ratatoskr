@@ -970,17 +970,9 @@ async fn narrow_manifest(
     let principal = endpoint.principal();
     let current = endpoint
         .endpoint()
-        .consent_manifest(principal)
+        .consent_for_narrowing()
         .await
-        .map_err(domain)?
-        .map(|signed| signed.statement)
-        .unwrap_or(rtk_proto::ConsentManifest {
-            principal,
-            version: 0,
-            base_version: None,
-            rules: Vec::new(),
-            issued_at: endpoint.endpoint().now(),
-        });
+        .map_err(domain)?;
     if current.version != input.base_version {
         return Err(Error::refused(
             Outcome::PolicyInputStale,

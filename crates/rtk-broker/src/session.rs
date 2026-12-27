@@ -3319,6 +3319,10 @@ where
             let selected = rtk_types::capabilities::lookup(&cap)
                 .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
                 || session.selection.contains(&frame.cap);
+            // A client no longer offers a withdrawn level. The authenticated
+            // owner can still ask to end serving, including after reconnect.
+            #[cfg(feature = "gateway-links")]
+            let selected = selected || rtk_links::endpoint::ends_serving(&cap, &op);
             let service = router.route(&frame.cap, &op);
             match service {
                 Some(service) if selected => {
@@ -3409,6 +3413,12 @@ where
             }
             let status = crate::member_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
+        }
+        wire::ops::OWN_PINGS => {
+            let input: wire::OwnPings = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            let result = crate::ping_hook::own_pings(shared, &caller, input.space).await?;
+            Ok(vec![Frame::wrap(0, &result)?])
         }
         wire::ops::PING_HOOK => {
             let input: wire::PingHook = frame.open()?;
@@ -4436,6 +4446,7 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             frame.open::<wire::ApprovalConsumptionQuery>().ok()?.space
         }
         (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => frame.open::<wire::MemberHook>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::OWN_PINGS) => frame.open::<wire::OwnPings>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::PING_HOOK) => frame.open::<wire::PingHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => frame.open::<wire::IngestHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::WEBHOOK_GET) => frame.open::<wire::WebhookGet>().ok()?.space,

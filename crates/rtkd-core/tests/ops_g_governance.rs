@@ -2547,6 +2547,54 @@ async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
         refused,
     );
     assert_eq!(f.members[0].endpoint().spaces().await.unwrap(), before);
+    let inbox = InboxRequest {
+        page: page(f.space),
+        wait: DurationMs::ZERO,
+        mentioned: false,
+        replied_to: false,
+    };
+    api::completed(a.call::<ops::Inbox>(&inbox).await);
+    let id = "cli.json.inbox".parse().unwrap();
+    api::completed(
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &id))
+            .await,
+    );
+    reported(
+        a.call::<ops::Inbox>(&inbox).await,
+        Outcome::CapabilityWithdrawn { id: id.clone() },
+    );
+    until(async || {
+        matches!(b.call::<ops::Inbox>(&inbox).await.reply, Reply::Reported {
+            outcome: Outcome::CapabilityWithdrawn { id: ref refused }, ..
+        } if refused == &id)
+    })
+    .await;
+    // Local SDK inbox processing remains available without the JSON representation.
+    f.members[0].endpoint().inbox().await.unwrap();
+    let consent = "consent.manifest".parse().unwrap();
+    api::completed(
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &consent))
+            .await,
+    );
+    let narrow = |base_version, action| ConsentNarrowRequest {
+        base_version,
+        changes: vec![ConsentNarrowChange::AddDeny {
+            subject: rtk_proto::ConsentSubject::Anyone,
+            action,
+            scope: rtk_proto::ConsentScope::Space(f.space),
+            bridge: None,
+        }],
+    };
+    reported(
+        a.call::<ops::ConsentNarrow>(&narrow(1, rtk_proto::ConsentAction::Mention))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::ConsentWithdraw>(&narrow(2, rtk_proto::ConsentAction::Wake))
+            .await,
+        Outcome::DurablyQueued,
+    );
     a.close().await;
     b.close().await;
     f.close().await;

@@ -363,7 +363,7 @@ pub(super) async fn dispatch(
             if let Some(answer) = super::reports::before_burn(
                 operation,
                 &endpoint,
-                input.message,
+                &[input.message],
                 input.preserve_for_report,
             )
             .await?
@@ -423,22 +423,16 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::Ack, Request::Ack(input)) => {
-            let trace = endpoint
+            let burns = endpoint
                 .endpoint()
-                .message_trace(input.message)
+                .acknowledgment_burns(input.message)
                 .await
                 .map_err(domain)?;
             if !input.acted_upon
-                && (trace.burn.is_per_principal()
-                    || trace
-                        .burn
-                        .triggers
-                        .triggers()
-                        .contains(&rtk_types::BurnTrigger::AfterAck))
                 && let Some(answer) = super::reports::before_burn(
                     operation,
                     &endpoint,
-                    input.message,
+                    &burns,
                     input.preserve_for_report,
                 )
                 .await?
@@ -611,7 +605,7 @@ pub(super) async fn dispatch(
             if let Some(answer) = super::reports::before_burn(
                 operation,
                 &endpoint,
-                input.message,
+                &[input.message],
                 input.preserve_for_report,
             )
             .await?
@@ -1119,6 +1113,12 @@ async fn inbox_page(
     endpoint: &EndpointRuntime,
     input: &rtk_api::dto::InboxRequest,
 ) -> Result<rtk_api::dto::InboxPage> {
+    // Recheck on each long-poll pass and watch page.
+    endpoint
+        .endpoint()
+        .require_mechanism("cli.json.inbox")
+        .await
+        .map_err(domain)?;
     let offset = super::thread::offset(&input.page)?;
     let entries = endpoint.endpoint().inbox().await.map_err(domain)?;
     let mut messages = Vec::new();

@@ -437,6 +437,34 @@ async fn the_author_holds_the_replied_to_flag_until_its_message_burns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_reply_announces_itself_without_marking_a_burned_original() {
+    let t = Team::new(Arc::new(SystemClock), 445).await;
+    let original = t.alice_sends(text(t.space, t.thread, "ship it?")).await;
+    let alice = &t.alice.endpoint;
+    alice.burn_local(original).await.unwrap();
+
+    let id = t
+        .bob
+        .endpoint
+        .reply(original, t.thread, "shipped".into(), None)
+        .await
+        .unwrap();
+    let reply = t.delivered(&t.bob, &t.b, id, &t.alice).await;
+    assert!(alice.inbox_entry(reply).await.unwrap().unwrap().replied_to);
+    assert_eq!(
+        alice.dispatch(reply).await.unwrap().reply,
+        Some(rtk_sdk::ReplyState::TargetBurned)
+    );
+    assert!(!alice.replied_to(original).await.unwrap());
+    // Erasure also accounts for the separate answered marker.
+    eventually(alice, || async {
+        alice.erasure(original).await.unwrap() == rtk_sdk::Erasure::Erased
+    })
+    .await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_once_message_held_by_two_devices_of_a_principal_fails_closed() {
     let pki = Pki::new(Arc::new(SystemClock));
     let broker = pki.sqlite_broker();
@@ -656,5 +684,67 @@ async fn repeated_and_over_budget_replies_stay_visible_without_another_badge() {
     answer.reply_to = Some(original);
     t.bob_sends(answer).await;
     assert!(t.alice.endpoint.replied_to(original).await.unwrap());
+    t.close().await;
+}
+
+/// PRD §23.4: withdrawing the consent mechanism takes away what consent permits. It must not
+/// refuse the message itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_still_arrives_after_consent_manifests_are_withdrawn() {
+    let t = Team::new(Arc::new(SystemClock), 491).await;
+    let original = t.bob_sends(text(t.space, t.thread, "question")).await;
+    let withdrawal = rtk_policy::CapabilityWithdrawal {
+        capability: "consent.manifest".parse().unwrap(),
+        withdrawn_at: t.pki.now(),
+        reason: "retired locally".into(),
+    };
+    t.bob
+        .endpoint
+        .withdraw_capability(rtk_proto::Signed::sign(withdrawal, &t.pki.release).unwrap())
+        .await
+        .unwrap();
+    let id = t
+        .alice
+        .endpoint
+        .reply(original, t.thread, "answer".into(), None)
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let reply = t.alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.inbox_entry(reply).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        !t.bob
+            .endpoint
+            .inbox_entry(reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .replied_to
+    );
+    assert!(!t.bob.endpoint.replied_to(original).await.unwrap());
+    let (id, _) = t
+        .alice
+        .endpoint
+        .send_mentions(
+            t.space,
+            t.thread,
+            "hey bob".into(),
+            vec![(t.bob.principal, 4, 7)],
+        )
+        .await
+        .unwrap();
+    let mention = t.delivered(&t.alice, &t.a, id, &t.bob).await;
+    assert!(
+        !t.bob
+            .endpoint
+            .inbox_entry(mention)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
     t.close().await;
 }

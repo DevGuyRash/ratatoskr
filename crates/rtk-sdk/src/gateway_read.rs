@@ -78,6 +78,7 @@ impl DelegatedEndpoint {
         }
         self.endpoint
             .run(move |ctx| {
+                crate::withdrawal::require_named(ctx.tx, "reach.r1")?;
                 for thread in &threads {
                     crate::delegate::require(
                         ctx,
@@ -115,6 +116,7 @@ impl DelegatedEndpoint {
     ) -> Result<PreparedGatewayRead> {
         self.endpoint
             .run_changed(move |ctx| {
+                crate::withdrawal::require_named(ctx.tx, "reach.r1")?;
                 recipients.validate()?;
                 let body =
                     match content(ctx, message, &recipients.gateway, crate::delegate::require)? {
@@ -214,6 +216,7 @@ impl crate::Endpoint {
         declaration: Declaration,
     ) -> Result<rtk_links::machine::ActionFacts> {
         self.run(move |ctx| {
+            crate::links::require_level(ctx.tx, rtk_types::LinkLevel::L3)?;
             crate::facts::require_fresh_in(ctx, declaration.space)?;
             let marks = crate::facts::marks_in(ctx, declaration.space)?;
             let active = crate::receive::verdict(crate::facts::device_key(
@@ -249,6 +252,7 @@ impl crate::Endpoint {
         self.run_changed(move |ctx| {
             recipients.validate()?;
             let principal = ctx.principal()?;
+            crate::links::require_level(ctx.tx, rtk_types::LinkLevel::L3)?;
             crate::facts::require_fresh_in(ctx, declaration.space)?;
             let marks = crate::facts::marks_in(ctx, declaration.space)?;
             if declaration

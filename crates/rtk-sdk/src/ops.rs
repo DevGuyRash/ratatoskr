@@ -1020,7 +1020,7 @@ pub(crate) fn apply_sequenced(
                     // supplies a deadline, even if this replacement itself burns first.
                     match trigger {
                         BurnTrigger::AfterAck => ctx.tx.put(
-                            "register-replaced",
+                            crate::acknowledgment::REPLACED,
                             &seq_key(record.space, message.seq),
                             &seq,
                         )?,

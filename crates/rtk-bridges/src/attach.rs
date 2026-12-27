@@ -179,6 +179,25 @@ impl RegistrationJournal for BridgeJournal<'_> {
     }
 }
 
+/// The same checks govern planning, attaching and each outgoing attempt.
+pub(crate) async fn require_mode(endpoint: &rtk_sdk::Endpoint, mode: BridgeMode) -> Result<()> {
+    endpoint
+        .require_mechanism("consent.manifest")
+        .await
+        .map_err(mapped)?;
+    endpoint
+        .require_mechanism("consent.bridge-opt-in")
+        .await
+        .map_err(mapped)?;
+    if mode == BridgeMode::RelaySealed {
+        endpoint
+            .require_mechanism("bridge.email.relay-sealed.hp")
+            .await
+            .map_err(mapped)?;
+    }
+    Ok(())
+}
+
 /// The guards of an attachment, decided now from the endpoint's own facts, so a stale answer
 /// from an earlier call cannot attach (PRD §5.1: stale authority may not attach a bridge).
 async fn guards(
@@ -186,6 +205,7 @@ async fn guards(
     plan: &AttachPlan,
     #[cfg_attr(not(feature = "openpgp"), allow(unused_variables))] kt: Option<&rtk_sdk::KtSource>,
 ) -> Result<(Config, RegistrationChecks)> {
+    require_mode(endpoint, plan.mode).await?;
     // The stance is the platform's declared E3 class, not a choice (PRD §17.6).
     if plan.stance != plan.platform.outbound_kind().default_stance() {
         return Err(Outcome::PolicyDenied.into());

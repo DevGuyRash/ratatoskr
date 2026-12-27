@@ -41,6 +41,7 @@ impl Endpoint {
         mut input: rtk_policy::LinkRequest,
     ) -> Result<rtk_policy::LinkRequest> {
         self.inspect(move |ctx| {
+            crate::links::require_level(ctx.tx, input.level)?;
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());

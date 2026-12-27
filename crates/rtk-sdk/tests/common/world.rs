@@ -99,6 +99,16 @@ pub async fn start<P: PrimaryStore + JournalApplier + Clone + 'static>(
     ca: &TestCa,
     clock: Arc<dyn rtk_env::Clock>,
 ) -> rtk_broker::Broker<P, SqliteJournalStore> {
+    builder(pki, dir, primary, ca, clock).start().await.unwrap()
+}
+
+pub fn builder<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    pki: &crate::common::Pki,
+    dir: &tempfile::TempDir,
+    primary: P,
+    ca: &TestCa,
+    clock: Arc<dyn rtk_env::Clock>,
+) -> BrokerBuilder<P, SqliteJournalStore> {
     let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
     let leases = Leases::single(keys.broker_id());
     BrokerBuilder::new(
@@ -142,9 +152,6 @@ pub async fn start<P: PrimaryStore + JournalApplier + Clone + 'static>(
         generation: 0,
         signers: None,
     }])
-    .start()
-    .await
-    .unwrap()
 }
 
 pub async fn with_primary<P: PrimaryStore + JournalApplier + Clone + 'static>(
@@ -156,6 +163,17 @@ pub async fn with_primary<P: PrimaryStore + JournalApplier + Clone + 'static>(
 ) -> World<P> {
     let ca = TestCa::new();
     let broker = start(&pki, &dir, primary.clone(), &ca, clock).await;
+    attach(pki, alice, dir, primary, ca, broker).await
+}
+
+pub async fn attach<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    pki: crate::common::Pki,
+    alice: Member,
+    dir: tempfile::TempDir,
+    primary: P,
+    ca: TestCa,
+    broker: rtk_broker::Broker<P, SqliteJournalStore>,
+) -> World<P> {
     let identity = alice.endpoint.identity().await.unwrap();
     broker
         .kt_append(

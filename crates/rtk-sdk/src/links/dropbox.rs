@@ -1011,6 +1011,7 @@ impl Endpoint {
                     .tx
                     .get(DESCRIPTOR, link.as_bytes())?
                     .ok_or(Outcome::PolicyInputStale)?;
+                super::require_level(ctx.tx, info.level)?;
                 let secret = info.receiver.secret;
                 let deposit = Deposit {
                     link,

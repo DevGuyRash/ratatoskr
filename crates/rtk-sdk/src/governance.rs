@@ -603,6 +603,12 @@ impl Endpoint {
         .await
     }
 
+    /// Local starting point for a restriction, even when signing a public
+    /// consent artifact is disabled (§12.9, §23.4).
+    pub async fn consent_for_narrowing(&self) -> Result<ConsentManifest> {
+        self.run(|ctx| in_force(ctx)).await
+    }
+
     /// Replace this endpoint's consent manifest with a device-authorized monotone narrowing.
     pub async fn narrow_consent(&self, manifest: ConsentManifest) -> Result<()> {
         self.run_changed(move |ctx| {

@@ -10163,7 +10163,7 @@
               "$ref": "#/$defs/MessageRef"
             },
             "preserve_for_report": {
-              "description": "Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).",
+              "description": "Keep a moderator-only copy of each reportable message this acknowledgment may burn, including the displaced register value (§9.4).",
               "type": [
                 "boolean",
                 "null"
@@ -10209,7 +10209,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.ack/4:request",
+      "$id": "urn:ratatoskr:cli.json.ack/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Record an explicit member acknowledgment, or the claim that the member acted.",
@@ -10223,7 +10223,7 @@
           "$ref": "#/$defs/MessageRef"
         },
         "preserve_for_report": {
-          "description": "Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).",
+          "description": "Keep a moderator-only copy of each reportable message this acknowledgment may burn, including the displaced register value (§9.4).",
           "type": [
             "boolean",
             "null"

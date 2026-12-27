@@ -759,6 +759,32 @@ async fn a_wake_that_joined_a_refused_message_is_due() {
     t.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_join_cannot_start_a_wake_after_withdrawal() {
+    let t = Pair::new(9194).await;
+    let bob = &t.bob.endpoint;
+    let first = t.wakes("first").await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
+    t.broker.join_wakes(1);
+    let along = t.wakes("joined").await;
+    bob.withdraw_capability(
+        Signed::sign(
+            rtk_policy::CapabilityWithdrawal {
+                capability: "wake.join".parse().unwrap(),
+                withdrawn_at: t.pki.now(),
+                reason: "stop joining".into(),
+            },
+            &t.pki.release,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(bob.take_wakes(16).await.unwrap().is_empty());
+    assert!(bob.inbox_entry(along).await.unwrap().is_some());
+    t.close().await;
+}
+
 /// Even at the same instant a refusal is not a join (§11.2, §11.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_wake_joins_none() {
