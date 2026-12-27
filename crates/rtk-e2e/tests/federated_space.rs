@@ -239,19 +239,21 @@ async fn seated(world: &World) -> (Seat, Seat) {
     seated_with(world, alice).await
 }
 
-async fn seated_with(world: &World, alice: sdk::Member) -> (Seat, Seat) {
-    // His device reads the heads of the log from his broker, which has a log of its own.
-    let kind = rtk_proto::PrincipalKind::Human;
-    let feeds = world.b_pki.feeds_without_kt(1);
-    let bob = sdk::Member::enroll_with_feeds(&world.b_pki, 9102, kind, feeds).await;
-    let identity = bob.endpoint.identity().await.unwrap();
-    world
-        .bobs()
+/// A self-signed first device must be listed at its own broker before login.
+async fn listed_member(
+    pki: &sdk::Pki,
+    broker: &common::TestBroker,
+    seed: u64,
+    kind: rtk_proto::PrincipalKind,
+) -> sdk::Member {
+    let member = sdk::Member::enroll_with_feeds(pki, seed, kind, pki.feeds_without_kt(1)).await;
+    let identity = member.endpoint.identity().await.unwrap();
+    broker
         .running
         .kt_append(
-            rtk_kt::LookupIdentifier::Principal(bob.principal),
+            rtk_kt::LookupIdentifier::Principal(member.principal),
             rtk_kt::KtEntry {
-                principal: bob.principal,
+                principal: member.principal,
                 devices: vec![identity.certificate.statement.clone()],
                 custodian_keys: vec![],
                 credentials: vec![identity.credential.statement.clone()],
@@ -260,6 +262,17 @@ async fn seated_with(world: &World, alice: sdk::Member) -> (Seat, Seat) {
             },
         )
         .await;
+    member
+}
+
+async fn seated_with(world: &World, alice: sdk::Member) -> (Seat, Seat) {
+    let bob = listed_member(
+        &world.b_pki,
+        world.bobs(),
+        9102,
+        rtk_proto::PrincipalKind::Human,
+    )
+    .await;
     let alice_client = client(&world.env, &world.a_pki, &alice, world.alices().addr);
     let bob_client = client(&world.env, &world.b_pki, &bob, world.bobs().addr);
     alice_client.connected(sdk::WAIT).await.unwrap();
@@ -463,8 +476,15 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
 async fn host_independent_admission_needs_the_sequencers_statement() {
     let world = World::peered().await;
     // Organization-managed enrollment itself opens the fraudulent-device path.
-    let creator = sdk::Member::enroll(&world.a_pki, 9101, rtk_proto::PrincipalKind::Agent).await;
+    let creator = listed_member(
+        &world.a_pki,
+        world.alices(),
+        9101,
+        rtk_proto::PrincipalKind::Agent,
+    )
+    .await;
     let seats = seated_with(&world, creator).await;
+    seats.0.client.refresh_authority().await.unwrap();
     let (alice, bob, space) = together_with(&world, false, seats).await;
     let endpoint = &bob.member.endpoint;
     let home = rtk_kt::sign_operator_statement(operator(), &world.b_pki.broker).unwrap();
