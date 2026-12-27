@@ -671,7 +671,10 @@ async fn ask_and_follow_a_held_request_through_the_cli() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data() {
     use rtk_api::dto::{RegisterInput, StateReadRequest, StateWriteRequest, ValueView};
-    use rtk_harness::{secrets::Canary, trace::check_runtime_trace};
+    use rtk_harness::{
+        secrets::Canary,
+        trace::{RuntimeInput, check_runtime_trace},
+    };
     let mut daemon = support::Daemon::start_traced().await;
     let space = daemon.up().await.solo.space;
     let name = "sealed register identifier";
@@ -718,7 +721,7 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
     // The broker's first run only publishes the endpoint's identity; the second one serves. The
     // space's first commit has place 1, and every place after it up to the write's was decided.
     let places = usize::try_from(result.seq.0).unwrap() - 1;
-    for (path, machine, least) in [
+    for (path, machine, count) in [
         ("endpoint-decisions.jsonl", "runtime.register", reads),
         (
             "broker/broker-decisions.1.jsonl",
@@ -738,13 +741,35 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
             .into_iter()
             .filter(|r| r.machine == machine)
             .collect();
-        assert!(
-            observed.len() >= least,
-            "{path}: {} of {least} {machine}",
-            observed.len()
-        );
-        let expected = vec![machine; observed.len()];
+        let expected = vec![machine; count];
         check_runtime_trace(&observed, &expected).unwrap();
+        // Replaying two copies of one decision cannot account for a missing place.
+        for (index, record) in observed.iter().enumerate() {
+            match rtk_codec::from_slice::<RuntimeInput>(&record.input).unwrap() {
+                RuntimeInput::Sequence {
+                    space: sequenced,
+                    next,
+                    ..
+                } => {
+                    assert_eq!(sequenced, space);
+                    assert_eq!(next.0, u64::try_from(index).unwrap() + 2);
+                }
+                RuntimeInput::Register(writes) if index + 1 == reads => {
+                    assert_eq!(writes, [(result.seq, false)]);
+                }
+                RuntimeInput::Register(writes) => assert!(writes.is_empty()),
+                _ => panic!("unexpected {machine} input"),
+            }
+        }
+        observed.push(observed.last().unwrap().clone());
+        assert!(matches!(
+            check_runtime_trace(&observed, &expected),
+            Err(rtk_harness::Error::Trace {
+                kind: rtk_harness::TraceFailure::Machine,
+                ..
+            })
+        ));
+        observed.pop();
         observed.last_mut().unwrap().decision.clear();
         assert!(matches!(
             check_runtime_trace(&observed, &expected),
