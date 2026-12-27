@@ -485,7 +485,8 @@ impl PendingCommit {
             write.expected = Some(head);
             custodian
                 .vote(request, &mut self.prepared.verifier, write)
-                .await?
+                .await
+                .map_err(|e| Error::unknown(e.reason))?
         } else {
             custodian
                 .authorize_v(
@@ -497,17 +498,26 @@ impl PendingCommit {
                 )
                 .await?
         };
-        rtk_env::failpoint!("custodian.commit.after_v_authorization")?;
-        self.prepared.anchor.commit(
-            self.presented,
-            self.digest,
-            &mut self.prepared.verifier,
-            &authorization,
-            Some(&proof),
-        )?;
-        self.prepared.write.head.anchored = self.prepared.anchor.head().clone();
-        self.prepared.write.verifier = rtk_codec::to_vec(&self.prepared.verifier)?;
-        Ok(self.prepared)
+        let finish = || -> Result<Prepared> {
+            rtk_env::failpoint!("custodian.commit.after_v_authorization")?;
+            self.prepared.anchor.commit(
+                self.presented,
+                self.digest,
+                &mut self.prepared.verifier,
+                &authorization,
+                Some(&proof),
+            )?;
+            self.prepared.write.head.anchored = self.prepared.anchor.head().clone();
+            self.prepared.write.verifier = rtk_codec::to_vec(&self.prepared.verifier)?;
+            Ok(self.prepared)
+        };
+        finish().map_err(|e| {
+            if custodian.installed() {
+                Error::unknown(e.reason)
+            } else {
+                e
+            }
+        })
     }
 }
 
@@ -1047,7 +1057,12 @@ impl Durable {
         } = prepared;
         let certificate = write.head.certificate.clone();
         let step = write.head.step.clone();
+        let reserved = write.expected.as_ref().is_some_and(|h| h.pending.is_some());
         if let Err(e) = store.commit(write).await {
+            if reserved {
+                self.uncertain = true;
+                return Err(Error::unknown(e.reason));
+            }
             // Never serve a possibly stale view if a lost COMMIT reply
             // could not be resolved under the head lock. The next call rechecks.
             if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) {

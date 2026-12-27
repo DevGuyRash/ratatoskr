@@ -5303,6 +5303,15 @@ mod scram_parser {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_use() {
+    verifier_outage(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installed_verifier_recovers_the_exact_internal_call_once() {
+    verifier_outage(true).await;
+}
+
+async fn verifier_outage(installed: bool) {
     use rtk_custodian::verifier::{
         AuthorizeRequest, AuthorizeVote, VerifierConfig, VerifierEndpoint,
     };
@@ -5324,14 +5333,24 @@ async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_us
             if offline.load(Ordering::SeqCst) {
                 return Reply::Json(503, json!({}));
             }
-            let request: Signed<AuthorizeRequest> = rtk_codec::from_slice(&seen.body).unwrap();
+            let request: Signed<AuthorizeRequest> = if installed {
+                rtk_codec::from_slice::<rtk_custodian::verifier::OnlineRequest>(&seen.body)
+                    .unwrap()
+                    .request
+            } else {
+                rtk_codec::from_slice(&seen.body).unwrap()
+            };
             let request = request
                 .verify(&device.lock().unwrap().unwrap())
                 .unwrap()
                 .clone();
             let vote = Signed::sign(
                 AuthorizeVote {
-                    verifier: principal(7),
+                    verifier: if installed {
+                        rtk_custodian::verifier::principal(&verifier_public)
+                    } else {
+                        principal(7)
+                    },
                     request,
                 },
                 &verifier,
@@ -5352,7 +5371,21 @@ async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_us
         let mut config = env.config();
         let net = network(&ca, &[&fake.origin], env.clock.clone());
         let tls = rtk_net::tls::ClientTls::new(net.roots, None, None, net.clock).unwrap();
-        config.verifier = Some(
+        config.verifier = Some(if installed {
+            let origin = fake.origin.replace("localhost", "127.0.0.1");
+            rtk_custodian::verifier::Installation {
+                generation: 0,
+                configuration: [0; 32],
+                threshold: 1,
+                keys: vec![verifier_public],
+                urls: vec![format!("{origin}/authorize")],
+                ca: vec![ca.cert_der().as_ref().to_vec()],
+                internal: vec![(origin, vec![std::net::Ipv4Addr::LOCALHOST.into()])],
+                manifest: vec![],
+            }
+            .client(env.compute.clone(), env.clock.clone())
+            .unwrap()
+        } else {
             VerifierConfig::new(
                 set.clone(),
                 vec![VerifierEndpoint {
@@ -5364,8 +5397,8 @@ async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_us
                 }],
                 env.compute.clone(),
             )
-            .unwrap(),
-        );
+            .unwrap()
+        });
         config.reviewed_adapters.insert(reviewed("jwt"));
         config
     };
@@ -5407,24 +5440,58 @@ async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_us
     );
     let before = c.explain(p.handle).await.unwrap().handle.budget_remaining();
     offline.store(true, Ordering::SeqCst);
-    let answer = c
-        .use_secret(cell.call(
-            &creator,
-            &p,
-            &clause.name,
-            &params(&[
-                ("iss", text("issuer")),
-                ("aud", text("service")),
-                ("kid", text("key1")),
-                ("sub", text("worker")),
-                ("scope", text("read")),
-                ("lifetime_s", Parameter::Integer(60)),
-            ]),
-            UseEffect::Internal,
-            None,
-            env.now(),
-        ))
-        .await;
+    let call = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &params(&[
+            ("iss", text("issuer")),
+            ("aud", text("service")),
+            ("kid", text("key1")),
+            ("sub", text("worker")),
+            ("scope", text("read")),
+            ("lifetime_s", Parameter::Integer(60)),
+        ]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    let answer = c.use_secret(call.clone()).await;
+    if installed {
+        assert!(matches!(refusal(&answer), Outcome::OutcomeUnknown { .. }));
+        assert!(matches!(
+            refusal(&c.use_secret(call.clone()).await),
+            Outcome::OutcomeUnknown { .. }
+        ));
+        drop(c);
+        offline.store(false, Ordering::SeqCst);
+        let reopened = Custodian::open(make_config()).await.unwrap();
+        assert_eq!(
+            reopened
+                .explain(p.handle)
+                .await
+                .unwrap()
+                .handle
+                .budget_remaining(),
+            Some(0)
+        );
+        let retry = reopened.use_secret(call.clone()).await;
+        assert!(!done(&retry).is_empty());
+        assert!(matches!(
+            reopened.use_secret(call).await.result,
+            rtk_proto::UseResult::Refused(_)
+        ));
+        assert_eq!(
+            reopened
+                .explain(p.handle)
+                .await
+                .unwrap()
+                .handle
+                .budget_remaining(),
+            Some(0)
+        );
+        return;
+    }
     assert_eq!(refusal(&answer), Outcome::SecretBudgetUnreachable);
     assert_eq!(
         c.explain(p.handle).await.unwrap().handle.budget_remaining(),

@@ -253,11 +253,14 @@ impl AttemptStage {
     }
 }
 
-/// A use admitted by the sequenced preflight, waiting for its register winner. The passport's
+/// A sequenced preflight awaiting its winner or an internal reservation awaiting its claim. The passport's
 /// nonce is already consumed; this record lets the same passport complete admission once, and
 /// lets the gate reserve only for the exact passport and cell that passed every check.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Preflight {
+    /// A counted internal use awaiting its first execution permit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<[u8; 32]>,
     #[serde(default)]
     pub cell: Option<CellId>,
     /// The tagged digest of the exact signed passport.

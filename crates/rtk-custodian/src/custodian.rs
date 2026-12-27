@@ -1022,11 +1022,11 @@ impl Custodian {
                         .await?
                         .is_none_or(|h| h.anchored == *durable.anchor.head())
                     {
-                        return Err(Error::new(
-                            Outcome::Overloaded,
-                            "prepared commit awaiting confirmation",
-                        ));
+                        return Err(Error::unknown("prepared commit awaiting confirmation"));
                     }
+                }
+                Err(error) if error.outcome == Outcome::SecretBudgetUnreachable => {
+                    return Err(Error::unknown("prepared commit awaiting verifier quorum"));
                 }
                 Err(error) => return Err(error),
             }

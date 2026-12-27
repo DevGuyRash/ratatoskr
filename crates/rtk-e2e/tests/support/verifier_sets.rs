@@ -450,6 +450,15 @@ async fn gateway_child_reopens_the_pinned_custodian_and_refuses_missing_pins() {
 /// does not have the first member's private statement key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_finishes_an_authorized_write_on_postgres() {
+    recover_provision(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installed_verifier_outage_leaves_one_uncertain_provision() {
+    recover_provision(true).await;
+}
+
+async fn recover_provision(outage: bool) {
     use deadpool_postgres::{Manager, Pool, Runtime};
     use rtk_crypto::{ComputePool, MemoryKeyStore, OsRng};
     use rtk_custodian::{Custodian, CustodianConfig, StoreConfig, verifier::Installation};
@@ -509,19 +518,31 @@ async fn a_peer_finishes_an_authorized_write_on_postgres() {
     let key = first.identity().statement_key;
     deployment.install(&mut parties, &plan, &Value::Null, &json!(key));
     let db = pool.get().await.unwrap();
-    db.batch_execute(
-        "
+    if outage {
+        for party in &mut parties[..2] {
+            party.process.take();
+        }
+    } else {
+        db.batch_execute(
+            "
         CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN RAISE EXCEPTION 'publication interrupted'; END $$;
         CREATE TRIGGER interrupt BEFORE UPDATE ON custodian_verifier
         FOR EACH ROW EXECUTE FUNCTION reject_write();
     ",
-    )
-    .await
-    .unwrap();
+        )
+        .await
+        .unwrap();
+    }
     let device = rtk_types::DeviceId::from_bytes([1; 16]);
     let error = first.provision_device(device, key, &[]).await.unwrap_err();
-    assert_eq!(error.reason, "write verifier state");
+    if !outage {
+        assert_eq!(error.reason, "write verifier state");
+    }
+    assert!(matches!(
+        error.outcome,
+        rtk_types::Outcome::OutcomeUnknown { .. }
+    ));
     drop(first);
     let sequence = async || {
         db.query_one("SELECT sequence FROM custodian_head WHERE id=1", &[])
@@ -530,9 +551,15 @@ async fn a_peer_finishes_an_authorized_write_on_postgres() {
             .get::<_, i64>(0)
     };
     assert_eq!(sequence().await, 0);
-    db.batch_execute("DROP TRIGGER interrupt ON custodian_verifier")
-        .await
-        .unwrap();
+    if outage {
+        for party in &mut parties[..2] {
+            party.start(&deployment.bin, "verifier");
+        }
+    } else {
+        db.batch_execute("DROP TRIGGER interrupt ON custodian_verifier")
+            .await
+            .unwrap();
+    }
     let peer = Custodian::open(config(Arc::new(MemoryKeyStore::new())))
         .await
         .unwrap();
