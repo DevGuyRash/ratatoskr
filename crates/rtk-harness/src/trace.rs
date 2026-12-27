@@ -7,6 +7,7 @@ use crate::{
     store::{RestoreInput, restore_decision},
 };
 use rtk_crypto::{EffectKey, VerifyingKey};
+pub use rtk_delivery::trace::Input as RuntimeInput;
 use rtk_delivery::{
     Acceptance, AttemptState, Claim, ClaimCoordinator, EffectChecks, EffectClassification,
     EffectDeclaration, EffectMachine, ExternalResult, JournalResult, LookupResult, QuorumStatus,
