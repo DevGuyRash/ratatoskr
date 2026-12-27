@@ -490,11 +490,29 @@ impl PrincipalFacts {
             && self.recovery_changes.starts_with(&earlier.recovery_changes)
     }
 
+    fn verify_first_code(&self) -> Result<()> {
+        let first = self
+            .chain
+            .first()
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        match (&self.recovery_key, &self.recovery_binding) {
+            (None, None) => {}
+            (Some(key), Some(binding)) if binding.statement.key == *key => {
+                check_binding(binding, self.principal(), &first.certificate.statement)?;
+            }
+            _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
+        }
+        Ok(())
+    }
+
     /// Who hears of a first recovery code learns it from the journal (`crate::first_code`), one member
     /// after the other. So facts without one say nothing against the one held, and facts that name one
     /// where none is held are taken without it. Where a device or a later code rests on it, they are
     /// left as they are, for [`record`] to refuse until the journal is read.
-    pub(crate) fn keep_first_code(&mut self, held: &Self) {
+    pub(crate) fn keep_first_code(&mut self, held: &Self) -> Result<()> {
+        // Even when two statements name the same key, verify the incoming evidence
+        // before retaining the original statement and its date.
+        self.verify_first_code()?;
         let unnamed = self.recovery_key.is_none() && self.recovery_binding.is_none();
         let rests_on_it = !self.recovery_changes.is_empty()
             || self.chain.iter().any(|entry| {
@@ -503,10 +521,14 @@ impl PrincipalFacts {
                     rtk_proto::Admitter::RecoverySigner(_)
                 )
             });
-        if unnamed || (held.recovery_key.is_none() && !rests_on_it) {
+        if unnamed
+            || self.recovery_key == held.recovery_key
+            || (held.recovery_key.is_none() && !rests_on_it)
+        {
             self.recovery_key = held.recovery_key;
             self.recovery_binding = held.recovery_binding.clone();
         }
+        Ok(())
     }
 
     pub(crate) fn device_history(&self) -> DeviceHistory {
@@ -570,13 +592,7 @@ impl PrincipalFacts {
             .chain
             .split_first()
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-        match (&self.recovery_key, &self.recovery_binding) {
-            (None, None) => {}
-            (Some(key), Some(binding)) if binding.statement.key == *key => {
-                check_binding(binding, self.principal(), &first.certificate.statement)?;
-            }
-            _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
-        }
+        self.verify_first_code()?;
         if first.proof != rtk_identity::DeviceProof::Enrollment {
             return Err(Outcome::NotAdmitted.into());
         }
@@ -1280,7 +1296,7 @@ fn record_verified(
         return Err(Outcome::NotAdmitted.into());
     }
     if let Some(old) = &old {
-        facts.keep_first_code(old);
+        facts.keep_first_code(old)?;
     }
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != log.kt.origin
@@ -1348,7 +1364,6 @@ fn record_verified(
             return Err(Outcome::PolicyInputStale.into());
         }
         if old.recovery_key != facts.recovery_key
-            || old.recovery_binding != facts.recovery_binding
             || !facts.recovery_changes.starts_with(&old.recovery_changes)
         {
             return Err(Outcome::PolicyInputStale.into());

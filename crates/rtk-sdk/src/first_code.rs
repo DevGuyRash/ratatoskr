@@ -97,7 +97,8 @@ fn named<'a>(
     journal: &'a [JournaledIdentity],
     facts: &'a PrincipalFacts,
 ) -> impl Iterator<Item = (&'a JournaledIdentity, &'a Signed<RecoveryBinding>)> {
-    journal.iter().filter_map(|entry| {
+    let mut seen = std::collections::HashSet::new();
+    journal.iter().filter_map(move |entry| {
         let IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound {
             binding,
         })) = &entry.event
@@ -106,7 +107,8 @@ fn named<'a>(
         };
         let first = &facts.chain.first()?.certificate.statement;
         check_binding(binding, facts.principal(), first).ok()?;
-        Some((entry, binding))
+        seen.insert(binding.statement.key)
+            .then_some((entry, binding))
     })
 }
 
@@ -140,7 +142,7 @@ pub(crate) fn contradicted(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<bool
         FirstCode::Counts(binding) => facts
             .recovery_binding
             .as_ref()
-            .is_some_and(|held| *held != *binding),
+            .is_some_and(|held| held.statement.key != binding.statement.key),
         _ => false,
     })
 }
@@ -227,7 +229,7 @@ fn report_foreign(
             ctx,
             MonitorAlert::UnexpectedRecoveryKey {
                 key,
-                counts: matches!(journaled, FirstCode::Counts(counts) if **counts == *binding),
+                counts: matches!(journaled, FirstCode::Counts(counts) if counts.statement.key == key),
                 recorded_at: entry.sequenced_at,
             },
         )?;
@@ -262,12 +264,17 @@ fn queue(ctx: &Ctx<'_>) -> Result<()> {
         binding: binding.clone(),
     };
     if first.certificate.statement.device != ctx.inner.device
-        || named(&journal(ctx, &facts)?, &facts).any(|(_, held)| held == binding)
+        || named(&journal(ctx, &facts)?, &facts)
+            .any(|(_, held)| held.statement.key == binding.statement.key)
         || ctx
             .tx
             .scan::<DeviceSetChange>(kind::DEVICE_SET_PENDING, &[])?
             .iter()
-            .any(|(_, pending)| *pending == change)
+            .any(|(_, pending)| {
+                matches!(pending, DeviceSetChange::RecoveryBound { binding: other }
+                if other.statement.key == binding.statement.key &&
+                check_binding(other, principal, &first.certificate.statement).is_ok())
+            })
     {
         return Ok(());
     }
@@ -372,14 +379,18 @@ impl Endpoint {
                 return Ok(None);
             };
             let journal = crate::identity_journal::entries(ctx.tx, principal, true)?;
+            if let Some(facts) = crate::facts::load(ctx.tx, principal)?
+                && facts.recovery_key == Some(key)
+            {
+                return Ok(named(&journal, &facts)
+                    .find(|(_, binding)| binding.statement.key == key)
+                    .map(|(entry, _)| (key, entry.sequenced_at)));
+            }
             let recorded = journal.iter().find(|entry| {
                 let IdentityEvent::Record(record) = &entry.event else {
                     return false;
                 };
                 let put_in_force = match record {
-                    IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound { binding }) => {
-                        binding.statement.key
-                    }
                     IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated {
                         rotation,
                         ..
@@ -407,7 +418,7 @@ impl Endpoint {
             Ok(match facts {
                 Some(facts) if facts.chain.len() == 1 => match &facts.recovery_binding {
                     Some(binding) => {
-                        matches!(journaled(ctx, &facts)?, FirstCode::Counts(counts) if *counts == *binding)
+                        matches!(journaled(ctx, &facts)?, FirstCode::Counts(counts) if counts.statement.key == binding.statement.key)
                     }
                     None => true,
                 },

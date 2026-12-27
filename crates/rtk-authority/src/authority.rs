@@ -2009,22 +2009,28 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let bound = &binding.statement;
         let pk = key("principal", &bound.principal)?;
         let mut record: PrincipalRecord = self.db.read(pk).await?.ok_or_else(missing)?;
-        if record.recovery_binding.as_ref() == Some(&binding) {
-            return Ok(());
-        }
-        let history = self.device_history(bound.principal).await?;
         let first = &record.enrollment.certificate.statement;
         binding.verify(&first.device_key)?;
+        if bound.key == first.device_key
+            || bound.bound_at < first.issued_at
+            || bound.bound_at > record.latest_change(self.clock.now())
+        {
+            return Err(denied());
+        }
+        if let Some(held) = &record.recovery_binding {
+            return if held.statement.key == bound.key {
+                Ok(())
+            } else {
+                Err(denied())
+            };
+        }
+        let history = self.device_history(bound.principal).await?;
         if record.revoked
             || record.revoked_devices.contains(&first.device)
-            || record.recovery_binding.is_some()
             || history
                 .first_code
                 .or(record.first_recovery_key())
                 .is_some_and(|key| key != bound.key)
-            || bound.key == first.device_key
-            || bound.bound_at < first.issued_at
-            || bound.bound_at > record.latest_change(self.clock.now())
         {
             return Err(denied());
         }

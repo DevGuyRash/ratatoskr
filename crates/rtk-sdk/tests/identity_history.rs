@@ -4778,3 +4778,59 @@ async fn the_first_eligible_entry_owns_the_key_even_after_removal() {
         early.key.verifying_key()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_code_repetitions_keep_the_first_verified_evidence_and_alert() {
+    let mut met = Met::new([31_130, 31_131]).await;
+    let (key, since) = met.first_device();
+    with_code(&mut met.alice).await;
+    let foreign = other_code(31_132);
+    let later = since.saturating_add(DurationMs::from_millis(1));
+    met.bind(&foreign, &device_key(46), since).await;
+    assert!(met.alerts().await.is_empty());
+    met.bind(&foreign, &key, later).await;
+    let before = met
+        .alice
+        .endpoint
+        .foreign_first_code()
+        .await
+        .unwrap()
+        .unwrap();
+    met.bind(&foreign, &key, since).await;
+    let another = other_code(31_133);
+    met.bind(&another, &key, later).await;
+    met.bind(&another, &key, since).await;
+    assert_eq!(
+        met.alerts().await,
+        [
+            (foreign.verifying_key(), true),
+            (another.verifying_key(), false)
+        ]
+    );
+    assert_eq!(
+        met.alice.endpoint.foreign_first_code().await.unwrap(),
+        Some(before)
+    );
+    let facts = met.read_by(0).await;
+    let first = binding(met.alice.principal, &foreign, &key, later);
+    assert_eq!(facts.recovery_binding, Some(first.clone()));
+    let reader = &met.others[0].0.endpoint;
+    let mut repeated = facts.clone();
+    repeated.recovery_binding = Some(binding(met.alice.principal, &foreign, &key, since));
+    reader.record_principal(repeated.clone()).await.unwrap();
+    assert_eq!(
+        reader
+            .identity_facts(met.alice.principal)
+            .await
+            .unwrap()
+            .recovery_binding,
+        Some(first)
+    );
+    repeated.recovery_binding = Some(binding(
+        met.alice.principal,
+        &foreign,
+        &device_key(46),
+        since,
+    ));
+    assert!(reader.record_principal(repeated).await.is_err());
+}

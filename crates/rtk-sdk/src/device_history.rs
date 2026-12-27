@@ -123,11 +123,8 @@ pub(crate) fn take_card(
         card.recovery_changes.len(),
         &card.rotations,
     )?;
-    card.keep_first_code(&held);
-    if card.chain.first() != held.chain.first()
-        || card.recovery_key != held.recovery_key
-        || card.recovery_binding != held.recovery_binding
-    {
+    card.keep_first_code(&held)?;
+    if card.chain.first() != held.chain.first() || card.recovery_key != held.recovery_key {
         return Err(Outcome::PolicyInputStale.into());
     }
     let (said, known) = (told_in(&card), told_in(&held));

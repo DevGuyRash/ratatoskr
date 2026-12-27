@@ -122,15 +122,22 @@ pub(crate) fn raised(tx: &Tx<'_>) -> Result<Vec<MonitorAlert>> {
         .unwrap_or_default())
 }
 
-/// Raise an alert about a first recovery code, in the place of an earlier one about the same.
+/// Preserve the first report. Only an earlier, newly read counting occurrence
+/// can promote an alert that previously did not count.
 pub(crate) fn raise(ctx: &crate::endpoint::Ctx<'_>, alert: MonitorAlert) -> Result<()> {
-    let code = |alert: &MonitorAlert| match alert {
-        MonitorAlert::UnexpectedRecoveryKey { key, .. } => Some(*key),
-        _ => None,
-    };
     let mut status = status(ctx)?;
-    status.alerts.retain(|held| code(held) != code(&alert));
-    status.alerts.push(alert);
+    if let MonitorAlert::UnexpectedRecoveryKey { key, counts, .. } = &alert
+        && let Some(previous) = status.alerts.iter_mut().find(|held| {
+            matches!(held, MonitorAlert::UnexpectedRecoveryKey { key: old, .. } if old == key)
+        })
+    {
+        if !*counts || matches!(previous, MonitorAlert::UnexpectedRecoveryKey { counts: true, .. }) {
+            return Ok(());
+        }
+        *previous = alert;
+    } else {
+        status.alerts.push(alert);
+    }
     if status.state != MonitorState::Contradicted {
         status.state = MonitorState::Alert;
     }
