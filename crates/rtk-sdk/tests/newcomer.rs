@@ -6805,6 +6805,9 @@ async fn a_control_that_goes_early_is_void_for_everybody() {
             assert!(!t.held(member).await);
             assert!(t.is_confirmed(member).await, "nobody lacks anything");
         }
+        // Nor does she ask for it, however long she waits.
+        clock.advance(DurationMs::from_mins(30));
+        t.sees_what_is_current(&[&t.alice, &t.bob, &mallory]).await;
         let asked = t.alice.endpoint.request_state_confirmations().await;
         assert!(asked.unwrap().is_empty());
     }
@@ -7063,46 +7066,23 @@ async fn what_others_sent_before_a_grant_holds_nobody() {
 }
 
 /// Alice lacks Bob's key, which he certified as an ordinary member, and lets the agent Carol in. Carol
-/// knows of the missing key only from what Alice handed her. Bob grants Dave something under it, and
-/// Dave stops everybody. Carol cannot tell whether Dave may, and holds her work.
+/// knows of the missing key only from what Alice handed her. The first thing she reads is that Bob
+/// grants Dave something under it. She cannot tell whether that counts, so from then on she could take a
+/// stop of Dave's for void, and holds her work. Bob, who lacks nothing, lets her in again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stop_under_a_key_that_only_the_handoff_called_missing() {
-    let clock = clock_at(-3 * 60 * 60 * 1000);
-    let mut t = team_on(Pki::new(clock.clone()), 13_601).await;
-    let (dave, d) = person(&t, 13_603, &[&t.alice, &t.bob]).await;
-    t.admit(&dave).await;
-    t.confirmed(&dave).await;
-    let all = [&t.alice, &t.bob, &dave];
-    t.caught_up(&all).await;
-    for member in all {
-        common::confirm_growth(member, t.space).await;
-    }
-    let spare = t.alice_away(13_604).await;
+async fn a_grant_under_a_key_that_only_the_handoff_called_missing() {
+    let (clock, mut t, dave, d) = with_mallory(13_601, &[]).await;
+    let spare = t.alice_away(13_611).await;
     let missing = harmless(&t, &t.bob).await;
     t.caught_up(&[&dave]).await;
-    // Neither of the two who could give her the key is there.
-    t.away().await;
     d.close().await;
     deliver_altered(&t, &t.alice, &[missing], withhold).await;
     t.alice_back(spare).await;
-    let lead = write("lead", 0, &["grant:issue", "andon"], &[t.bob.principal]);
-    t.role(RoleMutation::Create, lead, &[&t.alice]).await;
-    let carol = Member::enroll(&t.pki, 13_605, PrincipalKind::Agent).await;
-    for member in [&t.alice, &t.bob, &dave] {
-        introduce(member, &carol).await;
-    }
-    let c = t.connect(&carol).await;
-    t.admit(&carol).await;
-    t.caught_up(&[&carol]).await;
-    c.close().await;
-    let d = t.connect(&dave).await;
-    std::mem::replace(&mut t.a, d).close().await;
-    t.back().await;
-    let others = [&t.bob, &dave];
-    t.caught_up(&others).await;
-    for member in others {
-        common::confirm_growth(member, t.space).await;
-    }
+    let may = ["grant:issue", "andon", "invite"];
+    let lead = write("lead", 0, &may, &[t.bob.principal]);
+    t.role(RoleMutation::Create, lead, &[&t.alice, &t.bob])
+        .await;
+    t.away().await;
     let until = t.bob.endpoint.now();
     let grant = t.bob.endpoint.issue_grant(
         t.space,
@@ -7113,24 +7093,44 @@ async fn a_stop_under_a_key_that_only_the_handoff_called_missing() {
         None,
     );
     grant.await.unwrap();
-    eventually(&dave.endpoint, || async {
-        let policy = dave.endpoint.managed_policy(t.space).await.unwrap();
+    let carol = Member::enroll(&t.pki, 13_605, PrincipalKind::Agent).await;
+    for member in [&t.alice, &t.bob, &dave] {
+        introduce(member, &carol).await;
+    }
+    let c = t.connect(&carol).await;
+    let admitted = t.admit(&carol).await;
+    t.caught_up(&[&carol]).await;
+    c.close().await;
+    assert!(!t.held(&carol).await);
+
+    t.back().await;
+    t.caught_up(&[&t.bob]).await;
+    common::confirm_growth(&t.bob, t.space).await;
+    eventually(&t.bob.endpoint, || async {
+        let policy = t.bob.endpoint.managed_policy(t.space).await.unwrap();
         policy.grants.len() == 1
     })
     .await;
-    stop(&t, &dave, &t.a).await;
-    deliver_altered(&t, &carol, &[], withhold).await;
-    let stopped = async || {
-        let stops = carol.endpoint.andons(t.space).await.unwrap();
-        stops.first().is_some_and(|(_, held)| held.stop_execution)
+    let from_bob = |item: &rtk_proto::Deliver| {
+        item.annotation.statement.seq > admitted
+            && item.header.statement.sender_device == t.bob.device
     };
-    assert!(!stopped().await, "she cannot tell that he may");
+    let grant = t.broker.log(t.space).await.into_iter().find(from_bob);
+    let grant = grant.unwrap();
+    assert_eq!(grant.header.statement.op_class, rtk_types::OpClass::Control);
+    carol.endpoint.process_delivery(grant).await.unwrap();
+    assert_eq!(t.state(&carol).await, SpaceState::Active);
     assert!(t.held(&carol).await);
 
-    // Bob contradicts what Alice handed her, and she stops altogether.
     let c = t.connect(&carol).await;
-    t.contradicted(&carol).await;
-    let reasons = carol.endpoint.contradictions(t.space).await.unwrap();
-    assert_eq!(reasons, ["missing-control"]);
+    t.works_it_out(&clock, &[&t.alice, &t.bob, &carol], async || {
+        let asked = carol.endpoint.rejoin_request(t.space, t.bob.principal);
+        asked.await.is_ok()
+    })
+    .await;
+    let welcome = returning(&t, &carol, (&t.bob, t.b.as_ref().unwrap())).await;
+    carol.endpoint.accept_welcome(welcome).await.unwrap();
+    let policy = carol.endpoint.managed_policy(t.space).await.unwrap();
+    assert_eq!(policy.grants.len(), 1);
     t.close(vec![c]).await;
 }
