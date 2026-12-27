@@ -217,6 +217,10 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     // The server took this for Bob, who is away and gets it from the next one.
     bob_daemon.stop();
     let waiting = acknowledged(&ada, &space, "while Bob was away");
+    // Ada must learn of the expulsion only from the replacement. Stop her
+    // before the snapshot so her background controls cannot advance the
+    // conversation with Dave past the head the new server will restore.
+    ada_daemon.stop();
     let (left_open, cancelled) = (old.invitation(&[]), old.invitation(&[]));
 
     let away = tempfile::tempdir().unwrap();
@@ -242,9 +246,6 @@ fn a_server_comes_back_after_its_machine_is_lost() {
         &old.directory,
         &["--to", text(&heads)],
     );
-    // Ada must learn of the expulsion from the replacement alone. Dave opened this
-    // conversation, so Ada has no administrative right to remove him herself.
-    ada_daemon.stop();
     old.machine.expel(&dave_id);
     running.lose();
 
@@ -302,13 +303,12 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     hears_once(&bob, "before the backup");
     assert_eq!([&ada, &bob, &carol, &erin].map(home), before);
     // Whoever was removed stays out, and no invitation of the lost server works.
-    let get = json!({"space": with_dave}).to_string();
-    ada.wait_for(&["space", "get", "--args", &get], |view| {
-        view["leaving"]
-            .as_array()?
-            .iter()
-            .find(|member| member["principal"] == dave_id && member["reason"] == "expelled")
-            .map(|_| ())
+    // A proven removal may already be complete on the first read.
+    ada.wait_for(&["security", "readers", &with_dave], |readers| {
+        let roster = readers["answer"]["confidentiality"]["roster"].as_array()?;
+        let remains =
+            |principal: &str| roster.iter().any(|member| member["principal"] == principal);
+        (remains(&ada_id) && !remains(&dave_id)).then_some(())
     });
     // A disconnected daemon still queues locally. It cannot report broker acceptance.
     let sent = dave.rtk(&["send", "--space", &with_dave, "--text", "let me in"]);
