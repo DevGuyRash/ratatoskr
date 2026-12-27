@@ -2371,7 +2371,7 @@ pub(crate) async fn enroll_link(
                     EnrollmentResult {
                         note: Some(match reissue {
                             Some((previous, _)) => format!(
-                                "Nobody can enroll with this invitation any more. To finish the re-issue of {previous}, repeat the request with the same kind and a new recipient key. The original objection window and any veto still count."
+                                "Nobody can enroll with this invitation any more. To finish the re-issue of {previous}, repeat the request with the intended kind and recipient key. The original objection window and any veto still count."
                             ),
                             None => "Nobody can enroll with this invitation any more.".into(),
                         }),

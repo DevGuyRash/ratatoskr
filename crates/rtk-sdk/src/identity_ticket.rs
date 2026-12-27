@@ -175,8 +175,9 @@ impl Endpoint {
     }
 
     /// Reserve the replacement and its sealed ticket before submitting the §4.6
-    /// re-issuance. A repeat by the same recipient retrieves that grant, or renews
-    /// its expired ticket for the same principal. Submit only the announcement
+    /// re-issuance. An identical request retrieves the live grant. A new recipient,
+    /// corrected kind or custody, or expiry retires the old ticket and issues a new
+    /// one for the same replacement. Submit only the announcement
     /// returned by [`Self::reissued_by`], which may predate this call.
     pub async fn issue_reissue_ticket(
         &self,
@@ -203,10 +204,7 @@ impl Endpoint {
                 .get::<PendingReissue>(kind::PENDING_REISSUE, previous.as_bytes())?;
             let (original, replacement) = if let Some(pending) = &pending {
                 let ticket = &pending.ticket;
-                if pending.kind != principal_kind
-                    || ticket.custody != custody
-                    || ctx.tx.exists(kind::TICKET_REDEEMED, &ticket.id.0)?
-                {
+                if ctx.tx.exists(kind::TICKET_REDEEMED, &ticket.id.0)? {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let (owner, held) = reissue_for(ctx, ticket.id)?.ok_or_else(not_usable)?;
@@ -243,13 +241,17 @@ impl Endpoint {
             }
             if let Some(pending) = pending {
                 let id = pending.ticket.id;
-                // Only explicit cancellation releases the recipient binding. Expiry
-                // alone renews for the original recipient, never for a different key.
+                // The authority need not possess the lost reply to replace a ticket.
+                // Retire it in the same transaction as issuing its successor.
                 if let Some(bound) = pending.recipient {
-                    if bound != recipient || !ctx.tx.exists(kind::ENROLLMENT_TICKET, &id.0)? {
+                    if !ctx.tx.exists(kind::ENROLLMENT_TICKET, &id.0)? {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    if ctx.now < pending.ticket.expiry {
+                    if bound == recipient
+                        && pending.kind == principal_kind
+                        && pending.ticket.custody == custody
+                        && ctx.now < pending.ticket.expiry
+                    {
                         let sealed = ctx
                             .tx
                             .get_secret(kind::PENDING_REISSUE, previous.as_bytes())?
