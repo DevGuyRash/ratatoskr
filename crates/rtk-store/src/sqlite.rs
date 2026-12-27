@@ -476,6 +476,48 @@ impl Progress {
     }
 }
 
+/// §19. Carry readable observations into a writable fallback without touching the
+/// read-only source. The caller holds the broker identity lock. SQLite needs a
+/// writable directory to recover a WAL left by a crash, so recover a private copy.
+pub fn inherit_progress(source: &Path, destination: &Path) -> StoreResult<()> {
+    let io_error = |e: std::io::Error| {
+        StoreError::Backend(format!(
+            "{} to {}: {e}",
+            source.display(),
+            destination.display()
+        ))
+    };
+    let scratch = tempfile::tempdir_in(destination).map_err(io_error)?;
+    for entry in std::fs::read_dir(source).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(matches!(name, "primary" | "authority" | "evidence")
+            || name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            continue;
+        }
+        for suffix in ["", "-wal"] {
+            let file = format!("{name}{suffix}");
+            let mut input = match rtk_crypto::private_fs::open(source.join(&file)) {
+                Err(e) if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                other => other.map_err(io_error)?,
+            };
+            let mut output =
+                rtk_crypto::private_fs::create(scratch.path().join(file)).map_err(io_error)?;
+            std::io::copy(&mut input, &mut output).map_err(io_error)?;
+        }
+        let prior = Progress::load(&scratch.path().join(name))?;
+        let current = Progress::load(&destination.join(name))?;
+        if prior.seen > current.seen {
+            current.publish(prior.seen)?;
+        }
+    }
+    Ok(())
+}
+
 fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>, progress: Option<Progress>) {
     // Keep an unpublished commit through a retry that makes no changes (e.g. dedup).
     let mut unpublished: Option<(&Progress, i64)> = None;

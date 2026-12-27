@@ -43,6 +43,7 @@ pub use restore::{
     decide_restore, evidence_gap_id, evidence_gap_requests, inspect_journal, mark_evidence_gaps,
     mark_witnessed_gaps, restore_refusal_from_record,
 };
+pub use sqlite::inherit_progress;
 
 /// A holder of a sequencer lease. `BrokerId` is the protocol's stable broker identity and is
 /// intentionally reused here instead of introducing a second holder identifier.

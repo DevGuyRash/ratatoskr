@@ -370,7 +370,7 @@ pub(crate) fn personal(
             local_records()?
         } else {
             match acquire(&sibling) {
-                Ok(held) => (sibling, held),
+                Ok(held) => (sibling.clone(), held),
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -409,6 +409,10 @@ pub(crate) fn personal(
             &directory,
             format!("original still present at {}. {advice}", original.display()),
         ));
+    }
+    if records == local && records != sibling && sibling.is_dir() {
+        create(&sibling).map_err(|e| at(&sibling, e))?;
+        rtk_store::inherit_progress(&sibling, &records).map_err(|e| at(&sibling, e))?;
     }
     if (origin.exists() || directory.join("generation").exists())
         && !records.join("primary").exists()

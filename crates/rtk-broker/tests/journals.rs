@@ -2687,6 +2687,25 @@ async fn a_personal_installation_notices_older_files_but_can_move() {
     let process = Process::spawn(&config, None, false).await;
     assert_eq!(process.mode, "Serving");
     process.stop().await;
+    // Simulate the fallback on a later start with a read-only parent. The
+    // writable local directory must not hide the older sibling observations.
+    let sibling = std::fs::read_dir(env.dir.path())
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ratatoskr-progress-")
+        })
+        .unwrap();
+    let fallback = new.join(sibling.file_name());
+    broker_directory(&fallback);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     for (path, contents) in yesterday {
         std::fs::write(path, contents).unwrap();
     }
