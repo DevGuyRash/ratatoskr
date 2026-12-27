@@ -110,6 +110,9 @@ pub(crate) fn renew(
     let signed = crate::space::header_generation(ctx.tx, record)?;
     let mut end: Option<Timestamp> = None;
     for source in body.lineage.derived_from.union(made_of) {
+        if made_of.contains(source) && crate::derivation::burned_everywhere(ctx.tx, *source)? {
+            return Err(Outcome::TargetBurned.into());
+        }
         let Some(held) = held(ctx.tx, *source)? else {
             continue;
         };

@@ -32,6 +32,8 @@ const OPT_INS_QUEUED: &str = "derivative-opt-ins-queued";
 const CONSENT_QUEUED: &str = "derivative-consent-queued";
 const EXPORTED: &str = "derived-effect";
 const SOURCE: &str = "derived-source";
+/// The waiting texts that were made of a message, by that message.
+const TEXT_SOURCE: &str = "waiting-text-source";
 const COPIES: &str = "derived-copies";
 /// Destination copies awaiting a signed burn by this device, if it has the right.
 const BURNS: &str = "derived-copy-burns";
@@ -1543,6 +1545,19 @@ pub(crate) fn track_draft(ctx: &Ctx<'_>, id: OutboxId, source: MessageRef) -> Re
     ctx.tx.put(SOURCE, &key, &id)
 }
 
+/// Hold a waiting text to the burns of a message it was made of (§8.5).
+pub(crate) fn track_text(ctx: &Ctx<'_>, id: OutboxId, source: MessageRef) -> Result<()> {
+    let mut key = seq_key(source.space, source.seq);
+    key.extend_from_slice(&id.0);
+    ctx.tx.put(TEXT_SOURCE, &key, &id)
+}
+
+/// Whether the server announced that `message` burned, which counts for every member (§8.5).
+pub(crate) fn burned_everywhere(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<bool> {
+    let notice = crate::facts::burn_notice(tx, message.space, message.seq)?;
+    Ok(notice.is_some_and(|notice| notice.header_digest == message.header_digest))
+}
+
 /// Transparent copies omit other spaces from their public lineage.
 /// Keep the private dependencies local to the sender (§8.8).
 pub(crate) fn source_spaces(ctx: &Ctx<'_>, body: &SealedBody) -> Result<BTreeSet<SpaceId>> {
@@ -1965,6 +1980,8 @@ impl BrokerClient {
 /// Traverse on disk so an adversarial derivative graph cannot exhaust the stack or memory.
 pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
     const WORK: &str = "derivative-burn-work";
+    // Whoever only reads its own copy up, or burns it, may still send what it wrote of it (§8.5).
+    let everywhere = burned_everywhere(ctx.tx, source)?;
     ctx.tx
         .put(WORK, &seq_key(source.space, source.seq), &source)?;
     while let Some((work_key, original)) =
@@ -1994,17 +2011,25 @@ pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
                 after = Some(key);
             }
         }
-        let mut after = None;
-        loop {
-            let rows = ctx
-                .tx
-                .scan_after::<OutboxId>(SOURCE, &prefix, after.as_deref(), 64)?;
-            if rows.is_empty() {
-                break;
+        for kind in [SOURCE, TEXT_SOURCE] {
+            if kind == TEXT_SOURCE && !everywhere {
+                continue;
             }
-            for (key, id) in rows {
-                crate::outbox::burn_derived_draft(ctx, id)?;
-                after = Some(key);
+            let mut after = None;
+            loop {
+                let rows = ctx
+                    .tx
+                    .scan_after::<OutboxId>(kind, &prefix, after.as_deref(), 64)?;
+                if rows.is_empty() {
+                    break;
+                }
+                for (key, id) in rows {
+                    match kind {
+                        SOURCE => crate::outbox::burn_derived_draft(ctx, id)?,
+                        _ => crate::outbox::burn_waiting_text(ctx, id)?,
+                    }
+                    after = Some(key);
+                }
             }
         }
     }

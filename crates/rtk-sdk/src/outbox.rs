@@ -337,6 +337,10 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
             && let Some(bytes) = body(tx, entry)?
         {
             crate::derivation::forget_draft(tx, &crate::store::stored_body(&bytes)?)?;
+            // Its source is gone, and what was made of it goes too (§8.5).
+            if matches!(entry.state, EntryState::Failed(Outcome::TargetBurned)) {
+                forget_body(tx, entry.id.key())?;
+            }
         }
         if entry.meta.kind == Kind::Approval {
             tx.delete(crate::approval::REQUIRED_PROOF, &entry.id.0)?;
@@ -976,6 +980,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     }
     if !made_of.is_empty() {
         ctx.tx.put(MADE_OF, &id.0, &made_of)?;
+        for source in &made_of {
+            crate::derivation::track_text(ctx, id, *source)?;
+        }
     }
     let delegated_capability = crate::delegate::record(ctx, &compose, id)?;
     if matches!(compose.payload, Payload::Request(_)) {
@@ -1730,6 +1737,12 @@ fn prepare_in_order(
         {
             *prior_issue = (*prior_issue).max(signed.statement.declaration.statement.issued_at);
         }
+        return Ok(true);
+    }
+    // Its source burned after it was sealed, and then the policy changed.
+    if let Some(outcome) = burn_refusal(ctx.tx, &entry)? {
+        entry.state = EntryState::Failed(outcome);
+        store(ctx.tx, &entry)?;
         return Ok(true);
     }
     // The answer is sealed behind its proof (§6.9), so the sequencer does not take it without the
@@ -2706,23 +2719,35 @@ pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     let Some(mut entry) = load(ctx.tx, id)? else {
         return Ok(());
     };
-    if matches!(
-        entry.state,
-        EntryState::Accepted { .. } | EntryState::Failed(_)
-    ) {
-        return Ok(());
+    match entry.state {
+        EntryState::Accepted { .. } => return Ok(()),
+        // One that was refused for another reason keeps its words until now.
+        EntryState::Failed(_) => return forget_body(ctx.tx, id.key()),
+        EntryState::Queued => {
+            entry.state = EntryState::Failed(Outcome::TargetBurned);
+            return store(ctx.tx, &entry);
+        }
+        EntryState::Prepared { .. } => {}
     }
     if let Some(bytes) = body(ctx.tx, &entry)? {
         crate::derivation::forget_draft(ctx.tx, &crate::store::stored_body(&bytes)?)?;
     }
     forget_body(ctx.tx, id.key())?;
-    if matches!(entry.state, EntryState::Queued) {
-        entry.state = EntryState::Failed(Outcome::TargetBurned);
-        store(ctx.tx, &entry)?;
-    } else {
-        ctx.tx.put("derived-burn-pending", &id.0, &())?;
+    ctx.tx.put("derived-burn-pending", &id.0, &())
+}
+
+/// The same for a text that only names its sources, where one of them burned for everybody. If it may
+/// have been sequenced already, it is the sender's own message then and keeps its words.
+pub(crate) fn burn_waiting_text(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
+    match load(ctx.tx, id)? {
+        Some(entry)
+            if matches!(entry.state, EntryState::Prepared { .. })
+                && !crate::transmission::can_recall(ctx, &entry)? =>
+        {
+            Ok(())
+        }
+        _ => burn_derived_draft(ctx, id),
     }
-    Ok(())
 }
 
 /// Status queries can still report the outbox's own evidence when the

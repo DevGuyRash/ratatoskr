@@ -177,6 +177,14 @@ async fn standing(member: &Member, message: MessageRef) -> HistoryStatus {
     found().await.unwrap().status
 }
 
+/// Whether the database of `member` holds `text`.
+fn on_disk(member: &Member, text: &str) -> bool {
+    let snapshot = member.snapshot();
+    snapshot
+        .windows(text.len())
+        .any(|bytes| bytes == text.as_bytes())
+}
+
 /// When `member` says that `message` ends.
 async fn named(member: &Member, message: MessageRef) -> Vec<BurnTrigger> {
     let trace = member.endpoint.message_trace(message).await.unwrap();
@@ -391,7 +399,7 @@ async fn clocked(seed: u64) -> (common::OffClock, Pair) {
 }
 
 /// As before, but the first message is over when Bob is back, and one that Alice made of it is not.
-/// Whatever he made of the first is not sent: also where it answers that one, and where the second
+/// Whatever he made of the first is not sent and is gone from his disk: also where it answers that one, and where the second
 /// names it too. What he made of the second alone is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_waited_longer_than_its_source_lives_is_not_sent() {
@@ -405,16 +413,18 @@ async fn what_waited_longer_than_its_source_lives_is_not_sent() {
 
     common::stopped(&pair.b).await;
     let mut waiting = Vec::new();
-    for (sources, answers, sent) in [
-        (vec![first], None, false),
-        (vec![first], Some(first), false),
-        (vec![first, second], None, false),
-        (vec![second], None, true),
+    for (text, sources, answers, sent) in [
+        ("made of the first alone", vec![first], None, false),
+        ("made of it and answers it", vec![first], Some(first), false),
+        ("made of both of them", vec![first, second], None, false),
+        ("made of the second alone", vec![second], None, true),
     ] {
-        let mut made = pair.compose(words("made of them")).await;
+        let mut made = pair.compose(words(text)).await;
         made.derived_from.extend(sources);
         made.reply_to = answers;
-        waiting.push((pair.bob.endpoint.send(made).await.unwrap(), sent));
+        let id = pair.bob.endpoint.send(made).await.unwrap();
+        assert!(on_disk(&pair.bob, text));
+        waiting.push((text, id, sent));
     }
     clock.advance(DurationMs::from_mins(6));
     let present = [&pair.world.alice];
@@ -422,7 +432,7 @@ async fn what_waited_longer_than_its_source_lives_is_not_sent() {
         .await;
 
     pair.b = world::connect(&pair.world, &pair.bob);
-    for (id, sent) in waiting {
+    for (text, id, sent) in waiting {
         let heard = pair.b.wait_accepted(id, WAIT).await;
         let heard = heard.map(drop).map_err(|error| error.outcome());
         let expected = if sent {
@@ -431,8 +441,56 @@ async fn what_waited_longer_than_its_source_lives_is_not_sent() {
             Err(Outcome::TargetBurned)
         };
         assert_eq!(heard, expected);
+        assert_eq!(on_disk(&pair.bob, text), sent, "{text}");
     }
     pair.close().await;
+}
+
+/// Alice burns her message for everybody while Bob is away, and no ceiling is in play. What he made of
+/// it is not sent and is gone from his disk, also where he had answered it, and where the rules
+/// changed as well, so that he would sign it anew. What he made of another message is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waited_is_not_sent_when_its_source_burned() {
+    for (seed, changed) in [(15_101, false), (15_111, true)] {
+        let mut pair = Pair::new(seed).await;
+        let burned = pair.says("burned").await;
+        let kept = pair.says("kept").await;
+        pair.caught_up().await;
+        common::stopped(&pair.b).await;
+        let mut waiting = Vec::new();
+        for (text, source, answers, sent) in [
+            ("made of the burned one", burned, None, false),
+            ("made of it and answers it", burned, Some(burned), false),
+            ("made of the other one", kept, None, true),
+        ] {
+            let mut made = pair.compose(words(text)).await;
+            made.derived_from.insert(source);
+            made.reply_to = answers;
+            let id = pair.bob.endpoint.send(made).await.unwrap();
+            assert!(on_disk(&pair.bob, text));
+            waiting.push((text, id, sent));
+        }
+        let request = pair.world.alice.endpoint.request_burn(burned).await;
+        pair.world.client.burn(request.unwrap()).await.unwrap();
+        if changed {
+            pair.changes_for(&[&pair.world.alice], ending(CEILING))
+                .await;
+        }
+
+        pair.b = world::connect(&pair.world, &pair.bob);
+        for (text, id, sent) in waiting {
+            let heard = pair.b.wait_accepted(id, WAIT).await;
+            let heard = heard.map(drop).map_err(|error| error.outcome());
+            let expected = if sent {
+                Ok(())
+            } else {
+                Err(Outcome::TargetBurned)
+            };
+            assert_eq!(heard, expected, "{text}");
+            assert_eq!(on_disk(&pair.bob, text), sent, "{text}");
+        }
+        pair.close().await;
+    }
 }
 
 /// The rules that came keep every message for longer than the source has left. Bob hears that, and no
