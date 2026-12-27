@@ -173,6 +173,20 @@ fn answer_lapsed(ctx: &Ctx<'_>, flow: &Flow, offer: &crate::JoinOffer) -> Result
     Ok(offer.consent.statement.expiry <= ctx.now
         || permission::exchange_lapsed(ctx, progress.space, progress.request)?)
 }
+/// Whether the creator of the link in `flow` may let anybody in at the moment. What stands against
+/// that is no word about the guest, so both sides wait for it until the reservation is over.
+fn may_admit(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
+    if flow.link.is_none() {
+        return Ok(());
+    }
+    match space::require_own_invite(ctx, flow.progress.space) {
+        Err(error) if crate::receive::item_error(&error) => {
+            let stale = Outcome::PolicyInputStale;
+            Err(rtk_links::Error::new(stale, INVITE_WITHHELD).into())
+        }
+        checked => checked,
+    }
+}
 /// Whether this side's yes in `flow` ended before anybody came in by it.
 fn yes_ended(ctx: &Ctx<'_>, flow: &Flow) -> Result<bool> {
     let progress = &flow.progress;
@@ -965,6 +979,9 @@ impl Endpoint {
                     .run(move |ctx| crate::link_refusal::often(ctx, request))
                     .await?;
             let waiting = match &result {
+                Err(crate::SdkError::Link(error)) if error.reason == INVITE_WITHHELD => {
+                    Some(INVITE_WITHHELD.to_owned())
+                }
                 Err(error) if waits_for_retry(error) => Some(match error.outcome() {
                     Outcome::PolicyInputStale => phase.to_owned(),
                     Outcome::TargetUnavailable if asks_ticket && error.retry_after().is_some() => {
@@ -1028,6 +1045,12 @@ impl Endpoint {
                                 // else, unless it was used up already.
                                 flow.phase = match (flow.link, &flow.phase) {
                                     (Some(link), Phase::Offer { .. } | Phase::Consume { .. }) => {
+                                        // This side judges the guest's answer before it asks for
+                                        // the use, and refusing that is a rule's no. An Add that
+                                        // fails after the use is nobody's decision against it.
+                                        if matches!(flow.phase, Phase::Consume { .. }) {
+                                            crate::link_join::end_yes(ctx, link, request, false)?;
+                                        }
                                         Phase::Refuse {
                                             redemption: Box::new(
                                                 crate::link_join::waiting(ctx, link, request)?.0,
@@ -1248,7 +1271,13 @@ impl Endpoint {
                 // An Add would be refused by now, so the ticket is not used up for it.
                 let (going, answer) = (flow.clone(), offer.clone());
                 if self
-                    .run(move |ctx| answer_lapsed(ctx, &going, &answer))
+                    .run(move |ctx| {
+                        let lapsed = answer_lapsed(ctx, &going, &answer)?;
+                        if !lapsed {
+                            may_admit(ctx, &going)?;
+                        }
+                        Ok(lapsed)
+                    })
                     .await?
                 {
                     return self
@@ -1282,6 +1311,7 @@ impl Endpoint {
                 used?;
                 return self
                     .end_step(began, move |ctx| {
+                        may_admit(ctx, &flow)?;
                         let pending = space::admit(ctx, offer)?;
                         flow.phase = Phase::Commit { requester, pending };
                         store(ctx, &flow)
@@ -1406,6 +1436,7 @@ impl Endpoint {
                                 if flow.link.is_some() && answer_lapsed(ctx, &flow, &offer)? {
                                     return give_up(ctx, &mut flow);
                                 }
+                                may_admit(ctx, &flow)?;
                                 flow.phase = if flow.link.is_some() {
                                     let grant = space::link_grant(ctx, &offer)?;
                                     let consume = grant
@@ -1539,6 +1570,8 @@ const USE_PENDING: &str =
     "the link's creator, who lets this device in once the server has confirmed the use of the link";
 /// The same after a few tries. Only the exchange's deadline ends it then, or the person.
 const TICKET_MAY_BE_GONE: &str = "the link's server, which again and again did not find the link or was too slow to look it up; this device goes on trying until the deadline, and `rtk request cancel` stops it; if the link ended or was used up, ask for a new one";
+/// What the creator of a link reads that may let nobody in at the moment.
+const INVITE_WITHHELD: &str = "this device's right to invite, which is withheld while a recovery of your identity can be objected to, or while the device is below what the space asks of whoever invites";
 /// What somebody reads whose join waits because the space holds a device the log no longer lists.
 const DEVICE_GONE: &str = "the space to remove a device that one of its members no longer has; if this request ends before that, ask to join again afterwards";
 
