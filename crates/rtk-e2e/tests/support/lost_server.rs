@@ -236,6 +236,10 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     hears_once(&erin, &extra);
     let seen = found(&erin, &extra)[0]["message"]["seq"].as_u64().unwrap();
     sender_daemon.stop();
+    // Startup reads the signed burn head while the old server still has the suffix.
+    erin_daemon.stop();
+    let warnings = erin.disk.path().join("daemon-warnings");
+    let erin_daemon = erin.daemon_with_stderr(std::fs::File::create(&warnings).unwrap().into());
     let done = old.machine.done(&["enroll", "--cancel-ticket", &cancelled]);
     assert!(done["note"].is_string(), "{done}");
     let (carol, carol_daemon, carol_id, _) = old.enroll_person();
@@ -363,6 +367,11 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     }
     // The restored conversation still exists. The missing interval must
     // cover the actual message Erin read and exclude the one in the backup.
+    // Ask for a live authority refresh instead of waiting for the periodic one.
+    // The declaration itself may be held. Check the daemon's signed-head
+    // warning too, since the cursor alone could produce the recovery report.
+    let args = json!({"space": shortened}).to_string();
+    erin.rtk(&["egress", "refresh", "--args", &args]);
     let recovery = ["space", "recovery", &shortened];
     let loss = erin.wait_for(&recovery, |status| {
         assert!(status["contradiction"].is_null(), "{status}");
@@ -372,6 +381,16 @@ fn a_server_comes_back_after_its_machine_is_lost() {
             .find(|loss| loss["scope"] == "space")
             .cloned()
     });
+    assert!(
+        std::fs::read_to_string(warnings)
+            .unwrap()
+            .lines()
+            .any(
+                |line| line.contains("broker-record-regressed: shorter signed burn coverage")
+                    && line.contains(&shortened)
+            ),
+        "no shorter signed head for {shortened}"
+    );
     let end = loss["broker"].as_u64().unwrap();
     assert!(
         kept <= end && end < seen && seen <= loss["held"].as_u64().unwrap(),
