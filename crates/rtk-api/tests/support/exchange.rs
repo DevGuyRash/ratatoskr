@@ -95,6 +95,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::SpaceInviteWithdraw(args) => unary::<ops::SpaceInviteWithdraw>(client, args),
         Request::SpaceRemove(args) => unary::<ops::SpaceRemove>(client, args),
         Request::SpaceFork(args) => unary::<ops::SpaceFork>(client, args),
+        Request::SpaceSuccession(args) => unary::<ops::SpaceSuccession>(client, args),
         Request::SpaceRecovery(args) => unary::<ops::SpaceRecovery>(client, args),
         Request::SpaceRecover(args) => unary::<ops::SpaceRecover>(client, args),
         Request::ReportOffer(args) => unary::<ops::ReportOffer>(client, args),
