@@ -605,9 +605,29 @@ async fn derivatives<P, J>(
                     1 + before
                 }
             );
-            join(pki, &alice, &a, &carol, destination).await;
+            // The old session must not consume the new Add before the Welcome.
+            c.stop().await.unwrap();
+            let invite = alice
+                .endpoint
+                .invite(destination, carol.principal)
+                .await
+                .unwrap();
+            let offer = match carol.endpoint.consider_invitation(invite).await.unwrap() {
+                rtk_sdk::JoinDecision::Offer(offer) => *offer,
+                rtk_sdk::JoinDecision::Held { .. } => {
+                    common::accept_from_airlock(&carol, destination).await
+                }
+                rtk_sdk::JoinDecision::Declined => panic!("return declined"),
+            };
+            let pending = alice.endpoint.admit(offer).await.unwrap();
+            a.wait_accepted(pending.commit, WAIT).await.unwrap();
+            let welcome = alice.endpoint.welcome(pending).await.unwrap();
+            carol.endpoint.accept_welcome(welcome).await.unwrap();
+            let back = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+            back.connected(WAIT).await.unwrap();
             clock.advance(DurationMs::from_secs(20));
-            c.burn_copies().await.unwrap();
+            back.burn_copies().await.unwrap();
+            back.close().await;
             assert_eq!(
                 attempts.load(SeqCst),
                 before + 1,
