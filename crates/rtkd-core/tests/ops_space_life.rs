@@ -2194,3 +2194,80 @@ async fn a_queued_child_claim_is_fenced_after_an_admission() {
     drop(runtime);
     life.close().await;
 }
+
+/// §6.5, §14.4. Only a live child lease delays the stop. A later
+/// decline is itself evidence that the remaining executor stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_leases_are_checked_when_the_parent_cancellation_arrives() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let space = life.space();
+    let parent = life.ask(239, None).await;
+    let lapsed = life.ask_under(240, None, Some(parent)).await;
+    let running = life.ask_under(241, None, Some(parent)).await;
+    let worker = life.f.members[1].endpoint();
+    let owner = life.f.members[0].endpoint();
+    let thread = life.thread().await;
+    let generation = rtk_types::Generation(1);
+    let start = async |request, text, lease| {
+        let input = life
+            .about(
+                0,
+                request,
+                text,
+                Some(BurnTrigger::OnOperationalClose),
+                None,
+            )
+            .await;
+        until(async || worker.body(input).await.is_ok()).await;
+        let claim = worker
+            .claim_for(space, thread, request, generation, lease)
+            .await
+            .unwrap();
+        life.accepted(1, claim).await;
+        input
+    };
+    let first = start(lapsed, "lapsed input", DurationMs::from_secs(1)).await;
+    let second = start(running, "running input", DurationMs::from_mins(5)).await;
+    // The first claim was sequenced before the wait began.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let cancel = owner
+        .safety_control(
+            space,
+            rtk_delivery::SafetyCommand::Cancel {
+                request: parent,
+                cleanup: vec![],
+                reason: "stop both".into(),
+            },
+        )
+        .await
+        .unwrap();
+    life.accepted(0, cancel).await;
+    assert!(worker.body(second).await.is_ok());
+    assert!(life.host(second).await.is_some());
+    let Some(rtk_delivery::SafetyView::Cancellation(done)) =
+        worker.cancellation(space, lapsed).await.unwrap()
+    else {
+        panic!("missing cancellation")
+    };
+    assert_eq!(done.state(), rtk_delivery::CancellationState::CleanedUp);
+    assert_eq!(
+        worker
+            .request_snapshot(space, lapsed)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        rtk_delivery::RequestState::OperationallyClosed
+    );
+    until(async || life.host(first).await.is_none()).await;
+    life.gone(1, first).await;
+    let release = worker
+        .release_claim(space, thread, running, generation)
+        .await
+        .unwrap();
+    life.accepted(1, release).await;
+    until(async || life.host(second).await.is_none()).await;
+    life.gone(1, second).await;
+    life.close().await;
+}
