@@ -940,18 +940,39 @@ struct Charges {
     pending: u64,
 }
 
-fn sender_key(entry: &InboxEntry) -> Vec<u8> {
-    [
-        entry.message.space.as_bytes().as_slice(),
-        entry.sender.as_bytes(),
-    ]
-    .concat()
+fn sender_key(space: SpaceId, sender: PrincipalId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), sender.as_bytes()].concat()
 }
 
 fn window_key(entry: &InboxEntry, start: rtk_types::Timestamp) -> Vec<u8> {
-    let mut key = sender_key(entry);
+    let mut key = sender_key(entry.message.space, entry.sender);
     key.extend_from_slice(&start.as_millis().to_be_bytes());
     key
+}
+
+/// A role or grant can move the end of the active interval. Never move
+/// the origin or lose the payments in it (§11.3).
+pub(crate) fn realign_windows(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
+    for &sender in record.policy.rights.keys() {
+        if let Some((key, mut charges)) = ctx
+            .tx
+            .last::<Charges>(ROLE_CHARGES, &sender_key(record.space, sender))?
+        {
+            let end = charges.window.end();
+            if ctx.now < end {
+                charges.window.realign(
+                    ctx.now,
+                    crate::authority::wake_limits(&record.policy, sender, ctx.now).window(),
+                );
+            }
+            if charges.pending == 0 && ctx.now >= charges.window.end() {
+                ctx.tx.delete(ROLE_CHARGES, &key)?;
+            } else if end != charges.window.end() {
+                ctx.tx.put(ROLE_CHARGES, &key, &charges)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Delivery is sequenced. Only the latest interval can receive more grants.
@@ -967,24 +988,23 @@ pub(crate) fn register_window(
         return Ok(());
     };
     let tx = ctx.tx;
-    let prior = tx.last::<Charges>(ROLE_CHARGES, &sender_key(entry))?;
+    let prior = tx.last::<Charges>(ROLE_CHARGES, &sender_key(entry.message.space, entry.sender))?;
     let signed = crate::authority::wake_limits(&record.policy, entry.sender, at);
-    let mut rights = WakeRights::none();
-    signed.apply(&mut rights);
     // A stale projection can still have a longer interval. Never let a
     // shorter broker interval reset the counter before the signed role allows.
-    if duration < rights.role_window() {
+    if duration < signed.window() {
         return Ok(());
     }
-    let previous = prior.as_ref().map(|(_, c)| c.window);
-    if previous.is_some_and(|w| start < w.start()) {
-        return Ok(());
+    let mut previous = prior.as_ref().map(|(_, c)| c.window);
+    if let Some(window) = &mut previous {
+        window.realign(at, duration);
+        if start < window.start() || (start < window.end() && start != window.start()) {
+            return Ok(());
+        }
     }
-    let active = previous.and_then(|w| w.adjusted(at, duration));
-    if active.is_some_and(|w| w.start() != start) {
-        return Ok(());
-    }
-    let Some(window) = rtk_wake::DispatchWindow::select(at, start, duration, active) else {
+    let Some(window) =
+        rtk_wake::DispatchWindow::select(at, start, duration, previous.filter(|w| w.end() > start))
+    else {
         return Ok(());
     };
     let mut pending = 0;
@@ -1020,7 +1040,12 @@ fn finish_window(tx: &Tx<'_>, entry: &mut InboxEntry, paid: bool) -> Result<()> 
         .ok_or_else(|| crate::store::corrupt("wake interval"))?;
     if charges.pending == 0
         && !tx
-            .scan_after::<Charges>(ROLE_CHARGES, &sender_key(entry), Some(&key), 1)?
+            .scan_after::<Charges>(
+                ROLE_CHARGES,
+                &sender_key(entry.message.space, entry.sender),
+                Some(&key),
+                1,
+            )?
             .is_empty()
     {
         return tx.delete(ROLE_CHARGES, &key);
@@ -1258,9 +1283,9 @@ fn gate(
         local_ceiling = local_ceiling.min(paid);
     }
     let window = match entry.pending_window {
-        Some(end) => ctx
+        Some(start) => ctx
             .tx
-            .get::<Charges>(ROLE_CHARGES, &window_key(entry, end))?
+            .get::<Charges>(ROLE_CHARGES, &window_key(entry, start))?
             .map(|c| c.window),
         None => None,
     };

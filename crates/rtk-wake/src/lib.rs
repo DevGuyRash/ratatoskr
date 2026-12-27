@@ -563,13 +563,12 @@ impl DispatchWindow {
         self.start
     }
 
-    /// Adjust a live window at its original start. Never revive an expired one.
-    pub fn adjusted(mut self, now: Timestamp, duration: DurationMs) -> Option<Self> {
-        if now >= self.end {
-            return None;
+    /// A signed edit changes the end of a live window, keeping its origin
+    /// and usage. An interval that already closed cannot be revived.
+    pub fn realign(&mut self, now: Timestamp, duration: DurationMs) {
+        if now < self.end {
+            self.end = self.start.saturating_add(duration);
         }
-        self.end = self.start.saturating_add(duration);
-        (now < self.end).then_some(self)
     }
 
     /// The exclusive upper bound of the interval.
@@ -838,8 +837,11 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
     let duration = rights.role_window();
     let window = budgets
         .role_charges
-        .get(&sender)
-        .and_then(|w| w.adjusted(now, duration))
+        .get_mut(&sender)
+        .and_then(|w| {
+            w.realign(now, duration);
+            (now < w.end).then_some(*w)
+        })
         .unwrap_or(DispatchWindow {
             start: now,
             end: now.saturating_add(duration),
@@ -1780,6 +1782,15 @@ pub struct WakeHistory {
 }
 
 impl WakeHistory {
+    /// Apply changes at publication even when nobody asks for another
+    /// wake before the old deadline (§11.3).
+    pub fn realign(&mut self, at: Timestamp, duration: impl Fn(PrincipalId) -> DurationMs) {
+        self.role_charges.retain(|sender, window| {
+            window.realign(at, duration(*sender));
+            at < window.end
+        });
+    }
+
     pub fn capture(
         budgets: &WakeBudgetLedger,
         coalescer: &WakeCoalescer,

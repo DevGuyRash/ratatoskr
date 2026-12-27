@@ -6623,6 +6623,25 @@ where
             let record = LogRecord::Notice(notice);
             let item = txn.append_ciphertext(key, record.encode()?).await?;
             if item.seq == state.next_seq {
+                // Realign together with the policy notice, including the checkpoint
+                // version that makes every actor reload under the fence.
+                if let LogRecord::Notice(NoticeRecord {
+                    notice: Notice::Policy(policy) | Notice::Floor { policy, .. },
+                    accepted_at,
+                    ..
+                }) = &record
+                    && let Some(bytes) = txn.get(StateTable::Registers, wake_history_key()).await?
+                {
+                    let mut history: rtk_wake::WakeHistory = decode(&bytes)?;
+                    history.realign(*accepted_at, |sender| {
+                        policy
+                            .wake_limits_at(sender, *accepted_at)
+                            .map_or(rtk_wake::ROLE_WINDOW, |limits| limits.window())
+                    });
+                    txn.put(StateTable::Registers, wake_history_key(), encode(&history)?)
+                        .await?;
+                    state.wake_seq = Some(item.seq);
+                }
                 state.next_seq = Seq(item.seq.0 + 1);
                 self.queue_pointers(&mut txn, &record, item.seq, DeviceId::from_bytes([0; 16]))
                     .await?;

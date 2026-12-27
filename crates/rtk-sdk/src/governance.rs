@@ -768,6 +768,7 @@ pub(crate) fn apply_grant_revocation(
         current.policy.unsequenced.retain(|_, own| !own.is_empty());
     } else {
         retire(ctx, &mut current.policy, named, at)?;
+        crate::dispatch::realign_windows(ctx, &current)?;
     }
     space::store(ctx.tx, &current)
 }
@@ -1185,6 +1186,7 @@ pub(crate) fn apply_role_edit(
     record.policy.departed.roles.remove(&role);
     record.policy.roles.insert(role, signed);
     prune_grants(ctx, &mut record.policy, ctx.now)?;
+    crate::dispatch::realign_windows(ctx, &record)?;
     space::store(ctx.tx, &record)?;
     Ok(match audit.kind() {
         rtk_policy::RoleEditKind::Tightening | rtk_policy::RoleEditKind::Noop => Effect::Bounded,
@@ -1460,6 +1462,7 @@ pub(crate) fn apply_grant_issuance(
         return Err(Outcome::Overloaded.into());
     }
     record.policy.grants.push(signed);
+    crate::dispatch::realign_windows(ctx, &record)?;
     space::store(ctx.tx, &record)
 }
 

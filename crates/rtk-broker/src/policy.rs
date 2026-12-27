@@ -701,6 +701,13 @@ pub struct WakeLimits {
 }
 
 impl WakeLimits {
+    /// The shared counting interval of the projected sender restrictions.
+    pub fn window(&self) -> rtk_types::DurationMs {
+        let mut rights = WakeRights::none();
+        self.apply(&mut rights);
+        rights.role_window()
+    }
+
     pub fn apply(&self, rights: &mut WakeRights) {
         if let Some(ceiling) = self.direct.ceiling {
             rights.ceiling = rights.ceiling.min(ceiling);
