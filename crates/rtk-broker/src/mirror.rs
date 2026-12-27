@@ -648,92 +648,109 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
         heads.check_extension(Some(&interrupted), SystemClock.now())?;
         include(&interrupted)?;
     }
-    let mut unchecked = Vec::new();
-    for pin in config.federation.iter().flat_map(|f| &f.peers) {
-        if matches!(source, Source::Partner(name) if name==pin.name) {
-            continue;
-        }
-        let Ok(Ok((_, other))) = tokio::time::timeout(
-            Duration::from_secs(15),
-            crate::federation::Fetch::connect(config, &pin.name, &keys),
-        )
-        .await
-        else {
-            unchecked.push(pin.name.clone());
-            continue;
-        };
-        if other.policy != expected.policy || other.log_key != expected.log_key {
-            return Err(invalid());
-        }
-        other.check_extension(None, SystemClock.now())?;
-        if let Some((kind, h)) = streams(&other).find(|(kind, h)| {
-            positions
-                .get(&(*kind, h.scope))
-                .is_none_or(|pos| *pos < h.position)
-        }) {
-            return Err(BrokerError::Config(format!(
-                "{} is ahead. Preserve its copy and recover through {} {:?} position {}",
-                pin.name,
-                if kind { "evidence" } else { "authority" },
-                h.scope,
-                h.position
-            )));
-        }
-        heads.check_extension(Some(&other), SystemClock.now())?;
-        include(&other)?;
-    }
     let dir = tempfile::tempdir_in(&config.state.dir).map_err(|_| invalid())?;
     let staging = database(&dir.path().join("download"))?;
     staging.execute_batch("BEGIN").map_err(storage)?;
-    let mut counts = [0u64; 2];
-    for (kind, end) in streams(&heads) {
-        let mut before = JournalHead::genesis(end.scope);
-        let stream = encode(&(kind, end.scope))?;
-        for position in 1..=end.position {
-            let gap = || BrokerError::MirrorGap {
-                kind: if kind { "evidence" } else { "authority" },
-                scope: end.scope,
-                position,
-                end: end.position,
-            };
-            let bytes = match &mut peer {
-                Transfer::Link(link) => {
-                    let missing = || {
-                        BrokerError::Config(format!(
-                            "partner transfer stopped at position {position} of {} in {:?}. The entry may be missing or the connection interrupted",
-                            end.position, end.scope
-                        ))
-                    };
-                    tokio::time::timeout(Duration::from_secs(60), link.parts(false))
-                        .await
-                        .map_err(|_| missing())?
-                        .map_err(|_| missing())?
-                }
-                Transfer::File(input) => record(input, MAX_SEALED).map_err(|_| gap())?,
-            };
-            before = opened(&keys, kind, before, end, &bytes)
-                .map_err(|_| gap())?
-                .head();
-            if let Some(hash) = anchors.get(&(kind, end.scope, position))
-                && *hash != before.hash
-            {
-                return Err(gap());
+    // Never leave an open copy stream idle while another partner answers.
+    // Stage privately, then check every anchored position before opening the destinations.
+    let compare = async {
+        let mut unchecked = Vec::new();
+        for pin in config.federation.iter().flat_map(|f| &f.peers) {
+            if matches!(source, Source::Partner(name) if name==pin.name) {
+                continue;
             }
-            staging
-                .execute(
-                    "INSERT INTO entries VALUES(?,?,?)",
-                    params![stream, column(position)?, bytes],
-                )
-                .map_err(storage)?;
-            counts[usize::from(kind)] += 1;
+            let Ok(Ok((_, other))) = tokio::time::timeout(
+                Duration::from_secs(15),
+                crate::federation::Fetch::connect(config, &pin.name, &keys),
+            )
+            .await
+            else {
+                unchecked.push(pin.name.clone());
+                continue;
+            };
+            if other.policy != expected.policy || other.log_key != expected.log_key {
+                return Err(invalid());
+            }
+            other.check_extension(None, SystemClock.now())?;
+            if let Some((kind, h)) = streams(&other).find(|(kind, h)| {
+                positions
+                    .get(&(*kind, h.scope))
+                    .is_none_or(|pos| *pos < h.position)
+            }) {
+                return Err(BrokerError::Config(format!(
+                    "{} is ahead. Preserve its copy and recover through {} {:?} position {}",
+                    pin.name,
+                    if kind { "evidence" } else { "authority" },
+                    h.scope,
+                    h.position
+                )));
+            }
+            heads.check_extension(Some(&other), SystemClock.now())?;
+            include(&other)?;
         }
-        if before.hash != end.hash {
-            return Err(invalid());
+        Ok::<_, BrokerError>(unchecked)
+    };
+    let download = async {
+        let mut counts = [0u64; 2];
+        for (kind, end) in streams(&heads) {
+            let mut before = JournalHead::genesis(end.scope);
+            let stream = encode(&(kind, end.scope))?;
+            for position in 1..=end.position {
+                let gap = || BrokerError::MirrorGap {
+                    kind: if kind { "evidence" } else { "authority" },
+                    scope: end.scope,
+                    position,
+                    end: end.position,
+                };
+                let bytes = match &mut peer {
+                    Transfer::Link(link) => {
+                        let missing = || {
+                            BrokerError::Config(format!(
+                                "partner transfer stopped at position {position} of {} in {:?}. The entry may be missing or the connection interrupted",
+                                end.position, end.scope
+                            ))
+                        };
+                        tokio::time::timeout(Duration::from_secs(60), link.parts(false))
+                            .await
+                            .map_err(|_| missing())?
+                            .map_err(|_| missing())?
+                    }
+                    Transfer::File(input) => record(input, MAX_SEALED).map_err(|_| gap())?,
+                };
+                before = opened(&keys, kind, before, end, &bytes)
+                    .map_err(|_| gap())?
+                    .head();
+                staging
+                    .execute(
+                        "INSERT INTO entries VALUES(?,?,?)",
+                        params![stream, column(position)?, bytes],
+                    )
+                    .map_err(storage)?;
+                counts[usize::from(kind)] += 1;
+            }
+            if before.hash != end.hash {
+                return Err(invalid());
+            }
         }
-    }
-    if let Transfer::File(input) = &mut peer {
-        use std::io::Read;
-        if input.read(&mut [0]).map_err(|_| invalid())? != 0 {
+        if let Transfer::File(input) = &mut peer {
+            use std::io::Read;
+            if input.read(&mut [0]).map_err(|_| invalid())? != 0 {
+                return Err(invalid());
+            }
+        }
+        Ok::<_, BrokerError>(counts)
+    };
+    let (compared, downloaded) = tokio::join!(compare, download);
+    let unchecked = compared?;
+    let counts = downloaded?;
+    for ((kind, scope, position), hash) in anchors {
+        let actual = if position == 0 {
+            EntryHash::GENESIS
+        } else {
+            let item: Signed<Sealed> = decode(&lookup(&staging, kind, scope, position)?)?;
+            item.verify(&keys.verifying_key())?.head.hash
+        };
+        if actual != hash {
             return Err(invalid());
         }
     }
