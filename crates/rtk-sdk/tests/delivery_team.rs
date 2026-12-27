@@ -4384,8 +4384,9 @@ async fn delete_forks(case: ForkCase) {
         rtk_broker::wire::ops::BURN,
         Box::new(move |_, _, frame| {
             let burn = frame.open::<rtk_broker::wire::BurnSubmit>().unwrap();
-            seen.lock().unwrap().push(burn.request.statement.target);
-            Err(Outcome::PolicyDenied)
+            seen.lock().unwrap().push(burn.request);
+            // Deliver the signed confirmation through the feed below.
+            Err(Outcome::TimedOut)
         }),
     );
     let feed = team
@@ -4394,15 +4395,17 @@ async fn delete_forks(case: ForkCase) {
         .await;
     endpoint.apply_feeds(feed).await.unwrap();
     team.a.burn_copies().await.unwrap();
-    assert_eq!(
-        *requested.lock().unwrap(),
-        expected.into_iter().collect::<Vec<_>>()
-    );
+    let requests = std::mem::take(&mut *requested.lock().unwrap());
+    assert_eq!(requests.len(), usize::from(expected.is_some()));
     if let Some(copy) = expected {
         let feed = team
             .pki
             .global_burn(&team.broker, &team.alice, copy, 4)
             .await;
+        assert_eq!(
+            feed.statement.tombstones[0].statement.burn_authorization,
+            rtk_proto::BurnAuthorization::Explicit(requests[0].clone())
+        );
         endpoint.apply_feeds(feed).await.unwrap();
         assert!(!endpoint.message_tombstones(copy).await.unwrap().is_empty());
     }

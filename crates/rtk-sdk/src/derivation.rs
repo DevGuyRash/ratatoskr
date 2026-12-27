@@ -2071,7 +2071,8 @@ fn retire_burn(ctx: &Ctx<'_>, key: &[u8]) -> Result<()> {
 // A lower floor can make a scheduled burn due earlier. A policy change
 // never shortens the backoff from a failed submission.
 pub(crate) fn reconsider_burns(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
-    for (key, (due, attempts, floor)) in tx.scan::<BurnRetry>(BURN_RETRY, space.as_bytes())? {
+    for key in tx.keys_after(BURN_RETRY, space.as_bytes(), &[], usize::MAX)? {
+        let (due, attempts, floor) = retry_for(tx, &key);
         if floor.is_some() {
             tx.delete(BURN_ORDER, &order_key(&key, due.as_millis()))?;
             set_retry(tx, &key, (Timestamp::UNIX_EPOCH, attempts, floor))?;
@@ -2082,11 +2083,17 @@ pub(crate) fn reconsider_burns(tx: &crate::store::Tx<'_>, space: SpaceId) -> Res
 
 // A new Welcome starts after the old deliveries. Keep their routing rows
 // while away and resume them only once membership is restored.
-pub(crate) fn readmitted(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    for (key, _) in ctx.tx.scan::<Watch>(WATCH, space.as_bytes())? {
+pub(crate) fn readmitted(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    for key in ctx
+        .tx
+        .keys_after(WATCH, space.as_bytes(), &[], usize::MAX)?
+    {
         schedule(ctx.tx, &key, ctx.now)?;
     }
-    for (key, _) in ctx.tx.scan::<MessageRef>(BURNS, space.as_bytes())? {
+    for key in ctx
+        .tx
+        .keys_after(BURNS, space.as_bytes(), &[], usize::MAX)?
+    {
         let due = retry_for(ctx.tx, &key).0.as_millis();
         ctx.tx.put(BURN_ORDER, &order_key(&key, due), &due)?;
     }
@@ -2130,14 +2137,14 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
     let mut ready = Vec::new();
     // Index outstanding rows from before the due-time queue once.
     if !ctx.tx.exists(POLL, BURN_ORDER.as_bytes())? {
-        for key in ctx.tx.keys_after(BURNS, &[], usize::MAX)? {
+        for key in ctx.tx.keys_after(BURNS, &[], &[], usize::MAX)? {
             let due = retry_for(ctx.tx, &key).0.as_millis();
             ctx.tx.put(BURN_ORDER, &order_key(&key, due), &due)?;
         }
         ctx.tx.put(POLL, BURN_ORDER.as_bytes(), &())?;
     }
     while ready.len() < 8 {
-        let Some(ordered) = ctx.tx.keys_after(BURN_ORDER, &[], 1)?.pop() else {
+        let Some(ordered) = ctx.tx.keys_after(BURN_ORDER, &[], &[], 1)?.pop() else {
             break;
         };
         let Some((stamp, key)) = ordered.split_first_chunk::<8>() else {
@@ -2148,7 +2155,10 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
             break;
         }
         ctx.tx.delete(BURN_ORDER, &ordered)?;
-        let (_, attempts, waiting_for) = retry_for(ctx.tx, key);
+        let (due, attempts, waiting_for) = retry_for(ctx.tx, key);
+        if due > ctx.now {
+            continue;
+        }
         let spread = 1 + u64::from_be_bytes(ctx.random()) % 5_000;
         match copy_state(ctx, key) {
             Ok(CopyState::Away) => continue,
@@ -2267,7 +2277,7 @@ fn due_copies<T: Serialize + serde::de::DeserializeOwned>(
     now: Timestamp,
 ) -> Result<Vec<T>> {
     let mut copies = Vec::new();
-    for ordered in tx.keys_after(ORDER, &[], 32)? {
+    for ordered in tx.keys_after(ORDER, &[], &[], 32)? {
         let Some((stamp, key)) = ordered.split_first_chunk::<8>() else {
             tx.delete(ORDER, &ordered)?;
             continue;
@@ -2293,9 +2303,9 @@ fn next_page<T: Serialize + serde::de::DeserializeOwned>(
     queue: &str,
 ) -> Result<Vec<(Vec<u8>, T)>> {
     let after = tx.get::<Vec<u8>>(POLL, queue.as_bytes())?;
-    let mut keys = tx.keys_after(queue, after.as_deref().unwrap_or_default(), 8)?;
+    let mut keys = tx.keys_after(queue, &[], after.as_deref().unwrap_or_default(), 8)?;
     if keys.is_empty() && after.is_some() {
-        keys = tx.keys_after(queue, &[], 8)?;
+        keys = tx.keys_after(queue, &[], &[], 8)?;
     }
     if let Some(key) = keys.last() {
         tx.put(POLL, queue.as_bytes(), key)?;
