@@ -2322,6 +2322,8 @@ struct Given {
     device: rtk_types::DeviceId,
     ceremony: Option<Ceremony>,
     devices: History,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posture: Option<Signed<rtk_sdk::MemberPosture>>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Ceremony {
