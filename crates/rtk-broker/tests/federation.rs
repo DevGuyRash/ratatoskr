@@ -6616,6 +6616,13 @@ async fn sender_resume(env: Env) {
 }
 
 async fn real_snapshot(env: Env) {
+    real_snapshot_once(env).await;
+    for _ in 1..10 {
+        real_snapshot_once(Env::new(common::Backend::Sqlite).await.unwrap()).await;
+    }
+}
+
+async fn real_snapshot_once(env: Env) {
     let ca = PeerCa::new();
     let foreign = Org::new(false);
     let a_site = Site::main(&env, &ca, "snapshot-a.peers.test", env.org.id, "a.example");
