@@ -54190,6 +54190,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",

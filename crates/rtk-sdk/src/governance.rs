@@ -2269,6 +2269,22 @@ impl crate::BrokerClient {
         expiry: Timestamp,
         thread: Option<rtk_types::ThreadId>,
     ) -> Result<CapabilityRef> {
+        self.issue_grant_with_publication(space, principal, holder, rights, expiry, thread)
+            .await
+            .map(|(capability, _)| capability)
+    }
+
+    /// Return the reference even if a wake grant still awaits sequencing or its broker
+    /// projection. A pending update is no reason to mint the same grant twice.
+    pub async fn issue_grant_with_publication(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        holder: VerifyingKey,
+        rights: BTreeSet<Right>,
+        expiry: Timestamp,
+        thread: Option<rtk_types::ThreadId>,
+    ) -> Result<(CapabilityRef, Option<SdkError>)> {
         let (applied, policy, membership) = self
             .endpoint
             .run(move |ctx| {
@@ -2304,17 +2320,22 @@ impl crate::BrokerClient {
                 Some((applied, policy, membership)),
             )
             .await?;
-        if align {
-            self.wait_accepted(queued, std::time::Duration::from_secs(20))
-                .await?;
-            // Maintenance retries if this member cannot publish or the broker disconnects.
-            self.endpoint
-                .align_broker_rights(self, space)
-                .await
-                .map_err(|error| {
-                    SdkError::GrantPublicationPending(rtk_types::HasOutcome::outcome(&error))
-                })?;
+        if !align {
+            return Ok((capability, None));
         }
-        Ok(capability)
+        if let Err(error) = self
+            .wait_accepted(queued, std::time::Duration::from_secs(20))
+            .await
+        {
+            match self.endpoint.outbox_status(queued).await? {
+                crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_) => {
+                    return Ok((capability, Some(Outcome::DurablyQueued.into())));
+                }
+                crate::OutboxStatus::Failed(_) => return Err(error),
+                crate::OutboxStatus::Accepted { .. } => {}
+            }
+        }
+        let pending = self.endpoint.align_broker_rights(self, space).await.err();
+        Ok((capability, pending))
     }
 }

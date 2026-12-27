@@ -515,15 +515,18 @@ impl Endpoint {
                     .tx
                     .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
                 else {
-                    return Ok((None, false));
+                    return Err(Outcome::PolicyInputStale.into());
                 };
                 let mut policy = project_rights(ctx, &record, &held)?;
-                let mine = held.rights_of(ctx.principal()?);
-                if policy == held
-                    || !record.is_operational()
-                    || !(holds(&mine, rights::ADMIN) || holds(&mine, rights::ROLE_EDIT))
-                {
+                if policy == held {
                     return Ok((None, false));
+                }
+                if !record.is_operational() {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                let mine = held.rights_at(ctx.principal()?, ctx.now);
+                if !(holds(&mine, rights::ADMIN) || holds(&mine, rights::ROLE_EDIT)) {
+                    return Err(SdkError::PublisherNeeded);
                 }
                 let pending =
                     !holds(&mine, rights::ADMIN) && policy.retain_wake_limits(&held, ctx.now);
@@ -543,7 +546,7 @@ impl Endpoint {
                 client.request(change, Duration::from_secs(10)).await?;
         }
         if pending {
-            return Err(Outcome::PolicyDenied.into());
+            return Err(SdkError::AdministratorNeeded);
         }
         Ok(change.is_some())
     }

@@ -451,10 +451,10 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(domain)?
             };
-            let capability = match endpoint
+            let (capability, pending) = endpoint
                 .sequencer()
                 .await?
-                .issue_grant(
+                .issue_grant_with_publication(
                     input.space,
                     input.principal,
                     holder,
@@ -463,30 +463,25 @@ pub(super) async fn dispatch(
                     input.thread,
                 )
                 .await
-            {
-                Ok(capability) => capability,
-                Err(rtk_sdk::SdkError::GrantPublicationPending(outcome)) => {
-                    return crate::api::reported(
-                        operation,
-                        outcome,
-                        None,
-                        Some(
-                            "Grant accepted. Broker update pending. Looser wake limits need an administrator.",
-                        ),
-                    );
-                }
-                Err(error) => return Err(domain(error)),
+                .map_err(domain)?;
+            let result = rtk_api::dto::GrantView {
+                principal: input.principal,
+                rights: input.rights,
+                expiry: input.expiry,
+                capability_ref: rtk_api::dto::Rce::new(&capability)
+                    .map_err(|_| Error::malformed("capability reference"))?,
             };
-            crate::api::completed(
-                operation,
-                rtk_api::dto::GrantView {
-                    principal: input.principal,
-                    rights: input.rights,
-                    expiry: input.expiry,
-                    capability_ref: rtk_api::dto::Rce::new(&capability)
-                        .map_err(|_| Error::malformed("capability reference"))?,
-                },
-            )
+            match pending {
+                Some(rtk_sdk::SdkError::Outcome(Outcome::DurablyQueued)) => crate::api::done_but(
+                    operation,
+                    result,
+                    "Grant queued. Space acceptance is pending. Keep the reference and do not issue it again.",
+                ),
+                Some(error) => {
+                    crate::api::done_but(operation, result, &publication_pending(&error))
+                }
+                None => crate::api::completed(operation, result),
+            }
         }
         (OperationId::ConsentList, Request::ConsentList(input)) => {
             let principal = input.principal.unwrap_or(endpoint.principal());
@@ -875,6 +870,17 @@ fn stated(
     }
 }
 
+fn publication_pending(error: &rtk_sdk::SdkError) -> String {
+    let next = match error {
+        rtk_sdk::SdkError::PublisherNeeded =>
+            "A role editor’s or administrator’s device will update the broker when it next synchronizes.".to_owned(),
+        rtk_sdk::SdkError::AdministratorNeeded =>
+            "An administrator’s device must publish the looser wake limits.".to_owned(),
+        _ => format!("Broker update unconfirmed ({}). An authorized device will retry on synchronization.", error.outcome()),
+    };
+    format!("The space accepted the change. Devices apply it as they receive it. {next}")
+}
+
 /// Wait for `queued`, a change of `space`'s authority, to be sequenced, and bring the rights the
 /// sequencer enforces in line with it (PRD §11.3). Offline, or where this member may not align
 /// them, the next maintenance round of a member that may does.
@@ -910,14 +916,7 @@ pub(super) async fn change_answer(
                 .align_broker_rights(&client, space)
                 .await
             {
-                return crate::api::reported(
-                    operation,
-                    rtk_types::HasOutcome::outcome(&error),
-                    None,
-                    Some(
-                        "The space accepted the change. A broker update is pending. Looser wake limits need an administrator.",
-                    ),
-                );
+                return waiting(operation, &publication_pending(&error));
             }
             waiting(
                 operation,

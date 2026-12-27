@@ -288,6 +288,7 @@ impl OperationSpec {
                 | RoleEdit
                 | RoleReplaceAuthority
                 | AuthoritySet
+                | GrantIssue
                 | GrantRevoke
                 | JoinApprove
                 | ConsentNarrow
