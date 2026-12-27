@@ -591,9 +591,16 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
     world::shutdown(w).await;
 }
 
+enum WorkerAction {
+    ClaimBefore,
+    DeclineBefore,
+    DeclineAfter,
+}
+
 /// The requester queues its signed cancellation offline. The broker's order,
 /// including intervening claims and declines, decides when work stopped.
-async fn queued_cancel(claim_first: bool) {
+async fn queued_cancel(action: WorkerAction) {
+    let claim_first = matches!(action, WorkerAction::ClaimBefore);
     use rtk_delivery::SafetyCommand;
     let w = world::world().await;
     let space = world::bare_space(&w).await;
@@ -657,6 +664,14 @@ async fn queued_cancel(claim_first: bool) {
         )
         .await
         .unwrap();
+    let decline = async || {
+        let id = first
+            .endpoint
+            .release_claim(space, thread, request, Generation(1))
+            .await
+            .unwrap();
+        first_client.wait_accepted(id, WAIT).await.unwrap();
+    };
     let generation = Generation(2);
     if claim_first {
         let id = worker
@@ -664,13 +679,8 @@ async fn queued_cancel(claim_first: bool) {
             .await
             .unwrap();
         w.client.wait_accepted(id, WAIT).await.unwrap();
-    } else {
-        let id = first
-            .endpoint
-            .release_claim(space, thread, request, Generation(1))
-            .await
-            .unwrap();
-        first_client.wait_accepted(id, WAIT).await.unwrap();
+    } else if matches!(action, WorkerAction::DeclineBefore) {
+        decline().await;
     }
     let client = world::connect(&w, &bob);
     client.connected(WAIT).await.unwrap();
@@ -719,6 +729,10 @@ async fn queued_cancel(claim_first: bool) {
                 assert!(stored().await);
             }
         }
+    } else if matches!(action, WorkerAction::DeclineAfter) {
+        assert!(worker.body(target).await.is_ok());
+        assert!(stored().await);
+        decline().await;
     }
     eventually(worker, || async {
         !stored().await && !worker.message_tombstones(target).await.unwrap().is_empty()
@@ -728,6 +742,15 @@ async fn queued_cancel(claim_first: bool) {
         worker.body(target).await.unwrap_err().outcome(),
         Outcome::TargetBurned
     );
+    assert_eq!(
+        worker
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        RequestState::OperationallyClosed
+    );
     first_client.close().await;
     client.close().await;
     world::shutdown(w).await;
@@ -735,10 +758,15 @@ async fn queued_cancel(claim_first: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_cancellation_waits_for_the_intervening_holder_to_stop() {
-    queued_cancel(true).await;
+    queued_cancel(WorkerAction::ClaimBefore).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_cancellation_closes_after_an_intervening_decline() {
-    queued_cancel(false).await;
+    queued_cancel(WorkerAction::DeclineBefore).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_cancellation_closes_when_the_holder_declines() {
+    queued_cancel(WorkerAction::DeclineAfter).await;
 }
