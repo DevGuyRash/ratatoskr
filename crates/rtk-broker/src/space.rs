@@ -262,6 +262,7 @@ pub(crate) enum Command {
         reply: oneshot::Sender<BrokerResult<Accepted>>,
     },
     BridgeHandoffs {
+        visibility: crate::session::Visibility,
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<crate::wire::BridgeHandoffs>>,
     },
@@ -1801,8 +1802,12 @@ where
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
-            Command::BridgeHandoffs { caller, reply } => {
-                let _ = reply.send(self.bridge_handoffs(&caller).await);
+            Command::BridgeHandoffs {
+                caller,
+                visibility,
+                reply,
+            } => {
+                let _ = reply.send(self.bridge_handoffs(&caller, &visibility).await);
             }
             Command::Readmitters { caller, reply } => {
                 let _ = reply.send(self.readmitters(&caller));
@@ -6478,7 +6483,11 @@ where
 
     /// What waits for the caller: invitations to attachments that stand when it is the bridge,
     /// offers when it is the registrant. Nothing else about any handoff is visible.
-    async fn bridge_handoffs(&self, caller: &Caller) -> BrokerResult<crate::wire::BridgeHandoffs> {
+    async fn bridge_handoffs(
+        &self,
+        caller: &Caller,
+        visibility: &crate::session::Visibility,
+    ) -> BrokerResult<crate::wire::BridgeHandoffs> {
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
@@ -6490,17 +6499,21 @@ where
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let now = self.now();
+        let mut entitled = self.member(caller).is_ok();
+        if entitled {
+            visibility.established();
+        }
         let mut handoffs = crate::wire::BridgeHandoffs::default();
-        let Some(bytes) = self
+        let index: BTreeMap<rtk_types::RegistrationId, Timestamp> = self
             .shared
             .journals
             .primary
             .read_register(self.space, bridge_handoff_index_key())
             .await?
-        else {
-            return Ok(handoffs);
-        };
-        let index: BTreeMap<rtk_types::RegistrationId, Timestamp> = decode(&bytes)?;
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
         let authority = crate::context::authority(&self.shared);
         for (registration, expires) in index {
             if expires <= now {
@@ -6518,6 +6531,12 @@ where
             let state: BridgeHandoffState = decode(&bytes)?;
             if state.expires <= now {
                 continue;
+            }
+            // The invited bridge can see its own exchange before joining,
+            // including while it waits for the registrant to answer.
+            if state.bridge == caller.principal || state.registrant == caller.principal {
+                entitled = true;
+                visibility.established();
             }
             // An answer for an attachment that was removed would be refused.
             if state.bridge == caller.principal
@@ -6547,6 +6566,9 @@ where
                     .offers
                     .push((registration, serde_bytes::ByteBuf::from(offer)));
             }
+        }
+        if !entitled {
+            return Err(BrokerError::not_found());
         }
         Ok(handoffs)
     }
