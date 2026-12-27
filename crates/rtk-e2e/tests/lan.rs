@@ -74,17 +74,16 @@ async fn exercise(moving: bool) {
         "listen = \"127.0.0.1:0\"\n",
         &format!("listen = \"0.0.0.0:{port}\"\nclient_ca = \"ca.pem\"\n"),
     );
-    let first = if moving { "[::1]" } else { "0.0.0.0" };
-    std::fs::write(&config, text.replace("0.0.0.0", first)).unwrap();
+    std::fs::write(&config, text).unwrap();
     let mut command = std::process::Command::new(daemon.executable());
     command.arg("broker");
     if !moving {
         command.arg("--announce-lan");
     }
     command.arg("--config").arg(&config).env("RUST_LOG", "warn");
-    let broker = support::Process::spawn(command, &env.path("captures"), "lan-broker");
+    let mut broker = support::Process::spawn(command, &env.path("captures"), "lan-broker");
     tokio::time::timeout(Duration::from_secs(60), async {
-        while tokio::net::TcpStream::connect((if moving { "::1" } else { "127.0.0.1" }, port))
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .is_err()
         {
@@ -94,7 +93,28 @@ async fn exercise(moving: bool) {
     .await
     .expect("the sequencer listens");
 
-    // The provision is right about everything but the address.
+    // Cut only the laptop's original route. The same sequencer stays
+    // running, so neither recovery nor a new tenure can affect the send.
+    let mut routes = tokio::task::JoinSet::<()>::new();
+    if moving {
+        let listener = tokio::net::TcpListener::bind(("::1", port)).await.unwrap();
+        routes.spawn(async move {
+            let mut streams = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    result = listener.accept() => {
+                        let (mut client, _) = result.unwrap();
+                        streams.spawn(async move {
+                            let mut peer = tokio::net::TcpStream::connect(("127.0.0.1",port)).await.unwrap();
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut peer).await;
+                        });
+                    }
+                    Some(_) = streams.join_next(), if !streams.is_empty() => {}
+                }
+            }
+        });
+    }
+
     let endpoint = format!("wss://{NAME}:{port}/v1/ws");
     daemon.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
         endpoint: endpoint.clone(),
@@ -180,7 +200,7 @@ async fn exercise(moving: bool) {
         .await;
     let id = created["reply"]["result"]["space"].as_str().unwrap();
     let space = id.parse().unwrap();
-    drop(broker);
+    routes.shutdown().await;
     let (_, queued) = daemon
         .cli(&["send", "--space", id, "--text", "roaming"], None)
         .await;
@@ -199,13 +219,8 @@ async fn exercise(moving: bool) {
     ];
     let (_, repeated) = daemon.cli(&retry, None).await;
     assert_eq!(repeated["reply"]["result"]["idempotency_key"], key);
-    std::fs::write(&config, text).unwrap();
-    let mut command = std::process::Command::new(daemon.executable());
-    command
-        .args(["broker", "--announce-lan", "--config"])
-        .arg(&config);
-    let _moved = support::Process::spawn(command, &env.path("captures"), "moved");
-    tokio::time::timeout(Duration::from_secs(120), async {
+    let announcement = rtkd_core::lan::Announced::start(port).unwrap();
+    let delivery = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let page = completed(
                 daemon
@@ -237,6 +252,14 @@ async fn exercise(moving: bool) {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
-    .await
-    .expect("delivery without another up");
+    .await;
+    announcement.withdraw().await.unwrap();
+    if delivery.is_err() {
+        let (_, status) = daemon.cli(&["daemon", "status"], None).await;
+        panic!(
+            "delivery without another up timed out, held={:?}, broker exited={:?}",
+            status["reply"]["result"]["held"],
+            broker.child.try_wait().unwrap()
+        );
+    }
 }
