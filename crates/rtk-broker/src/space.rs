@@ -757,14 +757,22 @@ struct ClaimChange {
     closed_external: Option<RequestId>,
 }
 
+/// Both kinds block new leases. Only a shared cancellation can turn a
+/// subsequent decline into evidence of operational closure (§6.5, §14.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum CancellationEvidence {
+    FenceOnly,
+    Shared,
+}
+
 /// A request's claim state under the space's fence (§14.2).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ClaimRecord {
     last_generation: Generation,
     claim: Option<Claim>,
     declined: BTreeSet<DeviceId>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    stopping: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancellation: Option<CancellationEvidence>,
     closed_at: Option<Timestamp>,
 }
 
@@ -3456,11 +3464,8 @@ where
         };
         let own = record.principal == caller.principal;
         let mut children = false;
-        // The sealed handoff can prune an edge at any epoch change. Only a root
-        // submitted since the last cut guarantees the entire path is still shared.
         if own
             && header.claim_generation == Generation(0)
-            && record.submitted_epoch == Some(self.state.epoch)
             && matches!(
                 header.claimed_state_change,
                 Some(StateChange::Cancel | StateChange::CancelDescendants)
@@ -3486,7 +3491,20 @@ where
                     .map(|b| decode(&b))
                     .transpose()?
                     .unwrap_or_default();
-                if claim.claim.is_some() || claim.closed_at.is_some() {
+                if claim.closed_at.is_some() {
+                    continue;
+                }
+                // A sealed handoff may have pruned this path. Fence every
+                // known child, but never erase from a broker-only link.
+                if record.submitted_epoch != Some(self.state.epoch) {
+                    claim
+                        .cancellation
+                        .get_or_insert(CancellationEvidence::FenceOnly);
+                    txn.put(StateTable::Registers, claim_key(id), encode(&claim)?)
+                        .await?;
+                    continue;
+                }
+                if claim.claim.is_some() {
                     continue;
                 }
                 claim.closed_at = Some(now);
@@ -3623,7 +3641,8 @@ where
                 Some(bytes) => decode(&bytes)?,
                 None => ClaimRecord::default(),
             };
-        if (record.closed_at.is_some() || record.stopping) && change.lease().is_some() {
+        if (record.closed_at.is_some() || record.cancellation.is_some()) && change.lease().is_some()
+        {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
         // A requester sees neither subsequent leases nor the broker's private
@@ -3634,7 +3653,7 @@ where
             change,
             header.claim_generation,
             record.closed_at.is_some() || record.claim.is_some_and(|claim| claim.valid_at(now)),
-            record.stopping,
+            record.cancellation == Some(CancellationEvidence::Shared),
         );
         // A claim held by a device that was revoked or left the space is fenced (§4.7): the
         // next claimant takes the request at the next generation without waiting for the lease.
@@ -3772,7 +3791,7 @@ where
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
                 closed = transition == StateChange::Cancel;
-                record.stopping = !closed;
+                record.cancellation = (!closed).then_some(CancellationEvidence::Shared);
             }
             StateChange::FollowBurn { .. }
             | StateChange::Appoint(_)
@@ -3809,7 +3828,7 @@ where
             report = Some((request_record.requester, denial));
         }
         if closed {
-            record.stopping = false;
+            record.cancellation = None;
             record.closed_at = Some(now);
         }
         txn.put(StateTable::Registers, claim_key(request), encode(&record)?)
