@@ -2396,11 +2396,7 @@ pub(crate) fn accept_entry(
                         let notice = rtk_broker::blob::BlobUse {
                             space: message.space,
                             blob: file.sealed.ciphertext_hash,
-                            sent: rtk_retention::policy::attachment_use_time(
-                                statement.delivered_at,
-                                record.policy.envelope()?.retention.floor(),
-                                class,
-                            ),
+                            sent: statement.delivered_at,
                             class,
                         };
                         let mut key = seq_key(message.space, message.seq);

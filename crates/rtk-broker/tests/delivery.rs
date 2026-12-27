@@ -4295,6 +4295,14 @@ async fn kept_uses(env: Env) {
     };
     open_or_refusal::<Accepted>(&a.call(&first).await).unwrap();
     open_or_refusal::<Accepted>(&a.call(&ceiling).await).unwrap();
+    let timer = clock.now().saturating_add(DurationMs::from_secs(5));
+    let timed = upload_timed(&mut a, space, timer).await;
+    let header = altered_header(&owner, space, &Spec::text(), b"short", |h| {
+        h.retention_class = ceiling.class.with_attachment_deadline(Some(timer));
+    });
+    let mut send = message_with(header, space, 1, b"short");
+    send.timed_blobs.push(timed);
+    open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
     let expire = BlobExpire {
         space,
         blob,
@@ -4302,6 +4310,24 @@ async fn kept_uses(env: Env) {
     };
     open_or_refusal::<Accepted>(&a.call(&expire).await).unwrap();
     clock.advance(DurationMs::from_secs(2));
+    let revival = BlobUse {
+        sent: clock.now(),
+        ..ceiling
+    };
+    assert_eq!(refused(&a.call(&revival).await), Outcome::TargetBurned);
+    for ended in [short, timed] {
+        assert_eq!(
+            refused(
+                &b.call(&BlobGet {
+                    space,
+                    blob: ended,
+                    index: 0
+                })
+                .await
+            ),
+            Outcome::NotFound
+        );
+    }
     send_text(&mut b, space, 1, b"advance").await;
     let later = clock.now();
     clock.set(first.sent);
@@ -4367,6 +4393,7 @@ async fn kept_uses(env: Env) {
     .await
     .unwrap();
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    assert_eq!(refused(&a.call(&revival).await), Outcome::NotFound);
     let read = BlobGet {
         space,
         blob,

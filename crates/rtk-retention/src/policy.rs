@@ -193,24 +193,6 @@ pub fn trigger_deadline(
     }
 }
 
-/// Round an ordinary use up to a tenth of the space floor, at most an
-/// hour. The protected interval must fit inside the signed ceiling (§8.3).
-pub fn attachment_use_time(
-    sent: Timestamp,
-    space_floor: DurationMs,
-    class: RetentionClass,
-) -> Timestamp {
-    let width = (space_floor.as_millis() / 10).min(DurationMs::from_hours(1).as_millis());
-    if width == 0 {
-        return sent;
-    }
-    let shift = DurationMs::from_millis((width - sent.as_millis() % width) % width);
-    let shift = class.ceiling().map_or(shift, |cap| {
-        shift.min(cap.saturating_sub(class.floor().max(space_floor)))
-    });
-    sent.saturating_add(shift)
-}
-
 /// Ordered changes to the space envelope for still-live files (§8.3).
 /// A change is effective at its sequencing time, even if the first read or
 /// physical sweep happens much later. Replaying a publication is idempotent.
@@ -235,25 +217,45 @@ impl AttachmentFloors {
         self.0.insert(at, (policy.floor(), policy.ceiling()));
     }
 
-    /// An ordinary file can acquire a deadline after acceptance. Apply every
+    /// A file may carry a deadline or acquire one after acceptance. Apply every
     /// intervening hold until that deadline or the message ceiling actually
     /// ends the use. A later publication cannot revive it.
-    pub fn ordinary_lifetime(
+    pub fn file_lifetime(
         &self,
         sent: Timestamp,
         class: RetentionClass,
         deadline: Option<Timestamp>,
     ) -> (Timestamp, Timestamp) {
+        self.limits(sent, class.floor(), class.ceiling(), deadline)
+    }
+
+    /// Return the effective end and the earliest permitted explicit deletion.
+    pub fn lifetime(
+        &self,
+        sent: Timestamp,
+        original: Timestamp,
+        minimum: DurationMs,
+    ) -> (Timestamp, Timestamp) {
+        self.limits(sent, minimum, None, Some(original))
+    }
+
+    fn limits(
+        &self,
+        sent: Timestamp,
+        signed_floor: DurationMs,
+        signed_ceiling: Option<DurationMs>,
+        deadline: Option<Timestamp>,
+    ) -> (Timestamp, Timestamp) {
         let bounds = |minimum: DurationMs, limit: Option<DurationMs>| {
             // A legal hold can raise the old signed ceiling (§8.3).
             // A ceiling in the current space policy remains absolute.
-            let signed = class.ceiling().map(|c| c.max(minimum));
+            let signed = signed_ceiling.map(|c| c.max(minimum));
             let ceiling = limit
                 .into_iter()
                 .chain(signed)
                 .min()
                 .map_or(Timestamp::from_millis(u64::MAX), |c| sent.saturating_add(c));
-            let floor = sent.saturating_add(class.floor().max(minimum)).min(ceiling);
+            let floor = sent.saturating_add(signed_floor.max(minimum)).min(ceiling);
             (deadline.unwrap_or(ceiling).max(floor).min(ceiling), floor)
         };
         let mut lifetime = bounds(DurationMs::ZERO, None);
@@ -266,27 +268,6 @@ impl AttachmentFloors {
             lifetime.0 = lifetime.0.max(at);
         }
         lifetime
-    }
-
-    /// Return the effective end and the earliest permitted explicit deletion.
-    pub fn lifetime(
-        &self,
-        sent: Timestamp,
-        original: Timestamp,
-        minimum: DurationMs,
-    ) -> (Timestamp, Timestamp) {
-        let mut floor = sent.saturating_add(minimum);
-        let mut end = original.max(floor);
-        for (&at, &(raised, _)) in self.0.range(sent..) {
-            if at >= end {
-                break;
-            }
-            floor = sent.saturating_add(raised.max(minimum));
-            // Releasing a hold may make the trigger due immediately,
-            // but cannot backdate deletion into the protected interval.
-            end = original.max(floor).max(at);
-        }
-        (end, floor)
     }
 }
 

@@ -106,7 +106,7 @@ pub struct BlobExpire {
 pub struct BlobUse {
     pub space: SpaceId,
     pub blob: BlobName,
-    /// Rounded acceptance time, independent of notice arrival or retry.
+    /// Sequencer acceptance time, independent of notice arrival or retry.
     pub sent: Timestamp,
     pub class: rtk_types::RetentionClass,
 }
@@ -176,7 +176,7 @@ async fn read_optional(path: &Path) -> BrokerResult<Option<Vec<u8>>> {
 struct Binding {
     message: rtk_types::MessageRef,
     sent: Timestamp,
-    minimum: rtk_types::DurationMs,
+    class: rtk_types::RetentionClass,
 }
 fn binding_key(blob: &BlobName) -> rtk_proto::DedupKey {
     state_key("timed-blob", blob)
@@ -407,7 +407,7 @@ impl BlobStore {
             let binding = Binding {
                 message,
                 sent,
-                minimum: header.retention_class.floor(),
+                class: header.retention_class,
             };
             tx.put(StateTable::Registers, key, encode(&binding)?)
                 .await?;
@@ -469,11 +469,14 @@ impl BlobStore {
                 .await?
                 .ok_or_else(BrokerError::not_found)?;
             let state: crate::journal::SpaceState = decode(&state)?;
-            let latest = state.time(now);
-            let limit = rtk_retention::policy::attachment_use_time(latest, class.floor(), class);
-            if sent > limit {
+            if sent > state.time(now) {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
+        }
+        // A late notice is judged at acceptance. A use that began
+        // after the last one ended cannot resurrect unswept bytes.
+        if self.ended(primary, space, &blob, sent).await? {
+            return Err(BrokerError::refused(Outcome::TargetBurned));
         }
         let first_owner = device == owner && !uses.owner_used;
         uses.owner_used |= first_owner;
@@ -509,7 +512,7 @@ impl BlobStore {
             && let Some(bytes) = primary.read_register(space, binding_key(blob)).await?
         {
             let binding: Binding = decode(&bytes)?;
-            let (end, floor) = changes.lifetime(binding.sent, until, binding.minimum);
+            let (end, floor) = changes.file_lifetime(binding.sent, binding.class, Some(until));
             return Ok((Some(end), floor));
         }
         // A sharer cannot give an unrelated upload a ceiling or
@@ -518,7 +521,7 @@ impl BlobStore {
         let mut floor = Timestamp::UNIX_EPOCH;
         if !uses.owner_used {
             floor = changes
-                .ordinary_lifetime(uses.uploaded, Default::default(), None)
+                .file_lifetime(uses.uploaded, Default::default(), None)
                 .1;
             if uses.accepted.is_empty() {
                 return Ok((original, floor));
@@ -526,7 +529,7 @@ impl BlobStore {
             end = original.unwrap_or(Timestamp::from_millis(u64::MAX));
         }
         for (sent, class) in uses.accepted {
-            let (until, earliest) = changes.ordinary_lifetime(sent, class, original);
+            let (until, earliest) = changes.file_lifetime(sent, class, original);
             end = end.max(until);
             floor = floor.max(earliest);
         }
