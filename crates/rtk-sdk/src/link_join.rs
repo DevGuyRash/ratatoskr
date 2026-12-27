@@ -653,6 +653,19 @@ fn proven(ctx: &Ctx<'_>, redemption: &Redemption, claim: &[u8]) -> Result<bool> 
     }
 }
 
+/// The broker orders one device's redemptions by creation time and exchange. An enrollment
+/// may also reserve the same redemption again, with a higher turn.
+pub(crate) fn reservation_order(
+    redemption: &Redemption,
+    turn: u64,
+) -> Result<(Timestamp, RequestId, u64)> {
+    Ok((
+        redemption.made_at,
+        redemption.exchange().map_err(mapped)?,
+        turn,
+    ))
+}
+
 /// Take up one reservation of a link this device created. A device that proves who it is and may not
 /// come in is refused and told so. `false` refuses one that proves nothing at the broker alone:
 /// whoever found the URL can make up any number of those, so nothing is kept about them.
@@ -661,7 +674,8 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         .map_err(mapped)?
         .clone();
     let link = declaration.link;
-    let exchange = redemption.exchange().map_err(mapped)?;
+    let order = reservation_order(&redemption, task.turn)?;
+    let exchange = order.1;
     let key = waiting_key(link, exchange);
     // An exchange that is over stays so, whatever the broker still lists.
     if ctx.tx.exists(WAITING, &key)? || join_flow::known(ctx, exchange)? {
@@ -677,7 +691,15 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     let mut admitted = false;
     // Nor does a device the creator said no to, which the broker may not have heard yet.
     let mut barred = false;
-    for (_, earlier) in ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())? {
+    let waiting = ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())?;
+    // A delayed poll may be the first time this endpoint sees an older redemption.
+    for (_, held) in &waiting {
+        let other = &held.redemption.statement;
+        if other.public_key == redemption.public_key && reservation_order(other, 0)? > order {
+            return Ok(true);
+        }
+    }
+    for (_, earlier) in waiting {
         let redeemed = &earlier.redemption.statement;
         if redeemed.principal != redemption.principal {
             continue;
