@@ -241,3 +241,28 @@ async fn damaged_counters_name_the_record_and_the_recovery_action() {
         "{why}"
     );
 }
+
+/// The old parent's owner file still names the first location. A copy made
+/// after the move carries a second, newer address in its own progress-owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn different_parents_distinguish_copying_back_from_moving_back() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let first = env.path("one/personal");
+    let second = env.path("two/personal");
+    let config = personal(&env, &first);
+    assert_eq!(start(&config, false).await, "Serving");
+    std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+    std::fs::rename(&first, &second).unwrap();
+    let moved = prepare(&first, &second);
+    assert_eq!(start(&moved, false).await, "Serving");
+    let trial = copy_installation(&second, &first);
+    let refusal = start(&trial, false).await;
+    assert!(
+        refusal.contains("original still present") && refusal.contains(&*second.to_string_lossy()),
+        "{refusal}"
+    );
+    std::fs::remove_dir_all(&first).unwrap();
+    std::fs::rename(&second, &first).unwrap();
+    let returned = prepare(&second, &first);
+    assert_eq!(start(&returned, false).await, "Serving");
+}
