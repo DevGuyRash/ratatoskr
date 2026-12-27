@@ -2904,11 +2904,14 @@ fn take_over_latest(
     Ok(true)
 }
 
-fn attempt_position(ctx:&Ctx<'_>, space:SpaceId, attempt:AttemptId)->Result<Option<Seq>> {
-    ctx.tx.get("attempt-position",&crate::evidence::outcome_key(space,attempt))
+fn attempt_position(ctx: &Ctx<'_>, space: SpaceId, attempt: AttemptId) -> Result<Option<Seq>> {
+    ctx.tx.get(
+        "attempt-position",
+        &crate::evidence::outcome_key(space, attempt),
+    )
 }
 
-fn last_closed_position(ctx:&Ctx<'_>, space:SpaceId, request:RequestId)->Result<Option<Seq>> {
+fn last_closed_position(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<Seq>> {
     let mut last_closed = None;
     for resolution in resolutions(ctx, space, request)? {
         if resolution.resolution == Resolution::ConfirmedNotDone {
@@ -2919,20 +2922,34 @@ fn last_closed_position(ctx:&Ctx<'_>, space:SpaceId, request:RequestId)->Result<
 }
 
 impl EffectRunner {
-    async fn within_retention(&self, space:SpaceId, request:RequestId, effect:EffectId, retention:DurationMs, required:Option<AttemptId>) -> Result<bool> {
-        let records = self.attempt_copies(effect,true).await?;
-        self.endpoint.run(move |ctx| {
-            let closed = last_closed_position(ctx,space,request)?;
-            let mut present = required.is_none();
-            for record in records {
-                let a = record.statement;
-                if let Some(position) = attempt_position(ctx,space,a.attempt_id)?
-                    && Some(position) <= closed { continue; }
-                if ctx.now < a.time || ctx.now.saturating_since(a.time) >= retention { return Ok(false); }
-                present |= required == Some(a.attempt_id);
-            }
-            Ok(present)
-        }).await
+    async fn within_retention(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        effect: EffectId,
+        retention: DurationMs,
+        required: Option<AttemptId>,
+    ) -> Result<bool> {
+        let records = self.attempt_copies(effect, true).await?;
+        self.endpoint
+            .run(move |ctx| {
+                let closed = last_closed_position(ctx, space, request)?;
+                let mut present = required.is_none();
+                for record in records {
+                    let a = record.statement;
+                    if let Some(position) = attempt_position(ctx, space, a.attempt_id)?
+                        && Some(position) <= closed
+                    {
+                        continue;
+                    }
+                    if ctx.now < a.time || ctx.now.saturating_since(a.time) >= retention {
+                        return Ok(false);
+                    }
+                    present |= required == Some(a.attempt_id);
+                }
+                Ok(present)
+            })
+            .await
     }
 }
 
@@ -2957,7 +2974,7 @@ fn inherit_attempt_history(
         if attempt.request_id == log.request
             && attempt.effect_id == log.effect
             && attempt.effect_class == class
-            && let Some(seq) = attempt_position(ctx,log.space,attempt.attempt_id)?
+            && let Some(seq) = attempt_position(ctx, log.space, attempt.attempt_id)?
             && Some(seq) > last_closed
         {
             let start = (seq, attempt.time);
@@ -2968,7 +2985,11 @@ fn inherit_attempt_history(
     if class == EffectClass::E2
         && let Some((_, at)) = first
     {
-        log.key_started = Some(if last_closed.is_some() { at } else { log.key_started.map_or(at, |prior| prior.min(at)) });
+        log.key_started = Some(if last_closed.is_some() {
+            at
+        } else {
+            log.key_started.map_or(at, |prior| prior.min(at))
+        });
     }
     if log.record.as_ref() != Some(latest) {
         log.duplicates = sends.saturating_sub(1);
@@ -3217,7 +3238,11 @@ impl<S: ExternalSystem> Run<'_, S> {
                 return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
             };
             replay.remaining = left;
-            if !self.runner.within_retention(space,request,log.effect,contract.retention,None).await? {
+            if !self
+                .runner
+                .within_retention(space, request, log.effect, contract.retention, None)
+                .await?
+            {
                 return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
             }
         }
@@ -3530,10 +3555,12 @@ impl<S: ExternalSystem> Run<'_, S> {
         // A new invocation can resume PB1 without doing the earlier lookup
         // again. A refusal settles only this send, not the open effect.
         let result = match result {
-            CallResult::Refused(response) if log.extension.is_some() && log.duplicates > 0 =>
-                CallResult::Ambiguous(response),
-            CallResult::NotSent if log.extension.is_some() && log.duplicates > 0 =>
-                CallResult::Ambiguous(ExternalResponse::none()),
+            CallResult::Refused(response) if log.extension.is_some() && log.duplicates > 0 => {
+                CallResult::Ambiguous(response)
+            }
+            CallResult::NotSent if log.extension.is_some() && log.duplicates > 0 => {
+                CallResult::Ambiguous(ExternalResponse::none())
+            }
             other => other,
         };
         match result {
@@ -3826,15 +3853,24 @@ impl<S: ExternalSystem> Run<'_, S> {
         // PB4 may have completed on another device. A missing or private
         // answer is different from a real, empty response.
         let mut log = log;
-        if status == ResultStatus::Completed && log.response.is_none()
-            && !self.artifact_response() && let Some(outcome) = log.outcome.as_ref() {
-            if !self.system.private() && let Some(attempt) = log.record.clone() {
+        if status == ResultStatus::Completed
+            && log.response.is_none()
+            && !self.artifact_response()
+            && let Some(outcome) = log.outcome.as_ref()
+        {
+            if !self.system.private()
+                && let Some(attempt) = log.record.clone()
+            {
                 let space = log.space;
-                log.response = self.endpoint().run(move |ctx|
-                    settlement::recorded_response(ctx,space,&attempt.statement)).await?;
+                log.response = self
+                    .endpoint()
+                    .run(move |ctx| settlement::recorded_response(ctx, space, &attempt.statement))
+                    .await?;
             }
             if log.response.is_none() {
-                return Ok(std::ops::ControlFlow::Break(EffectOutcome::Recovered { record: outcome.clone() }));
+                return Ok(std::ops::ControlFlow::Break(EffectOutcome::Recovered {
+                    record: outcome.clone(),
+                }));
             }
         }
         let receipt = log.response.clone().unwrap_or_else(ExternalResponse::none);

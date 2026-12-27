@@ -3032,7 +3032,10 @@ fn erase_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq, burn: bool) -> Result<()>
         ctx.tx.clear_secret(kind::MESSAGE, &key)?;
         crate::burn::derived(ctx.tx, &original, body.as_ref())?;
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
-        if burn && original.has_content() && original.header.statement.sender_device != ctx.inner.device {
+        if burn
+            && original.has_content()
+            && original.header.statement.sender_device != ctx.inner.device
+        {
             let claim = device_receipt(ctx, ReceiptKind::Burned, record.reference())?;
             crate::dispatch::queue_receipt(ctx, claim)?;
         }
@@ -3060,7 +3063,8 @@ fn erase_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq, burn: bool) -> Result<()>
                         .is_some_and(|copy| copy.burned_globally())
             }
         };
-        if burn && initiates_update
+        if burn
+            && initiates_update
             && let Some(mut space_record) = space::find(ctx.tx, space)?
             && space_record.is_followed()
             && space_record

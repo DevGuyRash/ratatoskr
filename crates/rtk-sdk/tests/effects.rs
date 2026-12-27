@@ -968,8 +968,10 @@ async fn takeover_at<P, J>(
     let outcome = replacement.run(&c, space, request, &system).await.unwrap();
     if boundary == "executor.pb4" {
         match outcome {
-            EffectOutcome::Done { response, .. } => assert_eq!(response.body,br#"{"outcome":1}"#),
-            EffectOutcome::Recovered { record } => assert_eq!(record.statement.status,rtk_proto::OutcomeStatus::Done),
+            EffectOutcome::Done { response, .. } => assert_eq!(response.body, br#"{"outcome":1}"#),
+            EffectOutcome::Recovered { record } => {
+                assert_eq!(record.statement.status, rtk_proto::OutcomeStatus::Done)
+            }
             other => panic!("{other:?}"),
         }
         assert_eq!(fake.counts().requests, 1);
@@ -5378,7 +5380,8 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         End::Abandoned => ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None }),
         End::ReservedLast
         | End::BeforeCopy
-        | End::LocalOnly | End::RetryRefused
+        | End::LocalOnly
+        | End::RetryRefused
         | End::Resume
         | End::Interrupted
         | End::Settled
@@ -5516,7 +5519,8 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         End::Resume
             | End::ReservedLast
             | End::BeforeCopy
-            | End::LocalOnly | End::RetryRefused
+            | End::LocalOnly
+            | End::RetryRefused
             | End::NotDone
             | End::Abandoned
     ) {
@@ -5717,7 +5721,12 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
     if !marked
         && !matches!(
             end,
-            End::Interrupted | End::Resume | End::ReservedLast | End::BeforeCopy | End::LocalOnly | End::RetryRefused
+            End::Interrupted
+                | End::Resume
+                | End::ReservedLast
+                | End::BeforeCopy
+                | End::LocalOnly
+                | End::RetryRefused
         )
     {
         t.c.synchronize_evidence(space).await.unwrap();
@@ -5806,7 +5815,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
                 a.close().await;
                 return;
             }
-            if matches!(end,End::LocalOnly | End::RetryRefused) {
+            if matches!(end, End::LocalOnly | End::RetryRefused) {
                 drop(replacement);
                 t.c.close().await;
                 t.carol.reopen(&t.pki).await;
@@ -5817,9 +5826,12 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
                 if end == End::RetryRefused {
                     fake.queue(Disposition::FailBefore(422));
                     fake.set_lookup_outage(true);
-                    let result = runner.run(&c,space,request,&system).await.unwrap();
-                    assert_eq!(fake.counts().requests,2);
-                    assert!(matches!(result,EffectOutcome::OutcomeUnknown{..}),"{result:?}");
+                    let result = runner.run(&c, space, request, &system).await.unwrap();
+                    assert_eq!(fake.counts().requests, 2);
+                    assert!(
+                        matches!(result, EffectOutcome::OutcomeUnknown { .. }),
+                        "{result:?}"
+                    );
                     c.close().await;
                     return;
                 }

@@ -147,7 +147,16 @@ impl EffectRunner {
             if shown.resolution == Resolution::ConfirmedNotDone {
                 // A forgotten key cannot prove absence. Count from the first attempt,
                 // including earlier sends and other holders, never the last retry.
-                if !self.within_retention(space,request,log.effect,contract.retention,Some(asked.attempt)).await? {
+                if !self
+                    .within_retention(
+                        space,
+                        request,
+                        log.effect,
+                        contract.retention,
+                        Some(asked.attempt),
+                    )
+                    .await?
+                {
                     return Ok(false);
                 }
             }
@@ -493,7 +502,9 @@ impl EffectRunner {
             return Ok(None);
         }
         if !marked {
-            self.endpoint.run(move |ctx| replay::reopen_reservation(ctx,space,request)).await?;
+            self.endpoint
+                .run(move |ctx| replay::reopen_reservation(ctx, space, request))
+                .await?;
         }
         drop(guard);
         let Some(attempt) = self.latest_attempt(space, request).await? else {
@@ -540,27 +551,37 @@ impl EffectRunner {
                     return Ok(None);
                 }
                 let own = own.and_then(|log| log.extension.map(|c| c.destination));
-                let target = |a: &AttemptRecord| ctx.tx.get::<[u8; 32]>(
-                    EXTENSION_TARGET_CONTROL, &target_key(space, a.executor, a.attempt_id));
+                let target = |a: &AttemptRecord| {
+                    ctx.tx.get::<[u8; 32]>(
+                        EXTENSION_TARGET_CONTROL,
+                        &target_key(space, a.executor, a.attempt_id),
+                    )
+                };
                 let mut destination = own.or(target(r)?);
                 if destination.is_none() {
                     // The holder may have stopped between the append and the
                     // control. Borrow only the destination, never a send budget.
                     for (_, prior) in ctx.tx.scan::<Signed<AttemptRecord>>(
-                        crate::evidence::ATTEMPT, effect.as_bytes())? {
+                        crate::evidence::ATTEMPT,
+                        effect.as_bytes(),
+                    )? {
                         let a = &prior.statement;
-                        if a.request_id == request && a.effect_id == effect
+                        if a.request_id == request
+                            && a.effect_id == effect
                             && a.effect_class == r.effect_class
                             && a.args_commitment == r.args_commitment
                             && crate::evidence::holds(ctx, space, a.attempt_id)?
-                            && let Some(found) = target(a)? {
+                            && let Some(found) = target(a)?
+                        {
                             verify_stored_attempt(ctx, &prior)?;
                             destination = Some(found);
                             break;
                         }
                     }
                 }
-                let Some(destination) = destination else { return Ok(None); };
+                let Some(destination) = destination else {
+                    return Ok(None);
+                };
                 let generation =
                     crate::request::require(ctx.tx, space, request)?.last_generation(ctx.tx)?;
                 Ok(Some((record, destination, generation)))
