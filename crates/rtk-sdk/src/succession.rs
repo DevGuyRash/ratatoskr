@@ -611,6 +611,17 @@ pub(crate) fn require_ready(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     Err(Outcome::PolicyInputStale.into())
 }
 
+/// After a normal restart a home session may never come back. A
+/// comparison with the installed signer suffices to read an existing
+/// obligation in this intact space. A restore still needs full recovery.
+pub(crate) fn following_intact(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(!retired(ctx.tx, space)?
+        && moves(ctx.tx, space)?
+            .last()
+            .is_some_and(|m| compared(ctx, space, m.successor))
+        && !crate::rejoin::restore_unresolved(ctx.tx, space)?)
+}
+
 pub(crate) fn is_fresh_group(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(fresh::ACTIVE, space.as_bytes())
 }

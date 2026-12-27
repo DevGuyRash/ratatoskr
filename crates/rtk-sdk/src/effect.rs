@@ -2321,6 +2321,15 @@ fn needs_person(
     if crate::rejoin::resync_held(ctx.tx, space)? {
         return Ok(true);
     }
+    inconclusive_replay(ctx, space, request, attempt)
+}
+
+fn inconclusive_replay(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<bool> {
     // A sealed copy is not the journal, nor is what an earlier replay showed: an attempt that the
     // journal just replayed does not hold shows that it lost some or was replaced.
     let effect = crate::outbound::effect_id(ctx.tx, space, request)?;

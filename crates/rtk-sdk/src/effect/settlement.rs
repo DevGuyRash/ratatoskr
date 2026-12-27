@@ -254,7 +254,12 @@ impl EffectRunner {
                 .run({
                     let log = log.clone();
                     move |ctx| {
-                        Ok(needs_person(ctx, space, request, Some(attempt))?
+                        let review = if log.extension.is_some() {
+                            lookup_needs_person(ctx, space, request, attempt)?
+                        } else {
+                            needs_person(ctx, space, request, Some(attempt))?
+                        };
+                        Ok(review
                             || !matches!(
                                 local_standing(ctx, &log, false)?,
                                 Standing::Unknown { gap: false }
@@ -372,7 +377,7 @@ impl EffectRunner {
             .endpoint
             .run(move |ctx| {
                 if !holds_reconcile(ctx, space)?
-                    || (needs_person(ctx, space, request, Some(attempt))?
+                    || (lookup_needs_person(ctx, space, request, attempt)?
                         && recovered_decision(ctx, space, request, attempt)?.is_none())
                 {
                     return Ok(None);
@@ -750,6 +755,23 @@ pub(super) fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option
     })
 }
 
+// A lookup requires the authenticated replay for this request. An
+// unrelated space waiting for home cannot supply it or veto it. This
+// applies only to looking up an existing key, never to sending a call.
+fn lookup_held(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(crate::rejoin::resync_held(ctx.tx, space)?
+        && !crate::succession::following_intact(ctx, space)?)
+}
+
+fn lookup_needs_person(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<bool> {
+    Ok(lookup_held(ctx, space)? || inconclusive_replay(ctx, space, request, attempt)?)
+}
+
 /// Only recover an answer that agrees with a decision in the current signed
 /// replay. A sealed resolution alone cannot authorize this path.
 fn recovered_decision(
@@ -758,7 +780,7 @@ fn recovered_decision(
     request: RequestId,
     attempt: AttemptId,
 ) -> Result<Option<Resolution>> {
-    if crate::rejoin::resync_held(ctx.tx, space)? || !crate::evidence::holds(ctx, space, attempt)? {
+    if lookup_held(ctx, space)? || !crate::evidence::holds(ctx, space, attempt)? {
         return Ok(None);
     }
     let Some(decision) = crate::evidence::settlement(ctx, space, attempt)? else {
