@@ -52,7 +52,11 @@ struct Local {
     signers: Signers,
 }
 
-fn local(ctx: &mut Ctx<'_>, signed: &Signed<Offer>) -> Result<Local> {
+fn local(
+    ctx: &mut Ctx<'_>,
+    signed: &Signed<Offer>,
+    decided_at: Option<rtk_types::Timestamp>,
+) -> Result<Local> {
     let offer = signed.verify(&signed.statement.proposal.successor)?;
     let proposal = &offer.proposal;
     let source = proposal.space;
@@ -72,7 +76,7 @@ fn local(ctx: &mut Ctx<'_>, signed: &Signed<Offer>) -> Result<Local> {
     {
         return Err(Outcome::Fenced.into());
     }
-    let (policy, devices, statement) = membership(ctx, proposal, &record, None)?;
+    let (policy, devices, statement) = membership(ctx, proposal, &record, decided_at)?;
     crate::evidence::check_appointment(ctx.tx, source, proposal.evidence)?;
     if crate::facts::sequencer_generation(ctx.tx, source)?
         .is_some_and(|g| g > proposal.authority.generation)
@@ -202,7 +206,7 @@ fn unchanged_governance(ctx: &Ctx<'_>, source: SpaceId, through: Seq) -> Result<
 }
 
 fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)> {
-    let here = local(ctx, &review.offer)?;
+    let here = local(ctx, &review.offer, None)?;
     let proposal = &review.offer.statement.proposal;
     let comparison = proposal
         .compare_histories(
@@ -244,8 +248,12 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
     Ok((plan, own.clone()))
 }
 
-fn checked(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
-    let here = local(ctx, &certificate.offer)?;
+fn checked(
+    ctx: &mut Ctx<'_>,
+    certificate: &Certificate,
+    decided_at: Option<rtk_types::Timestamp>,
+) -> Result<Plan> {
+    let here = local(ctx, &certificate.offer, decided_at)?;
     let plan = certificate
         .verify(&here.policy, &here.devices, &here.signers)
         .map_err(refused)?;
@@ -280,7 +288,7 @@ fn checked(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
 impl Endpoint {
     pub async fn succession_history(&self, offer: Signed<Offer>) -> Result<Signed<History>> {
         self.run(move |ctx| {
-            let here = local(ctx, &offer)?;
+            let here = local(ctx, &offer, None)?;
             fresh(ctx, &offer.statement)?;
             Ok(Signed::sign(here.history, ctx.inner.keys().signing())?)
         })
@@ -396,7 +404,7 @@ impl Endpoint {
                 .tx
                 .get(CERTIFIED, source.as_bytes())?
                 .ok_or(Outcome::NotFound)?;
-            let plan = checked(ctx, &saved)?;
+            let plan = checked(ctx, &saved, None)?;
             if plan.statement.space != source {
                 return Err(Outcome::Fenced.into());
             }
@@ -408,10 +416,10 @@ impl Endpoint {
     pub async fn certify_fresh(&self, mut certificate: Certificate) -> Result<(Plan, Certificate)> {
         self.run_changed(move |ctx| {
             certificate.ballots.sort_by_key(|b| b.vote.device);
-            let plan = checked(ctx, &certificate)?;
+            let plan = checked(ctx, &certificate, None)?;
             let source = plan.statement.space;
             if let Some(old) = ctx.tx.get::<Certificate>(CERTIFIED, source.as_bytes())? {
-                if checked(ctx, &old)? != plan {
+                if checked(ctx, &old, None)? != plan {
                     return Err(Outcome::CasConflict.into());
                 }
                 if old.offer.statement.checked_at >= certificate.offer.statement.checked_at {
@@ -475,7 +483,7 @@ fn prepared(ctx: &mut Ctx<'_>, destination: SpaceId) -> Result<Option<Plan>> {
     let Some(saved) = ctx.tx.get::<Archive>(ARCHIVE, destination.as_bytes())? else {
         return Ok(None);
     };
-    let plan = participant(ctx, &saved.certificate)?;
+    let plan = participant(ctx, &saved.certificate, None)?;
     if plan.destination != destination {
         return Err(Outcome::Fenced.into());
     }
@@ -512,8 +520,12 @@ fn agreement_id(plan: &Plan) -> Result<[u8; 32]> {
 
 /// The member's own stay must agree with the voters through the anchor.
 /// Agreement about sender chains alone would miss a disputed server notice.
-fn participant(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
-    let plan = checked(ctx, certificate)?;
+fn participant(
+    ctx: &mut Ctx<'_>,
+    certificate: &Certificate,
+    decided_at: Option<rtk_types::Timestamp>,
+) -> Result<Plan> {
+    let plan = checked(ctx, certificate, decided_at)?;
     let source = plan.statement.space;
     let at = plan.statement.anchor.seq;
     let held = space::load(ctx.tx, source)?;
@@ -541,7 +553,7 @@ fn participant(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
         return Err(Outcome::Fenced.into());
     }
     if let Some(previous) = ctx.tx.get::<Certificate>(CERTIFIED, source.as_bytes())?
-        && checked(ctx, &previous)? != plan
+        && checked(ctx, &previous, decided_at)? != plan
     {
         return Err(Outcome::CasConflict.into());
     }
@@ -615,7 +627,7 @@ impl Endpoint {
         certificate: Certificate,
     ) -> Result<(Plan, std::result::Result<Agreement, ProposalId>)> {
         self.run(move |ctx| {
-            let plan = participant(ctx, &certificate)?;
+            let plan = participant(ctx, &certificate, None)?;
             if let Some(prior) = current_agreement(ctx, &plan)? {
                 return Ok((plan, Ok(prior)));
             }
@@ -641,7 +653,7 @@ impl Endpoint {
                 .tx
                 .get(JOIN_REVIEW, id.as_bytes())?
                 .ok_or(Outcome::PolicyStaleSyncRequired)?;
-            let plan = participant(ctx, &certificate)?;
+            let plan = participant(ctx, &certificate, None)?;
             fresh(ctx, &certificate.offer.statement)?;
             let pending = ceremony::pending(ctx.tx, id)?.ok_or(Outcome::CeremonyRequired)?;
             if ceremony::decision(&pending)? != TypedDecision::FreshMembership(plan.clone()) {
@@ -682,11 +694,11 @@ impl Endpoint {
         mut agreements: Vec<Agreement>,
     ) -> Result<Plan> {
         self.run_changed(move |ctx| {
-            let plan = participant(ctx, &certificate)?;
+            let plan = participant(ctx, &certificate, None)?;
             agreements.sort_by_key(|a| a.statement.principal);
             let key = plan.destination.as_bytes();
             if let Some(prior) = ctx.tx.get::<Archive>(ARCHIVE, key)? {
-                if checked(ctx, &prior.certificate)? != plan {
+                if checked(ctx, &prior.certificate, None)? != plan {
                     return Err(Outcome::CasConflict.into());
                 }
                 if prior.agreements == agreements {

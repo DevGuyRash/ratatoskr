@@ -416,9 +416,11 @@ fn activate(
         .tx
         .get(ARCHIVE, dest.as_bytes())?
         .ok_or(Outcome::NotAdmitted)?;
-    let plan = super::participant(ctx, &saved.certificate)?;
     let key = saved.certificate.offer.statement.proposal.successor;
     let ready = receipt.verify(&key)?;
+    // The transfer already happened. Only quorum eligibility is historical.
+    // Today's membership, consent and effective rights still apply.
+    let plan = super::participant(ctx, &saved.certificate, Some(ready.at))?;
     let source = plan.statement.space;
     let device = agreed_device(ctx, dest, plan.organizer)?;
     let issuer =

@@ -1071,8 +1071,12 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         let fourth = absent.as_ref().unwrap();
         omitted_person = Some(up(fourth, &remote).await.principal);
         join_group(owner, fourth, space).await;
+        let expiry = delayed.then(|| {
+            rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(rtk_types::DurationMs::from_days(1))
+        });
         let role = json!({"space":space,"role":"deputies","if_generation":0,"rights":["space:admin"],
-            "constraints":[],"holders":[alice.principal,bob.principal],"parents":[],"expires":null,"reason":"backup administrators"});
+            "constraints":[],"holders":[alice.principal,bob.principal],"parents":[],"expires":expiry,"reason":"backup administrators"});
         let (_, result) = owner
             .cli(&["role", "create", "--args", &role.to_string()], None)
             .await;
@@ -1848,6 +1852,21 @@ async fn enter_three_days_later(who: &Daemon, enter: &Value) -> Value {
         .await
         .unwrap();
     let reply: Value = serde_json::from_slice(&output.stdout).expect("late entry reply");
+    let dest = reply["reply"]["result"]["space"]
+        .as_str()
+        .unwrap_or_else(|| panic!("delayed admission: {reply}"))
+        .parse()
+        .unwrap();
+    let authority = completed(
+        api.call::<ops::AuthorityGet>(&rtk_api::dto::AuthorityRequest {
+            space: dest,
+            principal: runtime.principal(),
+            operation: None,
+            thread: None,
+        })
+        .await,
+    );
+    assert!(!authority.rights.iter().any(|r| r.as_str() == "space:admin"));
     api.close().await;
     runtime.shutdown().await;
     reply["reply"].clone()
