@@ -374,6 +374,14 @@ async fn a_lost_hook_declaration_is_unknown_and_the_registration_exists() {
     broker.stop().await;
 }
 
+async fn until(what: &str, done: impl AsyncFn() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !done().await {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 /// A sink that keeps its worker once it was handed something (`taken`) until `free` is closed.
 struct Occupied {
     taken: tokio::sync::Semaphore,
@@ -391,8 +399,9 @@ impl rtk_broker::FrameSink for Occupied {
         _: Vec<Frame>,
         _: rtk_broker::Authority,
     ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        self.taken.add_permits(1);
+        // Only what is polled holds a worker.
         Box::pin(async {
+            self.taken.add_permits(1);
             let _ = self.free.acquire().await;
             true
         })
@@ -495,19 +504,22 @@ async fn lowered_before_a_webhook_gets_it(while_queued: bool) {
         SqlParam::Bytes(space.as_bytes().to_vec()),
         SqlParam::Bytes(rtk_crypto::sha256(&key).to_vec()),
     ];
-    let handed = async || {
-        let length = "SELECT COALESCE(MAX(LENGTH(value)), 0) FROM registers WHERE space_id = $1 AND key = $2";
-        env.query_count(Db::Primary, length, &history).await
+    let length = async || {
+        let sql = "SELECT COALESCE(MAX(LENGTH(value)), 0) FROM registers WHERE space_id = $1 AND key = $2";
+        env.query_count(Db::Primary, sql, &history).await
     };
-    let before = handed().await;
-    let found = "broker.before_member_transport_reply";
-    let gap = Held::at(found, 3_000);
+    let before = length().await;
+    let handed = async || length().await != before;
+    // The space's answer to a webhook that asks where it stands and whether its messages are still there.
+    let answer = "broker.before_member_transport_reply";
+    let mut paused = failpoints::pause(answer);
     let broker = env.start(options(Some(network))).await;
-    let occupied = Arc::new(Occupied {
-        taken: tokio::sync::Semaphore::new(0),
-        free: tokio::sync::Semaphore::new(0),
-    });
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
     if while_queued {
+        let occupied = Arc::new(Occupied {
+            taken: tokio::sync::Semaphore::new(0),
+            free: tokio::sync::Semaphore::new(0),
+        });
         let all = vec![rtk_proto::Cursor {
             space: elsewhere,
             after: rtk_types::Seq(0),
@@ -519,27 +531,23 @@ async fn lowered_before_a_webhook_gets_it(while_queued: bool) {
         busy.await.unwrap();
         let taken = tokio::time::timeout(WAIT, occupied.taken.acquire()).await;
         taken.expect("the worker is busy").unwrap().forget();
-        failpoints::remove(found);
-    }
-    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while handed().await == before {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "nothing was handed over"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    if while_queued {
+        until("the webhook asks", async || paused.entered()).await;
+        paused = failpoints::pause(answer);
+        until("it fetches the message", &handed).await;
         lower(&mut alice).await;
-        failpoints::set(found, Action::Sleep(3_000));
         occupied.free.close();
     }
-    // By now the broker has found the message and holds its answer back.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // The space fetches nothing while its answer is held back. So once the message was fetched, this is
+    // the answer that it is still there.
+    loop {
+        until("the webhook asks", async || paused.entered()).await;
+        if handed().await {
+            break;
+        }
+        paused = failpoints::pause(answer);
+    }
     clock.advance(DurationMs::from_secs(61));
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    drop(gap);
+    drop(paused);
 
     let read = rtk_proto::CursorRead {
         space,
