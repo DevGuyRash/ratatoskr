@@ -52,6 +52,10 @@ const GRANT_WINDOW: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60)
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct State {
     generation: Generation,
+    // An automatic daemon restart can finish already journaled host work.
+    // Explicit installations and swaps retire that permission.
+    #[serde(default)]
+    continuations_from: Option<Generation>,
     module_hash: Option<[u8; 32]>,
     checkpoint: Option<InstanceCheckpoint>,
     declared: Vec<Destination>,
@@ -93,7 +97,7 @@ struct Instance {
     supervisor: tokio::sync::Mutex<Option<Supervisor>>,
     role: RoleHandle,
     /// Serializes install, swap and shutdown; an invocation never takes it.
-    lifecycle: tokio::sync::Mutex<()>,
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
     live: Mutex<Option<Live>>,
     running: Mutex<Running>,
 }
@@ -179,7 +183,7 @@ pub struct Extensions {
     executable: PathBuf,
     state_dir: PathBuf,
     clock: Arc<dyn rtk_env::Clock>,
-    network: rtk_net::Network,
+    pub(super) network: rtk_net::Network,
     instances: tokio::sync::Mutex<BTreeMap<(SpaceId, String), Arc<Instance>>>,
     /// Whether stale declarations from a previous process were retired.
     recovered: tokio::sync::Mutex<bool>,
@@ -455,9 +459,21 @@ impl Extensions {
                 declaration: live.declaration,
             });
         }
+        self.start_instance(endpoint, client, namespace, &instance, false)
+            .await
+    }
+
+    async fn start_instance(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        namespace: &str,
+        instance: &Instance,
+        recovering: bool,
+    ) -> Result<Installation> {
         instance.role.clone().start().await?;
         let result = self
-            .install_locked(endpoint, client, space, namespace, &instance)
+            .install_locked(endpoint, client, namespace, instance, recovering)
             .await;
         if result.is_err() {
             // A child that took part in a failed installation is never reused: the next
@@ -471,15 +487,21 @@ impl Extensions {
         &self,
         endpoint: &Endpoint,
         client: &BrokerClient,
-        space: SpaceId,
         namespace: &str,
         instance: &Instance,
+        recovering: bool,
     ) -> Result<Installation> {
+        let space = instance.space;
         // The generation is durable before anything is installed under it, so a grant made
         // for an earlier incarnation can never match this one (PRD §16.4).
         let (generation, module_hash, checkpoint) = self
             .update(endpoint, space, instance.id, |state| {
                 state.generation.next().map(|next| {
+                    if recovering {
+                        state.continuations_from.get_or_insert(state.generation);
+                    } else {
+                        state.continuations_from = Some(next);
+                    }
                     state.generation = next;
                     (next, state.module_hash, state.checkpoint.clone())
                 })
@@ -1203,6 +1225,7 @@ impl Extensions {
             let checkpoint = Self::settled_checkpoint(endpoint, &instance).await?;
             self.update(endpoint, space, instance.id, |state| {
                 state.module_hash = Some(module_hash_now);
+                state.continuations_from = Some(report.generation);
                 state.checkpoint = Some(checkpoint);
             })
             .await?;
@@ -1494,6 +1517,85 @@ impl Extensions {
         Ok(unfinished)
     }
 
+    /// Serialize the continuation with removal and swap. Only the host
+    /// can finish the exact journaled attempt (§10, §16.4). A restarted
+    /// child gets a fresh generation and none of the old guest's handles.
+    pub(super) async fn continuation(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        permit: &rtk_sdk::EffectPermit,
+        admitted: &Admitted,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let space = permit.space;
+        let namespace = admitted.operation.name.namespace();
+        let fenced = || Error::refused(Outcome::Fenced, "extension installation");
+        if admitted.instance != Self::instance_id(permit.executor, space, namespace)? {
+            return Err(fenced());
+        }
+        let id = Self::instance_id(endpoint.device(), space, namespace)?;
+        let eligible = |state: &State| {
+            state.module_hash.is_some()
+                && admitted.generation >= state.continuations_from.unwrap_or(state.generation)
+                && admitted.generation <= state.generation
+                && (permit.executor != endpoint.device()
+                    || state.outstanding.iter().any(|entry| {
+                        entry.request == permit.request && entry.generation == admitted.generation
+                    }))
+        };
+        if !eligible(&Self::state(endpoint, space, id).await?) {
+            return Err(fenced());
+        }
+        self.recover(endpoint, client).await;
+        let instance = self.instance(endpoint.device(), space, namespace).await?;
+        let guard = instance.lifecycle.clone().lock_owned().await;
+        let state = Self::state(endpoint, space, id).await?;
+        if !eligible(&state)
+            || !self
+                .instances
+                .lock()
+                .await
+                .get(&(space, namespace.to_owned()))
+                .is_some_and(|held| Arc::ptr_eq(held, &instance))
+        {
+            return Err(fenced());
+        }
+        if instance.running().is_none() {
+            if instance
+                .live
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                return Err(fenced());
+            }
+            let principal = endpoint
+                .identity()
+                .await
+                .map_err(domain)?
+                .certificate
+                .statement
+                .principal;
+            require_install_right(endpoint, space, principal).await?;
+            self.start_instance(endpoint, client, namespace, &instance, true)
+                .await?;
+        }
+        let live = instance.running().ok_or_else(fenced)?;
+        if Some(live.package.pin) != state.module_hash
+            || live
+                .package
+                .package
+                .manifest
+                .operation(&admitted.operation.name)
+                .map_err(domain)?
+                != &admitted.operation
+            || live.declaration.generation < admitted.generation
+        {
+            return Err(fenced());
+        }
+        Ok(guard)
+    }
+
     /// The provisioned operation `name`, if its outcomes can be looked up.
     pub(crate) fn e2_operation(&self, name: &str) -> Option<&rtk_wasm::OperationDescriptor> {
         let name: rtk_types::ExtensionKind = name.parse().ok()?;
@@ -1512,7 +1614,7 @@ impl Extensions {
         endpoint: &Endpoint,
         client: &BrokerClient,
     ) -> Option<rtk_sdk::Shown> {
-        looked_up(&self.network, operation, permit, endpoint, client).await
+        looked_up(self, operation, permit, endpoint, client).await
     }
 
     /// Stop every instance and retire what it declared. A declaration that cannot be retired

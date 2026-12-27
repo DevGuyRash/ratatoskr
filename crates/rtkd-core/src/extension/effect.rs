@@ -124,7 +124,7 @@ async fn asked(http: &HttpSystem, permit: &EffectPermit) -> Answer {
 
 /// A final negative fences late sends. An ordinary miss allows continuation.
 pub(crate) async fn looked_up(
-    network: &rtk_net::Network,
+    service: &super::service::Extensions,
     operation: &OperationDescriptor,
     permit: &EffectPermit,
     endpoint: &Endpoint,
@@ -132,14 +132,14 @@ pub(crate) async fn looked_up(
 ) -> Option<Shown> {
     let prefix = operation.outcome_lookup.as_deref()?;
     let limit = rtk_types::defaults::RESPONSE_BODY_READ_MAX as usize;
-    match asked(&http(network, operation, prefix, 0, limit), permit).await {
+    match asked(&http(&service.network, operation, prefix, 0, limit), permit).await {
         Answer::Done(response) => Some(Shown {
             resolution: Resolution::ConfirmedDone,
             response: Some(response),
             note: "the system the extension called shows that it acted on this call's key".into(),
         }),
         Answer::Missing => {
-            if let Err(outcome) = resume(endpoint, client, network, operation, permit).await {
+            if let Err(outcome) = resume(endpoint, client, service, operation, permit).await {
                 tracing::debug!(%outcome, "extension continuation deferred");
             }
             None
@@ -158,7 +158,7 @@ pub(crate) async fn looked_up(
 async fn resume(
     endpoint: &Endpoint,
     client: &BrokerClient,
-    network: &rtk_net::Network,
+    service: &super::service::Extensions,
     operation: &OperationDescriptor,
     permit: &EffectPermit,
 ) -> Result<(), Outcome> {
@@ -216,10 +216,14 @@ async fn resume(
             expires_at: grant.expires_at,
         }],
     };
+    let _lifecycle = service
+        .continuation(endpoint, client, permit, &admitted)
+        .await
+        .map_err(|error| error.outcome())?;
     run(
         endpoint,
         client,
-        network,
+        &service.network,
         &admitted,
         call,
         Some((permit, sends)),

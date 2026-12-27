@@ -3183,6 +3183,7 @@ async fn an_e2_effect_interrupted_after_its_outcome_only_needs_the_result() {
         .restart_with_failpoints("executor.pb4=error")
         .await;
     assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    k.installation = k.e.install_namespace("test.net").await;
     let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
     assert!(matches!(
         k.e.invoke(request, grants).await,
@@ -3211,6 +3212,7 @@ async fn an_e2_effect_interrupted_before_start_continues_after_lookup() {
         .restart_with_failpoints("executor.pb2=error")
         .await;
     assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    k.installation = k.e.install_namespace("test.net").await;
     let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
     assert!(matches!(
         k.e.invoke(request, grants).await,
@@ -3238,6 +3240,7 @@ async fn interrupted_e2_resumes_the_original_post_under_the_same_key() {
         .restart_with_failpoints("executor.pb3=error")
         .await;
     assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    k.installation = k.e.install_namespace("test.net").await;
     k.fake.queue(rtk_testkit::Disposition::FailBefore(503));
     let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
     assert!(matches!(
@@ -3257,6 +3260,43 @@ async fn interrupted_e2_resumes_the_original_post_under_the_same_key() {
         (k.fake.counts().requests, k.fake.counts().performed),
         (2, 1)
     );
+}
+
+/// §16.4. A removed instance may still be asked about, but a miss
+/// cannot authorize another send, even across a daemon restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_an_interrupted_e2_extension_allows_lookup_only() {
+    use std::time::Duration;
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.e.daemon
+        .restart_with_failpoints("executor.pb3=error")
+        .await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    k.installation = k.e.install_namespace("test.net").await;
+    k.fake.queue(rtk_testkit::Disposition::FailBefore(503));
+    assert!(matches!(k.call(10).await, Reply::Reported { .. }));
+    assert_eq!(k.fake.counts().requests, 1);
+    let args = serde_json::json!({"space": k.e.space, "namespace": "test.net"}).to_string();
+    let (status, removed) =
+        k.e.daemon
+            .cli(&["ext", "remove", "--args", &args], None)
+            .await;
+    assert!(status.success(), "{removed}");
+    let before = k.fake.counts().lookups;
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while k.fake.counts().lookups < before + 2 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the open key is still checked");
+    assert_eq!(
+        (k.fake.counts().requests, k.fake.counts().performed),
+        (1, 0)
+    );
+    assert_eq!(k.unknown().await.effects.len(), 1);
 }
 
 /// A missing key alone permits a same-key retry inside the invocation. A final
