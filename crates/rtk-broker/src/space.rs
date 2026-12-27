@@ -6905,7 +6905,7 @@ where
             let mut last = from;
             for entry in entries.iter().take_while(|e| e.position() <= applied) {
                 last = entry.position();
-                let (event, data) = crate::journal::authority_record(entry.body())?;
+                let (event, mut data) = crate::journal::authority_record(entry.body())?;
                 let notice = match event {
                     rtk_proto::AuthorityEvent::RequestForceClose {
                         operator, report, ..
@@ -6925,6 +6925,15 @@ where
                     }
                     rtk_proto::AuthorityEvent::Burn(notice) => {
                         // A burn applied by a replay is decided too.
+                        rtk_env::failpoint!("broker.before_burn_notice")
+                            .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
+                        crate::succession::burns::project(
+                            &shared.audit.past,
+                            &shared.keys,
+                            entry.head(),
+                            &notice,
+                            &mut data,
+                        )?;
                         self.burns.burn(notice.seq);
                         Some(Notice::Burn(notice))
                     }

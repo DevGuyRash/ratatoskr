@@ -63,7 +63,16 @@ where
     let entries = journal_entries
         .into_iter()
         .map(|entry| {
-            let (event, data) = crate::journal::authority_record(entry.body())?;
+            let (event, mut data) = crate::journal::authority_record(entry.body())?;
+            if let rtk_proto::AuthorityEvent::Burn(notice) = &event {
+                crate::succession::burns::project(
+                    &shared.audit.past,
+                    &shared.keys,
+                    entry.head(),
+                    notice,
+                    &mut data,
+                )?;
+            }
             // This projection also redacts entries written before it existed. The independent
             // journal stays byte-for-byte intact so restore and witnessed hashes remain valid.
             let mut head = entry.head();

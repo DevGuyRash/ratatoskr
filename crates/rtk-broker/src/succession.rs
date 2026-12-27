@@ -2,6 +2,7 @@
 //! The operator gives the replacement the surviving stores. No request carries a roster.
 //! See docs/notes/succession.md for the trust boundary and unsupported recovery cases.
 
+pub(crate) mod burns;
 pub mod fresh;
 pub(crate) mod switch;
 
@@ -807,124 +808,68 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             .collect::<BTreeMap<_, _>>();
         Some(std::sync::Arc::new(devices))
     };
-    // As in sender-head reconstruction, walk backwards. A later burn
-    // may be the only remaining authenticated record of a position.
-    let mut erased = BTreeMap::new();
     let mut history = Vec::with_capacity(count as usize);
-    let keys: History = primary
-        .read_register(space, history_key())
-        .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
-        .unwrap_or_default();
-    let current = keys
-        .current
-        .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin);
-    for n in (1..=count).rev() {
+    let mut erased = None;
+    for n in 1..=count {
         let seq = Seq(n);
         let mut page = primary.read_space_from(space, seq, 1).await?;
         let Some(row) = page
             .pop()
             .filter(|row| row.space == space && row.seq == seq)
         else {
-            let hash = erased
-                .remove(&seq)
-                .ok_or(HistoryGap::Unverified { position: n })?;
-            history.push(hash);
+            let burns = match &mut erased {
+                Some(burns) => burns,
+                None => {
+                    erased.insert(burns::load(primary, authority, compute, auth, &source).await?)
+                }
+            };
+            history.push(
+                burns
+                    .remove(&seq)
+                    .ok_or(HistoryGap::Unverified { position: n })?,
+            );
             continue;
         };
-        if row.generation > auth.generation || erased.contains_key(&seq) {
+        if row.generation > auth.generation {
             return Err(HistoryGap::Unverified { position: n }.into());
         }
         let voters = voters.clone();
-        let signer = rtk_retention::integrity::annotation_key(
-            seq,
-            current,
-            keys.past.iter().map(|t| (t.through, t.key)),
-        );
-        let (hash, burn) = compute
-            .submit(move || -> BrokerResult<_> {
-                let record = LogRecord::decode(&row.ciphertext)?;
-                let epoch = match &record {
-                    LogRecord::Message(m) => m.epoch,
-                    LogRecord::Commit(c) => {
-                        if let Some(voters) = voters {
-                            for cert in &c.adds {
-                                let cert = &cert.statement;
-                                if voters
-                                    .get(&cert.principal)
-                                    .is_some_and(|&device| device != (cert.device, cert.device_key))
-                                {
-                                    return Err(fenced());
+        history.push(
+            compute
+                .submit(move || -> BrokerResult<_> {
+                    let record = LogRecord::decode(&row.ciphertext)?;
+                    let epoch = match &record {
+                        LogRecord::Message(m) => m.epoch,
+                        LogRecord::Commit(c) => {
+                            if let Some(voters) = voters {
+                                for cert in &c.adds {
+                                    let cert = &cert.statement;
+                                    if voters.get(&cert.principal).is_some_and(|&device| {
+                                        device != (cert.device, cert.device_key)
+                                    }) {
+                                        return Err(fenced());
+                                    }
                                 }
                             }
+                            c.epoch
                         }
-                        c.epoch
-                    }
-                    LogRecord::Notice(n) => n.epoch,
-                };
-                let hash = item(
-                    space,
-                    seq,
-                    row.generation,
-                    record.digest()?,
-                    record.accepted_at(),
-                    epoch,
-                )?;
-                let burn = match record {
-                    LogRecord::Notice(crate::wire::NoticeRecord {
-                        notice: crate::wire::Notice::Burn(notice),
-                        burn_proof: Some(proof),
-                        ..
-                    }) => {
-                        // Both records are signed when the burn is ordered,
-                        // even when the original sender used an earlier broker.
-                        let tombstone = proof.0.verify(&signer)?;
-                        let original = proof.1.verify(&signer)?;
-                        if notice.space != space
-                            || notice.seq >= seq
-                            || notice.seq.0 == 0
-                            || tombstone.notice()? != notice
-                            || original.message_ref() != tombstone.message_ref()?
-                            || original.generation > row.generation
-                            || tombstone.signed_header.statement.op_class
-                                == rtk_types::OpClass::Membership
-                        {
-                            return Err(fenced());
-                        }
-                        Some((
-                            notice,
-                            item(
-                                space,
-                                original.seq,
-                                original.generation,
-                                original.header_digest,
-                                original.delivered_at,
-                                original.epoch,
-                            )?,
-                        ))
-                    }
-                    _ => None,
-                };
-                Ok((hash, burn))
-            })?
-            .await??;
-        if let Some((notice, digest)) = burn
-            && (primary
-                .state(
-                    JournalKind::Authority,
-                    scope,
-                    crate::journal::burn_key(notice.seq),
-                )
-                .await?
-                != Some(encode(&notice)?)
-                || erased.insert(notice.seq, digest).is_some())
-        {
-            return Err(fenced());
-        }
-        history.push(hash);
+                        LogRecord::Notice(n) => n.epoch,
+                    };
+                    item(
+                        space,
+                        seq,
+                        row.generation,
+                        record.digest()?,
+                        record.accepted_at(),
+                        epoch,
+                    )
+                })?
+                .await??,
+        );
     }
-    history.reverse();
+    if erased.is_some_and(|others| !others.is_empty()) {
+        return Err(fenced());
+    }
     let previous = source.previous;
     if pending.is_none() {
         // Single-coordinator acquisition advances primary, authority, evidence,
@@ -1351,6 +1296,7 @@ where
     if !resuming {
         check_files(journals, space, &source, &history, audit, blobs).await?;
         history.past.push(crate::audit::Tenure {
+            authority: Some(proposal.authority),
             through: Seq(source.state.next_seq.0.checked_sub(1).ok_or_else(fenced)?),
             key: history
                 .current

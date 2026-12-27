@@ -259,8 +259,10 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
                 "first"
             } else if seed == SECOND {
                 "second"
-            } else {
+            } else if seed == THIRD {
                 "third"
+            } else {
+                "fourth"
             }),
         )
         .postgres(self.env.pg.is_some())
@@ -322,6 +324,7 @@ fn signer(seed: &[u8; 32]) -> SigningKey {
 
 const SECOND: [u8; 32] = [91; 32];
 const THIRD: [u8; 32] = [92; 32];
+const FOURTH: [u8; 32] = [94; 32];
 
 // The failpoint registry is process-wide. Use the shipped worker stack
 // for the real broker and keep the journey off the test thread's stack.
@@ -1309,7 +1312,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         world.propose(space, SECOND).await.unwrap_err().outcome(),
         Outcome::PolicyDenied
     );
-    let successors = [SECOND, THIRD, [94; 32]].map(|seed| {
+    let successors = [SECOND, THIRD, FOURTH].map(|seed| {
         BrokerKeys::from_seed(&seed, "rtk.broker.kt")
             .unwrap()
             .broker_id()
@@ -2300,22 +2303,97 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .unwrap()
             .contains_key(&link)
     );
-    a.client.close().await;
-    b.client.close().await;
-    third.shutdown().await;
-    // A burn by the third broker proves the original position without
-    // preserving the ciphertext or replacing its commitment.
-    let after_burn = world.propose(space, [94; 32]).await.unwrap();
-    assert!(after_burn.history.starts_with(&proposal.history));
-    assert!(
+    // A second burn commits before the predecessor stops. Its notice
+    // has not reached the log, so inspection must use the journal itself.
+    for seat in [&a, &b] {
+        seat.client.read_through(space, sdk::WAIT).await.unwrap();
+    }
+    let target = b
+        .member
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.message.seq == last)
+        .unwrap()
+        .message;
+    let request = b.member.endpoint.request_burn(target).await.unwrap();
+    a.client.stop().await.unwrap();
+    let before = world.propose(space, FOURTH).await.unwrap();
+    assert!(before.history.starts_with(&proposal.history));
+    let count = async || {
         world
             .primary
-            .read_space_from(space, attached.seq, 1)
+            .read_space_from(space, last, 64)
             .await
             .unwrap()
-            .iter()
-            .all(|row| row.seq != attached.seq)
-    );
+            .into_iter()
+            .filter(|row| {
+                matches!(rtk_broker::wire::LogRecord::decode(&row.ciphertext).unwrap(),
+                rtk_broker::wire::LogRecord::Notice(n) if matches!(&n.notice,
+                rtk_broker::wire::Notice::Burn(b) if b.seq == last))
+            })
+            .count()
+    };
+    // A background sync must not race the simulated stop and repair it.
+    failpoints::set("broker.before_burn_notice", Action::Error);
+    failpoints::set("broker.after_authority_commit", Action::Error);
+    let lost = b.client.burn(request).await;
+    third.shutdown().await;
+    failpoints::remove("broker.after_authority_commit");
+    failpoints::remove("broker.before_burn_notice");
+    assert!(lost.is_err());
+    b.client.stop().await.unwrap();
+    assert_eq!(count().await, 0);
+    let committed = authority.head(scope).await.unwrap();
+    assert_eq!(committed.position, before.authority.position + 1);
+    for erased in [attached.seq, last] {
+        assert!(
+            primary
+                .read_space_from(space, erased, 1)
+                .await
+                .unwrap()
+                .iter()
+                .all(|row| row.seq != erased)
+        );
+    }
+    let after = world.propose(space, FOURTH).await.unwrap();
+    assert_eq!(after.history, before.history);
+    assert_eq!(after.authority, committed);
+    let votes = vec![a.vote(&after).await, b.vote(&after).await];
+    let next = Appointment {
+        continuity: None,
+        statement: votes[0].statement.statement.clone(),
+        votes,
+    };
+    let fourth = world.start(FOURTH, Some(next.clone())).await.unwrap();
+    let installed = fourth.installed(space).await.unwrap();
+    for seat in [&mut a, &mut b] {
+        seat.member
+            .endpoint
+            .adopt_succession(after.clone(), next.clone(), installed.clone())
+            .await
+            .unwrap();
+        seat.connect(&world, space, fourth.local_addr()).await;
+        seat.client.read_through(space, sdk::WAIT).await.unwrap();
+        sdk::eventually(&seat.member.endpoint, || async {
+            seat.member
+                .endpoint
+                .body(target)
+                .await
+                .is_err_and(|e| e.outcome() == Outcome::TargetBurned)
+        })
+        .await;
+    }
+    assert_eq!(count().await, 1);
+    a.client.close().await;
+    b.client.close().await;
+    fourth.shutdown().await;
+    let fourth = world.start(FOURTH, Some(next)).await.unwrap();
+    assert_eq!(fourth.installed(space).await.unwrap(), installed);
+    assert_eq!(count().await, 1);
+    fourth.shutdown().await;
     // Read the stored pin before a fresh process has compared startup state.
     let db = rtk_store::EndpointStore::open(&a.member.db).unwrap();
     let config = pki.config(a.member.keystore.clone(), 12001);
@@ -2323,6 +2401,6 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let reopened = rtk_sdk::Endpoint::open(db, config).await.unwrap();
     assert_eq!(
         reopened.sequencer_key(space).await.unwrap(),
-        third.verifying_key()
+        fourth.verifying_key()
     );
 }

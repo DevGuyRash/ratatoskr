@@ -40,6 +40,10 @@ pub struct AuditStore {
 pub(crate) struct Tenure {
     /// Last message position under this key in the appointed space.
     pub through: rtk_types::Seq,
+    /// The authority journal may already contain a burn whose public
+    /// notice has not been assigned a message position yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<JournalHead>,
     pub key: rtk_crypto::VerifyingKey,
     pub heads: Vec<JournalHead>,
 }
