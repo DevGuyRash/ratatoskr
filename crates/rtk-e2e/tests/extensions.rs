@@ -644,7 +644,7 @@ async fn installing_grants_nothing_and_each_capability_needs_its_own_bound_grant
         let reply = e.daemon.call::<ops::ExtGrant>(&bad).await.reply;
         // Either the grant request itself is refused, or the executor refuses to use it.
         if let Reply::Completed { result } = reply {
-            let outcome = outcome_of(e.invoke(request, vec![result.request]).await);
+            let outcome = outcome_of(e.invoke(request, vec![result.grant.request]).await);
             assert!(
                 matches!(outcome, Outcome::PolicyDenied | Outcome::Malformed),
                 "a grant with a wrong {field} must not be used: {outcome}"
