@@ -198,6 +198,12 @@ fn page_through(
     Ok(progress.through)
 }
 
+/// The authority journal also carries non-identity events. A filtered page can
+/// advance without returning any entries, with more identity events still ahead.
+fn at_head(page: &IdentityLog, after: u64) -> bool {
+    page.entries.is_empty() && page.through == after
+}
+
 fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
     [principal.as_bytes().as_slice(), &position.to_be_bytes()].concat()
 }
@@ -1911,7 +1917,7 @@ impl Endpoint {
             let done = self
                 .run_changed(move |ctx| {
                     let through = page_through(ctx, principal, after, &page)?;
-                    let done = page.entries.is_empty() && through == after;
+                    let done = at_head(&page, after);
                     ctx.tx.put(kind::SINGLETON, CURSOR, &through)?;
                     for entry in page.entries {
                         accept_own(
@@ -2009,11 +2015,11 @@ impl Endpoint {
                     SUBMIT_TIMEOUT,
                 )
                 .await?;
-            let empty = page.entries.is_empty();
+            let done = at_head(&page, after);
             let through = self
                 .run_changed(move |ctx| record_read(ctx, principal, after, page))
                 .await?;
-            if empty && through == after {
+            if done {
                 return Ok(through);
             }
         }
@@ -2196,15 +2202,39 @@ impl Endpoint {
             if !page.entries.is_empty() {
                 return Ok(false);
             }
+            let done = at_head(&page, after);
             let through = self
                 .run(move |ctx| page_through(ctx, principal, after, &page))
                 .await?;
-            if through == after {
+            if done {
                 return Ok(true);
             }
             after = through;
         }
         Ok(false)
+    }
+
+    /// A newly joined bridge may have the signed approval before it has the confirming
+    /// device's standing. Catch up before making a permanent separation decision (§17.6).
+    pub async fn sync_bridge_approvers(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        approval: &crate::StandingApproval,
+    ) -> Result<()> {
+        // After commitment an approver may leave. The broker then withholds their
+        // journal. The bridge must still verify the approval with the evidence it holds.
+        let members = self.space_info(space).await?.members;
+        for &principal in approval.approvers().intersection(&members) {
+            let mut pages = 0;
+            while self.read_member_page(client, principal, space).await? {
+                pages += 1;
+                if pages == MAX_LOG_PAGES {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Read one page of `principal`'s identity journal after where this endpoint read it
@@ -2240,8 +2270,12 @@ impl Endpoint {
                 SUBMIT_TIMEOUT,
             )
             .await?;
-        let more = !page.entries.is_empty();
+        let more = !at_head(&page, after);
         self.run_changed(move |ctx| {
+            // Periodic maintenance and bridge adoption can read the same page concurrently.
+            if read_through(ctx, principal)? != after {
+                return Err(Outcome::PolicyInputStale.into());
+            }
             record_read(ctx, principal, after, page)?;
             crate::declaration::catch_up(ctx, principal)
         })
