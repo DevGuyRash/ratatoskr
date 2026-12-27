@@ -752,3 +752,63 @@ async fn e1_requires_a_live_quorum_configuration() {
     assert_eq!(fresh.annotation.statement.seq.0, boundary + 3);
     client.close().await;
 }
+
+/// PRD §21.4. One live space is enough to check the handoff and promotion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledged_work_survives_a_new_sequencer_and_primary() {
+    support::binary("rtk-broker", "rtk-broker").await;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        eprintln!("start durable quorum and two brokers");
+        let mut env = environment().await;
+        let (mut first, a) = node(&env, "first", false).await;
+        let (_second, b) = node(&env, "second", false).await;
+        let mut lane = Lane::provision(&env, a).await;
+        let request = request_and_claim(&mut lane.client, lane.space, EffectClass::E1).await;
+        lane.last += 2;
+        let completion = Spec::claim(request, StateChange::Complete, Generation(1));
+        let done = message(&lane.client.id, lane.space, 1, &completion, b"packed");
+        let ack = lane.submit(&done).await.expect("original E1 completion");
+        lane.record(&ack);
+        let terminal = claim(env.pg.as_ref().unwrap(), &lane, request).await;
+        let original = lane.generation;
+        let before = log(env.pg.as_ref().unwrap(), std::slice::from_ref(&lane)).await;
+        eprintln!("move the space and check the earlier completion");
+        first.child.kill().unwrap();
+        assert!(!first.wait().await.success());
+        lane.address = b;
+        lane.reconnect(&env.ca)
+            .await
+            .expect("second sequencer connection");
+        let next = message(&lane.client.id, lane.space, 1, &Spec::text(), b"shipped");
+        let accepted = lane.recover(&next, &env.ca).await;
+        lane.record(&accepted);
+        assert!(lane.generation > original);
+        let after = log(env.pg.as_ref().unwrap(), std::slice::from_ref(&lane)).await;
+        retained(&before, &after);
+        eprintln!("promote the most advanced standby and retry both receipts");
+        promote(env.pg.as_mut().unwrap()).await;
+        for (message, receipt) in [(&done, ack), (&next, accepted)] {
+            let replay = lane.recover(message, &env.ca).await;
+            assert!(replay.deduplicated, "repeated an acknowledged write");
+            assert_eq!(
+                replay.annotation.statement.message_ref(),
+                receipt.annotation.statement.message_ref()
+            );
+            assert_eq!(
+                replay.annotation.statement.generation,
+                receipt.annotation.statement.generation
+            );
+        }
+        let pg = env.pg.as_ref().unwrap();
+        closed(pg, &mut lane, &terminal).await;
+        let last = message(&lane.client.id, lane.space, 1, &Spec::text(), b"delivered");
+        let accepted = lane.recover(&last, &env.ca).await;
+        lane.record(&accepted);
+        let restored = log(pg, std::slice::from_ref(&lane)).await;
+        retained(&after, &restored);
+        assert_eq!(restored.len(), after.len() + 1, "exactly one new message");
+        lane.client.close().await;
+    })
+    .await
+    .expect("failover drill exceeded 90 seconds; see last step");
+}
