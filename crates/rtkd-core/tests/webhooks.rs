@@ -1269,10 +1269,12 @@ async fn local_use() {
     };
 
     let body = br#"{"built":true}"#;
+    // Even a refused delivery can bind its request ID. Keep 9 and 10
+    // for the cancellations whose replies are lost below.
     let refused = asked(
         beside,
         fresh(),
-        9,
+        11,
         "bound:webhook-v1:deliver_event",
         serde_json::json!({"path": "/hook", "msg_id": "event-0", "repeat": false}),
         body,
