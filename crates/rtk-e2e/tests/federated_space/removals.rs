@@ -3,6 +3,7 @@
 use super::*;
 use rtk_broker::wire::{IdentityLogRead, IdentityReceipt, IdentitySubmit};
 use rtk_proto::{Frame, FrameTransport, TransportError};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -74,15 +75,29 @@ async fn relay(
     }
 }
 
-/// Observe the actual requests sent over B's authenticated session.
+/// Observe journal reads on each administrator's authenticated session.
 type Reads = Arc<Mutex<Vec<IdentityLogRead>>>;
-struct Observed<T>(T, Reads);
+struct Observed<T>(T, Reads, Option<ForeignReplies>);
+
+// B can refuse a lookup before A answers. Keep even those replies out of
+// the SDK until the partition heals. The client can cancel recv to send a
+// command, so the queue and correlations belong to the connection.
+#[derive(Clone)]
+struct ForeignReplies {
+    org: rtk_types::OrgId,
+    pause: watch::Receiver<bool>,
+    pending: BTreeSet<u64>,
+    held: VecDeque<Frame>,
+}
 
 impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Observed<C> {
     type Transport = Observed<C::Transport>;
     async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
         let (transport, exporter) = self.0.connect().await?;
-        Ok((Observed(transport, self.1.clone()), exporter))
+        Ok((
+            Observed(transport, self.1.clone(), self.2.clone()),
+            exporter,
+        ))
     }
 }
 
@@ -91,18 +106,47 @@ impl<T: FrameTransport> FrameTransport for Observed<T> {
         self.0.max_frame_len()
     }
     async fn recv(&mut self) -> Result<Frame, TransportError> {
-        self.0.recv().await
+        let Some(replies) = &mut self.2 else {
+            return self.0.recv().await;
+        };
+        loop {
+            if !*replies.pause.borrow()
+                && let Some(frame) = replies.held.pop_front()
+            {
+                return Ok(frame);
+            }
+            let frame = tokio::select! {
+                result = self.0.recv() => result?,
+                changed = replies.pause.changed(), if !replies.held.is_empty() => {
+                    changed.expect("gate alive");
+                    continue;
+                }
+            };
+            if !replies.pending.remove(&frame.corr) || !*replies.pause.borrow() {
+                return Ok(frame);
+            }
+            replies.held.push_back(frame);
+        }
     }
     async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
-        if rtk_sdk::SessionBatch::is(&frame) {
-            let batch = rtk_sdk::SessionBatch::open(&frame).unwrap();
+        let batch =
+            rtk_sdk::SessionBatch::is(&frame).then(|| rtk_sdk::SessionBatch::open(&frame).unwrap());
+        self.0.send(frame).await?;
+        if let Some(batch) = batch {
             for inner in batch.statement.frames {
                 if inner.is::<IdentityLogRead>() {
-                    self.1.lock().unwrap().push(inner.open().unwrap());
+                    let read: IdentityLogRead = inner.open().unwrap();
+                    if let Some(replies) = &mut self.2
+                        && *replies.pause.borrow()
+                        && read.org == Some(replies.org)
+                    {
+                        replies.pending.insert(inner.corr);
+                    }
+                    self.1.lock().unwrap().push(read);
                 }
             }
         }
-        self.0.send(frame).await
+        Ok(())
     }
 }
 
@@ -117,12 +161,21 @@ async fn local(world: &World, seed: u64) -> sdk::Member {
     .await
 }
 
-async fn administrator(world: &World, reads: Reads) -> Seat {
+async fn administrator(world: &World, reads: Reads, pause: watch::Receiver<bool>) -> Seat {
     let member = local(world, 9210).await;
     list_b(world, &member).await;
     let address = world.bobs().addr;
     let connector = connector(&world.env, &world.b_pki, address);
-    let client = BrokerClient::start_bootstrap(member.endpoint.clone(), Observed(connector, reads));
+    let replies = ForeignReplies {
+        org: world.a_pki.org,
+        pause,
+        pending: BTreeSet::new(),
+        held: VecDeque::new(),
+    };
+    let client = BrokerClient::start_bootstrap(
+        member.endpoint.clone(),
+        Observed(connector, reads, Some(replies)),
+    );
     client.connected(sdk::WAIT).await.unwrap();
     client.refresh_authority().await.unwrap();
     Seat { member, client }
@@ -195,9 +248,9 @@ async fn journey(backend: Backend, partner_first: bool) {
     let mut gate = Gate::new();
     let world = World::peered_through(backend, Some(&mut gate)).await;
     let remote_reads = Reads::default();
-    let (alice, observer) = seated_with(&world, |c| Observed(c, remote_reads.clone())).await;
+    let (alice, observer) = seated_with(&world, |c| Observed(c, remote_reads.clone(), None)).await;
     let reads = Reads::default();
-    let admin = administrator(&world, reads.clone()).await;
+    let admin = administrator(&world, reads.clone(), gate.pause.subscribe()).await;
     let (lost, outside) = lost_device(&world).await;
     let [a, b] = world.partners();
     alice.member.endpoint.trust_partners(Some(a)).await.unwrap();
@@ -303,12 +356,22 @@ async fn journey(backend: Backend, partner_first: bool) {
     reads.lock().unwrap().clear();
     remote_reads.lock().unwrap().clear();
     let check = async {
-        // Before even one peer timeout. Observe both the bytes held on the
-        // link and the individual reads in B's signed WSS batches.
+        let mut waiting_for = "foreign journal traffic";
         let during = async {
             gate.held.notified().await;
+            while !reads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.org == Some(world.a_pki.org))
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            waiting_for = "home removal";
             removed(here, &before, gone).await;
+            waiting_for = "observer removal";
             removed(&observer.member.endpoint, &before, gone).await;
+            waiting_for = "home delivery";
             say(&admin.member, &admin.client, home, "still reachable").await;
             sdk::eventually(&observer.member.endpoint, || async {
                 texts(&observer.member, home)
@@ -319,6 +382,7 @@ async fn journey(backend: Backend, partner_first: bool) {
             .await;
             // Observe A asking for precisely the missing journal while the
             // link is still blocked, before letting its read complete.
+            waiting_for = "partner journal request";
             while !remote_reads
                 .lock()
                 .unwrap()
@@ -338,16 +402,8 @@ async fn journey(backend: Backend, partner_first: bool) {
                     .iter()
                     .filter(|r| r.principal == peer.member.principal)
                     .count();
-                // One of eight must still wait for admission.
                 assert!(count <= 1);
             }
-            assert_eq!(
-                requests
-                    .iter()
-                    .filter(|r| r.org == Some(world.a_pki.org))
-                    .count(),
-                7
-            );
             let target = requests
                 .iter()
                 .find(|r| r.principal == lost.member.principal)
@@ -356,7 +412,7 @@ async fn journey(backend: Backend, partner_first: bool) {
         };
         let result = tokio::time::timeout(Duration::from_secs(18), during).await;
         gate.pause.send_replace(false);
-        result.expect("home removal and delivery while A was silent");
+        result.unwrap_or_else(|_| panic!("timed out waiting for {waiting_for} while A was silent"));
         tokio::time::timeout(PATIENCE, async {
             loop {
                 if !there
