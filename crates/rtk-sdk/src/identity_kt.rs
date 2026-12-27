@@ -89,6 +89,26 @@ fn later_set(
     }
 }
 
+/// The certificate that started this principal's device history, for
+/// publication and for the owner's independent monitoring baseline (§7.6).
+pub(crate) fn include_enrollment(
+    ctx: &crate::endpoint::Ctx<'_>,
+    principal: rtk_types::PrincipalId,
+    attributes: &mut Vec<KtAttribute>,
+) -> Result<()> {
+    if !attributes
+        .iter()
+        .any(|a| matches!(a, KtAttribute::EnrollmentCertificate(_)))
+        && let Some(first) =
+            crate::facts::load(ctx.tx, principal)?.and_then(|facts| facts.chain.into_iter().next())
+    {
+        attributes.push(KtAttribute::EnrollmentCertificate(Box::new(
+            first.certificate,
+        )));
+    }
+    Ok(())
+}
+
 /// The attributes of `principal`'s KT entry, given the entry the log holds (`current`) and the
 /// log's size: the role bindings installed here for it, keeping every other attribute the log
 /// carries.
@@ -112,16 +132,7 @@ fn attributes(
         .filter(|attribute| !matches!(attribute, KtAttribute::ExternalKeyRole(_)))
         .cloned()
         .collect();
-    if !attributes
-        .iter()
-        .any(|a| matches!(a, KtAttribute::EnrollmentCertificate(_)))
-        && let Some(first) =
-            crate::facts::load(ctx.tx, principal)?.and_then(|facts| facts.chain.into_iter().next())
-    {
-        attributes.push(KtAttribute::EnrollmentCertificate(Box::new(
-            first.certificate,
-        )));
-    }
+    include_enrollment(ctx, principal, &mut attributes)?;
     let (installed, voided_keys) = crate::identity_bindings::publication(ctx, principal)?;
     let voided = voided_keys
         .iter()

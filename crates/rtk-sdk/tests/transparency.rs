@@ -8,6 +8,49 @@ use rtk_kt::{CheckpointNote, NoteRole, TransparencySigningKey};
 use rtk_proto::PrincipalKind;
 use rtk_sdk::MonitorState;
 use rtk_types::{DurationMs, HasOutcome, Outcome};
+#[tokio::test]
+async fn the_original_enrollment_certificate_is_expected_but_no_substitute_is() {
+    let pki = system_pki();
+    let alice = Member::enroll(&pki, 19510, PrincipalKind::Human).await;
+    let first = alice.endpoint.identity().await.unwrap().certificate;
+    let mut old = alice.facts.kt[0].clone();
+    alice
+        .endpoint
+        .expect_kt_entry(old.lookup.entry.clone())
+        .await
+        .unwrap();
+    for genuine in [true, false] {
+        let mut entry = old.lookup.entry.clone();
+        let mut certificate = first.clone();
+        if !genuine {
+            certificate.statement.device = rtk_types::DeviceId::from_bytes([91; 16]);
+        }
+        let attribute = rtk_kt::KtAttribute::EnrollmentCertificate(Box::new(certificate));
+        entry.attributes = vec![attribute.clone()];
+        let proof = pki.kt_entry(entry);
+        let consistency = pki.kt_consistency(old.checkpoint.head());
+        let status = alice
+            .endpoint
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                consistency,
+                proof.lookup.clone(),
+                direct(&proof.checkpoint),
+            )
+            .await
+            .unwrap();
+        if genuine {
+            assert_eq!(status.state, MonitorState::Fresh);
+        } else {
+            assert_eq!(
+                status.alerts,
+                vec![rtk_kt::MonitorAlert::UnexpectedAttribute(attribute)]
+            );
+        }
+        old = proof;
+    }
+}
+
 fn direct(note: &CheckpointNote) -> Vec<(String, CheckpointNote)> {
     vec![("w1".into(), note.clone()), ("w2".into(), note.clone())]
 }
