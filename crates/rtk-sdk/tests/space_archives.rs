@@ -75,6 +75,17 @@ where
     }
     /// Alice's space, archived for a week by `custodians`.
     async fn space(&self, alice: Seat<'_>, custodians: &[&Member]) -> SpaceId {
+        self.with_history(
+            alice,
+            HistoryPolicy::Archive {
+                custodians: custodians.iter().map(|c| c.principal).collect(),
+                retention: WEEK,
+            },
+        )
+        .await
+    }
+
+    async fn with_history(&self, alice: Seat<'_>, history: HistoryPolicy) -> SpaceId {
         let template = self.deployment.pki.template(SpaceTemplate::Team);
         let options = CreationOptions {
             name: "archived".into(),
@@ -84,10 +95,7 @@ where
             verified_within: None,
             retention: None,
             group: GroupPolicy {
-                history: HistoryPolicy::Archive {
-                    custodians: custodians.iter().map(|c| c.principal).collect(),
-                    retention: WEEK,
-                },
+                history,
                 ..Default::default()
             },
             witness_k: None,
@@ -931,7 +939,9 @@ where
         .client_losing_uses(&alice, Some(lost.clone()))
         .await;
     let b = world.deployment.client(&bob).await;
-    let space = world.space((&alice, &a), &[&bob]).await;
+    let space = world
+        .with_history((&alice, &a), HistoryPolicy::ReShare)
+        .await;
     world.join((&alice, &a), (&bob, &b), space).await;
     alice
         .endpoint
@@ -1071,6 +1081,30 @@ where
             .as_slice(),
         b"plain"
     );
+    assert_eq!(
+        alice
+            .endpoint
+            .request_burn(ordinary)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    let shared = alice
+        .endpoint
+        .reshare(
+            vec![ordinary],
+            [bob.principal].into(),
+            rtk_types::RequestId::from_bytes([7; 16]),
+            [7; 32],
+        )
+        .await
+        .unwrap()[0];
+    let copy = a.wait_accepted(shared, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= copy
+    })
+    .await;
     for (member, client) in [(&alice, a.as_ref()), (&bob, b.as_ref())] {
         assert_eq!(
             member
@@ -1102,9 +1136,44 @@ where
         );
     }
     world.clock.advance(DurationMs::from_millis(4999));
-    a.request::<_, rtk_broker::wire::Accepted>(&delete, WAIT)
+    // The original can burn, but its deletion queue must not take
+    // the copy's ciphertext with it before the second minimum.
+    a.burn(alice.endpoint.request_burn(ordinary).await.unwrap())
         .await
         .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .flush_blob_deletions(a.as_ref(), 10)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    let get = rtk_broker::blob::BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    a.request::<_, rtk_broker::blob::BlobChunk>(&get, WAIT)
+        .await
+        .unwrap();
+    world.clock.advance(DurationMs::from_millis(5001));
+    assert_eq!(
+        alice
+            .endpoint
+            .flush_blob_deletions(a.as_ref(), 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        a.request::<_, rtk_broker::blob::BlobChunk>(&get, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
     for member in [&alice, &bob] {
         let body = member.endpoint.body(message).await.unwrap();
         assert!(body.attachments.iter().all(|file| file.erased));
