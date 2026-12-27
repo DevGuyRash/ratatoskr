@@ -4552,3 +4552,44 @@ async fn order_review_a_second_objection_cannot_move_the_first_one() {
         );
     }
 }
+/// §4.6. Announcements whose device never arrives have no work to do
+/// each time somebody objects or another device changes its key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn order_review_absent_devices_wait_for_their_own_certificate() {
+    logged();
+    let j = Journal::new(31_180, |_| vec![]).await;
+    let principal = j.met.alice.principal;
+    let mut records = Vec::new();
+    let other = other_code(31_181);
+    let first = Device::new(100);
+    let cert = first.recovered(principal, &j.code, j.at(3));
+    records.push(first.announcement(&cert, &j.code));
+    for n in 101..201 {
+        let absent = Device::new(n);
+        let certificate = absent.recovered(principal, &other, j.at(4));
+        records.push(absent.announcement(&certificate, &other));
+    }
+    let mut entries = j.listed(records);
+    let at = entries[2].receipt.statement.sequenced_at;
+    let record = objection(&cert, at, &j.key);
+    entries.push(journaled(
+        &j.met.pki,
+        entries.len() as u64 + 1,
+        j.met.pki.now(),
+        record,
+    ));
+    for record in j.many_keys(&j.tablet, 100) {
+        entries.push(journaled(
+            &j.met.pki,
+            entries.len() as u64 + 1,
+            j.met.pki.now(),
+            record,
+        ));
+    }
+    j.met.broker.keep_journal(entries);
+    let facts = j.met.read_by(0).await;
+    assert_eq!(devices(&facts).len(), 4);
+    assert_eq!(facts.rotations.len(), 100);
+    let steps = j.steps_per_entry();
+    assert!(steps < 16.0, "{steps} visits per record");
+}

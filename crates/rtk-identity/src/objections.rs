@@ -288,8 +288,6 @@ struct Announcements<'a> {
     entries: Vec<&'a JournaledIdentity>,
     /// How many of them were found to count for nothing.
     refused: usize,
-    /// The first one that counts.
-    recovery: Option<Recovery>,
 }
 
 /// A recovery that counts, and who objected to it.
@@ -332,6 +330,8 @@ pub struct Objections<'a> {
     placed: usize,
     ahead: BTreeMap<usize, Vec<u64>>,
     announced: BTreeMap<DeviceId, Announcements<'a>>,
+    /// Only these devices need updates on each change. The others wait by ID.
+    recoveries: BTreeMap<DeviceId, Recovery>,
     /// The devices with announcements that were not judged yet.
     unheard: BTreeSet<DeviceId>,
     /// The objections by what they name, in order.
@@ -351,6 +351,7 @@ impl<'a> Objections<'a> {
             placed: 0,
             ahead: BTreeMap::new(),
             announced: BTreeMap::new(),
+            recoveries: BTreeMap::new(),
             unheard: BTreeSet::new(),
             named: HashMap::new(),
             last: None,
@@ -379,17 +380,14 @@ impl<'a> Objections<'a> {
         }
         let late = self.place(index, set);
         let mut news = false;
-        for held in self.announced.values_mut() {
-            if let Some(recovery) = &mut held.recovery
-                && let Some(named) = self.named.get(&recovery.digest)
-            {
+        for recovery in self.recoveries.values_mut() {
+            if let Some(named) = self.named.get(&recovery.digest) {
                 news |= recovery.judge(named, &late, set, self.index);
             }
         }
         for device in self.announce(set) {
             news = true;
-            if let Some(held) = self.announced.get_mut(&device)
-                && let Some(recovery) = &mut held.recovery
+            if let Some(recovery) = self.recoveries.get_mut(&device)
                 && let Some(named) = self.named.get(&recovery.digest)
             {
                 recovery.judge(named, &Late::default(), set, self.index);
@@ -461,10 +459,8 @@ impl<'a> Objections<'a> {
                 }
             };
             late.devices |= before.is_some();
-            for held in self.announced.values_mut() {
-                if let Some(recovery) = &mut held.recovery {
-                    recovery.stale.insert(device);
-                }
+            for recovery in self.recoveries.values_mut() {
+                recovery.stale.insert(device);
             }
             // The key that a recovery has to be announced with may be another one now.
             if let Some(held) = self.announced.get_mut(&device) {
@@ -481,31 +477,34 @@ impl<'a> Objections<'a> {
         let mut new = Vec::new();
         let unheard = std::mem::take(&mut self.unheard);
         for device in unheard {
+            self.index.step();
             let Some(held) = self.announced.get_mut(&device) else {
                 continue;
             };
-            if set.device(device).is_none() {
-                self.unheard.insert(device);
+            // place() puts this ID back when its certificate arrives.
+            if set.device(device).is_none() || self.recoveries.contains_key(&device) {
                 continue;
             }
-            while held.recovery.is_none()
-                && let Some(entry) = held.entries.get(held.refused)
-            {
+            while let Some(entry) = held.entries.get(held.refused) {
                 self.index.step();
                 let event = recovery_by_code(entry, set, self.window);
                 match event.and_then(|event| Some((event.digest().ok()?, event))) {
                     Some((digest, event)) => {
-                        held.recovery = Some(Recovery {
-                            event,
-                            digest,
-                            at: entry.point(),
-                            keys: Vec::new(),
-                            stale: set.ever().collect(),
-                            checked: 0,
-                            checks: 0,
-                            met: None,
-                        });
+                        self.recoveries.insert(
+                            device,
+                            Recovery {
+                                event,
+                                digest,
+                                at: entry.point(),
+                                keys: Vec::new(),
+                                stale: set.ever().collect(),
+                                checked: 0,
+                                checks: 0,
+                                met: None,
+                            },
+                        );
                         new.push(device);
+                        break;
                     }
                     None => held.refused += 1,
                 }
@@ -517,14 +516,11 @@ impl<'a> Objections<'a> {
     /// Everybody whose recovery met an objection, or who came of such a one, joins `contested`.
     fn gather(&self, set: &DeviceSet, contested: &mut ContestedDevices) -> Option<u64> {
         let met = |device| {
-            let recovery = self.announced.get(&device)?.recovery.as_ref()?;
+            let recovery = self.recoveries.get(&device)?;
             recovery.met.map(|(_, point)| point)
         };
         let mut new: Option<u64> = None;
-        for (device, held) in &self.announced {
-            if held.recovery.is_none() {
-                continue;
-            }
+        for device in self.recoveries.keys() {
             if let Some(point) = earliest_objection(*device, set, met)
                 && contested.add(*device, point.position)
             {
