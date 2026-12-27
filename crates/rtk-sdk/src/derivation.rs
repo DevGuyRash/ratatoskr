@@ -37,6 +37,9 @@ const COPIES: &str = "derived-copies";
 const FILES: &str = "projection-files";
 const REMOVE: &str = "projection-files-remove";
 const UNCONFIRMED: &str = "projection-end-unconfirmed";
+const VERIFIED: &str = "projection-burn-proof";
+const ORDER: &str = "projection-check-order";
+const LAST: &str = "projection-check-time";
 const CHECKED: &str = "projection-source-checked";
 type Watch = (ProjectionCopy, rtk_proto::ProjectionBinding);
 const WATCH: &str = "projection-burn-watch";
@@ -1139,6 +1142,9 @@ fn attribute(
         }
     } else if manifest.statement.binding.is_some() {
         return Err(Outcome::Malformed.into());
+    } else {
+        // Until the sealed provenance arrives no reader can check this grant.
+        ctx.tx.put(UNCONFIRMED, &key, &())?;
     }
     for source in sources {
         record_copy(ctx, *source, reference)?;
@@ -1163,11 +1169,11 @@ fn attribute(
         // Routing metadata survives a local deletion. A device that never
         // held the original can still get the one permitted answer.
         let binding = manifest.statement.binding.ok_or(Outcome::Malformed)?;
-        ctx.tx.put(
-            WATCH,
-            &seq_key(reference.space, reference.seq),
-            &(copy, binding),
-        )?;
+        let at = seq_key(reference.space, reference.seq);
+        if !ctx.tx.exists(WATCH, &at)? && !ctx.tx.exists(VERIFIED, &at)? {
+            ctx.tx.put(WATCH, &at, &(copy, binding))?;
+            schedule(ctx.tx, &at, None)?;
+        }
     }
     ctx.tx
         .put(MANIFEST, &seq_key(reference.space, reference.seq), manifest)
@@ -1946,7 +1952,7 @@ fn fresh_check(tx: &crate::store::Tx<'_>, key: &[u8], now: Timestamp) -> Result<
     Ok(tx
         .get::<Timestamp>(CHECKED, key)?
         .is_some_and(|at| at.is_fresh(now, rtk_types::defaults::BURN_SYNC_MAX_STALENESS))
-        && !tx.exists(UNCONFIRMED, key)?
+        && !tx.exists(VERIFIED, key)?
         && !tx.exists(BURNS, key)?)
 }
 
@@ -1970,7 +1976,7 @@ pub(crate) fn source_gate(ctx: &Ctx<'_>, held: &crate::receive::MessageRecord) -
 pub(crate) fn pending_deletion(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
     let key = seq_key(message.space, message.seq);
     if !crate::facts::proven(ctx.tx, message)? {
-        return Ok(ctx.tx.exists(UNCONFIRMED, &key)? || ctx.tx.exists(BURNS, &key)?);
+        return Ok(ctx.tx.exists(VERIFIED, &key)? || ctx.tx.exists(BURNS, &key)?);
     }
     let mut after = None;
     loop {
@@ -2006,7 +2012,9 @@ pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
     let prefix = seq_key(source.space, source.seq);
     ctx.tx.delete(CHECKED, &prefix)?;
     ctx.tx.delete(UNCONFIRMED, &prefix)?;
-    ctx.tx.delete(WATCH, &prefix)?;
+    ctx.tx.delete(VERIFIED, &prefix)?;
+    ctx.tx.delete(BURNS, &prefix)?;
+    unwatch(ctx.tx, &prefix)?;
     if let Some((opening, hashes)) = ctx.tx.get::<([u8; 16], Vec<[u8; 32]>)>(FILES, &prefix)? {
         let held = crate::receive::held(ctx.tx, source)?;
         if held.reference() == source
@@ -2045,6 +2053,56 @@ pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
     }
 }
 
+pub(crate) fn check_failed(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    ctx.tx
+        .exists(UNCONFIRMED, &seq_key(message.space, message.seq))
+}
+
+// Zero sorts never-checked copies first. The reverse index lets a burn
+// remove its one scheduled visit without scanning the destination history.
+fn order_key(key: &[u8], stamp: u64) -> Vec<u8> {
+    [stamp.to_be_bytes().as_slice(), key].concat()
+}
+
+fn unschedule(tx: &crate::store::Tx<'_>, key: &[u8]) -> Result<()> {
+    if let Some(old) = tx.get::<u64>(LAST, key)? {
+        tx.delete(ORDER, &order_key(key, old))?;
+        tx.delete(LAST, key)?;
+    }
+    Ok(())
+}
+
+fn unwatch(tx: &crate::store::Tx<'_>, key: &[u8]) -> Result<()> {
+    unschedule(tx, key)?;
+    tx.delete(WATCH, key)
+}
+
+fn schedule(tx: &crate::store::Tx<'_>, key: &[u8], at: Option<Timestamp>) -> Result<()> {
+    unschedule(tx, key)?;
+    let stamp = at.map_or(0, |t| t.as_millis().saturating_add(1));
+    tx.put(LAST, key, &stamp)?;
+    tx.put(ORDER, &order_key(key, stamp), &stamp)
+}
+
+fn due_copies<T: Serialize + serde::de::DeserializeOwned>(
+    tx: &crate::store::Tx<'_>,
+    now: Timestamp,
+) -> Result<Vec<T>> {
+    let interval =
+        DurationMs::from_millis(rtk_types::defaults::BURN_SYNC_MAX_STALENESS.as_millis() / 3);
+    let mut copies = Vec::new();
+    for (ordered, stamp) in tx.scan_after::<u64>(ORDER, &[], None, 32)? {
+        if stamp != 0 && now.saturating_since(Timestamp::from_millis(stamp - 1)) <= interval {
+            break;
+        }
+        let key = ordered
+            .get(8..)
+            .ok_or_else(|| crate::store::corrupt(ORDER))?;
+        copies.push(tx.require(WATCH, key, "scheduled projection")?);
+    }
+    Ok(copies)
+}
+
 /// Advance the cursor before network I/O. An interrupted pass leaves its
 /// requests intact and sees them again after wrapping.
 fn next_page<T: Serialize + serde::de::DeserializeOwned>(
@@ -2052,7 +2110,7 @@ fn next_page<T: Serialize + serde::de::DeserializeOwned>(
     queue: &str,
 ) -> Result<Vec<(Vec<u8>, T)>> {
     let after = tx.get::<Vec<u8>>(POLL, queue.as_bytes())?;
-    let limit = if queue == WATCH { 32 } else { 8 };
+    let limit = 8;
     let mut page = tx.scan_after(queue, &[], after.as_deref(), limit)?;
     if page.is_empty() && after.is_some() {
         page = tx.scan_after(queue, &[], None, limit)?;
@@ -2063,35 +2121,48 @@ fn next_page<T: Serialize + serde::de::DeserializeOwned>(
     Ok(page)
 }
 
+const ROUND: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl BrokerClient {
-    async fn carry_end(&self, (copy, binding): Watch) -> Result<bool> {
-        use rtk_broker::wire::{AuthorityAck, CheckProjection, ProjectionBurn, ProjectionStatus};
+    /// The schedule advances only for checks actually started. A failed check
+    /// cannot invalidate or extend the last signed negative answer.
+    async fn check_copy(
+        &self,
+        (copy, binding): Watch,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        use rtk_broker::wire::{CheckProjection, ProjectionStatus};
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(());
+        }
         let target = copy.message;
         let Some(header) = self
             .endpoint
             .run(move |ctx| {
-                if crate::facts::proven(ctx.tx, target)? {
-                    ctx.tx.delete(WATCH, &seq_key(target.space, target.seq))?;
+                let key = seq_key(target.space, target.seq);
+                if !ctx.tx.exists(WATCH, &key)? {
                     return Ok(None);
                 }
-                Ok(crate::receive::message(ctx.tx, target.space, target.seq)?
-                    .filter(|held| held.reference() == target)
-                    .map(|held| held.header))
+                if crate::facts::proven(ctx.tx, target)? {
+                    unwatch(ctx.tx, &key)?;
+                    return Ok(None);
+                }
+                let held = crate::receive::held(ctx.tx, target)?;
+                schedule(ctx.tx, &key, Some(ctx.now))?;
+                Ok(Some(held.header))
             })
             .await?
         else {
-            return Ok(false);
+            return Ok(());
         };
-        let timeout = std::time::Duration::from_secs(5);
-        let answer: Result<ProjectionStatus> = self
-            .request(
-                &CheckProjection {
-                    sources: copy.sources,
-                    salt: binding.salt,
-                },
-                timeout,
-            )
-            .await;
+        let query = CheckProjection {
+            sources: copy.sources,
+            salt: binding.salt,
+        };
+        let answer: Result<ProjectionStatus> =
+            tokio::time::timeout_at(deadline, self.request(&query, ROUND))
+                .await
+                .unwrap_or_else(|_| Err(Outcome::TimedOut.into()));
         let answer = answer.and_then(|reply| {
             let proof = rtk_proto::ProjectionProof {
                 answer: reply.end,
@@ -2100,54 +2171,49 @@ impl BrokerClient {
             proof.check_binding(&header)?;
             Ok(proof)
         });
-        if let Ok(end) = &answer
-            && !end.answer.statement.burned
-        {
-            let at = end.answer.statement.checked_at;
-            self.endpoint
-                .run(move |ctx| {
-                    let key = seq_key(target.space, target.seq);
-                    if ctx.tx.exists(WATCH, &key)?
-                        && at.is_fresh(ctx.now, rtk_types::defaults::BURN_SYNC_MAX_STALENESS)
-                        && ctx
-                            .tx
-                            .get::<Timestamp>(CHECKED, &key)?
-                            .is_none_or(|old| old <= at)
-                    {
-                        ctx.tx.put(CHECKED, &key, &at)?;
-                        ctx.tx.delete(UNCONFIRMED, &key)?;
-                    }
-                    Ok(())
-                })
-                .await?;
-            return Ok(false);
-        }
-        // A destination-only reader cannot vouch for a replacement signer.
-        // Keep retrying, with the gap visible until the destination feed confirms
-        // the deletion. An author who verified the new source feed can still
-        // issue the ordinary signed burn for this exact copy.
-        self.endpoint
+        let failure = self
+            .endpoint
             .run(move |ctx| {
-                if !crate::facts::proven(ctx.tx, target)? {
-                    ctx.tx
-                        .put(UNCONFIRMED, &seq_key(target.space, target.seq), &())?;
+                let key = seq_key(target.space, target.seq);
+                if !ctx.tx.exists(WATCH, &key)? {
+                    return Ok(None);
                 }
-                Ok(())
+                match answer {
+                    Ok(proof) if proof.answer.statement.burned => {
+                        // Never ask again or reopen disclosure while delivery is
+                        // deferred. Persist the proof before trying the destination.
+                        ctx.tx.put(VERIFIED, &key, &proof)?;
+                        ask_burn(ctx, target)?;
+                        unwatch(ctx.tx, &key)?;
+                    }
+                    Ok(proof) => {
+                        let at = proof.answer.statement.checked_at;
+                        if !at.is_fresh(ctx.now, rtk_types::defaults::BURN_SYNC_MAX_STALENESS)
+                            || ctx
+                                .tx
+                                .get::<Timestamp>(CHECKED, &key)?
+                                .is_some_and(|old| old > at)
+                        {
+                            ctx.tx.put(UNCONFIRMED, &key, &())?;
+                            return Ok(None);
+                        }
+                        ctx.tx.put(CHECKED, &key, &at)?;
+                        schedule(ctx.tx, &key, Some(at))?;
+                    }
+                    Err(error) => {
+                        ctx.tx.put(UNCONFIRMED, &key, &())?;
+                        return Ok(Some(error));
+                    }
+                }
+                ctx.tx.delete(UNCONFIRMED, &key)?;
+                Ok(None)
             })
             .await?;
-        let end = answer?;
-        let ack: AuthorityAck = self
-            .request(&ProjectionBurn { target, end }, timeout)
-            .await?;
-        self.endpoint
-            .run(move |ctx| ctx.tx.delete(WATCH, &seq_key(target.space, target.seq)))
-            .await?;
-        Ok(!ack.deduplicated)
+        failure.map_or(Ok(()), Err)
     }
 
-    /// Round-robin through stored projections even without a source subscription.
-    /// Throttle ordinary polling independently of the verified local feed.
-    async fn poll_copies(&self) -> Result<usize> {
+    async fn poll_copies(&self) -> Result<()> {
+        use futures::StreamExt;
         let copies = self
             .endpoint
             .run(|ctx| {
@@ -2157,102 +2223,103 @@ impl BrokerClient {
                 {
                     return Ok(Vec::new());
                 }
-                let batch = next_page::<Watch>(ctx.tx, WATCH)?;
+                let batch = due_copies::<Watch>(ctx.tx, ctx.now)?;
                 if !batch.is_empty() {
                     ctx.tx.put(POLL, &[], &ctx.now)?;
                 }
                 Ok(batch)
             })
             .await?;
-        let mut burned = 0;
-        for (_, copy) in copies {
-            match self.carry_end(copy).await {
-                Ok(true) => burned += 1,
-                Ok(false) => {}
-                Err(error) if crate::receive::item_error(&error) => {
-                    tracing::debug!(outcome=%error.outcome(),"projection check deferred")
+        let deadline = tokio::time::Instant::now() + ROUND;
+        let mut checks = futures::stream::iter(copies)
+            .map(|copy| self.check_copy(copy, deadline))
+            .buffer_unordered(8);
+        while let Some(result) = checks.next().await {
+            if let Err(error) = result {
+                if !crate::receive::item_error(&error) {
+                    return Err(error);
                 }
-                Err(error) => return Err(error),
+                tracing::debug!(outcome=%error.outcome(),"projection check deferred");
             }
         }
-        Ok(burned)
+        Ok(())
     }
 
-    /// Burn the copies whose source burned, in the spaces they were posted to (§8.5, §8.8), and
-    /// say how many. A driver calls this for as long as it has a session. A copy that its space
-    /// has to keep for now is asked about again.
+    async fn submit_copy_burn(&self, copy: MessageRef) -> Result<bool> {
+        use rtk_broker::wire::{AuthorityAck, ProjectionBurn};
+        let (done, proof) = self
+            .endpoint
+            .run(move |ctx| {
+                let key = seq_key(copy.space, copy.seq);
+                Ok((
+                    crate::facts::proven(ctx.tx, copy)?,
+                    ctx.tx.get::<rtk_proto::ProjectionProof>(VERIFIED, &key)?,
+                ))
+            })
+            .await?;
+        if done {
+            return Ok(false);
+        }
+        if let Some(end) = proof {
+            let ack: AuthorityAck = self
+                .request(&ProjectionBurn { target: copy, end }, ROUND)
+                .await?;
+            return Ok(!ack.deduplicated);
+        }
+        let request = self.endpoint.request_burn(copy).await?;
+        self.burn(request).await?;
+        Ok(true)
+    }
+
+    /// Bound source checks, retries and file removals independently (§8.5, §8.8).
+    /// A timeout may lose an acknowledgment. The durable target remains for
+    /// the next pass and a confirmed burn removes it in the feed transaction.
     pub async fn burn_copies(&self) -> Result<usize> {
+        self.poll_copies().await?;
         let waiting = self
             .endpoint
-            .run(|ctx| ctx.tx.scan::<MessageRef>(BURNS, &[]))
+            .run(|ctx| next_page::<MessageRef>(ctx.tx, BURNS))
             .await?;
         let mut burned = 0;
-        for (key, copy) in waiting {
-            let already_burned = self
-                .endpoint
-                .run(move |ctx| crate::facts::proven(ctx.tx, copy))
-                .await?;
-            let asked = if already_burned {
-                Err(Outcome::TargetBurned.into())
-            } else {
-                match self.endpoint.request_burn(copy).await {
-                    Ok(request) => self.burn(request).await.map(drop),
-                    Err(error) if error.outcome() == Outcome::PolicyDenied => {
-                        let watch = self
-                            .endpoint
-                            .run(move |ctx| {
-                                ctx.tx.get::<Watch>(WATCH, &seq_key(copy.space, copy.seq))
-                            })
-                            .await?;
-                        match watch {
-                            Some(watch) => self.carry_end(watch).await.and_then(|done| {
-                                if done {
-                                    Ok(())
-                                } else {
-                                    Err(Outcome::TargetBurned.into())
-                                }
-                            }),
-                            None => Err(error),
-                        }
-                    }
-                    Err(error) => Err(error),
+        let deadline = tokio::time::Instant::now() + ROUND;
+        let attempts = waiting.into_iter().map(|(key, copy)| async move {
+            (
+                key,
+                tokio::time::timeout_at(deadline, self.submit_copy_burn(copy)).await,
+            )
+        });
+        for (key, result) in futures::future::join_all(attempts).await {
+            match result {
+                Err(_) => continue,
+                Ok(Ok(new)) => {
+                    burned += usize::from(new);
+                    self.endpoint
+                        .run(move |ctx| ctx.tx.delete(BURNS, &key))
+                        .await?;
                 }
-            };
-            match asked.map_err(|error| (crate::receive::item_error(&error), error)) {
-                Ok(()) => burned += 1,
-                Err((true, error))
-                    if matches!(
-                        error.outcome(),
-                        Outcome::NotFound | Outcome::PolicyDenied | Outcome::TargetBurned
-                    ) =>
-                {
-                    tracing::debug!(outcome = %error.outcome(), "a copy is not this device's to burn");
+                Ok(Err(error)) if crate::receive::item_error(&error) => {
+                    tracing::debug!(outcome=%error.outcome(),"projection deletion deferred");
                 }
-                // One space's refusal does not keep the copies in the others.
-                Err((true, error)) => {
-                    tracing::debug!(outcome = %error.outcome(), "a copy of a burned message stays for now");
-                    continue;
-                }
-                Err((false, error)) => return Err(error),
+                Ok(Err(error)) => return Err(error),
             }
-            self.endpoint
-                .run(move |ctx| {
-                    if already_burned || crate::facts::proven(ctx.tx, copy)? {
-                        ctx.tx.delete(WATCH, &key)?;
-                    }
-                    ctx.tx.delete(BURNS, &key)
-                })
-                .await?;
         }
-        let burned = burned + self.poll_copies().await?;
+        let deadline = tokio::time::Instant::now() + ROUND;
         let files = self
             .endpoint
             .run(|ctx| next_page::<rtk_broker::wire::RemoveProjectionFiles>(ctx.tx, REMOVE))
             .await?;
-        for (key, request) in files {
-            let answer: Result<rtk_broker::wire::Accepted> = self
-                .request(&request, std::time::Duration::from_secs(5))
-                .await;
+        let removals = files.into_iter().map(|(key, request)| async move {
+            let answer = tokio::time::timeout_at(
+                deadline,
+                self.request::<_, rtk_broker::wire::Accepted>(&request, ROUND),
+            )
+            .await;
+            (key, answer)
+        });
+        for (key, answer) in futures::future::join_all(removals).await {
+            let Ok(answer) = answer else {
+                continue;
+            };
             match answer {
                 Ok(_) => {
                     self.endpoint
@@ -2260,7 +2327,7 @@ impl BrokerClient {
                         .await?
                 }
                 Err(error) if crate::receive::item_error(&error) => {
-                    tracing::debug!(outcome=%error.outcome(),"projection file cleanup deferred")
+                    tracing::debug!(outcome=%error.outcome(),"projection file cleanup deferred");
                 }
                 Err(error) => return Err(error),
             }
@@ -2555,15 +2622,20 @@ fn a_backlog_cannot_extend_a_source_check() {
         let now = Timestamp::from_millis(1_000_000);
         for index in 1_u64..=3608 {
             tx.put(WATCH, &index.to_be_bytes(), &index)?;
+            schedule(tx, &index.to_be_bytes(), None)?;
         }
         let last = 3608_u64.to_be_bytes();
         tx.put(CHECKED, &last, &Timestamp::from_millis(99_999))?;
         assert!(!fresh_check(tx, &last, now)?);
         for _ in 0..112 {
-            assert_eq!(next_page::<u64>(tx, WATCH)?.len(), 32);
+            let batch = due_copies::<u64>(tx, now)?;
+            assert_eq!(batch.len(), 32);
+            for id in batch {
+                schedule(tx, &id.to_be_bytes(), Some(now))?;
+            }
         }
         assert!(!fresh_check(tx, &last, now)?);
-        assert_eq!(next_page::<u64>(tx, WATCH)?.last().unwrap().1, 3608);
+        assert_eq!(*due_copies::<u64>(tx, now)?.last().unwrap(), 3608);
         tx.put(CHECKED, &last, &now)?;
         assert!(fresh_check(tx, &last, now)?);
         Ok(())
@@ -2602,14 +2674,14 @@ fn only_overdue_copies_are_polled_oldest_first() {
         crate::store::Db::new(rtk_store::EndpointStore::in_memory().unwrap(), [32; 32]).unwrap();
     db.txn(|tx| {
         let now = Timestamp::from_millis(1_000_000);
-        tx.put(POLL, &[], &now)?;
         for (copy, age) in [(1_u64, 300_000), (2, 300_001), (3, 600_000)] {
             let key = copy.to_be_bytes();
             tx.put(WATCH, &key, &copy)?;
-            tx.put(CHECKED, &key, &Timestamp::from_millis(1_000_000 - age))?;
+            let checked = Timestamp::from_millis(1_000_000 - age);
+            tx.put(CHECKED, &key, &checked)?;
+            schedule(tx, &key, Some(checked))?;
         }
-        let page = next_page::<u64>(tx, WATCH)?;
-        assert_eq!(page.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), [3, 2]);
+        assert_eq!(due_copies::<u64>(tx, now)?, [3, 2]);
         Ok(())
     })
     .unwrap();

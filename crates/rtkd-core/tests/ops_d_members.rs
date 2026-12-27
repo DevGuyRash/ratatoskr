@@ -2129,6 +2129,8 @@ async fn transparent_copy(moderator: bool, reader: bool) {
             .await
             .unwrap();
         team.a.stop().await.unwrap();
+        assert_eq!(team.b.burn_copies().await.unwrap(), 0);
+        clock.advance(DurationMs::from_secs(298));
     } else if moderator {
         team.a.stop().await.unwrap();
         assert_eq!(team.b.burn_copies().await.unwrap(), 0);
