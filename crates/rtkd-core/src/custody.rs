@@ -778,6 +778,16 @@ pub enum CustodianPeer {
     #[cfg(feature = "remote-custodian")]
     Remote(Arc<RemoteCustodian>),
 }
+fn lifecycle_call(call: &GateCall) -> bool {
+    matches!(
+        call,
+        GateCall::Burn { .. }
+            | GateCall::Revoke { .. }
+            | GateCall::Retire { .. }
+            | GateCall::FinishImport { .. }
+    )
+}
+
 impl CustodianPeer {
     /// Whether this custodian ingests from a local creator: only one on this host does
     /// (§17.5: a remote custodian's ingest stays on its own host).
@@ -1357,8 +1367,13 @@ impl CustodianPeer {
             }
             return remote.call(request).await;
         }
-        // Uses never occupy the control stream needed by cancellation,
-        // burn or revoke. Platform posts already use their destination key.
+        // Ends and uses never occupy the application stream. Platform
+        // posts already use their destination key.
+        if let Self::Local(role) = self
+            && lifecycle_call(&request)
+        {
+            return decode(&role.end_call(encode(&request)?).await?);
+        }
         if let (Self::Local(role), GateCall::Use(call)) = (self, &request) {
             let key = rtk_crypto::sha256(call.passport.statement.handle.as_bytes());
             return decode(&role.platform_call(key, encode(&request)?).await?);
@@ -2398,19 +2413,32 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     context.ready_with(Some(custodian.clone()))?;
     let result = {
         let platforms =
-            futures::future::try_join_all(context.platforms.into_iter().map(|mut stream| {
-                let custodian = custodian.clone();
-                async move {
-                    loop {
-                        let frame = stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await?;
-                        let GateCall::Use(call) = decode(&frame)? else {
-                            return Err::<(), _>(Error::malformed("platform use"));
-                        };
-                        let answer = GateAnswer::Use(custodian.use_secret(*call).await);
-                        stream.send(&encode(&answer)?).await?;
+            futures::future::try_join_all(context.platforms.into_iter().enumerate().map(
+                |(index, mut stream)| {
+                    let custodian = custodian.clone();
+                    async move {
+                        loop {
+                            let frame = stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await?;
+                            let request: GateCall = decode(&frame)?;
+                            let answer = match request {
+                                GateCall::Use(call)
+                                    if index < crate::supervisor::PLATFORM_LIMIT =>
+                                {
+                                    GateAnswer::Use(custodian.use_secret(*call).await)
+                                }
+                                end if index == crate::supervisor::PLATFORM_LIMIT
+                                    && lifecycle_call(&end) =>
+                                {
+                                    Box::pin(rtk_custodian::serve::answer_gate(&custodian, end))
+                                        .await
+                                }
+                                _ => return Err::<(), _>(Error::malformed("custody stream")),
+                            };
+                            stream.send(&encode(&answer)?).await?;
+                        }
                     }
-                }
-            }));
+                },
+            ));
         let work = async {
             loop {
                 let bytes = tokio::select! {

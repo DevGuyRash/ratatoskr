@@ -76,7 +76,7 @@ pub enum RoleState {
     Stopped,
 }
 
-#[cfg(feature = "notify")]
+#[cfg(any(unix, windows))]
 pub(crate) use local::PLATFORM_LIMIT;
 #[cfg(any(unix, windows))]
 pub(crate) use local::token_from_entropy;
@@ -222,8 +222,10 @@ mod local {
     }
 
     pub(crate) const PLATFORM_LIMIT: usize = 4;
+    // One extra stream exclusively for local lifecycle operations.
+    const CUSTODY_STREAMS: usize = PLATFORM_LIMIT + 1;
     pub struct RoleContext {
-        /// Only the local custodian has independent platform-use streams (§17.6).
+        /// Local custody use streams followed by one lifecycle stream (§17.6).
         pub platforms: Vec<AuthenticatedStream>,
         pub(crate) bridge: bool,
         pub role: ProcessRole,
@@ -289,7 +291,7 @@ mod local {
         channel.send(b"application").await?;
         let mut platforms = Vec::new();
         if bootstrap.metadata.role == ProcessRole::Custodian {
-            for _ in 0..PLATFORM_LIMIT {
+            for _ in 0..CUSTODY_STREAMS {
                 let mut stream = connect().await?;
                 if stream.peer_credentials().pid != Some(bootstrap.metadata.supervisor_pid) {
                     return Err(Error::denied("supervisor platform PID"));
@@ -343,7 +345,10 @@ mod local {
     struct Call {
         payload: Zeroizing<Vec<u8>>,
         reply: Reply,
+        _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     }
+    type Destinations =
+        Arc<std::sync::Mutex<BTreeMap<[u8; 32], std::sync::Weak<tokio::sync::Semaphore>>>>;
     #[derive(Clone)]
     pub struct RoleHandle {
         role: ProcessRole,
@@ -351,6 +356,9 @@ mod local {
         guard: PeerRequired,
         calls: mpsc::Sender<Call>,
         platforms: mpsc::Sender<([u8; 32], Call)>,
+        ends: mpsc::Sender<([u8; 32], Call)>,
+        destinations: Destinations,
+        deadline: Duration,
         enabled: watch::Sender<bool>,
     }
     impl RoleHandle {
@@ -451,7 +459,7 @@ mod local {
             &self,
             payload: Zeroizing<Vec<u8>>,
         ) -> Result<Zeroizing<Vec<u8>>> {
-            self.enqueue(None, payload).await
+            self.enqueue(None, payload, false).await
         }
 
         /// One bound platform use. Calls for a destination keep admission order
@@ -465,8 +473,17 @@ mod local {
                 return Err(Error::denied("platform use requires a custodian"));
             }
             let mut reply = self
-                .enqueue(Some(destination), Zeroizing::new(payload))
+                .enqueue(Some(destination), Zeroizing::new(payload), false)
                 .await?;
+            Ok(std::mem::take(&mut *reply))
+        }
+
+        /// Custody lifecycle traffic never queues behind an issuer or use.
+        pub async fn end_call(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
+            if self.role != ProcessRole::Custodian {
+                return Err(Error::denied("end requires a custodian"));
+            }
+            let mut reply = self.enqueue(None, Zeroizing::new(payload), true).await?;
             Ok(std::mem::take(&mut *reply))
         }
 
@@ -474,20 +491,54 @@ mod local {
             &self,
             destination: Option<[u8; 32]>,
             payload: Zeroizing<Vec<u8>>,
+            end: bool,
         ) -> Result<Zeroizing<Vec<u8>>> {
             self.check()?;
             if payload.len() > rtk_ipc::MAX_FRAME_SIZE {
                 return Err(Error::malformed("role frame size"));
             }
             let (reply, received) = oneshot::channel();
-            let call = Call { payload, reply };
             let full = || Error::refused(Outcome::Overloaded, "role request queue");
-            if let Some(key) = destination {
+            // One running and one waiting per destination, including the
+            // input channel and replies that still have to be drained.
+            let permit = if let Some(key) = destination {
+                let mut keys = self
+                    .destinations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                keys.retain(|_, weak| weak.strong_count() != 0);
+                let limit = keys.entry(key).or_default();
+                let slots = limit.upgrade().unwrap_or_else(|| {
+                    let slots = Arc::new(tokio::sync::Semaphore::new(2));
+                    *limit = Arc::downgrade(&slots);
+                    slots
+                });
+                Some(slots.try_acquire_owned().map_err(|_| full())?)
+            } else {
+                None
+            };
+            let call = Call {
+                payload,
+                reply,
+                _permit: permit,
+            };
+            if end {
+                self.ends.try_send(([0; 32], call)).map_err(|_| full())?;
+            } else if let Some(key) = destination {
                 self.platforms.try_send((key, call)).map_err(|_| full())?;
             } else {
                 self.calls.try_send(call).map_err(|_| full())?;
             }
-            received.await.map_err(|_| {
+            let result = if self.role == ProcessRole::Custodian {
+                tokio::time::timeout(self.deadline, received)
+                    .await
+                    .map_err(|_| {
+                        Error::refused(Outcome::OutcomeUnknown { reason: None }, "role deadline")
+                    })?
+            } else {
+                received.await
+            };
+            result.map_err(|_| {
                 Error::refused(
                     Outcome::OutcomeUnknown { reason: None },
                     "role disconnected",
@@ -581,6 +632,7 @@ mod local {
                 let (publish, state) = watch::channel(RoleState::Starting);
                 let (calls, receiver) = mpsc::channel(8);
                 let (platforms, platform_rx) = mpsc::channel(8);
+                let (ends, end_rx) = mpsc::channel(8);
                 let guard = PeerRequired::new();
                 handles.insert(
                     spec.role,
@@ -592,6 +644,9 @@ mod local {
                             guard: guard.clone(),
                             calls,
                             platforms,
+                            ends,
+                            deadline: restart.call_timeout,
+                            destinations: Default::default(),
                             enabled,
                         },
                     ),
@@ -607,6 +662,7 @@ mod local {
                     guard,
                     receiver,
                     platform_rx,
+                    end_rx,
                     bridge,
                     state_directory.clone(),
                     desired,
@@ -790,7 +846,7 @@ mod local {
             let application = accept_child(&listener, pid, b"application").await?;
             let mut platforms = Vec::new();
             if role == ProcessRole::Custodian {
-                for _ in 0..PLATFORM_LIMIT {
+                for _ in 0..CUSTODY_STREAMS {
                     platforms.push(accept_child(&listener, pid, b"platform").await?);
                 }
             }
@@ -922,6 +978,7 @@ mod local {
                 let Some(mut stream) = idle.pop() else { break };
                 busy.insert(key);
                 running.push(async move {
+                    let _permit = call._permit;
                     let result =
                         exchange(&mut stream, &call.payload, &mut Some(call.reply), deadline).await;
                     (key, stream, result)
@@ -951,6 +1008,7 @@ mod local {
         guard: PeerRequired,
         mut calls: mpsc::Receiver<Call>,
         mut platform_rx: mpsc::Receiver<([u8; 32], Call)>,
+        mut end_rx: mpsc::Receiver<([u8; 32], Call)>,
         bridge: bool,
         state_directory: Option<PathBuf>,
         mut enabled: watch::Receiver<bool>,
@@ -1017,6 +1075,11 @@ mod local {
                         _ = crate::roles::enrollment::relay(authority, &mut session.application) => {},
                     }
                 } else {
+                    let ends = platform_calls(
+                        session.platforms.pop().into_iter().collect(),
+                        &mut end_rx,
+                        restart.call_timeout,
+                    );
                     let platforms = platform_calls(
                         std::mem::take(&mut session.platforms),
                         &mut platform_rx,
@@ -1044,6 +1107,7 @@ mod local {
                         result = &mut monitor => result,
                         _ = session.child.0.wait() => Ok(()),
                         error = &mut platforms => Err(error),
+                        error = ends => Err(error),
                         result = application => result,
                     };
                     if let Err(error) = result {
@@ -1078,11 +1142,13 @@ mod local {
                 }
                 drop(session);
             }
-            while let Ok((_, call)) = platform_rx.try_recv() {
-                let _ = call.reply.send(Err(Error::refused(
-                    Outcome::TargetUnavailable,
-                    "role incarnation ended",
-                )));
+            for rx in [&mut platform_rx, &mut end_rx] {
+                while let Ok((_, call)) = rx.try_recv() {
+                    let _ = call.reply.send(Err(Error::refused(
+                        Outcome::TargetUnavailable,
+                        "role incarnation ended",
+                    )));
+                }
             }
             while let Ok(call) = calls.try_recv() {
                 let _ = call.reply.send(Err(Error::refused(
