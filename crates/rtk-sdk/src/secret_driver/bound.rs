@@ -161,7 +161,9 @@ pub fn gateway_request(
     Ok(request)
 }
 
-/// Explain a begun use when current authority no longer permits releasing its output.
+/// How a use that began ended, by its record alone. Current checks no longer let its output out, or
+/// nobody can say how it ended. It never reads as a refusal of something that may have happened: only a
+/// definite failure on record keeps its own outcome.
 pub async fn recorded(
     runner: &crate::EffectRunner,
     space: SpaceId,
@@ -183,19 +185,30 @@ pub async fn recorded(
         })
         .map(|record| record.statement.status);
     match status {
-        Some(rtk_proto::OutcomeStatus::FailedDefinite) => (
-            rtk_types::Outcome::Failed,
-            "the use was refused at its destination",
-        ),
+        Some(rtk_proto::OutcomeStatus::FailedDefinite) => {
+            let response = runner.last_response(space, request).await.ok().flatten();
+            (
+                response.map_or(rtk_types::Outcome::Failed, |response| refusal(&response)),
+                "the use ended in this definite failure",
+            )
+        }
         Some(rtk_proto::OutcomeStatus::Done) => (
             rtk_types::Outcome::OutcomeUnknown { reason: None },
-            "the use was performed, and the secret's policy no longer releases its output",
+            "the use was performed, and its output can no longer be released",
         ),
         _ => (
             rtk_types::Outcome::OutcomeUnknown { reason: None },
-            "the use began, and the secret's policy no longer covers it",
+            "the use began, and how it ended is not on record",
         ),
     }
+}
+
+/// The outcome that an adapter's definite failure was recorded with.
+pub fn refusal(response: &crate::ExternalResponse) -> rtk_types::Outcome {
+    std::str::from_utf8(&response.body)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(rtk_types::Outcome::Failed)
 }
 
 /// Every adapter destination has the at-most-once contract (§10.2).

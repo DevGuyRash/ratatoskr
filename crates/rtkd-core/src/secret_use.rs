@@ -618,12 +618,9 @@ async fn outcome(
     match ended {
         EffectOutcome::Done { response, .. } => serde_json::from_slice(&response.body)
             .map_err(|_| unknown("the use was performed, and its output cannot be read")),
-        EffectOutcome::FailedDefinite { response, .. } => Err(system.custodian.refusal(
-            std::str::from_utf8(&response.body)
-                .ok()
-                .and_then(|text| text.parse().ok())
-                .unwrap_or(Outcome::Failed),
-        )),
+        EffectOutcome::FailedDefinite { response, .. } => Err(system
+            .custodian
+            .refusal(rtk_sdk::secret_driver::bound::refusal(&response))),
         EffectOutcome::OutcomeUnknown { reason } => Err(Error::refused(
             Outcome::OutcomeUnknown { reason },
             "whether the use took effect must be reconciled",

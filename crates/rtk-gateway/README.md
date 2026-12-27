@@ -82,7 +82,7 @@ Send `POST /v1/operations/secret.use` with the bearer header and a JSON object c
 
 ### Looking up an earlier call
 
-Keep the original request body. If the reply is lost, repeat the same POST with that body and the same bearer credential. The gateway scopes the request ID to the credential, delegate and space. A new credential or ID can cause a second call. If the use began but its output can no longer be released, expect `outcome-unknown` or a recorded destination failure. Treat `outcome-unknown` as a possible completed action.
+Keep the original request body. If the reply is lost, repeat the same POST with that body and the same bearer credential. The gateway scopes the request ID to the credential, delegate and space. A new credential or ID can cause a second call. The same ID with other arguments gets `cas-conflict`, and nothing is called. If the use began but its output can no longer be released, expect `outcome-unknown` or a recorded destination failure. Treat `outcome-unknown` as a possible completed action.
 
 An expired or withdrawn credential gets `policy-denied` even on replay. That answers whether the agent has access now. It says nothing about the earlier call. Give the operator the handle, delegate, use name, time and any attempt ID you received. Keep the bearer private.
 

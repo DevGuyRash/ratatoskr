@@ -509,12 +509,24 @@ impl Gateway {
                     bound::gateway_request(digest, registration.principal, space, args.request)?;
                 let runner = rtk_sdk::EffectRunner::new(self.endpoint.clone());
                 let begun = bound::begun(&runner, space, request).await;
-                let result = self.secret_use(auth, args, digest).await;
-                if result.is_err() && (begun || bound::begun(&runner, space, request).await) {
-                    let (outcome, reason) = bound::recorded(&runner, space, request).await;
-                    return Err(Error::new(outcome, reason));
+                match self.secret_use(auth, args, digest).await {
+                    // The ID belongs to another call. That one's record says nothing about this one.
+                    Err(error) if begun && error.outcome == Outcome::CasConflict => {
+                        Err(Error::new(
+                            Outcome::CasConflict,
+                            "this request ID was used for a call with other arguments",
+                        ))
+                    }
+                    // Whatever has changed since, a use that began is answered by its record.
+                    Err(error)
+                        if !matches!(error.outcome, Outcome::OutcomeUnknown { .. })
+                            && (begun || bound::begun(&runner, space, request).await) =>
+                    {
+                        let (outcome, reason) = bound::recorded(&runner, space, request).await;
+                        Err(Error::new(outcome, reason))
+                    }
+                    result => result,
                 }
-                result
             }
             api::Request::Claim(args) => {
                 if args.space != registration.space {

@@ -173,6 +173,7 @@ async fn give(
     from: (&Member, &BrokerClient),
     space: SpaceId,
     id: u8,
+    uses: u64,
 ) -> SecretHandleId {
     let now = from.0.endpoint.now();
     let creator = from.0.principal;
@@ -230,11 +231,11 @@ async fn give(
         budget: BudgetPolicy {
             carry: None,
             mode: BudgetMode::Partitioned,
-            count: Some(2),
+            count: Some(uses),
             slices: vec![SliceGrant {
                 id: secrets::SliceId([id; 16]),
                 custodian: key.into(),
-                size: 2,
+                size: uses,
             }],
         },
         expires: now.saturating_add(DurationMs::from_hours(2)),
@@ -325,11 +326,19 @@ async fn curl(
     handle: SecretHandleId,
     key: u8,
 ) -> Value {
-    let body = json!({"space":space,"handle":handle,"request":RequestId::from_bytes([key;16]),"use_name":USE,"args":{"parameters":{"owner":"acme","repo":"widgets","run_id":42}},"deadline":rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(3))});
-    post(config, header, "secret.use", body).await
+    post(config, header, "secret.use", cancel(space, handle, key, 42)).await
 }
 
-async fn post(config: &GatewayConfig, header: &str, operation: &str, body: Value) -> Value {
+fn cancel(space: SpaceId, handle: SecretHandleId, key: u8, run: u8) -> Value {
+    json!({"space":space,"handle":handle,"request":RequestId::from_bytes([key;16]),"use_name":USE,"args":{"parameters":{"owner":"acme","repo":"widgets","run_id":run}},"deadline":rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(3))})
+}
+
+async fn send(
+    config: &GatewayConfig,
+    header: &str,
+    operation: &str,
+    body: Value,
+) -> std::process::Output {
     let mut child = tokio::process::Command::new("curl")
         .args([
             "-q",
@@ -364,7 +373,11 @@ async fn post(config: &GatewayConfig, header: &str, operation: &str, body: Value
         .write_all(format!("Authorization: {header}\n").as_bytes())
         .await
         .unwrap();
-    let output = child.wait_with_output().await.unwrap();
+    child.wait_with_output().await.unwrap()
+}
+
+async fn post(config: &GatewayConfig, header: &str, operation: &str, body: Value) -> Value {
+    let output = send(config, header, operation, body).await;
     assert!(output.status.success());
     // Preserve every byte, including the headers, for the canary check below.
     use std::io::Write;
@@ -469,10 +482,11 @@ pub async fn journey(
     sender: &Member,
     client: &BrokerClient,
     space: SpaceId,
+    gateway: &mut tokio::process::Child,
 ) -> CanaryScanner {
     let mut answers = Vec::new();
-    let first = give(remote, destination, member, (sender, client), space, 21).await;
-    let second = give(remote, destination, member, (sender, client), space, 22).await;
+    let first = give(remote, destination, member, (sender, client), space, 21, 3).await;
+    let second = give(remote, destination, member, (sender, client), space, 22, 2).await;
     let a = PrincipalId::from_bytes([151; 16]);
     let b = PrincipalId::from_bytes([152; 16]);
     let one = delegate(
@@ -575,6 +589,50 @@ pub async fn journey(
     assert_eq!(refused["outcome"], "policy-denied");
     answers.extend([expired, refused]);
 
+    // The custodian's own no, before anything was sent, stays what it was.
+    let late = delegate(
+        config,
+        space,
+        PrincipalId::from_bytes([154; 16]),
+        second,
+        DurationMs::from_mins(10),
+        &mut answers,
+    )
+    .await;
+    for _ in 0..2 {
+        let spent = curl(config, &late, space, second, 1).await;
+        assert_eq!(spent["reply"]["outcome"], "secret-budget-exhausted");
+        answers.push(spent);
+    }
+    // Another call under an ID that is taken is not answered by the first one's record.
+    let other = cancel(space, first, 1, 43);
+    let other = post(config, &one, "secret.use", other).await;
+    assert_eq!(other["reply"]["outcome"], "cas-conflict");
+    answers.push(other);
+
+    // The gateway is killed while the destination holds the call.
+    let calls = destination.seen.lock().unwrap().len();
+    let (cut, ()) = tokio::join!(
+        send(config, &one, "secret.use", cancel(space, first, 5, 42)),
+        async {
+            tokio::time::timeout(WAIT, destination.arrived.notified())
+                .await
+                .unwrap();
+            gateway.kill().await.unwrap();
+            destination.release.notify_one();
+        }
+    );
+    assert!(!cut.status.success());
+    *gateway = Box::pin(super::start_with_class(
+        &config.state.join("config.json"),
+        rtk_types::CustodianClass::Sc1,
+    ))
+    .await;
+    let again = curl(config, &one, space, first, 5).await;
+    assert_eq!(again["reply"]["outcome"], "outcome-unknown");
+    answers.push(again);
+    assert_eq!(destination.seen.lock().unwrap().len(), calls + 1);
+
     let (during, ()) = tokio::join!(curl(config, &one, space, first, 2), async {
         tokio::time::timeout(WAIT, destination.arrived.notified())
             .await
@@ -594,12 +652,15 @@ pub async fn journey(
         .store(true, std::sync::atomic::Ordering::Release);
     let lost = curl(config, &one, space, first, 1).await;
     assert_eq!(lost["reply"]["outcome"], "outcome-unknown");
+    let spent = curl(config, &late, space, second, 1).await;
+    assert_eq!(spent["reply"]["outcome"], "secret-budget-exhausted");
+    answers.push(spent);
     let fresh = curl(config, &one, space, first, 4).await;
     assert_eq!(fresh["reply"]["outcome"], "unsupported-for-recipient");
     answers.extend([lost, fresh]);
     answers.push(withdraw(config, a).await);
     let canaries = std::mem::take(&mut *destination.seen.lock().unwrap());
-    assert_eq!(canaries.len(), 4);
+    assert_eq!(canaries.len(), 5);
     assert!(canaries[0].value() != canaries[1].value());
     let scanner = CanaryScanner::new(canaries).unwrap();
     assert!(
@@ -659,6 +720,84 @@ impl rtk_sdk::secret_driver::Gate for Refusing {
     }
 }
 
+/// The class holds while it is checked again, goes with what it rested on, and comes back once that is
+/// repaired and published.
+pub async fn refresh(mut env: super::Env) {
+    use super::group;
+    use custodian::protocol::{GateAnswer, GateCall};
+    use rtk_types::CustodianClass::{Sc1, Sc3};
+    let group::Group {
+        broker,
+        pki,
+        member,
+        client,
+        ..
+    } = Box::pin(group::start(&mut env)).await;
+    let endpoint = &member.endpoint;
+    let (destination, network) = Destination::start(&pki).await;
+    let remote = Box::pin(Remote::start(&pki, endpoint, network)).await;
+    let publish = async |entry| {
+        let principal = rtk_kt::LookupIdentifier::Principal(member.principal);
+        broker.running.kt_append(principal, entry).await;
+    };
+    publish(remote.entry.clone()).await;
+    let open = || rtk_gateway::CustodianClient::remote(&remote.config).unwrap();
+
+    let custody = open();
+    custody.refresh(endpoint, &client).await.unwrap();
+    assert_eq!(custody.class(), Sc1);
+    let (arrived, release) = remote.hold_next();
+    let (refreshed, ()) = tokio::join!(custody.refresh(endpoint, &client), async {
+        arrived.await.unwrap();
+        assert_eq!(custody.class(), Sc1, "while it is checked again");
+        let cell = GateCall::RegisterCell {
+            kind: custodian::CellKind::Execution,
+            principal: member.principal,
+            key: SigningKey::generate(&mut OsRng, KeyClass::Session).verifying_key(),
+            valid_until: pki.now().saturating_add(DurationMs::from_mins(1)),
+            need_bits: 0,
+        };
+        let answer = custody.call(&cell).await.unwrap();
+        assert!(matches!(answer, GateAnswer::Cell { .. }), "{answer:?}");
+        release.send(()).unwrap();
+    });
+    refreshed.unwrap();
+    assert_eq!(custody.class(), Sc1);
+
+    // A call that went out before the class was known does not take it away.
+    let starting = open();
+    let (arrived, release) = remote.hold_next();
+    let (statement, ()) = tokio::join!(starting.conformance(), async {
+        arrived.await.unwrap();
+        starting.refresh(endpoint, &client).await.unwrap();
+        assert_eq!(starting.class(), Sc1);
+        release.send(()).unwrap();
+    });
+    statement.unwrap();
+    assert_eq!(starting.class(), Sc1);
+
+    let unmark = |on| {
+        let unmarked = &remote.unmarked;
+        unmarked.store(on, std::sync::atomic::Ordering::Release);
+    };
+    unmark(true);
+    let _ = custody.refresh(endpoint, &client).await;
+    assert_eq!(custody.class(), Sc3);
+    unmark(false);
+    let _ = custody.refresh(endpoint, &client).await;
+    // The repair has a certificate of its own, which the authority publishes.
+    let entry = endpoint.kt_entry(Some(remote.entry.clone()), 2).await;
+    if let Some(entry) = entry.unwrap() {
+        publish(entry).await;
+    }
+    custody.refresh(endpoint, &client).await.unwrap();
+    assert_eq!(custody.class(), Sc1);
+    client.close().await;
+    broker.stop().await;
+    remote.close().await;
+    destination.close().await;
+}
+
 pub async fn retirement(mut env: super::Env) {
     use super::group;
     let group::Group {
@@ -710,6 +849,7 @@ pub async fn retirement(mut env: super::Env) {
             (&sender, &sending),
             space,
             id,
+            2,
         ))
         .await
     };

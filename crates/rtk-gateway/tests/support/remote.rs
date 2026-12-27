@@ -10,11 +10,31 @@ pub struct Remote {
     pub config: custodian::RemoteConfig,
     pub entry: rtk_kt::KtEntry,
     pub unmarked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hold: std::sync::Arc<std::sync::Mutex<Option<Hold>>>,
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<custodian::Result<()>>,
 }
 
+/// Says that a call arrived, and waits before it is answered.
+type Hold = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 impl Remote {
+    /// The next call waits at the custodian until the sender is used or dropped.
+    pub fn hold_next(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, arrived) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *self.hold.lock().unwrap() = Some((entered, released));
+        (arrived, release)
+    }
+
     pub async fn start(
         pki: &super::sdk::Pki,
         endpoint: &rtk_sdk::Endpoint,
@@ -82,6 +102,8 @@ impl Remote {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let unmarked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let missing = unmarked.clone();
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(None::<Hold>));
+        let held = hold.clone();
         let task = tokio::spawn(custodian::remote::serve_remote(
             peer.clone(),
             listener,
@@ -94,6 +116,11 @@ impl Remote {
             vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
             // The other machine is represented by independent marks, never by a class switch.
             move |name| {
+                let next = held.lock().unwrap().take();
+                if let Some((entered, released)) = next {
+                    let _ = entered.send(());
+                    let _ = tokio::task::block_in_place(|| released.recv_timeout(super::WAIT));
+                }
                 if missing.load(std::sync::atomic::Ordering::Acquire) {
                     HostMark::new(name, None, None)
                 } else {
@@ -106,6 +133,7 @@ impl Remote {
         ));
         Self {
             unmarked,
+            hold,
             _files: files,
             peer,
             creator,

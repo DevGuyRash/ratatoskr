@@ -141,7 +141,7 @@ impl CustodianClient {
 
     /// Journal the device certificate for the organization's authority to publish.
     /// A changed statement or failed refresh withdraws the old class immediately.
-    pub(crate) async fn refresh(
+    pub async fn refresh(
         &self,
         endpoint: &rtk_sdk::Endpoint,
         broker: &rtk_sdk::BrokerClient,
@@ -211,7 +211,12 @@ impl CustodianClient {
                 if !matches!(&response, Ok((answer, seen)) if *seen == digest
                     && !matches!(answer, custodian::protocol::GateAnswer::Refused(Outcome::UnsupportedForRecipient)))
                 {
-                    *remote.standing() = None;
+                    // It speaks for the evidence it was sent with, not for what a refresh
+                    // established meanwhile.
+                    let mut standing = remote.standing();
+                    if *standing == digest {
+                        *standing = None;
+                    }
                 }
                 response.map(|(answer, _)| answer)
             }

@@ -2149,7 +2149,8 @@ async fn scenario(mut env: Env) {
             remote.entry.clone(),
         )
         .await;
-    let qualified = start_with_class(&path("config.json"), rtk_types::CustodianClass::Sc1).await;
+    let mut qualified =
+        start_with_class(&path("config.json"), rtk_types::CustodianClass::Sc1).await;
     let page = http(&network, format!("{origin}/"), None, None, None).await;
     let text = String::from_utf8(page.body.to_vec()).unwrap();
     assert!(
@@ -2164,6 +2165,7 @@ async fn scenario(mut env: Env) {
         &sender,
         &sender_client,
         space,
+        &mut qualified,
     ))
     .await;
     stop_standalone(state.path(), qualified).await;
@@ -2263,6 +2265,20 @@ mod standalone_gateway_with_handle {
     #[test]
     fn postgres() {
         run_process_scenario(Backend::Postgres, scenario);
+    }
+}
+
+mod the_class_holds_while_it_is_checked_again {
+    use super::*;
+
+    #[test]
+    fn sqlite() {
+        run_process_scenario(Backend::Sqlite, gateway_use::refresh);
+    }
+
+    #[test]
+    fn postgres() {
+        run_process_scenario(Backend::Postgres, gateway_use::refresh);
     }
 }
 

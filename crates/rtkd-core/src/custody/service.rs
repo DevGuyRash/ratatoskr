@@ -239,13 +239,14 @@ async fn serve_call(
         return Ok(());
     }
     // What is published of a key this custodian has rotated since earns nothing.
-    let mut established = *published
+    let evidence = *published
         == calls
             .info()
             .conformance
             .statement
             .digest()
             .map_err(domain)?;
+    let mut established = evidence;
     if established {
         let installation = installation.clone();
         established = tokio::task::spawn_blocking(move || match whole(&installation, service) {
@@ -258,9 +259,9 @@ async fn serve_call(
         .await
         .unwrap_or(false);
     }
-    // A gateway maintenance call may arrive without publication evidence.
-    // It cannot change the class of a concurrent use with its own evidence.
-    if established || service != Service::Gateway {
+    // A gateway maintenance call may arrive without publication evidence. It cannot change
+    // the class of a concurrent use with its own. An installation found changed counts for all.
+    if evidence || service != Service::Gateway {
         calls.custodian.establish_conformance(established);
     }
     // A simultaneous call with fresh evidence must never lend its class to

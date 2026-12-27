@@ -221,11 +221,7 @@ impl Endpoint {
             let output = match ended {
                 EffectOutcome::Done { response, .. } => response.body,
                 EffectOutcome::FailedDefinite { response, .. } => {
-                    return Err(std::str::from_utf8(&response.body)
-                        .ok()
-                        .and_then(|text| text.parse::<Outcome>().ok())
-                        .unwrap_or(Outcome::Failed)
-                        .into());
+                    return Err(bound::refusal(&response).into());
                 }
                 EffectOutcome::OutcomeUnknown { reason } => {
                     return Err(Outcome::OutcomeUnknown { reason }.into());

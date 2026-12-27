@@ -1945,6 +1945,15 @@ impl EffectRunner {
         Ok(self.log(space, request).await?.attempts)
     }
 
+    /// What this executor kept of the external response to the last attempt, if it saw one.
+    pub async fn last_response(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<ExternalResponse>> {
+        Ok(self.log(space, request).await?.response)
+    }
+
     /// Resolve an `outcome-unknown` effect as its named reconciler (§10.2, `rtk reconcile`):
     /// requires `reconcile` in the space. The signed resolution is journaled first, then sent
     /// into the space so the executors learn it: `confirmed-done` completes the effect,
