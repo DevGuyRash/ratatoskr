@@ -116,15 +116,15 @@ fn tree(
         }
         let (parent, cancellation) = node(ctx.tx, space, id)?;
         rows.push((id, if id == request { None } else { parent }, cancellation));
-        if descendants && crate::request_close::active(ctx.tx, space, id)? {
-            for (_, child) in ctx
-                .tx
-                .scan::<RequestId>(CHILD, &crate::request::key(space, id))?
-            {
-                if crate::request_close::active(ctx.tx, space, child)? {
-                    pending.push(child);
-                }
-            }
+        // A cut in shared closure evidence never releases a local executor
+        // from the cancellation of an ancestor it knows (§14.4).
+        if descendants {
+            pending.extend(
+                ctx.tx
+                    .scan::<RequestId>(CHILD, &crate::request::key(space, id))?
+                    .into_iter()
+                    .map(|(_, child)| child),
+            );
         }
     }
     Ok(CancellationTree::from_rows(rows)?)

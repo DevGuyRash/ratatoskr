@@ -61,7 +61,7 @@ fn rebuild(tx: &Tx<'_>, space: SpaceId, kept: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn active(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
+fn active(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
     tx.exists(ACTIVE, &crate::request::key(space, request))
 }
 
