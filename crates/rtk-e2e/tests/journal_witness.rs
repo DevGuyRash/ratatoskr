@@ -771,6 +771,46 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     })
     .await
     .unwrap();
+    let id = loop {
+        if let PeerMessage::JournalNext { request_id, .. } = peer.recv(WAIT).await.unwrap() {
+            break request_id;
+        }
+    };
+    // A stale answer must not consume the current request. Only the damaged
+    // response to the current request should be reported.
+    for tag in [id.wrapping_sub(1), id] {
+        peer.send(&PeerMessage::JournalPart {
+            checkpoint: false,
+            first: true,
+            last: true,
+            bytes: [&tag.to_be_bytes()[..], &[255]].concat(),
+        })
+        .await;
+        if tag != id {
+            peer.send(&PeerMessage::JournalHeads(Box::new(snapshot.clone())))
+                .await;
+            loop {
+                match peer.recv(WAIT).await.unwrap() {
+                    PeerMessage::JournalStored(_) => break,
+                    PeerMessage::MirrorStatus {
+                        problem: Some(problem),
+                        ..
+                    } => panic!("late answer: {problem:?}"),
+                    _ => {}
+                }
+            }
+        }
+    }
+    loop {
+        if let PeerMessage::MirrorStatus {
+            problem: Some(problem),
+            ..
+        } = peer.recv(WAIT).await.unwrap()
+        {
+            assert_eq!(problem, rtk_broker::mirror::Problem::Entry);
+            break;
+        }
+    }
     let retained = std::fs::read(&path).unwrap();
     assert_eq!(
         rtk_codec::from_slice::<rtk_broker::WitnessedHeads>(&retained).unwrap(),

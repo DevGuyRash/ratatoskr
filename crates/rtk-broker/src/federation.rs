@@ -3409,15 +3409,15 @@ where
                     tracing::warn!(?peer,%error,"mirror entry not retained; retrying");
                     request = None;
                     replica.rotate();
-                    let _ = out
-                        .send(replica.progress(Some(mirror::Problem::Storage)))
-                        .await;
+                    let problem = match error {
+                        BrokerError::Config(_) | BrokerError::Failed(_) => mirror::Problem::Storage,
+                        _ => mirror::Problem::Entry,
+                    };
+                    let _ = out.send(replica.progress(Some(problem))).await;
                     continue;
                 }
                 pull_delay.reset();
-                if replica.reporting() {
-                    let _ = out.send(replica.progress(None)).await;
-                }
+                let _ = out.send(replica.progress(None)).await;
                 request = None;
             }
             _ => {}

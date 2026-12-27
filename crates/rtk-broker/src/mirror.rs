@@ -268,6 +268,7 @@ pub enum Problem {
     Checkpoint,
     Storage,
     MissingEntry,
+    Entry,
     Limit,
 }
 
@@ -298,18 +299,20 @@ pub(crate) fn report(
     let state = match problem {
         Some(Problem::Checkpoint) => "stopped, incompatible checkpoint",
         Some(Problem::Storage) => "stopped, storage or quota",
+        Some(Problem::Entry) => "entry not retained, check the entry and journal chain",
         Some(Problem::MissingEntry) => "waiting for an entry",
         Some(Problem::Limit) => "stopped, size limit",
         None if stored == target => "caught up",
         None => "catching up",
     };
+    let counts = if matches!(problem, Some(Problem::Limit | Problem::Checkpoint)) {
+        String::new()
+    } else {
+        format!("{stored}/{target} entries, ")
+    };
     crate::witnessing::persist(
         &path(directory, peer).with_extension("progress"),
-        format!(
-            "{stored}/{target} entries, {state}, Unix time {}",
-            now.as_millis() / 1000
-        )
-        .as_bytes(),
+        format!("{counts}{state}, Unix time {}", now.as_millis() / 1000).as_bytes(),
     )
 }
 
@@ -461,9 +464,6 @@ impl Replica {
             target: self.target,
             problem,
         }
-    }
-    pub(crate) fn reporting(&self) -> bool {
-        self.pending.is_empty() || self.stored.is_multiple_of(128)
     }
     pub(crate) fn rotate(&mut self) {
         if let Some(item) = self.pending.pop_front() {

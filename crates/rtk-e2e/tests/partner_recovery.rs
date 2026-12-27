@@ -268,6 +268,13 @@ async fn journey(publish: bool) {
             .iter()
             .any(|(id, gap)| *id == space && gap.request_id == open)
     );
+    let gaps = std::fs::read_to_string(directory.join("partner-gaps.txt")).unwrap();
+    assert!(
+        gaps.lines().any(|line| line.starts_with(&format!(
+            "evidence-gap space={space} request={open} outcome="
+        ))),
+        "{gaps}"
+    );
     let mut bob = Client::connect(launched.local_addr, &env.ca, &bob_id).await;
     let again = open_or_refusal::<rtk_proto::AttemptAck>(
         &bob.call(&attempt(
