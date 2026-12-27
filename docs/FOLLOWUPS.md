@@ -189,7 +189,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **Attachments whose uploader is gone.** The device that uploaded one deletes it at the broker when its message burns, or a member with `burn` does. If neither comes back, the ciphertext stays, because the broker cannot tell which message it belongs to.
 - **Three broker operations have no caller:** `gateway.register`, `gateway.startup` and `gateway.evidence` (`rtk-broker/src/gateway.rs`). They can go with their tests.
 - **Traces of private frames in memory.** The daemon wipes the frames it owns alone. Buffers shared with the HTTP library, temporaries of HKDF and copies the compiler makes on the stack are not covered.
-- **While the key log keeps growing, a lookup can fall between an entry and its signatures** (PRD §4.3). The witnesses sign a second after an entry. A client that asks in between gets `policy-input-stale` and asks again after 15 seconds. *Would help:* answering at the last signed head for as long as it is fresh.
+- **While the key log keeps growing, a lookup can fall between an entry and its signatures** (PRD §4.3). The broker gathers entries for a second before asking the witnesses to sign. Their replies can take longer. A client that asks in between gets `policy-input-stale` and asks again after 15 seconds. *Would help:* answering at the last signed head for as long as it is fresh.
 
 ## Organization, authority and root keys
 

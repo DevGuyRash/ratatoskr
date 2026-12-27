@@ -162,9 +162,14 @@ where
 {
     let hash =
         data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(checkpoint.head().origin.as_bytes()));
+    let checkpoint = checkpoint.log_only(log_key)?;
     let mut combined = checkpoint.clone();
+    let mut signed = std::collections::BTreeSet::new();
     for witness in &policy.witnesses {
         running()?;
+        if signed.contains(&witness.public_key.to_bytes()) {
+            continue;
+        }
         let endpoint = witness.cosigning_endpoint.trim_end_matches('/');
         let old = request(
             network,
@@ -227,12 +232,11 @@ where
         let Ok(observed) = CheckpointNote::from_note(bytes) else {
             continue;
         };
-        for signature in observed.signatures() {
-            if let Ok(cosignature) = rtk_kt::Cosignature::from_note_signature(signature)
-                && cosignature.verify(observed.text(), &witness.public_key)
-            {
-                combined = combined.with_signature(signature.clone())?;
-            }
+        if let Some(signature) =
+            witness.timely_signature(&observed, now(), rtk_types::defaults::KT_MAX_STALENESS)
+        {
+            combined = combined.with_signature(signature.clone())?;
+            signed.insert(witness.public_key.to_bytes());
         }
     }
     rtk_kt::evaluate_freshness(
