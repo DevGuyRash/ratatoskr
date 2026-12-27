@@ -1816,7 +1816,7 @@ async fn withdrawn(when: Withdrawal) {
     alice.drive_pending_joins(&world.client).await.unwrap();
     assert_eq!(status(alice, &first).await, JoinStatus::Pending);
     let after = if matches!(when, Withdrawal::Removal) {
-        empower(&world, space, &bob, &["space:admin"]).await;
+        empower(&world, space, &bob, &["space:admin", "remove"]).await;
         common::introduce(&world.alice, &guest).await;
         common::join(&world.pki, &world.alice, &world.client, &guest, space).await;
         common::eventually(&bob.endpoint, || async {
