@@ -109,6 +109,18 @@ pub(crate) fn include_enrollment(
     Ok(())
 }
 
+/// The signature follows the active credential when it is renewed or reissued.
+/// Use the locally held credential for the owner's comparison, just as the issuer
+/// uses its own signed copy to construct the directory entry.
+pub(crate) fn include_credential_signature(entry: &mut KtEntry, signature: rtk_crypto::Signature) {
+    entry
+        .attributes
+        .retain(|a| !matches!(a, KtAttribute::CredentialSignature(_)));
+    entry
+        .attributes
+        .push(KtAttribute::CredentialSignature(signature));
+}
+
 /// The attributes of `principal`'s KT entry, given the entry the log holds (`current`) and the
 /// log's size: the role bindings installed here for it, keeping every other attribute the log
 /// carries.
@@ -262,12 +274,7 @@ impl Endpoint {
                 credentials: vec![facts.credential.statement],
                 attributes: attributes(ctx, principal, current.as_ref(), size)?,
             };
-            entry
-                .attributes
-                .retain(|a| !matches!(a, KtAttribute::CredentialSignature(_)));
-            entry
-                .attributes
-                .push(KtAttribute::CredentialSignature(facts.credential.signature));
+            include_credential_signature(&mut entry, facts.credential.signature);
             // The custodians its devices certified and journaled (§7.11, §25 F2).
             for (device, custodian) in &crate::identity_journal::custody(ctx, principal)?
                 .0

@@ -12,7 +12,8 @@ use rtk_types::{DurationMs, HasOutcome, Outcome};
 async fn the_original_enrollment_certificate_is_expected_but_no_substitute_is() {
     let pki = system_pki();
     let alice = Member::enroll(&pki, 19510, PrincipalKind::Human).await;
-    let first = alice.endpoint.identity().await.unwrap().certificate;
+    let identity = alice.endpoint.identity().await.unwrap();
+    let first = identity.certificate;
     let mut old = alice.facts.kt[0].clone();
     alice
         .endpoint
@@ -26,7 +27,12 @@ async fn the_original_enrollment_certificate_is_expected_but_no_substitute_is() 
             certificate.statement.device = rtk_types::DeviceId::from_bytes([91; 16]);
         }
         let attribute = rtk_kt::KtAttribute::EnrollmentCertificate(Box::new(certificate));
-        entry.attributes = vec![attribute.clone()];
+        let signature = rtk_kt::KtAttribute::CredentialSignature(if genuine {
+            identity.credential.signature
+        } else {
+            first.signature
+        });
+        entry.attributes = vec![attribute.clone(), signature.clone()];
         let proof = pki.kt_entry(entry);
         let consistency = pki.kt_consistency(old.checkpoint.head());
         let status = alice
@@ -44,7 +50,10 @@ async fn the_original_enrollment_certificate_is_expected_but_no_substitute_is() 
         } else {
             assert_eq!(
                 status.alerts,
-                vec![rtk_kt::MonitorAlert::UnexpectedAttribute(attribute)]
+                vec![
+                    rtk_kt::MonitorAlert::UnexpectedAttribute(attribute),
+                    rtk_kt::MonitorAlert::UnexpectedAttribute(signature),
+                ]
             );
         }
         old = proof;

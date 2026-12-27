@@ -29,7 +29,9 @@ fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
     };
     crate::identity_kt::include_enrollment(ctx, expected.principal, &mut expected.attributes)?;
     // This device knows its own certificate, whichever key rotation it is on.
-    let own = ctx.identity()?.certificate.statement;
+    let identity = ctx.identity()?;
+    crate::identity_kt::include_credential_signature(&mut expected, identity.credential.signature);
+    let own = identity.certificate.statement;
     if !expected.devices.contains(&own) {
         expected.devices.push(own);
     }
