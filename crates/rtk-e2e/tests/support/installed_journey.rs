@@ -601,17 +601,47 @@ pub async fn journey(report: &mut Report) {
         "durably-queued",
     );
     let mut said = 0;
-    eventually("the mirrored message at the platform", || {
-        said += 1;
-        friend.say(&space, &format!("hello from the other side {said}"));
-        std::thread::sleep(Duration::from_secs(5));
-        let posts = platform.mirrored();
-        posts
-            .iter()
-            .any(|text| text.starts_with("hello from the other side"))
-            .then_some(())
-            .ok_or_else(|| format!("{posts:?}"))
-    });
+    eventually_with_diagnostics(
+        "the mirrored message at the platform",
+        || {
+            said += 1;
+            friend.say(&space, &format!("hello from the other side {said}"));
+            std::thread::sleep(Duration::from_secs(5));
+            let posts = platform.mirrored();
+            posts
+                .iter()
+                .any(|text| text.starts_with("hello from the other side"))
+                .then_some(())
+                .ok_or_else(|| format!("{posts:?}"))
+        },
+        || {
+            let mut details = String::new();
+            for (name, device) in [
+                ("friend", &friend),
+                ("endpoint", &endpoint),
+                ("bridge", &bridge),
+            ] {
+                let status = device.ask(&["daemon", "status"]);
+                let inbox = device.ask(&["inbox"]);
+                let received = inbox["reply"]["result"]["messages"]
+                    .as_array()
+                    .map(|messages| {
+                        messages
+                            .iter()
+                            .filter(|message| {
+                                message["text"].as_str().is_some_and(|text| {
+                                    text.starts_with("hello from the other side")
+                                })
+                            })
+                            .count()
+                    });
+                details.push_str(&format!("\n{name} outbox and delivery status {status}, matching inbox messages {received:?}"));
+            }
+            let (_, journal, error) =
+                run(Command::new("/usr/bin/journalctl").args(["-o", "cat", "-u", &slack.unit()]));
+            format!("{details}\nSlack bridge journal\n{journal}{error}")
+        },
+    );
     report.step("`rtkd bridge slack`, installed, mirrors a friend's message after they opted in, with a credential the operator created and only the installed custodian holds");
 
     // ---- What is said at the platform reaches the space ----
