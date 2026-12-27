@@ -2265,6 +2265,7 @@ impl rtk_sdk::Connector for Reconnecting {
             .map_err(|_| rtk_sdk::SdkError::Invalid("LAN route"))?;
         self.inner.replace_network(network);
         discovery.current.send_replace(route.addresses.clone());
+        tracing::info!("LAN route changed");
         self.inner.connect().await
     }
 }

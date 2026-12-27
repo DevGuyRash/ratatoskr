@@ -24,15 +24,29 @@ fn settings(daemon: &Daemon, networks: &[&str], certificate: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_daemon_finds_its_sequencer_on_the_lan_and_both_sides_authenticate() {
-    exercise(false).await;
+    exercise(Scenario::Discover).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_send_survives_a_move_from_configured_ipv6_to_discovered_ipv4() {
-    exercise(true).await;
+    exercise(Scenario::RouteChange).await;
 }
 
-async fn exercise(moving: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_send_survives_a_restart_at_a_discovered_ipv4_address() {
+    exercise(Scenario::Restart).await;
+}
+
+#[derive(PartialEq)]
+enum Scenario {
+    Discover,
+    RouteChange,
+    Restart,
+}
+
+async fn exercise(scenario: Scenario) {
+    let moving = scenario != Scenario::Discover;
+    let restart = scenario == Scenario::Restart;
     let mut env = Env::new(Backend::Sqlite).await.unwrap();
     env.cert = env.ca.issue_server(&[NAME]);
     let mut daemon = Daemon::start().await;
@@ -74,16 +88,17 @@ async fn exercise(moving: bool) {
         "listen = \"127.0.0.1:0\"\n",
         &format!("listen = \"0.0.0.0:{port}\"\nclient_ca = \"ca.pem\"\n"),
     );
-    std::fs::write(&config, text).unwrap();
+    let first = if restart { "[::1]" } else { "0.0.0.0" };
+    std::fs::write(&config, text.replace("0.0.0.0", first)).unwrap();
     let mut command = std::process::Command::new(daemon.executable());
     command.arg("broker");
     if !moving {
         command.arg("--announce-lan");
     }
     command.arg("--config").arg(&config).env("RUST_LOG", "warn");
-    let mut broker = support::Process::spawn(command, &env.path("captures"), "lan-broker");
+    let broker = support::Process::spawn(command, &env.path("captures"), "lan-broker");
     tokio::time::timeout(Duration::from_secs(60), async {
-        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+        while tokio::net::TcpStream::connect((if restart { "::1" } else { "127.0.0.1" }, port))
             .await
             .is_err()
         {
@@ -96,7 +111,7 @@ async fn exercise(moving: bool) {
     // Cut only the laptop's original route. The same sequencer stays
     // running, so neither recovery nor a new tenure can affect the send.
     let mut routes = tokio::task::JoinSet::<()>::new();
-    if moving {
+    if scenario == Scenario::RouteChange {
         let listener = tokio::net::TcpListener::bind(("::1", port)).await.unwrap();
         routes.spawn(async move {
             let mut streams = tokio::task::JoinSet::new();
@@ -200,7 +215,12 @@ async fn exercise(moving: bool) {
         .await;
     let id = created["reply"]["result"]["space"].as_str().unwrap();
     let space = id.parse().unwrap();
-    routes.shutdown().await;
+    let mut live = Some(broker);
+    if restart {
+        drop(live.take());
+    } else {
+        routes.shutdown().await;
+    }
     let (_, queued) = daemon
         .cli(&["send", "--space", id, "--text", "roaming"], None)
         .await;
@@ -219,7 +239,23 @@ async fn exercise(moving: bool) {
     ];
     let (_, repeated) = daemon.cli(&retry, None).await;
     assert_eq!(repeated["reply"]["result"]["idempotency_key"], key);
-    let announcement = rtkd_core::lan::Announced::start(port).unwrap();
+    let announcement = if restart {
+        std::fs::write(&config, text).unwrap();
+        let mut command = std::process::Command::new(daemon.executable());
+        command
+            .args(["broker", "--announce-lan", "--config"])
+            .arg(&config)
+            .env("RUST_LOG", "info,rtk_broker=debug,rtkd=info");
+        live = Some(support::Process::spawn(
+            command,
+            &env.path("captures"),
+            "moved",
+        ));
+        None
+    } else {
+        Some(rtkd_core::lan::Announced::start(port).unwrap())
+    };
+    let mut broker = live.unwrap();
     let delivery = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let page = completed(
@@ -253,7 +289,19 @@ async fn exercise(moving: bool) {
         }
     })
     .await;
-    announcement.withdraw().await.unwrap();
+    if let Some(announcement) = announcement {
+        announcement.withdraw().await.unwrap();
+    }
+    for (role, process) in [
+        ("daemon", daemon.process.as_ref().unwrap()),
+        ("broker", &broker),
+    ] {
+        let log = process.stderr();
+        eprintln!(
+            "{role}: {}",
+            String::from_utf8_lossy(&log[..log.len().min(24000)])
+        );
+    }
     if delivery.is_err() {
         let (_, status) = daemon.cli(&["daemon", "status"], None).await;
         panic!(
