@@ -809,6 +809,38 @@ async fn regression_operator_window_cannot_lift_the_role_limit() {
         assert_eq!(bob.dispatch(message).await.unwrap().level, expected);
         p.clock.advance(DurationMs::from_secs(3));
     }
+    // The device also checks a server running the ordinary one-minute
+    // interval while members already have a signed two-minute limit.
+    let edit = RoleWrite {
+        role: "minute".into(),
+        expected: Generation(1),
+        rights: [Right::new("send").unwrap()].into(),
+        constraints: [serde_json::from_value::<Constraint>(serde_json::json!({
+            "WakeBudgetOver":{"maximum":1,"window":120_000}
+        }))
+        .unwrap()]
+        .into(),
+        holders: [alice.principal].into(),
+        parents: vec![],
+        expires: None,
+        reason: "one wake every two minutes".into(),
+        stop: vec![],
+    };
+    let id = alice
+        .endpoint
+        .write_role(p.space, edit, RoleMutation::Edit)
+        .await
+        .unwrap();
+    let seq = p.world.client.wait_accepted(id, WAIT).await.unwrap();
+    eventually(bob, || async {
+        bob.space_info(p.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    p.clock.advance(DurationMs::from_secs(61));
+    let (grant, message) = p.wake(&p.bob, WakeLevel::Normal).await;
+    assert_eq!(grant, WakeLevel::Normal);
+    p.arrived(message).await;
+    assert_eq!(bob.dispatch(message).await.unwrap().level, WakeLevel::None);
     assert_eq!(p.align(alice, &p.world.client).await, Ok(true));
     assert_eq!(p.wake(&p.carol, WakeLevel::Normal).await.0, WakeLevel::None);
     p.close().await;

@@ -1415,7 +1415,7 @@ impl Pair {
         );
     }
 
-    async fn wake_bob(&self, key: u8, limited: bool) -> rtk_types::MessageRef {
+    async fn send_wake(&self, key: u8, limited: bool, wake: rtk_types::WakeLevel) -> SendResult {
         let request = MessageSendRequest {
             space: self.space,
             thread: None,
@@ -1430,14 +1430,20 @@ impl Pair {
             attachments: vec![],
             retention: None,
             derivative_policy: None,
-            wake: rtk_types::WakeLevel::Normal,
+            wake,
             wake_targets: vec![self.people[1].0],
             burn: limited.then(|| BurnChoice {
                 triggers: vec![rtk_types::BurnTrigger::ViewOnce],
                 hide_until_floor: true,
             }),
         };
-        let sent = completed(self.alice.call::<ops::MessageSend>(&request).await);
+        completed(self.alice.call::<ops::MessageSend>(&request).await)
+    }
+
+    async fn wake_bob(&self, key: u8, limited: bool) -> rtk_types::MessageRef {
+        let sent = self
+            .send_wake(key, limited, rtk_types::WakeLevel::Normal)
+            .await;
         assert_eq!(sent.granted, rtk_types::WakeLevel::Normal);
         let ask = ExplainRequest {
             target: ExplainTarget::Message(sent.message),
@@ -1549,7 +1555,19 @@ async fn wake_lender_gets_the_reference_and_knows_who_publishes() {
         pair.may(alice, "wake:urgent", &pair.alice).await
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // Observe publication at the server before disconnecting the only publisher.
+    let mut granted = false;
+    for key in 110..126 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let sent = pair
+            .send_wake(key, false, rtk_types::WakeLevel::Urgent)
+            .await;
+        if sent.granted == rtk_types::WakeLevel::Urgent {
+            granted = true;
+            break;
+        }
+    }
+    assert!(granted, "the administrator published the borrowed right");
     drop(pair.alice.process.take());
     let reply = pair
         .bob
