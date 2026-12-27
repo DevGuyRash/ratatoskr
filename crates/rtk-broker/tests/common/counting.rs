@@ -51,6 +51,7 @@ struct PageStall {
 
 struct RegisterStall {
     space: SpaceId,
+    roster_only: bool,
     observed: tokio::sync::oneshot::Sender<()>,
     released: tokio::sync::oneshot::Receiver<()>,
 }
@@ -203,10 +204,32 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        self.hold_register(space, false)
+    }
+
+    pub fn hold_next_roster_read(
+        &self,
+        space: SpaceId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.hold_register(space, true)
+    }
+
+    fn hold_register(
+        &self,
+        space: SpaceId,
+        roster_only: bool,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (observed, seen) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         *self.register_stall.lock().unwrap() = Some(RegisterStall {
             space,
+            roster_only,
             observed,
             released,
         });
@@ -391,15 +414,13 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
                 return Err(StoreError::Refused(Outcome::JournalUnavailable));
             }
         }
-        let stall = {
-            let mut stall = self.register_stall.lock().unwrap();
-            if stall.as_ref().is_some_and(|stall| stall.space == space) {
-                stall.take()
-            } else {
-                None
-            }
-        };
         let value = self.inner.read_register(space, key).await;
+        let stall = self.register_stall.lock().unwrap().take_if(|stall| {
+            stall.space == space
+                && (!stall.roster_only
+                    || matches!(&value, Ok(Some(bytes)) if
+                rtk_codec::from_slice::<rtk_broker::wire::Roster>(bytes).is_ok()))
+        });
         if let Some(stall) = stall {
             let _ = stall.observed.send(());
             let _ = stall.released.await;

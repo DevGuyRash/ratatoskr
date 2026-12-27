@@ -343,7 +343,9 @@ async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
         .await
         .unwrap();
     let removed = member.id.device;
-    let (seen, release) = primary.hold_next_register_read(space);
+    // The common snapshot clock reads the space state before membership is
+    // established. Stop after the roster itself, with the earlier head in hand.
+    let (seen, release) = primary.hold_next_roster_read(space);
     let change = async {
         seen.await.unwrap();
         let removal = commit(
