@@ -553,6 +553,13 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         self.inner.begin_apply(kind, scope, lease).await
     }
 
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        self.inner.revocations(after, limit).await
+    }
     fn applied_head(
         &self,
         kind: JournalKind,

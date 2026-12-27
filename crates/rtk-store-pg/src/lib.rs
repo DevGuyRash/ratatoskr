@@ -322,6 +322,7 @@ impl PostgresPrimaryStore {
             ALTER TABLE space_log ADD COLUMN IF NOT EXISTS burned BOOLEAN NOT NULL DEFAULT false;
             ALTER TABLE sequenced_dedup ADD COLUMN IF NOT EXISTS expires_at BIGINT;
             CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(kind,scope));
+            CREATE TABLE IF NOT EXISTS applied_revocations(id BIGSERIAL PRIMARY KEY, scope BYTEA NOT NULL, position BIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BYTEA NOT NULL,key BYTEA NOT NULL,value BYTEA NOT NULL,PRIMARY KEY(kind,scope,key));
 ").await.map_err(pg_error)?;
         client.batch_execute("CREATE OR REPLACE FUNCTION reject_label_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'append-only label record'; END $$").await.map_err(pg_error)?;
@@ -1143,6 +1144,28 @@ impl JournalApplier for PostgresPrimaryStore {
             head,
         })
     }
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        let client = self.client().await?;
+        let rows = match after {
+            Some(cursor) => client.query("SELECT id,scope,position FROM applied_revocations WHERE id > $1 ORDER BY id LIMIT $2",
+                &[&u64_i64(cursor, "cursor")?, &u64_i64(limit as u64, "limit")?]).await,
+            None => client.query("SELECT id,scope,position FROM applied_revocations ORDER BY id DESC LIMIT 1", &[]).await,
+        }.map_err(pg_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    i64_u64(row.get(0), "cursor")?,
+                    rtk_codec::from_slice(&row.get::<_, Vec<u8>>(1))
+                        .map_err(|e| StoreError::Invalid(e.to_string()))?,
+                    i64_u64(row.get(2), "position")?,
+                ))
+            })
+            .collect()
+    }
     async fn applied_head(&self, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
         let client = self.client().await?;
         client
@@ -1493,6 +1516,32 @@ impl ApplyTxn for PgApplyTxn {
                 .execute(
                     "UPDATE sequencer SET next_seq=GREATEST(next_seq,$2) WHERE space_id=$1",
                     &[&space_bytes(space), &next],
+                )
+                .await
+                .map_err(pg_error)?;
+            Ok(())
+        }
+        .await;
+        client.finish(&mut self.client, result)
+    }
+    async fn index_revocation(&mut self, position: u64) -> StoreResult<()> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = async {
+            // Sequence allocation alone can commit out of order. Serialize writers of this
+            // index through commit so a reader never skips a still invisible row.
+            client
+                .batch_execute("LOCK TABLE applied_revocations IN SHARE ROW EXCLUSIVE MODE")
+                .await
+                .map_err(pg_error)?;
+            client
+                .execute(
+                    "INSERT INTO applied_revocations(scope,position) VALUES ($1,$2)",
+                    &[
+                        &scope_bytes(self.head.scope)?,
+                        &u64_i64(position, "position")?,
+                    ],
                 )
                 .await
                 .map_err(pg_error)?;

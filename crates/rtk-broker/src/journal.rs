@@ -1719,6 +1719,15 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             return Ok(());
         }
         let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
+        if matches!(event.scope(), Scope::Principal(_))
+            && (matches!(event, AuthorityEvent::Revocation { .. })
+                || (data.credential.is_some()
+                    && identity_revocation(&event)
+                        .map_err(store_invalid)?
+                        .is_some()))
+        {
+            tx.index_revocation(entry.position()).await?;
+        }
         if let Some(retention) = data.retention {
             let AuthorityEvent::PolicyGeneration { generation, .. } = &event else {
                 return Err(StoreError::Refused(Outcome::Malformed));

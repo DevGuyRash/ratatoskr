@@ -645,6 +645,34 @@ impl JournalApplier for SqlitePrimaryStore {
         })
         .await
     }
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        self.database.read(move |db| {
+            let sql = if after.is_some() {
+                "SELECT id,scope,position FROM applied_revocations WHERE id > ?1 ORDER BY id LIMIT ?2"
+            } else {
+                "SELECT id,scope,position FROM applied_revocations ORDER BY id DESC LIMIT 1"
+            };
+            let mut stmt = db.prepare(sql).map_err(sqlite_error)?;
+            let mut rows = match after {
+                Some(cursor) => stmt.query(params![u64_i64(cursor, "cursor")?, limit]),
+                None => stmt.query([]),
+            }.map_err(sqlite_error)?;
+            let mut result = Vec::new();
+            while let Some(row) = rows.next().map_err(sqlite_error)? {
+                let scope: Vec<u8> = row.get(1).map_err(sqlite_error)?;
+                result.push((
+                    row.get(0).map_err(sqlite_error)?,
+                    rtk_codec::from_slice(&scope).map_err(|e| StoreError::Invalid(e.to_string()))?,
+                    row.get(2).map_err(sqlite_error)?,
+                ));
+            }
+            Ok(result)
+        }).await
+    }
     async fn applied_head(&self, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
         self.database
             .read(move |db| {
@@ -983,6 +1011,19 @@ impl ApplyTxn for SqliteApplyTxn {
             })
             .await
     }
+    async fn index_revocation(&mut self, position: u64) -> StoreResult<()> {
+        let scope = self.head.scope;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    "INSERT INTO applied_revocations(scope,position) VALUES (?1,?2)",
+                    params![encode_scope(scope)?, u64_i64(position, "position")?],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
+    }
     async fn record_applied(&mut self, entry: &JournalEntry) -> StoreResult<()> {
         rtk_proto::verify_chain(&self.head, std::slice::from_ref(entry))
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
@@ -1072,6 +1113,7 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
          CREATE TABLE IF NOT EXISTS registers(space_id BLOB NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
          CREATE TABLE IF NOT EXISTS sequenced_dedup(space_id BLOB NOT NULL, dedup_key BLOB NOT NULL, value BLOB NOT NULL, expires_at INTEGER, PRIMARY KEY(space_id,dedup_key));
          CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BLOB NOT NULL,position INTEGER NOT NULL,generation INTEGER NOT NULL,hash BLOB NOT NULL,PRIMARY KEY(kind,scope));
+         CREATE TABLE IF NOT EXISTS applied_revocations(id INTEGER PRIMARY KEY, scope BLOB NOT NULL, position INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(kind,scope,key));",
     ).map_err(sqlite_error)?;
     let has_local_only: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('restore_gate') WHERE name='local_only')", [], |r| r.get(0)).map_err(sqlite_error)?;
