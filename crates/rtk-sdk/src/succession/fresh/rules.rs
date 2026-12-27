@@ -32,6 +32,7 @@ impl Rules {
 pub(super) fn derive(
     ctx: &Ctx<'_>,
     source: SpaceId,
+    anchor: rtk_types::Seq,
     members: &BTreeSet<PrincipalId>,
 ) -> Result<Rules> {
     let record = space::load(ctx.tx, source)?;
@@ -105,9 +106,16 @@ pub(super) fn derive(
     if !members.is_disjoint(&barred) {
         return Err(HistoryGap::RevokedMember.into());
     }
+    // Choosing the organizer is a property of the agreed prefix. Using
+    // the local clock would change the plan when a role expires while
+    // somebody is away. The actual role still expires at the agreed time.
+    let at = crate::receive::shown(ctx.tx, source, anchor)?
+        .ok_or(HistoryGap::Unverified { position: anchor.0 })?
+        .statement
+        .delivered_at;
     let organizer = std::iter::once(old.creator)
         .chain(members.iter().copied())
-        .find(|p| members.contains(p) && old.exercises(*p, "invite", ctx.now))
+        .find(|p| members.contains(p) && old.exercises(*p, "invite", at))
         .or_else(|| members.first().copied())
         .ok_or(Outcome::NotAdmitted)?;
     Ok(Rules {

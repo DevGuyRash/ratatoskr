@@ -9,6 +9,8 @@ mod provisioned;
 #[path = "support/replacement.rs"]
 mod replacement;
 mod support;
+#[path = "../../rtkd-core/tests/support/ops_l_api.rs"]
+mod timed_api;
 
 use common::{Backend, Env};
 #[path = "support/succession.rs"]
@@ -938,6 +940,13 @@ async fn two_later_administrators_can_appoint_while_the_founder_is_offline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_two_people_and_their_agent_resume_three_days_later() {
+    if let Some(env) = Env::new(Backend::Postgres).await {
+        fresh_journey(env, true, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_compare_the_two_saved_endings_and_keep_only_the_common_history() {
     fresh_journey(Env::new(Backend::Sqlite).await.unwrap(), true, true).await;
 }
@@ -1012,7 +1021,10 @@ async fn earlier_ending(
 }
 
 async fn fresh_journey(env: Env, team: bool, different: bool) {
-    let (mut people, mut old, remote) = if team {
+    let delayed = team && !different;
+    let (mut people, mut old, remote) = if delayed {
+        provisioned::recovery_team(&env).await
+    } else if team {
         provisioned::moderated_team(&env, &[""; 4], 0).await
     } else {
         provisioned::direct_pair(&env).await
@@ -1612,6 +1624,9 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
     let opening = json!({"step":"opening","space":next});
     let no = recovery_step(&b, opening.clone()).await;
     assert_eq!(no["outcome"], "policy-denied", "{no}");
+    if delayed {
+        drop(b.process.take());
+    }
     let organizer = founder.as_mut().unwrap_or(&mut a);
     let signed = recovery_step(organizer, opening.clone()).await;
     assert_eq!(signed["result"]["space"], next, "{signed}");
@@ -1638,7 +1653,7 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         "succession.fresh_policy",
         "succession.fresh_roster",
     ] {
-        let cut = tokio::process::Command::new(&binary)
+        let cut = tokio::process::Command::from(rtk_testkit::crash_command(&binary))
             .arg("--json")
             .args(open)
             .env("RTK_FAILPOINTS", format!("{point}=crash"))
@@ -1706,6 +1721,39 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
     let mut welcomes = Vec::new();
     for (principal, answer) in answers {
         let args = json!({"step":"admit","offer":answer});
+        if delayed {
+            let point = if principal == alice.principal {
+                "succession.admission_saved"
+            } else {
+                "succession.admission_applied"
+            };
+            organizer
+                .restart_with_failpoints(&format!("{point}=crash"))
+                .await;
+            until(point, async || {
+                let _ = organizer
+                    .run_cli(
+                        true,
+                        &["space", "recover", "--args", &args.to_string()],
+                        None,
+                    )
+                    .await;
+                organizer
+                    .process
+                    .as_mut()
+                    .unwrap()
+                    .child
+                    .try_wait()
+                    .unwrap()
+                    .is_some()
+            })
+            .await;
+            assert!(
+                String::from_utf8_lossy(&organizer.process.as_ref().unwrap().stderr())
+                    .contains(&format!("rtk failpoint {point}: crash"))
+            );
+            organizer.restart().await;
+        }
         let mut admitted = Value::Null;
         until(
             "the elected organizer commits the consenting member",
@@ -1732,7 +1780,11 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
             &mut b
         };
         let enter = json!({"step":"enter","welcome":welcome,"receipt":ready["receipt"]});
-        let joined = recovery_step(who, enter.clone()).await;
+        let joined = if delayed && principal == bob.principal {
+            enter_three_days_later(who, &enter).await
+        } else {
+            recovery_step(who, enter.clone()).await
+        };
         assert_eq!(joined["result"]["space"], next, "{joined}");
         who.restart().await;
         assert_eq!(joined, recovery_step(who, enter).await);
@@ -1760,4 +1812,37 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         assert!(!rights.iter().any(|r| r.as_str() == "invite"));
         assert!(rights.iter().any(|r| r.as_str() == "space:admin"));
     }
+}
+
+/// Drive the real command and daemon API against the stopped agent's
+/// durable store. Only its endpoint clock advances. No server or operator
+/// option can select a different time for a membership decision.
+async fn enter_three_days_later(who: &Daemon, enter: &Value) -> Value {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtkd_core::endpoint::{EndpointRuntime, EnrollAs};
+    use std::sync::Arc;
+    assert!(who.process.is_none());
+    let state = who.state.path();
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    clock.advance(rtk_types::DurationMs::from_days(3));
+    let runtime = Arc::new(
+        EndpointRuntime::open_at(state, &EnrollAs::Agent, clock)
+            .await
+            .unwrap(),
+    );
+    let api = timed_api::Api::start(state, runtime.clone()).await;
+    let token = api.context().tokens.mint(&mut rand_core::OsRng).unwrap();
+    let output = tokio::process::Command::new(support::binary("rtk-cli", "rtk").await)
+        .env_clear()
+        .current_dir(state)
+        .env("RTK_API_SOCKET", state.join("api.sock"))
+        .env("RTK_API_TOKEN", token.authorization_header().as_str())
+        .args(["--json", "space", "recover", "--args", &enter.to_string()])
+        .output()
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).expect("late entry reply");
+    api.close().await;
+    runtime.shutdown().await;
+    reply["reply"].clone()
 }

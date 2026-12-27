@@ -328,7 +328,7 @@ async fn deployment(
     moderator: Option<usize>,
     enrollment: &(EnrollAs, bool),
 ) -> (Vec<Daemon>, Process, String) {
-    deployment_with_faults(env, configs, introduced, moderator, enrollment, None).await
+    deployment_with_faults(env, configs, introduced, moderator, enrollment, None, None).await
 }
 
 pub async fn restricted_team(
@@ -343,6 +343,22 @@ pub async fn restricted_team(
         None,
         &(EnrollAs::Agent, true),
         Some(faults),
+        None,
+    )
+    .await
+}
+
+/// A founder, a member who will be left out, and two deputies. The
+/// second deputy is an agent with its own controller and device.
+pub async fn recovery_team(env: &Env) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        &[""; 4],
+        true,
+        Some(0),
+        &(EnrollAs::Person, true),
+        None,
+        Some(3),
     )
     .await
 }
@@ -354,6 +370,7 @@ async fn deployment_with_faults(
     moderator: Option<usize>,
     (who, separated): &(EnrollAs, bool),
     faults: Option<&str>,
+    agent: Option<usize>,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -374,7 +391,14 @@ async fn deployment_with_faults(
             )
             .unwrap();
         }
-        let runtime = EndpointRuntime::open_as(state.path(), who).await.unwrap();
+        let enroll = if agent == Some(states.len()) {
+            &EnrollAs::Agent
+        } else {
+            who
+        };
+        let runtime = EndpointRuntime::open_as(state.path(), enroll)
+            .await
+            .unwrap();
         now = runtime.endpoint().now();
         identities.push(runtime.endpoint().identity().await.unwrap());
         if anchor.is_none() {

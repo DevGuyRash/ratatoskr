@@ -227,6 +227,7 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
     let rules = rules::derive(
         ctx,
         proposal.space,
+        comparison.through,
         review.members.as_ref().unwrap_or(&comparison.members),
     )?;
     let plan = comparison
@@ -254,7 +255,7 @@ fn checked(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
     let at = plan.statement.anchor.seq;
     verify_admissions(ctx, source, certificate.ballots.iter().map(|b| &b.report))?;
     unchanged_governance(ctx, source, at)?;
-    let terms = rules::derive(ctx, source, &plan.members)?;
+    let terms = rules::derive(ctx, source, at, &plan.members)?;
     if terms.digest()? != plan.rules
         || terms.organizer != plan.organizer
         || here.history.settings != plan.settings
@@ -730,7 +731,7 @@ impl Endpoint {
                     carried.push(row.reference());
                 }
             }
-            let starting = rules::derive(ctx, source, &plan.members)?;
+            let starting = rules::derive(ctx, source, plan.statement.anchor.seq, &plan.members)?;
             let role_holders: std::collections::BTreeMap<_, Vec<_>> = starting
                 .roles
                 .iter()

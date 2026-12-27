@@ -54,7 +54,7 @@ fn starting(
     at: Timestamp,
 ) -> Result<Initial> {
     let source = plan.statement.space;
-    let mut rules = rules::derive(ctx, source, &plan.members)?;
+    let mut rules = rules::derive(ctx, source, plan.statement.anchor.seq, &plan.members)?;
     if rules.digest()? != plan.rules || root == space::load(ctx.tx, source)?.policy.capability_root
     {
         return Err(Outcome::HeaderMismatch.into());
@@ -461,8 +461,10 @@ fn activate(
         }
         Some(group)
     };
+    let expected = opening.binding;
     let mut pending = rtk_broker::succession::Devices::new();
-    for cert in space::shown_roster(ctx, source)? {
+    let previous = space::shown_roster(ctx, source)?;
+    for cert in &previous {
         if cert.device != device
             && saved.agreements.iter().any(|a| {
                 a.statement.principal == cert.principal && a.statement.device == cert.device
@@ -519,7 +521,22 @@ fn activate(
         }
         (None, Some(w)) => {
             space::accept_welcome(ctx, w)?;
+            // The Welcome includes a post-Add state as well as the invitation.
+            // Neither can substitute a different policy or an unagreed device.
+            let group = space::load(ctx.tx, dest)?;
             let members = space::shown_roster(ctx, dest)?;
+            if binding(&group.policy, &group.group, group.main_thread)? != expected
+                || !members.iter().any(|c| c.device == ctx.inner.device)
+                || members.iter().any(|cert| {
+                    !previous.contains(cert)
+                        || !saved.agreements.iter().any(|a| {
+                            a.statement.device == cert.device
+                                && a.statement.principal == cert.principal
+                        })
+                })
+            {
+                return Err(Outcome::NotAdmitted.into());
+            }
             consume(ctx.tx, dest, members.iter().map(|m| m.device))?;
             // A Welcome cannot drop a stop that was agreed at the cut.
             let now = crate::andon::held(ctx.tx, dest)?;
