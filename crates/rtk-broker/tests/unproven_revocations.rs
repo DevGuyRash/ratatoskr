@@ -974,6 +974,32 @@ async fn two_nodes_do_not_both_fill_the_last_place() {
     }
 }
 
+/// The store fails when a proven revocation is applied, and the partner does not send it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proven_revocation_outlasts_a_failure_of_the_store() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let settings = FederationSettings {
+        listen: partner.site.address(),
+        identity: partner.site.cert.identity(),
+        peers: vec![partner.pin.clone()],
+    };
+    let options = partner.options(&env, partner.org.anchor.clone());
+    let (broker, primary, _) = counting::start_with(&env, options, Some(settings)).await;
+    let known = partner.org.identity().credential;
+    let [_, person] = partner.device_and_person(&known, &known);
+    let mut fake = partner.replay(&broker, &[]).await;
+    let failed = primary.fail_next_apply(Scope::Principal(person.principal));
+    fake.send(&person.message).await;
+    reached(failed, "applying it failed").await;
+    drop(fake);
+    wait_in_force(&broker, person.principal).await;
+    wait_kept(&primary, place("proven-revocations", &[]), false).await;
+    broker.stop().await;
+}
+
 /// The store fails at each of the two writes about a kept entry: when it is put aside, which ends the
 /// link before any checkpoint, and when it is forgotten, after it took effect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
