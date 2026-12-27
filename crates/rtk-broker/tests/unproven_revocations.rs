@@ -1064,3 +1064,63 @@ async fn a_stop_between_two_writes_loses_no_unproven_revocation() {
         "the device, and the person once"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_joining_during_handoff_gets_the_committed_revocation() {
+    let env = Env::new(Backend::Postgres).await.expect("PostgreSQL");
+    let (partner, second) = beside(&env).await;
+    let key = FakePeer::key_below(second.id());
+    let cert = partner.ca.issue("q.peers.test");
+    let q = Org::new(false);
+    let neighbor_pin = Peer {
+        key: key.verifying_key(),
+        name: "q.peers.test".into(),
+        orgs: [q.id].into(),
+        kt: peer_kt([q.id]),
+        ..partner.pin.clone()
+    };
+    let options = Start {
+        node: true,
+        trust: Some(vec![env.org.anchor.clone(), partner.org.anchor.clone(), q.anchor.clone()]),
+        ..Start::default()
+    };
+    let (owner, reads, _) = counting::start_site(
+        &env, &partner.site, vec![partner.pin.clone()], options.clone(),
+    ).await;
+    let (other, writes, _) = counting::start_site(
+        &env, &second, vec![partner.pin.clone(), neighbor_pin], options,
+    ).await;
+    let known = partner.org.identity().credential;
+    let [device, person] = partner.device_and_person(&known, &known);
+    let mut first = partner.replay(&owner, &[]).await;
+    first.send(&device.message).await;
+    wait_revoked(&owner, &device).await;
+    assert!(has_lease(&env, &partner.site, person.principal).await);
+
+    let list = place("proven-revocations", &[]);
+    let (paused, resume) = reads.hold_next_state(Scope::Deployment, list);
+    reached(paused, "owner about to read pending work").await;
+    let mut sender = partner.replay_to(&second, &other, &[]).await;
+    sender.send(&person.message).await;
+    wait_kept(&writes, list, true).await;
+    let mut neighbor = FakePeer::connect(&second, &partner.ca, &cert, key, None).await;
+    wait_peered(&other, neighbor.id).await;
+    assert!(!in_force(&owner, person.principal).await);
+    resume.send(()).unwrap();
+    wait_in_force(&owner, person.principal).await;
+    wait_kept(&writes, list, false).await;
+    let target = person.target();
+    tokio::time::timeout(Duration::from_secs(18), async {
+        while let Some(message) = neighbor.recv(Duration::from_secs(17)).await {
+            if let PeerMessage::Authority { event, .. } = message
+                && matches!(*event, AuthorityEvent::Revocation { target: got, .. } if got == target)
+            {
+                return;
+            }
+        }
+        panic!("the live downstream peer missed the committed revocation");
+    }).await.unwrap();
+    drop((first, sender, neighbor));
+    owner.stop().await;
+    other.stop().await;
+}

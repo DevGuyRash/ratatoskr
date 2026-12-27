@@ -858,7 +858,11 @@ async fn partners_member(env: Env) {
 
     let refused = Client::establish(here.local_addr, &env.ca, &unknown, Binding::Exporter).await;
     assert_eq!(refused.err(), Some(Outcome::PolicyDenied));
-    alice.close().await;
+    // Alice was accepted here as a local agent. Her directory now reports no record.
+    beside.strangers.lock().unwrap().insert(alice.id.principal);
+    let ended = alice.ended(std::time::Duration::from_secs(7)).await;
+    assert_eq!(ended, Some(Some(Outcome::PolicyDenied)));
+    drop(alice);
     bob.close().await;
     away.stop().await;
     here.shutdown().await;
