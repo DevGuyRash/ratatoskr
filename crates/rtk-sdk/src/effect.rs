@@ -2800,6 +2800,7 @@ pub(crate) fn receive_attempt_copy(
     let principal = crate::facts::principal_of(ctx.tx, sender)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     crate::facts::sent(ctx, principal, sender, attempt)?;
+    replay::changed(ctx.tx, space, record.request_id);
     record_attempt(ctx, kind::ATTEMPT_COPY, attempt)?;
     if let Some(id) = record.disclosure_ref {
         let storage = [space.as_bytes().as_slice(), id.as_bytes()].concat();

@@ -72,9 +72,22 @@ impl Window {
         // the last prepaid send carries no input to replace the previous one.
         let effect = crate::outbound::effect_id(ctx.tx, self.space, self.request)?;
         let position: Option<Seq> = ctx.tx.get("attempt-position", &key)?;
-        for (_, record) in ctx
+        // PB2 precedes evidence replay. Include our acknowledged log and
+        // other holders’ authenticated attempt copies in that interval.
+        let own = ctx
             .tx
-            .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
+            .get::<AttemptLog>(kind::ATTEMPT, &log_key(self.space, self.request))?
+            .filter(|log| log.record_acked)
+            .and_then(|log| log.record);
+        let journal = ctx
+            .tx
+            .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?;
+        let copies = ctx
+            .tx
+            .scan::<Signed<AttemptRecord>>(kind::ATTEMPT_COPY, effect.as_bytes())?;
+        for record in own
+            .into_iter()
+            .chain(journal.into_iter().chain(copies).map(|(_, record)| record))
         {
             let other = record.statement;
             if other.claim_generation > self.generation
