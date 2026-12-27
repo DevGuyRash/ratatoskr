@@ -69,6 +69,7 @@ One reservation has a record at each of three places. The **broker** holds `tick
 | T | reserved → over. Consumed stays | asks: hears at the next contact that it is over. Waits → over. Accepted: over, unless it is let in | undecided, yes, use asked → over, without a bar. A no stays a no |
 | The link is revoked or expires | reserved → over. Consumed stays | → over, by the exchange | → over. Members void an Add after it |
 | The creator's right is missing | reserved stays and answers nobody. A consume ends it for good | asks on, waits | a consume ends it |
+| The creator's right is withheld for a while: its identity was recovered and somebody can still object (§4.6), or its device is below the space's floor for `invite` (§25 F1) | as before, until T | waits | yes, use asked → judges nobody, asks for no use and makes no Add until the right is back. At T → over, without a bar |
 | The device opens the link twice at once, and one look-up ends late | not told: opening fetches the box and reserves nothing | nothing. Opening a join link keeps only its creator's card, and redeeming looks at what is stored in the transaction that writes. Opening an enrollment link keeps the ticket, and looks again for one it kept before it writes | nothing |
 | Restart, at any point | everything is stored | goes on from its stored step | goes on from its stored step |
 | The answer is lost, or the look-up took too long | the same request gets the same answer | asks again | asks for the use, and says its yes or its no, again |
