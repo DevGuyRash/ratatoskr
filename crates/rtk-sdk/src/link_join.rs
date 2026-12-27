@@ -495,43 +495,30 @@ impl Endpoint {
 
     /// Decide on the device that redeemed the link of exchange `request`, without a ceremony:
     /// refuse it, or admit it where none is asked for. A yes can be taken back until the Add is
-    /// made. `false` when `request` is no redemption.
+    /// made. A no is about the device, so it ends what else that redeemed the link for. `false` when
+    /// `request` is no redemption.
     pub async fn decide_redemption(&self, request: RequestId, approve: bool) -> Result<bool> {
         self.run_changed(move |ctx| {
-            for (key, mut waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+            for (_, waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
                 if waiting.redemption.statement.exchange().map_err(mapped)? != request {
                     continue;
                 }
                 match (waiting.decision, waiting.proposal) {
-                    (Some(Decision::Admit), _) if approve => {}
-                    (Some(Decision::Admit), _) => {
+                    _ if !approve => {
                         let link = waiting.declaration.link;
-                        let target = rtk_links::ticket::target_space(&waiting.declaration);
-                        let guest = waiting.redemption.statement.principal;
-                        if space::find(ctx.tx, target)?.is_some_and(|record| {
-                            let came = record.policy.guest(guest);
-                            came.is_some_and(|came| came.link == link)
-                        }) {
-                            // Its exchange can be over before it took its Welcome.
-                            return Err(Outcome::CasConflict.into());
+                        let device = waiting.redemption.statement.device;
+                        for (_, held) in ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())? {
+                            if held.redemption.statement.device == device {
+                                refuse(ctx, held)?;
+                            }
                         }
-                        waiting.decision = Some(Decision::Refuse);
-                        ctx.tx.put(WAITING, &key, &waiting)?;
-                        join_flow::withdraw(ctx, link, request)?;
                     }
-                    (Some(_), _) if approve => return Err(Outcome::CasConflict.into()),
-                    // Nobody had decided. Also a device that the broker let go already is barred now.
-                    (Some(Decision::Lapsed), _) => {
-                        waiting.decision = Some(Decision::Refuse);
-                        ctx.tx.put(WAITING, &key, &waiting)?;
-                        join_flow::withdraw(ctx, waiting.declaration.link, request)?;
-                    }
-                    (Some(Decision::Refuse), _) => {}
-                    (None, Some(proposal)) if approve => {
+                    (Some(Decision::Admit), _) => {}
+                    (Some(_), _) => return Err(Outcome::CasConflict.into()),
+                    (None, Some(proposal)) => {
                         return Err(SdkError::CeremonyRequired(proposal));
                     }
-                    (None, _) if approve => drop(decide(ctx, waiting, Decision::Admit)?),
-                    (None, _) => drop(decide(ctx, waiting, Decision::Refuse)?),
+                    (None, None) => drop(decide(ctx, waiting, Decision::Admit)?),
                 }
                 return Ok(true);
             }
@@ -539,6 +526,33 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// The creator's person says no to `waiting`, whatever was decided about it before. `cas-conflict`
+/// once this device made its Add.
+fn refuse(ctx: &mut Ctx<'_>, mut waiting: Waiting) -> Result<()> {
+    let link = waiting.declaration.link;
+    let request = waiting.redemption.statement.exchange().map_err(mapped)?;
+    match waiting.decision {
+        None => return decide(ctx, waiting, Decision::Refuse).map(drop),
+        Some(Decision::Refuse) => return Ok(()),
+        Some(Decision::Admit) => {
+            let target = rtk_links::ticket::target_space(&waiting.declaration);
+            let guest = waiting.redemption.statement.principal;
+            if space::find(ctx.tx, target)?.is_some_and(|record| {
+                let came = record.policy.guest(guest);
+                came.is_some_and(|came| came.link == link)
+            }) {
+                // Its exchange can be over before it took its Welcome.
+                return Err(Outcome::CasConflict.into());
+            }
+        }
+        // Nobody had decided. Also a device that the broker let go already is barred now.
+        Some(Decision::Lapsed) => {}
+    }
+    waiting.decision = Some(Decision::Refuse);
+    ctx.tx.put(WAITING, &waiting_key(link, request), &waiting)?;
+    join_flow::withdraw(ctx, link, request)
 }
 
 /// Whether this device's human said on a separated channel that the codes `pending` shows are the
@@ -661,6 +675,8 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     // A link admits a principal once: whoever was removed does not come back by itself through one
     // that admits several, from this device or another of theirs (§13.8).
     let mut admitted = false;
+    // Nor does a device the creator said no to, which the broker may not have heard yet.
+    let mut barred = false;
     for (_, earlier) in ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())? {
         let redeemed = &earlier.redemption.statement;
         if redeemed.principal != redemption.principal {
@@ -671,6 +687,7 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         let anew = redeemed.device == redemption.device;
         match earlier.decision {
             None if anew => drop(decide(ctx, earlier, Decision::Lapsed)?),
+            Some(Decision::Refuse) if anew => barred = true,
             Some(Decision::Admit) if anew && join_flow::let_go(ctx, exchange)? => {}
             Some(Decision::Admit) => {
                 admitted |= join_flow::progress(ctx, exchange)?.is_some_and(|progress| {
@@ -692,6 +709,7 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         decision: None,
     };
     if admitted
+        || barred
         || record.policy.rights.contains_key(&redemption.principal)
         || record.policy.join_links.is_closed(link)
         || !record.policy.stands(&declaration, ctx.now)

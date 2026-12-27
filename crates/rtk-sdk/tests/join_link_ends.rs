@@ -1599,6 +1599,98 @@ async fn a_yes_that_was_taken_back_during_the_use_is_a_no() {
     shutdown(world).await;
 }
 
+/// A no is about the device, whichever of its redemptions the person says it to. The device gave up
+/// its first one, whose release the server took and only the answer to that is lost, and its second one
+/// was let through. The no to the first comes while the use for the second is under way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_no_to_an_earlier_redemption_ends_the_later_one() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, client) = stranger(&world, 451).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let first = redeem(&world, &carol, &url).await.unwrap();
+    let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+    let asks = async |seen: &rtk_sdk::LinkRedemption| {
+        let waiting = alice.link_redeemers(link).await.unwrap();
+        waiting.iter().any(|held| held.request == seen.request)
+    };
+    drive(&parties, "the first redemption", || asks(&first)).await;
+    let cancelled = carol
+        .endpoint
+        .cancel_redemption(first.space, first.request)
+        .await;
+    cancelled.unwrap().unwrap();
+    let second = redeem(&world, &carol, &url).await.unwrap();
+    failpoints::set(LET_GO, failpoints::Action::Error);
+    drive(&parties, "the second redemption", || asks(&second)).await;
+    decide(&world, link, &second, CeremonyDecision::Confirm).await;
+    let mut pause = Some(failpoints::pause(YES_LOST));
+    let deadline = tokio::time::Instant::now() + WAIT * 2;
+    let refuses = async || {
+        let refused = alice.decide_redemption(first.request, false).await;
+        assert!(refused.unwrap(), "the first one is still there");
+    };
+    while !held_pass(alice, &world.client, &mut pause, refuses()) {
+        assert!(tokio::time::Instant::now() < deadline, "the use is asked");
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        for held in carol.endpoint.airlock().await.unwrap() {
+            common::accept_from_airlock(&carol, held.space).await;
+        }
+    }
+    failpoints::remove(LET_GO);
+    drive(&parties, "both sides end it", || async {
+        let ended = status(&carol.endpoint, &second).await;
+        assert_ne!(ended, JoinStatus::Admitted);
+        status(alice, &second).await == JoinStatus::NotAdmitted && ended == JoinStatus::NotAdmitted
+    })
+    .await;
+    assert!(alice.link_guests(space, link).await.unwrap().is_empty());
+    for client in [client, bob_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// The person said no, and before the server heard it the device came by the link anew. Nobody is
+/// asked about it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_comes_again_after_a_no_is_not_asked_about() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, client) = stranger(&world, 452).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let first = redeem(&world, &carol, &url).await.unwrap();
+    let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+    drive(&parties, "the redemption", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    decide(&world, link, &first, CeremonyDecision::Decline).await;
+    let cancelled = carol
+        .endpoint
+        .cancel_redemption(first.space, first.request)
+        .await;
+    cancelled.unwrap().unwrap();
+    let second = redeem(&world, &carol, &url).await.unwrap();
+    // The server reserves the use for it.
+    for _ in 0..2 {
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    }
+    drive(&parties, "it is told", || async {
+        assert!(alice.link_redeemers(link).await.unwrap().is_empty());
+        status(&carol.endpoint, &second).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    for client in [client, bob_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
 /// `who` opens the link again, and its creator never hears of it.
 async fn stays_out(
     world: &World,
