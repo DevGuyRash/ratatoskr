@@ -2277,7 +2277,8 @@ fn replay_accepts_only_a_later_holders_e2_lookup_for_another_devices_attempt() {
                 &mut history,
             )
             .unwrap();
-        for generation in [Generation(1), Generation(2)] {
+        for generation in [Generation(1), Generation(2), Generation(3)] {
+            let prior = history.clone();
             let outcome = Signed::sign(
                 OutcomeRecord {
                     attempt_id: attempt.attempt_id,
@@ -2285,7 +2286,7 @@ fn replay_accepts_only_a_later_holders_e2_lookup_for_another_devices_attempt() {
                     request_id: attempt.request_id,
                     claim_generation: generation,
                     executor: DeviceId::from_bytes([205; 16]),
-                    time: Timestamp::from_millis(2000),
+                    time: Timestamp::from_millis(generation.0 * 1000),
                     status: OutcomeStatus::Done,
                     details_seq: Some(Seq(3)),
                     disclosure_state: Some(DisclosureState::Acknowledged),
@@ -2293,7 +2294,7 @@ fn replay_accepts_only_a_later_holders_e2_lookup_for_another_devices_attempt() {
                 &second,
             )
             .unwrap();
-            let allowed = class == EffectClass::E2 && generation == Generation(2);
+            let allowed = class == EffectClass::E2 && generation > Generation(1);
             assert_eq!(
                 ledger
                     .check_outcome(&outcome, &second.verifying_key())
@@ -2302,10 +2303,22 @@ fn replay_accepts_only_a_later_holders_e2_lookup_for_another_devices_attempt() {
             );
             assert_eq!(
                 ledger
-                    .replay(EvidenceEvent::Outcome(outcome), Seq(2), &mut history)
+                    .replay(
+                        EvidenceEvent::Outcome(outcome),
+                        Seq(generation.0.max(2)),
+                        &mut history
+                    )
                     .is_ok(),
                 allowed
             );
+            if allowed && generation == Generation(3) {
+                // Confirmation after restore changes neither exposure nor its retention origin.
+                assert_eq!(history, prior);
+                assert_eq!(
+                    ledger.entry(id).unwrap().final_at(),
+                    Some(Timestamp::from_millis(2000))
+                );
+            }
             assert_eq!(
                 ledger.entry(id).unwrap().state(),
                 if allowed {
