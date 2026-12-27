@@ -913,3 +913,88 @@ async fn a_removed_devices_late_rotation_reserves_its_key_without_spending_the_c
         fresh.verifying_key()
     );
 }
+
+/// §4.5–§4.6. The first device signed its registration before switching keys.
+/// The authority learns of the switch before it receives the private registration.
+#[tokio::test]
+async fn registration_and_recovery_serialize_after_the_first_device_changed_keys() {
+    let mut f = Fixture::new();
+    let primary = Arc::new(SqlitePrimaryStore::in_memory().unwrap());
+    let journal = Arc::new(SqliteJournalStore::in_memory().unwrap());
+    let a = f.open(primary.clone(), journal.clone()).await;
+    let (enrollment, key) = f.enroll(&a, 3, PrincipalKind::Agent).await;
+    let mut person = Person {
+        principal: enrollment.credential.statement.principal_id,
+        certificate: enrollment.certificate,
+        key,
+        journal: Vec::new(),
+    };
+    let [code, next] = [(); 2].map(|()| RecoveryCode::generate(&mut f.rng));
+    let registration = first_binding(&person, &code, &f);
+    let changed = device_key(&mut f);
+    f.clock.advance(DurationMs::from_secs(1));
+    let rotation = rtk_identity::DeviceKeyRotation::sign(
+        person.principal,
+        person.device(),
+        &person.key,
+        &changed,
+        f.clock.now(),
+    )
+    .unwrap();
+    person.changes(
+        &f,
+        DeviceSetChange::KeyRotated {
+            principal: person.principal,
+            rotation,
+        },
+    );
+    person.changes(
+        &f,
+        DeviceSetChange::RecoveryBound {
+            binding: registration.clone(),
+        },
+    );
+    person.read_by(&a).await;
+    assert_eq!(
+        a.active_device(person.device()).await.unwrap(),
+        changed.verifying_key()
+    );
+    let fresh = device_key(&mut f);
+    let admission = person.recovers(&f, (&code, &next), 83, &fresh);
+    assert_eq!(
+        a.recover_journaled(admission.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    let (registered, attempted) = tokio::join!(
+        a.bind_recovery_signer(registration.clone()),
+        a.recover_journaled(admission.clone())
+    );
+    registered.unwrap();
+    if let Err(error) = attempted {
+        assert_eq!(error.outcome(), Outcome::NotAdmitted);
+        assert!(
+            a.principal(person.principal)
+                .await
+                .unwrap()
+                .recoveries
+                .is_empty()
+        );
+    }
+    // A retry completes the operation in either order and spends the code once.
+    a.recover_journaled(admission.clone()).await.unwrap();
+    person.announces(&f, &admission, &code);
+    person.read_by(&a).await;
+    drop(a);
+    let reopened = f.open(primary, journal).await;
+    let record = person.read_by(&reopened).await.record;
+    assert_eq!(record.recovery_binding, Some(registration));
+    assert_eq!(record.recoveries.len(), 1);
+    assert_eq!(record.recovery_key, Some(next.verifying_key()));
+    assert_eq!(
+        reopened.active_device(person.device()).await.unwrap(),
+        changed.verifying_key()
+    );
+}
