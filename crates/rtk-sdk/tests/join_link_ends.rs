@@ -1332,6 +1332,59 @@ async fn a_guest_whose_add_came_too_late_may_come_again() {
     }
 }
 
+/// The space changes its terms after the creator took the guest's answer and before the server gave
+/// the use of the ticket. The answer no longer passes, which is a no like any other: the place is free
+/// again, and not for the same device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_no_longer_passes_is_refused_before_the_use() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, client) = stranger(&world, 445).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let parties = [(&carol.endpoint, &client), (alice, &world.client)];
+    drive(&parties, "the redemption", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    failpoints::set(SLOW.0, SLOW.1);
+    use_asked(&world, (link, &seen), (&carol, &client), "too slow").await;
+    failpoints::remove(SLOW.0);
+
+    let policy = alice.managed_policy(space).await.unwrap();
+    let mut lower = policy.policy.clone();
+    lower.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    let change = rtk_sdk::space_management::PolicyChange {
+        policy: Some(lower),
+        ..Default::default()
+    };
+    let changed = alice.change_space_policy(space, policy.generation, change);
+    let (id, _) = changed.await.unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    drive(&parties, "both sides end it", || async {
+        status(alice, &seen).await != JoinStatus::Pending
+            && status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    let info = world.client.link_get(space, link, world.origin()).await;
+    let info = info.unwrap();
+    assert_eq!(info.redemptions, 0);
+    assert_eq!(info.state, rtk_links::machine::State::Live);
+    let again = redeem(&world, &carol, &url).await.unwrap();
+    for _ in 0..3 {
+        for (who, client) in parties {
+            who.drive_pending_joins(client).await.unwrap();
+        }
+    }
+    assert_ne!(again.request, seen.request);
+    assert!(alice.link_redeemers(link).await.unwrap().is_empty());
+    client.stop().await.ok();
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
 /// While somebody can object to a recovery of the creator's identity, no device of the creator's may
 /// invite (§4.6). That is nobody's no to the guest, whose answer waits. The guest comes in once the
 /// right is back, or by a new exchange if the reservation was over before that.

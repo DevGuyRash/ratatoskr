@@ -1271,13 +1271,7 @@ impl Endpoint {
                 // An Add would be refused by now, so the ticket is not used up for it.
                 let (going, answer) = (flow.clone(), offer.clone());
                 if self
-                    .run(move |ctx| {
-                        let lapsed = answer_lapsed(ctx, &going, &answer)?;
-                        if !lapsed {
-                            may_admit(ctx, &going)?;
-                        }
-                        Ok(lapsed)
-                    })
+                    .run(move |ctx| answer_lapsed(ctx, &going, &answer))
                     .await?
                 {
                     return self
@@ -1286,12 +1280,29 @@ impl Endpoint {
                 }
                 let (requester, offer) = (*requester, (**offer).clone());
                 // A saved offer may be resumed after the roster or mandatory
-                // documents changed. Recheck before spending the reservation.
-                self.prepare_introductions(client, kt, space, requester)
-                    .await?;
-                let check = offer.clone();
-                self.run(move |ctx| space::link_grant(ctx, &check).map(drop))
-                    .await?;
+                // documents changed. Recheck before spending the reservation. What no
+                // longer passes is refused where every answer is judged.
+                let (going, check) = (flow.clone(), offer.clone());
+                let judged = async {
+                    self.prepare_introductions(client, kt, space, requester)
+                        .await?;
+                    self.run(move |ctx| {
+                        may_admit(ctx, &going)?;
+                        space::link_grant(ctx, &check).map(drop)
+                    })
+                    .await
+                };
+                match judged.await {
+                    Err(error) if !waits_for_retry(&error) => {
+                        return self
+                            .end_step(began, move |ctx| {
+                                flow.phase = Phase::Offer { requester };
+                                store(ctx, &flow)
+                            })
+                            .await;
+                    }
+                    judged => judged?,
+                }
                 let ask = async {
                     let answer = client.consume_ticket((**consume).clone(), None).await;
                     if answer.is_ok() {
