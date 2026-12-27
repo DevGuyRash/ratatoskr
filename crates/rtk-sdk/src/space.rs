@@ -864,6 +864,11 @@ pub(crate) fn store(tx: &Tx<'_>, record: &SpaceRecord) -> Result<()> {
         Some(old) if old.policy.generation == record.policy.generation => {}
         old => {
             if let Some(old) = old {
+                if old.policy.retention_floor != record.policy.retention_floor
+                    || old.policy.retention_ceiling != record.policy.retention_ceiling
+                {
+                    crate::derivation::reconsider_burns(tx, record.space)?;
+                }
                 store_retention_envelope(tx, old.space, &old.policy.envelope()?)?;
             }
             store_retention_envelope(tx, record.space, &record.policy.envelope()?)?;

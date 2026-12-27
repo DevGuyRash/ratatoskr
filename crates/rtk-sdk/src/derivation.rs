@@ -44,6 +44,8 @@ const CHECKED: &str = "projection-source-checked";
 type Watch = (ProjectionCopy, rtk_proto::ProjectionBinding);
 const WATCH: &str = "projection-burn-watch";
 const POLL: &str = "projection-burn-cursor";
+type BurnRetry = (Timestamp, u8, Option<Timestamp>);
+const BURN_ORDER: &str = "derived-copy-burn-order";
 const BURN_RETRY: &str = "derived-copy-burn-retry";
 const BURNS: &str = "derived-copy-burns";
 /// A copy or its provenance arriving after a verified source burn, until the end of this item.
@@ -2036,12 +2038,40 @@ fn participating(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
 }
 
 fn ask_burn(ctx: &Ctx<'_>, copy: MessageRef) -> Result<()> {
-    ctx.tx.put(BURNS, &seq_key(copy.space, copy.seq), &copy)
+    let key = seq_key(copy.space, copy.seq);
+    if !ctx.tx.exists(BURNS, &key)? {
+        ctx.tx.put(BURNS, &key, &copy)?;
+        ctx.tx.put(BURN_ORDER, &order_key(&key, 0), &0_u64)?;
+    }
+    Ok(())
+}
+
+fn set_retry(tx: &crate::store::Tx<'_>, key: &[u8], retry: BurnRetry) -> Result<()> {
+    let stamp = retry.0.as_millis();
+    tx.put(BURN_RETRY, key, &retry)?;
+    tx.put(BURN_ORDER, &order_key(key, stamp), &stamp)
 }
 
 fn retire_burn(ctx: &Ctx<'_>, key: &[u8]) -> Result<()> {
+    let due = ctx
+        .tx
+        .get::<BurnRetry>(BURN_RETRY, key)?
+        .map_or(0, |r| r.0.as_millis());
+    ctx.tx.delete(BURN_ORDER, &order_key(key, due))?;
     ctx.tx.delete(BURN_RETRY, key)?;
     ctx.tx.delete(BURNS, key)
+}
+
+// A lower floor can make a scheduled burn due earlier. A policy change
+// never shortens the backoff from a failed submission.
+pub(crate) fn reconsider_burns(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
+    for (key, (due, attempts, floor)) in tx.scan::<BurnRetry>(BURN_RETRY, space.as_bytes())? {
+        if floor.is_some() {
+            tx.delete(BURN_ORDER, &order_key(&key, due.as_millis()))?;
+            set_retry(tx, &key, (Timestamp::UNIX_EPOCH, attempts, floor))?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_floor(ctx: &Ctx<'_>, copy: MessageRef) -> Result<Option<Timestamp>> {
@@ -2064,43 +2094,57 @@ fn copy_floor(ctx: &Ctx<'_>, copy: MessageRef) -> Result<Option<Timestamp>> {
 // cannot bypass backoff. A successful submission retires both rows.
 fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
     let mut ready = Vec::new();
-    for (key, copy) in next_page::<MessageRef>(ctx.tx, BURNS)? {
-        let (due, attempts, waiting_for) = ctx
-            .tx
-            .get::<(Timestamp, u8, Option<Timestamp>)>(BURN_RETRY, &key)?
-            .unwrap_or((ctx.now, 0, None));
-        if waiting_for.is_none() && due > ctx.now {
-            continue;
+    // Index outstanding rows from before the due-time queue once.
+    if !ctx.tx.exists(POLL, BURN_ORDER.as_bytes())? {
+        for (key, _) in ctx.tx.scan::<MessageRef>(BURNS, &[])? {
+            let due = ctx
+                .tx
+                .get::<BurnRetry>(BURN_RETRY, &key)?
+                .map_or(0, |r| r.0.as_millis());
+            ctx.tx.put(BURN_ORDER, &order_key(&key, due), &due)?;
         }
-        let spread = u64::from_be_bytes(ctx.random()) % 5_000;
+        ctx.tx.put(POLL, BURN_ORDER.as_bytes(), &())?;
+    }
+    while ready.len() < 8 {
+        let Some((ordered, stamp)) = ctx.tx.scan_after::<u64>(BURN_ORDER, &[], None, 1)?.pop()
+        else {
+            break;
+        };
+        if stamp > ctx.now.as_millis() {
+            break;
+        }
+        let key = ordered
+            .get(8..)
+            .ok_or_else(|| crate::store::corrupt(BURN_ORDER))?;
+        ctx.tx.delete(BURN_ORDER, &ordered)?;
+        let (_, attempts, waiting_for) = ctx
+            .tx
+            .get::<BurnRetry>(BURN_RETRY, key)?
+            .unwrap_or((ctx.now, 0, None));
+        let copy = ctx
+            .tx
+            .require::<MessageRef>(BURNS, key, "scheduled deletion")?;
+        let spread = 1 + u64::from_be_bytes(ctx.random()) % 5_000;
         match copy_floor(ctx, copy) {
             Ok(None) => {
-                retire_burn(ctx, &key)?;
+                retire_burn(ctx, key)?;
                 continue;
             }
             Ok(Some(floor)) => {
-                if waiting_for == Some(floor) && due > ctx.now {
-                    continue;
-                }
                 if floor > ctx.now || waiting_for.is_some_and(|old| old > floor) {
                     let next = floor
                         .max(ctx.now)
                         .saturating_add(DurationMs::from_millis(spread));
-                    ctx.tx
-                        .put(BURN_RETRY, &key, &(next, attempts, Some(floor)))?;
+                    set_retry(ctx.tx, key, (next, attempts, Some(floor)))?;
                     continue;
                 }
-                ready.push((key.clone(), copy));
+                ready.push((key.to_vec(), copy));
             }
             Err(error) => tracing::warn!(outcome=%error.outcome(),"projection floor unavailable"),
         }
         let delay = (5_000_u64 << attempts.min(6)).min(295_000) + spread;
         let next = ctx.now.saturating_add(DurationMs::from_millis(delay));
-        ctx.tx.put(
-            BURN_RETRY,
-            &key,
-            &(next, attempts.saturating_add(1), None::<Timestamp>),
-        )?;
+        set_retry(ctx.tx, key, (next, attempts.saturating_add(1), None))?;
     }
     Ok(ready)
 }
