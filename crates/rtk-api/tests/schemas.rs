@@ -12,6 +12,20 @@ fn golden(name: &str, value: &impl serde::Serialize) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, serde_json::to_string_pretty(value).unwrap() + "\n").unwrap();
     }
+    if let Ok(previous) = std::fs::read_to_string(&path) {
+        let expected =
+            serde_json::to_string_pretty(&serde_json::from_str::<Value>(&previous).unwrap())
+                .unwrap();
+        let observed = serde_json::to_string_pretty(&actual).unwrap();
+        for (before, after) in expected
+            .lines()
+            .zip(observed.lines())
+            .filter(|(a, b)| a != b)
+            .take(12)
+        {
+            eprintln!("was {before}\nnow {after}");
+        }
+    }
     assert!(
         std::fs::read(&path).is_ok_and(|expected| {
             serde_json::from_slice::<Value>(&expected).is_ok_and(|expected| expected == actual)
