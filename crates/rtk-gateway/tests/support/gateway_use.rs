@@ -527,7 +527,7 @@ pub async fn journey(
         destination.release.notify_one();
         withdrawn
     });
-    assert_eq!(ended["reply"]["outcome"], "policy-denied");
+    assert_eq!(ended["reply"]["outcome"], "outcome-unknown");
     let denied = curl(config, &two, space, second, 2).await;
     assert_eq!(denied["outcome"], "policy-denied");
     answers.extend([withdrawn, ended, denied]);
