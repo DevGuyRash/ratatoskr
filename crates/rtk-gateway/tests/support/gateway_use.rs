@@ -658,8 +658,20 @@ pub async fn retirement(mut env: super::Env) {
         ))
         .await
     };
+    // End notices can arrive while the feed reader reconnects. Wait for
+    // current authority before asking the gate, including on the final pass.
+    let refresh = async || {
+        eventually(endpoint, || async {
+            match client.refresh_authority().await {
+                Ok(()) => true,
+                Err(rtk_sdk::SdkError::Outcome(rtk_types::Outcome::TargetUnavailable)) => false,
+                Err(error) => panic!("authority refresh: {error}"),
+            }
+        })
+        .await;
+    };
     let receive = async || {
-        client.refresh_authority().await.unwrap();
+        refresh().await;
         Box::pin(endpoint.receive_gateway_secrets(&gate, remote.peer.identity(), &source)).await
     };
     let first = send(31).await;
@@ -674,7 +686,7 @@ pub async fn retirement(mut env: super::Env) {
         let gift = endpoint.gateway_secret(space, handle).await.unwrap().gift;
         sending.revoke_secret(space, handle, None).await.unwrap();
         eventually(endpoint, || async {
-            client.refresh_authority().await.unwrap();
+            refresh().await;
             matches!(
                 endpoint.secret_standing(gift).await.unwrap(),
                 rtk_sdk::SecretStanding::Ended(_)

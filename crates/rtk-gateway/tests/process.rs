@@ -123,7 +123,15 @@ async fn start_with_class(
     .await
     .unwrap()
     .unwrap();
-    assert!(n > 0, "gateway failed to start: {:?}", child.try_wait());
+    if n == 0 {
+        let status = child.wait().await.unwrap();
+        let log = std::fs::read_to_string(config.with_extension("stderr")).unwrap();
+        let diagnostic = log.lines().rev().find_map(|line| {
+            let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
+            Some((event.get("outcome")?.clone(), event.get("reason")?.clone()))
+        });
+        panic!("gateway failed to start: {status}, {diagnostic:?}");
+    }
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert!(ready["listening"].is_string());
     assert_eq!(ready["enforcement"], "X0");
