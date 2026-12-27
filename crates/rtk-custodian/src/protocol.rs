@@ -804,7 +804,6 @@ impl GateCall {
 
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)] // one answer per frame; boxing would buy nothing
 pub enum GateAnswer {
     RelayCopy(Option<Box<RelayCopy>>),
     Redelivered(rtk_proto::SecretEnvelope),
@@ -834,7 +833,7 @@ pub enum GateAnswer {
     /// A relay's child secret.
     Relayed {
         /// The child `secret` message payload.
-        child: SecretPayload,
+        child: Box<SecretPayload>,
         /// Uses transferred.
         transferred: u64,
         /// The ledger record of the relay.

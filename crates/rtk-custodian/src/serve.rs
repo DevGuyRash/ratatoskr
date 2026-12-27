@@ -357,7 +357,7 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                 .await
                 .map_or_else(refused, |(child, transferred, ledger)| {
                     GateAnswer::Relayed {
-                        child,
+                        child: Box::new(child),
                         transferred,
                         ledger,
                     }
