@@ -2389,12 +2389,24 @@ async fn hidden() {
     let unsent = r.unanswered(id, "the seventh secret plan").await;
     r.road.is(CLOSED);
     r.base.pass_time(&r.clock, DurationMs::from_secs(10)).await;
-    awaited("an attempt that did not leave", || async {
-        r.undelivered(id, unsent)
-            .await
-            .is_some_and(|row| row.reason == Some(Outcome::TargetUnavailable))
-    })
-    .await;
+    // Either the sink is not reached, or it failed so often by now that the daemon spares it for a
+    // while and does not try.
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let row = r.undelivered(id, unsent).await;
+        let reason = row.as_ref().and_then(|row| row.reason.as_ref());
+        if matches!(
+            reason,
+            Some(Outcome::TargetUnavailable | Outcome::Overloaded)
+        ) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no attempt that did not leave, but {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     r.withdraw().await;
     let row = r
         .becomes(id, unsent, WebhookUndeliveredState::OutcomeUnknown)
