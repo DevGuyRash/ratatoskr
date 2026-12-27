@@ -1502,7 +1502,7 @@
   "space.succession": {
     "outcomes": "a26b577920cc6325cabd056ee08e8082ec3f4cfdc04bde0662b370ee99e48ac7",
     "request": "e8fe63c59213dd299cdb7d17628f1ada5d79a7631cb8bb4b794848df73d116f3",
-    "response": "cf08aa8f477ee7157fc42b10b31c071fd6979cd5a65283625d424438048ab5b3",
+    "response": "7620401bd8266dcfbc40b596f5a93f2b11306162a90e247bb1438df0cbaae792",
     "schema": "cli.json.space.succession/1"
   },
   "space.update": {
