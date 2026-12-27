@@ -2758,7 +2758,7 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
         ("the journal", Box::new(|h| h.journal.clear())),
         (
             "objection window",
-            Box::new(|h| h.pending = Some(h.journal[0].receipt.statement.sequenced_at)),
+            Box::new(|h| h.pending = Some(rtk_types::Timestamp::from_millis(1))),
         ),
     ];
     for (part, swap) in &swaps {
