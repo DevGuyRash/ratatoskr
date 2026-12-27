@@ -349,7 +349,7 @@ pub(crate) mod implementation {
         content_digest: Option<[u8; 32]>,
         /// A typed use's parameters.
         parameters: Option<BTreeMap<String, Parameter>>,
-        /// The journaled request's arguments: the content digest, and a typed use's parameters.
+        /// The journaled request's arguments: the approval digest, and a typed use's parameters.
         arguments: Vec<u8>,
         target: String,
         client: &'a rtk_sdk::BrokerClient,
@@ -608,7 +608,7 @@ pub(crate) mod implementation {
             binding.record.policy.handle,
             &request.use_name,
             &request.parameters,
-            request.content_digest,
+            request.approval_digest,
         ))
         .map_err(domain)?;
         let system = ProxyEffect {

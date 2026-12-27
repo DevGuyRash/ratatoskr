@@ -120,6 +120,50 @@ impl HttpUse {
         self.validate()?;
         Ok(rtk_codec::to_vec(self)?)
     }
+    // Keep the slot's location as well as both sides of it. Replacing a placeholder
+    // with a fixed marker alone would confuse that marker with literal tool input.
+    fn approval_digest(&self, slot: Option<&(ContainedForm, String)>) -> Result<[u8; 32]> {
+        let mut intent = self.clone();
+        intent.placeholder.clear();
+        let mut offset = None;
+        if let Some((form, position)) = slot {
+            let needle = self.placeholder.as_bytes();
+            match form {
+                ContainedForm::HttpHeader | ContainedForm::HttpBasic => {
+                    let basic = *form == ContainedForm::HttpBasic;
+                    let name = if basic {
+                        "authorization"
+                    } else {
+                        position.as_str()
+                    };
+                    let (_, header) = intent
+                        .headers
+                        .iter_mut()
+                        .find(|(key, _)| key == name)
+                        .ok_or_else(outside)?;
+                    let bytes = if basic {
+                        decode_basic(header.as_bytes())?
+                    } else {
+                        header.as_bytes().to_vec()
+                    };
+                    let at = placeholder_offset(&bytes, needle)?;
+                    offset = Some(at as u64);
+                    let mut literal = bytes;
+                    literal.drain(at..at + needle.len());
+                    *header = data_encoding::BASE64.encode(&literal);
+                }
+                ContainedForm::FormFill => {
+                    intent.body = fill_form(&self.body, position, &self.placeholder, "")?;
+                }
+                _ => return Err(Outcome::CapabilityAbsent.into()),
+            }
+        }
+        Ok(rtk_proto::tagged_digest(
+            "ratatoskr.http-approval/1",
+            &(slot, offset, intent),
+        )?)
+    }
+
     fn validate(&self) -> Result<()> {
         if self.body.len() > MAX_HTTP_BYTES
             || self.placeholder.len() < 16
@@ -219,12 +263,7 @@ fn substitute(
             };
             let old = headers.get(&name).ok_or_else(outside)?;
             let new = if plan.form == ContainedForm::HttpBasic {
-                let encoded = old.as_bytes().strip_prefix(b"Basic ").ok_or_else(outside)?;
-                let decoded = Zeroizing::new(
-                    data_encoding::BASE64
-                        .decode(encoded)
-                        .map_err(|_| outside())?,
-                );
+                let decoded = Zeroizing::new(decode_basic(old.as_bytes())?);
                 let replaced = replace_once(&decoded, placeholder, value.expose())?;
                 Zeroizing::new(
                     format!("Basic {}", data_encoding::BASE64.encode(&replaced)).into_bytes(),
@@ -245,32 +284,39 @@ fn substitute(
             {
                 return Err(outside());
             }
-            let text = std::str::from_utf8(&body).map_err(|_| outside())?;
-            let mut fields: Vec<(String, String)> = url::form_urlencoded::parse(text.as_bytes())
-                .into_owned()
-                .collect();
-            if fields.iter().filter(|(k, _)| k == &plan.position).count() != 1 {
-                return Err(outside());
-            }
             let raw = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
-            let mut encoded = url::form_urlencoded::Serializer::new(String::new());
-            for (key, field) in &mut fields {
-                if key == &plan.position {
-                    if field != &plan.request.placeholder {
-                        return Err(outside());
-                    }
-                    encoded.append_pair(key, raw);
-                } else {
-                    encoded.append_pair(key, field);
-                }
-            }
-            body = Zeroizing::new(encoded.finish().into_bytes());
+            body = Zeroizing::new(fill_form(
+                &body,
+                &plan.position,
+                &plan.request.placeholder,
+                raw,
+            )?);
         }
         _ => return Err(Outcome::CapabilityAbsent.into()),
     }
     Ok((headers, body))
 }
-fn replace_once(input: &[u8], needle: &[u8], value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+fn decode_basic(header: &[u8]) -> Result<Vec<u8>> {
+    let encoded = header.strip_prefix(b"Basic ").ok_or_else(outside)?;
+    data_encoding::BASE64.decode(encoded).map_err(|_| outside())
+}
+
+fn fill_form(body: &[u8], position: &str, placeholder: &str, replacement: &str) -> Result<Vec<u8>> {
+    std::str::from_utf8(body).map_err(|_| outside())?;
+    let fields: Vec<_> = url::form_urlencoded::parse(body).into_owned().collect();
+    let mut slots = fields.iter().filter(|(key, _)| key == position);
+    if slots.next().map(|(_, value)| value.as_str()) != Some(placeholder) || slots.next().is_some()
+    {
+        return Err(outside());
+    }
+    let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+    for (key, field) in fields {
+        encoded.append_pair(&key, if key == position { replacement } else { &field });
+    }
+    Ok(encoded.finish().into_bytes())
+}
+
+fn placeholder_offset(input: &[u8], needle: &[u8]) -> Result<usize> {
     let mut matches = input
         .windows(needle.len())
         .enumerate()
@@ -279,6 +325,11 @@ fn replace_once(input: &[u8], needle: &[u8], value: &[u8]) -> Result<Zeroizing<V
     if matches.next().is_some() {
         return Err(outside());
     }
+    Ok(offset)
+}
+
+fn replace_once(input: &[u8], needle: &[u8], value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let offset = placeholder_offset(input, needle)?;
     let mut result = Zeroizing::new(input[..offset].to_vec());
     result.extend_from_slice(value);
     result.extend_from_slice(&input[offset + needle.len()..]);
@@ -623,4 +674,54 @@ pub(crate) async fn send_raw(
     };
     tokio::pin!(operation, driver);
     tokio::select! { result = &mut operation => result, _ = &mut driver => operation.await }
+}
+
+#[test]
+fn approval_digest_binds_the_request_around_the_credential_slot() {
+    for form in [
+        ContainedForm::HttpHeader,
+        ContainedForm::HttpBasic,
+        ContainedForm::FormFill,
+    ] {
+        let slot = (form, "authorization".to_owned());
+        let request = |placeholder: &str| {
+            let mut request = HttpUse {
+                origin: "https://example.org".into(),
+                method: "POST".into(),
+                path: "/resource".into(),
+                headers: vec![],
+                body: b"amount=1".to_vec(),
+                placeholder: placeholder.to_owned(),
+            };
+            if form == ContainedForm::FormFill {
+                request
+                    .body
+                    .extend_from_slice(format!("&authorization={placeholder}").as_bytes());
+            } else {
+                let value = format!("x{placeholder}");
+                let header = if form == ContainedForm::HttpBasic {
+                    format!("Basic {}", data_encoding::BASE64.encode(value.as_bytes()))
+                } else {
+                    value
+                };
+                request.headers.push((slot.1.clone(), header));
+            }
+            request
+        };
+        let digest = |r: &HttpUse| r.approval_digest(Some(&slot)).unwrap();
+        let first = request("firstplaceholder");
+        let retry = request("secondplaceholder");
+        assert_eq!(digest(&first), digest(&retry));
+        let mut changed = retry.clone();
+        changed.path.push('2');
+        assert_ne!(digest(&first), digest(&changed));
+        let mut changed = retry.clone();
+        changed.body.extend_from_slice(b"&amount=2");
+        assert_ne!(digest(&first), digest(&changed));
+        if form == ContainedForm::HttpHeader {
+            let mut moved = retry;
+            moved.headers[0].1 = format!("{}x", moved.placeholder);
+            assert_ne!(digest(&first), digest(&moved));
+        }
+    }
 }

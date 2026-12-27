@@ -217,30 +217,41 @@ r#"curl --fail --silent --show-error -H "Authorization: Bearer $CREDENTIAL" "$1/
         })
         .await
         .unwrap();
-    let seq = signer
+    signer
         .client
         .wait_accepted(signed, sdk::WAIT)
         .await
         .unwrap();
-    let endpoint = owner.endpoint();
-    let arrived = endpoint.space_info(space).await.unwrap().cursor >= seq;
+    eventually("the requester to receive the matching answer", || async {
+        owner
+            .endpoint()
+            .approval_status(RequestRef { space, request })
+            .await
+            .unwrap()
+            .answers
+            .len()
+            == 1
+    })
+    .await;
     let second = owner.daemon.call::<ops::Run>(&input).await.reply;
     let Reply::Completed { result } = second else {
-        let caught_up = endpoint.space_info(space).await.unwrap().cursor >= seq;
-        let status = endpoint.approval_status(RequestRef { space, request }).await.unwrap();
-        let mut other = 0;
-        for row in reviewer.history(space).await.unwrap() {
-            if let Ok(body) = reviewer.body(row.message).await
-                && let Payload::ApprovalRequest(question) = body.payload
-                && question.request_id != request
-            {
-                other += 1;
-            }
-        }
-        panic!("{second:?}, reached decision before retry={arrived}, after={caught_up}, matching answers={}, other requests={other}", status.answers.len())
+        panic!("{second:?}")
     };
     assert_eq!(result.exit, Some(0), "{result:?}");
     assert!(result.output.contains(r#""authorized":true"#));
+    assert_eq!(api.authorized(), 1);
+    // There is budget for a second call, but the approval was single-use.
+    let third = owner.daemon.call::<ops::Run>(&input).await.reply;
+    assert!(
+        matches!(
+            third,
+            Reply::Reported {
+                outcome: Outcome::TimedOut,
+                ..
+            }
+        ),
+        "{third:?}"
+    );
     assert_eq!(api.authorized(), 1);
     signer.stop().await;
     let _held = owner.stop().await;

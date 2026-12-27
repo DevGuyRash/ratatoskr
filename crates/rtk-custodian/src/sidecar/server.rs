@@ -11,7 +11,7 @@ use hyper_util::rt::TokioIo;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose};
 use rtk_crypto::VerifyingKey;
 use rtk_proto::UseResult;
-use rtk_secrets::policy::{Destination, UseForm};
+use rtk_secrets::policy::{ContainedForm, Destination, UseForm};
 use rtk_types::{Outcome, SecretHandleId, Timestamp};
 use std::convert::Infallible;
 use std::future::Future;
@@ -26,8 +26,8 @@ type Body = Full<Bytes>;
 
 /// A pending credential use. The receiver belongs to the daemon's gate, which checks the
 /// caller, journals through EffectRunner, signs the exact content digest and replies once.
-/// The tool's request itself never leaves custody (§17.5): only its origin and the digest of
-/// the use's content reach the gate, and for a typed use its parameters.
+/// The tool's request itself never leaves custody (§17.5): only its origin and content digests
+/// reach the gate, and for a typed use its parameters.
 pub struct PendingUse {
     pub handle: SecretHandleId,
     pub use_name: String,
@@ -39,8 +39,10 @@ pub struct PendingUse {
     /// It stays in custody: the custodian side of the gate channel uses it, and never forwards
     /// it.
     pub content: Option<Vec<u8>>,
-    /// SHA-256 of `content`, the only form of it the gate signs into the passport and journals.
+    /// SHA-256 of `content`, signed into the passport for this run.
     pub content_digest: Option<[u8; 32]>,
+    /// Journal binding across runs. Only the designated credential slot is run-specific.
+    pub approval_digest: Option<[u8; 32]>,
     /// A typed use's parameters, as the confined tool asked (§7.11 `secret.use{handle, use,
     /// parameters}`); `None` for an intercepted request, whose parameters are the gate's.
     pub parameters: Option<crate::adapter::ParamMap>,
@@ -92,6 +94,7 @@ struct Session {
     handle: SecretHandleId,
     use_name: String,
     route: Route,
+    slot: Option<(ContainedForm, String)>,
     cell_key: VerifyingKey,
     origin: String,
     intercept: std::collections::BTreeSet<rtk_net::Origin>,
@@ -461,7 +464,12 @@ impl EgressProxy {
                 Ok((origin, record.clone(), route, tier_l, uses))
             })
             .await?;
-        let veiled = record.bundle.policy.clause(&use_name)?.form.is_veiled();
+        let form = &record.bundle.policy.clause(&use_name)?.form;
+        let veiled = form.is_veiled();
+        let slot = match form {
+            UseForm::Contained { form, position, .. } => Some((*form, position.clone())),
+            _ => None,
+        };
         let mut intercept: std::collections::BTreeSet<_> = origin.iter().cloned().collect();
         let origin = origin
             .map(|origin| origin.as_str().to_owned())
@@ -557,6 +565,7 @@ impl EgressProxy {
                 handle,
                 use_name,
                 route,
+                slot,
                 cell_key,
                 origin,
                 intercept,
@@ -809,6 +818,18 @@ async fn request_use(
         request.encode()?
     };
     let content_digest = rtk_crypto::sha256(&content);
+    let approval_digest = if resigned {
+        content_digest
+    } else {
+        let slot = if credential_required {
+            session.slot.as_ref()
+        } else {
+            None
+        };
+        // Invalid slots still follow the normal use refusal path. They cannot
+        // match a normalized approval.
+        request.approval_digest(slot).unwrap_or(content_digest)
+    };
     let original = request;
     let (authorize, permit) = oneshot::channel();
     let (completion, completed) = oneshot::channel();
@@ -821,6 +842,7 @@ async fn request_use(
             origin: origin.clone(),
             content: Some(content.clone()),
             content_digest: Some(content_digest),
+            approval_digest: Some(approval_digest),
             parameters: None,
             credential_required,
             authorize,
@@ -1043,6 +1065,7 @@ async fn typed_use(
             origin: String::new(),
             content: content.clone(),
             content_digest,
+            approval_digest: content_digest,
             parameters: Some(parameters),
             credential_required: true,
             authorize,
