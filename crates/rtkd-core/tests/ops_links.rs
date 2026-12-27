@@ -6,35 +6,16 @@
 mod support;
 
 use rtk_api::{dto::*, ops};
-use rtk_links::{linkbox, snapshot::Snapshot, urls::OpenUrl};
-use rtk_net::{Destination, InternalDestination, Network, NetworkPolicy, Protocol};
-use rtk_types::{HasOutcome, LinkLevel, Outcome};
-use std::sync::Arc;
+use rtk_links::{snapshot::Snapshot, urls::OpenUrl};
+use rtk_net::Destination;
+use rtk_types::{LinkLevel, Outcome};
+
 use std::time::Duration;
 use support::{Api, completed};
 
-/// A holder's network: only the broker's own pinned certificate is trusted.
-fn holder(state: &std::path::Path, origin: &str) -> Network {
-    let destination = Destination::parse(origin).unwrap();
-    let mut policy = NetworkPolicy::default();
-    policy.allowed_origins.insert(destination.origin().clone());
-    policy
-        .allowed_ports
-        .insert((Protocol::Https, destination.port()));
-    policy.internal_destinations.push(InternalDestination {
-        origin: destination.origin().clone(),
-        addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
-    });
-    let ca = std::fs::read(state.join("broker/tls.der")).unwrap();
-    let tls = rtk_net::tls::ClientTls::new(
-        rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
-        None,
-        None,
-        Arc::new(rtk_env::SystemClock),
-    )
-    .unwrap();
-    Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls)
-}
+#[path = "support/link_holder.rs"]
+mod link_holder;
+use link_holder::{holder, open};
 
 /// Read a completed transfer the way a client does, then remove it.
 async fn take(api: &Api, upload: TransferId, size: u32) -> Vec<u8> {
@@ -62,33 +43,6 @@ async fn stage(api: &Api, upload: TransferId, bytes: &[u8]) {
         })
         .await,
     );
-}
-
-async fn open(
-    state: &std::path::Path,
-    runtime: &rtkd_core::endpoint::EndpointRuntime,
-    url: &str,
-    redeem: bool,
-    pass: Option<&str>,
-) -> Result<Vec<u8>, Outcome> {
-    let mut open = OpenUrl::parse(url).unwrap();
-    let network = holder(state, open.fragment.origin().as_str());
-    let boxed = rtk_links::client::fetch_box(&network, &mut open, redeem)
-        .await
-        .map_err(|error| error.outcome())?;
-    let pass = pass.map(|p| rtk_crypto::Passphrase::new(p.to_owned()));
-    let unverified =
-        linkbox::decrypt(&boxed, &open.fragment, pass.as_ref()).map_err(|error| error.outcome())?;
-    let certificate = runtime.endpoint().identity().await.unwrap().certificate;
-    let opened = unverified
-        .verify(
-            &certificate.statement,
-            rtk_links::urls::PublicLinkUrl::parse(open.destination().url())
-                .unwrap()
-                .id(),
-        )
-        .map_err(|error| error.outcome())?;
-    Ok(opened.content.to_vec())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -889,7 +843,9 @@ mod shortening {
     use rtk_custodian::adapter::{
         BoundAdapter, Finish, Plan, PlanInput, StepResult, shlink::Adapter,
     };
-    use rtk_net::{HttpRequest, Limits, SendProgress};
+    use rtk_net::{
+        HttpRequest, InternalDestination, Limits, Network, NetworkPolicy, Protocol, SendProgress,
+    };
     use rtk_sdk::{
         EffectPermit,
         links::{DropSpec, LinkCreate, ShortenSpec},
@@ -902,6 +858,7 @@ mod shortening {
     use rtk_types::{MraClass, SecretHandleId, UseClass};
     use rtkd_core::link_duties::{ShlinkAnswer, ShlinkUse, Shortener};
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     struct FakeCustody {
         network: Network,
