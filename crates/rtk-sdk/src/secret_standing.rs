@@ -422,6 +422,8 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
     if let Some(standing) = crate::secret_proof::standing(ctx, gift)? {
         return Ok(standing);
     }
+    let resolved = crate::secret_proof::source(ctx, *gift)?;
+    let gift = &resolved;
     let given = gifts(ctx, gift.space, gift.handle)?;
     if let Some(end) = end(ctx, gift, &given)? {
         return Ok(SecretStanding::Ended(end));
@@ -455,6 +457,7 @@ pub(crate) fn over_unsent(ctx: &Ctx<'_>, payload: &SecretPayload) -> Result<bool
         return Ok(false);
     };
     let gift = SecretGift::new(&authority.statement, payload.handle.expiry())?;
+    let gift = crate::secret_proof::source(ctx, gift)?;
     let elsewhere = payload.envelopes.iter().any(|to| to.device != gift.device);
     Ok(
         end(ctx, &gift, &gifts(ctx, gift.space, gift.handle)?)?.is_some()

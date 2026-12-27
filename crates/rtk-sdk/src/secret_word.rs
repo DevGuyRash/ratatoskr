@@ -145,7 +145,7 @@ pub(crate) fn receive(
     {
         for proof in proofs {
             if let Ok(statement) = proof.verify(&key) {
-                let gift = statement.gift;
+                let gift = crate::secret_proof::source(ctx, statement.gift)?;
                 if gift.space == space
                     && gift.device == device
                     && gift.creator == sender

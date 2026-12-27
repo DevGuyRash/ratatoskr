@@ -293,6 +293,7 @@ async fn journey(carry: bool) {
             .unwrap()
             .unwrap()
             .gift;
+        let gift = gift.for_delivery().unwrap();
         let original = b.endpoint().carried_proof(gift).await.unwrap();
         let gate = b.daemon.context.custodian.as_ref().unwrap();
         let mut changed = original.clone();

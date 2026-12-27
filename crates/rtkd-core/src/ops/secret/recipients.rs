@@ -143,7 +143,11 @@ async fn consents(
     authority: Option<rtk_proto::Signed<rtk_proto::SecretAuthority>>,
 ) -> Result<Vec<rtk_sdk::SecretConsent>> {
     let offered = rtk_sdk::OfferedSecret {
-        carried_from: policy.carry_key.map(|_| space),
+        carried_from: policy
+            .carry_key
+            .map(|_| rtk_proto::secret_scope(space, policy.handle, policy.generation))
+            .transpose()
+            .map_err(domain)?,
         transfer,
         authority,
         custodians: policy

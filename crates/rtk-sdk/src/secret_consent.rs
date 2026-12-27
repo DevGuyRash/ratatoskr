@@ -671,20 +671,25 @@ impl Endpoint {
         onward: Option<Vec<DeviceId>>,
     ) -> Result<Signed<SecretAuthority>> {
         self.run(move |ctx| {
-            Ok(Signed::sign(
-                SecretAuthority {
-                    onward,
-                    creator: ctx.principal()?,
-                    device: ctx.inner.device,
-                    nonce,
-                    generation,
-                    after: crate::space::load(ctx.tx, space)?.cursor,
-                    space,
-                    origin,
-                    root,
-                },
-                ctx.inner.keys().signing(),
-            )?)
+            let mut authority = SecretAuthority {
+                forward_signature: None,
+                onward,
+                creator: ctx.principal()?,
+                device: ctx.inner.device,
+                nonce,
+                generation,
+                after: crate::space::load(ctx.tx, space)?.cursor,
+                space,
+                origin,
+                root,
+            };
+            let keys = ctx.inner.keys();
+            let key = keys.signing();
+            if authority.onward.as_ref().is_some_and(|ids| !ids.is_empty()) {
+                authority.forward_signature =
+                    Some(Signed::sign(authority.for_delivery()?, key)?.signature);
+            }
+            Ok(Signed::sign(authority, key)?)
         })
         .await
     }
@@ -846,7 +851,7 @@ impl BrokerClient {
             let [(peer, _)] = recipients.as_slice() else {
                 return Err(Outcome::UnsupportedForRecipient.into());
             };
-            if origin != space {
+            if origin != rtk_proto::secret_scope(space, secret.handle, secret.generation)? {
                 return Err(Outcome::PolicyDenied.into());
             }
             endpoint

@@ -253,6 +253,7 @@ fn child_of(parent: &UsePolicy, to: &Party, uses: u64) -> UsePolicy {
 fn authority(creator: &Creator, policy: &UsePolicy) -> Signed<SecretAuthority> {
     Signed::sign(
         SecretAuthority {
+            forward_signature: None,
             onward: None,
             creator: creator.principal,
             device: DeviceId::from_bytes([0xCD; 16]),
@@ -1204,6 +1205,7 @@ async fn a_carried_gift_requires_the_makers_fresh_observation_even_with_a_live_l
     policy.recipients[0].device = Some(b.target().device);
     let mut authority = authority(&creator, &policy).statement;
     authority.onward = Some(vec![b.target().device]);
+    let authority = authority.for_delivery().unwrap();
     let handle = authority.handle().unwrap();
     policy.handle = handle;
     let gift = SecretGift::new(&authority, policy.expires).unwrap();

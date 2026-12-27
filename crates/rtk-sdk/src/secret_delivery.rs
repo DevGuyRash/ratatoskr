@@ -75,6 +75,7 @@ pub(crate) fn sent(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) 
         return Ok(());
     };
     let gift = SecretGift::new(&authority.statement, payload.handle.expiry())?;
+    let gift = crate::secret_proof::source(ctx, gift)?;
     for e in &payload.envelopes {
         if e.device != ctx.inner.device {
             ctx.tx.put(
@@ -181,7 +182,7 @@ pub(crate) fn receive(
             if r.receipt.is_some() == r.next.is_some()
                 || message.space != space
                 || to != r.device
-                || gift != r.gift
+                || gift != crate::secret_proof::source(ctx, r.gift)?
                 || old != r.previous
             {
                 return Ok(());
@@ -230,7 +231,7 @@ pub(crate) fn receive(
                 else {
                     return Ok(());
                 };
-                if gift == r.gift
+                if gift == crate::secret_proof::source(ctx, r.gift)?
                     && to == r.device
                     && old == r.previous
                     && gift.device == device
@@ -563,7 +564,7 @@ impl Endpoint {
             if envelope.is_some() {
                 crate::secret_standing::require(ctx, &request.gift)?;
             }
-            let space = request.gift.space;
+            let space = crate::secret_proof::source(ctx, request.gift)?.space;
             let to = ctx
                 .tx
                 .get::<PrincipalId>(VIA, &id)?

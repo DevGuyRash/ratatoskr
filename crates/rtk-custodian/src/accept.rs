@@ -334,8 +334,11 @@ impl Custodian {
                 .ok_or(Outcome::SignatureInvalid)?;
             let authority = signed.verify(&key).map_err(|_| Outcome::SignatureInvalid)?;
             let gift = rtk_proto::SecretGift::new(authority, policy.expires)?;
-            if space != Some(gift.space)
-                || facts.space == gift.space
+            let origin = space.ok_or(Outcome::DecryptFailed)?;
+            if gift.space != rtk_proto::secret_scope(origin, policy.handle, policy.generation)?
+                || gift.after != rtk_types::Seq(0)
+                || authority.forward_signature.is_some()
+                || facts.space == origin
                 || gift.handle != policy.handle
                 || gift.creator != policy.creator
                 || gift.generation != policy.generation

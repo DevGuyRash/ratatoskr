@@ -133,6 +133,7 @@ fn a_secret_carries_its_creators_statement_and_one_without_it_keeps_its_encoding
     payload.authority = Some(
         Signed::sign(
             SecretAuthority {
+                forward_signature: None,
                 onward: None,
                 creator: principal(),
                 device: device(),

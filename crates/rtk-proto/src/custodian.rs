@@ -197,6 +197,10 @@ pub enum IngestOrigin {
 /// receives the secret from someone other than its creator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretAuthority {
+    /// A second maker signature, over the authority with only a per-gift
+    /// source commitment. Only the source group sees both signatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_signature: Option<rtk_crypto::Signature>,
     /// Absent unless the creator permits onward delivery. Only the listed
     /// devices may receive an unchanged S1 copy. S2 needs a transfer certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,7 +224,30 @@ pub struct SecretAuthority {
     pub root: [u8; 32],
 }
 
+/// A separate source commitment for every S1 gift and generation. The
+/// custodian checks it with the original space inside the HPKE seal.
+pub fn secret_scope(
+    space: SpaceId,
+    handle: SecretHandleId,
+    generation: Generation,
+) -> Result<SpaceId, ProtoError> {
+    let hash = tagged_digest("ratatoskr.secret.source", &(space, handle, generation))?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&hash[..16]);
+    Ok(SpaceId::from_bytes(id))
+}
+
 impl SecretAuthority {
+    /// What may leave the original space. Never export its log position.
+    pub fn for_delivery(&self) -> Result<Self, ProtoError> {
+        Ok(Self {
+            space: secret_scope(self.space, self.handle()?, self.generation)?,
+            after: Seq(0),
+            forward_signature: None,
+            ..self.clone()
+        })
+    }
+
     /// The secret this states the issuer of.
     pub fn handle(&self) -> Result<SecretHandleId, ProtoError> {
         secret_handle_id(self.creator, &self.nonce)
@@ -423,6 +450,14 @@ pub struct SecretGift {
     pub expires: Timestamp,
 }
 impl SecretGift {
+    pub fn for_delivery(self) -> Result<Self, ProtoError> {
+        Ok(Self {
+            space: secret_scope(self.space, self.handle, self.generation)?,
+            after: Seq(0),
+            ..self
+        })
+    }
+
     /// The gift `authority` states, under a policy that expires at `expires`.
     pub fn new(authority: &SecretAuthority, expires: Timestamp) -> Result<Self, ProtoError> {
         Ok(Self {

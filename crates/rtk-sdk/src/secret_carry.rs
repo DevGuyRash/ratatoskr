@@ -147,5 +147,8 @@ fn carried(
         a.device,
     )?)?;
     crate::secret_standing::require(ctx, &root.gift)?;
-    Ok((payload, held.header.statement.burn_class))
+    Ok((
+        crate::secret_proof::project(payload)?,
+        held.header.statement.burn_class,
+    ))
 }

@@ -239,13 +239,16 @@ async fn carry(revoke: bool) {
         .secret_for_custodian(forwarded, custodian.public_key())
         .await
         .unwrap();
-    assert_eq!(received.payload(), &sealed);
+    assert_eq!(received.payload().handle, sealed.handle);
+    assert_eq!(received.payload().policy, sealed.policy);
+    assert_eq!(received.payload().envelopes, sealed.envelopes);
+    let delivered = received.payload().authority.as_ref().unwrap();
+    let public = delivered.verify(&creator.endpoint.device_key()).unwrap();
+    assert_ne!(public.space, handoff);
+    assert_eq!(public.after, rtk_types::Seq(0));
+    assert!(public.forward_signature.is_none());
     assert_eq!(received.payload().envelopes[0].envelope, envelope);
-    let gift = rtk_sdk::SecretGift::new(
-        &sealed.authority.as_ref().unwrap().statement,
-        sealed.handle.expiry(),
-    )
-    .unwrap();
+    let gift = rtk_sdk::SecretGift::new(public, sealed.handle.expiry()).unwrap();
     assert!(user.endpoint.space_info(handoff).await.is_err());
     gifts::read((&user, &users), &carrier, delivery).await;
     assert!(

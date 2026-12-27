@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub(crate) const CONTROL: &str = "rtk.secret.standing/1";
+const SOURCE: &str = "secret-proof-source";
 const ROOT: &str = "secret-proof-root";
 const LAST: &str = "secret-proof-last";
 const ROUTE: &str = "secret-proof-route";
@@ -33,11 +34,40 @@ fn subject(payload: &SecretPayload) -> Result<[u8; 32]> {
         payload,
     )?)
 }
+pub(crate) fn project(mut payload: SecretPayload) -> Result<SecretPayload> {
+    let signed = payload.authority.as_mut().ok_or(Outcome::PolicyDenied)?;
+    signed.signature = signed
+        .statement
+        .forward_signature
+        .ok_or(Outcome::UnsupportedForRecipient)?;
+    signed.statement = signed.statement.for_delivery()?;
+    Ok(payload)
+}
+
+/// Only a party in the creating space knows the return route.
+pub(crate) fn source(ctx: &Ctx<'_>, gift: SecretGift) -> Result<SecretGift> {
+    Ok(ctx
+        .tx
+        .get(SOURCE, &rtk_codec::to_vec(&gift)?)?
+        .unwrap_or(gift))
+}
+
 pub(crate) fn root(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) -> Result<()> {
+    let Some(signed) = payload
+        .authority
+        .as_ref()
+        .filter(|a| a.statement.forward_signature.is_some())
+    else {
+        return Ok(());
+    };
+    let gift = SecretGift::new(&signed.statement, payload.handle.expiry())?;
+    let projected = project(payload.clone())?;
+    ctx.tx
+        .put(SOURCE, &rtk_codec::to_vec(&gift.for_delivery()?)?, &gift)?;
     ctx.tx.put(
         ROOT,
         &crate::store::seq_key(message.space, message.seq),
-        &(subject(payload)?, Proof::binding(&payload.policy)?),
+        &(subject(&projected)?, Proof::binding(&payload.policy)?),
     )
 }
 pub(crate) fn portable(ctx: &Ctx<'_>, message: Option<MessageRef>) -> Result<bool> {
@@ -100,7 +130,7 @@ pub(crate) fn make(ctx: &mut Ctx<'_>, space: SpaceId, live: bool) -> Result<Vec<
                 let proof = Signed::sign(
                     Proof {
                         via,
-                        gift,
+                        gift: gift.for_delivery()?,
                         subject,
                         binding,
                         as_of,
@@ -144,7 +174,7 @@ pub(crate) fn heard(
 ) -> Result<()> {
     let p = &proof.statement;
     if p.via == ctx.inner.device
-        && p.gift == row.gift
+        && p.gift == row.gift.for_delivery()?
         && original(ctx, row.message)? == Some((p.subject, p.binding))
     {
         remember(ctx, proof, at)?;
@@ -166,8 +196,9 @@ fn send(ctx: &mut Ctx<'_>, key: &[u8], mut route: Route) -> Result<Option<Outbox
         return Ok(None);
     }
     if p.end.is_none() {
-        crate::secret_gate::gate_state(ctx, p.gift.space, "secret:share")?.require()?;
-        secret_standing::require(ctx, &p.gift)?;
+        let original = source(ctx, p.gift)?;
+        crate::secret_gate::gate_state(ctx, original.space, "secret:share")?.require()?;
+        secret_standing::require(ctx, &original)?;
     }
     let target = crate::space::load(ctx.tx, route.space)?;
     let mut compose = Compose::new(
