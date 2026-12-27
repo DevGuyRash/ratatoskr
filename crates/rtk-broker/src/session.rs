@@ -3897,9 +3897,18 @@ where
         wire::ops::ENROLLMENT_EXCHANGE => {
             let exchange: wire::EnrollmentExchange = frame.open()?;
             crate::identity::authority_access(shared, &exchange.access, caller.principal).await?;
-            let requests = shared
-                .enrollment_relay
-                .exchange(exchange.access.authority.org, exchange.answers)?;
+            let requests = if let Some(federation) = &shared.federation {
+                federation
+                    .enrollment(&shared.enrollment_relay, exchange)
+                    .await?
+            } else {
+                shared.enrollment_relay.exchange(
+                    shared.broker_id(),
+                    exchange.access.authority.org,
+                    exchange.answers,
+                    crate::enrollment_relay::PAGE,
+                )?
+            };
             Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?])
         }
         wire::ops::KT_PUBLISH => {

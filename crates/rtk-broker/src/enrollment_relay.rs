@@ -8,10 +8,13 @@
 //! authority and bound to the request, and the device checks the answer against the organization's
 //! root. It holds requests in memory only, a bounded number for a bounded time, so a device whose
 //! connection ends asks again; the authority answers a repeated request the same way.
+//! An authority's poll covers the cluster over its pinned links. Each connection and its
+//! waiting request stay together on the accepting node, including across an authority reconnect.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
 
+use rtk_proto::BrokerId;
 use rtk_types::{OrgId, Outcome};
 use tokio::sync::oneshot;
 
@@ -23,7 +26,7 @@ pub(crate) const MAX_BODY: usize = 64 * 1024;
 /// Requests held for one organization.
 const HELD: usize = 64;
 /// Requests handed over at once, so that a page of them fits a frame.
-const PAGE: usize = 8;
+pub(crate) const PAGE: usize = 8;
 
 struct Waiting {
     request: Option<Vec<u8>>,
@@ -101,10 +104,17 @@ impl Relay {
     /// Deliver the authority's answers and hand over what waits for it.
     pub(crate) fn exchange(
         &self,
+        broker: BrokerId,
         org: OrgId,
         answers: Vec<EnrollmentAnswer>,
+        limit: usize,
     ) -> BrokerResult<Vec<EnrollmentRequest>> {
-        if answers.len() > PAGE || answers.iter().any(|answer| answer.body.len() > MAX_BODY) {
+        if limit > PAGE
+            || answers.len() > PAGE
+            || answers
+                .iter()
+                .any(|answer| answer.broker != broker || answer.body.len() > MAX_BODY)
+        {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         let mut queues = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -118,7 +128,7 @@ impl Relay {
             }
         }
         let mut page = Vec::new();
-        while page.len() < PAGE
+        while page.len() < limit
             && let Some(id) = queue.order.pop_front()
         {
             if let Some(body) = queue
@@ -126,7 +136,7 @@ impl Relay {
                 .get_mut(&id)
                 .and_then(|waiting| waiting.request.take())
             {
-                page.push(EnrollmentRequest { id, body });
+                page.push(EnrollmentRequest { broker, id, body });
             }
         }
         Ok(page)

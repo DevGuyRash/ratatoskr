@@ -86,8 +86,11 @@ impl Endpoint {
     async fn credentials(&self, authority: VerifyingKey, current: bool) -> Result<OrgCredentials> {
         self.run(move |ctx| {
             let own = ctx.identity()?;
-            if current && (ctx.tx.any_with_prefix(crate::resumption::UNMET, &[])?
-                || ctx.tx.any_with_prefix(crate::identity_confirm::EXPULSION_OPEN, &[])?)
+            if current
+                && (ctx.tx.any_with_prefix(crate::resumption::UNMET, &[])?
+                    || ctx
+                        .tx
+                        .any_with_prefix(crate::identity_confirm::EXPULSION_OPEN, &[])?)
             {
                 return Err(Outcome::PolicyInputStale.into());
             }
@@ -158,9 +161,14 @@ impl Endpoint {
                     // A replacement identity has its own enrollment. Its predecessor
                     // is no longer a member even without an expulsion (§4.6).
                     for record in kept {
-                        if record.credential.org == own.authority.org && !crate::identity_journal::ended(
-                            ctx.tx, &ctx.inner.trust, ctx.now, record.credential.principal_id
-                        )? {
+                        if record.credential.org == own.authority.org
+                            && !crate::identity_journal::ended(
+                                ctx.tx,
+                                &ctx.inner.trust,
+                                ctx.now,
+                                record.credential.principal_id,
+                            )?
+                        {
                             held.push(record);
                         }
                     }

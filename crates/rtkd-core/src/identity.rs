@@ -1431,6 +1431,7 @@ pub async fn serve_enrollment(
             let answer = answer_enrollment(&runtime, &context, &request.body).await;
             if let Ok(body) = serde_json::to_vec(&answer) {
                 answers.push(rtk_broker::wire::EnrollmentAnswer {
+                    broker: request.broker,
                     id: request.id,
                     body,
                 });

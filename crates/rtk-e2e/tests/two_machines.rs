@@ -943,7 +943,10 @@ fn only_the_operator_can_page_through_org_members() {
     let rows = all["items"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "{all}");
     assert!(rows.iter().any(|row| row["principal"] == own));
-    assert!(rows.iter().any(|row| row["principal"] == id && row["kind"] == "agent"));
+    assert!(
+        rows.iter()
+            .any(|row| row["principal"] == id && row["kind"] == "agent")
+    );
     let first = operator.done(&["org-root", "members", "--args", r#"{"limit":1}"#]);
     let cursor = first["next_cursor"].as_str().unwrap();
     let args = json!({"limit": 1, "cursor": cursor}).to_string();

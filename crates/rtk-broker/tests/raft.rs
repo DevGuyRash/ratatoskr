@@ -142,7 +142,8 @@ async fn enrollment(env: Env) {
     let body = rtk_codec::to_vec(&EnrollmentPost {
         org: env.org.id,
         body: b"claim".to_vec(),
-    }).unwrap();
+    })
+    .unwrap();
     let post = device.request("POST", "/v1/enrollment/request", body, &[]);
     let authority = async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
@@ -151,18 +152,30 @@ async fn enrollment(env: Env) {
             answers,
         };
         loop {
-            let page = client.call(&exchange(vec![])).await.open::<EnrollmentPage>().unwrap();
+            let page = client
+                .call(&exchange(vec![]))
+                .await
+                .open::<EnrollmentPage>()
+                .unwrap();
             if let Some(request) = page.requests.first() {
                 assert_eq!(request.body, b"claim");
                 let answer = EnrollmentAnswer {
+                    broker: request.broker,
                     id: request.id,
                     body: b"decision".to_vec(),
                 };
-                let next = client.call(&exchange(vec![answer])).await.open::<EnrollmentPage>().unwrap();
+                let next = client
+                    .call(&exchange(vec![answer]))
+                    .await
+                    .open::<EnrollmentPage>()
+                    .unwrap();
                 assert!(next.requests.is_empty());
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "the authority never saw the claim");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the authority never saw the claim"
+            );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     };
@@ -177,7 +190,10 @@ async fn enrollment(env: Env) {
     second_gate.stop().await;
 }
 
-async fn start_cluster(env: &Env, operator: Option<&Identity>) -> (Vec<Process>, Vec<std::path::PathBuf>, Gate, Gate) {
+async fn start_cluster(
+    env: &Env,
+    operator: Option<&Identity>,
+) -> (Vec<Process>, Vec<std::path::PathBuf>, Gate, Gate) {
     let ca = PeerCa::new();
     let mut sites = Vec::new();
     for i in 0..3 {
@@ -231,9 +247,19 @@ async fn start_cluster(env: &Env, operator: Option<&Identity>) -> (Vec<Process>,
                 "[[federation.peers]]\nkey = \"{}\"\nname = \"{}\"\naddress = \"{address}\"\nca = \"peer-ca.pem\"\norgs = []\n",
                 data_encoding::HEXLOWER.encode(&site.3.to_bytes()), site.2));
         }
-        if own == 0 && let Some(operator) = operator {
-            let entry = kt_entry_of(operator.principal, &operator.credential, &[&operator.certificate]);
-            std::fs::write(sites[own].1.join("kt-bootstrap-0.rce"), rtk_codec::to_vec(&entry).unwrap()).unwrap();
+        if own == 0
+            && let Some(operator) = operator
+        {
+            let entry = kt_entry_of(
+                operator.principal,
+                &operator.credential,
+                &[&operator.certificate],
+            );
+            std::fs::write(
+                sites[own].1.join("kt-bootstrap-0.rce"),
+                rtk_codec::to_vec(&entry).unwrap(),
+            )
+            .unwrap();
         }
         configs.push(write_config(env, &sites[own].1, &extra));
     }

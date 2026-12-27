@@ -125,10 +125,24 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    verify_access(shared, access, Some(principal)).await
+}
+
+/// For a cluster poll the broker with the authenticated session has already checked
+/// its principal in its own KT. Every node still checks the authority against its root.
+pub(crate) async fn verify_access<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    access: &AuthorityAccess,
+    session: Option<rtk_types::PrincipalId>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     let statement = &access.access.statement;
     let now = shared.now();
     let window = shared.limits.replay_window_ms;
-    if statement.principal != principal
+    if session.is_some_and(|principal| statement.principal != principal)
         || statement.issued_at.saturating_since(now).as_millis() > window
         || now.saturating_since(statement.issued_at).as_millis() > window
     {
@@ -139,14 +153,16 @@ where
     let kt = shared.kt.clone();
     let access = access.clone();
     crate::space::run_compute(shared, move || {
-        let entry = kt.entry(principal)?.ok_or_else(BrokerError::not_found)?;
-        if entry.credentials.is_empty()
-            || entry
-                .credentials
-                .iter()
-                .any(|credential| credential.org != org)
-        {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        if let Some(principal) = session {
+            let entry = kt.entry(principal)?.ok_or_else(BrokerError::not_found)?;
+            if entry.credentials.is_empty()
+                || entry
+                    .credentials
+                    .iter()
+                    .any(|credential| credential.org != org)
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
         }
         let (root, _) = trust.current()?;
         if access.authority.org != org || access.authority.verify(root, now).is_err() {
