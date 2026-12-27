@@ -227,6 +227,10 @@ pub struct LinkView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
     pub enroll_problem: Option<rtk_types::Outcome>,
+    /// For a ticket link of this endpoint's: this endpoint ended it by itself, because more devices
+    /// had to be turned away than a link can keep out. Its URL is with people it was not meant for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaked: bool,
 }
 fn is_zero(value: &u32) -> bool {
     *value == 0

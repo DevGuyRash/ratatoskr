@@ -126,7 +126,7 @@ pub async fn decide(
     let waiting = endpoint.link_redeemers(link).await.unwrap();
     let waiting = waiting
         .iter()
-        .find(|waiting| waiting.device == seen.device)
+        .find(|waiting| waiting.request == seen.request)
         .expect("the redeemer waits");
     assert_eq!(waiting.code, seen.code, "both sides show one code");
     let proposal = waiting.proposal.expect("a decision to take");
@@ -168,12 +168,18 @@ pub async fn admit(world: &World, link: LinkId, url: &str, who: &Member, client:
     let redemption = redeem(world, who, url).await.unwrap();
     let alice = &world.alice.endpoint;
     let parties = [(&who.endpoint, client), (alice, &world.client)];
+    // An earlier redemption of the same device may still be there.
+    let waits = async || {
+        let waiting = alice.link_redeemers(link).await.unwrap();
+        waiting
+            .iter()
+            .any(|seen| seen.request == redemption.request)
+    };
     drive(&parties, "the redemption reaches its creator", || async {
-        !alice.link_redeemers(link).await.unwrap().is_empty()
-            || status(&who.endpoint, &redemption).await == JoinStatus::Admitted
+        waits().await || status(&who.endpoint, &redemption).await == JoinStatus::Admitted
     })
     .await;
-    if !alice.link_redeemers(link).await.unwrap().is_empty() {
+    if waits().await {
         assert!(who.endpoint.space_info(redemption.space).await.is_err());
         decide(world, link, &redemption, CeremonyDecision::Confirm).await;
     }

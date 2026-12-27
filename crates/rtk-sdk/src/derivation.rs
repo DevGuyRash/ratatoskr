@@ -188,14 +188,15 @@ pub(crate) fn standing_policy(ctx: &Ctx<'_>, space: SpaceId) -> Result<Derivativ
 
 /// Take from `policy`, of a message this endpoint's principal is about to send to `space`, whatever
 /// their published decision does not allow. The message keeps it when they widen that later (§8.8).
+/// Returns whether a bridge is the only cross-post exception.
 /// It adds nothing, and leaves the platforms of the bridges the message names, which are decided apart.
 pub(crate) fn narrow_to_decision(
     ctx: &Ctx<'_>,
     space: SpaceId,
     policy: &mut DerivativePolicy,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(decided) = latest_own_projection(ctx, space, ctx.principal()?)? else {
-        return Ok(());
+        return Ok(false);
     };
     let bridged = !policy.bridge_platforms.is_empty() && policy.cross_post != DerivativeValue::Deny;
     for value in [
@@ -211,7 +212,7 @@ pub(crate) fn narrow_to_decision(
         // One that forbids cross-posts outright crosses no bridge.
         policy.cross_post = policy.cross_post.max(DerivativeValue::WithinSpace);
     }
-    Ok(())
+    Ok(bridged && decided.value == DerivativeValue::Deny)
 }
 
 /// How much a derivative decision allows: a lower value is narrower (§12.9).
@@ -411,7 +412,8 @@ pub(crate) fn apply_consent(
     bytes: &[u8],
 ) -> Result<()> {
     let (value, decision) = publication(name, bytes)?;
-    if value.principal != sender
+    if value.cg == 0
+        || value.principal != sender
         || value.space != space
         || value.published_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
     {
@@ -421,8 +423,12 @@ pub(crate) fn apply_consent(
     let mut store = rtk_policy::ProjectionStore::default();
     let old: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
     let allowed = match (&decision, &old) {
-        // Also where nothing is held: a newcomer cannot tell what it would widen.
-        (Some(decision), _) => decided(ctx, &value, decision)?,
+        (Some(decision), Some(old)) => {
+            old.cg.checked_add(1) == Some(value.cg)
+                && value.bridge_attachments == old.bridge_attachments
+                && decided(ctx, &value, decision)?
+        }
+        (Some(_), None) => false,
         (None, Some(old)) => !widens(&value, old),
         (None, None) => true,
     };
@@ -1845,7 +1851,7 @@ pub(crate) fn finish_item(ctx: &Ctx<'_>, arrival: MessageRef) -> Result<()> {
     let key = seq_key(arrival.space, arrival.seq);
     if let Some(copy) = ctx.tx.get::<MessageRef>(LATE, &key)? {
         ctx.tx.delete(LATE, &key)?;
-        crate::receive::burn_copy(ctx, copy.space, copy.seq)?;
+        crate::dispatch::retire_local(ctx, copy, crate::dispatch::LocalBurn::Source)?;
     }
     Ok(())
 }
@@ -1951,9 +1957,9 @@ pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
             for (key, (from, copy)) in rows {
                 if from == original
                     && crate::receive::message(ctx.tx, copy.space, copy.seq)?
-                        .is_some_and(|m| m.has_content())
+                        .is_some_and(|m| m.has_content() && m.reference() == copy)
+                    && crate::dispatch::retire_one(ctx, copy, crate::dispatch::LocalBurn::Source)?
                 {
-                    crate::receive::burn_copy_only(ctx, copy.space, copy.seq)?;
                     ctx.tx.put(WORK, &seq_key(copy.space, copy.seq), &copy)?;
                 }
                 after = Some(key);
@@ -2003,7 +2009,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
     if let Payload::Control(ControlPayload::Domain { name, body }) = payload
         && name == WIDENING_CONTROL
     {
-        // Whoever joined after a withdrawal does not know of it, and could not refuse this one.
+        // Do not send a decision whose base another device already replaced.
         let Widening {
             projection,
             decision,

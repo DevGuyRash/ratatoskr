@@ -32,6 +32,7 @@ use crate::receive::{self, MessageStatus};
 use crate::space::{self, SpaceRecord, SpaceState};
 use crate::store::{Tx, kind, seq_key};
 
+const PENDING_LOCAL: &str = "pending-local-burn";
 const VIEW_PARTS: &str = "view-parts";
 
 /// Where an inbox entry stands.
@@ -237,6 +238,44 @@ fn reply_flag(ctx: &Ctx<'_>, sender: PrincipalId, target: MessageRef) -> Result<
     Ok(true)
 }
 
+/// A bridge cannot confer a linked user's rights. It can identify a
+/// second principal whose notification restrictions also apply (§17.6).
+fn notification_consent(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    message: &ValidatedMessage,
+    action: rtk_proto::ConsentAction,
+) -> Result<rtk_policy::ConsentResult> {
+    let thread = Some(message.header().statement.thread);
+    let direct = crate::consent::decide(ctx, action, record, sender, thread)?;
+    let Payload::External(payload) = &message.body().payload else {
+        return Ok(direct);
+    };
+    let at = &message.annotation().statement;
+    use crate::external::Voucher;
+    let linked =
+        match crate::external::read(ctx, at.message_ref(), sender, at.delivered_at, payload)?
+            .voucher
+        {
+            Voucher::LinkedAccount { principal, .. }
+            | Voucher::MemberSignature { principal, .. } => principal,
+            Voucher::Bridge { .. } => sender,
+            _ => return Ok(direct),
+        };
+    let mut world = crate::consent::world(ctx, record, linked, thread)?;
+    world.via_bridge = true;
+    use rtk_policy::ConsentResult::Allow;
+    let via = crate::consent::evaluate(ctx, action, &world)?;
+    Ok(match (direct, via) {
+        (Allow { ceiling: a }, Allow { ceiling: b }) => Allow {
+            ceiling: a.into_iter().chain(b).min(),
+        },
+        (Allow { .. }, other) => other,
+        (other, _) => other,
+    })
+}
+
 /// Add a validated message to the inbox with its flags (§11.9): flags are computed here from
 /// the sealed body, spend no wake budget, and never involve the broker.
 ///
@@ -268,8 +307,7 @@ pub(crate) fn enqueue(
     let me = ctx.principal()?;
     let message = validated.annotation().statement.message_ref();
     let body = validated.body();
-    let mentioned =
-        !history_only && mention_flag(ctx, record, &header, sender, message, &body.mentions)?;
+    let mentioned = !history_only && mention_flag(ctx, record, sender, validated)?;
     let replied_to = match body.reply_to {
         Some(target) if target.space == record.space && !history_only => {
             let mine = receive::message(ctx.tx, target.space, target.seq)?
@@ -279,12 +317,12 @@ pub(crate) fn enqueue(
                 ctx.tx.put(kind::ANSWERED, &key, &message)?;
             }
             let consented = mine
-                && crate::consent::decide(
+                && notification_consent(
                     ctx,
-                    rtk_proto::ConsentAction::ReplyNotification,
                     record,
                     sender,
-                    Some(header.thread),
+                    validated,
+                    rtk_proto::ConsentAction::ReplyNotification,
                 )?
                 .is_allow()
                 && reply_flag(ctx, sender, target)?;
@@ -372,11 +410,12 @@ fn other_own_devices(ctx: &mut Ctx<'_>, space: SpaceId, me: PrincipalId) -> Resu
 fn mention_flag(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
-    header: &rtk_proto::PublicHeader,
     sender: PrincipalId,
-    message: MessageRef,
-    mentions: &[rtk_proto::Mention],
+    validated: &ValidatedMessage,
 ) -> Result<bool> {
+    let message = validated.annotation().statement.message_ref();
+    let header = &validated.header().statement;
+    let mentions = &validated.body().mentions;
     let me = ctx.principal()?;
     let mut mine = Vec::new();
     for mention in mentions {
@@ -387,12 +426,12 @@ fn mention_flag(
     if mine.is_empty() {
         return Ok(false);
     }
-    let consent = crate::consent::decide(
+    let consent = notification_consent(
         ctx,
-        rtk_proto::ConsentAction::Mention,
         record,
         sender,
-        Some(header.thread),
+        validated,
+        rtk_proto::ConsentAction::Mention,
     )?;
     let max_level = match consent {
         rtk_policy::ConsentResult::Allow {
@@ -471,6 +510,7 @@ fn mention_flag(
 /// A burn removed this message: its entry and flags go with it.
 pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let key = seq_key(space, seq);
+    ctx.tx.delete(PENDING_LOCAL, &key)?;
     ctx.tx.delete(VIEW_PARTS, &key)?;
     ctx.tx.delete(kind::REPLIED_TO, &key)?;
     ctx.tx.delete(kind::ANSWERED, &key)?;
@@ -728,6 +768,78 @@ fn burned(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Outcome> {
     })
 }
 
+pub(crate) enum LocalBurn {
+    Own,
+    Source,
+    Consumed,
+}
+
+/// Persist the recipient machine's decision before erasing anything. Derivative
+/// traversal owns its work list, so this step only operates on one copy.
+pub(crate) fn retire_one(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -> Result<bool> {
+    use rtk_retention::policy::BurnDecision;
+    let held = receive::message(ctx.tx, message.space, message.seq)?
+        .filter(|held| held.reference() == message)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let key = seq_key(message.space, message.seq);
+    // A refused message can still have its opening here, kept for a report.
+    if !held.has_content() && !ctx.tx.exists(crate::reporting::EVIDENCE, &key)? {
+        return Ok(false);
+    }
+    let me = ctx.principal()?;
+    let header = &held.header.statement;
+    let record = space::load(ctx.tx, message.space)?;
+    let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
+    let mut copy: RecipientCopy = ctx
+        .tx
+        .get(kind::COPY, &key)?
+        .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
+    let facts = match cause {
+        LocalBurn::Own => TriggerFacts::own_copy(message, me, ctx.now, envelope.generation),
+        LocalBurn::Source => TriggerFacts::source_burn(message, me),
+        LocalBurn::Consumed => TriggerFacts::consumed(message, me, &header.burn_class)?,
+    };
+    let decision = copy.evaluate(&envelope, &header.burn_class, ctx.now, facts)?;
+    ctx.tx.put(kind::COPY, &key, &copy)?;
+    match decision.burn {
+        BurnDecision::Delete(_) => {
+            receive::burn_copy_only(ctx, message.space, message.seq)?;
+            Ok(true)
+        }
+        BurnDecision::Hide { .. } => {
+            let first = !ctx.tx.exists(PENDING_LOCAL, &key)?;
+            ctx.tx.put(PENDING_LOCAL, &key, &message)?;
+            Ok(first)
+        }
+        BurnDecision::Keep => Ok(false),
+    }
+}
+
+pub(crate) fn retire_local(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -> Result<()> {
+    if retire_one(ctx, message, cause)? {
+        crate::derivation::burn_sources(ctx, message)?;
+    }
+    Ok(())
+}
+
+/// A raised floor can change again before deletion. Recheck the current envelope
+/// even when the owner never opens the hidden message again.
+pub(crate) fn settle_local(ctx: &Ctx<'_>) -> Result<()> {
+    let mut after = None;
+    loop {
+        let page = ctx
+            .tx
+            .scan_after::<MessageRef>(PENDING_LOCAL, &[], after.as_deref(), 64)?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for (key, message) in page {
+            let _ = retention_gate(ctx, message)?;
+            after = Some(key);
+        }
+    }
+}
+
 /// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
 /// shows its content or acts on it: a global burn from the burn feed, the ceiling, and elapsed
 /// time triggers burn this endpoint's copy here and now (committed by the caller's
@@ -865,19 +977,14 @@ pub(crate) fn wake_rights(ctx: &Ctx<'_>, record: &SpaceRecord, sender: Principal
 }
 
 /// The recipient's wake consent ceiling (§12.9).
-fn wake_ceiling(ctx: &Ctx<'_>, record: &SpaceRecord, sender: PrincipalId) -> Result<WakeLevel> {
-    let identity = ctx.identity()?;
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
-    let world = crate::consent::world(ctx, record, sender, None)?;
+fn wake_ceiling(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    message: &ValidatedMessage,
+) -> Result<WakeLevel> {
     Ok(
-        match rtk_policy::evaluate_private_consent(
-            ctx.now,
-            manifest.as_ref(),
-            rtk_proto::ConsentAction::Wake,
-            &world,
-            identity.credential.statement.kind,
-            policy.as_ref(),
-        ) {
+        match notification_consent(ctx, record, sender, message, rtk_proto::ConsentAction::Wake)? {
             rtk_policy::ConsentResult::Allow { ceiling } => ceiling.unwrap_or(WakeLevel::Interrupt),
             _ => WakeLevel::None,
         },
@@ -1032,7 +1139,7 @@ fn gate(
     // the wake-cycle detector and the per-sender and per-recipient wake budgets.
     let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
     let rights = wake_rights(ctx, &record, entry.sender);
-    let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
+    let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender, &validated)?;
     let interrupt = match &validated.body().payload {
         Payload::Interrupt(payload) => Some(payload),
         _ => None,
@@ -1232,7 +1339,7 @@ fn gate(
                     None => ReadClaims::new(message, me, &header.burn_class)?,
                 };
                 if claims.consumed() {
-                    receive::burn_copy(ctx, message.space, message.seq)?;
+                    retire_local(ctx, message, LocalBurn::Consumed)?;
                     return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
                 }
                 claims.claim(ctx.inner.device)?;
@@ -1248,7 +1355,7 @@ fn gate(
             }
         };
         if claims.consumed() {
-            receive::burn_copy(ctx, message.space, message.seq)?;
+            retire_local(ctx, message, LocalBurn::Consumed)?;
             return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
         }
         let roster = roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
@@ -1265,6 +1372,12 @@ fn gate(
         )?;
         if decision.refusal.is_some() {
             ctx.tx.put(kind::COPY, &key, &copy)?;
+            if matches!(
+                decision.burn,
+                rtk_retention::policy::BurnDecision::Hide { .. }
+            ) {
+                return Ok(Gate::Settled(InboxState::Held(Outcome::NotVisible)));
+            }
             receive::burn_copy(ctx, message.space, message.seq)?;
             return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
         }
@@ -1281,6 +1394,12 @@ fn gate(
         )?;
         if decision.refusal.is_some() {
             ctx.tx.put(kind::COPY, &key, &copy)?;
+            if matches!(
+                decision.burn,
+                rtk_retention::policy::BurnDecision::Hide { .. }
+            ) {
+                return Ok(Gate::Settled(InboxState::Held(Outcome::NotVisible)));
+            }
             receive::burn_copy(ctx, message.space, message.seq)?;
             return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
         }
@@ -1729,7 +1848,7 @@ impl Endpoint {
                 ctx.tx.delete(VIEW_PARTS, &key)?;
                 ctx.tx.put(kind::CLAIM, &key, &claims)?;
                 if exhausted {
-                    receive::burn_copy(ctx, message.space, message.seq)?;
+                    retire_local(ctx, message, LocalBurn::Consumed)?;
                     if let Some(mut entry) = inbox_entry(ctx.tx, message)? {
                         entry.state = InboxState::Dispatched(WakeLevel::None);
                         store_entry(ctx.tx, &entry)?;

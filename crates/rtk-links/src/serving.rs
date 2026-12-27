@@ -33,8 +33,9 @@ pub fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) 
 
 /// The link domain's part of applying a `LinkEnded` authority event: a tombstone that outlives
 /// even a restore from a backup older than the link's creation, the row's ending state, and the
-/// deletion of the ciphertext and of every deposit still waiting on it. An assembler whose own authority applier handles every other category
-/// calls this from its `LinkEnded` arm so that revocation and replay agree.
+/// deletion of the ciphertext and of every deposit and reservation still waiting on it. An
+/// assembler whose own authority applier handles every other category calls this from its
+/// `LinkEnded` arm so that revocation and replay agree.
 pub async fn apply_link_end<T: ApplyTxn>(
     tx: &mut T,
     link: LinkId,
@@ -61,6 +62,7 @@ pub async fn apply_link_end<T: ApplyTxn>(
         tx.put_sequenced(StateTable::Registers, row_key(link), encode(&row)?)
             .await?;
         crate::queue::end_waiting(tx, row.declaration.space, link).await?;
+        crate::tickets::end_waiting(tx, row.declaration.space, link).await?;
     }
     Ok(())
 }

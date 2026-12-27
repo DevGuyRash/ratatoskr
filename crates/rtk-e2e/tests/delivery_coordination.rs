@@ -1289,4 +1289,21 @@ async fn dispute_resolution_burns_the_cancelled_request() {
     })
     .await
     .expect("resolved evidence burned");
+    use rtk_store::PrimaryStore;
+    let store =
+        rtk_store::SqlitePrimaryStore::open(daemon.state.path().join("broker/primary.db")).unwrap();
+    let target = content.message;
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            let items = store.read_space_from(space, target.seq, 128).await.unwrap();
+            if items.iter().all(|item| item.seq != target.seq)
+                && items.iter().any(|item| matches!(rtk_broker::wire::LogRecord::decode(&item.ciphertext).unwrap(),
+                    rtk_broker::wire::LogRecord::Notice(n) if n.burn_proof.as_deref().is_some_and(|(proof,_)|
+                        proof.statement.message_ref().unwrap() == target &&
+                        matches!(proof.statement.burn_authorization, rtk_proto::BurnAuthorization::RequestClose { .. })))) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }).await.expect("broker removed the request and published its closure proof");
 }

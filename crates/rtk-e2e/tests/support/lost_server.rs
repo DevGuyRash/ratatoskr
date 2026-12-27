@@ -288,13 +288,10 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     hears_once(&ada, "still the same conversation");
     hears_once(&bob, "before the backup");
     // Whoever was removed stays out, and no invitation of the lost server works.
-    let get = json!({"space": with_dave}).to_string();
-    ada.wait_for(&["space", "get", "--args", &get], |view| {
-        view["leaving"]
-            .as_array()?
-            .iter()
-            .find(|member| member["principal"] == dave_id && member["reason"] == "expelled")
-            .map(|_| ())
+    ada.wait_for(&["security", "readers", &with_dave], |readers| {
+        let roster = readers["answer"]["confidentiality"]["roster"].as_array()?;
+        let stays = roster.iter().any(|member| member["principal"] == dave_id);
+        (!stays).then_some(())
     });
     // A disconnected daemon still queues locally. It cannot report broker acceptance.
     let sent = dave.rtk(&["send", "--space", &with_dave, "--text", "let me in"]);

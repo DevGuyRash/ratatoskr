@@ -463,7 +463,10 @@ pub(crate) fn project_rights(
                     )?;
             }
             if may
-                && matches!(name, rights::BURN | rights::ADMIN | rights::SEND)
+                && matches!(
+                    name,
+                    rights::BURN | rights::ADMIN | rights::SEND | rights::ROLE_EDIT
+                )
                 && let Some(end) = record.policy.runs_out(*principal, name, ctx.now)
             {
                 expires
@@ -476,7 +479,12 @@ pub(crate) fn project_rights(
                 .any(|name| crate::governance::covers(&expected, name));
             let side = match (may, by_default) {
                 (true, false) => &mut departure.conferred,
-                (false, true) => &mut departure.withheld,
+                // Broker roles can start higher than the sealed defaults. In particular,
+                // an owner's urgent right would still authorize normal wakes after a
+                // tightening. Remove every unheld level from the assigned role (§11.3).
+                (false, _) if by_default || level != rtk_types::WakeLevel::None => {
+                    &mut departure.withheld
+                }
                 _ => continue,
             };
             side.insert(rtk_policy::Right::new(name)?);

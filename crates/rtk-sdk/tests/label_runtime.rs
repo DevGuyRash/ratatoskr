@@ -54,6 +54,22 @@ async fn declaration(
         unknown_paths: Vec::new(),
     }
 }
+fn attest(
+    pki: &Pki,
+    managed: &EgressDeclaration,
+) -> Signed<rtk_labels::inventory::OrgEgressAttestation> {
+    Signed::sign(
+        rtk_labels::inventory::OrgEgressAttestation {
+            org: pki.org,
+            org_managed_policy: true,
+            declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", managed)
+                .unwrap(),
+        },
+        &pki.root,
+    )
+    .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
     let _serial = SERIAL.lock().await;
@@ -89,16 +105,7 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
         .await
         .unwrap();
     let managed = declaration(&alice, space, vec![allowed.clone()]).await;
-    let attestation = Signed::sign(
-        rtk_labels::inventory::OrgEgressAttestation {
-            org: pki.org,
-            org_managed_policy: true,
-            declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", &managed)
-                .unwrap(),
-        },
-        &pki.root,
-    )
-    .unwrap();
+    let attestation = attest(&pki, &managed);
     let expired = alice
         .endpoint
         .publish_egress_declaration(managed, Some(attestation))
@@ -139,6 +146,245 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
         .await
         .unwrap();
     a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewing_an_older_draft_preserves_the_later_declaration() {
+    queued_order(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_prepares_renewed_and_later_declarations_in_order() {
+    queued_order(true).await;
+}
+
+async fn queued_order(bundle: bool) {
+    let _serial = SERIAL.lock().await;
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10805, PrincipalKind::Human).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let mut first = declaration(&alice, space, vec![destination("old provider")]).await;
+    first.refresh_interval = DurationMs::from_secs(2);
+    let first = alice
+        .endpoint
+        .publish_egress_declaration(first, None)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_secs(1));
+    let latest = destination("current provider");
+    let second = declaration(&alice, space, vec![latest.clone()]).await;
+    let managed = bundle.then(|| (second.clone(), attest(&pki, &second)));
+    let second = alice
+        .endpoint
+        .publish_egress_declaration(second, None)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_secs(2));
+    if let Some((managed, signature)) = managed {
+        // Prepare both before either has a broker sequence.
+        let exported = common::exported_messages(&alice, space).await;
+        let ids: Vec<_> = exported
+            .iter()
+            .map(|send| send.header.statement.idempotency_key.0)
+            .collect();
+        assert_eq!(ids, [first.0, second.0]);
+
+        // A second export sees an already sealed prefix. A co-signature obtained
+        // before that renewal cannot follow it under a new issue time.
+        let stale = alice
+            .endpoint
+            .publish_egress_declaration(managed, Some(signature))
+            .await
+            .unwrap();
+        let again = common::exported_messages(&alice, space).await;
+        assert_eq!(again, exported);
+        assert_eq!(
+            alice.endpoint.outbox_status(stale).await.unwrap(),
+            rtk_sdk::OutboxStatus::Failed(Outcome::PolicyInputStale)
+        );
+    }
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    a.wait_accepted(first, WAIT).await.unwrap();
+    let result = a.wait_accepted(second, WAIT).await;
+    let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+    a.close().await;
+    let seq = result.unwrap();
+    assert_eq!(inventory.declarations.len(), 1);
+    let (published, signed) = &inventory.declarations[0];
+    assert_eq!(*published, seq);
+    assert_eq!(signed.statement.destinations, vec![latest]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_list_edits_reach_a_peer_without_losing_additions_or_removals() {
+    incremental_edits(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_after_bundle_export_keep_the_sealed_list_changes() {
+    incremental_edits(true).await;
+}
+
+async fn incremental_edits(export: bool) {
+    let _serial = SERIAL.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10806, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 10807, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let sdk = &alice.endpoint;
+    let a = BrokerClient::start(sdk.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = sdk
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let item = |name: &str, kind| {
+        let mut d = destination(name);
+        d.kind = kind;
+        d.id = d.expected_id().unwrap();
+        d
+    };
+    let notify = |name: &str| {
+        item(
+            name,
+            DestinationKind::Notify {
+                platform: "mail".into(),
+                event_types: BTreeSet::from(["message".into()]),
+            },
+        )
+    };
+    let old = notify("old notices");
+    let hook = item("old hook", DestinationKind::EgressWebhook);
+    let retained = destination("retained model");
+    let retired = item("old extension", DestinationKind::FetchService);
+    let retired_id = retired.id;
+    let seed = declaration(
+        &alice,
+        space,
+        vec![old.clone(), hook.clone(), retained.clone(), retired],
+    )
+    .await;
+    let id = sdk.publish_egress_declaration(seed, None).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    a.close().await;
+
+    let first = notify("first notices");
+    let second = notify("second notices");
+    let bridge = item(
+        "new bridge",
+        DestinationKind::Bridge {
+            platform: "chat".into(),
+            mode: rtk_proto::BridgeMode::Mirror,
+        },
+    );
+    let mut edits = vec![
+        sdk.publish_notify_destination(space, first.clone(), false)
+            .await
+            .unwrap(),
+        sdk.publish_notify_destination(space, second.clone(), false)
+            .await
+            .unwrap(),
+        sdk.publish_notify_destination(space, old, true)
+            .await
+            .unwrap(),
+        sdk.publish_bridge_destination(space, hook, true)
+            .await
+            .unwrap(),
+    ];
+    if export {
+        let sealed = common::exported_messages(&alice, space).await;
+        assert!(edits.iter().all(|id| {
+            sealed
+                .iter()
+                .any(|send| send.header.statement.idempotency_key.0 == id.0)
+        }));
+    }
+    let class = rtk_types::DelegateClass::D2;
+    let delegate = sdk
+        .publish_delegate_class(space, class)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sdk.publish_delegate_class(space, class).await.unwrap(),
+        Some(delegate)
+    );
+    edits.push(delegate);
+    edits.push(
+        sdk.publish_bridge_destination(space, bridge.clone(), false)
+            .await
+            .unwrap(),
+    );
+    let extension = item("extension", DestinationKind::FetchService);
+    edits.push(
+        sdk.update_egress_destinations(space, vec![retired_id], vec![extension.clone()], false)
+            .await
+            .unwrap(),
+    );
+    edits.push(sdk.declare_backup(space, true).await.unwrap());
+    let refresh = sdk.refresh_egress_declaration(space).await.unwrap();
+    if export {
+        let sealed = common::exported_messages(&alice, space).await;
+        assert!(
+            sealed
+                .iter()
+                .any(|send| send.header.statement.idempotency_key.0 == refresh.0)
+        );
+    }
+    assert_eq!(
+        sdk.authorize_egress_destination(space, first.id)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let a = BrokerClient::start(sdk.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    for id in edits {
+        a.wait_accepted(id, WAIT).await.unwrap();
+    }
+    let seq = a.wait_accepted(refresh, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let seen = bob.endpoint.space_inventories(space).await.unwrap();
+    let (at, signed) = seen
+        .declarations
+        .iter()
+        .find(|(_, d)| d.statement.device == alice.device)
+        .unwrap();
+    assert_eq!(*at, seq);
+    let d = &signed.statement;
+    assert!(d.user_backup && d.backup_includes_custodian_keys);
+    assert_eq!(d.destinations.len(), 6);
+    for expected in [retained, first, second, bridge, extension] {
+        assert!(d.destinations.contains(&expected));
+    }
+    assert!(
+        d.destinations
+            .iter()
+            .any(|held| held.kind == DestinationKind::Delegate { class })
+    );
+    assert_eq!(
+        sdk.publish_delegate_class(space, class).await.unwrap(),
+        None
+    );
+    a.close().await;
+    b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

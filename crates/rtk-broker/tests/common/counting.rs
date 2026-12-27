@@ -83,6 +83,8 @@ pub struct Counting<S> {
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
+    generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
+    generation_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
@@ -90,6 +92,7 @@ pub struct Counting<S> {
     standing_askers: Arc<Mutex<std::collections::BTreeMap<Scope, tokio::task::Id>>>,
     begin_waiters: Arc<Mutex<Vec<Scope>>>,
     begun_stall: Arc<Mutex<Option<(tokio::task::Id, ScopeStall)>>>,
+    refused_fences: Arc<Mutex<Vec<SpaceId>>>,
 }
 
 impl<S> Counting<S> {
@@ -105,14 +108,21 @@ impl<S> Counting<S> {
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
             head_stall: Arc::default(),
+            generation_task: Arc::default(),
+            generation_stall: Arc::default(),
             page_stall: Arc::default(),
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             register_failure: Arc::default(),
             standing_askers: Arc::default(),
             begin_waiters: Arc::default(),
+            refused_fences: Arc::default(),
             begun_stall: Arc::default(),
         }
+    }
+
+    pub fn refuse_fences(&self, spaces: &[SpaceId]) {
+        *self.refused_fences.lock().unwrap() = spaces.to_vec();
     }
 
     /// Pause both contenders after they have observed the old journal generation
@@ -176,6 +186,18 @@ impl<S> Counting<S> {
 
     pub fn fail_next_register_read(&self, space: SpaceId) {
         *self.register_failure.lock().unwrap() = Some(space);
+    }
+
+    /// Pause after the lease generation has been chosen and before any
+    /// store advances, so a second broker can acquire the same generation.
+    pub fn hold_generation(
+        &self,
+        space: SpaceId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.generation_stall, Scope::Space(space))
     }
 
     pub fn hold_page(
@@ -310,6 +332,48 @@ pub async fn start(
     start_with(env, options, None).await
 }
 
+/// Use the real PostgreSQL stores with an explicitly sized primary pool.
+pub async fn start_pg(
+    env: &Env,
+    options: Start,
+    size: usize,
+) -> (
+    TestBroker,
+    Counting<rtk_store_pg::PostgresPrimaryStore>,
+    Counting<rtk_store_pg::PostgresJournalStore>,
+) {
+    use rtk_store_pg::{PostgresJournalStore, PostgresPrimaryStore};
+    let pg = env.pg.as_ref().unwrap();
+    let primary = PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, size))
+        .await
+        .unwrap();
+    let authority = Counting::new(
+        PostgresJournalStore::from_pool(pg.pool(&pg.authority, 8), &primary)
+            .await
+            .unwrap(),
+    );
+    let evidence = Counting::new(
+        PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
+            .await
+            .unwrap(),
+    );
+    let primary = Counting::new(primary);
+    let broker = env
+        .run(
+            primary.clone(),
+            authority.clone(),
+            evidence,
+            options,
+            true,
+            env.seed,
+            "state",
+            None,
+        )
+        .await
+        .unwrap();
+    (broker, primary, authority)
+}
+
 /// [`start`], for a broker that has partners.
 pub async fn start_with(
     env: &Env,
@@ -363,6 +427,18 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         generation: Generation,
         holder: BrokerId,
     ) -> StoreResult<()> {
+        let stall = self
+            .generation_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == Scope::Space(space));
+        if let Some(stall) = stall {
+            // The audit collector can read the same page as the actor.
+            // Only the actor that acquired the lease should stop there.
+            *self.generation_task.lock().unwrap() = Some(tokio::task::id());
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
         if let Some((target, barrier)) = &self.fence
             && space == *target
         {
@@ -395,11 +471,13 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             let _ = stall.released.await;
         }
         let page = self.inner.read_space_from(space, from, max).await?;
-        let stall = self
-            .page_stall
-            .lock()
-            .unwrap()
-            .take_if(|s| !s.before && s.space == space && s.from == from);
+        let actor = *self.generation_task.lock().unwrap();
+        let stall = self.page_stall.lock().unwrap().take_if(|s| {
+            !s.before
+                && s.space == space
+                && s.from == from
+                && actor.is_none_or(|id| Some(id) == tokio::task::try_id())
+        });
         if let Some(stall) = stall {
             let _ = stall.observed.send(());
             let _ = stall.released.await;
@@ -435,12 +513,12 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.read_cursor(space, recipient).await
     }
 
-    fn sequenced(
-        &self,
-        space: SpaceId,
-        lease: SequencerLease,
-    ) -> impl Future<Output = StoreResult<Self::Txn>> + Send {
-        self.inner.sequenced(space, lease)
+    async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
+        if self.refused_fences.lock().unwrap().contains(&space) {
+            rtk_env::failpoints::rendezvous("test.fence_unavailable").await;
+            return Err(StoreError::Refused(Outcome::JournalUnavailable));
+        }
+        self.inner.sequenced(space, lease).await
     }
 }
 
@@ -599,7 +677,7 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.advance_generation(scope, generation, holder)
     }
 
-    fn append_cas(
+    async fn append_cas(
         &self,
         scope: Scope,
         position: u64,
@@ -607,9 +685,14 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         prev_hash: EntryHash,
         dedup_key: DedupKey,
         body: Vec<u8>,
-    ) -> impl Future<Output = StoreResult<AppendOutcome>> + Send {
+    ) -> StoreResult<AppendOutcome> {
+        if matches!(scope, Scope::Space(_)) {
+            // The caller already owns the apply fence, including the PG row lock.
+            rtk_env::failpoints::rendezvous("broker.space_journal_append").await;
+        }
         self.inner
             .append_cas(scope, position, lease, prev_hash, dedup_key, body)
+            .await
     }
 
     fn qualification(&self) -> Qualification {

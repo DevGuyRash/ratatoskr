@@ -73,7 +73,6 @@ pub(crate) fn queue_result(
         compose.automatic = Some(true);
     }
     compose.audience = held.audience();
-    crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
     compose.request = Some(RequestHeader {
         request_id: RequestId::from_bytes(ctx.random()),
         parent: Some((
@@ -540,10 +539,10 @@ pub(crate) fn apply_sequenced(
             crate::secret_consent::hold(ctx, message)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
-            crate::secret_consent::OFFER if !own && !history_only => {
+            crate::secret_consent::OFFER_CONTROL if !own && !history_only => {
                 crate::secret_consent::answer(ctx, record, annotation, sender, bytes)?;
             }
-            crate::secret_consent::ANSWER if !own && !history_only => {
+            crate::secret_consent::ANSWER_CONTROL if !own && !history_only => {
                 crate::secret_consent::answered(
                     ctx,
                     record.space,
@@ -622,7 +621,7 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::egress::LINK_CREATED if !history_only => {
+            crate::egress::LINK_CREATED_CONTROL if !history_only => {
                 crate::egress::record_link_declaration(
                     ctx,
                     record.space,
@@ -631,7 +630,7 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
-            crate::external::INGEST_DECLARED => {
+            crate::external::INGEST_DECLARED_CONTROL => {
                 crate::external::record_ingest(ctx, record, sender, bytes)?;
             }
             crate::links::REVOKED_CONTROL => {
@@ -648,7 +647,7 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::egress::REATTEST => {
+            crate::egress::REATTEST_CONTROL => {
                 crate::egress::apply_reattestation(ctx, record.space, sender, bytes)?;
             }
             crate::gateway_inventory::CONTROL => {
@@ -723,7 +722,7 @@ pub(crate) fn apply_sequenced(
                 let device = header.statement.sender_device;
                 crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
             }
-            crate::effect::EXTENSION_TARGET if !history_only => {
+            crate::effect::EXTENSION_TARGET_CONTROL if !history_only => {
                 crate::effect::receive_extension_target(
                     ctx,
                     record.space,
@@ -733,6 +732,17 @@ pub(crate) fn apply_sequenced(
             }
             crate::effect::DISCLOSURE_CONTROL => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
+            }
+            crate::departure::CONTROL if !history_only && !own => {
+                if let Err(error) = crate::departure::receive(
+                    ctx,
+                    record,
+                    header.statement.sender_device,
+                    at,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
             }
             crate::verification::CONTROL if !history_only => {
                 crate::verification::receive(
@@ -1625,12 +1635,6 @@ impl Endpoint {
             }),
         );
         compose.derived_from.extend(sources);
-        let compose = self
-            .run(move |ctx| {
-                crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
-                Ok(compose)
-            })
-            .await?;
         self.send(compose).await
     }
 
@@ -1677,11 +1681,6 @@ impl Endpoint {
                     supersedes: None,
                 }),
             );
-            crate::derivation::narrow_to_decision(
-                ctx,
-                target.space,
-                &mut compose.derivative_policy,
-            )?;
             compose.reply_to = Some(target);
             compose.automatic = automatic;
             if let Some(excerpt) = excerpt {
@@ -1793,11 +1792,6 @@ impl Endpoint {
             compose.audience = header.audience.clone();
             let body = receive::held_body(ctx.tx, &held)?;
             compose.derivative_policy = body.derivative_policy;
-            crate::derivation::narrow_to_decision(
-                ctx,
-                target.space,
-                &mut compose.derivative_policy,
-            )?;
             compose.reply_to = body.reply_to;
             compose.automatic = automatic;
             match submission {
@@ -1984,7 +1978,6 @@ impl Endpoint {
                 }),
             );
             compose.mentions = sealed;
-            crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
             Ok((outbox::queue(ctx, compose)?, results))
         })
         .await
@@ -2362,6 +2355,15 @@ impl Endpoint {
                     expiry.saturating_since(ctx.now),
                 )?;
                 if let SdkError::CeremonyRequired(proposal) = &refused {
+                    // Identical decisions in one clock tick have the same proposal ID.
+                    // Roll back the proposal write too if confirmation would be redirected.
+                    if let Some(previous) = ctx
+                        .tx
+                        .get::<Audience>(crate::approval::PROPOSED_AUDIENCE, proposal.as_bytes())?
+                        && previous != audience
+                    {
+                        return Err(Outcome::CasConflict.into());
+                    }
                     ctx.tx.put(
                         crate::approval::PROPOSED_AUDIENCE,
                         proposal.as_bytes(),
@@ -2501,10 +2503,11 @@ impl Endpoint {
                 }),
             );
             proof.audience = audience.clone();
-            outbox::queue(ctx, proof)?;
+            let proof = outbox::queue(ctx, proof)?;
             let mut answer = Compose::new(space, thread, Payload::Approval(signed));
             answer.audience = audience;
             let id = outbox::queue(ctx, answer)?;
+            ctx.tx.put(crate::approval::REQUIRED_PROOF, &id.0, &proof)?;
             ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
             ctx.tx
                 .delete(crate::approval::PROPOSED_AUDIENCE, proposal.as_bytes())?;
@@ -2698,7 +2701,6 @@ impl Endpoint {
                 Payload::Progress(ProgressPayload { request, note }),
             );
             compose.audience = held.audience();
-            crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
             compose.state_change = Some((change, generation));
             compose.request = Some(RequestHeader {
                 request_id: request,
@@ -2720,39 +2722,7 @@ impl Endpoint {
     /// `hide-until-floor` (§8.3).
     pub async fn burn_own_copy(&self, message: MessageRef) -> Result<()> {
         self.run_changed(move |ctx| {
-            let held = receive::message(ctx.tx, message.space, message.seq)?
-                .filter(|held| held.reference() == message)
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if !held.has_content() {
-                return Ok(());
-            }
-            let me = ctx.principal()?;
-            let record = space::load(ctx.tx, message.space)?;
-            let header = &held.header.statement;
-            let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
-            let key = seq_key(message.space, message.seq);
-            let sequenced_at = held.annotation.statement.delivered_at;
-            let mut copy = ctx.tx.get(kind::COPY, &key)?.unwrap_or_else(|| {
-                rtk_retention::copy::RecipientCopy::new(message, me, sequenced_at)
-            });
-            let decision = copy.evaluate(
-                &envelope,
-                &header.burn_class,
-                ctx.now,
-                rtk_retention::policy::TriggerFacts::own_copy(
-                    message,
-                    copy.principal(),
-                    ctx.now,
-                    envelope.generation,
-                ),
-            )?;
-            ctx.tx.put(kind::COPY, &key, &copy)?;
-            match decision.burn {
-                rtk_retention::policy::BurnDecision::Delete(_) => {
-                    receive::burn_copy(ctx, message.space, message.seq)
-                }
-                _ => Ok(()),
-            }
+            crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Own)
         })
         .await
     }
@@ -2760,8 +2730,7 @@ impl Endpoint {
     /// Burn this endpoint's own copy of a message (§8.2): its plaintext, flags and index
     /// entries go here and nowhere else.
     pub async fn burn_local(&self, message: MessageRef) -> Result<()> {
-        self.run_changed(move |ctx| receive::burn_copy(ctx, message.space, message.seq))
-            .await
+        self.burn_own_copy(message).await
     }
 
     /// Create a locator for a held message (§6.12): `AEAD(locator_key, {space, kind, seq,

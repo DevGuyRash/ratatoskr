@@ -1104,6 +1104,12 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
         if let Some(retry_after) = reply.get("retry_after").filter(|value| !value.is_null()) {
             rendered.push_str(&format!(" retry_after={retry_after}"));
         }
+        if value["operation"] == OperationId::Enroll.as_str()
+            && let Some(claim) = reply["result"]["claim"].as_str()
+            && let Some(next) = reply["result"]["next"].as_str()
+        {
+            rendered.push_str(&format!("\nclaim: {claim}\n{next}"));
+        }
         return rendered;
     }
     reply.get("result").map_or_else(

@@ -34,8 +34,8 @@ impl Batch {
     }
 }
 /// The one notice whose delivery is in progress. It is written before the request is
-/// submitted, so a crash at any later point resumes the same notice instead of building a
-/// second one; the pending activity is released only when delivery is acknowledged.
+/// submitted. Only a proven unsent, unusable plan may be replaced after a crash.
+/// The pending activity is released only when delivery is acknowledged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flight {
     pub request: RequestId,

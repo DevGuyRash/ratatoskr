@@ -1,11 +1,12 @@
 //! How a device goes on asking about the ticket of a link that the broker does not find.
 //!
 //! The broker answers `not-found` alike, and in the same time, for a ticket that ended and for one
-//! it could not look up in time (§13.4), so no number of such answers decides anything. The broker
-//! may have taken the very first request, with only its answer lost. Asking again is safe: the same
-//! request gets the same answer. So it is asked again, less and less often, also after a restart.
+//! the asker may not see now (§13.4), and `target-unavailable` when it could not look the ticket up
+//! in time. It may also have taken the very first request, with only its answer lost. So no number
+//! of such answers decides anything. Asking again is safe: the same request gets the same answer. So
+//! it is asked again, less and less often, also after a restart.
 //!
-//! - A redemption goes on until its exchange is over. With the third `not-found` the person reads
+//! - A redemption goes on until its exchange is over. With the third such answer the person reads
 //!   that the link may be gone, and can cancel ([`Endpoint::cancel_redemption`]).
 //! - The use of a ticket goes on until the broker says yes, or `not-admitted`, which only the
 //!   ticket's creator hears: the use was not taken and cannot be any more. An enrollment asks after
@@ -18,7 +19,7 @@ use crate::{Endpoint, Result, SdkError};
 use rtk_types::{DurationMs, HasOutcome, Outcome, RequestId, Timestamp};
 use serde::{Deserialize, Serialize};
 
-/// The `not-found`s to the step an exchange of a link is at.
+/// The answers without the ticket to the step an exchange of a link is at.
 const MISSED: &str = "link-ticket-missed";
 /// After so many the person is told that the link may be gone.
 const TOLD: u8 = 3;
@@ -41,7 +42,7 @@ fn missed(ctx: &Ctx<'_>, request: RequestId) -> Result<Option<Missed>> {
 pub(crate) fn forget(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
     ctx.tx.delete(MISSED, request.as_bytes())
 }
-/// Whether the ticket was not found so often that its link may well be gone.
+/// Whether the ticket was missed so often that its link may well be gone.
 pub(crate) fn often(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
     Ok(missed(ctx, request)?.is_some_and(|held| held.times >= TOLD))
 }
@@ -52,7 +53,8 @@ pub(crate) fn unsettled() -> SdkError {
 
 impl Endpoint {
     /// Take the step of the exchange `request` that `ask` asks the broker for, if it is due.
-    /// `not-found` stands only after `end`, and never without one.
+    /// `not-found` stands only after `end`, and never without one. A look-up that took too long never
+    /// does.
     pub(crate) async fn ask_ticket<T>(
         &self,
         request: RequestId,
@@ -66,19 +68,20 @@ impl Endpoint {
             return Err(unsettled());
         }
         let answer = ask.await;
-        let gone = match &answer {
-            Ok(_) => false,
+        let stands_from = match &answer {
+            Ok(_) => Some(Timestamp::UNIX_EPOCH),
             Err(error) => match error.outcome() {
-                Outcome::NotFound => true,
-                Outcome::NotAdmitted => false,
-                // Says nothing about the ticket.
+                Outcome::NotAdmitted => Some(Timestamp::UNIX_EPOCH),
+                Outcome::NotFound => end,
+                Outcome::TargetUnavailable => None,
+                // No word about the ticket.
                 _ => return answer,
             },
         };
         let waits = self
             .run(move |ctx| {
                 let held = missed(ctx, request)?;
-                if !gone || end.is_some_and(|end| end <= ctx.now) {
+                if stands_from.is_some_and(|from| from <= ctx.now) {
                     if held.is_some() {
                         forget(ctx, request)?;
                     }

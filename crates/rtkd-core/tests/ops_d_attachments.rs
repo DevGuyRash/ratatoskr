@@ -250,21 +250,54 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             .await,
         );
     }
-    queued(
-        api.call::<ops::MessageSend>(&send(
-            space,
-            1,
-            "staged upload",
-            vec![AttachmentInput {
-                expires_at: None,
-                name: "staged.bin".into(),
-                media_type: "application/octet-stream".into(),
-                source: AttachmentSource::Staged { upload },
-            }],
-        ))
-        .await,
+    let staged = send(
+        space,
+        1,
+        "staged upload",
+        vec![AttachmentInput {
+            expires_at: None,
+            name: "staged.bin".into(),
+            media_type: "application/octet-stream".into(),
+            source: AttachmentSource::Staged { upload },
+        }],
     );
+    let first = api.call::<ops::MessageSend>(&staged).await;
     let original = delivered(&api, space, "staged upload").await;
+    completed(api.call::<ops::BlobRemove>(&BlobRequest { upload }).await);
+    let replay = completed(api.call::<ops::MessageSend>(&staged).await);
+    assert_eq!(replay.message, original.message);
+    assert_eq!(replay.idempotency_key, Some(staged.idempotency_key));
+    assert_eq!(replay.requested, rtk_types::WakeLevel::None);
+    assert_eq!(replay.granted, rtk_types::WakeLevel::None);
+    if let Reply::Completed { result } = &first.reply {
+        assert_eq!(&replay, result);
+    }
+    queued(first);
+    let preview = |send: &MessageSendRequest| PreflightRequest {
+        action: PreflightAction::Send(send.clone()),
+        cached_only: true,
+    };
+    assert!(
+        matches!(api.call::<ops::Preflight>(&preview(&staged)).await.reply,
+        Reply::Reported { outcome: rtk_types::Outcome::Unknown, reason: Some(reason), .. }
+            if reason.contains("reuses an existing submission"))
+    );
+    let mut changed = staged.clone();
+    changed.attachments[0].name.push('x');
+    assert!(matches!(
+        api.call::<ops::Preflight>(&preview(&changed)).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::CasConflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        api.call::<ops::MessageSend>(&changed).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::CasConflict,
+            ..
+        }
+    ));
     assert_eq!(original.attachments[0].name, "staged.bin");
     assert_eq!(original.attachments[0].size, bytes.len() as u64);
     assert_eq!(

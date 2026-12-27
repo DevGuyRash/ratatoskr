@@ -634,7 +634,18 @@ async fn a_denial_survives_a_lost_connection_and_explain_names_its_step_case<P, 
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
-    let (alice, bob, a, space, _) = offline_texts(pki, broker, 561, 0).await;
+    for busy in [false, true] {
+        denial_beside_overload(pki, broker, busy).await;
+    }
+}
+
+async fn denial_beside_overload<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>, busy: bool)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let seeds = if busy { 563 } else { 561 };
+    let (alice, bob, a, space, _) = offline_texts(pki, broker, seeds, 0).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     // A token for one operation used for another: refused at step 4.
     let capability = alice
@@ -680,12 +691,29 @@ async fn a_denial_survives_a_lost_connection_and_explain_names_its_step_case<P, 
             outcome: Outcome::PolicyDenied
         })
     );
+    // The same batch carries the delivery receipt and denial under different
+    // correlations. Neither acceptance nor a shorter retry may cut the pause.
+    let mut attempts = broker.overload_report(
+        bob.endpoint.device(),
+        message,
+        DurationMs::from_millis(3_123),
+    );
+    if busy {
+        broker.refuse_two_denials(message);
+    }
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     b.connected(WAIT).await.unwrap();
     eventually(&alice.endpoint, || async {
         alice.endpoint.denial(message).await.unwrap() == Some(Outcome::PolicyDenied)
     })
     .await;
+    tokio::time::timeout(WAIT, async {
+        let (first, ()) = attempts.recv().await.unwrap();
+        let (retry, ()) = attempts.recv().await.unwrap();
+        assert!(retry.duration_since(first) >= std::time::Duration::from_millis(3_123));
+    })
+    .await
+    .expect("the receipt follows the denial");
     a.close().await;
     b.close().await;
 }

@@ -524,6 +524,8 @@ impl Saved {
 enum EndedBy {
     Revoked,
     Invalidated,
+    /// It turned away as many devices as a link can keep out.
+    Leaked,
 }
 
 pub(crate) fn mapped(error: impl HasOutcome) -> SdkError {
@@ -1238,6 +1240,16 @@ pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<
 }
 
 impl Endpoint {
+    /// Whether this endpoint ended its link `link` itself, because more devices had to be turned
+    /// away than a link can keep out. Whoever finds its URL can redeem it, so it has leaked.
+    pub async fn link_leaked(&self, link: LinkId) -> Result<bool> {
+        self.run(move |ctx| {
+            let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
+            Ok(saved.is_some_and(|saved| saved.ended == Some(EndedBy::Leaked)))
+        })
+        .await
+    }
+
     /// The space of a link this endpoint created, imported, listed or saw declared, so that
     /// an administrator can inspect and revoke another member's link (§13.8).
     pub async fn link_scope(&self, link: LinkId) -> Result<Option<SpaceId>> {
@@ -2295,6 +2307,31 @@ impl BrokerClient {
     /// Revoke future serving of a link, journal-first (§13.8). The receipt is kept, so a
     /// retry after a lost reply returns it; nothing already fetched is recalled.
     pub async fn revoke_link(&self, space: SpaceId, link: LinkId) -> Result<wire::LinkRevoked> {
+        self.revoke_for(space, link, EndedBy::Revoked).await
+    }
+
+    /// End this endpoint's own link, which too many strangers redeemed to keep them out one by one.
+    pub(crate) async fn end_leaked(&self, space: SpaceId, link: LinkId) -> Result<()> {
+        match self.revoke_for(space, link, EndedBy::Leaked).await {
+            // It ended already, by this endpoint if the answer to that was lost.
+            Err(error) if error.outcome() == Outcome::NotFound => {
+                self.endpoint
+                    .run_changed(move |ctx| {
+                        announce_ended(ctx, space, link)?;
+                        record_ended(ctx, space, link, EndedBy::Leaked)
+                    })
+                    .await
+            }
+            ended => ended.map(|_| ()),
+        }
+    }
+
+    async fn revoke_for(
+        &self,
+        space: SpaceId,
+        link: LinkId,
+        cause: EndedBy,
+    ) -> Result<wire::LinkRevoked> {
         let prior = self
             .endpoint
             .run(move |ctx| {
@@ -2335,7 +2372,7 @@ impl BrokerClient {
                 ctx.tx
                     .put(REVOCATION, link.as_bytes(), &(space, retained))?;
                 announce_ended(ctx, space, link)?;
-                record_ended(ctx, space, link, EndedBy::Revoked)
+                record_ended(ctx, space, link, cause)
             })
             .await
             .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;

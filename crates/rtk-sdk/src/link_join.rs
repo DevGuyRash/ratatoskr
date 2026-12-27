@@ -262,8 +262,11 @@ pub(crate) fn redeemed(ctx: &Ctx<'_>, link: LinkId, device: DeviceId) -> Result<
         .scan::<Waiting>(WAITING, link.as_bytes())?
         .into_iter()
         .map(|(_, waiting)| waiting)
-        .find(|waiting| waiting.redemption.statement.device == device)
-        .filter(|waiting| waiting.decision == Some(Decision::Admit))
+        .find(|waiting| {
+            // An earlier redemption of the device is there until its exchange is over.
+            waiting.redemption.statement.device == device
+                && waiting.decision == Some(Decision::Admit)
+        })
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     if crate::links::has_ended(ctx, link)? {
         return Err(Outcome::NotAdmitted.into());
@@ -492,42 +495,30 @@ impl Endpoint {
 
     /// Decide on the device that redeemed the link of exchange `request`, without a ceremony:
     /// refuse it, or admit it where none is asked for. A yes can be taken back until the Add is
-    /// made. `false` when `request` is no redemption.
+    /// made. A no is about the device, so it ends what else that redeemed the link for. `false` when
+    /// `request` is no redemption.
     pub async fn decide_redemption(&self, request: RequestId, approve: bool) -> Result<bool> {
         self.run_changed(move |ctx| {
-            for (key, mut waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+            for (_, waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
                 if waiting.redemption.statement.exchange().map_err(mapped)? != request {
                     continue;
                 }
                 match (waiting.decision, waiting.proposal) {
-                    (Some(Decision::Admit), _) if approve => {}
-                    (Some(Decision::Admit), _) => {
+                    _ if !approve => {
                         let link = waiting.declaration.link;
-                        let target = rtk_links::ticket::target_space(&waiting.declaration);
-                        let guest = waiting.redemption.statement.principal;
-                        if space::find(ctx.tx, target)?.is_some_and(|record| {
-                            let came = record.policy.guest(guest);
-                            came.is_some_and(|came| came.link == link)
-                        }) {
-                            // Its exchange can be over before it took its Welcome.
-                            return Err(Outcome::CasConflict.into());
+                        let device = waiting.redemption.statement.device;
+                        for (_, held) in ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())? {
+                            if held.redemption.statement.device == device {
+                                refuse(ctx, held)?;
+                            }
                         }
-                        waiting.decision = Some(Decision::Refuse);
-                        ctx.tx.put(WAITING, &key, &waiting)?;
-                        join_flow::withdraw(ctx, link, request)?;
                     }
-                    (Some(_), _) if approve => return Err(Outcome::CasConflict.into()),
-                    // Nobody had decided, and the broker may not have let the device go yet.
-                    (Some(Decision::Lapsed), _) => {
-                        waiting.decision = Some(Decision::Refuse);
-                        ctx.tx.put(WAITING, &key, &waiting)?;
-                    }
-                    (Some(Decision::Refuse), _) => {}
-                    (None, Some(proposal)) if approve => {
+                    (Some(Decision::Admit), _) => {}
+                    (Some(_), _) => return Err(Outcome::CasConflict.into()),
+                    (None, Some(proposal)) => {
                         return Err(SdkError::CeremonyRequired(proposal));
                     }
-                    (None, _) if approve => drop(decide(ctx, waiting, Decision::Admit)?),
-                    (None, _) => drop(decide(ctx, waiting, Decision::Refuse)?),
+                    (None, None) => drop(decide(ctx, waiting, Decision::Admit)?),
                 }
                 return Ok(true);
             }
@@ -535,6 +526,33 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// The creator's person says no to `waiting`, whatever was decided about it before. `cas-conflict`
+/// once this device made its Add.
+fn refuse(ctx: &mut Ctx<'_>, mut waiting: Waiting) -> Result<()> {
+    let link = waiting.declaration.link;
+    let request = waiting.redemption.statement.exchange().map_err(mapped)?;
+    match waiting.decision {
+        None => return decide(ctx, waiting, Decision::Refuse).map(drop),
+        Some(Decision::Refuse) => return Ok(()),
+        Some(Decision::Admit) => {
+            let target = rtk_links::ticket::target_space(&waiting.declaration);
+            let guest = waiting.redemption.statement.principal;
+            if space::find(ctx.tx, target)?.is_some_and(|record| {
+                let came = record.policy.guest(guest);
+                came.is_some_and(|came| came.link == link)
+            }) {
+                // Its exchange can be over before it took its Welcome.
+                return Err(Outcome::CasConflict.into());
+            }
+        }
+        // Nobody had decided. Also a device that the broker let go already is barred now.
+        Some(Decision::Lapsed) => {}
+    }
+    waiting.decision = Some(Decision::Refuse);
+    ctx.tx.put(WAITING, &waiting_key(link, request), &waiting)?;
+    join_flow::withdraw(ctx, link, request)
 }
 
 /// Whether this device's human said on a separated channel that the codes `pending` shows are the
@@ -657,6 +675,8 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     // A link admits a principal once: whoever was removed does not come back by itself through one
     // that admits several, from this device or another of theirs (§13.8).
     let mut admitted = false;
+    // Nor does a device the creator said no to, which the broker may not have heard yet.
+    let mut barred = false;
     for (_, earlier) in ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())? {
         let redeemed = &earlier.redemption.statement;
         if redeemed.principal != redemption.principal {
@@ -667,6 +687,7 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         let anew = redeemed.device == redemption.device;
         match earlier.decision {
             None if anew => drop(decide(ctx, earlier, Decision::Lapsed)?),
+            Some(Decision::Refuse) if anew => barred = true,
             Some(Decision::Admit) if anew && join_flow::let_go(ctx, exchange)? => {}
             Some(Decision::Admit) => {
                 admitted |= join_flow::progress(ctx, exchange)?.is_some_and(|progress| {
@@ -688,6 +709,7 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         decision: None,
     };
     if admitted
+        || barred
         || record.policy.rights.contains_key(&redemption.principal)
         || record.policy.join_links.is_closed(link)
         || !record.policy.stands(&declaration, ctx.now)
@@ -819,6 +841,8 @@ impl BrokerClient {
         Ok(())
     }
 
+    /// Let the redeemer go, and with `bar` keep its device out from now on. A link that turned too
+    /// many away for that has leaked, so it ends, which keeps out everybody.
     pub(crate) async fn refuse_ticket(
         &self,
         space: SpaceId,
@@ -827,17 +851,20 @@ impl BrokerClient {
         turn: u64,
         bar: bool,
     ) -> Result<()> {
-        self.domain_request(
-            crate::links::capability(level)?,
-            tickets::REFUSE.into(),
-            TicketRefuse {
-                space,
-                redemption,
-                turn,
-                bar,
-            },
-        )
-        .await?;
+        let link = redemption.link;
+        let refuse = TicketRefuse {
+            space,
+            redemption,
+            turn,
+            bar,
+        };
+        let capability = crate::links::capability(level)?;
+        let answer = self
+            .domain_request(capability, tickets::REFUSE.into(), refuse)
+            .await?;
+        if !rtk_codec::from_slice::<bool>(&answer.body)? {
+            self.end_leaked(space, link).await?;
+        }
         rtk_env::failpoint!("link.after_refusal")?;
         Ok(())
     }
@@ -965,6 +992,35 @@ impl Endpoint {
             let rights = space::expected_rights(&record.policy, me);
             record.policy.rights.insert(me, rights);
             space::store(ctx.tx, &record)
+        })
+        .await
+    }
+
+    /// Test support: be in the middle of exactly `count` admissions to `space` for the next hour, as
+    /// far as the permissions on record go.
+    pub async fn hold_admissions(&self, space: SpaceId, count: u64) -> Result<()> {
+        const HELD: &str = "identity-join-permission";
+        self.run_changed(move |ctx| {
+            let identity = ctx.identity()?;
+            let sequencer = crate::sequencer::id(ctx, space)?;
+            type Held = Signed<rtk_broker::identity_admission::JournalPermission>;
+            for (key, _) in ctx.tx.scan::<Held>(HELD, &[])? {
+                ctx.tx.delete(HELD, &key)?;
+            }
+            for n in 0..count {
+                let permission = rtk_broker::identity_admission::JournalPermission {
+                    principal: identity.certificate.statement.principal,
+                    org: identity.credential.statement.org,
+                    device: ctx.inner.device,
+                    space,
+                    sequencer,
+                    expires: ctx.now.saturating_add(DurationMs::from_hours(1)),
+                    consent: None,
+                };
+                let permission = Signed::sign(permission, ctx.inner.keys().signing())?;
+                ctx.tx.put(HELD, &n.to_be_bytes(), &permission)?;
+            }
+            Ok(())
         })
         .await
     }

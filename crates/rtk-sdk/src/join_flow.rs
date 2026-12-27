@@ -167,12 +167,6 @@ fn accepted(
     let mut held = held.into_iter().map(|(_, pending)| pending);
     Ok(held.find(|pending| pending.invitation.as_ref() == Some(invitation)))
 }
-/// Whether the guest's consent in `offer`, or this side's yes to it, ran out.
-fn answer_lapsed(ctx: &Ctx<'_>, flow: &Flow, offer: &crate::JoinOffer) -> Result<bool> {
-    let progress = &flow.progress;
-    Ok(offer.consent.statement.expiry <= ctx.now
-        || permission::exchange_lapsed(ctx, progress.space, progress.request)?)
-}
 /// Whether the creator of the link in `flow` may let anybody in at the moment. What stands against
 /// that is no word about the guest, so both sides wait for it until the reservation is over.
 fn may_admit(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
@@ -190,7 +184,7 @@ fn may_admit(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
 /// Whether this side's yes in `flow` ended before anybody came in by it.
 fn yes_ended(ctx: &Ctx<'_>, flow: &Flow) -> Result<bool> {
     let progress = &flow.progress;
-    Ok(flow.invites() && !permission::exchange_open(ctx, progress.space, progress.request)?)
+    Ok(flow.awaits_guest() && !permission::exchange_open(ctx, progress.space, progress.request)?)
 }
 /// What this endpoint decided about a request that others wait for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,6 +392,9 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     if let Some(link) = flow.link {
         crate::link_join::forget_credential(ctx, link)?;
         crate::link_refusal::forget(ctx, request)?;
+        if flow.progress.status != JoinStatus::Admitted {
+            crate::link_join::forget_redeemer(ctx, link, request)?;
+        }
     }
     crate::join::forget_own(ctx, flow.progress.request)?;
     ctx.tx.delete(
@@ -1017,6 +1014,11 @@ impl Endpoint {
                     let ended = self.run_changed(move |ctx| {
                         if untouched(ctx, &began)? {
                             let mut flow = began;
+                            // The yes ended while the step was under way, and whatever ended it says
+                            // whether that bars.
+                            if flow.link.is_some() && yes_ended(ctx, &flow)? {
+                                return follow_ending(ctx, request);
+                            }
                             if outcome == Outcome::NotFound
                                 && flow.link.is_some()
                                 && flow.awaits_guest()
@@ -1102,7 +1104,7 @@ impl Endpoint {
                 if !untouched(ctx, &flow)? {
                     return Ok((None, true));
                 }
-                if !flow.invites() || flow.until() <= ctx.now {
+                if !flow.awaits_guest() || flow.until() <= ctx.now {
                     return Ok((Some(flow), true));
                 }
                 if yes_ended(ctx, &flow)? {
@@ -1257,7 +1259,6 @@ impl Endpoint {
                         if crate::link_join::waiting(ctx, link, request)?.3 != lapsed {
                             return Ok(());
                         }
-                        crate::link_join::forget_redeemer(ctx, link, request)?;
                         flow.phase = phase;
                         store(ctx, &flow)
                     })
@@ -1269,20 +1270,35 @@ impl Endpoint {
                 consume,
             } => {
                 // An Add would be refused by now, so the ticket is not used up for it.
-                let (going, answer) = (flow.clone(), offer.clone());
-                if self
-                    .run(move |ctx| {
-                        let lapsed = answer_lapsed(ctx, &going, &answer)?;
-                        if !lapsed {
-                            may_admit(ctx, &going)?;
-                        }
-                        Ok(lapsed)
-                    })
-                    .await?
-                {
+                if offer.consent.statement.expiry <= self.now() {
                     return self
                         .end_step(began, move |ctx| give_up(ctx, &mut flow))
                         .await;
+                }
+                let (requester, offer) = (*requester, (**offer).clone());
+                // A saved offer may be resumed after the roster or mandatory
+                // documents changed. Recheck before spending the reservation. What no
+                // longer passes is refused where every answer is judged.
+                let (going, check) = (flow.clone(), offer.clone());
+                let judged = async {
+                    self.prepare_introductions(client, kt, space, requester)
+                        .await?;
+                    self.run(move |ctx| {
+                        may_admit(ctx, &going)?;
+                        space::link_grant(ctx, &check).map(drop)
+                    })
+                    .await
+                };
+                match judged.await {
+                    Err(error) if !waits_for_retry(&error) => {
+                        return self
+                            .end_step(began, move |ctx| {
+                                flow.phase = Phase::Offer { requester };
+                                store(ctx, &flow)
+                            })
+                            .await;
+                    }
+                    judged => judged?,
                 }
                 let ask = async {
                     let answer = client.consume_ticket((**consume).clone(), None).await;
@@ -1301,10 +1317,6 @@ impl Endpoint {
                         .await;
                 }
                 used?;
-                let (requester, offer) = (*requester, (**offer).clone());
-                // Somebody may have joined since the offer was checked.
-                self.prepare_introductions(client, kt, space, requester)
-                    .await?;
                 return self
                     .end_step(began, move |ctx| {
                         may_admit(ctx, &flow)?;
@@ -1427,9 +1439,9 @@ impl Endpoint {
                             {
                                 let requester = *requester;
                                 crate::link_join::expects(&offer.invitation.statement, flow.link)?;
-                                // This device was away until the guest's consent, or its own yes,
-                                // ran out.
-                                if flow.link.is_some() && answer_lapsed(ctx, &flow, &offer)? {
+                                // This device was away until the guest's consent ran out.
+                                if flow.link.is_some() && offer.consent.statement.expiry <= ctx.now
+                                {
                                     return give_up(ctx, &mut flow);
                                 }
                                 may_admit(ctx, &flow)?;

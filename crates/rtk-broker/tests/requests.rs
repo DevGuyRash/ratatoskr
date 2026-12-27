@@ -1661,6 +1661,16 @@ async fn quorums(env: Env) {
     // Registering another watch reclaimed the old slots while the watcher was away.
     assert_eq!(state(&mut second, &claimed).await.unwrap(), met);
     assert_eq!(state(&mut second, &unclaimed).await.unwrap(), unmet);
+    // An independent member has no access to the first member's local watch IDs.
+    let reused = QuorumWatch {
+        deadline: after.deadline,
+        ..more(3)
+    };
+    assert_eq!(
+        state(&mut owner, &reused).await.unwrap().decision,
+        QuorumDecision::Pending
+    );
+    assert_eq!(state(&mut second, &claimed).await.unwrap(), met);
     let another = QuorumWatch {
         deadline: after.deadline,
         ..watch(19, QuorumTarget::Message(message), 1)
@@ -2097,7 +2107,7 @@ async fn leaving(env: Env) {
     // She comes back, and what she asked in her last stay is over.
     let mut owner = Client::connect(broker.addr, &env.ca, owner_id).await;
     let back = commit(owner_id, space, 2, Generation(1), &[carol_id], &[]);
-    open_or_refusal::<SendAccepted>(&owner.call(&back).await).unwrap();
+    let first = open_or_refusal::<SendAccepted>(&owner.call(&back).await).unwrap();
     let again = bob.call(&takes_out(bob_id, 3, &[carol_id.device])).await;
     assert_eq!(refused(&again), Outcome::PolicyDenied);
     // Nor does it count when it arrives only now.
@@ -2111,6 +2121,18 @@ async fn leaving(env: Env) {
     let out = bob.call(&takes_out(bob_id, 3, &[owner_id.device])).await;
     open_or_refusal::<SendAccepted>(&out).unwrap();
     assert_eq!(refused(&owner.call(&leave).await), Outcome::NotFound);
+    // The owner lost its answer to the Add and is itself out now. Only the exact
+    // old request has an answer. It cannot change the space again.
+    let again = open_or_refusal::<SendAccepted>(&owner.call(&back).await).unwrap();
+    assert!(again.deduplicated);
+    assert_eq!(
+        again.annotation.statement.seq,
+        first.annotation.statement.seq
+    );
+    assert_eq!(
+        refused(&owner.call(&takes_out(owner_id, 4, &[bob_id.device])).await),
+        Outcome::NotFound
+    );
     for client in [owner, bob, carol] {
         client.close().await;
     }
@@ -3137,6 +3159,8 @@ async fn reconcile_evidence(env: Env) {
         ReconciliationRecord {
             resolution: Resolution::ConfirmedDone,
             ceremony: Some(Box::new(ReconciliationCeremony {
+                // The declaration is opaque at this tier. SDK tests verify its signer.
+                posture: Some(vec![1].into()),
                 created_at: time,
                 expiry: proposal.expiry,
                 confirmation,
@@ -3179,6 +3203,12 @@ async fn reconcile_evidence(env: Env) {
     });
     let publish = rtk_broker::wire::KtPublish { publication };
     open_or_refusal::<rtk_broker::wire::KtPublished>(&owner.call(&publish).await).unwrap();
+    let mut missing = confirmed.clone();
+    missing.ceremony.as_mut().unwrap().posture = None;
+    assert_eq!(
+        submit(&mut owner, missing).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
     let foreign = confirm(Some(Resolution::Abandoned), &member.id);
     assert_eq!(
         submit(&mut owner, foreign).await.unwrap_err(),
