@@ -5464,6 +5464,9 @@ pub(crate) fn commit_accepted(
                     crate::let_in::Binding::new(id),
                 )?;
             }
+            if let Some(redemption) = &data.redemption {
+                crate::link_join::admitted(ctx, &redemption.statement)?;
+            }
             crate::governance::arrived(&mut record.policy, *candidate, data.redemption.as_ref());
             for certificate in &snapshot.members {
                 if certificate.device == data.certificate.statement.device {

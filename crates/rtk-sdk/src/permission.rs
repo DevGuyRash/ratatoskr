@@ -361,7 +361,7 @@ fn withdraw(ctx: &Ctx<'_>, key: &[u8], held: Permission) -> Result<()> {
             ..
         }) = held.exchange
     {
-        crate::join_flow::invitation_withdrawn(ctx, link, request)?;
+        crate::link_join::end_yes(ctx, link, request, true)?;
     }
     ctx.tx.delete(PERMISSION, key)
 }
@@ -409,6 +409,9 @@ struct AdmissionsEnded {
 /// `not-found` where no other device would heed it.
 pub(crate) fn end_elsewhere(ctx: &mut Ctx<'_>, space: SpaceId, person: PrincipalId) -> Result<()> {
     let (me, record) = (ctx.principal()?, space::load(ctx.tx, space)?);
+    if record.policy.is_guest(person) {
+        return Err(Outcome::CasConflict.into());
+    }
     let everybodys = record.policy.holds_at(me, "space:admin", ctx.now);
     let heeded = space::roster(ctx, space)?
         .iter()
@@ -532,14 +535,32 @@ impl crate::Endpoint {
     pub async fn end_invitation(&self, invitation: &Signed<Invitation>) -> Result<()> {
         let digest = space::invitation_digest(invitation)?;
         let (space, invitee) = (invitation.statement.space, invitation.statement.invitee);
-        self.run_changed(move |ctx| end(ctx, space, Which::Invitation(invitee, &digest)))
-            .await
+        let link = invitation.statement.link;
+        self.run_changed(move |ctx| {
+            if let Some(link) = link
+                && space::find(ctx.tx, space)?.is_some_and(|record| {
+                    record
+                        .policy
+                        .guest(invitee)
+                        .is_some_and(|guest| guest.link == link)
+                })
+            {
+                return Err(Outcome::CasConflict.into());
+            }
+            end(ctx, space, Which::Invitation(invitee, &digest))
+        })
+        .await
     }
     /// End every invitation of this device that lets `person` into `space`, and every approval of
     /// what they asked. `cas-conflict` while one of them is being admitted by it.
     pub async fn end_invitations(&self, space: SpaceId, person: PrincipalId) -> Result<()> {
-        self.run_changed(move |ctx| end(ctx, space, Which::Person(person)))
-            .await
+        self.run_changed(move |ctx| {
+            if space::find(ctx.tx, space)?.is_some_and(|record| record.policy.is_guest(person)) {
+                return Err(Outcome::CasConflict.into());
+            }
+            end(ctx, space, Which::Person(person))
+        })
+        .await
     }
 }
 

@@ -2259,10 +2259,7 @@ impl Joining<'_> {
             Event::InvitationsEnd => {
                 let ended = alice.end_invitations(space, self.carol.principal).await;
                 if add_started {
-                    if let Err(error) = ended {
-                        return late(error);
-                    }
-                    return Meaning::None;
+                    return late(ended.unwrap_err());
                 }
                 ended.unwrap();
                 if self.approved {
