@@ -1695,20 +1695,36 @@ async fn scenario(mut env: Env) {
     let classification: serde_json::Value = serde_json::from_slice(&classification.body).unwrap();
     assert_eq!(classification["display"]["reach"], "not yet examined");
     assert_eq!(classification["construction_floor"]["reach"], "R0");
-    let mcp_read = http(
-        &network,
-        format!("{origin}/mcp"),
-        Some(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"message_read","arguments":read_args}})),
-        Some(&bearer_header),
-        None,
-    ).await;
-    let mcp: serde_json::Value = serde_json::from_slice(&mcp_read.body).unwrap();
+    // The preceding sends can leave a read waiting for current authority.
+    // Retry only the explicit refusal, never an ambiguous transport error.
+    let read_tool = serde_json::json!({
+        "jsonrpc":"2.0", "id":3, "method":"tools/call",
+        "params":{"name":"message_read","arguments":read_args}
+    });
+    let until = tokio::time::Instant::now() + sdk::WAIT;
+    let (status, mcp) = loop {
+        let response = http(
+            &network,
+            format!("{origin}/mcp"),
+            Some(read_tool.clone()),
+            Some(&bearer_header),
+            None,
+        )
+        .await;
+        let mcp: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        let reply = &mcp["result"]["structuredContent"]["reply"];
+        if reply["outcome"] != "policy-input-stale" || tokio::time::Instant::now() >= until {
+            break (response.status, mcp);
+        }
+        assert!(reply["result"].is_null());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     let structured = &mcp["result"]["structuredContent"]["reply"];
     assert_eq!(
         structured["result"]["text"],
         "R1 source content",
         "MCP read HTTP {}, outcome {}, RPC error {}, log warnings {:?}",
-        mcp_read.status,
+        status,
         structured["outcome"],
         mcp["error"]["code"],
         transparency_warnings(&path("config.stderr"))
