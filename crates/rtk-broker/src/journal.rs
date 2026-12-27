@@ -271,9 +271,17 @@ impl WitnessedHeads {
         self.check_positions(Some(old), now)
     }
     fn check_positions(&self, old: Option<&Self>, now: Timestamp) -> BrokerResult<()> {
-        for (current, previous) in [
-            (&self.authority, old.map(|old| &old.authority)),
-            (&self.evidence, old.map(|old| &old.evidence)),
+        for (kind, current, previous) in [
+            (
+                rtk_kt::JournalKind::Authority,
+                &self.authority,
+                old.map(|old| &old.authority),
+            ),
+            (
+                rtk_kt::JournalKind::Evidence,
+                &self.evidence,
+                old.map(|old| &old.evidence),
+            ),
         ] {
             let mut by_scope = std::collections::BTreeMap::new();
             for head in current {
@@ -281,6 +289,7 @@ impl WitnessedHeads {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
                 rtk_kt::check_journal_mirror(
+                    kind,
                     head,
                     &head.journal_head,
                     &self.policy,
@@ -294,6 +303,7 @@ impl WitnessedHeads {
                     .get(&prior.journal_head.scope)
                     .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
                 rtk_kt::check_journal_mirror(
+                    kind,
                     prior,
                     &next.journal_head,
                     &self.policy,
@@ -313,15 +323,16 @@ impl WitnessedHeads {
         kind: JournalKind,
         now: Timestamp,
     ) -> std::collections::BTreeMap<Scope, Option<rtk_proto::JournalHead>> {
-        let heads = match kind {
-            JournalKind::Authority => &self.authority,
-            JournalKind::Evidence => &self.evidence,
+        let (kind, heads) = match kind {
+            JournalKind::Authority => (rtk_kt::JournalKind::Authority, &self.authority),
+            JournalKind::Evidence => (rtk_kt::JournalKind::Evidence, &self.evidence),
         };
         let mut verified_heads =
             std::collections::BTreeMap::<Scope, Option<rtk_proto::JournalHead>>::new();
         for witnessed in heads {
             let head = witnessed.journal_head;
             let verified = rtk_kt::check_journal_mirror(
+                kind,
                 witnessed,
                 &head,
                 &self.policy,

@@ -826,9 +826,13 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             let (other, partial) = tokio::task::spawn_blocking(move || {
                 let now = SystemClock.now();
                 let mut partial = false;
-                for list in [&mut other.authority, &mut other.evidence] {
+                for (kind, list) in [
+                    (rtk_kt::JournalKind::Authority, &mut other.authority),
+                    (rtk_kt::JournalKind::Evidence, &mut other.evidence),
+                ] {
                     list.retain(|head| {
                         let valid = rtk_kt::check_journal_mirror(
+                            kind,
                             head,
                             &head.journal_head,
                             &selected.policy,

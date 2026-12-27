@@ -501,8 +501,7 @@ async fn evidence_gap(env: Env) {
     )
     .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let mut anchors = witnessed(&[head], &log_key(7));
-    anchors.evidence = std::mem::take(&mut anchors.authority);
+    let anchors = witnessed_pair(&[], &[head], &log_key(7));
     let claimed = request_and_claim(&mut bob, space, EffectClass::E2).await;
     let e1 = request_and_claim(&mut bob, space, EffectClass::E1).await;
     alice.close().await;

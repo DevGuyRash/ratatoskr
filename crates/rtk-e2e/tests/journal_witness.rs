@@ -186,6 +186,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         .unwrap();
     assert_eq!(head.journal_head.position, 1);
     rtk_kt::check_journal_mirror(
+        rtk_kt::JournalKind::Authority,
         head,
         &head.journal_head,
         &heads.policy,
@@ -927,8 +928,8 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     let alternate = cosigned_log(
         &switched.origin,
         &[
-            rtk_kt::encode_journal_head(&entry.head()).unwrap(),
-            rtk_kt::encode_journal_head(&second.head()).unwrap(),
+            rtk_kt::encode_journal_head(rtk_kt::JournalKind::Authority, &entry.head()).unwrap(),
+            rtk_kt::encode_journal_head(rtk_kt::JournalKind::Authority, &second.head()).unwrap(),
         ],
         &log_key(7),
     );
@@ -1859,7 +1860,7 @@ async fn journal_return(env: Env, large: bool) {
     changed.origin = "successor.example/journals".into();
     let leaves: Vec<_> = heads
         .iter()
-        .map(|h| rtk_kt::encode_journal_head(h).unwrap())
+        .map(|h| rtk_kt::encode_journal_head(rtk_kt::JournalKind::Authority, h).unwrap())
         .collect();
     let successor = cosigned_log(&changed.origin, &leaves, &log_key(7));
     for (h, proof) in changed.authority.iter_mut().zip(successor.proofs) {

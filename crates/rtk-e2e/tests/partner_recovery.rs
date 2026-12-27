@@ -519,10 +519,11 @@ async fn later_heads_under_a_newer_log_name() {
     offered.origin = "owner.example/journals/2".into();
     let log = cosigned_log(
         &offered.origin,
-        &[rtk_kt::encode_journal_head(&later).unwrap()],
+        &[rtk_kt::encode_journal_head(rtk_kt::JournalKind::Authority, &later).unwrap()],
         &key,
     );
     offered.authority[0] = rtk_kt::WitnessedJournalHead {
+        kind: rtk_kt::JournalKind::Authority,
         journal_head: later,
         checkpoint: log.note,
         kt_index: 0,
