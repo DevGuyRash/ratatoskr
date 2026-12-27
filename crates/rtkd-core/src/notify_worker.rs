@@ -809,7 +809,7 @@ impl<G: Gate> SecretUse<G> {
             .await?;
         match preflight(answer).map_err(crate::ops::domain)? {
             Preflight::Admitted => return Ok(None),
-            Preflight::Settled(answer) => return Ok(Some(answer)),
+            Preflight::Settled(answer) => return Ok(Some(*answer)),
             Preflight::Reserve => {}
         }
         let runtime = self.context.endpoint()?;

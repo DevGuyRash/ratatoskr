@@ -1177,10 +1177,31 @@ pub async fn fixture_feed(
         protocol::{GateAnswer, GateCall},
         serve::answer_gate,
     };
-    use rtk_proto::{EntryHash, FeedHead, Scope, Signed, endpoint_feeds::*};
+
     let GateAnswer::Feed(q) = answer_gate(c, GateCall::Feed { handle }).await else {
         panic!("expected feed challenge")
     };
+    let snapshot = fixture_snapshot(q, broker, now);
+    assert_eq!(
+        answer_gate(
+            c,
+            GateCall::ApplyFeed {
+                handle,
+                snapshot,
+                admission: None
+            }
+        )
+        .await,
+        GateAnswer::Done
+    );
+}
+
+pub fn fixture_snapshot(
+    q: rtk_proto::endpoint_feeds::FeedQuery,
+    broker: &SigningKey,
+    now: Timestamp,
+) -> Vec<u8> {
+    use rtk_proto::{EntryHash, FeedHead, Scope, Signed, endpoint_feeds::*};
     let head = FeedHead {
         position: 1,
         hash: [4; 32],
@@ -1214,9 +1235,5 @@ pub async fn fixture_feed(
         burns: vec![],
         logs: vec![(space, rtk_types::Seq(5))],
     };
-    let snapshot = rtk_codec::to_vec(&Signed::sign(snapshot, broker).unwrap()).unwrap();
-    assert_eq!(
-        answer_gate(c, GateCall::ApplyFeed { handle, snapshot }).await,
-        GateAnswer::Done
-    );
+    rtk_codec::to_vec(&Signed::sign(snapshot, broker).unwrap()).unwrap()
 }

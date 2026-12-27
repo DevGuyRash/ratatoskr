@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 
 #[path = "../../../rtk-sdk/tests/common/gifts.rs"]
 mod gifts;
-use sdk::{Member, WAIT};
+use sdk::{Member, WAIT, eventually};
 
 struct Local;
 impl rtk_net::Dns for Local {

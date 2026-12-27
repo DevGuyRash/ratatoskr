@@ -96,6 +96,16 @@ impl Custodian {
             self.releases_to_named_keys()?;
             return Err(Error::failed("a named key without pins"));
         };
+        self.checked_device(principal, evidence, &pins, None).await
+    }
+
+    async fn checked_device(
+        &self,
+        principal: PrincipalId,
+        evidence: &KeyEvidence,
+        pins: &KeyPins,
+        partner: Option<rtk_types::OrgId>,
+    ) -> Result<NamedDevice> {
         let now = self.now();
         let named = NamedDevice::verify(&evidence.named, &evidence.authority, &pins.root, now)
             .map_err(|error| {
@@ -147,13 +157,22 @@ impl Custodian {
         if !named.controllers.iter().all(in_force) {
             return unlisted("the named device holds controllers that are not in force");
         }
-        self.accept_head(evidence.checkpoint.head()).await?;
+        self.accept_head(evidence.checkpoint.head(), partner)
+            .await?;
         Ok(named.clone())
     }
 
     /// Keep `head` as the newest one accepted, or refuse it as older than that one or another of
     /// its size.
-    async fn accept_head(&self, head: &rtk_kt::LogHead) -> Result<()> {
+    async fn accept_head(
+        &self,
+        head: &rtk_kt::LogHead,
+        partner: Option<rtk_types::OrgId>,
+    ) -> Result<()> {
+        let current = |meta: &crate::state::Meta| match partner {
+            Some(org) => meta.partner_heads.get(&org).copied(),
+            None => meta.log_head,
+        };
         let accepted = (head.size, head.root);
         let behind = |held: &Option<(u64, [u8; 32])>| {
             held.is_some_and(|held| head.size < held.0 || head.size == held.0 && accepted != held)
@@ -164,7 +183,7 @@ impl Custodian {
                 "an older or another log head than the newest one accepted",
             )
         };
-        let held = self.read(|state, _| Ok(state.meta.log_head)).await?;
+        let held = self.read(|state, _| Ok(current(&state.meta))).await?;
         if behind(&held) {
             return Err(refused());
         }
@@ -173,10 +192,14 @@ impl Custodian {
         }
         self.transact(|txn, _| {
             let meta = txn.meta_mut();
-            if behind(&meta.log_head) {
+            if behind(&current(meta)) {
                 return Err(refused());
             }
-            meta.log_head = Some(accepted);
+            if let Some(org) = partner {
+                meta.partner_heads.insert(org, accepted);
+            } else {
+                meta.log_head = Some(accepted);
+            }
             Ok(())
         })
         .await
@@ -261,7 +284,24 @@ impl Custodian {
                     "no evidence for a recipient custodian's key",
                 )
             })?;
-        let named = self.named_device(recipient.principal, evidence).await?;
+        // Only another recipient can be vouched for by a partner. The
+        // certifier, confirming devices and own copies always use home pins.
+        let org = evidence.authority.org;
+        let named = if recipient.principal != sender
+            && recipient.principal != policy.creator
+            && let Some(partners) = self.inner.partners.get()
+            && org != partners.home
+        {
+            let (_, pins) = partners
+                .listed
+                .iter()
+                .find(|(_, pins)| pins.root.org() == org)
+                .ok_or(Outcome::NotAdmitted)?;
+            self.checked_device(recipient.principal, evidence, pins, Some(org))
+                .await?
+        } else {
+            self.named_device(recipient.principal, evidence).await?
+        };
         let current = named
             .custodian
             .as_ref()

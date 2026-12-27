@@ -613,6 +613,15 @@ impl Custodian {
                             old.version = version;
                             old.lineage = lineage;
                             old.leak_slice = slice;
+                            if old
+                                .sequencer
+                                .zip(facts.sequencer)
+                                .is_some_and(|(a, b)| a != b)
+                            {
+                                return Err(Error::policy(
+                                    "a rotation changed the space sequencer",
+                                ));
+                            }
                             old.sequencer = facts.sequencer.or(old.sequencer);
                             old.recipient_root = facts.recipient_root;
                             old.relay_signers = facts.relay_signers.clone();

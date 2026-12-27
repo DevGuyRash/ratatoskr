@@ -19,6 +19,8 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+type PartnerHeads = BTreeMap<rtk_types::OrgId, (u64, [u8; 32])>;
+
 /// The custodian's own facts.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Meta {
@@ -39,6 +41,8 @@ pub(crate) struct Meta {
     /// Omitted until there is one, which keeps the encoding stores had before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_head: Option<(u64, [u8; 32])>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub partner_heads: PartnerHeads,
 }
 impl<'de> Deserialize<'de> for Meta {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -54,6 +58,8 @@ impl<'de> Deserialize<'de> for Meta {
             count_epoch: u64,
             ledger_seq: u64,
             #[serde(default)]
+            partner_heads: compat::Newer<PartnerHeads>,
+            #[serde(default)]
             log_head: compat::Newer<Option<(u64, [u8; 32])>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
@@ -64,6 +70,7 @@ impl<'de> Deserialize<'de> for Meta {
             count_epoch: fields.count_epoch,
             ledger_seq: fields.ledger_seq,
             log_head: fields.log_head.0,
+            partner_heads: fields.partner_heads.0,
         })
     }
 }
@@ -536,6 +543,7 @@ impl State {
                 count_epoch: 0,
                 ledger_seq: 0,
                 log_head: None,
+                partner_heads: Default::default(),
                 certifier: None,
             },
             registry: LineageRegistry::default(),

@@ -805,6 +805,10 @@ impl CustodianPeer {
                     "the clocks of this machine and of the custodian's are more than a minute apart; set both right",
                 )
             }
+            (_, Outcome::PolicyInputStale) => Error::refused(
+                Outcome::PolicyInputStale,
+                "the custodian needs current evidence before use. Check the revocation feed from the space server, the partner connection and both clocks",
+            ),
             (_, Outcome::CeremonyRequired) => no_grant(),
             (_, outcome) => Error::refused(outcome, "custodian refused the secret use"),
         }
@@ -2279,11 +2283,17 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     if context.bridge {
         custodian.serve_bridge();
     }
-    let broker = match crate::endpoint::load_remote_provision(&state)? {
-        Some(provision) => provision.broker,
-        None => rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?,
-    };
-    custodian.pin_feed(broker).map_err(domain)?;
+    match crate::endpoint::load_remote_provision(&state)? {
+        Some(provision) => {
+            custodian.pin_feed(provision.broker).map_err(domain)?;
+            if let Some(list) = crate::partners::installed(&state) {
+                crate::partners::pin_custodian(&custodian, &provision, list)?;
+            }
+        }
+        None => custodian
+            .pin_feed(rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?)
+            .map_err(domain)?,
+    }
     let (failed, mut failures) = mpsc::unbounded_channel();
     let calls = Calls {
         custodian: custodian.clone(),

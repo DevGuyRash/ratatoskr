@@ -239,9 +239,20 @@ pub(crate) fn monitor_channel(state: &Path) -> Result<Option<rtk_kt::channel::Mo
 
 /// The service administrator's broker pin is independent of the user daemon and KT material.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) fn feed_key(service: Service) -> Result<Option<rtk_crypto::VerifyingKey>> {
+pub(crate) fn feed_broker(
+    service: Service,
+) -> Result<Option<crate::endpoint::RemoteBrokerProvision>> {
     configuration(service, "broker")?
-        .map(|bytes| crate::endpoint::decode_remote_provision(&bytes).map(|p| p.broker))
+        .map(|bytes| crate::endpoint::decode_remote_provision(&bytes))
+        .transpose()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn partner_list(
+    service: Service,
+) -> Result<Option<rtk_proto::Signed<rtk_sdk::PartnerList>>> {
+    configuration(service, "partner-orgs")?
+        .map(|bytes| crate::partners::decode(&bytes))
         .transpose()
 }
 

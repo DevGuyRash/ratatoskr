@@ -280,8 +280,12 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             }
         }
         GateCall::Feed { handle } => custodian.feed_query(handle).await.unwrap_or_else(refused),
-        GateCall::ApplyFeed { handle, snapshot } => custodian
-            .apply_feed(handle, snapshot)
+        GateCall::ApplyFeed {
+            handle,
+            snapshot,
+            admission,
+        } => custodian
+            .apply_feed(handle, snapshot, admission)
             .await
             .unwrap_or_else(refused),
         GateCall::PreflightReserve(call) => custodian
@@ -365,7 +369,7 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                 .await
                 .map_or_else(refused, |(child, transferred, ledger)| {
                     GateAnswer::Relayed {
-                        child,
+                        child: Box::new(child),
                         transferred,
                         ledger,
                     }

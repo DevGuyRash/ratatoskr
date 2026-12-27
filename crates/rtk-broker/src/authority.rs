@@ -548,15 +548,8 @@ where
     let AuthorityEvent::Revocation { target, .. } = &event else {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     };
-    // A secret's revocation is for the members of its space, who read it from the broker that
-    // sequences that space. This one cannot place it, which is no fault of the link's.
-    if matches!(
-        target,
-        RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. }
-    ) {
-        tracing::debug!("a peer's revocation of a secret is not kept here");
-        return Ok(());
-    }
+    // An unscoped peer broadcast cannot speak for a space sequencer.
+    // Secret ends travel as signed deliveries to that space's members.
     let principal = match target {
         RevocationTarget::Device { principal, .. }
         | RevocationTarget::ExternalBinding { principal, .. }
@@ -596,10 +589,35 @@ where
     Ok(())
 }
 
+/// Project the same journal fact into a feed page and a member notice.
+/// Only the issuer authenticated at commit can be named by either.
+pub(crate) fn secret_end(
+    scope: Scope,
+    target: RevocationTarget,
+    data: &crate::journal::AuthorityData,
+) -> Option<crate::endpoint_feeds::RevokedSecret> {
+    let (space, handle, through) = match target {
+        RevocationTarget::Secret { space, handle } => (space, handle, None),
+        RevocationTarget::SecretThrough {
+            space,
+            handle,
+            through,
+        } => (space, handle, Some(through)),
+        _ => return None,
+    };
+    let issuer = data.credential.as_ref()?.statement.principal_id;
+    (scope == Scope::Space(space)).then_some(crate::endpoint_feeds::RevokedSecret {
+        space,
+        handle,
+        issuer,
+        through,
+    })
+}
+
 /// A secret revocation runs in the space actor. Whoever is in the space may have one journaled
 /// there with their name on it; whether it ends anything is for each holder to judge, who alone
-/// can read whose secret it is ([`crate::endpoint_feeds::RevokedSecret`]). It never crosses to a
-/// peer: no other broker sequences the space.
+/// can read whose secret it is ([`crate::endpoint_feeds::RevokedSecret`]). The
+/// sequencer delivers its signed notice to members on both sides of a link.
 pub(crate) async fn commit_secret<P, J>(
     shared: &Arc<Shared<P, J>>,
     lease: SequencerLease,
@@ -723,6 +741,8 @@ where
                 let AuthorityEvent::Revocation { target, .. } = &event else {
                     continue;
                 };
+                // Replayed ahead of content on the member cursor, never
+                // disclosed to every peer in a principal replay batch.
                 if matches!(
                     target,
                     RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. }

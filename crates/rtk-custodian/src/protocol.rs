@@ -618,6 +618,8 @@ pub enum GateCall {
     /// Obtain or repeat this delivery's challenge. Only a signed reply advances it.
     Feed { handle: SecretHandleId },
     ApplyFeed {
+        /// Required for a partner page, absent for home.
+        admission: Option<Box<Signed<rtk_proto::admission::AdmissionReceipt>>>,
         handle: SecretHandleId,
         #[serde(with = "serde_bytes")]
         snapshot: Vec<u8>,
@@ -830,7 +832,7 @@ pub enum GateAnswer {
     /// A relay's child secret.
     Relayed {
         /// The child `secret` message payload.
-        child: SecretPayload,
+        child: Box<SecretPayload>,
         /// Uses transferred.
         transferred: u64,
         /// The ledger record of the relay.

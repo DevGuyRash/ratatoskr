@@ -298,7 +298,7 @@ Every feature in these sections has an owner. Rows where the choice was a judgme
 | SEC-7.11-INGEST-IMPORT | rtk secret put via ingest API | rtk-custodian | rtk-ipc, rtk-cli, rtkd-core | E2E: `rtk secret put` from stdin goes straight to the custodian ingest socket; a value in argv is refused. |
 | SEC-7.11-IMPORT-FROM-DEVICE | Import from another device | rtk-custodian | rtk-sdk | E2E: importing a secret from another device re-seals it to the local custodian with its lineage preserved. |
 | SEC-7.11-ROTATE | Rotate | rtk-custodian | rtk-secrets, rtk-store | E2E: rotation keeps the lineage ledger and makes the old version unusable. |
-| SEC-7.11-REVOKE-BURN | Revoke, burn, and rotate-at-source advice | rtk-custodian | rtk-labels, rtk-explain, rtk-cli | E2E: revoke or burn stops further use, and explain advises rotating at the source in the PRD's words. |
+| SEC-7.11-REVOKE-BURN | Revoke, burn, and rotate-at-source advice | rtk-custodian | rtk-labels, rtk-explain, rtk-cli, rtk-sdk, rtk-broker, rtkd-core | Revoke or burn stops further use, and explain advises rotating at the source. The `federated_space` tests cover the [partner custodian](partner-secrets.md), live delivery, restarts and resumption. |
 | SEC-7.11-BACKUP | Custodian key backup policy | rtk-custodian | rtk-sdk | Integration: custodian keys are backed up only on opt-in with a declaration. |
 | SEC-7.11-BRIDGE-PLACEHOLDER | Bridge secret exclusion and placeholder | rtk-bridges | rtk-custodian | E2E: a secret message mirrored to a fake platform appears only as a placeholder. |
 | SEC-7.11-GATEWAY-CUSTODIAN | Gateway-run custodian declaration | rtk-gateway | rtk-labels, rtk-custodian | E2E: a gateway-run custodian is declared and the label names the gateway operator. |

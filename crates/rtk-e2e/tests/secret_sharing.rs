@@ -346,10 +346,14 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
             else {
                 return false;
             };
-            let snapshot = b.client.custodian_feed(query).await.unwrap();
+            let page = b.client.custodian_feed(query).await.unwrap();
             matches!(
                 remote
-                    .gate(GateCall::ApplyFeed { handle, snapshot })
+                    .gate(GateCall::ApplyFeed {
+                        handle,
+                        snapshot: page.snapshot,
+                        admission: page.admission
+                    })
                     .await
                     .unwrap(),
                 GateAnswer::Done

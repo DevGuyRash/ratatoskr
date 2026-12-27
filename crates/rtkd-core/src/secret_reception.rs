@@ -249,9 +249,9 @@ async fn accept(
     endpoint
         .sequencer()
         .await?
-        .refresh_authority()
+        .refresh_secret_authority(given.space)
         .await
-        .map_err(domain)?;
+        .map_err(crate::secret_reception::feed_error)?;
     let identity = custodian.describe().await?.identity;
     let source = endpoint.kt_reader().await.ok();
     let rtk_sdk::secret_driver::Delivery {
@@ -379,7 +379,24 @@ pub(crate) async fn carry_feed(
         },
     )
     .await
-    .map_err(domain)
+    .map_err(feed_error)
+}
+
+pub(crate) fn feed_error(error: rtk_sdk::SdkError) -> Error {
+    if error.explanation().is_some() {
+        return domain(error);
+    }
+    match error.outcome() {
+        Outcome::PolicyInputStale => Error::refused(
+            Outcome::PolicyInputStale,
+            "the secret's revocation list could not be confirmed. Check the space server, the link to its partner and both clocks, then retry",
+        ),
+        Outcome::NotAdmitted => Error::refused(
+            Outcome::NotAdmitted,
+            "check space membership and the signed partner lists installed on this device and its custodian",
+        ),
+        _ => domain(error),
+    }
 }
 
 /// Read the revocation feed, where a received secret still counts on it, or this device's word on one

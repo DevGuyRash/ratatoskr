@@ -4739,6 +4739,7 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
             logs: vec![(space(), rtk_types::Seq(5))],
         };
         GateCall::ApplyFeed {
+            admission: None,
             handle,
             snapshot: rtk_codec::to_vec(&Signed::sign(snapshot, signer).unwrap()).unwrap(),
         }

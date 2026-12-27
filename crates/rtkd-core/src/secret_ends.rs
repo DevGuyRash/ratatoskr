@@ -48,7 +48,10 @@ async fn standing(endpoint: &EndpointRuntime, gift: SecretGift) -> Result<Secret
     }
     let mut changes = sdk.changes();
     let client = endpoint.sequencer().await?;
-    client.refresh_authority().await.map_err(domain)?;
+    client
+        .refresh_secret_authority(gift.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
     let deadline = tokio::time::Instant::now() + CATCH_UP;
     loop {
         let known = sdk.secret_standing(gift).await.map_err(domain)?;

@@ -77,7 +77,7 @@ impl Endpoint {
         {
             return Err(Outcome::NotFound.into());
         }
-        broker.refresh_authority().await?;
+        broker.refresh_secret_authority(space).await?;
         self.require_secret_standing(gift).await?;
         let delivery = self.gateway_secret(space, handle).await?;
         if delivery.gift != gift {
@@ -358,7 +358,7 @@ impl<G: Gate + Send> Use<'_, G> {
                 .await?;
             match bound::preflight(answer)? {
                 bound::Preflight::Admitted => {}
-                bound::Preflight::Settled(answer) => return Ok(answer),
+                bound::Preflight::Settled(answer) => return Ok(*answer),
                 bound::Preflight::Reserve => {
                     register::win(
                         self.endpoint,

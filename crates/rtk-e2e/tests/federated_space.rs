@@ -5,8 +5,11 @@
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtk-sdk/tests/common/gifts.rs"]
+mod gifts;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
+use sdk::{Member, WAIT, eventually};
 
 use common::peers::{FakePeer, PeerCa, Site, wait_peered};
 use common::{Backend, Env, Start};
@@ -47,17 +50,18 @@ fn client(
     member: &sdk::Member,
     address: std::net::SocketAddr,
 ) -> BrokerClient {
-    BrokerClient::start_bootstrap(
-        member.endpoint.clone(),
-        rtk_sdk::WssConnector::new(
-            sdk::loopback_network(&env.ca, pki.clock.clone(), &[address.port()]),
-            rtk_net::Destination::parse(&format!("wss://{address}/v1/ws")).unwrap(),
-            rtk_net::Limits {
-                request_bytes: rtk_proto::MAX_FRAME_LEN,
-                response_bytes: rtk_proto::MAX_FRAME_LEN,
-                ..Default::default()
-            },
-        ),
+    BrokerClient::start_bootstrap(member.endpoint.clone(), connector(env, pki, address))
+}
+
+fn connector(env: &Env, pki: &sdk::Pki, address: std::net::SocketAddr) -> rtk_sdk::WssConnector {
+    rtk_sdk::WssConnector::new(
+        sdk::loopback_network(&env.ca, pki.clock.clone(), &[address.port()]),
+        rtk_net::Destination::parse(&format!("wss://{address}/v1/ws")).unwrap(),
+        rtk_net::Limits {
+            request_bytes: rtk_proto::MAX_FRAME_LEN,
+            response_bytes: rtk_proto::MAX_FRAME_LEN,
+            ..Default::default()
+        },
     )
 }
 
@@ -90,6 +94,7 @@ struct World {
     /// How A's and B's broker are started, and with whom each peers.
     sites: Option<[(Site, Peer); 2]>,
     ca: PeerCa,
+    observed: Observed,
 }
 
 impl World {
@@ -126,6 +131,7 @@ impl World {
             b: Some(b),
             sites: Some([(a_site, b_peer), (b_site, a_peer)]),
             ca,
+            observed: Observed::default(),
         }
     }
 
@@ -145,6 +151,7 @@ impl World {
             b: None,
             sites: None,
             ca: PeerCa::new(),
+            observed: Observed::default(),
         }
     }
 
@@ -206,6 +213,107 @@ impl World {
     }
 }
 
+/// Observe Bob's requests and their correlated replies at the transport boundary.
+#[derive(Clone, Default)]
+struct Observed {
+    silent: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<SpaceId>>>,
+    waiting: std::sync::Arc<std::sync::Mutex<Outstanding>>,
+    unknown: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[derive(Default)]
+struct Outstanding {
+    session: Option<rtk_proto::SessionId>,
+    sends: std::collections::BTreeMap<SpaceId, std::time::Instant>,
+}
+
+impl Outstanding {
+    fn recent(&self) -> usize {
+        // Leave the full ten-second delivery deadline inside the 30s reply budget.
+        self.sends
+            .values()
+            .filter(|at| at.elapsed() < std::time::Duration::from_secs(20))
+            .count()
+    }
+}
+
+struct Observe<C>(C, Observed);
+struct Link<T> {
+    link: T,
+    observed: Observed,
+    pending: std::collections::BTreeSet<u64>,
+}
+impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Observe<C> {
+    type Transport = Link<C::Transport>;
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let (link, exporter) = self.0.connect().await?;
+        *self.1.waiting.lock().unwrap() = Outstanding::default();
+        Ok((
+            Link {
+                link,
+                observed: self.1.clone(),
+                pending: Default::default(),
+            },
+            exporter,
+        ))
+    }
+}
+impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Link<T> {
+    fn max_frame_len(&self) -> usize {
+        self.link.max_frame_len()
+    }
+    async fn send(&mut self, frame: rtk_proto::Frame) -> Result<(), rtk_proto::TransportError> {
+        if rtk_sdk::SessionBatch::is(&frame) {
+            let batch = rtk_sdk::SessionBatch::open(&frame).unwrap();
+            let mut held = Vec::new();
+            for inner in &batch.statement.frames {
+                if inner.is::<rtk_proto::SendMessage>() {
+                    let space = inner
+                        .open::<rtk_proto::SendMessage>()
+                        .unwrap()
+                        .header
+                        .statement
+                        .space;
+                    if self.observed.silent.lock().unwrap().contains(&space) {
+                        held.push(space);
+                    }
+                    self.pending.insert(inner.corr);
+                } else if inner.is::<rtk_broker::wire::MembershipCommit>() {
+                    self.pending.insert(inner.corr);
+                }
+            }
+            if !held.is_empty() {
+                assert_eq!(
+                    held.len(),
+                    batch.statement.frames.len(),
+                    "never drop a mixed batch"
+                );
+                let mut waiting = self.observed.waiting.lock().unwrap();
+                waiting.session = Some(batch.statement.session);
+                let now = std::time::Instant::now();
+                waiting
+                    .sends
+                    .extend(held.into_iter().map(|space| (space, now)));
+                return Ok(());
+            }
+        }
+        self.link.send(frame).await
+    }
+    async fn recv(&mut self) -> Result<rtk_proto::Frame, rtk_proto::TransportError> {
+        let frame = self.link.recv().await?;
+        if self.pending.remove(&frame.corr)
+            && frame.is::<rtk_proto::Refused>()
+            && matches!(
+                frame.open::<rtk_proto::Refused>().unwrap().outcome,
+                Outcome::OutcomeUnknown { reason: None }
+            )
+        {
+            self.observed.unknown.notify_one();
+        }
+        Ok(frame)
+    }
+}
+
 /// A's storage takes no message and no commit while this is held.
 struct Stuck(tokio_postgres::Client);
 
@@ -219,8 +327,15 @@ impl Stuck {
     }
 
     /// Bob's server has given up waiting for A's answer, and only then A stores what it was given.
-    async fn outlasts_the_answer(self) {
-        tokio::time::sleep(std::time::Duration::from_secs(33)).await;
+    async fn outlasts_the_answer(self, world: &World) {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                let blocked = self.0.query_one("SELECT EXISTS (SELECT FROM pg_locks WHERE relation = 'space_log'::regclass AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))", &[]).await.unwrap();
+                if blocked.get::<_,bool>(0) {break;}
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            world.observed.unknown.notified().await;
+        }).await.expect("blocked write and outcome-unknown while the lock is held");
         self.0.batch_execute("ROLLBACK").await.unwrap();
     }
 }
@@ -235,31 +350,48 @@ fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
 /// Alice and Bob, each connected to the own broker. Bob is a person: an agent accepts no inviter of
 /// another org, whatever its manifest allows.
 async fn seated(world: &World) -> (Seat, Seat) {
-    let alice = sdk::Member::enroll_org_managed(&world.a_pki, 9101).await;
-    // His device reads the heads of the log from his broker, which has a log of its own.
+    // Both devices refresh authority from their own live logs. A synthetic
+    // transparency head from enrollment cannot be continued by either broker.
+    let alice = sdk::Member::enroll_mode(
+        &world.a_pki,
+        9101,
+        rtk_proto::PrincipalKind::Agent,
+        world.a_pki.feeds_without_kt(1),
+        rtk_types::KeyCustody::PrincipalHeld,
+        true,
+    )
+    .await;
     let kind = rtk_proto::PrincipalKind::Human;
     let feeds = world.b_pki.feeds_without_kt(1);
     let bob = sdk::Member::enroll_with_feeds(&world.b_pki, 9102, kind, feeds).await;
-    let identity = bob.endpoint.identity().await.unwrap();
-    world
-        .bobs()
-        .running
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(bob.principal),
-            rtk_kt::KtEntry {
-                principal: bob.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: vec![],
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: vec![],
-            },
-        )
-        .await;
+    for (member, broker) in [(&alice, world.alices()), (&bob, world.bobs())] {
+        let identity = member.endpoint.identity().await.unwrap();
+        broker
+            .running
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(member.principal),
+                rtk_kt::KtEntry {
+                    principal: member.principal,
+                    devices: vec![identity.certificate.statement.clone()],
+                    custodian_keys: vec![],
+                    credentials: vec![identity.credential.statement.clone()],
+                    controller_set: identity.credential.statement.controller_set.clone(),
+                    attributes: vec![],
+                },
+            )
+            .await;
+    }
     let alice_client = client(&world.env, &world.a_pki, &alice, world.alices().addr);
-    let bob_client = client(&world.env, &world.b_pki, &bob, world.bobs().addr);
+    let bob_client = BrokerClient::start_bootstrap(
+        bob.endpoint.clone(),
+        Observe(
+            connector(&world.env, &world.b_pki, world.bobs().addr),
+            world.observed.clone(),
+        ),
+    );
     alice_client.connected(sdk::WAIT).await.unwrap();
     bob_client.connected(sdk::WAIT).await.unwrap();
+    alice_client.refresh_authority().await.unwrap();
     bob_client.refresh_authority().await.unwrap();
     (
         Seat {
@@ -386,13 +518,28 @@ struct Seat {
 async fn texts(member: &sdk::Member, space: SpaceId) -> Vec<String> {
     let mut texts = Vec::new();
     for entry in member.endpoint.history(space).await.unwrap() {
-        if entry.kind == rtk_types::Kind::Text
-            // One this endpoint refused is listed without its text.
-            && let Ok(body) = member.endpoint.body(entry.message).await
-            && let rtk_proto::Payload::Text(text) = body.payload
-        {
-            texts.push(text.text);
+        if entry.kind != rtk_types::Kind::Text {
+            continue;
         }
+        let body = member.endpoint.body(entry.message).await;
+        if matches!(
+            entry.status,
+            rtk_sdk::HistoryStatus::Denied(_) | rtk_sdk::HistoryStatus::Burned
+        ) {
+            assert_eq!(
+                body.expect_err("metadata only").outcome(),
+                if entry.status == rtk_sdk::HistoryStatus::Burned {
+                    Outcome::TargetBurned
+                } else {
+                    Outcome::NotVisible
+                }
+            );
+            continue;
+        }
+        let rtk_proto::Payload::Text(text) = body.unwrap().payload else {
+            panic!("expected text")
+        };
+        texts.push(text.text);
     }
     texts
 }
@@ -661,6 +808,24 @@ async fn a_former_partners_person_is_a_stranger_in_a_space_at_home() {
         &["from one org", "from the other", "still here?", "good bye"],
     )
     .await;
+    let foreign = bob
+        .member
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .rfind(|e| e.sender == bob.member.principal && e.kind == rtk_types::Kind::Text)
+        .unwrap();
+    let history = endpoint.history(space).await.unwrap();
+    let refused = history
+        .iter()
+        .find(|e| e.message == foreign.message)
+        .unwrap();
+    assert!(
+        matches!(refused.status, rtk_sdk::HistoryStatus::Denied(_)),
+        "{refused:?}"
+    );
     assert_eq!(
         texts(&alice.member, space).await,
         ["from one org", "from the other", "good bye"]
@@ -848,7 +1013,7 @@ async fn a_message_a_partners_server_answers_too_late_is_there_once() {
     let stuck = Stuck::at(&world).await;
     let sent = endpoint.send_text(space, thread, "stored late".into());
     let sent = sent.await.unwrap();
-    stuck.outlasts_the_answer().await;
+    stuck.outlasts_the_answer(&world).await;
     bob.client.wait_accepted(sent, PATIENCE).await.unwrap();
     say(&bob.member, &bob.client, space, "the next one").await;
     say(&alice.member, &alice.client, space, "and hers").await;
@@ -883,7 +1048,7 @@ async fn a_commit_a_partners_server_answers_too_late_is_made_once() {
     let stuck = Stuck::at(&world).await;
     b.burn_local(burned).await.unwrap();
     bob.client.flush();
-    stuck.outlasts_the_answer().await;
+    stuck.outlasts_the_answer(&world).await;
     for endpoint in [a, b] {
         let moved = async || endpoint.space_info(space).await.unwrap().epoch == before + 1;
         sdk::eventually(endpoint, moved).await;
@@ -1134,6 +1299,168 @@ async fn a_newcomer_from_another_server_learns_who_runs_the_space() {
     world.close([alice, bob]).await;
 }
 
+/// A and C both sequence spaces of Bob at B. Run this same scenario with either transport.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forty_sends_to_a_silent_partner_and_another_leave_room_at_home() {
+    let mut world = World::peered().await;
+    let mut c = world.b_pki.separate_org(15);
+    let site = Site::other(&world.env, &world.ca, "c.peers.test", c.org, "c.example").await;
+    c.broker = broker_key(&site.seed);
+    world.b.take().unwrap().stop().await;
+    let [(a, _), (b, peer)] = world.sites.as_ref().unwrap();
+    let third = site
+        .start(
+            &world.env,
+            vec![b.as_peer(&world.ca)],
+            trusting(&c, &world.b_pki),
+        )
+        .await;
+    let mut options = trusting(&world.a_pki, &world.b_pki);
+    options.trust.as_mut().unwrap().push(anchor(&c));
+    world.b = Some(
+        b.start(
+            &world.env,
+            vec![peer.clone(), site.as_peer(&world.ca)],
+            options,
+        )
+        .await,
+    );
+    wait_peered(world.bobs(), a.id()).await;
+    wait_peered(world.bobs(), site.id()).await;
+    let (alice, bob, first) = together(&world, true).await;
+    let endpoint = &bob.member.endpoint;
+    let ca = world.env.ca.cert_der().to_vec();
+    let both = world.b_pki.partners(vec![
+        world.a_pki.connection(world.alices().addr, ca.clone()),
+        c.connection(third.addr, ca.clone()),
+    ]);
+    endpoint.trust_partners(Some(both)).await.unwrap();
+    let member = sdk::Member::enroll_org_managed(&c, 9103).await;
+    let client = client(&world.env, &c, &member, third.addr);
+    client.connected(sdk::WAIT).await.unwrap();
+    let carol = Seat { member, client };
+    let list = c.partners(vec![world.b_pki.connection(world.bobs().addr, ca)]);
+    carol
+        .member
+        .endpoint
+        .trust_partners(Some(list))
+        .await
+        .unwrap();
+    let statement = rtk_kt::sign_operator_statement(operator(), &c.broker).unwrap();
+    carol
+        .member
+        .endpoint
+        .record_broker_operator_statement(statement, None, None)
+        .await
+        .unwrap();
+    sdk::introduce(&carol.member, &bob.member).await;
+    let home = own_space(&world, &bob).await;
+    let removal = own_space(&world, &bob).await;
+    let guest = sdk::Member::enroll_org_managed(&world.b_pki, 9104).await;
+    sdk::introduce(&bob.member, &guest).await;
+    let conn = crate::client(&world.env, &world.b_pki, &guest, world.bobs().addr);
+    conn.connected(sdk::WAIT).await.unwrap();
+    let guest = Seat {
+        member: guest,
+        client: conn,
+    };
+    joins(&bob, &guest, removal).await;
+    let mut away = vec![first];
+    for i in 1..40 {
+        let (pki, owner) = if i % 2 == 0 {
+            (&world.a_pki, &alice)
+        } else {
+            (&c, &carol)
+        };
+        let space = owner
+            .member
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Team),
+                SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        owner
+            .member
+            .endpoint
+            .publish_space(&owner.client, space)
+            .await
+            .unwrap();
+        owner.client.flush();
+        joins(owner, &bob, space).await;
+        away.push(space);
+    }
+    world.observed.silent.lock().unwrap().extend(&away);
+    for space in &away {
+        let thread = endpoint.space_info(*space).await.unwrap().main_thread;
+        endpoint
+            .send_text(*space, thread, "waiting".into())
+            .await
+            .unwrap();
+    }
+    let mut previous = None;
+    for round in 0..2 {
+        if round == 1 {
+            bob.client.reconnect();
+        }
+        bob.client.flush();
+        // Let all the subscriptions and retry timers settle before timing the home send.
+        let pressure = async {
+            loop {
+                {
+                    let waiting = world.observed.waiting.lock().unwrap();
+                    if waiting.session != previous && waiting.recent() >= 31 {
+                        break waiting.session.unwrap();
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        let session = tokio::time::timeout(PATIENCE, pressure)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "round {round}: {} recent foreign sends, client {:?}",
+                    world.observed.waiting.lock().unwrap().recent(),
+                    bob.client.status().borrow()
+                );
+            });
+        previous = Some(session);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            say(&bob.member, &bob.client, home, "still here").await;
+            if round == 1 {
+                // The automatic remover calls remove_device then waits for this outbox entry.
+                let id = endpoint
+                    .remove_device(removal, guest.member.device)
+                    .await
+                    .unwrap();
+                bob.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+                assert!(
+                    !endpoint
+                        .space_info(removal)
+                        .await
+                        .unwrap()
+                        .devices
+                        .contains(&guest.member.device)
+                );
+            }
+        })
+        .await
+        .expect("home sends while both partners are silent");
+        assert_eq!(
+            world.observed.waiting.lock().unwrap().session,
+            Some(session)
+        );
+    }
+    assert_eq!(
+        texts(&bob.member, home).await,
+        ["at home", "still here", "still here"]
+    );
+    world.close([alice, bob, carol, guest]).await;
+    third.stop().await;
+}
+
 /// A connection on which every answer about the state of a space takes its time.
 struct Slow<C>(C);
 struct SlowTransport<T> {
@@ -1180,7 +1507,6 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for SlowTransport<T
 /// All of them are read again after its first two answers, and the rounds after it go on where it
 /// stopped until nothing is open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "a round that takes longer than one pass over all spaces is never done (docs/FOLLOWUPS.md)"]
 async fn a_slow_server_leaves_no_space_waiting() {
     logged();
     let world = World::peered().await;
@@ -1198,15 +1524,7 @@ async fn a_slow_server_leaves_no_space_waiting() {
     }
     bob.member.reopen(&world.b_pki).await;
     let address = world.bobs().addr;
-    let connector = rtk_sdk::WssConnector::new(
-        sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[address.port()]),
-        rtk_net::Destination::parse(&format!("wss://{address}/v1/ws")).unwrap(),
-        rtk_net::Limits {
-            request_bytes: rtk_proto::MAX_FRAME_LEN,
-            response_bytes: rtk_proto::MAX_FRAME_LEN,
-            ..Default::default()
-        },
-    );
+    let connector = connector(&world.env, &world.b_pki, address);
     bob.client = BrokerClient::start_bootstrap(bob.member.endpoint.clone(), Slow(connector));
     bob.client.connected(sdk::WAIT).await.unwrap();
     bob.client.flush();
@@ -1227,3 +1545,255 @@ async fn a_slow_server_leaves_no_space_waiting() {
     assert!(!endpoint.partners_due().await.unwrap());
     world.close([alice, bob]).await;
 }
+
+/// §7.11, §18.6. Submit directly so that the maker sends no secret word.
+/// No refresh of the partner feed between the commit and the observation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_end_crosses_the_link_live_and_on_member_resume() {
+    use rtk_broker::wire::{RevokeSubmit, SecretRevocationAck};
+    use rtk_proto::{RevocationId, RevocationTarget};
+    use rtk_sdk::{SecretEnd, SecretStanding};
+    use rtk_types::Generation;
+    let mut world = World::peered().await;
+    let clock = sdk::OffClock::default();
+    world.b_pki.clock = std::sync::Arc::new(clock.clone());
+    let (alice, mut bob, space) = together(&world, true).await;
+    let (payload, gift) = gifts::sealed(&alice.member, space, 1, 1, &[&bob.member]).await;
+    gifts::post((&alice.member, &alice.client), space, payload).await;
+    let head = alice
+        .member
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .cursor;
+    sdk::eventually(&bob.member.endpoint, || async {
+        bob.member.endpoint.space_info(space).await.unwrap().cursor >= head
+    })
+    .await;
+    bob.client.follow_partners().await.unwrap();
+    bob.member
+        .endpoint
+        .require_secret_standing(gift)
+        .await
+        .unwrap();
+    let submit = async |seat: &Seat, id: u8, through: Option<Generation>| {
+        let handle = gift.handle;
+        let target = match through {
+            Some(through) => RevocationTarget::SecretThrough {
+                space,
+                handle,
+                through,
+            },
+            None => RevocationTarget::Secret { space, handle },
+        };
+        let answer: SecretRevocationAck = seat
+            .client
+            .request(
+                &RevokeSubmit {
+                    id: RevocationId::from_bytes([id; 16]),
+                    target,
+                    compromised_since: None,
+                    requested_at: seat.member.endpoint.now(),
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(answer, SecretRevocationAck::Committed { .. }));
+        answer
+    };
+    // This member's home broker cannot sign for the space. Even a genuine
+    // annotation cannot be attached to a broader revocation over a gap.
+    let end = rtk_broker::endpoint_feeds::RevokedSecret {
+        space,
+        handle: gift.handle,
+        issuer: gift.creator,
+        through: None,
+    };
+    let notice = rtk_broker::wire::Notice::SecretRevoked(end);
+    let proposed = rtk_proto::DeliveryAnnotation {
+        space,
+        seq: rtk_types::Seq(head.0 + 10),
+        generation: Generation(1),
+        delivered_at: bob.member.endpoint.now(),
+        wake_granted: rtk_types::WakeLevel::None,
+        header_digest: notice.digest().unwrap(),
+        epoch: 1,
+        franking_tag: rtk_crypto::FrankingTag([0; 32]),
+    };
+    for (key, body) in [
+        (&world.b_pki.broker, notice),
+        (
+            &world.a_pki.broker,
+            rtk_broker::wire::Notice::SecretRevoked(rtk_broker::endpoint_feeds::RevokedSecret {
+                through: Some(Generation(1)),
+                ..end
+            }),
+        ),
+    ] {
+        let signed = rtk_proto::Signed::sign(proposed.clone(), key).unwrap();
+        let delivery = rtk_broker::wire::NoticeDeliver::new(signed, body, None);
+        assert!(
+            bob.member
+                .endpoint
+                .apply_initial_broker_notice(delivery)
+                .await
+                .is_err()
+        );
+    }
+    // A different issuer cannot close this handle or consume its dedup key.
+    submit(&bob, 1, None).await;
+    say(
+        &alice.member,
+        &alice.client,
+        space,
+        "after the other issuer",
+    )
+    .await;
+    has(&bob, space, &["after the other issuer"]).await;
+    bob.member
+        .endpoint
+        .require_secret_standing(gift)
+        .await
+        .unwrap();
+    let first = submit(&alice, 2, Some(Generation(1))).await;
+    sdk::eventually(&bob.member.endpoint, || async {
+        gifts::standing(&bob.member, gift).await == SecretStanding::Ended(SecretEnd::Replaced)
+    })
+    .await;
+    assert_eq!(first, submit(&alice, 3, Some(Generation(1))).await);
+    let (payload, next) = gifts::sealed(&alice.member, space, 1, 2, &[&bob.member]).await;
+    gifts::post((&alice.member, &alice.client), space, payload).await;
+    let head = alice
+        .member
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .cursor;
+    sdk::eventually(&bob.member.endpoint, || async {
+        bob.member.endpoint.space_info(space).await.unwrap().cursor >= head
+    })
+    .await;
+    bob.client.follow_partners().await.unwrap();
+    bob.member
+        .endpoint
+        .require_secret_standing(next)
+        .await
+        .unwrap();
+    bob.client.close().await;
+    let broker = world.b.take().unwrap();
+    let address = broker.addr;
+    broker.stop().await;
+    submit(&alice, 4, None).await;
+    clock.set(301_000);
+    assert_eq!(
+        bob.member
+            .endpoint
+            .require_secret_standing(next)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    clock.set(0);
+    world.starts(1, address).await;
+    // No in-memory queue survives at the sequencer either.
+    let sequencer = world.a.take().unwrap();
+    let original = sequencer.addr;
+    sequencer.stop().await;
+    world.starts(0, original).await;
+    bob.client = client(&world.env, &world.b_pki, &bob.member, world.bobs().addr);
+    bob.client.connected(WAIT).await.unwrap();
+    bob.client.flush();
+    sdk::eventually(&bob.member.endpoint, || async {
+        gifts::standing(&bob.member, next).await
+            == SecretStanding::Ended(SecretEnd::Revoked { burned: false })
+    })
+    .await;
+    bob.client.follow_partners().await.unwrap();
+    assert!(matches!(
+        gifts::standing(&bob.member, next).await,
+        SecretStanding::Ended(SecretEnd::Revoked { .. })
+    ));
+    world.close([alice, bob]).await;
+}
+
+/// §7.11, §18.1. The home broker forwards a separate reader's challenge.
+/// Only the sequencer can answer it and the reader retains its own prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_custodians_question_survives_the_home_relay_and_partner_restart() {
+    use rtk_proto::endpoint_feeds::{FeedQuery, FeedSnapshot, verified};
+    let mut world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    bob.client.follow_partners().await.unwrap();
+    let peer = world.a_pki.broker.verifying_key();
+    let home = world.b_pki.broker.verifying_key();
+    let mut query = FeedQuery {
+        nonce: [43; 32],
+        device: bob.member.device,
+        spaces: vec![space],
+        cursors: vec![],
+    };
+    let page = bob.client.custodian_feed(query.clone()).await.unwrap();
+    let proof = page.admission.unwrap();
+    let permission =
+        rtk_proto::admission::verified(&proof, &home, &peer, bob.member.principal, space)
+            .unwrap()
+            .unwrap();
+    assert_eq!(permission.device, query.device);
+    assert_eq!(permission.org, world.b_pki.org);
+    let signed: rtk_proto::Signed<FeedSnapshot> = rtk_codec::from_slice(&page.snapshot).unwrap();
+    assert!(verified(&signed, &query, &home).is_err());
+    let first = verified(&signed, &query, &peer).unwrap();
+    assert!(first.feeds.is_some());
+    query.cursors.clone_from(&first.cursors);
+    query.nonce = [56; 32];
+    let mut wrong = query.clone();
+    wrong.device = alice.member.device;
+    assert!(
+        matches!(bob.client.custodian_feed(wrong).await,Err(e) if e.outcome()==Outcome::PolicyDenied)
+    );
+    let address = world.alices().addr;
+    world.a.take().unwrap().stop().await;
+    assert!(
+        matches!(bob.client.custodian_feed(query.clone()).await,Err(e) if e.outcome()==Outcome::PolicyInputStale)
+    );
+    world.starts(0, address).await;
+    bob.client.follow_partners().await.unwrap();
+    let again = bob.client.custodian_feed(query.clone()).await.unwrap();
+    let signed = rtk_codec::from_slice(&again.snapshot).unwrap();
+    assert!(verified(&signed, &query, &peer).unwrap().feeds.is_some());
+    bob.member.endpoint.trust_partners(None).await.unwrap();
+    assert!(
+        matches!(bob.client.custodian_feed(query).await,Err(e) if e.outcome()==Outcome::NotAdmitted)
+    );
+    world.close([alice, bob]).await;
+}
+
+#[cfg(target_os = "linux")]
+#[path = "../../rtk-bridges/tests/support/deployment.rs"]
+mod deployment;
+#[cfg(target_os = "linux")]
+#[path = "../../rtk-bridges/tests/support/enrollment.rs"]
+mod enrollment;
+#[cfg(target_os = "linux")]
+use rtk_bridges::{Platform, outbound::operation_descriptors};
+#[cfg(target_os = "linux")]
+#[path = "../../rtkd-core/tests/support/member_daemon.rs"]
+mod member_daemon;
+#[cfg(target_os = "linux")]
+mod world {
+    pub struct Base {
+        pub world: super::deployment::Deployment,
+        pub alice: super::sdk::Member,
+        pub a: std::sync::Arc<rtk_sdk::BrokerClient>,
+    }
+}
+#[cfg(target_os = "linux")]
+#[path = "support/secret_parties.rs"]
+mod parties;
+#[cfg(target_os = "linux")]
+#[path = "support/partner_secrets.rs"]
+mod partner_secrets;
