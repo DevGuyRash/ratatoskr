@@ -258,7 +258,11 @@ async fn serve_call(
         .await
         .unwrap_or(false);
     }
-    calls.custodian.establish_conformance(established);
+    // A gateway maintenance call may arrive without publication evidence.
+    // It cannot change the class of a concurrent use with its own evidence.
+    if established || service != Service::Gateway {
+        calls.custodian.establish_conformance(established);
+    }
     // A simultaneous call with fresh evidence must never lend its class to
     // this request if our own check failed.
     if service == Service::Gateway

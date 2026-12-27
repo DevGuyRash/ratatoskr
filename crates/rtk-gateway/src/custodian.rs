@@ -149,12 +149,21 @@ impl CustodianClient {
         let Peer::Separate(remote) = &self.0 else {
             return Ok(());
         };
+        let checked = Self::publication(remote, endpoint, broker).await;
+        *remote.standing() = checked.as_ref().ok().copied().flatten();
+        checked.map(drop)
+    }
+
+    async fn publication(remote:&Separate,endpoint:&rtk_sdk::Endpoint,broker:&rtk_sdk::BrokerClient)->Result<Option<[u8;32]>>{
         let identity = &remote.identity;
-        *remote.standing() = None;
         let (answer, accepted) = remote
             .exchange(custodian::protocol::GateCall::Conformance, None)
             .await?;
         let digest = verified_digest(identity, answer, accepted)?;
+        // Never carry a superseded statement through the publication wait.
+        if *remote.standing() != accepted {
+            *remote.standing() = None;
+        }
         let class = if accepted.is_some() {
             remote.class()
         } else {
@@ -171,9 +180,10 @@ impl CustodianClient {
             .await?;
         endpoint.state_custodian(broker).await?;
         if endpoint.custodian_in_log(broker).await? {
-            *remote.standing() = accepted;
+            Ok(accepted)
+        } else {
+            Ok(None)
         }
-        Ok(())
     }
 
     pub async fn call(
