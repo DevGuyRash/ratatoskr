@@ -636,6 +636,7 @@ impl Statement for Opening {
 /// Returned only after the old scope is fenced and the new roster committed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
+    pub remaining: BTreeMap<String, crate::budget::BudgetSlice>,
     pub opening: Signed<Opening>,
     pub destination: SpaceId,
     pub generation: rtk_types::Generation,
@@ -649,9 +650,13 @@ impl Statement for Receipt {
 
 impl Plan {
     /// Keep the old header ceilings without giving the organizer the
-    /// broker's ordinary space-creation privileges. Outstanding reservations
-    /// still count in the original journal, so no slice is reissued.
-    pub fn initial_header(&self, old: &SpacePolicy) -> BrokerResult<SpacePolicy> {
+    /// broker's ordinary space-creation privileges. Only the balance
+    /// certified at retirement may be spent in this namespace.
+    pub fn initial_header(
+        &self,
+        old: &SpacePolicy,
+        remaining: &BTreeMap<String, crate::budget::BudgetSlice>,
+    ) -> BrokerResult<SpacePolicy> {
         let mut header = old.clone();
         header.generation = rtk_types::Generation(1);
         header.succession = None;
@@ -659,9 +664,16 @@ impl Plan {
         header.awaiting_card = false;
         header.visibility = rtk_types::Discoverability::Private;
         header.join_mode = rtk_proto::JoinMode::InviteOnly;
-        for slice in header.budgets.values_mut() {
-            slice.ceiling = 0;
+        if remaining.len() != old.budgets.len()
+            || remaining.iter().any(|(name, slice)| {
+                old.budgets.get(name).is_none_or(|limit| {
+                    slice.ceiling > limit.ceiling || slice.concurrency > limit.concurrency
+                })
+            })
+        {
+            return Err(denied());
         }
+        header.budgets.clone_from(remaining);
         for p in &self.left_out {
             header.assignments.insert(*p, BTreeSet::new());
         }

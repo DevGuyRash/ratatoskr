@@ -1361,8 +1361,7 @@ where
             return Err(BrokerError::refused(Outcome::PolicyStaleSyncRequired));
         }
         if let Some(cut) = cut {
-            tx.put(StateTable::Registers, switch::cut_key(), encode(cut)?)
-                .await?;
+            cut.retire(&mut tx).await?;
         }
         history.decided_at = Some(at);
         history.devices.clone_from(&source.devices);

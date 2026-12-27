@@ -25,6 +25,16 @@ pub(super) struct Cut {
 }
 
 impl Cut {
+    pub(super) async fn retire<T: SequencedTxn>(&self, tx: &mut T) -> BrokerResult<()> {
+        let mut saved = self.clone();
+        for (name, slice) in &mut saved.header.budgets {
+            *slice = crate::budget::remaining(tx, name, slice).await?;
+        }
+        tx.put(StateTable::Registers, cut_key(), encode(&saved)?)
+            .await?;
+        Ok(())
+    }
+
     pub(super) fn matches(
         &self,
         proposal: &Proposal,
@@ -129,7 +139,7 @@ where
                         .collect(),
                     continuity: None,
                 };
-                let header = plan.initial_header(&policy)?;
+                let header = plan.initial_header(&policy, &policy.budgets)?;
                 Ok((plan, decision, devices, header, opening))
             })?
             .await??;
@@ -187,7 +197,7 @@ where
             Some(&cut),
         )
         .await?;
-        cut
+        held(&journals.primary, source).await?.ok_or_else(fenced)?
     };
     if start(journals, &leases, keys, None, clock, audit, blobs).await?
         != Some(cut.plan.destination)
@@ -195,6 +205,7 @@ where
         return Err(fenced());
     }
     let receipt = fresh::Receipt {
+        remaining: cut.header.budgets,
         opening: cut.opening,
         destination: cut.plan.destination,
         generation: cut.plan.statement.generation,

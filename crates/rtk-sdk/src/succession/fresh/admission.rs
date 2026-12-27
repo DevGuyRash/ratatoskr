@@ -486,7 +486,9 @@ fn activate(
         .tx
         .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, source.as_bytes())?
         .ok_or(Outcome::PolicyInputStale)?;
-    let header = plan.initial_header(&policy).map_err(super::refused)?;
+    let header = plan
+        .initial_header(&policy, &ready.remaining)
+        .map_err(super::refused)?;
     let mut old = space::load(ctx.tx, source)?;
     let held = crate::andon::held(ctx.tx, source)?;
 

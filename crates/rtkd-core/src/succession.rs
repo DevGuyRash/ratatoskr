@@ -223,6 +223,7 @@ pub async fn open(config: &Path, encoded: &str) -> Result<serde_json::Value> {
     })?;
     Ok(serde_json::json!({
         "source":receipt.statement.opening.statement.source,
+        "remaining":receipt.statement.remaining,
         "space":receipt.statement.destination,"generation":receipt.statement.generation,
         "receipt":BASE64.encode(&rtk_codec::to_vec(&receipt).map_err(|_|invalid())?),
         "guidance":"The old space is closed for writing. Run the appointed server with this configuration and give this receipt to the agreed members. Keep the original journals for unresolved work."
