@@ -107,7 +107,11 @@ pub struct Answer {
     /// The recovery code made here, which takes the place of the one the daemon made and nobody
     /// wrote down (§4.6).
     pub recovery: rtk_crypto::VerifyingKey,
+    /// Bound to the code compared in person, for private consent text.
+    pub recipient: rtk_crypto::X25519Public,
 }
+const RECIPIENT: &str = "second-device-consent";
+const OPENINGS: &[u8] = b"ratatoskr.daemon.second-device.consent";
 impl Answer {
     /// Its digest, which the hand-over names and whose beginning is the code.
     fn digest(&self) -> Result<[u8; 32]> {
@@ -197,8 +201,7 @@ pub struct Handover {
     pub approval: LinkApproval,
     pub journal: Vec<rtk_sdk::IdentityNotice>,
     /// What the sealed consent statements in it say (§12.9).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub openings: Vec<rtk_proto::ConsentOpening>,
+    pub openings: rtk_crypto::HpkeEnvelope,
     /// While the change of the set waits out its objection window: when that ends.
     pub pending: Option<rtk_types::Timestamp>,
     /// The first recovery code that counts and that nobody confirmed, for the person to decide about
@@ -435,7 +438,17 @@ pub async fn answer(
         .standing_for(principal, host, stated)
         .await
         .map_err(domain)?;
+    let keys = runtime.identity_keys()?;
+    let recipient = match keys.agreement_key(RECIPIENT).map_err(domain)? {
+        Some(key) => key,
+        None => {
+            let key = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
+            keys.put_agreement_key(RECIPIENT, &key).map_err(domain)?;
+            key
+        }
+    };
     let answer = Answer {
+        recipient: recipient.public_key(),
         invitation,
         offer,
         standing,
@@ -711,7 +724,14 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
         answer: answer.digest()?,
         approval,
         journal: endpoint.identity_notices().await.map_err(domain)?,
-        openings: endpoint.consent_openings().await.map_err(domain)?,
+        openings: rtk_crypto::hpke_seal(
+            &answer.recipient,
+            OPENINGS,
+            &answer.digest()?,
+            &rtk_codec::to_vec(&endpoint.consent_openings().await.map_err(domain)?)
+                .map_err(domain)?,
+        )
+        .map_err(domain)?,
         pending,
         unconfirmed,
     };
@@ -930,6 +950,14 @@ pub async fn take_on(
         ));
     }
     let endpoint = runtime.endpoint();
+    let recipient = runtime
+        .identity_keys()?
+        .agreement_key(RECIPIENT)
+        .map_err(domain)?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "second device consent key"))?;
+    let bytes = rtk_crypto::hpke_open(&recipient, OPENINGS, &handover.answer, &handover.openings)
+        .map_err(domain)?;
+    let openings: Vec<rtk_proto::ConsentOpening> = rtk_codec::from_slice(&bytes).map_err(domain)?;
     // A run that was cut off after this step finds the identity installed, and goes on.
     let identity = match endpoint.identity().await {
         Ok(identity) if identity.certificate == handover.approval.certificate => identity,
@@ -937,7 +965,7 @@ pub async fn take_on(
     };
     runtime.save_bootstrap(identity)?;
     endpoint
-        .take_consent_openings(handover.openings)
+        .take_consent_openings(openings)
         .await
         .map_err(domain)?;
     endpoint
