@@ -1497,6 +1497,8 @@ impl EffectRunner {
                         // attempt and its evidence gap are settled by the reconciler's record.
                         log.record = None;
                         log.key_started = None;
+                        log.duplicates = 0;
+                        log.response = None;
                         log.disclosure = None;
                         log.approvals.clear();
                         log.record_acked = false;
@@ -2899,6 +2901,38 @@ fn take_over_latest(
     Ok(true)
 }
 
+fn attempt_position(ctx:&Ctx<'_>, space:SpaceId, attempt:AttemptId)->Result<Option<Seq>> {
+    ctx.tx.get("attempt-position",&crate::evidence::outcome_key(space,attempt))
+}
+
+fn last_closed_position(ctx:&Ctx<'_>, space:SpaceId, request:RequestId)->Result<Option<Seq>> {
+    let mut last_closed = None;
+    for resolution in resolutions(ctx, space, request)? {
+        if resolution.resolution == Resolution::ConfirmedNotDone {
+            last_closed = last_closed.max(attempt_position(ctx, space, resolution.attempt_id)?);
+        }
+    }
+    Ok(last_closed)
+}
+
+impl EffectRunner {
+    async fn within_retention(&self, space:SpaceId, request:RequestId, effect:EffectId, retention:DurationMs, required:Option<AttemptId>) -> Result<bool> {
+        let records = self.attempt_copies(effect,true).await?;
+        self.endpoint.run(move |ctx| {
+            let closed = last_closed_position(ctx,space,request)?;
+            let mut present = required.is_none();
+            for record in records {
+                let a = record.statement;
+                if let Some(position) = attempt_position(ctx,space,a.attempt_id)?
+                    && Some(position) <= closed { continue; }
+                if ctx.now < a.time || ctx.now.saturating_since(a.time) >= retention { return Ok(false); }
+                present |= required == Some(a.attempt_id);
+            }
+            Ok(present)
+        }).await
+    }
+}
+
 /// §10.4 and §21.3. Another executor cannot tell which journaled
 /// permits were unused. Within one key epoch, every attempt after the
 /// first may have duplicated an earlier send. Keep a local count when
@@ -2912,18 +2946,7 @@ fn inherit_attempt_history(
         return Ok(());
     };
     let class = latest.statement.effect_class;
-    let position = |attempt| {
-        ctx.tx.get::<Seq>(
-            "attempt-position",
-            &crate::evidence::outcome_key(log.space, attempt),
-        )
-    };
-    let mut last_closed = None;
-    for resolution in resolutions(ctx, log.space, log.request)? {
-        if resolution.resolution == Resolution::ConfirmedNotDone {
-            last_closed = last_closed.max(position(resolution.attempt_id)?);
-        }
-    }
+    let last_closed = last_closed_position(ctx, log.space, log.request)?;
     let mut sends = 0_u64;
     let mut first = None;
     for record in records {
@@ -2931,7 +2954,7 @@ fn inherit_attempt_history(
         if attempt.request_id == log.request
             && attempt.effect_id == log.effect
             && attempt.effect_class == class
-            && let Some(seq) = position(attempt.attempt_id)?
+            && let Some(seq) = attempt_position(ctx,log.space,attempt.attempt_id)?
             && Some(seq) > last_closed
         {
             let start = (seq, attempt.time);
@@ -2942,10 +2965,10 @@ fn inherit_attempt_history(
     if class == EffectClass::E2
         && let Some((_, at)) = first
     {
-        log.key_started = Some(log.key_started.map_or(at, |prior| prior.min(at)));
+        log.key_started = Some(if last_closed.is_some() { at } else { log.key_started.map_or(at, |prior| prior.min(at)) });
     }
     if log.record.as_ref() != Some(latest) {
-        log.duplicates = log.duplicates.max(sends.saturating_sub(1));
+        log.duplicates = sends.saturating_sub(1);
     }
     Ok(())
 }
@@ -3191,17 +3214,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
             };
             replay.remaining = left;
-            let now = self.runner.endpoint.now();
-            if self
-                .runner
-                .attempt_copies(log.effect, true)
-                .await?
-                .iter()
-                .any(|r| {
-                    now < r.statement.time
-                        || now.saturating_since(r.statement.time) >= contract.retention
-                })
-            {
+            if !self.runner.within_retention(space,request,log.effect,contract.retention,None).await? {
                 return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
             }
         }

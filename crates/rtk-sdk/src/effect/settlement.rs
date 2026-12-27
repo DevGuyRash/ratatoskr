@@ -147,16 +147,7 @@ impl EffectRunner {
             if shown.resolution == Resolution::ConfirmedNotDone {
                 // A forgotten key cannot prove absence. Count from the first attempt,
                 // including earlier sends and other holders, never the last retry.
-                let records = self.attempt_copies(log.effect, true).await?;
-                let now = self.endpoint.now();
-                if !records
-                    .iter()
-                    .any(|r| r.statement.attempt_id == asked.attempt)
-                    || records.iter().any(|r| {
-                        now < r.statement.time
-                            || now.saturating_since(r.statement.time) >= contract.retention
-                    })
-                {
+                if !self.within_retention(space,request,log.effect,contract.retention,Some(asked.attempt)).await? {
                     return Ok(false);
                 }
             }
