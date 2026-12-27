@@ -811,7 +811,11 @@ impl Endpoint {
                         if approver != me && !policy.holds_at(me, "space:admin", ctx.now) {
                             return Err(Outcome::CasConflict.into());
                         }
-                        permission::end_elsewhere(ctx, pending.space, pending.requester, true)?;
+                        if permission::end_elsewhere(ctx, pending.space, pending.requester, true)?
+                            == crate::Withdrawn::Here
+                        {
+                            return Err(Outcome::NotFound.into());
+                        }
                         // The device that approved it refuses the requester.
                         return settle(ctx, &pending).map(|()| None);
                     }

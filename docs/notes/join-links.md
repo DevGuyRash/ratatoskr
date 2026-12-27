@@ -76,7 +76,7 @@ One reservation has a record at each of three places. The **broker** holds `tick
 
 A withdrawal or a removal by another member counts when the space sequenced it, even if the creator catches up after T. While the creator is still telling the redeemer that an invitation lapsed, both `decide_redemption(false)` and `end_invitations` can turn that lapse into a no. Once the exchange ends, the lapse alone bars nobody.
 
-Even when no other device would heed a withdrawal, withdrawing an ordinary invitation also ends this device’s open invitations by link to that person in the same space. Each device whose link invitation was withdrawn is barred from using that link again.
+Withdrawing an ordinary invitation made by `invite` or `invite_member` also ends this device’s open invitations by link to that person in the same space. When no other device would heed the withdrawal, the caller hears `Here`. Each device whose link invitation was withdrawn is barred from using that link again.
 
 An accepted Add stands. A local attempt to take back that admission returns `cas-conflict`. An ordinary invitation to the same guest, even one made before the guest joined, can still be withdrawn. If another device of the inviter or, for an administrator, any other member device can act, `withdraw_invitation` returns `OnItsWay` even when this device found nothing open. An administrator can also decline an approved request from another device of that guest. The guest stays in.
 

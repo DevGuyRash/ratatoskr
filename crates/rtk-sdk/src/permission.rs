@@ -15,11 +15,11 @@ use rtk_types::{DeviceId, LinkId, Outcome, PrincipalId, RequestId, SpaceId, Time
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-use crate::Result;
 use crate::endpoint::Ctx;
 use crate::outbox::OutboxId;
 use crate::receive::verdict;
 use crate::space::{self, CommitPurpose, Invitation, InvitationDigest, SpaceRecord};
+use crate::{Result, Withdrawn};
 
 /// By space, person and invitation.
 const PERMISSION: &str = "admission-permission";
@@ -409,14 +409,14 @@ struct AdmissionsEnded {
     person: PrincipalId,
 }
 
-/// A guest can still have an ordinary invitation or an approval for another device.
+/// Return whether this device ended an invitation or approval, even for a guest.
 /// An empty local search is conclusive only if the caller found nothing and no other device can act.
 fn end_person(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     person: PrincipalId,
     allow_empty_guest: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let invited = crate::link_join::withdraw_invitations(ctx, space, person)?;
     let open = end(ctx, space, Which::Person(person))?;
     if !allow_empty_guest
@@ -426,33 +426,38 @@ fn end_person(
     {
         return Err(Outcome::CasConflict.into());
     }
-    Ok(())
+    Ok(invited || open)
 }
 
 /// End every way into `space` that is open to `person`, whichever device opened it. A holder of
 /// `space:admin` ends everybody's, anybody else what this person's other devices permitted.
-/// `not-found` where no other device would heed it.
+/// `not-found` when nothing ended here and no other device would heed it.
 pub(crate) fn end_elsewhere(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     person: PrincipalId,
     known_open: bool,
-) -> Result<()> {
+) -> Result<Withdrawn> {
     let (me, record) = (ctx.principal()?, space::load(ctx.tx, space)?);
     let everybodys = record.policy.holds_at(me, "space:admin", ctx.now);
     let heeded = space::roster(ctx, space)?
         .iter()
         .any(|member| member.device != ctx.inner.device && (everybodys || member.principal == me));
-    end_person(ctx, space, person, known_open || heeded)?;
+    let ended = end_person(ctx, space, person, known_open || heeded)?;
     if !heeded {
-        return Err(Outcome::NotFound.into());
+        return if known_open || ended {
+            Ok(Withdrawn::Here)
+        } else {
+            Err(Outcome::NotFound.into())
+        };
     }
     // What they asked and nobody decided is no permission: it stays for whoever may decide it.
     let payload = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
         name: ENDED_CONTROL.into(),
         body: rtk_codec::to_vec(&AdmissionsEnded { person })?,
     });
-    crate::outbox::queue(ctx, crate::Compose::new(space, record.main_thread, payload)).map(drop)
+    crate::outbox::queue(ctx, crate::Compose::new(space, record.main_thread, payload))?;
+    Ok(Withdrawn::OnItsWay)
 }
 /// Another member ended what lets a person in. It changes nothing members agree on: whether it is
 /// heeded is each device's own matter.
@@ -586,7 +591,7 @@ impl crate::Endpoint {
     /// End every invitation of this device that lets `person` into `space`, and every approval of
     /// what they asked. `cas-conflict` during an Add or for a guest with nothing open.
     pub async fn end_invitations(&self, space: SpaceId, person: PrincipalId) -> Result<()> {
-        self.run_changed(move |ctx| end_person(ctx, space, person, false))
+        self.run_changed(move |ctx| end_person(ctx, space, person, false).map(drop))
             .await
     }
 }
