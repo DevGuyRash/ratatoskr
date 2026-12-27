@@ -3502,11 +3502,92 @@ async fn host_ingest() {
 fn a_caller_makes_contained_veiled_and_counted_uses_through_the_local_api() {
     world::on_large_stack(uses_of_every_form);
 }
+#[cfg(feature = "test-support")]
+#[test]
+fn secret_ends_during_delivery() {
+    world::on_large_stack(|| delivery_loses_authority(true));
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn policy_tightens_during_delivery() {
+    world::on_large_stack(|| delivery_loses_authority(false));
+}
+
+#[cfg(feature = "test-support")]
+async fn delivery_loses_authority(end_secret: bool) {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.grant(&["secret:use"]).await;
+    let origin = r.url.strip_suffix("/hook").unwrap().to_owned();
+    let custody = Custody::claiming(
+        rtk_types::CustodianClass::Sc1,
+        &r.base.world.ca,
+        std::slice::from_ref(&origin),
+    )
+    .await;
+    let mut context = (*r.alice.context).clone();
+    let handle = custody
+        .secret(
+            &context.state_dir,
+            &r.base.alice,
+            r.base.space,
+            rtk_types::SecretKind::MacKey,
+            shared_secret(&random()).as_bytes(),
+            vec![deliveries(&origin, "/hook")],
+        )
+        .await;
+    context.custodian = Some(rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+        custody.remote(&context.state_dir, true).await,
+    )));
+    let context = Arc::new(context);
+    let call = async || {
+        use_through_api(
+            &context,
+            r.base.space,
+            handle,
+            21,
+            "bound:webhook-v1:deliver_event",
+            serde_json::json!({
+                "parameters":{"path":"/hook","msg_id":"event-3","repeat":false},
+                "content_base64":data_encoding::BASE64.encode(written("event-3"))
+            }),
+        )
+        .await
+    };
+    r.sink.queue_reply(Answer::Delay(Duration::from_secs(3)));
+    let (first, ()) = tokio::join!(call(), async {
+        assert_eq!(r.sink.wait_for(1, PATIENCE).await.len(), 1);
+        if end_secret {
+            rtkd_core::ops::dispatch(
+                rtk_api::OperationId::SecretRevoke,
+                rtk_api::Request::SecretRevoke(rtk_api::dto::SecretRequest { handle }),
+                context.clone(),
+            )
+            .await
+            .unwrap();
+        } else {
+            r.base
+                .grant(&r.base.alice, |rights| {
+                    assert!(rights.remove(&rtk_policy::Right::new("secret:use").unwrap()));
+                })
+                .await;
+        }
+    });
+    let again = call().await;
+    assert_eq!(r.sink.deliveries().len(), 1);
+    for reply in [&first, &again] {
+        assert!(
+            matches!(reply, Reply::Reported { outcome: Outcome::OutcomeUnknown { .. }, reason: Some(reason), .. } if !reason.is_empty()),
+            "first {first:?}, repeat {again:?}"
+        );
+    }
+    drop(context);
+    r.close().await;
+}
+
 /// One `secret.use` of the local API, under the request ID that `id` stands for.
-#[cfg(all(
-    feature = "test-support",
-    any(feature = "egress-proxy", feature = "adapter-llm")
-))]
+#[cfg(feature = "test-support")]
 async fn use_through_api(
     context: &Arc<rtkd_core::ops::DispatchContext>,
     space: SpaceId,

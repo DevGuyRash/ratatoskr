@@ -5821,6 +5821,12 @@ where
             .is_none()
     );
     assert_eq!(fake.counts().requests, 1);
+    let recovered = runner.run(&a, space, request, &system).await.unwrap();
+    assert!(matches!(
+        bound::projection(recovered),
+        Err(Outcome::OutcomeUnknown { .. })
+    ));
+    assert_eq!(fake.counts().requests, 1);
     a.close().await;
     b.close().await;
 }
