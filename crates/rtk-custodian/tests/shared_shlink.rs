@@ -232,9 +232,7 @@ async fn shared_uses_check_the_pinned_version_before_sending() {
     refusal(&i.create(&i.owner, "principal-own-instance").await);
     assert_eq!(i.fake.authenticated_requests(), 0);
     done(&i.create(&i.personal, "principal-own-instance").await);
-    let Some(version) = rtk_links::shortener::SHARED_VERSIONS.first() else {
-        return;
-    };
+    let version = "4.5.0";
     i.fake.set_version(version);
     let (a, b) = tokio::join!(i.create(&i.owner, SHARED), i.create(&i.owner, SHARED));
     assert_ne!(done(&a), done(&b));
@@ -250,7 +248,17 @@ async fn shared_uses_check_the_pinned_version_before_sending() {
         i.fake.set_version("rtk-shlink-fake-2");
         let denied = i.send(&i.owner, operation, fields.clone()).await;
         assert!(denied.before_call);
-        refusal(&denied);
+        assert_eq!(refusal(&denied), refusal(&missing));
+        assert!(
+            denied
+                .ledger
+                .as_ref()
+                .unwrap()
+                .verify(&i.holder.identity().statement_key)
+                .unwrap()
+                .stamp
+                .is_none()
+        );
         assert_eq!(i.fake.authenticated_requests(), before);
         i.fake.set_version(version);
         let output = done(&i.send(&i.owner, operation, fields.clone()).await);

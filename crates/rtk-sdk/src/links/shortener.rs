@@ -208,6 +208,12 @@ impl<S: ExternalSystem> ExternalSystem for Bound<'_, S> {
                 LookupAnswer::NotFound => return self.inner.call(permit, op, args).await,
                 // No DELETE was attempted. Recovery of an earlier ambiguous
                 // DELETE still uses lookup() directly and remains unresolved.
+                LookupAnswer::Refused(outcome) => {
+                    return CallResult::Refused(ExternalResponse {
+                        status: None,
+                        body: outcome.to_string().into_bytes(),
+                    });
+                }
                 _ => return CallResult::NotSent,
             }
         }

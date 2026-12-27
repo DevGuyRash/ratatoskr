@@ -485,8 +485,12 @@ impl<U: ShlinkUse> Shortener<U> {
             ),
         ]);
         let answer = self.uses.perform(LOOKUP, parameters, permit).await?;
-        let rtk_proto::UseResult::Done { output, .. } = answer.result else {
-            return Ok(None);
+        let output = match answer.result {
+            rtk_proto::UseResult::Done { output, .. } => output,
+            rtk_proto::UseResult::Refused(outcome) if answer.before_call => {
+                return Err(Error::refused(outcome, "shortener lookup refused"));
+            }
+            _ => return Ok(None),
         };
         #[derive(Deserialize)]
         struct Projected {
@@ -613,6 +617,7 @@ impl<U: ShlinkUse> rtk_sdk::ExternalSystem for Shortener<U> {
                 body: Vec::new(),
             }),
             Ok(Some(true)) => LookupAnswer::NotFound,
+            Err(error) => LookupAnswer::Refused(error.outcome()),
             _ => LookupAnswer::Unknown,
         }
     }

@@ -904,6 +904,12 @@ mod shortening {
     use rtkd_core::link_duties::{ShlinkAnswer, ShlinkUse, Shortener};
     use std::collections::BTreeMap;
 
+    fn unlisted() -> Outcome {
+        Outcome::SecretUseDenied {
+            reason: Some(rtk_types::SecretUseDeniedReason::UnlistedShlink),
+        }
+    }
+
     struct FakeCustody {
         network: Network,
         origin: String,
@@ -930,7 +936,7 @@ mod shortening {
         ) -> rtkd_core::Result<ShlinkAnswer> {
             if self.refuse == Some(operation) {
                 return Ok(ShlinkAnswer {
-                    result: rtk_proto::UseResult::Refused(Outcome::PolicyDenied),
+                    result: rtk_proto::UseResult::Refused(unlisted()),
                     before_call: true,
                 });
             }
@@ -1279,10 +1285,7 @@ mod shortening {
         let link = create().await;
         let short = client.shorten_link(link, &system).await.unwrap();
         client.revoke_link(space, link).await.unwrap();
-        for (operation, expected) in [
-            ("lookup", Outcome::TargetUnavailable),
-            ("delete", Outcome::PolicyDenied),
-        ] {
+        for operation in ["lookup", "delete"] {
             let blocked = Shortener::new(
                 FakeCustody {
                     refuse: Some(operation),
@@ -1292,7 +1295,7 @@ mod shortening {
             )
             .for_deletion(runtime.endpoint());
             let error = client.unshorten_link(link, &blocked).await.unwrap_err();
-            assert_eq!(rtk_types::HasOutcome::outcome(&error), expected);
+            assert_eq!(rtk_types::HasOutcome::outcome(&error), unlisted());
             assert_eq!(redirects(short.as_str().to_owned()).await, 302);
         }
         let (pending, address) = (link, short);

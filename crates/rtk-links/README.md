@@ -80,7 +80,7 @@ Classification is E2 only when exact-slug lookup and retention satisfy the deliv
 
 ## Shared Shlink releases
 
-No release is listed yet. For each candidate, pin the published Linux amd64 Shlink image digest and expected health version in `tests/shlink_image.sh`. Run `cargo test -p rtk-links --test shlink_image -- --ignored` on a GitHub Actions runner with Docker. Keep a case per listed release. Only after all five ownership checks and their owner controls pass, add that exact health version to `SHARED_VERSIONS` in `src/shortener.rs` and record the version and digest here. Leave failures personal-only. See [operator duties](../rtk-custodian/README.md#shared-shlink).
+Shlink 4.5.0 (`shlinkio/shlink@sha256:88f29e07c885b8cd3edf90b636a4bd74d2f5511fe8ff35d0c73491e1367090d8`) [passed on GitHub](https://github.com/DevGuyRash/ratatoskr/actions/runs/52124524005). For each candidate, pin the published Linux amd64 Shlink image digest and expected health version in `tests/shlink_image.sh`. Run `cargo test -p rtk-links --test shlink_image -- --ignored` on a GitHub Actions runner with Docker. Keep a case per listed release. Only after all five ownership checks and their owner controls pass, add that exact health version to `SHARED_VERSIONS` in `src/shortener.rs` and record the version and digest here. Leave failures personal-only. See [operator duties](../rtk-custodian/README.md#shared-shlink).
 
 ## Verification and remaining assembly
 

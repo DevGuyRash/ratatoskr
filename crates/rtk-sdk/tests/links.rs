@@ -4343,11 +4343,9 @@ mod shortener {
 
         // The endpoint shortens the live link through its custodian, once.
         let mut custody = shop.custody(false, false);
-        let version = rtk_links::shortener::SHARED_VERSIONS.first();
-        if let Some(version) = version {
-            shop.fake.set_version(version);
-            custody.shared = true;
-        }
+        let version = "4.5.0";
+        shop.fake.set_version(version);
+        custody.shared = true;
         let short = shop
             .world
             .client
@@ -4417,7 +4415,7 @@ mod shortener {
             404
         );
         assert_eq!(alice.links_to_unshorten().await.unwrap(), vec![link]);
-        if let Some(version) = version {
+        {
             let before = shop.fake.authenticated_requests();
             assert_eq!(
                 shop.world

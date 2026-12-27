@@ -15,7 +15,7 @@ use std::future::Future;
 use zeroize::Zeroizing;
 
 /// Releases qualified by tests/shlink_image.sh (Appendix E5).
-pub const SHARED_VERSIONS: &[&str] = &[];
+pub const SHARED_VERSIONS: &[&str] = &["4.5.0"];
 
 pub enum Hosting {
     OwnInstance,
