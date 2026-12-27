@@ -45,6 +45,7 @@ mod objections;
 mod openpgp;
 mod org;
 mod pairing;
+mod recertification;
 mod recovery;
 mod renewal;
 mod rotation;
@@ -110,6 +111,9 @@ pub use org::{
     check_external_binding_lifetime,
 };
 pub use pairing::pairing;
+pub use recertification::{
+    CarriedDecision, IdentitySequenced, recertified, same_statement as same_decision,
+};
 pub use recovery::{
     BACKUP_KEY_BINDING, BackupKeyBinding, CodeChangeRequest, KeyAdmissionStatus, RecoveryAuthority,
     RecoveryCode, RecoveryCodeStore, RecoveryDecision, RecoveryEvent, RecoveryEventKind,

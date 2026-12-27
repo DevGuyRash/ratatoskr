@@ -844,6 +844,9 @@ where
         let now = entries
             .last()
             .map_or(shared.now(), |entry| shared.now().max(entry.sequenced_at));
+        let entries = rtk_identity::recertified(&entries, principal, |cert, time| {
+            root.vouched(cert, time).is_ok()
+        });
         let mut checked = recorded(first, credential, root, &entries, now)
             .map_err(|error| BrokerError::refused(error.outcome()))?;
         for (position, at, event, record, present) in journaled {

@@ -276,7 +276,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         principal: PrincipalId,
         entries: &[JournaledIdentity],
     ) -> Result<Option<JournalStanding>> {
-        self.follow_journal_with(principal, entries, |context, now| {
+        self.follow_journal_with(principal, entries, |entries, context, now| {
             rtk_identity::replay_identity(entries, context, now).map_err(Into::into)
         })
         .await
@@ -289,6 +289,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         principal: PrincipalId,
         entries: &[JournaledIdentity],
         replay: impl FnOnce(
+            &[JournaledIdentity],
             &IdentityContext<'_>,
             rtk_types::Timestamp,
         ) -> Result<rtk_identity::IdentityState>,
@@ -299,6 +300,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if held.revoked {
             return Err(missing());
         }
+        let current = rtk_identity::recertified(entries, principal, |cert, time| {
+            cert.key == self.configuration().authority.key && self.root.vouched(cert, time).is_ok()
+        });
+        let entries = current.as_ref();
         let history = self.device_history(principal).await?;
         let binding =
             rtk_identity::history::first_binding(entries, &held.enrollment.certificate.statement);
@@ -343,7 +348,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     recorded: &[],
                     verifier: None,
                 };
-                replay(&context, now)
+                replay(entries, &context, now)
             })
             .transpose()?;
 

@@ -356,38 +356,33 @@ pub(crate) fn entries(
     principal: PrincipalId,
     own: bool,
 ) -> Result<Vec<JournaledIdentity>> {
-    let store = if own {
-        kind::IDENTITY_JOURNAL
-    } else {
-        kind::IDENTITY_NOTICE
-    };
     let mut entries = Vec::new();
-    let notices: Vec<_> = tx
-        .scan::<IdentityNotice>(store, principal.as_bytes())?
-        .into_iter()
-        .map(|(_, notice)| notice)
-        .collect();
-    let mut carried = crate::org_reissue::from_journal(tx, principal, &notices)?;
-    for notice in notices {
+    let mut replacements = false;
+    for notice in entries_of(tx, principal, own)? {
         let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
             continue;
         };
-        let at = &notice.receipt.statement;
-        let mut event = crate::org_reissue::carried(tx, at, event)?;
-        if let IdentityEvent::Record(old) = &event
-            && let Some(new) = carried.remove(&at.position)
-            && new.at == *at
-            && crate::org_reissue::same_statement(old, &new.record)
-        {
-            event = IdentityEvent::Record(new.record);
-        }
-        entries.push(JournaledIdentity {
-            position: notice.receipt.statement.position,
-            sequenced_at: notice.receipt.statement.sequenced_at,
+        replacements |= matches!(
             event,
+            IdentityEvent::Record(IdentityRecord::Recertified { .. })
+        );
+        let at = &notice.receipt.statement;
+        entries.push(JournaledIdentity {
+            position: at.position,
+            sequenced_at: at.sequenced_at,
+            event: crate::org_reissue::carried(tx, at, event)?,
         });
     }
     entries.sort_by_key(|entry| entry.position);
+    if replacements
+        && let Some(facts) = crate::facts::load(tx, principal)?
+        && let std::borrow::Cow::Owned(updated) =
+            rtk_identity::recertified(&entries, principal, |cert, _| {
+                cert.key == facts.authority.key && cert.org == facts.authority.org
+            })
+    {
+        return Ok(updated);
+    }
     Ok(entries)
 }
 

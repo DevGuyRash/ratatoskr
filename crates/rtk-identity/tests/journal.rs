@@ -533,6 +533,92 @@ fn a_root_changed_since_takes_back_no_veto() {
     custody.verify(p.id, &p.rotated().0).unwrap();
 }
 
+/// §18.6 A reader starting with only the replacement root must apply the
+/// objection in its original window, even if re-signed long after it closed.
+#[test]
+fn a_new_reader_uses_a_recertified_veto_only_at_its_receipt() {
+    let mut p = Principal::new();
+    let set = p.set(1);
+    let change = p.change(4, &[&p.controllers[0]], 10);
+    let record = IdentityRecord::AuthorityVeto {
+        veto: Signed::sign(
+            IdentityAuthorityVeto {
+                principal: p.id,
+                change: change.digest().unwrap(),
+            },
+            &p.authority,
+        )
+        .unwrap(),
+        authority: p.certificate.clone(),
+    };
+    let original = IdentityEvent::Record(record.clone());
+    let mut rng = SeededRng::from_u64(4150);
+    let root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let key = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    p.root = OrgRoot::new(p.org, root.verifying_key());
+    let certificate = IdentityAuthorityKeyCertificate::sign(
+        p.org,
+        key.verifying_key(),
+        at(1),
+        at(10_000 * HOUR),
+        &root,
+    )
+    .unwrap();
+    let decision = CarriedDecision {
+        at: IdentitySequenced {
+            principal: p.id,
+            position: 2,
+            sequenced_at: at(11 * HOUR),
+            event: original.to_authority().unwrap().dedup_key().unwrap().0,
+        },
+        record,
+    }
+    .reissue(&key, &certificate)
+    .unwrap();
+    for matches_receipt in [false, true] {
+        let mut carried = decision.clone();
+        if !matches_receipt {
+            carried.at.event[0] ^= 1;
+        }
+        let entries = [
+            JournaledIdentity {
+                position: 1,
+                sequenced_at: at(10 * HOUR),
+                event: IdentityEvent::Statement(change.clone()),
+            },
+            JournaledIdentity {
+                position: 2,
+                sequenced_at: at(11 * HOUR),
+                event: original.clone(),
+            },
+            JournaledIdentity {
+                position: 3,
+                sequenced_at: at(99 * HOUR),
+                event: IdentityEvent::Record(IdentityRecord::Recertified {
+                    principal: p.id,
+                    decision: rtk_codec::to_vec(&carried).unwrap(),
+                }),
+            },
+        ];
+        let current = recertified(&entries, p.id, |cert, time| {
+            p.root.vouched(cert, time).is_ok()
+        });
+        let replay = p.replay(
+            &set,
+            &[
+                (10 * HOUR, current[0].event.clone()),
+                (11 * HOUR, current[1].event.clone()),
+            ],
+            &[],
+            100 * HOUR,
+        );
+        assert_eq!(
+            state(&replay, &change) == StatementState::Vetoed,
+            matches_receipt
+        );
+    }
+}
+
 /// §4.6, §18.6: a principal the org re-issued has ended, and a set it re-established is in force,
 /// whatever root the org has when the journal is read again.
 #[test]

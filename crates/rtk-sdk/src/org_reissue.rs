@@ -5,12 +5,11 @@ use crate::endpoint::{Ctx, IDENTITY};
 use crate::store::kind;
 use crate::{Endpoint, Result, SdkError};
 use rtk_broker::wire::IdentitySequenced;
-use rtk_crypto::{SigningKey, VerifyingKey};
+use rtk_crypto::VerifyingKey;
 use rtk_identity::{Expulsion, IdentityAuthorityKeyCertificate, LinkApproval};
-use rtk_identity::{IdentityEvent, IdentityRecord, RecoveryEventKind};
+use rtk_identity::{IdentityEvent, IdentityRecord};
 use rtk_proto::{PrincipalCredential, Signed};
 use rtk_types::{DeviceId, DurationMs, Outcome, Timestamp};
-use serde::{Deserialize, Serialize};
 
 /// The longest lifetime a renewal gives a credential. One dated further ahead is not this
 /// authority's work.
@@ -29,88 +28,9 @@ pub struct IssuedCredential {
     pub altered: bool,
 }
 
-/// A replacement signature over the original decision. It is usable only
-/// alongside the matching verified notice at its original journal point (§4.6, §12.9).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CarriedDecision {
-    pub at: IdentitySequenced,
-    pub record: IdentityRecord,
-}
+pub use rtk_identity::CarriedDecision;
 
 const DECISIONS: &str = "reissued-authority-decision";
-
-impl CarriedDecision {
-    /// Verify the exact statement and its scope before signing it again or adopting it.
-    pub fn verify(&self, key: &VerifyingKey) -> Result<&IdentityAuthorityKeyCertificate> {
-        if self.at.principal != self.record.principal() || self.at.position == 0 {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        let certificate = match &self.record {
-            IdentityRecord::AuthorityVeto { veto, authority } => {
-                veto.verify(key)?;
-                authority
-            }
-            IdentityRecord::Recovery {
-                announcement,
-                authority: Some(authority),
-                certificate: None,
-                controllers: None,
-                code: None,
-            } if matches!(
-                announcement.statement.kind,
-                RecoveryEventKind::IdentityReissued | RecoveryEventKind::ControllerSetReestablished
-            ) && announcement.statement.signer
-                == rtk_identity::AnnouncementSigner::Authority
-                && announcement.statement.org == Some(authority.org) =>
-            {
-                announcement.verify(key)?;
-                authority
-            }
-            _ => return Err(Outcome::PolicyDenied.into()),
-        };
-        if certificate.key != *key {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        Ok(certificate)
-    }
-
-    /// After a compromise keep protective objections, but require an explicit
-    /// choice for each suspect transfer of identity or controller authority.
-    pub fn retain_under(
-        &self,
-        old: &rtk_identity::OrgRoot,
-        keep: &[(rtk_types::PrincipalId, u64)],
-    ) -> bool {
-        matches!(self.record, IdentityRecord::AuthorityVeto { .. })
-            || !old.statement_is_suspect(self.at.sequenced_at)
-            || keep.contains(&(self.at.principal, self.at.position))
-    }
-
-    /// Give the same statement the new authority's signature. Never move its window.
-    pub fn reissue(
-        mut self,
-        key: &SigningKey,
-        certificate: &IdentityAuthorityKeyCertificate,
-    ) -> Result<Self> {
-        match &mut self.record {
-            IdentityRecord::AuthorityVeto { veto, authority } => {
-                *veto = Signed::sign(veto.statement.clone(), key)?;
-                *authority = certificate.clone();
-            }
-            IdentityRecord::Recovery {
-                announcement,
-                authority,
-                ..
-            } => {
-                *announcement = Signed::sign(announcement.statement.clone(), key)?;
-                *authority = Some(certificate.clone());
-            }
-            _ => return Err(Outcome::PolicyDenied.into()),
-        }
-        self.verify(&certificate.key)?;
-        Ok(self)
-    }
-}
 
 fn decision_key(at: &IdentitySequenced) -> Vec<u8> {
     crate::identity_journal::position_key(at.principal, at.position)
@@ -135,65 +55,17 @@ pub(crate) fn carried(
     let Some(new) = tx.get::<CarriedDecision>(DECISIONS, &decision_key(at))? else {
         return Ok(event);
     };
-    if new.at != *at || !same_statement(old, &new.record) {
+    if new.at != *at || !rtk_identity::same_decision(old, &new.record) {
         return Err(Outcome::PolicyInputStale.into());
     }
+    // A later replacement may have arrived through the journal alone.
+    // Never obscure the original receipt with an older local signature.
+    if crate::facts::load(tx, at.principal)?
+        .is_some_and(|facts| new.verify(&facts.authority.key).is_err())
+    {
+        return Ok(event);
+    }
     Ok(IdentityEvent::Record(new.record))
-}
-
-pub(crate) fn same_statement(old: &IdentityRecord, new: &IdentityRecord) -> bool {
-    match (old, new) {
-        (
-            IdentityRecord::AuthorityVeto { veto: a, .. },
-            IdentityRecord::AuthorityVeto { veto: b, .. },
-        ) => a.statement == b.statement,
-        (
-            IdentityRecord::Recovery {
-                announcement: a,
-                certificate: None,
-                controllers: None,
-                code: None,
-                ..
-            },
-            IdentityRecord::Recovery {
-                announcement: b, ..
-            },
-        ) => a.statement == b.statement,
-        _ => false,
-    }
-}
-
-/// A handover can deliver the two receipts in either order. Only a signature
-/// from this principal's current authority over the identical decision can
-/// substitute for the original. Leave the raw receipts untouched.
-pub(crate) fn from_journal(
-    tx: &crate::store::Tx<'_>,
-    principal: rtk_types::PrincipalId,
-    notices: &[crate::IdentityNotice],
-) -> Result<std::collections::BTreeMap<u64, CarriedDecision>> {
-    let mut found = std::collections::BTreeMap::new();
-    let Some(facts) = crate::facts::load(tx, principal)? else {
-        return Ok(found);
-    };
-    for notice in notices {
-        let Ok(Some(IdentityEvent::Record(IdentityRecord::Recertified { decision, .. }))) =
-            IdentityEvent::from_authority(&notice.event)
-        else {
-            continue;
-        };
-        let Ok(new) = rtk_codec::from_slice::<CarriedDecision>(&decision) else {
-            continue;
-        };
-        if new.at.principal == principal
-            && new.at.position < notice.receipt.statement.position
-            && new
-                .verify(&facts.authority.key)
-                .is_ok_and(|cert| cert.org == facts.authority.org)
-        {
-            found.insert(new.at.position, new);
-        }
-    }
-    Ok(found)
 }
 
 impl Endpoint {
@@ -219,11 +91,24 @@ impl Endpoint {
                     principal,
                     principal == ctx.principal()?,
                 )?;
-                let published = from_journal(ctx.tx, principal, &notices)?;
+                let published: std::collections::BTreeSet<_> = notices
+                    .iter()
+                    .filter_map(|notice| {
+                        let IdentityEvent::Record(IdentityRecord::Recertified { decision, .. }) =
+                            IdentityEvent::from_authority(&notice.event).ok()??
+                        else {
+                            return None;
+                        };
+                        Some(decision)
+                    })
+                    .collect();
                 Ok(held
                     .into_iter()
                     .map(|(_, d)| d)
-                    .filter(|d| d.verify(&key).is_ok() && published.get(&d.at.position) != Some(d))
+                    .filter(|d| {
+                        d.verify(&key).is_ok()
+                            && !rtk_codec::to_vec(d).is_ok_and(|word| published.contains(&word))
+                    })
                     .collect::<Vec<_>>())
             })
             .await?;

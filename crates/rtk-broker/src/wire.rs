@@ -1724,29 +1724,7 @@ pub struct AuthorityAccess {
     pub authority: rtk_identity::IdentityAuthorityKeyCertificate,
 }
 
-/// Where and when the principal's sequencer journaled an identity event. The objection window
-/// of a statement starts at `sequenced_at`, never at a signer's timestamp (§4.11, §12.9).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdentitySequenced {
-    /// The principal whose journal holds the event.
-    pub principal: PrincipalId,
-    /// The event's position in that journal.
-    pub position: u64,
-    /// The event's journal deduplication digest
-    /// ([`AuthorityEvent::dedup_key`](rtk_proto::AuthorityEvent::dedup_key)).
-    pub event: [u8; 32],
-    /// The sequencer's time for the position.
-    pub sequenced_at: Timestamp,
-}
-
-impl rtk_proto::Statement for IdentitySequenced {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.broker.identity-sequenced",
-            rtk_crypto::KeyClass::Broker,
-        )
-    }
-}
+pub use rtk_identity::IdentitySequenced;
 
 /// The broker-signed receipt of a journaled identity event; a retry of the same event returns
 /// the receipt of its first commit.
