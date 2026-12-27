@@ -938,7 +938,7 @@ impl Endpoint {
     /// delete another recipient's ciphertext, and an attachment that another message here still
     /// has stays until that one burns too. The broker lets the device that uploaded an attachment
     /// delete it, and members with `burn`; for anybody else there is nothing to do. What fails for
-    /// another reason stays queued.
+    /// another reason stays queued. A protected file waits its turn again after the rest of the queue.
     pub async fn flush_blob_deletions<B: BlobTransport>(
         &self,
         blobs: &B,
@@ -946,8 +946,17 @@ impl Endpoint {
     ) -> Result<usize> {
         let pending = self
             .run(move |ctx| {
-                ctx.tx
-                    .scan_after::<(MessageRef, [u8; 32])>(DELETE, &[], None, limit.min(128))
+                let after = ctx.tx.get::<Vec<u8>>(DELETE_CURSOR, &[])?;
+                let page = |start| {
+                    ctx.tx
+                        .scan_after::<(MessageRef, [u8; 32])>(DELETE, &[], start, limit.min(128))
+                };
+                let pending = page(after.as_deref())?;
+                if pending.is_empty() && after.is_some() {
+                    ctx.tx.delete(DELETE_CURSOR, &[])?;
+                    return page(None);
+                }
+                Ok(pending)
             })
             .await?;
         let mut count = 0;
@@ -964,6 +973,11 @@ impl Endpoint {
             if !shared {
                 match blobs.delete(message.space, hash, message).await {
                     Ok(()) => count += 1,
+                    Err(error) if error.outcome() == Outcome::BurnConflictsRetentionFloor => {
+                        self.run(move |ctx| ctx.tx.put(DELETE_CURSOR, &[], &key))
+                            .await?;
+                        continue;
+                    }
                     Err(error)
                         if matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied) => {
                     }
@@ -977,6 +991,7 @@ impl Endpoint {
 }
 
 const REFS: &str = "attachment-refs";
+const DELETE_CURSOR: &str = "attachment-delete-cursor";
 const DELETE: &str = "attachment-delete";
 pub(crate) fn record(
     ctx: &Ctx<'_>,
