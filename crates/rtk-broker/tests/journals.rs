@@ -33,6 +33,7 @@ on_both! {
     only_the_authority_announces_a_recovery => recovery_by_a_device;
     each_recovery_takes_the_code_the_last_one_brought => recovery_codes;
     a_rotated_key_cannot_admit_another_device => rotated_key_owner;
+    a_linked_device_keeps_its_original_key_when_first_listed_after_rotation => linked_before_listing;
     order_review_recovery_after_reversed_changes => reversed_changes;
     a_settled_code_stays_in_force_without_the_device_that_settled => recovery_settled;
     a_recovery_is_contested_also_once_the_log_drops_its_device => recovery_dropped;
@@ -2717,6 +2718,72 @@ async fn reversed_changes(env: Env) {
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let (record, _) = recovery(&mut fresh(), &founder, &third);
     offered(&env, &mut session, record, true).await.unwrap();
+}
+
+async fn linked_before_listing(env: Env) {
+    use rtk_identity::{DeviceKeyRotation, DeviceProof, DeviceSetChange, IdentityRecord};
+    use rtk_proto::Admitter;
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let principal = founder.principal;
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let digest = listed(&env, &mut session, &[&founder], None, 0)
+        .await
+        .unwrap();
+    let mut linked = env.org.device_of(principal);
+    let original = certificate(
+        principal,
+        linked.device,
+        &linked.key,
+        Admitter::Device(founder.device),
+        &founder.key,
+    );
+    let admission = DeviceSetChange::Admitted {
+        proof: DeviceProof::direct(&original, &linked.key).unwrap(),
+        certificate: original,
+        signer: founder.key.verifying_key(),
+    };
+    offered(
+        &env,
+        &mut session,
+        IdentityRecord::DeviceSet(admission),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut other = env.org.device_of(principal);
+    let rotation =
+        DeviceKeyRotation::sign(principal, linked.device, &linked.key, &other.key, now()).unwrap();
+    let record = IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+        principal,
+        rotation,
+    });
+    let receipt = offered(&env, &mut session, record, false).await.unwrap();
+    std::mem::swap(&mut linked.key, &mut other.key);
+    linked.certificate = certificate(
+        principal,
+        linked.device,
+        &linked.key,
+        Admitter::Device(linked.device),
+        &linked.key,
+    );
+    listed(
+        &env,
+        &mut session,
+        &[&founder, &linked],
+        Some(digest),
+        receipt.statement.position,
+    )
+    .await
+    .unwrap();
+
+    // Only the journal has ever carried the original key.
+    let (record, _) = recovery(&mut other, &founder, &recovery_code());
+    assert_eq!(
+        offered(&env, &mut session, record, true).await.err(),
+        Some(Outcome::DeviceDuplicate)
+    );
+    assert_eq!(journal_end(&mut session).await, receipt.statement.position);
 }
 
 async fn rotated_key_owner(env: Env) {

@@ -737,7 +737,9 @@ where
                 IdentityRecord::DeviceSet(DeviceSetChange::Admitted { certificate, .. }) => {
                     let c = &certificate.statement;
                     if matches!(c.admitted_by, rtk_proto::Admitter::Device(by) if by != c.device) {
-                        admissions.insert((c.device, c.device_key));
+                        // A rotated view retains the admission date and device id,
+                        // but replaces both the key and the admitter.
+                        admissions.insert((c.device, c.issued_at));
                     }
                 }
                 IdentityRecord::Recovery { .. } => {
@@ -767,7 +769,8 @@ where
         .filter(|held| {
             !recovered.contains(&held.device)
                 && !matches!(held.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
-                && !admissions.contains(&(held.device, held.device_key))
+                && (listed.first() == Some(*held)
+                    || !admissions.contains(&(held.device, held.issued_at)))
         })
         .cloned()
         .collect();
