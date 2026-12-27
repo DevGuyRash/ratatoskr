@@ -163,7 +163,7 @@ impl Daemon {
         let state = tempfile::tempdir().unwrap();
         let executable = binary("rtkd", "rtkd").await;
         let (process, client, authorization) =
-            Self::launch(state.path(), &executable, None, true, false).await;
+            Self::launch(state.path(), &executable, None, true, false, true).await;
         Self {
             state,
             process: Some(process),
@@ -207,12 +207,21 @@ impl Daemon {
         executable: PathBuf,
         failpoints: Option<String>,
     ) -> Self {
+        Self::launch_local(state, executable, failpoints, true).await
+    }
+    pub async fn launch_local(
+        state: tempfile::TempDir,
+        executable: PathBuf,
+        failpoints: Option<String>,
+        expect_custodian: bool,
+    ) -> Self {
         let (process, client, authorization) = Self::launch(
             state.path(),
             &executable,
             failpoints.as_deref(),
             false,
             false,
+            expect_custodian,
         )
         .await;
         Self {
@@ -231,6 +240,7 @@ impl Daemon {
         failpoints: Option<&str>,
         person: bool,
         partner_test: bool,
+        expect_custodian: bool,
     ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
@@ -295,7 +305,7 @@ impl Daemon {
                         status
                             .running
                             .contains(&rtk_api::dto::DaemonRole::Custodian),
-                        !remote
+                        !remote && expect_custodian
                     );
                     assert!(status.running.contains(&rtk_api::dto::DaemonRole::Endpoint));
                     break;
@@ -337,6 +347,7 @@ impl Daemon {
             failpoints,
             false,
             self.partner_cli.is_some(),
+            true,
         )
         .await;
         self.process = Some(process);

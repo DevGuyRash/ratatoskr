@@ -497,6 +497,8 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ReportCommand>,
     },
+    /// Check daemon health, including unavailable secret custody.
+    Doctor(JsonArgs),
     /// Run, stop and inspect the daemon.
     Daemon {
         #[command(subcommand)]
@@ -3602,6 +3604,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Report { args, command } => {
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
         }
+        Command::Doctor(args) => generic(OperationId::DaemonStatus, &args).map(Some),
         Command::Daemon { command } => match command {
             DaemonCommand::Run => return Ok(None),
             DaemonCommand::Start(a) => daemon_invocation(OperationId::DaemonStart, &a),
@@ -3788,6 +3791,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Report { command, .. } => command
             .as_ref()
             .map_or(OperationId::Report, |c| c.request().0),
+        Command::Doctor(_) => OperationId::DaemonStatus,
         Command::Daemon { command } => match command {
             DaemonCommand::Run | DaemonCommand::Start(_) => OperationId::DaemonStart,
             DaemonCommand::Stop(_) => OperationId::DaemonStop,

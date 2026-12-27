@@ -206,9 +206,12 @@ impl DispatchContext {
     }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         self.lifecycle.require_endpoint()?;
-        // The optional authority and enrollment broker do not gate local endpoint operations.
+        // Check optional peers only on the operations that need them.
         for (role, peer) in &self.peers {
-            if !matches!(role, ProcessRole::Authority | ProcessRole::Broker) {
+            if !matches!(
+                role,
+                ProcessRole::Authority | ProcessRole::Broker | ProcessRole::Custodian
+            ) {
                 peer.check()?;
             }
         }

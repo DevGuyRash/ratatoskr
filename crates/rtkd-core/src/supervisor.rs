@@ -390,6 +390,23 @@ mod local {
             self.guard.check()?;
             Ok(())
         }
+        /// Wait only for the first start attempt. A failed optional
+        /// custodian retries in the background while messages are served.
+        pub async fn first_start(&mut self) -> Result<()> {
+            while matches!(self.state(), RoleState::Starting) {
+                self.state
+                    .changed()
+                    .await
+                    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "supervisor ended"))?;
+            }
+            self.check().map_err(|error| {
+                Error::refused(
+                    rtk_types::HasOutcome::outcome(&error),
+                    never_started(self.role),
+                )
+            })
+        }
+
         pub async fn wait_running(&mut self) -> Result<RoleState> {
             loop {
                 match self.state() {
@@ -573,6 +590,7 @@ mod local {
                 tasks.spawn(role_loop(
                     plan.executable.clone(),
                     spec.role,
+                    !spec.required && spec.role == ProcessRole::Custodian,
                     restart.clone(),
                     clock.clone(),
                     cancel.child_token(),
@@ -916,6 +934,7 @@ mod local {
     async fn role_loop(
         executable: PathBuf,
         role: ProcessRole,
+        retry_custody: bool,
         restart: RestartPolicy,
         clock: Arc<dyn Clock>,
         cancel: CancellationToken,
@@ -1069,12 +1088,12 @@ mod local {
                 attempt = 0;
                 continue;
             }
-            if attempt >= restart.max_restarts {
+            if !retry_custody && attempt >= restart.max_restarts {
                 publish.send_replace(RoleState::Failed(last_outcome));
                 return Ok(());
             }
             let delay = restart.delay(attempt);
-            attempt += 1;
+            attempt = attempt.saturating_add(1);
             generation = generation.saturating_add(1);
             tokio::select! {biased;_=cancel.cancelled()=>break,_=tokio::time::sleep(delay)=>{}}
         }

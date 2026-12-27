@@ -1806,8 +1806,6 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
     )?;
     let config = daemon_config(&state)?;
     let seed = rtkd_core::service::credential("api")?;
-    #[cfg(target_os = "macos")]
-    rtkd_core::service::await_custodian(service)?;
     let custodian = Arc::new(rtkd_core::custody::ServicePeer::open(service)?);
     runtime()?.block_on(run(
         state,
@@ -2164,6 +2162,11 @@ async fn run(
     // authority calls are refused, with the typed reason where it is known, and the supervisor
     // restarts a failed role with backoff.
     let mut plan = SupervisorPlan::user(std::env::current_exe()?);
+    for child in &mut plan.children {
+        if child.role == ProcessRole::Custodian {
+            child.required = false;
+        }
+    }
     if remote.is_some() || installed.is_some() {
         plan.children
             .retain(|child| child.role != ProcessRole::Custodian);
@@ -2218,7 +2221,6 @@ async fn run(
         None => Err(Error::refused(Outcome::Malformed, "unsupervised role")),
     };
     let result = async {
-        let mut veiled_unavailable = false;
         let (custodian_peer, mut peers) = match &remote {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             None if installed.is_some() => {
@@ -2226,30 +2228,17 @@ async fn run(
                     unreachable!("an installed custodian")
                 };
                 let peer = rtkd_core::custody::CustodianPeer::Service(peer.clone());
-                // Its unit started first; without it nothing here can serve (§17.5).
-                if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(target: "rtk_service", %reason, "veiled use is unavailable");
-                    veiled_unavailable = true;
-                }
                 (peer, Vec::new())
             }
             None => {
-                let mut custodian = supervised(ProcessRole::Custodian)?;
-                custodian.wait_running().await?;
+                let custodian = supervised(ProcessRole::Custodian)?;
                 let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
-                // Veiled use is reported unavailable, with the custodian's reason, where this
-                // host constructs no T-CELL (§7.11). Most people's machines construct none, so the
-                // default log says it only when a secret is refused for it.
-                if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(%reason, "veiled use is unavailable");
-                    veiled_unavailable = true;
-                }
                 (peer, vec![(ProcessRole::Custodian, custodian)])
             }
             #[cfg(feature = "remote-custodian")]
             Some(remote) => (
                 rtkd_core::custody::CustodianPeer::Remote(Arc::new(
-                    rtkd_core::custody::RemoteCustodian::connect(remote).await?,
+                    rtkd_core::custody::RemoteCustodian::configured(remote.clone()),
                 )),
                 Vec::new(),
             ),
@@ -2270,7 +2259,6 @@ async fn run(
         );
         // Without a separated custodian; `current_classes` adds what one earns now. No cell runs
         // beside a remote one (§7.11 T-CELL).
-        let classes = class_report(&report, veiled_unavailable || remote.is_some())?;
         let (changes, _) = tokio::sync::watch::channel(0);
         let config_store = rtkd_core::config::ConfigStore::open(
             state_dir.join("daemon.toml"),
@@ -2299,9 +2287,9 @@ async fn run(
         };
         rtkd_core::second_device::require_not_second_device(&state_dir)?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;
-        if matches!(&custodian_peer, rtkd_core::custody::CustodianPeer::Local(_)) {
-            custodian_peer.provision(&endpoint).await?;
-        }
+        let lifecycle = rtkd_core::ops::daemon::Lifecycle::default();
+        let veiled_unavailable = lifecycle.prepare_custody(&custodian_peer, &endpoint).await;
+        let classes = class_report(&report, veiled_unavailable || remote.is_some())?;
         if rtk_env::JsonLinesSink::requested() {
             let sink = rtk_env::JsonLinesSink::create_run(&state_dir.join("endpoint-decisions.jsonl"), |path| rtk_crypto::private_fs::create(path))?;
             endpoint.endpoint().trace_decisions(Arc::new(sink));
@@ -2413,7 +2401,7 @@ async fn run(
             tokens: tokens.clone(),
             agents,
             caller: None,
-            lifecycle: Default::default(),
+            lifecycle,
         });
         context.agents.attach().await;
         context.resume_joins().await;

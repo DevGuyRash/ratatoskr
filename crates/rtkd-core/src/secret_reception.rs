@@ -34,6 +34,20 @@ impl DispatchContext {
     pub async fn run_secret_reception(self: Arc<Self>) {
         let stop = self.lifecycle.shutdown.clone();
         let mut agents = tokio::task::JoinSet::new();
+        if self.lifecycle.custody_failure().is_some()
+            && let (Some(peer), Some(endpoint)) = (self.custodian.clone(), self.endpoint.clone())
+        {
+            let lifecycle = self.lifecycle.clone();
+            agents.spawn(async move {
+                while lifecycle.custody_failure().is_some() {
+                    tokio::select! {
+                        () = lifecycle.shutdown.cancelled() => break,
+                        () = tokio::time::sleep(NEW_AGENTS) => {}
+                    }
+                    lifecycle.prepare_custody(&peer, &endpoint).await;
+                }
+            });
+        }
         agents.spawn(self.clone().keep_secrets());
         let mut kept = std::collections::BTreeSet::new();
         while !stop.is_cancelled() {

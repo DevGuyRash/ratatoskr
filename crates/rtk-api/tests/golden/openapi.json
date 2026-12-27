@@ -5603,6 +5603,13 @@
               "$ref": "#/components/schemas/DaemonRole"
             },
             "type": "array"
+          },
+          "secrets_unavailable": {
+            "description": "Why the custodian cannot serve secrets while messaging continues.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
