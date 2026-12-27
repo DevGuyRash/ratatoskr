@@ -81,6 +81,7 @@ mod enabled {
             let backup = (purpose == OpaquePurpose::BackupRetrieval).then(|| vec![77; 1024]);
             let authorization = Signed::sign(
                 OpaqueRegistrationUpload {
+                    previous: 0,
                     principal,
                     device,
                     purpose,

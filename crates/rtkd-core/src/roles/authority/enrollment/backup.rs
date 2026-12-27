@@ -11,7 +11,7 @@ use rtk_crypto::{
     sha256,
 };
 use rtk_proto::Signed;
-use rtk_types::{DurationMs, Outcome, PrincipalId};
+use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId};
 use zeroize::Zeroizing;
 
 fn wrapping_key(export: &rtk_crypto::OpaqueSecret, principal: PrincipalId) -> Result<AeadKey> {
@@ -47,10 +47,63 @@ fn backup_failure(failure: super::AuthorityFailure) -> Error {
     Error::refused(failure.outcome, "the organization's OPAQUE backup service")
 }
 
+fn uncertain(error: Error) -> Error {
+    match error.outcome() {
+        Outcome::CasConflict => Error::refused(
+            Outcome::CasConflict,
+            "the authority backup changed on another device. Run rtk backup list --at-authority before trying again",
+        ),
+        Outcome::Overloaded
+        | Outcome::PolicyDenied
+        | Outcome::NotAdmitted
+        | Outcome::CapabilityAbsent => error,
+        _ => Error::refused(
+            Outcome::OutcomeUnknown { reason: None },
+            "the authority may have committed the change. Run rtk backup list --at-authority and check the version before trying again",
+        ),
+    }
+}
+
+pub(crate) async fn control(
+    runtime: &EndpointRuntime,
+    remove: Option<u64>,
+) -> Result<rtk_authority::BackupStatus> {
+    let client = Client::new(runtime.enrollment()?)?;
+    let signer = runtime
+        .identity_keys()?
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .map_err(domain)?
+        .ok_or_else(|| Error::denied("the backup needs this device's signature"))?;
+    let request = Signed::sign(
+        rtk_authority::BackupControl {
+            principal: runtime.principal(),
+            device: runtime.device(),
+            remove,
+            expiry: runtime
+                .endpoint()
+                .now()
+                .saturating_add(DurationMs::from_mins(4)),
+        },
+        &signer,
+    )
+    .map_err(domain)?;
+    let result = match exchange(&client, Op::Backup(request), None).await {
+        Ok(Response::BackupStatus(status)) => Ok(status),
+        Ok(_) => Err(Error::malformed("authority backup status")),
+        Err(error) => Err(error),
+    };
+    if remove.is_some() {
+        result.map_err(uncertain)
+    } else {
+        result
+    }
+}
+
 pub(crate) async fn store(
     runtime: &EndpointRuntime,
     phrase: Passphrase,
     bytes: &[u8],
+    previous: u64,
 ) -> Result<()> {
     use rand_core::RngCore;
     if bytes.len() + rtk_crypto::AEAD_NONCE_LEN + rtk_crypto::AEAD_TAG_LEN
@@ -112,6 +165,7 @@ pub(crate) async fn store(
     OsRng.fill_bytes(&mut nonce);
     let authorization = Signed::sign(
         OpaqueRegistrationUpload {
+            previous,
             principal,
             device,
             purpose: BackupRetrieval,
@@ -127,9 +181,10 @@ pub(crate) async fn store(
         authorization,
         encrypted_backup: Some(encrypted),
     };
-    match exchange(&client, upload, Some(&record)).await? {
-        Response::Done => Ok(()),
-        _ => Err(Error::malformed("OPAQUE backup receipt")),
+    match exchange(&client, upload, Some(&record)).await {
+        Ok(Response::Done) => Ok(()),
+        Ok(_) => Err(uncertain(Error::malformed("OPAQUE backup receipt"))),
+        Err(error) => Err(uncertain(error)),
     }
 }
 

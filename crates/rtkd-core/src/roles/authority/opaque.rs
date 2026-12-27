@@ -22,6 +22,7 @@ pub struct OpaqueLoginId([u8; 16]);
 /// frame's secret.
 #[derive(Serialize, Deserialize)]
 pub enum OpaqueOperation {
+    Backup(Signed<rtk_authority::BackupControl>),
     Register(Signed<OpaqueRegistration>),
     /// The frame's secret is the OPAQUE record upload.
     Upload {
@@ -57,7 +58,7 @@ impl OpaqueOperation {
             Self::Register(s) => s.statement.purpose,
             Self::Upload { authorization, .. } => authorization.statement.purpose,
             Self::Login { purpose, .. } => *purpose,
-            Self::FinishBackup(_) => return true,
+            Self::Backup(_) | Self::FinishBackup(_) => return true,
             _ => return false,
         };
         purpose == OpaquePurpose::BackupRetrieval
@@ -72,7 +73,9 @@ fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
         OpaqueOperation::Register(request) => request.statement.purpose,
         OpaqueOperation::Upload { authorization, .. } => authorization.statement.purpose,
         OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => *purpose,
-        OpaqueOperation::FinishBackup(_) => OpaquePurpose::BackupRetrieval,
+        OpaqueOperation::Backup(_) | OpaqueOperation::FinishBackup(_) => {
+            OpaquePurpose::BackupRetrieval
+        }
         OpaqueOperation::Finish(_) => return Ok(()),
         OpaqueOperation::FinishBridge(_) | OpaqueOperation::EndBridgeSession => {
             OpaquePurpose::BridgeSession
@@ -181,6 +184,10 @@ impl Sessions {
             let expiry = now.saturating_add(DurationMs::from_mins(5));
             let mut outgoing = None;
             let response = match operation {
+                OpaqueOperation::Backup(request) if secret.is_none() => {
+                    AuthorityResponse::BackupStatus(authority.control_backup(request).await?)
+                }
+                OpaqueOperation::Backup(_) => return Err(Error::Refused(Outcome::Malformed)),
                 OpaqueOperation::Register(request) => {
                     if secret.is_some() {
                         return Err(Error::Refused(Outcome::Malformed));
@@ -414,6 +421,7 @@ mod tests {
             OpaqueOperation::Upload {
                 authorization: Signed::sign(
                     OpaqueRegistrationUpload {
+                        previous: 0,
                         purpose,
                         principal,
                         device,

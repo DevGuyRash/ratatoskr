@@ -52,6 +52,7 @@ async fn requester_rotation_cannot_bypass_account_limits_or_starve_other_logins(
     a.store_opaque_record(
         Signed::sign(
             OpaqueRegistrationUpload {
+                previous: 0,
                 principal,
                 device,
                 purpose,

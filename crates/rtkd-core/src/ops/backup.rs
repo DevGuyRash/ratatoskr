@@ -68,6 +68,14 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     }
     let endpoint = context.endpoint()?;
     let sdk = endpoint.endpoint();
+    #[cfg(feature = "opaque")]
+    let previous = if input.at_authority {
+        crate::roles::enrollment::backup::control(&endpoint, None)
+            .await?
+            .generation
+    } else {
+        0
+    };
     let (recovery, opens) = match recipient(&endpoint, input.recovery_key).await? {
         Ok(key) => (
             Some(key),
@@ -168,7 +176,7 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     let bytes = rtk_codec::to_vec(&envelope).map_err(domain)?;
     #[cfg(feature = "opaque")]
     if let Some(phrase) = remote {
-        crate::roles::enrollment::backup::store(&endpoint, phrase, &bytes).await?;
+        crate::roles::enrollment::backup::store(&endpoint, phrase, &bytes, previous).await?;
         notices.push(format!("{}. The authority can test guesses offline. This replaces your previous authority backup.", rtk_authority::OPAQUE_HOST_PATH));
     }
     let size = bytes.len() as u64;

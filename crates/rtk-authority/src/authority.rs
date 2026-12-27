@@ -492,7 +492,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 .push(db.change(configuration_key, &config).await?);
             db.commit(tx).await?;
         }
-        Ok(Self {
+        let authority = Self {
             db,
             restore_status,
             config,
@@ -514,7 +514,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }),
             rates: std::array::from_fn(|_| tokio::sync::Mutex::new(Default::default())),
             pending_devices: tokio::sync::Mutex::new(Default::default()),
-        })
+        };
+        #[cfg(feature = "opaque")]
+        if !authority.is_fail_closed() {
+            authority.finish_retirement().await?;
+        }
+        Ok(authority)
     }
     pub fn configuration(&self) -> &OrgConfiguration {
         &self.config
