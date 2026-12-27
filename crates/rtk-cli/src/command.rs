@@ -4730,12 +4730,18 @@ where
         let _ = write!(stdout, "{}", completion(args.shell));
         return 0;
     }
-    if let Command::Secret { command: SecretCommand::Put(args) } = &cli.command
+    if let Command::Secret {
+        command: SecretCommand::Put(args),
+    } = &cli.command
         && let Some(id) = args.entry
     {
         let value = entry::run(&cli, args, id).await;
         emit_line(render(&value, cli.json));
-        return if value.get("reply").is_some() { response_exit_code(&value) } else { 0 };
+        return if value.get("reply").is_some() {
+            response_exit_code(&value)
+        } else {
+            0
+        };
     }
     let local = match &cli.command {
         Command::Ext {

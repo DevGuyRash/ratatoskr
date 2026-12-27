@@ -46,6 +46,9 @@ pub enum ValueSource {
 /// The exact policy and byte count shown before local entry (§7.11).
 #[derive(Serialize, Deserialize)]
 pub struct EntryPreview {
+    pub space: rtk_types::SpaceId,
+    pub display_name: String,
+    pub expires: Timestamp,
     pub policy: UsePolicy,
     pub value_len: u64,
 }

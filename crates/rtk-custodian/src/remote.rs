@@ -11,8 +11,8 @@
 //! principal's KT entry (§25 F2). It decides that for each call by itself, so that no other call
 //! changes the answer.
 mod entry;
-pub use entry::serve_entries;
 pub(crate) use entry::Entries;
+pub use entry::serve_entries;
 
 use crate::protocol::{CustodianIdentity, GateAnswer, GateCall, MAX_CALL_BYTES};
 use crate::{Custodian, Error, NetworkConfig, Result};

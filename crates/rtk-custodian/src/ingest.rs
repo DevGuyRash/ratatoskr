@@ -788,6 +788,24 @@ impl Custodian {
         bundle: &PolicyBundle,
         value: &SecretValue,
     ) -> Result<()> {
+        self.check_metadata(creator, request, bundle)?;
+        // §25 F2: refuse a declared kind that contradicts a recognizable key format.
+        if crate::entropy::recognize(value.expose())
+            .is_some_and(|kinds| !kinds.contains(&request.kind))
+        {
+            return Err(Error::policy(
+                "declared kind contradicts a recognizable key format",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_metadata(
+        &self,
+        creator: &CreatorContext,
+        request: &IngestRequest,
+        bundle: &PolicyBundle,
+    ) -> Result<()> {
         let policy = &bundle.policy;
         policy.validate(self.now())?;
         crate::adapter::slack_sockets::check(&policy.uses)?;
@@ -802,14 +820,6 @@ impl Custodian {
         // The token must be signed under the creator's capability root (§4.10).
         rtk_policy::CapabilityToken::from_bytes(bundle.token.clone())?
             .revocation_ids(creator.root)?;
-        // §25 F2: refuse a declared kind that contradicts a recognizable key format.
-        if crate::entropy::recognize(value.expose())
-            .is_some_and(|kinds| !kinds.contains(&request.kind))
-        {
-            return Err(Error::policy(
-                "declared kind contradicts a recognizable key format",
-            ));
-        }
         let recipients: Vec<_> = policy.recipients.iter().map(|r| r.custodian).collect();
         if request.recipients.len() != recipients.len()
             || request

@@ -228,8 +228,8 @@ impl Custodian {
                     use_tasks: Mutex::new(tokio::task::JoinSet::new()),
                     cell_uses: Mutex::new(std::collections::BTreeMap::new()),
                     #[cfg(feature = "remote-custodian")]
-            entries: Default::default(),
-            in_flight: Mutex::new(std::collections::BTreeSet::new()),
+                    entries: Default::default(),
+                    in_flight: Mutex::new(std::collections::BTreeSet::new()),
                     next_recipient: Default::default(),
                     rng: Mutex::new(rng),
                 });

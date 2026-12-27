@@ -286,6 +286,24 @@ async fn local_entry_at_the_remote_custodian() {
     assert_eq!(connected["reached"], true, "{connected}");
     desk.restart(None).await;
     reports(&desk.daemon, CustodianClass::Sc1).await;
+    // An agent talks to the same metadata-only operation. No sending to a
+    // different device or supplying a value as a JSON field.
+    let mut request = json!({"source":"custodian", "metadata":metadata});
+    request["metadata"]["origin"] = "import-from-device".into();
+    let refused = desk
+        .daemon
+        .call::<ops::SecretPut>(&serde_json::from_value(request.clone()).unwrap())
+        .await;
+    assert!(matches!(
+        refused.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        }
+    ));
+    request["metadata"]["origin"] = "import".into();
+    request["value"] = Value::Null;
+    assert!(serde_json::from_value::<SecretPutRequest>(request).is_err());
     let prepared = plan(&desk.daemon).await;
     assert_eq!(prepared["status"], "completed", "{prepared}");
     let result = &prepared["result"];
@@ -306,7 +324,6 @@ async fn local_entry_at_the_remote_custodian() {
     let key = ed25519_dalek::SigningKey::from_bytes(seed.as_slice().try_into().unwrap());
     let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();
     let file = home.join("seed");
-    std::fs::write(&file, &*seed).unwrap();
     let enter = |id: &str| {
         let answer = std::process::Command::new(&cli)
             .env_clear()
@@ -329,6 +346,20 @@ async fn local_entry_at_the_remote_custodian() {
     let other = rtk_types::RequestId::from_bytes([0; 16]).to_string();
     assert_eq!(enter(&other)["outcome"], "not-found");
     let entry = result["entry"].as_str().unwrap();
+    let preview = std::process::Command::new(&cli)
+        .env_clear()
+        .args(["--json", "--state-dir"])
+        .arg(&home)
+        .args(["secret", "put", "--entry", entry, "--preview"])
+        .output()
+        .unwrap();
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["proposal"], result["proposal"], "{preview}");
+    assert_eq!(preview["import"]["policy"], json!(policy));
+    assert_eq!(preview["import"]["value_len"], seed.len());
+    std::fs::write(&file, &seed[..seed.len() - 1]).unwrap();
+    assert_eq!(enter(entry)["outcome"], "malformed");
+    std::fs::write(&file, &*seed).unwrap();
     let pending = enter(entry);
     assert_eq!(
         pending["outcome"], "imported, pending-activation",

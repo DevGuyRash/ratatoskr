@@ -868,9 +868,17 @@ impl CustodianPeer {
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         #[cfg(feature = "remote-custodian")]
         if matches!(self, Self::Remote(_)) {
-            return match self.gate(GateCall::ActivateEntry {
-                creator, handle, confirmation, device_key, grants, evidence
-            }).await? {
+            return match self
+                .gate(GateCall::ActivateEntry {
+                    creator,
+                    handle,
+                    confirmation,
+                    device_key,
+                    grants,
+                    evidence,
+                })
+                .await?
+            {
                 GateAnswer::Activated(answer) => Ok(*answer),
                 GateAnswer::Refused(outcome) => Err(Error::refused(outcome, "remote activation")),
                 _ => Err(Error::malformed("remote activation reply")),

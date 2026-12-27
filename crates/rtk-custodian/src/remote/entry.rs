@@ -5,7 +5,11 @@ use crate::{Custodian, Error, PolicyBundle, Result};
 use rtk_proto::{IngestOrigin, IngestRequest};
 use rtk_types::{CustodianClass, Outcome, RequestId, Timestamp};
 use std::collections::BTreeMap;
-use tokio::{sync::Mutex, task::JoinSet, time::{Duration, timeout}};
+use tokio::{
+    sync::Mutex,
+    task::JoinSet,
+    time::{Duration, timeout},
+};
 
 pub(crate) type Entries = Mutex<BTreeMap<RequestId, Plan>>;
 
@@ -17,17 +21,46 @@ pub(crate) struct Plan {
 
 pub(super) async fn answer(custodian: &Custodian, call: GateCall) -> GateAnswer {
     match call {
-        GateCall::PlanEntry { creator, request, expires } => {
-            reserve(custodian, Plan {creator, request, expires}).await
-                .map_or_else(|error| GateAnswer::Refused(error.outcome), GateAnswer::Entry)
-        }
-        GateCall::ActivateEntry { creator, handle, confirmation, device_key, grants, evidence } => {
+        GateCall::PlanEntry {
+            creator,
+            request,
+            expires,
+        } => reserve(
+            custodian,
+            Plan {
+                creator,
+                request,
+                expires,
+            },
+        )
+        .await
+        .map_or_else(
+            |error| GateAnswer::Refused(error.outcome),
+            GateAnswer::Entry,
+        ),
+        GateCall::ActivateEntry {
+            creator,
+            handle,
+            confirmation,
+            device_key,
+            grants,
+            evidence,
+        } => {
             if custodian.custody().class != CustodianClass::Sc1 {
                 return GateAnswer::Refused(Outcome::UnsupportedForRecipient);
             }
-            GateAnswer::Activated(Box::new(custodian.activate_named(
-                &creator, handle, &confirmation, &device_key, &grants, &evidence
-            ).await))
+            GateAnswer::Activated(Box::new(
+                custodian
+                    .activate_named(
+                        &creator,
+                        handle,
+                        &confirmation,
+                        &device_key,
+                        &grants,
+                        &evidence,
+                    )
+                    .await,
+            ))
         }
         other => crate::serve::answer_gate(custodian, other).await,
     }
@@ -42,18 +75,24 @@ async fn reserve(custodian: &Custodian, plan: Plan) -> Result<RequestId> {
         return Err(Error::malformed("entry length"));
     }
     let now = custodian.now();
-    let policy = PolicyBundle::decode(&request.policy)?.policy;
-    policy.validate(now)?;
+    let bundle = PolicyBundle::decode(&request.policy)?;
+    custodian.check_metadata(&plan.creator, request, &bundle)?;
+    let policy = bundle.policy;
     let key = custodian.identity().custodian_key;
     let owner = plan.creator.principal;
     if request.origin != IngestOrigin::Import
-        || policy.creator != owner
         || !matches!(request.recipients.as_slice(), [r] if r.principal == owner && r.custodian_key == key)
         || !matches!(policy.recipients.as_slice(), [r] if r.principal == owner && r.custodian == key.into())
-        || plan.expires <= now || plan.expires > policy.expires
-        || plan.expires > now.saturating_add(rtk_types::DurationMs::from_mins(15)).saturating_add(rtk_types::defaults::CLOCK_LEAD)
+        || plan.expires <= now
+        || plan.expires > policy.expires
+        || plan.expires
+            > now
+                .saturating_add(rtk_types::DurationMs::from_mins(15))
+                .saturating_add(rtk_types::defaults::CLOCK_LEAD)
     {
-        return Err(Error::policy("entry must be for this custodian and its creator"));
+        return Err(Error::policy(
+            "entry must be for this custodian and its creator",
+        ));
     }
     let id = RequestId::from_bytes(custodian.random());
     let mut entries = custodian.inner.entries.lock().await;
@@ -89,22 +128,41 @@ pub async fn serve_entries(custodian: Custodian, listener: rtk_ipc::IpcListener)
     }
 }
 
-async fn enter(custodian: &Custodian, stream: &mut rtk_ipc::AuthenticatedStream) -> Result<IngestAnswer> {
+async fn enter(
+    custodian: &Custodian,
+    stream: &mut rtk_ipc::AuthenticatedStream,
+) -> Result<IngestAnswer> {
     let (id, source): (RequestId, ValueSource) = rtk_codec::from_slice(&stream.recv().await?)?;
-    let (policy, length) = {
+    let preview = {
         let entries = custodian.inner.entries.lock().await;
-        let plan = entries.get(&id).filter(|p| p.expires > custodian.now()).ok_or(Outcome::NotFound)?;
-        (PolicyBundle::decode(&plan.request.policy)?.policy, plan.request.value_len)
+        let plan = entries
+            .get(&id)
+            .filter(|p| p.expires > custodian.now())
+            .ok_or(Outcome::NotFound)?;
+        crate::protocol::EntryPreview {
+            policy: PolicyBundle::decode(&plan.request.policy)?.policy,
+            value_len: plan.request.value_len,
+            space: plan.request.space,
+            display_name: plan.request.display_name.clone(),
+            expires: plan.expires,
+        }
     };
     // The person can inspect the exact policy before typing. No plan is spent
     // by a disconnected CLI or by an incomplete value.
-    stream.send(&rtk_codec::to_vec(&crate::protocol::EntryPreview { policy, value_len: length })?).await?;
+    let length = preview.value_len;
+    stream.send(&rtk_codec::to_vec(&preview)?).await?;
     let value = stream.recv_secret(length as usize).await?;
     if value.len() as u64 != length {
         return Err(Error::malformed("entry length"));
     }
-    let mut plan = custodian.inner.entries.lock().await.remove(&id)
-        .filter(|p| p.expires > custodian.now()).ok_or(Outcome::NotFound)?;
+    let mut plan = custodian
+        .inner
+        .entries
+        .lock()
+        .await
+        .remove(&id)
+        .filter(|p| p.expires > custodian.now())
+        .ok_or(Outcome::NotFound)?;
     plan.creator.source = source;
     // The daemon's agent classifier describes another machine.
     plan.creator.unconfined_same_user_agent = true;

@@ -427,6 +427,39 @@ async fn stage_restore(
     custodian_request(connection, "/v1/restores", body).await
 }
 
+/// Shared by preflight and the creator. No value, grant or plan is consumed.
+pub(super) fn check_entry(
+    context: &DispatchContext,
+    input: &rtk_api::dto::SecretPutRequest,
+    principal: rtk_types::PrincipalId,
+) -> Result<()> {
+    let peer = peer(context)?;
+    if peer.ingests_locally().is_ok() {
+        return Err(Error::absent(
+            "local entry on another machine needs a configured remote custodian",
+        ));
+    }
+    if input.metadata.origin != IngestOrigin::Import
+        || input.metadata.recipients != [principal]
+        || input.generate.is_some()
+        || input.exchange.is_some()
+    {
+        return Err(Error::denied(
+            "for entry at the remote custodian use import and name only your own principal",
+        ));
+    }
+    if !(1..=rtk_custodian::serve::MAX_VALUE_BYTES).contains(&input.metadata.value_len) {
+        return Err(Error::malformed(
+            "supply value_len in bytes, from 1 through 1048576",
+        ));
+    }
+    #[cfg(feature = "remote-custodian")]
+    if let Some(reason) = peer.withheld() {
+        return Err(Error::refused(Outcome::UnsupportedForRecipient, reason));
+    }
+    Ok(())
+}
+
 async fn prepare_put(
     input: rtk_api::dto::SecretPutRequest,
     endpoint: Arc<crate::endpoint::EndpointRuntime>,
@@ -456,16 +489,11 @@ async fn prepare_put(
     // Who else receives it: their custodians come from KT, never from the caller. An import for
     // others alone, or for this principal's other device, is one "from another device": this
     // custodian passes the value on and keeps no use of it.
-    let mut metadata = input.metadata;
     let remote_entry = input.source == SecretInputSource::Custodian;
     if remote_entry {
-        if peer(&context)?.ingests_locally().is_ok() {
-            return Err(Error::absent("local entry on another machine needs a configured remote custodian"));
-        }
-        if metadata.origin != IngestOrigin::Import || metadata.recipients != [principal] {
-            return Err(Error::denied("for entry at the remote custodian use import and name only your own principal"));
-        }
+        check_entry(&context, &input, principal)?;
     }
+    let mut metadata = input.metadata;
     let mut named = metadata.recipients.clone();
     named.sort_unstable();
     named.dedup();
@@ -642,11 +670,21 @@ async fn prepare_put(
     // block the next rotation. A lost reply leaves only a short-lived empty plan.
     let entry = if remote_entry {
         use rtk_custodian::protocol::{GateAnswer, GateCall};
-        match custodian.gate(GateCall::PlanEntry {
-            creator: creator.clone(), request: request.clone(), expires: proposal.expiry
-        }).await? {
+        match custodian
+            .gate(GateCall::PlanEntry {
+                creator: creator.clone(),
+                request: request.clone(),
+                expires: proposal.expiry,
+            })
+            .await?
+        {
             GateAnswer::Entry(id) => Some(id),
-            GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "the remote custodian refused this entry plan")),
+            GateAnswer::Refused(outcome) => {
+                return Err(Error::refused(
+                    outcome,
+                    "the remote custodian refused this entry plan",
+                ));
+            }
             _ => return Err(Error::malformed("remote entry plan")),
         }
     } else {
@@ -658,10 +696,18 @@ async fn prepare_put(
         Some(_) => crate::secret_state::save_rotation(&context.state_dir, &record)?,
     }
     if let Some(entry) = entry {
-        return crate::api::completed(OperationId::SecretPut, rtk_api::dto::SecretPutResult::Remote {
-            entry, proposal: proposal.id, expires: proposal.expiry,
-            next: format!("On the custodian's machine run rtk --state-dir DIR secret put --entry {entry}. Then confirm proposal {} on a separate device.", proposal.id),
-        });
+        return crate::api::completed(
+            OperationId::SecretPut,
+            rtk_api::dto::SecretPutResult::Remote {
+                entry,
+                proposal: proposal.id,
+                expires: proposal.expiry,
+                next: format!(
+                    "On the custodian's machine run rtk --state-dir DIR secret put --entry {entry}. Then confirm proposal {} on a separate device.",
+                    proposal.id
+                ),
+            },
+        );
     }
     if let Some(creation::Creation::Generate(spec)) = &created {
         // Nothing is uploaded. A generated value's creation needs a ceremony only for the
