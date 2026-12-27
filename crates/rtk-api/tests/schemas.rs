@@ -12,27 +12,10 @@ fn golden(name: &str, value: &impl serde::Serialize) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, serde_json::to_string_pretty(value).unwrap() + "\n").unwrap();
     }
-    fn differences(at: &str, expected: &Value, actual: &Value) {
-        if expected == actual {
-            return;
-        }
-        if let (Some(old), Some(new)) = (expected.as_object(), actual.as_object()) {
-            for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-                let field = format!("{at}/{key}");
-                match (old.get(key), new.get(key)) {
-                    (Some(a), Some(b)) => differences(&field, a, b),
-                    (_, Some(b)) => eprintln!("added {field} {b}"),
-                    _ => eprintln!("removed {field}"),
-                }
-            }
-        } else {
-            eprintln!("changed {at} {actual}");
-        }
-    }
-    let expected: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    differences(name, &expected, &actual);
     assert!(
-        expected == actual,
+        std::fs::read(&path).is_ok_and(|expected| {
+            serde_json::from_slice::<Value>(&expected).is_ok_and(|expected| expected == actual)
+        }),
         "schema changed: {} (new semantics require a new capability ID)",
         path.display()
     );
