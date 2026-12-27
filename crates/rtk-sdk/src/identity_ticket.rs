@@ -502,17 +502,18 @@ pub(crate) fn enrollable(
     // A re-issuance takes effect only after its objection window closed without a veto
     // from a surviving device or the recovery signer of the principal it replaces (§4.6).
     if let Some((previous, announcement)) = reissue_for(ctx, id)?
-        && !matches!(
-            crate::identity_journal::recovery_state(
-                ctx.tx,
-                &ctx.inner.trust,
-                at,
-                previous,
-                false,
-                &announcement,
-            )?,
-            Some(rtk_identity::RecoveryState::Applied { .. })
-        )
+        && (crate::departure::expelled(ctx.tx, &ctx.inner.trust, ctx.now, previous)?
+            || !matches!(
+                crate::identity_journal::recovery_state(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    at,
+                    previous,
+                    false,
+                    &announcement,
+                )?,
+                Some(rtk_identity::RecoveryState::Applied { .. })
+            ))
     {
         return Err(Outcome::PolicyDenied.into());
     }
