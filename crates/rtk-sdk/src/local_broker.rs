@@ -18,7 +18,8 @@ fn domain(error: impl HasOutcome) -> SdkError {
 /// A refusal of what the owner configured, with its reason in the log: the outcome alone does
 /// not say which setting is wrong.
 fn refused(error: rtk_broker::BrokerError) -> SdkError {
-    tracing::error!(%error, "the local broker's configuration is refused");
+    // Shown without `RUST_LOG` too: the caller gets the outcome only.
+    tracing::error!(target: "rtk_service", %error, "the local broker does not start");
     domain(error)
 }
 
@@ -101,6 +102,19 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
         }
         Err(error) => return Err(io(error)),
     };
+    // The journal lock limits restore age. Only the owner can declare how long backups survive.
+    #[derive(Default, serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Storage {
+        at_rest_encryption: Option<String>,
+        backup_retention_days: Option<u64>,
+    }
+    let storage: Storage = match std::fs::read_to_string(directory.join("storage.toml")) {
+        Ok(text) => toml::from_str(&text).map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Storage::default(),
+        Err(error) => return Err(io(error)),
+    };
+    let storage = toml::to_string(&storage).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
          [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n\
@@ -111,19 +125,10 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
          client_ip_retention = \"local owner storage\"\nsession_log_retention = \"local owner storage\"\n\
          audit_log_retention = \"local owner storage\"\ndelivery_record_retention = \"local owner storage\"\n\
          link_webhook_log_retention = \"local owner storage\"\njoin_request_retention = \"local owner storage\"\n\
-         call_metadata_retention = \"local owner storage\"\nat_rest_encryption = \"operating system storage\"\n\
+         call_metadata_retention = \"local owner storage\"\n{storage}\n\
          legal_demand_policy = \"local owner\"\ntransparency_report_cadence = \"none\"\nroles = []\n"
     );
-    let parsed = rtk_broker::BrokerConfig::parse(&config).map_err(refused)?;
-    // The store's lock bounds how old a backup may be when it is restored (§25 C3), so what
-    // it covers is the backup retention this broker declares.
-    let config = match &parsed.journal.object_store {
-        Some(store) => format!(
-            "{config}backup_retention_days = {}\n",
-            store.retention_days.saturating_sub(7)
-        ),
-        None => config,
-    };
+    rtk_broker::BrokerConfig::parse(&config).map_err(refused)?;
     std::fs::write(directory.join("broker.toml"), config).map_err(io)
 }
 
@@ -262,13 +267,18 @@ fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn connector(directory: &Path, port: u16, clock: Arc<dyn Clock>) -> Result<WssConnector> {
     let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws"))?;
     let mut policy = rtk_net::NetworkPolicy::default();
-    policy.allowed_ports.insert((rtk_net::Protocol::Wss, port));
-    policy
-        .internal_destinations
-        .push(rtk_net::InternalDestination {
-            origin: destination.origin().clone(),
-            addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
-        });
+    for route in [
+        &destination,
+        &WssConnector::https_destination(&destination)?,
+    ] {
+        policy.allowed_ports.insert((route.protocol(), port));
+        policy
+            .internal_destinations
+            .push(rtk_net::InternalDestination {
+                origin: route.origin().clone(),
+                addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
+            });
+    }
     let certificate = std::fs::read(directory.join("tls.der")).map_err(io)?;
     let tls = rtk_net::tls::ClientTls::new(
         rtk_net::tls::TrustRoots::Private(vec![certificate.into()]),

@@ -63,8 +63,11 @@ async fn approve(
     a.wait_accepted(id, WAIT).await.unwrap();
 }
 
-async fn derivatives<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
-where
+async fn derivatives<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+    ahead: Option<common::OffClock>,
+) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
@@ -161,9 +164,18 @@ where
             supersedes: None,
         }),
     );
+    compose.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new(vec![rtk_types::BurnTrigger::AfterDuration {
+            after: DurationMs::from_mins(10),
+        }]),
+        hide_until_floor: false,
+    });
     compose.derivative_policy.project = DerivativeValue::Allow;
     compose.derivative_policy.cross_post = DerivativeValue::Allow;
     compose.attachments.push(attachment);
+    if let Some(clock) = &ahead {
+        clock.set(120_000);
+    }
     let id = bob.endpoint.send(compose).await.unwrap();
     let seq = b.wait_accepted(id, WAIT).await.unwrap();
     let message = bob.endpoint.sent_ref(id).await.unwrap();
@@ -409,6 +421,17 @@ where
         );
         approve(pki, &alice, &a, source, request, 11 + round as u64).await;
     }
+    let end = broker.ends(message).await.unwrap();
+    if ahead.is_some() {
+        // The ten-minute source still appears to be in the future at execution.
+        assert!(
+            alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_mins(10))
+                < end
+        );
+    }
     let EffectOutcome::Done { response, .. } =
         runner.run(&a, source, request, &system).await.unwrap()
     else {
@@ -422,6 +445,7 @@ where
     })
     .await;
     let content = carol.endpoint.derived_content(copy).await.unwrap();
+    assert_eq!(broker.ends(copy).await, Some(end));
     assert_eq!(content.manifest.statement.selection, plan);
     let damage = DamagedBody::record_changed(
         &carol,
@@ -586,8 +610,14 @@ where
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projections_on_sqlite() {
-    let pki = common::system_pki();
-    derivatives(&pki, &pki.sqlite_broker()).await;
+    // Only the sequencer runs ahead. The projector must use the source's
+    // sequenced date even when its own clock has not reached that date yet.
+    let mut pki = common::system_pki();
+    let ahead = common::OffClock::default();
+    let clock = std::mem::replace(&mut pki.clock, std::sync::Arc::new(ahead.clone()));
+    let broker = pki.sqlite_broker();
+    pki.clock = clock;
+    derivatives(&pki, &broker, Some(ahead)).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projections_on_postgresql() {
@@ -595,5 +625,5 @@ async fn projections_on_postgresql() {
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    derivatives(&pki, &broker).await;
+    derivatives(&pki, &broker, None).await;
 }

@@ -691,7 +691,8 @@ pub fn default_consent(
     let own_org_or_listed = sender_is_own_org || listed_org_role;
     match action {
         ConsentAction::Contact => {
-            if world.via_bridge || world.unknown_sender || world.sender.is_none() || agent {
+            // A person is asked about a platform user too, whose bridge is the sender (PRD §6.11).
+            if world.unknown_sender || world.sender.is_none() || agent {
                 ConsentResult::Deny {
                     revealed_rule: None,
                 }

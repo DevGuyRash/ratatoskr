@@ -858,6 +858,63 @@ async fn an_unanswered_message_the_broker_had_is_there_once() {
     b.close().await;
 }
 
+/// After a try that went without an answer, the broker speaks only of its own trouble. It may have the
+/// message all the same, so the message waits, and goes again when the trouble is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_unanswered_message_outlasts_the_brokers_own_trouble() {
+    let troubles = [
+        Outcome::Failed,
+        Outcome::TimedOut,
+        Outcome::JournalUnavailable,
+        Outcome::TargetUnavailable,
+        Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap),
+        },
+    ];
+    for (seed, trouble) in (9_100..).step_by(10).zip(troubles) {
+        let stopped = Stopped::new(seed).await;
+        let tries = stopped.broker.send_attempts();
+        stopped.broker.refuse_sends(1, trouble);
+        let a = stopped.connect(&stopped.alice);
+        let b = stopped.connect(&stopped.bob);
+        a.connected(WAIT).await.unwrap();
+        let endpoint = &stopped.alice.endpoint;
+        eventually(endpoint, || async {
+            stopped.clock.advance(DurationMs::from_secs(4));
+            a.flush();
+            endpoint.sent_ref(stopped.unanswered).await.is_ok()
+        })
+        .await;
+        assert!(stopped.broker.send_attempts() >= tries + 2);
+        let sequenced = stopped.sequenced().await;
+        assert_eq!(sequenced.len(), 2);
+        assert_eq!(sequenced[1], stopped.sent.header.digest().unwrap());
+        stopped.all_go_on(&a, &[&stopped.alice, &stopped.bob]).await;
+        a.close().await;
+        b.close().await;
+    }
+}
+
+/// What the broker says of the message itself settles it after an unanswered try too. Its own trouble
+/// settles one that it answered at the first try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_word_about_the_message_settles_it_after_an_unanswered_try() {
+    let stopped = Stopped::new(9_150).await;
+    stopped.broker.refuse_sends(1, Outcome::PolicyDenied);
+    let a = stopped.connect(&stopped.alice);
+    let endpoint = &stopped.alice.endpoint;
+    eventually(endpoint, || async {
+        let status = endpoint.outbox_status(stopped.unanswered).await.unwrap();
+        status == OutboxStatus::Failed(Outcome::PolicyDenied)
+    })
+    .await;
+    stopped.broker.refuse_sends(1, Outcome::Failed);
+    let fresh = stopped.say("answered at once").await;
+    let refused = a.wait_accepted(fresh, WAIT).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::Failed);
+    a.close().await;
+}
+
 /// Somebody joined meanwhile, so the members are in another epoch. The message is sealed for that
 /// one, under the header Alice had signed, and the newcomer follows her chain like everybody else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

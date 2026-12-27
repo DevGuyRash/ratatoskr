@@ -381,7 +381,8 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
         &recovery_signature,
         None,
         at(2),
-        at(2),
+        // The log's clock may be a minute ahead (§3.9).
+        at(2 + 60_000),
         DurationMs::from_hours(1),
         None,
         None,

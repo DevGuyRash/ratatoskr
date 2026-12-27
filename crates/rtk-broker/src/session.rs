@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use futures::StreamExt;
 use rtk_crypto::{OsRng, VerifyingKey};
 use rtk_proto::{
     AttemptAppend, BrokerChallenge, CapabilityOffer, CapabilitySelection, ClientHello, Cursor,
@@ -40,6 +41,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{Closer, Live, Liveness, SessionLink, Subscriber};
+use crate::identity_admission::Vouched;
 use crate::router::{Router, ServiceRequest};
 use crate::space::{Command, handle, run_compute};
 use crate::wire::{self, AUTHORITY_CAP, LogRecord, Recipient, ViewClass, classify, decode, frame};
@@ -68,6 +70,8 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | core_ops::DELIVER
                 | core_ops::RECEIPTS
                 | core_ops::DENIAL
+                | wire::ops::REPORTS_READ
+                | wire::ops::REPORTS_KEPT
                 | core_ops::CURSOR_READ
                 | core_ops::CURSOR_END
                 | wire::ops::SPACE_CREATE
@@ -155,6 +159,36 @@ pub(crate) fn is_read(cap: &str, op: &str) -> bool {
         )
 }
 
+/// Whether `(cap, op)` only asks for something, so that its answer can be dropped and the same request sent
+/// again. [`is_read`] is about something else: what a fail-closed broker still answers.
+pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
+    match cap {
+        caps::SIGNATURE_BINDING => matches!(
+            op,
+            core_ops::CURSOR_READ
+                | wire::ops::BLOB_GET
+                | wire::ops::SPACE_SEARCH
+                | wire::ops::JOIN_CARD
+                | wire::ops::READMITTERS_READ
+                | wire::ops::BRIDGE_HANDOFF_READ
+                | "endpoint.feeds"
+                | "endpoint.evidence"
+                | "burn.sync"
+        ),
+        caps::EVIDENCE_JOURNAL => op == wire::ops::APPROVAL_CONSUMPTION,
+        AUTHORITY_CAP => matches!(
+            op,
+            wire::ops::IDENTITY_LOG
+                | wire::ops::AUTHORITY_HEADS
+                | wire::ops::LINK_DIAGNOSTIC
+                | wire::ops::NOTIFY_GET
+                | wire::ops::WEBHOOK_GET
+                | wire::ops::BRIDGE_GET
+        ),
+        _ => false,
+    }
+}
+
 /// The capabilities this broker offers: every active mandatory-security capability, plus the
 /// optional ones it implements: PostgreSQL fencing on that backend, and the capabilities its
 /// registered services handle (each one registered and active, checked at registration).
@@ -230,9 +264,13 @@ pub(crate) struct Session {
     nonces: Mutex<NonceWindow>,
     /// The subscriptions and the frames ready to send.
     pub(crate) outbox: tokio::sync::Mutex<Outbox>,
+    /// Places for questions to the homes of devices that this session adds.
+    pub(crate) questions: tokio::sync::Semaphore,
     /// The session's bounded live channel. Whoever pumps deliveries holds this lock while it
     /// waits; subscribing needs only the outbox, so a waiting pump never blocks a resume.
     pub(crate) live: tokio::sync::Mutex<mpsc::Receiver<Live>>,
+    /// One scheduler shared by the HTTPS requests of this session (§5).
+    pub(crate) http_lanes: std::sync::OnceLock<crate::lanes::HttpLanes>,
     /// One coalesced notification slot: new catch-up work wakes every delivery consumer.
     pub(crate) delivery_changed: tokio::sync::watch::Sender<()>,
     /// The spaces subscribed, for unsubscribing when the session ends.
@@ -317,7 +355,7 @@ impl Sessions {
     }
 
     /// Step 2: answer a hello with a signed challenge.
-    pub(crate) fn hello<P, J>(
+    pub(crate) async fn hello<P, J>(
         &self,
         shared: &Shared<P, J>,
         hello: ClientHello,
@@ -326,8 +364,17 @@ impl Sessions {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        let durability = shared.journals.primary.primary_durability().await?;
+        let mut offer = shared.offer.clone();
+        offer
+            .ids
+            .retain(|id| id.as_str() != rtk_types::capabilities::STORE_E1);
+        if durability.supports_e1()
+            && let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::STORE_E1)
+        {
+            offer.ids.insert(def.capability_id());
+        }
         let now = shared.now();
-        let offer = shared.offer.clone();
         let selection = rtk_proto::negotiate(&offer, &hello.offer)?;
         let session = SessionId::from_bytes(random());
         let challenge = BrokerChallenge {
@@ -489,7 +536,9 @@ impl Sessions {
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
+            http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
@@ -634,7 +683,9 @@ impl Sessions {
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
+            http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
@@ -729,17 +780,37 @@ impl Sessions {
         let Some(service) = &shared.enrollment else {
             return;
         };
-        let watch = async {
+        let every = |seconds| tokio::time::sleep(std::time::Duration::from_secs(seconds));
+        // Whom the authority revoked is asked from the beginning at every start: what was done
+        // about it already changes nothing, and what a stop cut off goes on.
+        let expulsions = async {
+            let mut revoked = 0;
+            let mut retries = VecDeque::new();
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                let live: Vec<_> = self
-                    .live
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .values()
-                    .cloned()
+                every(EXPULSIONS).await;
+                revoked = self
+                    .expel_revoked(&shared, service, revoked, &mut retries)
+                    .await;
+            }
+        };
+        // A declaration lapses, and an objection window ends, though nobody writes anything.
+        let journals = async {
+            loop {
+                every(JOURNALS).await;
+                let live = self.sessions();
+                let principals: std::collections::BTreeSet<_> = live
+                    .iter()
+                    .map(|session| session.caller.principal)
                     .collect();
-                for session in live {
+                for principal in principals {
+                    crate::identity::followed(&shared, principal).await;
+                }
+            }
+        };
+        let standing = async {
+            loop {
+                every(1).await;
+                for session in self.sessions() {
                     if session.ended(shared.now()).is_some() {
                         continue;
                     }
@@ -757,7 +828,61 @@ impl Sessions {
                 }
             }
         };
-        tokio::select! { () = shared.cancel.cancelled() => {}, () = watch => {} }
+        // The first two wait for journals, which may be slow or away. Nobody stays connected for that.
+        tokio::select! {
+            () = shared.cancel.cancelled() => {}
+            () = expulsions => {}
+            () = journals => {}
+            () = standing => {}
+        }
+    }
+
+    /// Put out whom the org's authority revoked since `from` (§4.7), and return from where to ask
+    /// next: whoever could not be put out now is met again.
+    async fn expel_revoked<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        service: &Arc<dyn crate::DeviceCodeService>,
+        from: u64,
+        retries: &mut VecDeque<PrincipalId>,
+    ) -> u64
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let (next, principals) = match service.revoked(from).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                tracing::debug!(outcome = %error.outcome(), "the organization's authority does not say now whom it revoked");
+                (from, vec![])
+            }
+        };
+        // Give new pages the first turn. Rotate at most eight old failures per round,
+        // even on a page read error. Snapshot the count before adding new failures.
+        let retry_count = retries.len().min(8);
+        let mut work = principals;
+        work.extend(retries.drain(..retry_count));
+        for principal in work {
+            let put_out = async {
+                match crate::identity::follow(shared, principal).await? {
+                    Some(expelled) => {
+                        crate::authority::expel(shared, self, principal, expelled).await
+                    }
+                    None => Ok(()),
+                }
+            };
+            // One that has to wait holds up nobody else.
+            if let Err(error) = put_out.await {
+                tracing::warn!(%principal, outcome = %error.outcome(), "a member whom the organization's authority revoked is put out in a later round");
+                retries.push_back(principal);
+            }
+        }
+        next
+    }
+
+    fn sessions(&self) -> Vec<Arc<Session>> {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.values().cloned().collect()
     }
 
     /// The live sessions of `principal`'s devices.
@@ -771,6 +896,11 @@ impl Sessions {
             .collect()
     }
 }
+
+/// After how many seconds each time [`Sessions::watch_authority`] asks whom the authority revoked, and
+/// has it read the journals of the principals that are connected.
+const EXPULSIONS: u64 = 5;
+const JOURNALS: u64 = 60;
 
 /// How long a session lasts that a device opened with a lapsed credential its identity authority
 /// has renewed in the log: enough to read the renewal from the principal's journal. Only its length
@@ -876,6 +1006,8 @@ where
             retry_after: DurationMs::from_millis(shared.rates.lookups.per_ms),
         });
     }
+    // Another device of the principal may have linked it, which the principal's journal says.
+    crate::identity::followed(shared, certificate.principal).await;
     match service
         .listing(certificate.principal, certificate.device)
         .await?
@@ -1081,6 +1213,12 @@ impl Session {
 
     /// Whether something is still to be sent: catch-up work, or live frames that a page's byte
     /// limit or unavailable standing left buffered.
+    /// Whether the session is subscribed to `space` at this broker and was not seen to leave it.
+    pub(crate) async fn follows(&self, space: SpaceId) -> bool {
+        let outbox = self.outbox.lock().await;
+        outbox.spaces.get(&space).is_some_and(|sub| !sub.removed)
+    }
+
     pub(crate) async fn delivery_pending(&self) -> bool {
         let outbox = self.outbox.lock().await;
         !outbox.ready.is_empty() || outbox.catching_up()
@@ -1223,8 +1361,9 @@ struct Ready {
 
 /// A session's delivery state.
 pub(crate) struct Outbox {
-    tx: mpsc::Sender<Live>,
+    pub(crate) tx: mpsc::Sender<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
+    last_page: Option<SpaceId>,
     ready: VecDeque<Ready>,
 }
 
@@ -1233,6 +1372,7 @@ impl Outbox {
         Self {
             tx,
             spaces: BTreeMap::new(),
+            last_page: None,
             ready: VecDeque::new(),
         }
     }
@@ -1307,6 +1447,7 @@ impl Outbox {
     /// Take in one live item or frame.
     fn absorb(&mut self, live: Live) {
         match live {
+            Live::CatchUp => {}
             Live::Frame(frame) => self.ready.push_back(Ready { frame, item: None }),
             Live::Item(item) => {
                 let Some(sub) = self.spaces.get_mut(&item.space) else {
@@ -1362,15 +1503,22 @@ impl Outbox {
             }
         }
         if self.ready.len() < max {
+            // Rotate pages so a busy space routed by cursor cannot
+            // monopolize a shared session's catch-up work.
+            use std::ops::Bound::{Excluded, Unbounded};
+            let start = self.last_page.map_or(Unbounded, Excluded);
             let space = self
                 .spaces
-                .iter()
+                .range((start, Unbounded))
+                .chain(self.spaces.iter())
+                .take(self.spaces.len())
                 .find(|(_, sub)| {
                     !sub.removed
                         && (sub.catch_up != CatchUp::Live || sub.lagged.load(Ordering::Acquire))
                 })
                 .map(|(space, _)| *space);
             if let Some(space) = space {
+                self.last_page = Some(space);
                 self.catch_up_page(shared, space).await?;
             }
         }
@@ -1606,6 +1754,16 @@ where
         true => BrokerError::refused(reason),
         false => unanswered(),
     };
+    let mut held = Held {
+        abroad: matches!(
+            (frame.cap.as_str(), frame.op.as_str()),
+            (
+                caps::SIGNATURE_BINDING,
+                core_ops::SESSION_RESUME | core_ops::RECEIPTS
+            ) | (AUTHORITY_CAP, wire::ops::IDENTITY_LOG)
+        ),
+        refused: false,
+    };
     let started = tokio::time::Instant::now();
     let result = if let Err(error) = session.current(shared, read).await {
         Err(error)
@@ -1620,7 +1778,7 @@ where
         tokio::select! {
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
-            result = dispatch_inner(shared, sessions, router, session, frame) => result,
+            result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
             () = session.closer.closed() => {
                 Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
             }
@@ -1637,11 +1795,31 @@ where
         // It was not begun because the session had ended. That is no word about the message.
         return closed(outcome.clone());
     }
-    if let Err(error) = &result
-        && let Some(deadline) = refusal_floor(error, started.elapsed())
-    {
-        // The uniform not-found also takes uniform time (§13.9): an identifier that does not
-        // exist, one that is private, and one the caller may not see are answered alike.
+    let abroad = held.abroad
+        && session.origin.is_none()
+        && shared.federation.as_ref().is_some_and(|f| f.has_partners());
+    // The uniform not-found also takes uniform time (§13.9): an identifier that does not
+    // exist, one that is private, and one the caller may not see are answered alike.
+    let elapsed = started.elapsed();
+    let floor = match elapsed < crate::federation::LOCATE_WAIT {
+        true => PEER_FLOOR,
+        // A peer that said nothing was waited for.
+        false => PEER_FLOOR + crate::federation::LOCATE_WAIT,
+    };
+    let deadline = match &result {
+        Err(error) if abroad => refusal_floor(error, elapsed.max(floor)),
+        Err(error) => refusal_floor(error, elapsed),
+        // What a peer refused is as good as refused here.
+        Ok(_) if abroad && held.refused => Some(elapsed.max(floor)),
+        Ok(frames) if abroad => frames
+            .iter()
+            .filter_map(|frame| frame.open::<Refused>().ok())
+            .find_map(|Refused { outcome }| {
+                refusal_floor(&BrokerError::refused(outcome), elapsed.max(floor))
+            }),
+        Ok(_) => None,
+    };
+    if let Some(deadline) = deadline {
         hold_refusal(started + deadline).await;
     }
     let mut frames = match result {
@@ -1654,16 +1832,38 @@ where
     frames
 }
 
-/// Every not-found answer is held until at least this long after the request arrived, so its
-/// timing does not tell an unknown identifier from a private one (§13.9).
+/// Every answer that says no more than not-found is held until at least this long after the request
+/// arrived, so its timing does not tell an unknown identifier from a private one (§13.9). While a
+/// peer is away that answer is `target-unavailable` ([`unless_elsewhere`]).
 pub(crate) const NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// The same for a request about a space, or somebody's journal, where this broker has partners. Such a
+/// space may be at one of them, and then the answer takes up to three round trips: to find it, to ask,
+/// and to hear that every partner answers ([`all_peers_answer`]). This covers partners up to about
+/// 90 ms there and back, as across an ocean.
+const PEER_FLOOR: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Spaces one resume asks for at once.
+const RESUMES: usize = 32;
+
+/// What the time of an answer must not tell (§13.9).
+struct Held {
+    /// Whether the request may take a question to a peer.
+    abroad: bool,
+    /// Whether some of what was asked was refused, although the answer does not say so.
+    refused: bool,
+}
 
 /// Earliest reply offset for a private or absent identifier (§13.9).
 pub fn refusal_floor(
     error: &BrokerError,
     elapsed: std::time::Duration,
 ) -> Option<std::time::Duration> {
-    matches!(error, BrokerError::Refused(Outcome::NotFound)).then_some(elapsed.max(NOT_FOUND_FLOOR))
+    matches!(
+        error,
+        BrokerError::Refused(Outcome::NotFound | Outcome::TargetUnavailable)
+    )
+    .then_some(elapsed.max(NOT_FOUND_FLOOR))
 }
 
 /// How long after its floor a refusal leaves: longer than a Tokio timer runs late (under 2 ms).
@@ -1726,16 +1926,25 @@ pub fn refusal(error: &BrokerError) -> Frame {
     frame.expect("refusal frames always encode")
 }
 
-pub(crate) async fn ask<T>(
+/// Submit a command to `space` at once, and wait for its answer. The command is not kept in what
+/// waits: a dispatch has one such future for every operation, and together they would fill a
+/// worker thread's stack.
+pub(crate) fn ask<T, B>(
     shared_retry: DurationMs,
     space: crate::space::SpaceHandle,
-    build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
-) -> BrokerResult<T> {
+    build: B,
+) -> impl Future<Output = BrokerResult<T>> + use<T, B>
+where
+    B: FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
+{
     let (reply, response) = oneshot::channel();
-    space.submit(build(reply), shared_retry)?;
-    response
-        .await
-        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+    let submitted = space.submit(build(reply), shared_retry);
+    async move {
+        submitted?;
+        response
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+    }
 }
 
 async fn delivery_allowed<P, J>(
@@ -1761,27 +1970,30 @@ where
     }
 }
 
-async fn ask_session<T>(
+fn ask_session<T, B>(
+    session: &Arc<Session>,
+    retry: DurationMs,
+    space: crate::space::SpaceHandle,
+    build: B,
+) -> impl Future<Output = BrokerResult<T>> + use<T, B>
+where
+    B: FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
+{
+    let session = session.clone();
+    ask(retry, space, move |reply| Command::Session {
+        session,
+        command: Box::new(build(reply)),
+    })
+}
+
+/// Hand the actor a message or a commit to sequence. An actor that ends without answering, as when
+/// the broker shuts down, may have stored it.
+async fn sequence<T>(
     session: &Arc<Session>,
     retry: DurationMs,
     space: crate::space::SpaceHandle,
     build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
 ) -> BrokerResult<T> {
-    ask(retry, space, |reply| Command::Session {
-        session: session.clone(),
-        command: Box::new(build(reply)),
-    })
-    .await
-}
-
-/// Hand the actor a message or a commit to sequence. An actor that ends without answering, as when
-/// the broker shuts down, may have stored it.
-async fn sequence(
-    session: &Arc<Session>,
-    retry: DurationMs,
-    space: crate::space::SpaceHandle,
-    build: impl FnOnce(oneshot::Sender<BrokerResult<rtk_proto::SendAccepted>>) -> Command,
-) -> BrokerResult<rtk_proto::SendAccepted> {
     let (reply, response) = oneshot::channel();
     let command = Command::Session {
         session: session.clone(),
@@ -1795,6 +2007,55 @@ async fn sequence(
     response.await.map_err(|_| unanswered())?
 }
 
+/// A guest must never block its space actor. Other subscriptions may
+/// need that actor to authorize an earlier frame in the same delivery page.
+async fn send_message<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Arc<Session>,
+    caller: Caller,
+    message: SendMessage,
+    parent: Option<rtk_delivery::ParentAncestry>,
+) -> BrokerResult<rtk_proto::SendAccepted>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let header = &message.header.statement;
+    let space = handle(shared, header.space);
+    let _evaluation;
+    let decision = if let Some(policy) = shared.metadata.as_ref().filter(|p| p.covers(header.space))
+    {
+        // Even if busy, check membership and prior acceptance before
+        // returning overload. A non-member learns nothing about traffic.
+        let reservation = space.evaluation.try_lock();
+        let prior = sequence(session, retry, space.clone(), |reply| Command::Send {
+            caller: caller.clone(),
+            message: message.clone(),
+            parent,
+            decision: None,
+            reply,
+        })
+        .await?;
+        if let Some(accepted) = prior {
+            return Ok(accepted);
+        }
+        _evaluation = reservation.map_err(|_| BrokerError::Overloaded { retry_after: retry })?;
+        policy.decide(header.clone()).await?
+    } else {
+        crate::metadata::Decision::default()
+    };
+    sequence(session, retry, space.clone(), |reply| Command::Send {
+        caller,
+        message,
+        parent,
+        decision: Some(decision),
+        reply,
+    })
+    .await?
+    .ok_or_else(unanswered)
+}
+
 /// The answer to a request that may have taken effect without anybody hearing of it (§10.1, §19). It is
 /// no refusal: a device sends the same message or commit again and gets the first answer.
 fn unanswered() -> BrokerError {
@@ -1803,7 +2064,7 @@ fn unanswered() -> BrokerError {
 
 /// Whether the request carries a message or a commit. The device signed it once, and gives it up
 /// when it is refused.
-fn is_sequenced(cap: &str, op: &str) -> bool {
+pub(crate) fn is_sequenced(cap: &str, op: &str) -> bool {
     cap == caps::SIGNATURE_BINDING
         && matches!(
             op,
@@ -1817,13 +2078,13 @@ async fn dispatch_inner<P, J>(
     router: &Router,
     session: &Arc<Session>,
     frame: Frame,
+    held: &mut Held,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let mut caller = session.caller.clone();
-    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let cap = frame.cap.as_str().to_owned();
     let op = frame.op.clone();
     // A committed status change can outlive an interrupted post-commit session close. Always
@@ -1838,9 +2099,46 @@ where
     }
     // A request for a space a peer sequences goes toward that peer (§18.1, §18.7); a proxied
     // session's requests are never forwarded again (forwarding brokers relay below sessions).
-    if let Some((peer, space)) = remote_target(shared, session, &frame).await {
-        return forward(shared, peer, space, session, frame, caller.probationary).await;
+    let local = match remote_target(shared, session, &frame, &mut held.abroad).await? {
+        Some((Reach::Peer(peer), space)) => {
+            return forward(shared, peer, space, session, frame, caller.probationary).await;
+        }
+        Some((Reach::Here, space)) => Some((caller.clone(), space)),
+        Some((Reach::Nowhere, _)) | None => None,
+    };
+    // Keep the two large dispatch tables out of the per-connection future. Only the
+    // selected table is allocated, and its poll frame excludes the other table.
+    let result = if frame.cap.as_str() == AUTHORITY_CAP {
+        Box::pin(dispatch_authority(shared, sessions, session, caller, frame)).await
+    } else {
+        Box::pin(dispatch_here(
+            shared, sessions, router, session, caller, frame, held,
+        ))
+        .await
+    };
+    match local {
+        Some((asker, space)) => unless_elsewhere(shared, &asker, space, result).await,
+        None => result,
     }
+}
+
+/// Answer a request at this broker.
+async fn dispatch_here<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    router: &Router,
+    session: &Arc<Session>,
+    caller: Caller,
+    frame: Frame,
+    held: &mut Held,
+) -> BrokerResult<Vec<Frame>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let cap = frame.cap.as_str().to_owned();
+    let op = frame.op.clone();
     match (cap.as_str(), op.as_str()) {
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             let change: crate::request_control::ForceClose = frame.open()?;
@@ -1937,14 +2235,7 @@ where
             };
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            let space = handle(shared, message.header.statement.space);
-            let accepted = sequence(session, retry, space, |reply| Command::Send {
-                caller,
-                message,
-                parent: None,
-                reply,
-            })
-            .await?;
+            let accepted = send_message(shared, session, caller, message, None).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
@@ -1953,14 +2244,7 @@ where
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
-            let space = handle(shared, message.header.statement.space);
-            let accepted = sequence(session, retry, space, |reply| Command::Send {
-                caller,
-                message,
-                parent: Some(parent),
-                reply,
-            })
-            .await?;
+            let accepted = send_message(shared, session, caller, message, Some(parent)).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {
@@ -1990,12 +2274,31 @@ where
             let envelope = prepare(shared, &caller, &commit.header, &commit.mls).await?;
             check_consents(shared, &commit).await?;
             crate::endpoint_state::observe(shared, &caller, commit.device_generation).await?;
-            let space = handle(shared, commit.header.statement.space);
-            let accepted = sequence(session, retry, space, |reply| Command::Commit {
-                caller,
-                commit,
-                envelope,
-                reply,
+            // The homes answer before the space's actor has the commit, which judges it in one go and
+            // waits for nobody. A stranger's commit asks nobody: the actor refuses it.
+            let id = commit.header.statement.space;
+            let from = (caller.principal, caller.device);
+            let mut permissions = commit.permissions.iter();
+            let abroad =
+                permissions.any(|permission| Vouched::abroad(shared, permission.statement.org));
+            let vouched =
+                if abroad && matches!(crate::space::listed(shared, from, id).await, Ok(Some(_))) {
+                    let adds = commit.adds.iter().zip(&commit.permissions);
+                    let adds = adds.map(|(added, permission)| {
+                        (permission.statement.org, added.clone(), permission.clone())
+                    });
+                    Vouched::by_homes(shared, session, adds.collect()).await
+                } else {
+                    Vouched::default()
+                };
+            let accepted = sequence(session, retry, handle(shared, id), |reply| {
+                Command::Commit {
+                    caller,
+                    commit,
+                    envelope,
+                    vouched,
+                    reply,
+                }
             })
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
@@ -2021,20 +2324,25 @@ where
                     return Err(BrokerError::refused(Outcome::Malformed));
                 }
             }
-            for (space, receipts) in by_space {
-                if let Some(peer) = remote_space(shared, session, space).await {
-                    let frame = Frame::wrap(frame.corr, &Receipts { receipts })?;
-                    forward(shared, peer, space, session, frame, caller.probationary).await?;
-                    continue;
-                }
-                let handle = handle(shared, space);
-                let caller = caller.clone();
-                ask_session(session, retry, handle, |reply| Command::Receipts {
-                    caller,
-                    receipts,
-                    reply,
+            // One space that refuses keeps no receipt from the others. All of them may be sent again, so
+            // a refusal that is only for now is the one to hear of.
+            let mut refused: Option<BrokerError> = None;
+            let taken: Vec<_> = by_space
+                .into_iter()
+                .map(|(space, receipts)| {
+                    take_receipts(shared, session, &caller, frame.corr, space, receipts)
                 })
-                .await?;
+                .collect();
+            let mut taken = futures::stream::iter(taken).buffered(RESUMES);
+            while let Some(result) = taken.next().await {
+                if let Err(error) = result
+                    && refused.as_ref().is_none_or(|refused| !passes(refused))
+                {
+                    refused = Some(error);
+                }
+            }
+            if let Some(error) = refused {
+                return Err(error);
             }
             Ok(vec![Frame::wrap(
                 0,
@@ -2046,7 +2354,13 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => {
             let denial: Denial = frame.open()?;
-            forward_denial(shared, &caller, denial).await?;
+            let handle = handle(shared, denial.message.space);
+            ask_session(session, retry, handle, |reply| Command::Denied {
+                caller,
+                denial,
+                reply,
+            })
+            .await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -2055,61 +2369,53 @@ where
                 },
             )?])
         }
+        (caps::SIGNATURE_BINDING, wire::ops::REPORTS_READ) => {
+            let read: wire::ReportsRead = frame.open()?;
+            let handle = handle(shared, read.space);
+            let kept = ask_session(session, retry, handle, |reply| Command::Reports {
+                caller,
+                taken: read.taken,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &kept)?])
+        }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => {
             let read: CursorRead = frame.open()?;
-            cursor_read(shared, &caller, read).await
+            let selected = session
+                .selection
+                .ids
+                .iter()
+                .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1);
+            cursor_read(shared, &caller, read, selected).await
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
             if resume.cursors.len() > 1_024 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            // Each remote space's cursor goes toward its own sequencer, which a forwarding
-            // broker may stand before.
-            let mut remote: Vec<(rtk_proto::BrokerId, Cursor)> = Vec::new();
-            let mut local = Vec::new();
-            for cursor in resume.cursors {
-                match remote_space(shared, session, cursor.space).await {
-                    Some(peer) => remote.push((peer, cursor)),
-                    None => local.push(cursor),
-                }
+            let spaces: BTreeSet<_> = resume.cursors.iter().map(|cursor| cursor.space).collect();
+            if spaces.len() != resume.cursors.len() {
+                return Err(BrokerError::refused(Outcome::Malformed));
             }
             // A space that can't be resumed does not keep the session from the others: one whose
             // sequencer is away, and one this broker does not know the caller in, as after a restore
-            // from before it joined. A read of that space is what tells the caller.
+            // from before it joined. A read of that space is what tells the caller. They are asked for
+            // side by side, so that the time does not add up what each one takes (§13.9).
+            let corr = frame.corr;
+            let resumes = resume
+                .cursors
+                .into_iter()
+                .map(|cursor| resume_space(shared, session, &caller, corr, cursor));
+            let mut resumes = futures::stream::iter(resumes.collect::<Vec<_>>()).buffered(RESUMES);
             let (mut refused, mut resumed) = (None, false);
-            for (peer, cursor) in remote {
-                // A remote resume opens a live stream. During recovery use explicit cursor
-                // reads; only local resumes can limit catch-up to stored data.
-                shared.journals.require_not_fail_closed()?;
-                let space = cursor.space;
-                let frame = Frame::wrap(
-                    frame.corr,
-                    &SessionResume {
-                        cursors: vec![cursor],
-                    },
-                )?;
-                match forward(shared, peer, space, session, frame, caller.probationary).await {
-                    Ok(answers) => {
-                        let unlike = |answer: &Frame| answer.open::<wire::Accepted>().is_err();
-                        match answers.into_iter().find(unlike) {
-                            Some(answer) => refused = Some(Ok(vec![answer])),
-                            None => resumed = true,
-                        }
-                    }
-                    Err(error) => refused = Some(Err(error)),
+            while let Some(result) = resumes.next().await {
+                match result? {
+                    Resumed::Yes => resumed = true,
+                    Resumed::No(answer) => refused = Some(answer),
                 }
             }
-            let mut outbox = session.outbox.lock().await;
-            for cursor in local {
-                match outbox.subscribe(shared, session, cursor).await {
-                    Ok(()) => resumed = true,
-                    Err(error) if error.outcome() == Outcome::NotFound => {
-                        refused = Some(Err(error));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            held.refused |= refused.is_some();
             if let Some(refused) = refused
                 && !resumed
             {
@@ -2402,7 +2708,68 @@ where
                 &wire::ApprovalConsumptionStatus { consumed },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::GRANT_FENCE) => {
+        _ if is_core(&cap, &op) => Err(BrokerError::refused(Outcome::Malformed)),
+        _ => {
+            let selected = rtk_types::capabilities::lookup(&cap)
+                .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
+                || session.selection.contains(&frame.cap);
+            let service = router.route(&frame.cap, &op);
+            match service {
+                Some(service) if selected => {
+                    let mut selection = session.selection.clone();
+                    if selection
+                        .ids
+                        .iter()
+                        .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1)
+                        && !shared
+                            .journals
+                            .primary
+                            .primary_durability()
+                            .await?
+                            .supports_e1()
+                    {
+                        selection
+                            .ids
+                            .retain(|id| id.as_str() != rtk_types::capabilities::STORE_E1);
+                        if frame.cap.as_str() == rtk_types::capabilities::STORE_E1 {
+                            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+                        }
+                    }
+                    let handled = service.handle(ServiceRequest {
+                        caller,
+                        selection,
+                        frame,
+                        authority: crate::context::authority(shared),
+                    });
+                    // A service never holds a request past shutdown.
+                    tokio::select! {
+                        frames = handled => Ok(frames),
+                        () = shared.cancel.cancelled() => {
+                            Err(BrokerError::refused(Outcome::TargetUnavailable))
+                        }
+                    }
+                }
+                _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
+            }
+        }
+    }
+}
+
+async fn dispatch_authority<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    session: &Arc<Session>,
+    caller: Caller,
+    frame: Frame,
+) -> BrokerResult<Vec<Frame>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let op = frame.op.clone();
+    match op.as_str() {
+        wire::ops::GRANT_FENCE => {
             let query: wire::GrantFence = frame.open()?;
             ask_session(session, retry, handle(shared, query.space), |reply| {
                 Command::GrantFence {
@@ -2420,7 +2787,7 @@ where
                 },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => {
+        wire::ops::MEMBER_HOOK => {
             let input: wire::MemberHook = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             if !crate::policy::holds(&rights, crate::policy::rights::READ)
@@ -2432,7 +2799,7 @@ where
             let status = crate::member_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
-        (AUTHORITY_CAP, wire::ops::PING_HOOK) => {
+        wire::ops::PING_HOOK => {
             let input: wire::PingHook = frame.open()?;
             member_of(shared, &caller, input.space).await?;
             if session.origin.is_some() || caller.probationary {
@@ -2441,7 +2808,7 @@ where
             let status = crate::ping_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
-        (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => {
+        wire::ops::INGEST_HOOK => {
             let input: wire::IngestHook = frame.open()?;
             member_of(shared, &caller, input.space).await?;
             if session.origin.is_some() || caller.probationary {
@@ -2450,7 +2817,7 @@ where
             let status = crate::ingest_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
-        (AUTHORITY_CAP, wire::ops::WEBHOOK_DECLARE) => {
+        wire::ops::WEBHOOK_DECLARE => {
             let input: wire::WebhookDeclare = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             let right = if input.ingest {
@@ -2480,7 +2847,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
+        wire::ops::NOTIFY_DECLARE => {
             let input: wire::NotifyDeclare = frame.open()?;
             // This mutating RPC reaches only an applied, writable authority scope. Current
             // session identity and membership are checked here, rather than accepting a
@@ -2507,7 +2874,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::AUTHORITY_HEADS) => {
+        wire::ops::AUTHORITY_HEADS => {
             let input: wire::AuthorityHeadsRead = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
@@ -2518,7 +2885,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &authority_diagnostics(entries))?])
         }
-        (AUTHORITY_CAP, wire::ops::PRINCIPAL_AUTHORITY_HEADS) => {
+        wire::ops::PRINCIPAL_AUTHORITY_HEADS => {
             let input: wire::PrincipalAuthorityHeadsRead = frame.open()?;
             if input.principal != caller.principal {
                 return Err(BrokerError::not_found());
@@ -2533,7 +2900,7 @@ where
             Ok(vec![Frame::wrap(0, &authority_diagnostics(entries))?])
         }
         #[cfg(feature = "gateway-links")]
-        (AUTHORITY_CAP, wire::ops::LINK_DIAGNOSTIC) => {
+        wire::ops::LINK_DIAGNOSTIC => {
             let input: wire::LinkDiagnosticRead = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
@@ -2542,7 +2909,7 @@ where
             let value = crate::gateway::diagnostic(shared, input.space, input.link).await?;
             Ok(vec![Frame::wrap(0, &value)?])
         }
-        (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE | wire::ops::WEBHOOK_REMOVE) => {
+        wire::ops::NOTIFY_REMOVE | wire::ops::WEBHOOK_REMOVE => {
             use rtk_proto::RegistrationKind;
             let (space, registration, kind) = if op == wire::ops::WEBHOOK_REMOVE {
                 let input: wire::WebhookRemove = frame.open()?;
@@ -2583,7 +2950,7 @@ where
                 Frame::wrap(0, &wire::NotifyRemoved { head })?
             }])
         }
-        (AUTHORITY_CAP, wire::ops::NOTIFY_GET | wire::ops::WEBHOOK_GET) => {
+        wire::ops::NOTIFY_GET | wire::ops::WEBHOOK_GET => {
             use rtk_proto::RegistrationKind;
             let (input, kind, after) = if op == wire::ops::WEBHOOK_GET {
                 let wire::WebhookGet {
@@ -2625,7 +2992,7 @@ where
                 },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::BRIDGE_DECLARE) => {
+        wire::ops::BRIDGE_DECLARE => {
             let input: wire::BridgeDeclare = frame.open()?;
             // Attaching a bridge needs the named right (PRD §17.6) and nothing more: a delegate
             // who holds `bridge:attach` need not administer the space, and an administrator
@@ -2655,7 +3022,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::BRIDGE_REMOVE) => {
+        wire::ops::BRIDGE_REMOVE => {
             let input: wire::BridgeRemove = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             let authority = crate::context::authority(shared);
@@ -2690,7 +3057,7 @@ where
                 .head;
             Ok(vec![Frame::wrap(0, &wire::BridgeRemoved { head })?])
         }
-        (AUTHORITY_CAP, wire::ops::BRIDGE_GET) => {
+        wire::ops::BRIDGE_GET => {
             let input: wire::BridgeGet = frame.open()?;
             // Every member may read an attachment's state: the bridge endpoint itself must
             // learn of its removal without holding any administrative right.
@@ -2724,7 +3091,7 @@ where
                 },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::BURN) => {
+        wire::ops::BURN => {
             let burn: wire::BurnSubmit = frame.open()?;
             let space = handle(shared, burn.request.statement.target.space);
             let ack = ask_session(session, retry, space, |reply| Command::Burn {
@@ -2735,7 +3102,7 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::REVOKE) => {
+        wire::ops::REVOKE => {
             let revoke: wire::RevokeSubmit = frame.open()?;
             if let rtk_proto::RevocationTarget::Secret { space, .. }
             | rtk_proto::RevocationTarget::SecretThrough { space, .. } = &revoke.target
@@ -2778,63 +3145,65 @@ where
                 removal: None,
             };
             let ack = crate::authority::revoke(shared, sessions, &caller, removal).await?;
+            crate::identity::followed(shared, caller.principal).await;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::REMOVE_DECIDED) => {
+        wire::ops::REMOVE_DECIDED => {
             let ack = crate::authority::revoke(shared, sessions, &caller, frame.open()?).await?;
+            crate::identity::followed(shared, caller.principal).await;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::REVOKE_MEMBER) => {
+        wire::ops::REVOKE_MEMBER => {
             let ack = crate::authority::revoke_member(shared, sessions, frame.open()?).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::PRINCIPAL_STATUS) => {
+        wire::ops::PRINCIPAL_STATUS => {
             let submit: wire::PrincipalStatusSubmit = frame.open()?;
             let ack = crate::authority::principal_status(shared, sessions, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::ORG_ROOT_SUBMIT) => {
+        wire::ops::ORG_ROOT_SUBMIT => {
             let ack = crate::org_root::submit(shared, frame.open()?).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::ORG_ROOT_READ) => {
+        wire::ops::ORG_ROOT_READ => {
             let read: wire::OrgRootRead = frame.open()?;
             Ok(vec![Frame::wrap(
                 0,
                 &crate::org_root::read(shared, read.org).await?,
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {
+        wire::ops::CARD_PUBLISH => {
             let publish: wire::CardPublish = frame.open()?;
             let ack = crate::authority::publish_card(shared, &caller, publish.card, true).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_EDIT) => {
+        wire::ops::CARD_EDIT => {
             let edit: wire::CardEdit = frame.open()?;
             let ack = crate::authority::publish_card(shared, &caller, edit.card, false).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_READ) => {
+        wire::ops::CARD_READ => {
             let _: wire::CardRead = frame.open()?;
             let state = crate::authority::card_state(shared, &caller).await?;
             Ok(vec![Frame::wrap(0, &state)?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_UNLIST) => {
+        wire::ops::CARD_UNLIST => {
             let unlist: wire::CardUnlist = frame.open()?;
             let ack = crate::authority::unlist(shared, &caller, unlist).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::CONSENT_FILTER) => {
+        wire::ops::CONSENT_FILTER => {
             let filter: wire::ConsentFilterSubmit = frame.open()?;
             let ack = crate::authority::consent_filter(shared, &caller, filter).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::QUIET_HOURS) => {
+        wire::ops::QUIET_HOURS => {
             let submit: wire::QuietHoursSubmit = frame.open()?;
             let ack = crate::authority::quiet_hours(shared, &caller, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::QUIET_HOURS_READ) => {
+        wire::ops::QUIET_HOURS_READ => {
             let wire::QuietHoursRead {} = frame.open()?;
             let choice = shared
                 .journals
@@ -2843,30 +3212,47 @@ where
                 .map(|(at, hours)| wire::QuietHoursChoice { at, hours });
             Ok(vec![Frame::wrap(0, &wire::QuietHoursCurrent { choice })?])
         }
-        (AUTHORITY_CAP, wire::ops::IDENTITY_SUBMIT) => {
+        wire::ops::IDENTITY_SUBMIT => {
             let submit: wire::IdentitySubmit = frame.open()?;
             let receipt = crate::identity::submit(shared, &caller, submit).await?;
+            crate::identity::followed(shared, receipt.receipt.statement.principal).await;
             Ok(vec![Frame::wrap(0, &receipt)?])
         }
-        (AUTHORITY_CAP, wire::ops::IDENTITY_MEMBERSHIP) => {
+        wire::ops::IDENTITY_MEMBERSHIP => {
             let upgrade: wire::IdentityMembership = frame.open()?;
             let space = upgrade.permission.statement.space;
+            let from = (caller.principal, caller.device);
+            let entry = match Vouched::abroad(shared, caller.org) {
+                true => crate::space::listed(shared, from, space)
+                    .await
+                    .ok()
+                    .flatten(),
+                false => None,
+            };
+            let vouched = match entry {
+                Some(entry) => {
+                    let asked = (caller.org, entry.certificate, upgrade.permission.clone());
+                    Vouched::by_homes(shared, session, vec![asked]).await
+                }
+                None => Vouched::default(),
+            };
             let ack = ask_session(session, retry, handle(shared, space), |reply| {
                 Command::IdentityMembership {
                     caller,
                     permission: upgrade.permission,
+                    vouched,
                     reply,
                 }
             })
             .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::IDENTITY_LOG) => {
+        wire::ops::IDENTITY_LOG => {
             let read: wire::IdentityLogRead = frame.open()?;
             let log = crate::identity::log(shared, &caller, read).await?;
             Ok(vec![Frame::wrap(0, &log)?])
         }
-        (AUTHORITY_CAP, wire::ops::PEER_DIRECTORY) => {
+        wire::ops::PEER_DIRECTORY => {
             let _: wire::PeerDirectoryRead = frame.open()?;
             let directory = shared
                 .federation
@@ -2879,7 +3265,7 @@ where
                 &wire::PeerDirectoryResult { directory },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::KT_READ) => {
+        wire::ops::KT_READ => {
             let read: wire::KtRead = frame.open()?;
             let kt = shared.kt.clone();
             let (entry, size) = run_compute(shared, move || {
@@ -2889,7 +3275,7 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry, size })?])
         }
-        (AUTHORITY_CAP, wire::ops::ENROLLMENT_EXCHANGE) => {
+        wire::ops::ENROLLMENT_EXCHANGE => {
             let exchange: wire::EnrollmentExchange = frame.open()?;
             crate::identity::authority_access(shared, &exchange.access, caller.principal).await?;
             let requests = shared
@@ -2897,41 +3283,18 @@ where
                 .exchange(exchange.access.authority.org, exchange.answers)?;
             Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?])
         }
-        (AUTHORITY_CAP, wire::ops::KT_PUBLISH) => {
+        wire::ops::KT_PUBLISH => {
             let publish: wire::KtPublish = frame.open()?;
             let published = crate::identity::publish_kt(shared, publish).await?;
             Ok(vec![Frame::wrap(0, &published)?])
         }
-        _ if is_core(&cap, &op) => Err(BrokerError::refused(Outcome::Malformed)),
-        _ => {
-            let selected = rtk_types::capabilities::lookup(&cap)
-                .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
-                || session.selection.contains(&frame.cap);
-            let service = router.route(&frame.cap, &op);
-            match service {
-                Some(service) if selected => {
-                    let handled = service.handle(ServiceRequest {
-                        caller,
-                        selection: session.selection.clone(),
-                        frame,
-                        authority: crate::context::authority(shared),
-                    });
-                    // A service never holds a request past shutdown.
-                    tokio::select! {
-                        frames = handled => Ok(frames),
-                        () = shared.cancel.cancelled() => {
-                            Err(BrokerError::refused(Outcome::TargetUnavailable))
-                        }
-                    }
-                }
-                _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
-            }
-        }
+        _ => Err(BrokerError::refused(Outcome::Malformed)),
     }
 }
 
 /// Forward `frame` of `session`'s device for `space` to `peer`, the next broker toward the
-/// space's sequencer.
+/// space's sequencer. That one's not-found may hide a private space of its own, so it stands under
+/// the same condition as one of this broker ([`all_peers_answer`]).
 async fn forward<P, J>(
     shared: &Arc<Shared<P, J>>,
     peer: rtk_proto::BrokerId,
@@ -2948,7 +3311,7 @@ where
         .federation
         .as_ref()
         .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
-    federation
+    let frames = federation
         .forward(
             peer,
             space,
@@ -2960,26 +3323,196 @@ where
                 .authorities()
                 .to_vec(),
         )
-        .await
+        .await?;
+    let missing = |answer: &Frame| {
+        answer
+            .open::<Refused>()
+            .is_ok_and(|refused| refused.outcome == Outcome::NotFound)
+    };
+    if frames.iter().any(missing) {
+        all_peers_answer(shared).await?;
+    }
+    Ok(frames)
 }
 
-/// The peer through which this broker reaches `space`'s sequencer, when this broker does not
-/// sequence it and a peer reaches it (never for a proxied session: a forwarding broker relays
-/// below sessions).
-async fn remote_space<P, J>(
+/// What became of one space of a resume.
+enum Resumed {
+    Yes,
+    /// The answer, should no other space be resumed.
+    No(BrokerResult<Vec<Frame>>),
+}
+
+/// Whether what `error` refused may be taken later.
+fn passes(error: &BrokerError) -> bool {
+    matches!(
+        error.outcome(),
+        Outcome::Overloaded | Outcome::TargetUnavailable | Outcome::JournalUnavailable
+    )
+}
+
+/// Take the receipts for `space`, here or through the peer toward its sequencer.
+async fn take_receipts<P, J>(
     shared: &Arc<Shared<P, J>>,
-    session: &Session,
+    session: &Arc<Session>,
+    caller: &Caller,
+    corr: u64,
     space: SpaceId,
-) -> Option<rtk_proto::BrokerId>
+    receipts: Vec<Signed<rtk_proto::Receipt>>,
+) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let federation = shared.federation.as_ref()?;
-    if session.origin.is_some() || crate::space::exists(shared, space).await {
-        return None;
+    let reach = remote_space(shared, session, space).await?;
+    if let Reach::Peer(peer) = reach {
+        let frame = Frame::wrap(corr, &Receipts { receipts })?;
+        let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
+        for answer in &answers {
+            if let Ok(Overloaded { retry_after }) = answer.open() {
+                return Err(BrokerError::Overloaded { retry_after });
+            }
+            if let Ok(Refused { outcome }) = answer.open() {
+                return Err(BrokerError::refused(outcome));
+            }
+        }
+        return Ok(());
     }
-    federation.locate(space).await
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let result = ask_session(session, retry, handle(shared, space), |reply| {
+        Command::Receipts {
+            caller: caller.clone(),
+            receipts,
+            reply,
+        }
+    })
+    .await;
+    match reach {
+        Reach::Here => unless_elsewhere(shared, caller, space, result).await,
+        _ => result,
+    }
+}
+
+/// Resume the space of `cursor`, at this broker or toward its sequencer. An error ends the whole resume.
+async fn resume_space<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Session,
+    caller: &Caller,
+    corr: u64,
+    cursor: Cursor,
+) -> BrokerResult<Resumed>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let space = cursor.space;
+    let reach = match remote_space(shared, session, space).await {
+        Ok(reach) => reach,
+        Err(error) => return Ok(Resumed::No(Err(error))),
+    };
+    if let Reach::Peer(peer) = reach {
+        // A remote resume opens a live stream. During recovery use explicit cursor
+        // reads; only local resumes can limit catch-up to stored data.
+        shared.journals.require_not_fail_closed()?;
+        let cursors = vec![cursor];
+        let frame = Frame::wrap(corr, &SessionResume { cursors })?;
+        let answers = forward(shared, peer, space, session, frame, caller.probationary).await;
+        return Ok(match answers {
+            Ok(answers) => {
+                let unlike = |answer: &Frame| answer.open::<wire::Accepted>().is_err();
+                match answers.into_iter().find(unlike) {
+                    Some(answer) => Resumed::No(Ok(vec![answer])),
+                    None => Resumed::Yes,
+                }
+            }
+            Err(error) => Resumed::No(Err(error)),
+        });
+    }
+    // Deliveries need the outbox, so it is not held while a peer is asked.
+    let mut result = {
+        let mut outbox = session.outbox.lock().await;
+        outbox.subscribe(shared, session, cursor).await
+    };
+    if matches!(reach, Reach::Here) {
+        result = unless_elsewhere(shared, caller, space, result).await;
+    }
+    match result {
+        Ok(()) => Ok(Resumed::Yes),
+        Err(error) => match error.outcome() {
+            Outcome::NotFound | Outcome::TargetUnavailable => Ok(Resumed::No(Err(error))),
+            _ => Err(error),
+        },
+    }
+}
+
+/// Where a request about a space is answered (§18.1).
+enum Reach {
+    /// Toward the space's sequencer through this peer.
+    Peer(rtk_proto::BrokerId),
+    /// Here: this broker sequences the space, or cannot tell now.
+    Here,
+    /// Here as well, because no other broker has the space or is to be asked.
+    Nowhere,
+}
+
+/// How this broker reaches `space`'s sequencer (never through a peer for a proxied session: a
+/// forwarding broker relays below sessions). `target-unavailable` when a peer that may be the way
+/// cannot be asked now.
+async fn remote_space<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Session,
+    space: SpaceId,
+) -> BrokerResult<Reach>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(federation) = &shared.federation else {
+        return Ok(Reach::Here);
+    };
+    if session.origin.is_some() {
+        return Ok(Reach::Nowhere);
+    }
+    if crate::space::exists(shared, space).await.unwrap_or(true) {
+        return Ok(Reach::Here);
+    }
+    Ok(match federation.locate(space).await? {
+        Some(peer) => Reach::Peer(peer),
+        None => Reach::Nowhere,
+    })
+}
+
+/// `result` of a request for `space` at this broker. A not-found for somebody who is not in the
+/// space stands only if every peer can be asked ([`all_peers_answer`]).
+async fn unless_elsewhere<P, J, T>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+    result: BrokerResult<T>,
+) -> BrokerResult<T>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if let Err(BrokerError::Refused(Outcome::NotFound)) = &result
+        && member_of(shared, caller, space).await.is_err()
+    {
+        all_peers_answer(shared).await?;
+    }
+    result
+}
+
+/// Ask every peer for a space that does not exist, before somebody hears not-found of one that does.
+/// Of a missing space they hear `target-unavailable` while a peer that may have it cannot be asked,
+/// so the same goes for a private one, and both answers take as long (§13.9).
+async fn all_peers_answer<P, J>(shared: &Arc<Shared<P, J>>) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if let Some(federation) = &shared.federation {
+        federation.locate(SpaceId::from_bytes(random())).await?;
+    }
+    Ok(())
 }
 
 /// The one peer that reaches the sequencer of all of `spaces`, with the first of them. A question
@@ -2988,40 +3521,57 @@ async fn remote_spaces<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
     spaces: &[SpaceId],
-) -> Option<(rtk_proto::BrokerId, SpaceId)>
+) -> BrokerResult<Option<(Reach, SpaceId)>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let first = *spaces.first()?;
-    let peer = remote_space(shared, session, first).await?;
-    // As many as an endpoint may have. Each is looked for once and remembered.
-    if spaces.len() > 1024 {
-        return None;
-    }
-    for space in &spaces[1..] {
-        if remote_space(shared, session, *space).await != Some(peer) {
-            return None;
+    let Some(first) = spaces.first().copied() else {
+        return Ok(None);
+    };
+    let reach = remote_space(shared, session, first).await?;
+    if let Reach::Peer(peer) = reach {
+        // As many as an endpoint may have. Each is looked for once and remembered.
+        if spaces.len() > 1024 {
+            return Ok(None);
+        }
+        for space in &spaces[1..] {
+            match remote_space(shared, session, *space).await? {
+                Reach::Peer(other) if other == peer => {}
+                Reach::Peer(_) => return Ok(None),
+                here => return Ok(Some((here, *space))),
+            }
         }
     }
-    Some((peer, first))
+    Ok(Some((reach, first)))
 }
 
-/// The peer a single-space request goes to and its space, when a peer reaches the space's
-/// sequencer.
+/// Where a request about spaces is answered, with the first of them; `None` for any other request.
+/// `abroad` is set for one, because a peer may have to be asked.
 async fn remote_target<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
     frame: &Frame,
-) -> Option<(rtk_proto::BrokerId, SpaceId)>
+    abroad: &mut bool,
+) -> BrokerResult<Option<(Reach, SpaceId)>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    shared.federation.as_ref()?;
-    if session.origin.is_some() {
-        return None;
+    if shared.federation.is_none() || session.origin.is_some() {
+        return Ok(None);
     }
+    match spaces_of(frame) {
+        Some(spaces) => {
+            *abroad = true;
+            remote_spaces(shared, session, &spaces).await
+        }
+        None => Ok(None),
+    }
+}
+
+/// The spaces a request is about.
+pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             frame
@@ -3044,11 +3594,11 @@ where
                 wire::decode(&frame.body).ok()?;
             let epochs = &query.statement.local.statement.epochs;
             let spaces: Vec<_> = epochs.iter().map(|(space, _)| *space).collect();
-            return remote_spaces(shared, session, &spaces).await;
+            return Some(spaces);
         }
         (caps::SIGNATURE_BINDING, "endpoint.feeds") => {
             let query: Signed<crate::endpoint_feeds::FeedQuery> = wire::decode(&frame.body).ok()?;
-            return remote_spaces(shared, session, &query.statement.spaces).await;
+            return Some(query.statement.spaces);
         }
         (caps::SIGNATURE_BINDING, "endpoint.evidence") => {
             let query: Signed<crate::endpoint_evidence::SyncRequest> =
@@ -3108,6 +3658,9 @@ where
             frame.open::<wire::PostModeration>().ok()?.post.space
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => frame.open::<Denial>().ok()?.message.space,
+        (caps::SIGNATURE_BINDING, wire::ops::REPORTS_READ) => {
+            frame.open::<wire::ReportsRead>().ok()?.space
+        }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => frame.open::<CursorRead>().ok()?.space,
         (caps::SIGNATURE_BINDING, "retention.policy") => {
             crate::wire::decode::<Signed<crate::retention_policy::Change>>(&frame.body)
@@ -3216,7 +3769,7 @@ where
         },
         _ => return None,
     };
-    Some((remote_space(shared, session, space).await?, space))
+    Some(vec![space])
 }
 
 /// The caller's rights in `space`, refusing a non-member with the uniform not-found.
@@ -3430,6 +3983,7 @@ async fn cursor_read<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     read: CursorRead,
+    e1_selected: bool,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -3448,11 +4002,17 @@ where
         .unwrap_or(usize::MAX)
         .clamp(1, shared.limits.catch_up_page);
     let from = Seq(read.after.0.saturating_add(1)).max(recipient.joined_at);
-    let items = shared
-        .journals
-        .primary
-        .read_space_from(read.space, from, max)
-        .await?;
+    // A zero-item read asks only for the authorized high-water mark (§21.5).
+    // It must never send a delivery into the caller's ordinary receive loop.
+    let items = if read.max == 0 {
+        Vec::new()
+    } else {
+        shared
+            .journals
+            .primary
+            .read_space_from(read.space, from, max)
+            .await?
+    };
     // Fewer than it asked for: there is nothing more to read.
     let mut whole = items.len() < max;
     let recovery_burns = if shared.journals.mode() == crate::journal::ServingMode::FailClosed
@@ -3536,51 +4096,27 @@ where
         Ok(frames)
     })
     .await?;
+    // The signed selection is a ceiling. The primary can lose its quorum mid-session.
+    let e1_available = if read.max == 0 {
+        shared
+            .journals
+            .primary
+            .primary_durability()
+            .await
+            .ok()
+            .map(|d| e1_selected && d.supports_e1())
+    } else {
+        None
+    };
     frames.push(Frame::wrap(
         0,
         &CursorEnd {
+            e1_available,
             space: read.space,
             through,
         },
     )?);
     Ok(frames)
-}
-
-/// Forward a recipient's typed denial to the message's sender (§6.4).
-async fn forward_denial<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    caller: &Caller,
-    denial: Denial,
-) -> BrokerResult<()>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
-    let caller_owned = caller.clone();
-    ask(retry, handle(shared, denial.message.space), |reply| {
-        Command::Member {
-            caller: caller_owned,
-            after: denial.message.seq,
-            reply,
-        }
-    })
-    .await?;
-    let items = shared
-        .journals
-        .primary
-        .read_space_from(denial.message.space, denial.message.seq, 1)
-        .await?;
-    let sender = items
-        .first()
-        .filter(|item| item.seq == denial.message.seq)
-        .map(|item| LogRecord::decode(&item.ciphertext))
-        .transpose()?
-        .filter(|record| record.digest().ok() == Some(denial.message.header_digest))
-        .and_then(|record| record.sender())
-        .ok_or_else(BrokerError::not_found)?;
-    shared.hub.send(sender, &Frame::wrap(0, &denial)?);
-    Ok(())
 }
 
 /// Decode the frame a WSS message or HTTPS body carries before a session exists.

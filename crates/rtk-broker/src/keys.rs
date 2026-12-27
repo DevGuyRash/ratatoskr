@@ -215,6 +215,14 @@ impl BrokerKeys {
             .map_err(|e| BrokerError::from_outcome(&e))?;
         Ok(key)
     }
+    /// Domain-separated key for commitments to broker-executed ping arguments.
+    pub(crate) fn ping_effect_key(&self) -> BrokerResult<rtk_crypto::EffectKey> {
+        Ok(rtk_crypto::EffectKey::from_bytes(*derive(
+            &self.webhook,
+            b"ping-effect",
+        )?))
+    }
+
     /// The broker's own side of the secrets it shares for `registration`.
     pub(crate) fn webhook_macs(&self, registration: rtk_types::RegistrationId) -> WebhookMacs<'_> {
         WebhookMacs {

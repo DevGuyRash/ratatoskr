@@ -171,8 +171,7 @@ fn creator_of(call: &IngestCall) -> &CreatorContext {
         IngestCall::Put { creator, .. }
         | IngestCall::Generate { creator, .. }
         | IngestCall::Exchange { creator, .. }
-        | IngestCall::Activate { creator, .. }
-        | IngestCall::Finalize { creator, .. } => creator,
+        | IngestCall::Activate { creator, .. } => creator,
     }
 }
 
@@ -236,11 +235,6 @@ async fn ingest_call(
                 .activate(&creator, handle, &confirmation, &device_key, &grants)
                 .await
         }
-        IngestCall::Finalize {
-            creator,
-            handle,
-            policy,
-        } => custodian.finalize(&creator, handle, &policy).await,
     };
     (answer, true)
 }

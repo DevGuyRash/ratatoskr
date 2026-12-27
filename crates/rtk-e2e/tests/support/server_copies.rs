@@ -14,21 +14,26 @@ fn output(mut command: Command) -> (Option<i32>, String) {
 }
 
 /// `rtkd server STEP --dir DIR MORE`.
-fn step(machine: &Machine, step: &str, directory: &Path, more: &[&str]) -> (bool, String) {
+pub(super) fn step(
+    machine: &Machine,
+    step: &str,
+    directory: &Path,
+    more: &[&str],
+) -> (bool, String) {
     let mut command = machine.command(rtkd());
     command.args(["server", step, "--dir"]).arg(directory);
     command.args(more);
     let (status, said) = output(command);
     (status == Some(0), said)
 }
-fn succeeds(machine: &Machine, name: &str, directory: &Path, more: &[&str]) -> String {
+pub(super) fn succeeds(machine: &Machine, name: &str, directory: &Path, more: &[&str]) -> String {
     let (done, said) = step(machine, name, directory, more);
     assert!(done, "{name}: {said}");
     said
 }
 
 /// Start `program` where it has to refuse, and return what it said.
-fn refuses(machine: &Machine, program: PathBuf, arguments: &[&str]) -> String {
+pub(super) fn refuses(machine: &Machine, program: PathBuf, arguments: &[&str]) -> String {
     let mut command = machine.command("/usr/bin/timeout".into());
     command.arg(REFUSES_WITHIN).arg(program).args(arguments);
     let (status, said) = output(command);
@@ -49,7 +54,7 @@ fn cp(from: &Path, to: &Path) {
     assert!(status.success());
 }
 
-fn text(path: &Path) -> &str {
+pub(super) fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 

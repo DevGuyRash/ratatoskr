@@ -571,6 +571,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                         reason: Some(rtk_types::WakeReason::RateLimit)
                                     },
                                     result: Some(SendResult {
+                                        idempotency_key: None,
                                         message,
                                         requested: args.wake,
                                         granted: WakeLevel::None,
@@ -687,6 +688,7 @@ async fn call_success_comes_from_the_executor_and_pair_refusal_names_the_record(
             announcement,
             thread: rtk_types::ThreadId::from_bytes([4; 16]),
             starter: rtk_types::DeviceId::from_bytes([3; 16]),
+            forwarded_by: None,
             participants: vec![rtk_types::DeviceId::from_bytes([3; 16])],
             muted: vec![],
             recorders: vec![],

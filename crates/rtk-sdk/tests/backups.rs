@@ -24,7 +24,7 @@ async fn backups<P, J>(
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
-    let alice = Member::enroll(pki, 6301, PrincipalKind::Human).await;
+    let mut alice = Member::enroll(pki, 6301, PrincipalKind::Human).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     let space = alice
@@ -152,6 +152,7 @@ async fn backups<P, J>(
         damage: Box::new(|| DamagedBody::undecodable(&alice, held)),
     };
     let error = runner.run(&a, space, request, &during).await.unwrap_err();
+    drop(during);
     assert_eq!(error.outcome(), Outcome::TargetUnavailable, "{error:?}");
     // So is a message of the history that the backup keeps, and that the storage does not
     // return: the backup is not made without it, as if the message had been left out.
@@ -160,6 +161,7 @@ async fn backups<P, J>(
         damage: Box::new(|| DamagedBody::missing(&alice, retained)),
     };
     let error = runner.run(&a, space, request, &during).await.unwrap_err();
+    drop(during);
     assert_eq!(error.outcome(), Outcome::TargetUnavailable, "{error:?}");
     let EffectOutcome::Done { response, .. } =
         runner.run(&a, space, request, &system).await.unwrap()
@@ -282,10 +284,9 @@ async fn backups<P, J>(
         // queued work of its former client must not consume the armed read.
         let mut config = pki.config(alice.keystore.clone(), 6304);
         config.clock = clock.clone();
-        let lookup_endpoint =
-            rtk_sdk::Endpoint::open(rtk_store::EndpointStore::open(&alice.db).unwrap(), config)
-                .await
-                .unwrap();
+        // Finish startup comparison before arming the lookup's single clock read.
+        alice.reopen_with_config(pki, config).await;
+        let lookup_endpoint = &alice.endpoint;
         let lookup_system = lookup_endpoint.backup_system(plan.clone()).unwrap();
         let permit = system.permit.lock().unwrap().unwrap();
         clock.advance_to.store(
@@ -296,6 +297,41 @@ async fn backups<P, J>(
             panic!("the artifact was live at the lookup's captured time")
         };
         assert_eq!(found, response);
+        // The lookup advanced the offline endpoint to expiry. A successful preview
+        // must leave cleanup (including the durable generation) to ordinary activity.
+        let before = alice.snapshot();
+        lookup_endpoint
+            .preflight_send(rtk_sdk::SendPreviewInput {
+                attachment_deadlines: vec![],
+                space,
+                thread: Some(thread),
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+                burn: None,
+                quote: None,
+            })
+            .await
+            .unwrap();
+        assert!(alice.snapshot() == before);
+        let parameter = rtk_types::Param::BurnSyncMaxStaleness;
+        let explanation = lookup_endpoint
+            .explain_metadata(rtk_explain::explain::Target::Bound(Some(parameter)))
+            .await
+            .unwrap();
+        let Some(rtk_explain::explain::Item::Bound(bound)) = explanation.detail() else {
+            panic!("expected the burn bound");
+        };
+        assert_eq!(bound.observations.get(&space), Some(&Some(false)));
+        assert!(bound.guarantees.iter().flatten().any(|view| {
+            view.record.id == "burn-and-expiry"
+                && view
+                    .unavailable
+                    .as_ref()
+                    .and_then(|reason| reason.outcome.as_ref())
+                    == Some(&Outcome::BoundViolated { parameter })
+        }));
+        assert!(alice.snapshot() == before);
+
         assert_eq!(
             lookup_system.lookup(&permit).await,
             rtk_sdk::LookupAnswer::Burned

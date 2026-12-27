@@ -14,8 +14,8 @@ use rtk_proto::{
 use rtk_secrets::CellId;
 use rtk_secrets::policy::{ControllerGrant, UsePolicy};
 use rtk_types::{
-    ControllerSeparation, EnforcementClass, Generation, LineageId, Outcome, PrincipalId,
-    SecretHandle, SecretHandleId, Seq, Timestamp,
+    ControllerSeparation, EnforcementClass, Generation, Outcome, PrincipalId, SecretHandle,
+    SecretHandleId, Seq, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -172,7 +172,7 @@ pub struct ExchangeSpec {
     pub ext_key: rtk_proto::ExtKey,
     /// The issuer's endpoint that closes this key, where it offers one ([`crate::settle`]). The
     /// exchange then carries the key in its `Idempotency-Key` header.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_url: Option<String>,
 }
 
@@ -255,16 +255,6 @@ pub enum IngestCall {
         /// The controller grants the confirming device rendered with the activation.
         grants: Vec<Signed<ControllerGrant>>,
     },
-    /// Re-sign an activated import whose lineage differs from the proposed one.
-    Finalize {
-        /// The creator.
-        creator: CreatorContext,
-        /// The pending secret.
-        handle: SecretHandleId,
-        /// The re-signed policy bundle (RCE `PolicyBundle`).
-        #[serde(with = "serde_bytes")]
-        policy: Vec<u8>,
-    },
 }
 
 /// Answers on the ingest socket.
@@ -286,11 +276,6 @@ pub enum IngestAnswer {
     PendingActivation {
         /// The exposure set for the path used.
         exposure: Vec<String>,
-    },
-    /// The import joined an existing lineage of its creator; re-sign the policy for it.
-    NeedsPolicy {
-        /// The lineage the policy must name.
-        lineage: LineageId,
     },
     /// A custody backup was opened with the recovery key (§7.9): the custodian adopts its
     /// identity and holds its secrets again when it next starts.
@@ -523,6 +508,7 @@ pub struct RevealCall {
     /// That device's key, from KT.
     pub device_key: VerifyingKey,
     /// Whose key that is, for a custodian that does not take it from its gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Box<crate::KeyEvidence>>,
 }
 

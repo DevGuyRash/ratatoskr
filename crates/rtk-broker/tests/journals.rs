@@ -406,7 +406,7 @@ async fn broken_authority_chain(env: Env) {
 /// An execution-evidence journal that lost its tail cannot be shown complete (§19 steps 3 and 4,
 /// AT-RST-6): the broker starts fail-closed like for the authority journal, and every open
 /// E2/E3 request is marked `outcome-unknown: evidence-gap` in the restore report (and no E1
-/// request); attempts and sends are refused `journal-unavailable`, cursor reads are served.
+/// request). Attempts and sends are refused with the evidence gap, cursor reads are served.
 async fn evidence_gap(env: Env) {
     let broker = env.start(Start::default()).await;
     let alice_id = env.org.identity();
@@ -414,6 +414,23 @@ async fn evidence_gap(env: Env) {
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    let closed = request_and_claim(&mut bob, space, EffectClass::E3).await;
+    let done = Spec::claim(closed, rtk_proto::StateChange::Complete, Generation(1));
+    open_or_refusal::<rtk_proto::SendAccepted>(
+        &bob.call(&message(&bob_id, space, 1, &done, b"done")).await,
+    )
+    .unwrap();
+    let open = Spec::request(EffectClass::E3);
+    open_or_refusal::<rtk_proto::SendAccepted>(
+        &bob.call(&message(&bob_id, space, 1, &open, b"open")).await,
+    )
+    .unwrap();
+    // An entry after the first closure establishes its order. A witness
+    // signs that head only after another request has closed.
+    let before = request_and_claim(&mut bob, space, EffectClass::E3).await;
+    let first = attempt(&bob_id, space, before, Generation(1), EffectClass::E3);
+    open_or_refusal::<AttemptAck>(&bob.call(&first).await).unwrap();
+    let head = env.journal_head(Db::Evidence, Scope::Space(space)).await;
     let attempted = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let reply = bob
         .call(&attempt(
@@ -425,7 +442,15 @@ async fn evidence_gap(env: Env) {
         ))
         .await;
     let ack: AttemptAck = open_or_refusal(&reply).unwrap();
-    assert_eq!(ack.position, 1, "acknowledged once durable in the journal");
+    assert_eq!(ack.position, 2, "acknowledged once durable in the journal");
+    let late = Spec::claim(attempted, rtk_proto::StateChange::Complete, Generation(1));
+    open_or_refusal::<rtk_proto::SendAccepted>(
+        &bob.call(&message(&bob_id, space, 1, &late, b"late")).await,
+    )
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let mut anchors = witnessed(&[head], &log_key(7));
+    anchors.evidence = std::mem::take(&mut anchors.authority);
     let claimed = request_and_claim(&mut bob, space, EffectClass::E2).await;
     let e1 = request_and_claim(&mut bob, space, EffectClass::E1).await;
     alice.close().await;
@@ -435,13 +460,18 @@ async fn evidence_gap(env: Env) {
     let removed = env
         .execute(
             Db::Evidence,
-            "DELETE FROM journal_entries WHERE scope = $1",
+            "DELETE FROM journal_entries WHERE scope = $1 AND position = 2",
             &[scope_bytes(Scope::Space(space))],
         )
         .await;
     assert_eq!(removed, 1, "the evidence journal lost its tail");
 
-    let broker = env.start(Start::default()).await;
+    let broker = env
+        .start(Start {
+            witnessed: Some(anchors),
+            ..Start::default()
+        })
+        .await;
     assert_eq!(broker.mode, ServingMode::FailClosed);
     let gap = Outcome::OutcomeUnknown {
         reason: Some(UnknownReason::EvidenceGap),
@@ -458,7 +488,7 @@ async fn evidence_gap(env: Env) {
         })
         .collect();
     marked.sort();
-    let mut expected = vec![attempted, claimed];
+    let mut expected = vec![before, attempted, claimed, open.request];
     expected.sort();
     assert_eq!(marked, expected, "every open E2/E3 request, and no E1 one");
     assert!(!marked.contains(&e1));
@@ -2038,7 +2068,7 @@ async fn kt_record_forged(env: Env) {
     let broker = env.start(Start::default()).await;
     publish(&broker, &alice, &[&alice.certificate]).await;
     let head = kt_head(&env, &broker).await;
-    let scope = kt_scope(&broker);
+    let (scope, broker_id) = (kt_scope(&broker), broker.id);
     assert_eq!(
         Client::establish(broker.addr, &env.ca, &stranger, Binding::Exporter)
             .await
@@ -2048,7 +2078,7 @@ async fn kt_record_forged(env: Env) {
     broker.stop().await;
 
     // Everything but the MAC is right: the place, the root it continues and the hash chain.
-    env.append_after_last(scope, |last| {
+    env.append_after_last(scope, broker_id, |last| {
         let mut record: Record = rtk_codec::from_slice(last).unwrap();
         record.kt_position += 1;
         record.before = head.root;
@@ -2157,9 +2187,9 @@ async fn first_lease_failed(env: Env) {
     broker.stop().await;
 }
 
-/// Two servers with one seed and one journal overlap when one replaces the other. A publication
-/// the old one still makes must not leave a record behind that no log can follow, because nobody
-/// can remove it (§19 steps 1 and 2).
+/// Two servers with one seed and one journal overlap when one replaces the other. The journal takes
+/// nothing more from the old one, so it leaves no record behind that no log can follow, because
+/// nobody can remove it (§19 steps 1 and 2), and it does not start again.
 async fn kt_two_servers(env: Env) {
     let alice = env.org.identity();
     let phone = env.org.device_of(alice.principal);
@@ -2176,20 +2206,31 @@ async fn kt_two_servers(env: Env) {
         .start_with(&new_stores, env.seed, Start::default(), None)
         .await;
     assert_eq!(kt_head(&env, &new).await, kt_head(&env, &old).await);
-    publish(&old, &alice, &[&alice.certificate, &phone.certificate]).await;
-    publish(&new, &alice, &[&alice.certificate]).await;
+    let both = [&alice.certificate, &phone.certificate];
+    let late = old.running.try_kt_append(
+        rtk_kt::LookupIdentifier::Principal(alice.principal),
+        kt_entry_of(alice.principal, &alice.credential, &both),
+    );
+    let late = late.await;
+    assert!(matches!(
+        late,
+        Err(rtk_broker::BrokerError::Refused(Outcome::Fenced))
+    ));
+    publish(&new, &alice, &both).await;
     let head = kt_head(&env, &new).await;
-    assert_eq!(head.size, 3, "it continues what the old server published");
+    assert_eq!(head.size, 2, "it continues what the old server published");
     old.stop().await;
     new.stop().await;
-    for stores in [&new_stores, &old_stores] {
-        let broker = env
-            .start_with(stores, env.seed, Start::default(), None)
-            .await;
-        assert!(broker.report.kt_complete);
-        assert_eq!(kt_head(&env, &broker).await, head);
-        broker.stop().await;
-    }
+    let refused = env
+        .try_start_with(&old_stores, env.seed, Start::default(), None)
+        .await;
+    assert!(matches!(refused, Err(rtk_broker::BrokerError::Config(_))));
+    let new = env
+        .start_with(&new_stores, env.seed, Start::default(), None)
+        .await;
+    assert!(new.report.kt_complete);
+    assert_eq!(kt_head(&env, &new).await, head);
+    new.stop().await;
 }
 
 /// A journal is complete only if its chain is unbroken and its head is at or beyond the last

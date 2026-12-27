@@ -289,16 +289,37 @@ pub(super) async fn run(
     let render = |author, projections: &rtk_policy::ProjectionStore, burn| -> Result<_, Error> {
         let mut checks = gates.clone();
         checks.burn = burn;
+        let policy = rtk_proto::DerivativePolicy {
+            cross_post: rtk_proto::DerivativeValue::Allow,
+            bridge_platforms: ["slack".to_owned()].into(),
+            ..Default::default()
+        };
+        // Replay the export gate and route from the fixture inputs. The driver's
+        // projection, locator and rendered text stay local; only agreement is reported.
+        let mut model = checks.clone();
+        model.consent = match rtk_policy::evaluate_derivative_export_kind(
+            later,
+            author,
+            target.space,
+            &policy,
+            projections,
+            rtk_policy::DerivativeKind::Bridge {
+                platform: "slack".into(),
+            },
+            Some(id),
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        ) {
+            Ok(rtk_policy::DerivativeExportDecision::Allowed) => Ok(()),
+            Ok(_) => Err(Outcome::PolicyDenied),
+            Err(error) => Err(error.outcome()),
+        };
+        let expected = rtk_delivery::bridge_route(&model, false);
         let delivery = Delivery::mirror(
             &mirror,
             MirrorInput {
                 message: target,
                 author,
-                policy: rtk_proto::DerivativePolicy {
-                    cross_post: rtk_proto::DerivativeValue::Allow,
-                    bridge_platforms: ["slack".to_owned()].into(),
-                    ..Default::default()
-                },
+                policy,
                 per_principal_burn: false,
                 origin: MessageOrigin::Native,
                 content: Content::Text {
@@ -314,7 +335,17 @@ pub(super) async fn run(
         let Request::Post { text, files, .. } = decode(&delivery)? else {
             return Err(Error::Malformed);
         };
-        Ok((text, files.is_empty()))
+        let route_matches = match expected {
+            rtk_delivery::BridgeRoute::Content => {
+                delivery.carries_content() && text == "late author"
+            }
+            rtk_delivery::BridgeRoute::Placeholder(_) => {
+                !delivery.carries_content()
+                    && text.starts_with(rtk_bridges::outbound::WITHHELD_PLACEHOLDER)
+            }
+            rtk_delivery::BridgeRoute::NotBridged(_) => false,
+        };
+        Ok((text, files.is_empty(), route_matches))
     };
     let before = render(late, &projections, Ok(()))?;
     projections.accept(project(late, later))?;
@@ -338,10 +369,10 @@ pub(super) async fn run(
         locator.as_str()
     );
     results.entry("H-RPL-15").or_default().push(check(crate::coverage::BRIDGE_BURN,
-        linked.principal != late && before == (withheld.clone(), true)
-        && allowed == ("late author".into(), true)
+        linked.principal != late && before == (withheld.clone(), true, true)
+        && allowed == ("late author".into(), true, true)
         && matches!(decode(&delete)?, Request::Delete {target, post} if target=="channel" && post=="late-post")
-        && retry == (withheld, true)));
+        && retry == (withheld, true, true)));
     let operation = incoming.operation.ok_or(Error::Malformed)?;
     let proposal = ids
         .propose_operation(

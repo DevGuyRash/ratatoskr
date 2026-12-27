@@ -26,7 +26,7 @@ pub fn check(root: &Path, published: &Path) -> Result<Vec<String>, String> {
         .map_err(|e| e.to_string())?;
     let source = copy.path().join("source");
     std::fs::create_dir(&source).map_err(|e| e.to_string())?;
-    export(root, &source)?;
+    export(root, "HEAD", &source)?;
     let rebuilt = supply::release_build(
         &supply::cargo_path(),
         &source,
@@ -56,11 +56,11 @@ fn compare(rebuilt: &[std::path::PathBuf], published: &Path) -> Result<Vec<Strin
     Ok(differences)
 }
 
-/// The files of `HEAD`, without the repository or anything untracked.
-fn export(root: &Path, destination: &Path) -> Result<(), String> {
+/// The files of `revision`, without the repository or anything untracked.
+pub(crate) fn export(root: &Path, revision: &str, destination: &Path) -> Result<(), String> {
     let mut archive = Command::new("git")
         .current_dir(root)
-        .args(["archive", "--format=tar", "HEAD"])
+        .args(["archive", "--format=tar", revision])
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run git archive: {e}"))?;

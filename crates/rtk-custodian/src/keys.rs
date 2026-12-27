@@ -228,7 +228,7 @@ impl CustodianKeys {
                 &wrapped.ciphertext,
             )
             .map_err(|_| Error::new(Outcome::DecryptFailed, "custodian seeds do not open"))?;
-        let seeds: Seeds = rtk_codec::from_slice(&plain)?;
+        let seeds: Seeds = rtk_codec::from_slice(&plain).map_err(Error::unreadable)?;
         let keys = Self::from_seeds(seeds, wrapped.wrap)?;
         // A rotation that stopped before or after its commit left one wrapping key too many.
         keys.destroy_replaced(store)?;
@@ -517,7 +517,7 @@ impl CustodianKeys {
             backup.declaration.as_bytes(),
             &backup.envelope,
         )?;
-        let seeds: Seeds = rtk_codec::from_slice(&plain)?;
+        let seeds: Seeds = rtk_codec::from_slice(&plain).map_err(Error::unreadable)?;
         let wrapped = Self::wrap(&seeds, 0, store, rng)?;
         let keys = Self::from_seeds(seeds, 0)?;
         if keys.custodian_key() != backup.custodian {

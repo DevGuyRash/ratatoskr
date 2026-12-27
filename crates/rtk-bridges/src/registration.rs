@@ -349,6 +349,27 @@ impl Registration {
             .await?;
         Self::persisted(config, store).await
     }
+    /// Serve the pair `id` until `expires`, which is later than before.
+    pub(crate) async fn extend_pair(
+        store: BridgeStore,
+        id: RegistrationId,
+        expires: Timestamp,
+    ) -> Result<Self> {
+        let held = Self::open(store, id).await?;
+        if !held.is_pair().await? {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let key = held.key()?;
+        held.store
+            .transaction(move |tx| {
+                let mut stored: Stored =
+                    crate::store::get(tx, &key)?.ok_or(Error(Outcome::NotFound))?;
+                stored.config.expires = stored.config.expires.max(expires);
+                crate::store::put(tx, &key, &stored)
+            })
+            .await?;
+        Self::open(held.store, id).await
+    }
     /// Whether this registration is a bridged pair's: the pair's lock, not an authority
     /// registration, says whether it still stands.
     pub async fn is_pair(&self) -> Result<bool> {
@@ -495,6 +516,20 @@ impl Registration {
                 crate::store::put(tx, &marker, &true)
             })
             .await
+    }
+    /// What its attacher keeps about this registration under `name`.
+    pub(crate) async fn get<T: Serialize + serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        name: &'static str,
+    ) -> Result<Option<T>> {
+        self.store.get(key(name, &self.config.id)?).await
+    }
+    pub(crate) async fn put<T: Serialize + Send + 'static>(
+        &self,
+        name: &'static str,
+        value: T,
+    ) -> Result<()> {
+        self.store.put(key(name, &self.config.id)?, value).await
     }
     /// Whether the bridge of this attachment has been admitted to the space.
     pub async fn admitted(&self) -> Result<bool> {

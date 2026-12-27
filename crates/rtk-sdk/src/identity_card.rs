@@ -545,11 +545,14 @@ impl Endpoint {
     /// the log shows of itself; `policy-input-stale` until that is this device, because nobody would
     /// believe the card before.
     pub async fn own_card(&self, kt: Option<&KtSource>) -> Result<IdentityCard> {
-        if let Some(kt) = kt {
-            self.refresh_own_lookup(kt).await?;
-        }
+        let refreshed = match kt {
+            Some(kt) => self.refresh_own_lookup(kt).await,
+            None => Ok(()),
+        };
         self.run(move |ctx| {
+            // A log that does not answer now takes nothing from the word of it that is held.
             if !IdentityCard::own_in_log(ctx)? {
+                refreshed?;
                 return Err(Outcome::PolicyInputStale.into());
             }
             IdentityCard::own(ctx)

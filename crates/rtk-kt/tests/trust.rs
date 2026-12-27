@@ -563,6 +563,13 @@ fn freshness_pins_the_log_enforces_bounds_and_expires_with_actual_signatures() {
             &log_key().public_key(),
         )
     };
+    // The witnesses' clocks may be a minute ahead of the reader's (§3.9).
+    let behind = |seconds| {
+        let at = now().checked_sub(DurationMs::from_secs(seconds)).unwrap();
+        eval(&note, &witness_policy(), at, DurationMs::from_hours(1))
+            .is_ok_and(|answer| matches!(answer, KtFreshness::Fresh(_)))
+    };
+    assert!(behind(60) && !behind(61));
     let fresh = eval(&note, &witness_policy(), later, DurationMs::from_hours(1)).unwrap();
     assert_eq!(
         fresh.require_fresh(later).unwrap().expires_at(),

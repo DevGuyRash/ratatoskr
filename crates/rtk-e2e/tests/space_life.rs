@@ -67,6 +67,35 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
         "a project",
         "--without-separation",
     ];
+    let mut strict = create.to_vec();
+    strict.extend(["--require-proven", "register"]);
+    let (status, refused) = daemon.cli(&strict, None).await;
+    assert!(!status.success());
+    assert_eq!(
+        outcome(serde_json::from_value::<Response<SpaceView>>(refused).unwrap()),
+        Some(Outcome::UnsupportedRequirement {
+            id: "register".parse().unwrap()
+        })
+    );
+    let before = completed(daemon.call::<ops::ConfigGet>(&Empty {}).await);
+    let refused = rtk::<ops::ConfigSet>(
+        &daemon,
+        &["config", "set"],
+        &ConfigDocument {
+            toml: r#"required_proven_broker = ["locator"]"#.into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        outcome(refused),
+        Some(Outcome::UnsupportedRequirement {
+            id: "locator".parse().unwrap()
+        })
+    );
+    assert_eq!(
+        completed(daemon.call::<ops::ConfigGet>(&Empty {}).await),
+        before
+    );
     let (_, created) = daemon.cli(&create, None).await;
     let created: Response<SpaceView> = serde_json::from_value(created).unwrap();
     let created = completed(created);

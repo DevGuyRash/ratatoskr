@@ -1,7 +1,7 @@
 //! Installer-pinned release acceptance and rollback persistence (PRD §7.8; spec 05 §7.8).
 use crate::{
     CheckpointNote, KtError, ReleaseArtifact, ReleaseEvidence, ReleaseSignerSet, ReleaseUpdate,
-    TransparencyPublicKey, WitnessPolicy,
+    TransparencyPublicKey, TrustChange, WitnessPolicy,
 };
 use rtk_types::{DurationMs, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
@@ -15,6 +15,15 @@ pub struct ReleaseTrust {
     pub log_key: TransparencyPublicKey,
     pub max_staleness: DurationMs,
 }
+impl ReleaseTrust {
+    /// Whether an installation can pin this at all.
+    pub fn validate(&self) -> Result<(), KtError> {
+        self.signers.validate()?;
+        self.witnesses.validate()?;
+        crate::validate_staleness_bound(self.max_staleness)?;
+        crate::LogHead::empty(&self.origin).map(|_| ())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Accepted {
@@ -25,52 +34,115 @@ struct Accepted {
 /// The file belongs to the native installer, outside broker state and broker backups.
 pub struct ReleaseChannel {
     connection: Connection,
+    /// The trust in force: the installer's, or the one that accepted changes led to.
     trust: ReleaseTrust,
 }
 
+/// One value of the stored state.
+fn stored<T: serde::de::DeserializeOwned + Serialize>(
+    connection: &Connection,
+    key: &str,
+) -> Result<Option<T>, KtError> {
+    let bytes: Option<Vec<u8>> = connection
+        .query_row("SELECT value FROM release_state WHERE key=?1", [key], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(bytes.as_deref().map(rtk_codec::from_slice).transpose()?)
+}
+fn store<T: Serialize>(connection: &Connection, key: &str, value: &T) -> Result<(), KtError> {
+    connection.execute(
+        "INSERT INTO release_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        rusqlite::params![key, rtk_codec::to_vec(value)?],
+    )?;
+    Ok(())
+}
+/// The digests of the trusts that changes replaced here, oldest first.
+const REPLACED: &str = "replaced-trusts";
+fn trust_digest(trust: &ReleaseTrust) -> Result<[u8; 32], KtError> {
+    Ok(rtk_crypto::sha256(&rtk_codec::to_vec(trust)?))
+}
+
 impl ReleaseChannel {
+    /// Open the state at `path`, and pin `trust` if nothing is pinned yet. Otherwise `trust` has to
+    /// be the one in force, or one that was in force here before a change replaced it: the
+    /// installer's file still names that one.
     pub fn open(path: impl AsRef<std::path::Path>, trust: ReleaseTrust) -> Result<Self, KtError> {
-        trust.signers.validate()?;
-        trust.witnesses.validate()?;
-        crate::validate_staleness_bound(trust.max_staleness)?;
-        crate::LogHead::empty(&trust.origin)?;
+        trust.validate()?;
         let mut connection = Connection::open(path)?;
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS release_state (key TEXT PRIMARY KEY, value BLOB NOT NULL);")?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let encoded = rtk_codec::to_vec(&trust)?;
-        let old: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT value FROM release_state WHERE key='trust'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if old.as_ref().is_some_and(|old| *old != encoded) {
+        let pinned = stored(&tx, "trust")?;
+        if pinned.is_none() {
+            store(&tx, "trust", &trust)?;
+        }
+        tx.commit()?;
+        let channel = Self {
+            connection,
+            trust: pinned.unwrap_or_else(|| trust.clone()),
+        };
+        if !channel.has_trusted(&trust)? {
             return Err(KtError::ReleaseSignatureInvalid);
         }
-        tx.execute(
-            "INSERT OR IGNORE INTO release_state(key,value) VALUES('trust',?1)",
-            [&encoded],
-        )?;
+        Ok(channel)
+    }
+
+    /// Open the state at `path` under the trust it holds, if it holds one. A newer installer's
+    /// file may name a trust that only the changes in the next release lead to.
+    pub fn reopen(path: impl AsRef<std::path::Path>) -> Result<Option<Self>, KtError> {
+        let path = path.as_ref();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let connection = Connection::open(path)?;
+        connection.execute_batch("PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS release_state (key TEXT PRIMARY KEY, value BLOB NOT NULL);")?;
+        Ok(stored(&connection, "trust")?.map(|trust| Self { connection, trust }))
+    }
+
+    /// The trust in force.
+    pub fn trust(&self) -> &ReleaseTrust {
+        &self.trust
+    }
+
+    /// Whether `trust` is in force here, or was before a change replaced it.
+    pub fn has_trusted(&self, trust: &ReleaseTrust) -> Result<bool, KtError> {
+        Ok(*trust == self.trust
+            || stored::<Vec<[u8; 32]>>(&self.connection, REPLACED)?.is_some_and(|replaced| {
+                trust_digest(trust).is_ok_and(|digest| replaced.contains(&digest))
+            }))
+    }
+
+    /// Put the next trust in the place of the one in force, and return whether that happened. A
+    /// change that starts from another trust is passed over: a release carries every change there
+    /// ever was, for installations of any age. Which release is installed, and which versions were
+    /// withdrawn, stays known, so a new log cannot bring an old release back. No change leads back
+    /// to a trust that was given up.
+    pub fn change_trust(&mut self, change: &TrustChange, now: Timestamp) -> Result<bool, KtError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if stored::<ReleaseTrust>(&tx, "trust")?.as_ref() != Some(&change.previous) {
+            return Ok(false);
+        }
+        let signers = stored(&tx, "signers")?.unwrap_or_else(|| change.previous.signers.clone());
+        change.verify(&signers, now)?;
+        let mut replaced: Vec<[u8; 32]> = stored(&tx, REPLACED)?.unwrap_or_default();
+        if replaced.contains(&trust_digest(&change.next)?) {
+            return Err(KtError::ReleaseRollbackRefused);
+        }
+        replaced.push(trust_digest(&change.previous)?);
+        store(&tx, REPLACED, &replaced)?;
+        store(&tx, "trust", &change.next)?;
         tx.commit()?;
-        Ok(Self { connection, trust })
+        self.trust = change.next.clone();
+        Ok(true)
     }
 
     /// The size of the release log at the head accepted last, from which the next one must be
-    /// shown to have grown.
+    /// shown to have grown. A log that a change of trust brought has no such head at first.
     pub fn log_size(&self) -> Result<Option<u64>, KtError> {
-        let bytes: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT value FROM release_state WHERE key='accepted'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(bytes
-            .as_deref()
-            .map(rtk_codec::from_slice::<Accepted>)
-            .transpose()?
+        Ok(stored::<Accepted>(&self.connection, "accepted")?
+            .filter(|accepted| accepted.checkpoint.head().origin == self.trust.origin)
             .map(|accepted| accepted.checkpoint.head().size))
     }
 
@@ -318,7 +390,10 @@ impl ReleaseChannel {
             floor,
             &signers,
             &self.trust.witnesses,
-            old.as_ref().map(|s| &s.checkpoint),
+            // After a change to another log, the old one's head says nothing about it.
+            old.as_ref()
+                .map(|old| &old.checkpoint)
+                .filter(|checkpoint| checkpoint.head().origin == self.trust.origin),
             now,
             self.trust.max_staleness,
             &self.trust.origin,

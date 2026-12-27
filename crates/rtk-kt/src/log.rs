@@ -324,18 +324,29 @@ impl CheckpointNote {
         Self::from_note(note.to_bytes())
     }
 
+    /// Start a new witnessing round from the log's signed text alone.
+    /// A previous round may already have filled the signature block.
+    pub fn log_only(&self, key: &TransparencyPublicKey) -> Result<Self, KtError> {
+        let signature = self.log_signature(key)?.to_signed_note()?;
+        let note = signed_note::Note::new(self.text(), &[signature])?;
+        Self::from_note(note.to_bytes())
+    }
+
     /// Verify that at least one valid log signature from `key` is present.
     pub fn verify_log_signature(&self, key: &TransparencyPublicKey) -> Result<(), KtError> {
-        if self.signatures.iter().any(|signature| {
-            signature.name == key.name()
-                && signature.key_id == key.key_id()
-                && signature.payload.len() == 64
-                && key.verify_message(self.text(), &signature.payload)
-        }) {
-            Ok(())
-        } else {
-            Err(KtError::SignatureInvalid)
-        }
+        self.log_signature(key).map(drop)
+    }
+
+    fn log_signature(&self, key: &TransparencyPublicKey) -> Result<&NoteSignature, KtError> {
+        self.signatures
+            .iter()
+            .find(|signature| {
+                signature.name == key.name()
+                    && signature.key_id == key.key_id()
+                    && signature.payload.len() == 64
+                    && key.verify_message(self.text(), &signature.payload)
+            })
+            .ok_or(KtError::SignatureInvalid)
     }
 }
 

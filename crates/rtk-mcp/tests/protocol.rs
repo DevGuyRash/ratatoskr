@@ -15,10 +15,21 @@ async fn stdio_protocol_lists_catalogue_and_preserves_gated_outcomes() {
         .await
         .expect("tools response");
     assert_eq!(
-        tools["result"]["tools"].as_array().unwrap().len(),
+        tools["result"]["tools"].as_array().unwrap().len() + 1,
         rtk_api::operations().len()
     );
 
+    let names = tools["result"]["tools"].as_array().unwrap();
+    assert!(!names.iter().any(|t| t["name"] == "rehearse"));
+    for name in [
+        "approval_status",
+        "approval_ask",
+        "approval_reject",
+        "approval_decide",
+        "space_policy_set_threshold",
+    ] {
+        assert!(names.iter().any(|t| t["name"] == name), "{name}");
+    }
     let message = serde_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": 3,

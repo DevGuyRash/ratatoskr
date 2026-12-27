@@ -15,6 +15,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
 
 on_both! {
+    ceiling_reports_survive_restart_and_distinguish_signed_observations => expiry_reports;
     member_transport_recovers_the_cursor_and_preserves_burn_and_epoch_order => member_transport;
     legacy_burn_pages_redact_delivery_history_without_rewriting_the_journal => legacy_burn_page;
     legal_holds_supersede_old_ceilings_and_replay_before_expiry => hold_before_automatic_expiry;
@@ -35,6 +36,8 @@ on_both! {
     concurrent_senders_get_one_gap_free_order_per_space => concurrent_senders;
     a_message_to_a_large_space_is_stored_once => store_once_fan_out;
     a_removed_device_reads_up_to_its_removal_and_its_new_stay_after_it => removed_while_away;
+    a_removed_device_learns_of_it_however_many_left_after_it => removed_before_many;
+    what_recipients_report_waits_for_a_sender_that_is_away => reports_while_away;
     attachments_move_as_encrypted_chunks => attachments;
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
 }
@@ -108,6 +111,127 @@ async fn removed_while_away(env: Env) {
     assert!(between < again);
     alice.close().await;
     bob.close().await;
+    broker.stop().await;
+}
+
+/// Bob is removed while he is away, and after him more devices than a roster names. He still reads
+/// up to his removal.
+async fn removed_before_many(env: Env) {
+    const BATCH: usize = 65;
+    let broker = env.start(Start::default()).await;
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+
+    let position = |accepted: SendAccepted| accepted.annotation.statement.seq.0;
+    let removal = commit(&alice.id, space, 1, Generation(1), &[], &[bob_id.device]);
+    let removal = position(open_or_refusal(&alice.call(&removal).await).unwrap());
+    for round in 0..4 {
+        let epoch = 2 + 2 * round;
+        let others: Vec<Identity> = (0..BATCH).map(|_| env.org.identity()).collect();
+        let named: Vec<&Identity> = others.iter().collect();
+        add_members(&mut alice, space, epoch, &named).await;
+        let devices: Vec<_> = others.iter().map(|other| other.device).collect();
+        let gone = commit(&alice.id, space, epoch + 1, Generation(1), &[], &devices);
+        open_or_refusal::<SendAccepted>(&alice.call(&gone).await).unwrap();
+    }
+
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    resume(&mut bob, space, added).await;
+    let read = items_through(&mut bob, removal, WAIT).await;
+    assert_seqs(&read, &broker.key, &[removal]);
+    // Somebody who was never there is told no more than before.
+    let mut stranger = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let read = SessionResume {
+        cursors: vec![Cursor {
+            space,
+            after: Seq(added),
+        }],
+    };
+    assert_eq!(refused(&stranger.call(&read).await), Outcome::NotFound);
+    alice.close().await;
+    bob.close().await;
+    stranger.close().await;
+    broker.stop().await;
+}
+
+/// Alice sends and goes away. Bob acknowledges one message and refuses the other. The broker
+/// restarts, and Alice reads both reports when she is back, again until she says that she has them.
+async fn reports_while_away(env: Env) {
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    let broker = env.start(Start::default()).await;
+    let (alice_id, bob_id) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let read = send_text(&mut alice, space, 1, b"read").await;
+    let refusal = send_text(&mut alice, space, 1, b"refused").await;
+    alice.close().await;
+
+    let message = |accepted: &SendAccepted| accepted.annotation.statement.message_ref();
+    let receipt = |message| {
+        let receipt = rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::DeliveredToEndpoint,
+            rtk_proto::ReceiptSubject::Message(message),
+            rtk_proto::Issuer::Device(bob_id.device),
+            now(),
+        );
+        Signed::sign(receipt.unwrap(), &bob_id.key).unwrap()
+    };
+    let delivered = receipt(message(&read));
+    // One about a message that nobody sent is nobody's to read.
+    let mut invented = message(&read);
+    invented.header_digest = rtk_types::HeaderDigest::from_bytes([7; 32]);
+    let receipts = rtk_proto::Receipts {
+        receipts: vec![delivered.clone(), receipt(invented)],
+    };
+    open_or_refusal::<Accepted>(&bob.call(&receipts).await).unwrap();
+    let denial = rtk_proto::Denial {
+        message: message(&refusal),
+        outcome: Outcome::PolicyDenied,
+    };
+    open_or_refusal::<Accepted>(&bob.call(&denial).await).unwrap();
+    bob.close().await;
+    broker.stop().await;
+    env.before_first_audit();
+
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let events = broker.audited(space).await;
+    let deliveries: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == AuditKind::Delivered)
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].actor, Some(bob_id.device));
+    assert_eq!(deliveries[0].subject, AuditSubject::Message(message(&read)));
+    let kept = [Report::Receipt(delivered), Report::Denial(denial)];
+    let mut through = 0;
+    for _ in 0..2 {
+        let page = alice.call(&ReportsRead { space, taken: 0 }).await;
+        let page: KeptReports = open_or_refusal(&page).unwrap();
+        assert_eq!(page.reports, kept);
+        through = page.through;
+    }
+    // They are hers alone.
+    let page = bob.call(&ReportsRead { space, taken: 0 }).await;
+    let page: KeptReports = open_or_refusal(&page).unwrap();
+    assert!(page.reports.is_empty());
+    for taken in [through, 0] {
+        let page = alice.call(&ReportsRead { space, taken }).await;
+        let page: KeptReports = open_or_refusal(&page).unwrap();
+        assert!(page.reports.is_empty());
+    }
+    let mut stranger = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let page = stranger.call(&ReportsRead { space, taken: 0 }).await;
+    assert_eq!(refused(&page), Outcome::NotFound);
+    for client in [alice, bob, stranger] {
+        client.close().await;
+    }
     broker.stop().await;
 }
 
@@ -311,6 +435,15 @@ async fn cursor_domain(env: Env) {
         assert_eq!(refused(&reply), Outcome::Malformed, "read after {after}");
     }
     let sent = send_text(&mut alice, space, 1, b"after the refusals").await;
+    let position = fresh
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(added),
+            max: 0,
+        })
+        .await;
+    let end: rtk_proto::CursorEnd = open_or_refusal(&position).unwrap();
+    assert_eq!(end.through, sent.annotation.statement.seq);
     assert!(
         items(&mut fresh, 1, QUIET).await.is_empty(),
         "the refused resumes subscribed nothing"
@@ -742,9 +875,27 @@ async fn burn_after_queueing(env: Env) {
             &[SqlParam::Bytes(space.as_bytes().to_vec())]
         )
         .await,
-        register_rows - 72,
-        "each burn removes its candidate list and retains the journaled history"
+        // Each burn drops its candidates and expiry audience, replaces its recipient
+        // row with history, and keeps a report. All 72 share one new sender range.
+        register_rows - 72 + 1,
+        "burns retire the delivery rows and retain the sender reports"
     );
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    let page: KeptReports =
+        open_or_refusal(&alice.call(&ReportsRead { space, taken: 0 }).await).unwrap();
+    assert_eq!(page.reports.len(), 72);
+    let burned = std::iter::once(&early).chain(&later).chain([&last]);
+    for (report, sent) in page.reports.iter().zip(burned) {
+        let Report::Receipt(signed) = report else {
+            panic!("expected a broker burn receipt");
+        };
+        let receipt = signed.verify(&broker.key).unwrap();
+        assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::Burned);
+        assert_eq!(
+            receipt.subject(),
+            &rtk_proto::ReceiptSubject::Message(sent.annotation.statement.message_ref())
+        );
+    }
 
     if let Some(primary) = &counter {
         primary.take_reads();
@@ -1478,6 +1629,9 @@ async fn attachments(env: Env) {
     };
     open_or_refusal::<BlobChunk>(&alice.call(&read(blobs[0])).await).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    // A delayed retry cannot revive the expired ciphertext before the sweep.
+    let later = ends(blobs[0], now.saturating_add(DurationMs::from_hours(1)));
+    open_or_refusal::<Accepted>(&alice.call(&later).await).unwrap();
     assert_eq!(
         refused(&alice.call(&read(blobs[0])).await),
         Outcome::NotFound,
@@ -3328,5 +3482,123 @@ async fn member_transport(env: Env) {
         Outcome::PolicyDenied
     );
     bob.close().await;
+    broker.stop().await;
+}
+
+async fn expiry_reports(env: Env) {
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let broker = env.start(options()).await;
+    let (author, reader) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &reader).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let mut messages = Vec::new();
+    for body in [b"one", b"two", b"six"] {
+        let header = altered_header(&author, space, &Spec::text(), body, |h| {
+            h.retention_class =
+                rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(5)))
+                    .unwrap();
+        });
+        let accepted: SendAccepted =
+            open_or_refusal(&alice.call(&message_with(header, space, 1, body)).await).unwrap();
+        messages.push(accepted.annotation.statement.message_ref());
+    }
+    alice.close().await;
+    // All three reached the transport. Only the last two have endpoint evidence.
+    let _ = items_through(&mut bob, messages[2].seq.0, WAIT).await;
+    let signed = |index: usize, kind| {
+        Signed::sign(
+            Receipt::new(
+                kind,
+                ReceiptSubject::Message(messages[index]),
+                Issuer::Device(reader.device),
+                clock.now(),
+            )
+            .unwrap(),
+            &reader.key,
+        )
+        .unwrap()
+    };
+    let reports = Receipts {
+        receipts: vec![
+            signed(1, ReceiptKind::DeliveredToEndpoint),
+            signed(2, ReceiptKind::DeliveredToEndpoint),
+            signed(2, ReceiptKind::AcknowledgedByAgent),
+        ],
+    };
+    open_or_refusal::<Accepted>(&bob.call(&reports).await).unwrap();
+    clock.advance(DurationMs::from_secs(6));
+    let _ = bob
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(0),
+            max: 10,
+        })
+        .await;
+    open_or_refusal::<Accepted>(
+        &bob.call(&Receipts {
+            receipts: vec![signed(1, ReceiptKind::Burned)],
+        })
+        .await,
+    )
+    .unwrap();
+    bob.close().await;
+    broker.stop().await;
+    let broker = env.start(options()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let page: KeptReports =
+        open_or_refusal(&alice.call(&ReportsRead { space, taken: 0 }).await).unwrap();
+    let mut claims = BTreeMap::new();
+    let mut recipient = false;
+    for report in page.reports {
+        let Report::Receipt(claim) = report else {
+            panic!("unexpected denial")
+        };
+        if claim.statement.kind() != ReceiptKind::Burned {
+            continue;
+        }
+        let ReceiptSubject::Message(target) = claim.statement.subject() else {
+            panic!("wrong subject")
+        };
+        match claim.statement.issuer() {
+            Issuer::Broker(id) => {
+                assert_eq!(id, rtk_proto::BrokerId::from_key(&broker.key));
+                let receipt = claim.verify(&broker.key).unwrap();
+                assert!(
+                    claims
+                        .insert(target.seq, receipt.expiry().to_vec())
+                        .is_none()
+                );
+            }
+            Issuer::Device(id) => {
+                assert_eq!(id, reader.device);
+                claim.verify(&reader.key.verifying_key()).unwrap();
+                assert_eq!(*target, messages[1]);
+                recipient = true;
+            }
+        }
+    }
+    assert!(recipient);
+    assert_eq!(
+        claims,
+        BTreeMap::from([
+            (
+                messages[0].seq,
+                vec![(reader.principal, Outcome::ExpiredUndelivered)]
+            ),
+            (
+                messages[1].seq,
+                vec![(reader.principal, Outcome::ExpiredUnacknowledged)]
+            ),
+            (messages[2].seq, vec![]),
+        ])
+    );
+    alice.close().await;
     broker.stop().await;
 }

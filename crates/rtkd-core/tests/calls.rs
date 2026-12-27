@@ -1,9 +1,11 @@
 //! Live daemon API, Opus processes, recording and MLS removal (PRD §6.14, §25 B4).
-#![cfg(all(unix, feature = "calls"))]
+#![cfg(feature = "calls")]
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod common;
 #[path = "../../rtk-sdk/tests/common/calls.rs"]
 mod fixture;
+#[path = "../../rtk-calls/tests/common/forwarder.rs"]
+mod forwarder;
 #[path = "support/call_socket.rs"]
 mod socket;
 use fixture::Team;
@@ -447,12 +449,16 @@ async fn a_restarted_daemon_ends_the_call_it_can_no_longer_serve() {
             .participants()
             .contains_key(&t.a.device)
     );
-    // Its successor settles that by itself: nobody uses calls on it.
+    // Its successor settles that by itself: nobody uses calls on it. Bob can hear of the end before
+    // the starter hears that its own message was accepted.
     let second = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
-    common::eventually(&t.b.endpoint, || async {
-        !session().await.call.is_active()
-    })
-    .await;
+    for member in [&t.b, &t.a] {
+        common::eventually(&member.endpoint, || async {
+            let session = member.endpoint.call_session(request.announcement).await;
+            !session.unwrap().call.is_active()
+        })
+        .await;
+    }
     // And whoever does use calls finds the space free.
     call_of(&second, &t, true).await;
     second.close().await;
@@ -769,6 +775,164 @@ async fn missing_components_are_unavailable_not_a_failed_start() {
     );
     // Nothing was announced: the space has no call.
     assert!(t.a.endpoint.call_sessions().await.unwrap().is_empty());
+    a.close().await;
+    t.close().await;
+}
+
+/// PRD §6.14: somebody other than the starter runs the forwarder. The starter's daemon starts none
+/// of its own then, and the call ends when that forwarder does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_runs_on_somebody_elses_forwarder_and_ends_with_it() {
+    let program =
+        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-calls", "rtk-forwarder"))
+            .await
+            .unwrap();
+    let mut service = forwarder::Service::start(&program, None);
+    let access = service.grant("alice");
+    let t = Team::new().await;
+    t.rights(t.b.principal, true, true).await;
+    let calls = |access: std::path::PathBuf| {
+        move |components: &std::path::Path| {
+            format!(
+                "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={components:?}\nforwarder_access={access:?}\n"
+            )
+        }
+    };
+    let a = Socket::provisioned(&t.a, t.ac.clone(), &t.pki, calls(access)).await;
+    // B's operator named a file that is not there: B starts nothing, and joins all the same.
+    let nowhere = service.directory.path().join("nobody.access");
+    let b = Socket::provisioned(&t.b, t.bc.clone(), &t.pki, calls(nowhere)).await;
+    let refused = b.call::<api_ops::CallStart>(&start_request(&t, true)).await;
+    assert!(reported(&refused, Outcome::TargetUnavailable));
+
+    let request = call_of(&a, &t, true).await;
+    // B reads who will see its device connect, and joins only then.
+    let page = PageRequest {
+        space: Some(request.announcement.space),
+        ..Default::default()
+    };
+    let calls = completed(b.call::<api_ops::CallList>(&page).await);
+    let operators: Vec<_> = calls.items.iter().map(|call| &call.forwarded_by).collect();
+    assert_eq!(operators, [&Some(forwarder::OPERATOR.to_owned())]);
+    completed(a.call::<api_ops::CallJoin>(&request).await);
+    completed(b.call::<api_ops::CallJoin>(&request).await);
+    assert!(hears(&a, &b, &request, t.a.device).await);
+    assert!(hears(&b, &a, &request, t.b.device).await);
+
+    // Revoking the access stops the next call, not this one.
+    service.command("revoke", "alice").unwrap();
+    assert!(hears(&a, &b, &request, t.a.device).await);
+    service.end();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let ended = async |socket: &Socket| {
+                let status = socket.call::<api_ops::CallMediaStatus>(&request).await;
+                !completed(status).call.active
+            };
+            if ended(&a).await && ended(&b).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the call ends for everybody when its forwarder is gone");
+    a.close().await;
+    b.close().await;
+    t.close().await;
+}
+
+/// The access to `access`'s forwarder over a line on which each of its answers takes a second.
+async fn far_away(access: &std::path::Path) -> std::path::PathBuf {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let line = std::fs::read_to_string(access).unwrap();
+    let address = line.split_whitespace().nth(1).unwrap().to_owned();
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = relay.local_addr().unwrap().to_string();
+    let path = access.with_file_name("far.access");
+    let mut file = rtk_crypto::private_fs::create(&path).unwrap();
+    std::io::Write::write_all(&mut file, line.replace(&address, &here).as_bytes()).unwrap();
+    tokio::spawn(async move {
+        while let Ok((near, _)) = relay.accept().await {
+            // A forwarder that does not listen yet closes the line.
+            let Ok(far) = tokio::net::TcpStream::connect(&address).await else {
+                continue;
+            };
+            let ((mut asks, mut hears), (mut answers, mut takes)) =
+                (near.into_split(), far.into_split());
+            tokio::spawn(async move { tokio::io::copy(&mut asks, &mut takes).await });
+            tokio::spawn(async move {
+                let mut bytes = vec![0; 65_536];
+                while let Ok(read @ 1..) = answers.read(&mut bytes).await {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if hears.write_all(&bytes[..read]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    path
+}
+
+/// The sequencer accepts a call while its starter's daemon still waits for a word of a forwarder
+/// far away. The call goes on, and is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_accepted_while_its_forwarder_is_slow_to_answer_goes_on() {
+    let program =
+        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-calls", "rtk-forwarder"))
+            .await
+            .unwrap();
+    let service = forwarder::Service::start(&program, None);
+    let access = far_away(&service.grant("alice")).await;
+    let t = Team::new().await;
+    t.rights(t.b.principal, false, true).await;
+    let a = Socket::provisioned(&t.a, t.ac.clone(), &t.pki, |components| {
+        format!(
+            "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={components:?}\nforwarder_access={access:?}\n"
+        )
+    })
+    .await;
+    let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
+    let request = call_of(&a, &t, true).await;
+    completed(a.call::<api_ops::CallJoin>(&request).await);
+    completed(b.call::<api_ops::CallJoin>(&request).await);
+    assert!(hears(&a, &b, &request, t.a.device).await);
+    completed(a.call::<api_ops::CallEnd>(&request).await);
+    a.close().await;
+    b.close().await;
+    t.close().await;
+}
+
+/// The members send to the address that a call names, so a forwarder cannot name any it likes.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarder_cannot_send_the_members_to_another_address() {
+    let program =
+        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-calls", "rtk-forwarder"))
+            .await
+            .unwrap();
+    let (_service, access) = forwarder::Service::elsewhere(&program);
+    let t = Team::new().await;
+    let a = Socket::provisioned(&t.a, t.ac.clone(), &t.pki, |components| {
+        format!(
+            "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={components:?}\nforwarder_access={access:?}\n"
+        )
+    })
+    .await;
+    // Until it listens it is unavailable; then it answers with an address of its own choice.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let refused = a.call::<api_ops::CallStart>(&start_request(&t, true)).await;
+            if reported(&refused, Outcome::Malformed) {
+                break;
+            }
+            assert!(reported(&refused, Outcome::TargetUnavailable));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the start is refused for the address");
     a.close().await;
     t.close().await;
 }

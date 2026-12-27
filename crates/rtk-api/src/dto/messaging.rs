@@ -4,6 +4,22 @@ use rtk_types::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+// The signed encoding omits webhooks_allowed when true for compatibility.
+// Show its value on the editable JSON surface without changing signed bytes.
+pub(super) fn visible_policy<S: serde::Serializer>(
+    policy: &Option<rtk_policy::TemplatePolicy>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable()
+        && let Some(policy) = policy
+    {
+        let mut value = serde_json::to_value(policy).map_err(serde::ser::Error::custom)?;
+        value["webhooks_allowed"] = policy.webhooks_allowed.into();
+        return value.serialize(serializer);
+    }
+    policy.serialize(serializer)
+}
+
 /// Create a space from a capability-identified template; policy is evaluated by the daemon.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -17,9 +33,14 @@ pub struct SpaceCreateRequest {
     pub discoverability: Discoverability,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub required_capabilities: Vec<CapabilityId>,
+    /// Require proof for these capabilities from every member, in addition to support.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub required_proven: Vec<CapabilityId>,
     #[schemars(with = "Option<Via<RetentionClass>>")]
     pub retention: Option<RetentionClass>,
     /// Full edited template policy; evaluated together with the explicit constraints above.
+    #[serde(serialize_with = "super::messaging::visible_policy")]
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub policy: Option<rtk_policy::TemplatePolicy>,
     #[serde(default)]
@@ -52,6 +73,11 @@ pub enum VerifiedWithinPolicy {
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
+    /// Full applied template policy (§6.15). Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "super::messaging::visible_policy")]
+    #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
+    pub template_policy: Option<rtk_policy::TemplatePolicy>,
     /// Current claim followed by declared destinations, immutable history and exported objects.
     #[serde(default)]
     pub label_text: String,
@@ -79,10 +105,15 @@ pub struct SpaceView {
     /// Whether this member was removed. It sends and receives nothing there any more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
+    /// How this device was taken out of the space, or that the server says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<SpaceRemoval>,
     /// What everything sealed for the space is padded to, in bytes (PRD §5).
     pub size_buckets: Vec<u32>,
-    /// Who was revoked and is still a member (PRD §4.7). A member who may remove them does so by
-    /// itself once its daemon is online. Until then nobody who never met them can join. Empty in
+    /// Who has to leave and is still a member: whoever was revoked (PRD §4.7), and a bridge whose
+    /// attachment ended (§17.6), if this device was there when that let it in. A member who may
+    /// remove them does so by itself once its daemon is online, and a bridge only where it was there
+    /// too. Until then nobody who never met somebody revoked can join. Empty in
     /// the answer to a change of the space.
     #[serde(default)]
     pub leaving: Vec<RevokedMember>,
@@ -90,6 +121,24 @@ pub struct SpaceView {
     /// join. Shown when one space is asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub introductions_held: Vec<IntroductionHoldView>,
+}
+
+/// What this device knows of having been taken out of a space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpaceRemoval {
+    /// Whether a member signed it and this device checked that. Otherwise only the server says so,
+    /// and this device still counts as a member.
+    pub signed: bool,
+    /// Who removed it, or ended the space by leaving. Nobody is named where only the server speaks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub by: Option<PrincipalId>,
+    /// When, by the server's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub at: Option<Timestamp>,
+    /// What happened, what of it is certain, and what a person can do, in words.
+    pub meaning: String,
 }
 
 /// A device that has to leave a space.
@@ -108,6 +157,9 @@ pub enum RevokedReason {
     DeviceRemoved,
     /// Their organization expelled them.
     Expelled,
+    /// It is a bridge whose attachment to the space ended. It carries nothing any more, and can read
+    /// the space until it is out.
+    AttachmentEnded,
 }
 
 /// A member nobody new can be introduced to (PRD §4.3, §7.6).
@@ -196,6 +248,10 @@ pub struct SpaceUpdateRequest {
     pub retention: Option<RetentionClass>,
     #[schemars(with = "Option<Vec<Via<CapabilityId>>>")]
     pub required_capabilities: Option<Vec<CapabilityId>>,
+    /// Require proof for these capabilities from every member, in addition to support.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub required_proven: Vec<CapabilityId>,
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub policy: Option<rtk_policy::TemplatePolicy>,
     pub profile: Option<CryptoProfile>,
@@ -232,6 +288,8 @@ pub struct RegisterWriters {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadCreateRequest {
+    /// Replace the space default for this thread. An empty trigger list turns it off.
+    pub default_burn: Option<BurnChoice>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     pub title: String,
@@ -256,6 +314,8 @@ pub struct ThreadView {
     pub space: SpaceId,
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
+    /// Empty for a thread this member knows only by its messages: it was named before the member
+    /// joined, or its title burned.
     pub title: String,
 }
 
@@ -283,6 +343,10 @@ pub enum DmRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentInput {
+    /// Additional absolute deadline for a message attachment (§8.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expires_at: Option<Timestamp>,
     pub name: String,
     pub media_type: String,
     pub source: AttachmentSource,
@@ -532,6 +596,10 @@ pub enum BrokerQuietHours {
 /// Sequenced message and the separately reported wake result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SendResult {
+    /// Keep this key with the original arguments for message.send retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub idempotency_key: Option<RequestId>,
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
     #[schemars(with = "Via<WakeLevel>")]
@@ -545,6 +613,12 @@ pub struct SendResult {
 /// Attachment metadata; content is read by message reference and index.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AttachmentInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expires_at: Option<Timestamp>,
+    /// This endpoint has erased the key. No assertion about any other copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub erased: bool,
     pub index: u32,
     pub name: String,
     pub media_type: String,
@@ -610,6 +684,10 @@ pub struct ReshareRequest {
     /// Messages of one space whose history policy is `re-share`.
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub messages: Vec<MessageRef>,
+    /// Threads of that space whose titles to share: the newcomers see nothing older than
+    /// themselves, titles included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<ThreadRequest>,
     /// The newcomers, who are members of that space.
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub to: Vec<PrincipalId>,
@@ -721,6 +799,17 @@ pub struct ClaimRequest {
     pub lease: DurationMs,
 }
 
+/// The last observed device fence for work that is still open.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaimView {
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expires: Timestamp,
+}
+
 /// One valid claim generation, with an explicit lease expiry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClaimResult {
@@ -738,6 +827,10 @@ pub struct ClaimResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResultRequest {
+    /// Optional conversational target, independent of the request being completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub reply_to: Option<MessageRef>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<Generation>")]
@@ -905,6 +998,8 @@ pub struct AndonsInForce {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InterruptRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub target: PrincipalId,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<rtk_proto::InterruptPayload>")]
@@ -928,6 +1023,9 @@ pub struct BurnRequest {
 /// the latest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BurnResult {
+    /// The message's disclosure ledger and limits of deletion, when readable here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosures: Option<rtk_labels::ux::DisclosureAnswer>,
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,
     #[schemars(with = "Via<Seq>")]

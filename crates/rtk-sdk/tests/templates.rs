@@ -10,6 +10,19 @@ use rtk_types::{HasOutcome, Outcome};
 
 async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C) {
     let alice = Member::enroll(pki, 3001, PrincipalKind::Human).await;
+    let mut external = pki.template(SpaceTemplate::Team);
+    external.publisher = rtk_policy::TemplatePublisher::Org(pki.org);
+    external.custom_id = Some("template.org.team".into());
+    let refused = alice
+        .endpoint
+        .create_space(external, SpaceKind::Group)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(
+        refused.explanation().as_deref(),
+        Some("This build cannot check an organization's template yet.")
+    );
     let bob = Member::enroll(pki, 3002, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), connect());

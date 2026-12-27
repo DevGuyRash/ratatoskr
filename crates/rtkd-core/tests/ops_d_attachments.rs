@@ -216,6 +216,7 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             1,
             "staged upload",
             vec![AttachmentInput {
+                expires_at: None,
                 name: "staged.bin".into(),
                 media_type: "application/octet-stream".into(),
                 source: AttachmentSource::Staged { upload },
@@ -237,6 +238,7 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             2,
             "stored copy",
             vec![AttachmentInput {
+                expires_at: None,
                 name: "copy.bin".into(),
                 media_type: "application/octet-stream".into(),
                 source: AttachmentSource::Stored {
@@ -277,6 +279,7 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             4,
             "copy of a burned file",
             vec![AttachmentInput {
+                expires_at: None,
                 name: "burned.bin".into(),
                 media_type: "application/octet-stream".into(),
                 source: AttachmentSource::Stored {
@@ -305,6 +308,7 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             3,
             "copy from another space",
             vec![AttachmentInput {
+                expires_at: None,
                 name: "other.bin".into(),
                 media_type: "application/octet-stream".into(),
                 source: AttachmentSource::Stored {
@@ -323,6 +327,73 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
         reply => panic!("another space's attachment is not copied by a send: {reply:?}"),
     }
     api.close().await;
+    drop(runtime);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_send_expires_one_attachment_at_the_broker_and_in_the_local_cache() {
+    use rtk_sdk::BlobTransport;
+    use rtk_types::{DurationMs, HasOutcome, Outcome};
+
+    let (state, runtime, server, space, _) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let client = runtime.sequencer().await.unwrap();
+    let deadline = runtime
+        .endpoint()
+        .now()
+        .saturating_add(DurationMs::from_secs(10));
+    let text = "keep this message";
+    queued(
+        api.call::<ops::MessageSend>(&send(
+            space,
+            46,
+            text,
+            vec![AttachmentInput {
+                expires_at: Some(deadline),
+                name: "brief.txt".into(),
+                media_type: "text/plain".into(),
+                source: AttachmentSource::Inline {
+                    data: b"brief".to_vec(),
+                },
+            }],
+        ))
+        .await,
+    );
+    let before = delivered(&api, space, text).await;
+    assert_eq!(before.attachments[0].expires_at, Some(deadline));
+    assert!(!before.attachments[0].erased);
+    let message = before.message;
+    let hash = runtime.endpoint().body(message).await.unwrap().attachments[0].ciphertext_hash;
+    assert_eq!(read_all(&api, message, 5).await, b"brief");
+    let remaining = deadline
+        .as_millis()
+        .saturating_sub(runtime.endpoint().now().as_millis());
+    tokio::time::sleep(std::time::Duration::from_millis(remaining + 1)).await;
+    assert_eq!(
+        client.get(space, hash, 0).await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    let after = delivered(&api, space, text).await;
+    assert_eq!(after.message, message);
+    assert_eq!(after.attachments[0].name, "brief.txt");
+    assert!(after.attachments[0].erased);
+    assert!(matches!(
+        api.call::<ops::AttachmentRead>(&AttachmentReadRequest {
+            message,
+            index: 0,
+            offset: 0,
+            length: 5
+        })
+        .await
+        .reply,
+        Reply::Reported {
+            outcome: Outcome::TargetBurned,
+            ..
+        }
+    ));
+    api.close().await;
+    drop(client);
     drop(runtime);
     server.shutdown().await;
 }

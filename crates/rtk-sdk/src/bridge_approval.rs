@@ -27,7 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rtk_delivery::OutboundKind;
 use rtk_labels::inventory::{Destination, DestinationKind, Placement};
 use rtk_proto::{
-    Approval, ApprovalRequestPayload, ApprovalScope, BridgeMode, DeviceCertificate, Signed,
+    Approval, ApprovalRequestPayload, ApprovalScope, Audience, BridgeMode, DeviceCertificate,
+    Signed,
 };
 use rtk_types::{
     DeviceId, E3Stance, Generation, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId,
@@ -39,6 +40,7 @@ use crate::approval::{self, CeremonyEvidence, Decision, Held, HeldApproval};
 use crate::ceremony;
 use crate::error::Result;
 use crate::ops::ApprovalRequest;
+use crate::receive::MessageRecord;
 use crate::space::{self, SpaceRecord};
 use crate::state_control::Author;
 use crate::store::{Tx, kind};
@@ -294,6 +296,13 @@ impl Standing for BridgeAttachment {
     }
 }
 
+/// Whether `asked` covers future messages: a registration the whole space decides about, with no
+/// request behind it (§6.9).
+pub(crate) fn is_standing(asked: &ApprovalRequestPayload) -> bool {
+    matches!(asked.op.as_str(), OP | EGRESS_OP)
+        && matches!(asked.scope, ApprovalScope::Standing { .. })
+}
+
 /// Whether `asked` is what its own arguments state, for a registration whose approval no request
 /// message stands behind: they name the request, the scope and who asks. `None` for any other
 /// operation.
@@ -340,9 +349,9 @@ pub struct ApprovalAsk {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Ask {
+pub(crate) struct Ask {
     requester: PrincipalId,
-    message: MessageRef,
+    pub message: MessageRef,
 }
 
 /// The approvals an attachment relied on, as the attacher judged them at its commit point and as
@@ -374,6 +383,12 @@ impl StandingApproval {
     }
     pub fn is_empty(&self) -> bool {
         self.approvals.is_empty()
+    }
+    fn digests(&self) -> Result<BTreeSet<rtk_proto::ApprovalDigest>> {
+        let approvals = self.approvals.iter();
+        Ok(approvals
+            .map(|carried| carried.approval.digest())
+            .collect::<std::result::Result<_, _>>()?)
     }
     fn approvers(&self) -> BTreeSet<PrincipalId> {
         self.approvals
@@ -458,8 +473,12 @@ pub(crate) fn record_ask(
     )
 }
 
-/// The approval request `message` carries, if it asks for a human's decision.
-fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<ApprovalRequest> {
+/// The approval request `message` carries, and the message. Whoever this device can tell is no party
+/// to the request asks about it in vain: an answer would go where they want, and not to who waits.
+pub(crate) fn read_question(
+    ctx: &crate::endpoint::Ctx<'_>,
+    message: MessageRef,
+) -> Result<(MessageRecord, ApprovalRequest)> {
     crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
     let held = crate::receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message && held.has_content())
@@ -475,12 +494,18 @@ fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<Appro
     else {
         return Err(Outcome::Malformed.into());
     };
-    // Only a decision a human confirms is prepared this way: nothing here may turn into a signed
-    // approval on the asking caller's word.
-    if !ctx.inner.registry.resolve(&ask.op).ceremony_required {
+    // The server decides which header stands under an ID, so it may refuse an asker and never says
+    // who hears anything.
+    if !is_standing(&ask)
+        && let Some(request) = crate::safety::header_record(ctx, message.space, ask.request_id)?
+        && let Audience::Principals(asked) = &request.header.statement.audience
+        && held.sender != request.sender
+        && !asked.contains(&held.sender)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
-    Ok(ApprovalRequest {
+    let request = ApprovalRequest {
+        question: Some(message),
         space: message.space,
         thread: held.header.statement.thread,
         request: ask.request_id,
@@ -488,7 +513,22 @@ fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<Appro
         op: ask.op,
         args: ask.args,
         scope: ask.scope,
-    })
+    };
+    Ok((held, request))
+}
+
+/// [`read_question`], if it asks for a human's decision.
+fn read_ask(
+    ctx: &crate::endpoint::Ctx<'_>,
+    message: MessageRef,
+) -> Result<(MessageRecord, ApprovalRequest)> {
+    let asked = read_question(ctx, message)?;
+    // Only a decision a human confirms is prepared this way: nothing here may turn into a signed
+    // approval on the asking caller's word.
+    if !ctx.inner.registry.resolve(&asked.1.op).ceremony_required {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(asked)
 }
 
 /// The registry operation registering an egress webhook is.
@@ -591,9 +631,19 @@ impl Endpoint {
 
     /// The approval request someone sent in `message`, for this member to decide with
     /// [`approve`](Self::approve). Its typed arguments are what is rendered and signed; nothing
-    /// the requester wrote beside them is.
+    /// the requester wrote beside them is. A person decides it, so an agent gets
+    /// `separation-required`. Whoever the space does not name as an approver, and whoever asked for
+    /// it, gets `policy-denied`: their answer would not count.
     pub async fn approval_ask(&self, message: MessageRef) -> Result<ApprovalRequest> {
-        self.run_changed(move |ctx| read_ask(ctx, message)).await
+        self.run_changed(move |ctx| {
+            let (asked, ask) = read_ask(ctx, message)?;
+            approval::may_decide(ctx, &space::load(ctx.tx, message.space)?)?;
+            if asked.sender == ctx.principal()? {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Ok(ask)
+        })
+        .await
     }
 
     async fn standing_request<S: Standing>(
@@ -605,6 +655,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             Ok(ApprovalRequest {
+                question: None,
                 space,
                 thread: record.main_thread,
                 request: attachment.request_id(),
@@ -619,20 +670,20 @@ impl Endpoint {
 
     /// What members have asked this space's approvers to decide and this one has not: bridge
     /// attachments, egress webhooks and every other operation that needs a human's approval
-    /// (§6.9). A member the space's policy does not name as an approver is asked nothing, and an
+    /// (§6.9). An agent, and a member the space's policy does not name as an approver, is asked nothing, and an
     /// attachment that was made, or a request that closed or lapsed, asks for nothing.
     pub async fn approval_asks(&self, space: SpaceId) -> Result<Vec<ApprovalAsk>> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            if !approval::named_approvers(&record, &[], ctx.now).contains(&me) {
+            if crate::receive::verdict(approval::may_decide(ctx, &record))?.is_err() {
                 return Ok(Vec::new());
             }
             let asks: Vec<(Vec<u8>, Ask)> = ctx.tx.scan(kind::APPROVAL_ASK, space.as_bytes())?;
             let mut open = Vec::new();
             for (_, ask) in asks {
                 // One that burned, or that asks for no human's decision, asks for nothing now.
-                let Ok(request) = read_ask(ctx, ask.message) else {
+                let Ok((asked, request)) = read_ask(ctx, ask.message) else {
                     continue;
                 };
                 let askable = match request.op.as_str() {
@@ -646,7 +697,8 @@ impl Endpoint {
                         .is_none_or(|held| held.result.is_none() && ctx.now < held.deadline),
                 } && ask.requester != me
                     && request.request_generation == ceremony::REQUEST_GENERATION;
-                if !askable || approval::decided(ctx, &record, request.request, me)? {
+                let asked = &asked.header.statement.audience;
+                if !askable || approval::decided(ctx, &record, &request, asked, me)? {
                     continue;
                 }
                 let shown = crate::ops::human_approval(
@@ -732,11 +784,7 @@ impl Endpoint {
         }) {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
-        let digests = standing
-            .approvals
-            .iter()
-            .map(|carried| carried.approval.digest())
-            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        let digests = standing.digests()?;
         self.run_changed(move |ctx| approval::restore_consumption(ctx.tx, &digests, space, request))
             .await
     }
@@ -748,6 +796,23 @@ impl Endpoint {
         self.run(move |ctx| {
             space::load(ctx.tx, space)?;
             standing(ctx, space)
+        })
+        .await
+    }
+
+    /// Whether the members of `space` would hold `attachment` as approved by `standing` if it were
+    /// announced now. An approval counts for minutes, and only from who is still an approver.
+    pub async fn approval_still_counts(
+        &self,
+        space: SpaceId,
+        attachment: BridgeAttachment,
+        standing: StandingApproval,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let roster = space::roster(ctx, space)?;
+            let judged = judge_in_space(ctx, &record, &roster, &attachment, &standing);
+            Ok(crate::receive::verdict(judged)?.is_ok())
         })
         .await
     }
@@ -900,8 +965,9 @@ pub struct HeldAttachment {
     pub device: DeviceId,
     /// Where its announcement was sequenced.
     pub begun: Seq,
-    /// Where it ended before its expiry. The row stays until then, so that a second copy of the
-    /// announcement does not bring the attachment back.
+    /// Where it ended: before its expiry, or at the first item sequenced after that. The row stays
+    /// part of the state until the expiry, so that a second copy of the announcement does not bring
+    /// the attachment back.
     pub ended: Option<Seq>,
 }
 impl HeldAttachment {
@@ -982,6 +1048,46 @@ pub(crate) fn standing(
     Ok(standing)
 }
 
+/// Whether `principal` is attached as a bridge to any space this device knows.
+pub(crate) fn is_attached(ctx: &crate::endpoint::Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    let rows = ctx.tx.scan::<HeldAttachment>(ANNOUNCED, &[])?;
+    Ok(rows
+        .iter()
+        .any(|(_, row)| row.attachment.bridge == principal && row.stands(ctx.now)))
+}
+
+/// Whether `member` was let into `space` for an attachment that ended, by whatever ended it, while no
+/// other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand. How a member
+/// came in that this endpoint did not see come is left to those who did ([`crate::let_in`]), and a
+/// person is taken out for no attachment.
+pub(crate) fn ended_for(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    member: &DeviceCertificate,
+) -> Result<bool> {
+    let let_in = crate::let_in::of(ctx.tx, space, member.device)?;
+    let Some((registration, mut over)) =
+        let_in.and_then(|let_in| Some((let_in.attachment?, let_in.over)))
+    else {
+        return Ok(false);
+    };
+    if crate::let_in::is_person(ctx, member.principal)? != Some(false) {
+        return Ok(false);
+    }
+    let mut rows = ctx.tx.scan::<HeldAttachment>(ANNOUNCED, space.as_bytes())?;
+    rows.extend(ctx.tx.scan(PAST, space.as_bytes())?);
+    for (_, row) in rows {
+        if row.attachment.bridge != member.principal {
+            continue;
+        }
+        if row.stands(ctx.now) && !matches!(row.revoked(ctx)?, Ok(Some(_))) {
+            return Ok(false);
+        }
+        over |= row.attachment.registration == registration;
+    }
+    Ok(over)
+}
+
 /// Check the attachments a newcomer was handed at `commit` as far as it can: whether the space
 /// approved them is what a second holder confirms.
 pub(crate) fn check_held(
@@ -1045,6 +1151,7 @@ pub(crate) fn follow(
             ctx.tx.put(ANNOUNCED, &key, &row)?;
         }
         if at >= row.attachment.expires {
+            row.ended = row.ended.or(Some(seq));
             ctx.tx.delete(ANNOUNCED, &key)?;
             ctx.tx.put(PAST, &key, &row)?;
         }
@@ -1095,6 +1202,14 @@ pub(crate) fn apply_announced(
     }
     let approved = approved.ok_or(Outcome::CeremonyRequired)?;
     judge_in_space(ctx, &record, roster, &row.attachment, &approved.approval)?;
+    // Whether it let its bridge in is no part of the state: a member that does not hold the approvals
+    // themselves, whose place in the log no clock moves, does not know it.
+    let given = approved.approval.digests()?;
+    let request = row.attachment.request_id();
+    if let Some(at) = approval::all_sequenced(ctx.tx, space, request, &given)? {
+        let attachment = (declaration.registration, bridge, declaration.device);
+        crate::let_in::announced(ctx.tx, space, roster, attachment, at)?;
+    }
     ctx.tx.put(ANNOUNCED, &key, &row)
 }
 

@@ -1,10 +1,13 @@
 //! Direct witness paths and sticky owner alerts through the public endpoint API (PRD §7.6).
 mod common;
-use common::{Member, system_pki};
+use std::sync::Arc;
+
+use common::{Member, Pki, system_pki};
+use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_kt::{CheckpointNote, NoteRole, TransparencySigningKey};
 use rtk_proto::PrincipalKind;
 use rtk_sdk::MonitorState;
-use rtk_types::{HasOutcome, Outcome};
+use rtk_types::{DurationMs, HasOutcome, Outcome};
 fn direct(note: &CheckpointNote) -> Vec<(String, CheckpointNote)> {
     vec![("w1".into(), note.clone()), ("w2".into(), note.clone())]
 }
@@ -68,7 +71,8 @@ async fn broker_cosignatures_alone_never_substitute_for_reaching_the_pinned_witn
 }
 #[tokio::test]
 async fn unexpected_self_keys_raise_a_persistent_alert_and_observation_never_approves_them() {
-    let pki = system_pki();
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = Pki::new(Arc::new(clock.clone()));
     let mut alice = Member::enroll(&pki, 19002, PrincipalKind::Human).await;
     let original = alice.facts.kt[0].clone();
     alice
@@ -117,11 +121,19 @@ async fn unexpected_self_keys_raise_a_persistent_alert_and_observation_never_app
             .state,
         MonitorState::Alert
     );
+    // The log's clock may be a little ahead of the owner's (§3.9).
+    let behind = DurationMs::from_secs(50);
+    clock.set(clock.now().checked_sub(behind).unwrap());
     alice
         .endpoint
         .expect_kt_entry(proof.lookup.entry.clone())
         .await
         .unwrap();
+    assert_eq!(
+        alice.endpoint.transparency_status().await.unwrap().state,
+        MonitorState::Fresh
+    );
+    clock.advance(behind);
     assert_eq!(
         alice
             .endpoint

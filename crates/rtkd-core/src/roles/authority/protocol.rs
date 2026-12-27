@@ -185,6 +185,19 @@ pub enum AuthorityResponse {
         entry: Box<rtk_kt::KtEntry>,
         recoveries: Vec<rtk_identity::IdentityRecord>,
     },
+    /// For the broker: how far a principal's journal was read here, and what follows from it.
+    Followed {
+        through: u64,
+        news: Option<Box<super::enrollment::JournalNews>>,
+    },
+    /// For the broker: the answer rests on the journal of this principal, which was not read here to
+    /// its present end.
+    Unread(PrincipalId),
+    /// For the broker: whom this authority revoked, and where to go on asking.
+    RevokedSince {
+        next: u64,
+        principals: Vec<PrincipalId>,
+    },
     Proposal(Box<Proposal>),
     Revoked(Box<AuthorityEvent>),
     Feed(Box<AuthorityFeed>),

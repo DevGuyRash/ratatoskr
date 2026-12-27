@@ -61,6 +61,9 @@ impl HasOutcome for BrokerError {
 
 impl From<rtk_store::StoreError> for BrokerError {
     fn from(error: rtk_store::StoreError) -> Self {
+        if matches!(error, rtk_store::StoreError::E1Unavailable) {
+            tracing::warn!(%error, "refusing operation requiring E1");
+        }
         BrokerError::from_outcome(&error)
     }
 }

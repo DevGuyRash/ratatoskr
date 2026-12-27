@@ -215,7 +215,8 @@ fn decode(
             };
         let body = Zeroizing::new(rtk_codec::read_bytes(&mut rest)?.to_vec());
         let decoded = SealedBody::from_plaintext(&body)?;
-        if matches!(decoded.payload, Payload::Secret(_))
+        if decoded.has_timed_attachments()
+            || matches!(decoded.payload, Payload::Secret(_))
             || annotation.statement.message_ref() != *reference
             || header.digest()? != reference.header_digest
         {
@@ -649,12 +650,18 @@ fn restore_consent(
     let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, kind, seen, ctx.now)?;
     if let Some(restored) = restored {
         crate::governance::publish_narrowing(ctx, held.as_ref(), &restored)?;
+        // No device decided these now: what the controllers lifted since stays lifted
+        // ([`crate::blocks`]).
         crate::consent_review::denied_here(ctx, held.as_ref(), &restored)?;
         ctx.tx.put(
             crate::store::kind::SINGLETON,
             b"consent-manifest",
             &restored,
         )?;
+        if let Err(outcome) = crate::receive::verdict(crate::identity_journal::settle(ctx))? {
+            tracing::warn!(target: "rtk_sdk", %outcome, "whether a restored block was lifted is decided later");
+        }
+        crate::blocks::tell(ctx, None)?;
     }
     Ok(true)
 }
@@ -804,6 +811,7 @@ fn build(
         .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
     let mut entries = Zeroizing::new(Vec::with_capacity(16 * 1024 * 1024));
     let (mut carried, mut too_big) = (BTreeSet::new(), BTreeSet::new());
+    let mut timed = BTreeSet::new();
     for reference in &plan.history {
         let held = counted(ctx.tx, reference.space, reference.seq)?
             .filter(|m| m.reference() == *reference && never(m).is_none());
@@ -830,7 +838,12 @@ fn build(
                     }
                     None => rtk_codec::to_vec(&(&held.header, &held.annotation, until))?,
                 };
-                Some((public, body))
+                if crate::store::stored_body(&body)?.has_timed_attachments() {
+                    timed.insert(*reference);
+                    None
+                } else {
+                    Some((public, body))
+                }
             }
             _ => None,
         };
@@ -866,6 +879,8 @@ fn build(
             }
             let why = never(&held).unwrap_or(if !allowed {
                 BackupOmission::NotMember
+            } else if timed.contains(&reference) {
+                BackupOmission::BurnClass
             } else if too_big.contains(&reference) {
                 BackupOmission::SizeLimit
             } else if chosen.contains(&reference) {

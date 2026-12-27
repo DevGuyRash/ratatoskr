@@ -5,6 +5,9 @@
 //! machine was made there by a command or carried to it as a person would carry it.
 #[path = "support/first_device.rs"]
 mod first_device;
+#[cfg(target_os = "linux")]
+#[path = "support/lost_server.rs"]
+mod lost_server;
 #[path = "support/second_device.rs"]
 mod second_device;
 #[cfg(target_os = "linux")]
@@ -34,6 +37,12 @@ impl Service {
         self.terminate();
         let status = self.0.wait().unwrap();
         assert!(status.success(), "service ended with {status}");
+    }
+    /// End it as a power cut does.
+    #[cfg(target_os = "linux")]
+    fn lose(mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
     }
     fn terminate(&self) {
         let _ = nix::sys::signal::kill(
@@ -68,6 +77,7 @@ impl Machine {
         }
     }
     /// A machine that another ID tells apart from every other one.
+    #[cfg(target_os = "linux")]
     fn with_id(id: &str) -> Self {
         let mut machine = Self::new();
         let file = machine.disk.path().join("machine-id");
@@ -129,7 +139,15 @@ impl Machine {
     }
     /// Repeat a read until it shows what `found` looks for.
     fn wait_for<T>(&self, args: &[&str], found: impl Fn(&Value) -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(90);
+        self.wait_within(Duration::from_secs(90), args, found)
+    }
+    fn wait_within<T>(
+        &self,
+        limit: Duration,
+        args: &[&str],
+        found: impl Fn(&Value) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + limit;
         loop {
             let value = self.rtk(args);
             if let Some(found) = found(&value["reply"]["result"]) {
@@ -243,19 +261,27 @@ impl Server {
     fn set_up_on(machine: Machine, port: u16) -> Self {
         Self::set_up_for(machine, port, "example.org")
     }
-    fn set_up_for(mut machine: Machine, port: u16, domain: &str) -> Self {
-        let directory = machine.disk.path().join("server");
-        let output = machine
+    fn set_up_for(machine: Machine, port: u16, domain: &str) -> Self {
+        Self::set_up_with(machine, port, domain, &[])
+    }
+    /// What `rtkd server init` answers on `machine`, with `more` arguments.
+    fn init(machine: &Machine, port: u16, domain: &str, more: &[&str]) -> std::process::Output {
+        machine
             .command(rtkd())
             .args(["server", "init", "--dir"])
-            .arg(&directory)
+            .arg(machine.disk.path().join("server"))
             .args(["--domain", domain, "--address"])
             .arg(format!("127.0.0.1:{port}"))
             .args(["--listen", &format!("127.0.0.1:{port}")])
             .args(["--member-address", "127.0.0.1", "--operator", "Example Org"])
             .args(["--jurisdiction", "NL", "--infrastructure", "our own rack"])
+            .args(more)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+    fn set_up_with(mut machine: Machine, port: u16, domain: &str, more: &[&str]) -> Self {
+        let directory = machine.disk.path().join("server");
+        let output = Self::init(&machine, port, domain, more);
         let said = String::from_utf8(output.stdout).unwrap();
         assert!(
             output.status.success(),
@@ -396,13 +422,17 @@ fn enrolling(machine: &Machine) -> (std::fs::File, Enrolling) {
     (page, Enrolling::start(command))
 }
 
+/// How long an introduction takes at most. An entry of the log counts once its witnesses signed it,
+/// which they do once a minute, and one that came in meanwhile makes everybody wait another round.
+const INTRODUCED: Duration = Duration::from_secs(200);
+
 /// Ask for a direct space. The other machine answers by the consent its owner approved, and the
 /// space is there once it did.
 fn open_direct(from: &Machine, to: &str) -> String {
     let asked = from.rtk(&["dm", to]);
     if asked["reply"]["status"] != "completed" {
         assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
-        from.wait_for(&["airlock", "list"], |airlock| {
+        from.wait_within(INTRODUCED, &["airlock", "list"], |airlock| {
             airlock["sent"].as_array()?.iter().find_map(|sent| {
                 // By a name there is only one introduction to wait for.
                 let theirs = sent["recipient"] == to || to.contains('@');
@@ -430,7 +460,17 @@ fn hears(machine: &Machine, text: &str) {
 
 #[test]
 fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
-    let server = Server::set_up(rtk_testkit::free_port());
+    let server = Server::set_up_with(
+        Machine::new(),
+        rtk_testkit::free_port(),
+        "example.org",
+        &[
+            "--at-rest-encryption",
+            "LUKS2 on both volumes",
+            "--backup-retention-days",
+            "13",
+        ],
+    );
     let running = server.run();
     let (ada, ada_daemon, _) = server.enroll_agent();
     let (bob, bob_daemon, bob_id) = server.enroll_agent();
@@ -438,6 +478,28 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "hello from the first machine");
     hears(&bob, "hello from the first machine");
+    let inventory = bob.done(&[
+        "space",
+        "inventory",
+        "--args",
+        &json!({"space": space}).to_string(),
+    ]);
+    let storage = inventory["operator_statements"].to_string();
+    assert!(storage.contains("LUKS2 on both volumes"), "{storage}");
+    assert!(
+        storage.contains("up to 13 days after deletion"),
+        "{storage}"
+    );
+    let query =
+        json!({"space": space, "query":"hello from the first machine", "page":{"limit":10}});
+    let found = bob.done(&["message", "search", "--args", &query.to_string()]);
+    let id = found["items"][0]["message"].to_string();
+    let explained = bob.done(&["explain", "message", &id]);
+    let limits = explained["detail"]["message"]["disclosures"]["limits"].to_string();
+    assert!(
+        limits.contains("LUKS2 on both volumes") && limits.contains("up to 13 days after deletion"),
+        "{limits}"
+    );
     say(&bob, &space, "hello back from the second machine");
     hears(&ada, "hello back from the second machine");
     // A server that runs answers before the command does; a very busy one may take longer once.
@@ -515,14 +577,23 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     ada.review_consent(&["--agent", "carol"]);
     let space = open_direct(&bob, "carolyn@example.org");
     say(&bob, &space, "welcome to the first machine");
-    let query = json!({"query": "welcome", "page": {"limit": 10}}).to_string();
-    let args = ["--agent", "carol", "message", "search", "--args", &query];
-    ada.wait_for(&args, |found| {
-        found
-            .to_string()
-            .contains("welcome to the first machine")
-            .then_some(())
-    });
+    let carol_hears = |text: &str| {
+        let query = json!({"query": text, "page": {"limit": 10}}).to_string();
+        let args = ["--agent", "carol", "message", "search", "--args", &query];
+        ada.wait_for(&args, |found| {
+            found.to_string().contains(text).then_some(())
+        });
+    };
+    carol_hears("welcome to the first machine");
+
+    // The machine starts while the server is away. Once the server is there again, every agent of
+    // the machine is reached, and nobody has to bring one up.
+    ada_daemon.stop();
+    running.stop();
+    let ada_daemon = ada.daemon();
+    let running = server.run();
+    say(&bob, &space, "the server is back");
+    carol_hears("the server is back");
 
     ada_daemon.stop();
     bob_daemon.stop();
@@ -534,7 +605,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         .map(|entry| entry.unwrap().path())
         .find(|agent| std::fs::read(agent.join("name")).unwrap() == b"carol")
         .unwrap();
-    for state in [ada.state.clone(), bob.state.clone(), further] {
+    for state in [ada.state.clone(), bob.state.clone(), further.clone()] {
         let output = ada
             .command(rtkd())
             .args(["transparency-status", "--state-dir"])
@@ -543,8 +614,21 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
             .unwrap();
         let seen: Value = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|_| panic!("{state:?}: {}", String::from_utf8_lossy(&output.stderr)));
-        assert_eq!(seen["state"], "Fresh", "{state:?}: {seen}");
-        assert_eq!(seen["alerts"], json!([]), "{state:?}: {seen}");
+        // Carol looked again when her machine was back, and is told of the names the operator gave
+        // her, which she did not add herself.
+        let (expected, names): (_, &[_]) = if state == further {
+            ("Alert", &["carol@example.org", "carolyn@example.org"])
+        } else {
+            ("Fresh", &[])
+        };
+        assert_eq!(seen["state"], expected, "{state:?}: {seen}");
+        let told: Vec<_> = seen["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|alert| &alert["unexpected-attribute"]["handle"]["handle"])
+            .collect();
+        assert_eq!(told, names, "{state:?}: {seen}");
     }
 }
 
@@ -1421,9 +1505,13 @@ fn independent_witnesses_watch_a_server() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "watched by two");
     hears(&bob, "watched by two");
-    assert!(server.directory.join("witnessed/heads.rce").exists());
-    // The operator sees whether the witnesses keep up.
+    // The journals' heads go to the witnesses once a minute.
     let deadline = Instant::now() + Duration::from_secs(130);
+    while !server.directory.join("witnessed/heads.rce").exists() {
+        assert!(Instant::now() < deadline, "no head was witnessed");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    // The operator sees whether the witnesses keep up.
     let check = || {
         let mut check = server.machine.command(rtkd());
         check.args(["server", "check", "--dir"]);

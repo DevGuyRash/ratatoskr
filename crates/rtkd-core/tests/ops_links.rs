@@ -6,35 +6,16 @@
 mod support;
 
 use rtk_api::{dto::*, ops};
-use rtk_links::{linkbox, snapshot::Snapshot, urls::OpenUrl};
-use rtk_net::{Destination, InternalDestination, Network, NetworkPolicy, Protocol};
-use rtk_types::{HasOutcome, LinkLevel, Outcome};
-use std::sync::Arc;
+use rtk_links::{snapshot::Snapshot, urls::OpenUrl};
+use rtk_net::Destination;
+use rtk_types::{LinkLevel, Outcome};
+
 use std::time::Duration;
 use support::{Api, completed};
 
-/// A holder's network: only the broker's own pinned certificate is trusted.
-fn holder(state: &std::path::Path, origin: &str) -> Network {
-    let destination = Destination::parse(origin).unwrap();
-    let mut policy = NetworkPolicy::default();
-    policy.allowed_origins.insert(destination.origin().clone());
-    policy
-        .allowed_ports
-        .insert((Protocol::Https, destination.port()));
-    policy.internal_destinations.push(InternalDestination {
-        origin: destination.origin().clone(),
-        addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
-    });
-    let ca = std::fs::read(state.join("broker/tls.der")).unwrap();
-    let tls = rtk_net::tls::ClientTls::new(
-        rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
-        None,
-        None,
-        Arc::new(rtk_env::SystemClock),
-    )
-    .unwrap();
-    Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls)
-}
+#[path = "support/link_holder.rs"]
+mod link_holder;
+use link_holder::{holder, open};
 
 /// Read a completed transfer the way a client does, then remove it.
 async fn take(api: &Api, upload: TransferId, size: u32) -> Vec<u8> {
@@ -62,33 +43,6 @@ async fn stage(api: &Api, upload: TransferId, bytes: &[u8]) {
         })
         .await,
     );
-}
-
-async fn open(
-    state: &std::path::Path,
-    runtime: &rtkd_core::endpoint::EndpointRuntime,
-    url: &str,
-    redeem: bool,
-    pass: Option<&str>,
-) -> Result<Vec<u8>, Outcome> {
-    let mut open = OpenUrl::parse(url).unwrap();
-    let network = holder(state, open.fragment.origin().as_str());
-    let boxed = rtk_links::client::fetch_box(&network, &mut open, redeem)
-        .await
-        .map_err(|error| error.outcome())?;
-    let pass = pass.map(|p| rtk_crypto::Passphrase::new(p.to_owned()));
-    let unverified =
-        linkbox::decrypt(&boxed, &open.fragment, pass.as_ref()).map_err(|error| error.outcome())?;
-    let certificate = runtime.endpoint().identity().await.unwrap().certificate;
-    let opened = unverified
-        .verify(
-            &certificate.statement,
-            rtk_links::urls::PublicLinkUrl::parse(open.destination().url())
-                .unwrap()
-                .id(),
-        )
-        .map_err(|error| error.outcome())?;
-    Ok(opened.content.to_vec())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -235,6 +189,18 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].link, created.link);
 
+    let indicator = completed(
+        api.call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(indicator.contains("1 live sealed link"));
+    assert!(indicator.contains(&created.link.to_string()));
+    assert!(indicator.contains("holders of link"));
+    assert!(indicator.contains(&expiry.rfc3339()));
+    assert!(!indicator.contains(text));
+    assert!(!indicator.contains('#'));
+
     let revoked = completed(
         api.call::<ops::LinkRevoke>(&LinkRevokeRequest {
             link: created.link,
@@ -254,6 +220,13 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
             .await,
     );
     assert!(view.revoked);
+    let indicator = completed(
+        api.call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(!indicator.contains(&created.link.to_string()));
+    assert!(!indicator.contains("1 live sealed link"));
     api.close().await;
     server.shutdown().await;
 }
@@ -266,6 +239,7 @@ async fn a_paste_is_a_declared_ledgered_link_of_a_note_and_burns_after_one_read(
     let request = PasteRequest {
         passphrase_transfer: None,
         content: AttachmentInput {
+            expires_at: None,
             name: "note.bin".into(),
             media_type: "application/octet-stream".into(),
             source: AttachmentSource::Inline {
@@ -321,6 +295,7 @@ async fn a_paste_is_a_declared_ledgered_link_of_a_note_and_burns_after_one_read(
         api.call::<ops::Paste>(&PasteRequest {
             passphrase_transfer: Some(pass),
             content: AttachmentInput {
+                expires_at: None,
                 name: "secret.txt".into(),
                 media_type: "text/plain".into(),
                 source: AttachmentSource::Inline {
@@ -529,7 +504,7 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_l0_handle_is_refused_in_a_private_space_before_anything_is_published() {
+async fn an_l0_handle_requires_a_visible_space_and_its_first_broker_policy() {
     let (state, runtime, server, solo, _info) = support::broker_runtime().await;
     let api = Api::start(state.path(), runtime.clone()).await;
     let expiry = runtime
@@ -581,6 +556,53 @@ async fn an_l0_handle_is_refused_in_a_private_space_before_anything_is_published
         .await,
     );
     assert!(page.items.is_empty());
+
+    // The creator can see this space already, but its publication has
+    // not reached the broker. No handle has been prepared or queued.
+    let template = runtime
+        .release_template(rtk_policy::SpaceTemplate::Paste)
+        .unwrap();
+    let mut policy = template.policy.clone();
+    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    let options = rtk_sdk::space_management::CreationOptions {
+        name: "awaiting publication".into(),
+        confidentiality: policy.confidentiality,
+        discoverability: policy.discoverability,
+        policy: Some(policy),
+        retention: None,
+        group: Default::default(),
+        witness_k: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    let space = runtime
+        .endpoint()
+        .create_named_space(template, rtk_sdk::SpaceKind::Group, options)
+        .await
+        .unwrap();
+    let input = LinkCreateRequest { space, ..request };
+    let pending = api
+        .client
+        .call::<ops::LinkCreate>(&input, Duration::from_secs(45))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            pending.reply,
+            Reply::Reported {
+                outcome: Outcome::TimedOut,
+                ..
+            }
+        ),
+        "{pending:?}"
+    );
+    assert!(
+        runtime
+            .endpoint()
+            .admission_public_key(space)
+            .await
+            .is_err()
+    );
 
     api.close().await;
     server.shutdown().await;
@@ -690,6 +712,7 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         confidentiality: policy.confidentiality,
         discoverability: policy.discoverability,
         required_capabilities: vec![],
+        required_proven: Vec::new(),
         retention: None,
         policy: Some(policy),
         profile: Default::default(),
@@ -820,7 +843,9 @@ mod shortening {
     use rtk_custodian::adapter::{
         BoundAdapter, Finish, Plan, PlanInput, StepResult, shlink::Adapter,
     };
-    use rtk_net::{HttpRequest, Limits, SendProgress};
+    use rtk_net::{
+        HttpRequest, InternalDestination, Limits, Network, NetworkPolicy, Protocol, SendProgress,
+    };
     use rtk_sdk::{
         EffectPermit,
         links::{DropSpec, LinkCreate, ShortenSpec},
@@ -830,9 +855,10 @@ mod shortening {
         policy::{Destination as PolicyDestination, Parameter, UseClause, UseForm},
     };
     use rtk_testkit::{TestCa, shortener::ShortenerFake};
-    use rtk_types::{EffectClass, MraClass, SecretHandleId, UseClass};
+    use rtk_types::{MraClass, SecretHandleId, UseClass};
     use rtkd_core::link_duties::{ShlinkAnswer, ShlinkUse, Shortener};
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     struct FakeCustody {
         network: Network,
@@ -857,6 +883,9 @@ mod shortening {
             parameters: BTreeMap<String, Parameter>,
             permit: &EffectPermit,
         ) -> rtkd_core::Result<ShlinkAnswer> {
+            if operation == "delete" {
+                assert_eq!(permit.class, rtk_proto::ExternalClass::E2);
+            }
             let clause = UseClause {
                 name: format!("bound:shlink:{operation}"),
                 form: UseForm::Bound {
@@ -870,7 +899,7 @@ mod shortening {
                 },
                 class: UseClass::Mediated(MraClass::Mra3),
                 parameters: BTreeMap::new(),
-                effect: EffectClass::E3,
+                effect: Adapter.manifest().operation(operation).unwrap().effect,
                 charged: false,
                 response_alphabet: Charge::bits(1).unwrap(),
                 rate: None,
@@ -1043,7 +1072,19 @@ mod shortening {
             runtime.endpoint().links_to_unshorten().await.unwrap(),
             vec![link]
         );
-        client.unshorten_link(link, &system).await.unwrap();
+        let weak = client.unshorten_link(link, &system).await.unwrap_err();
+        assert_eq!(
+            rtk_types::HasOutcome::outcome(&weak),
+            Outcome::CapabilityAbsent
+        );
+        assert_eq!(
+            runtime.endpoint().links_to_unshorten().await.unwrap(),
+            vec![link]
+        );
+        client
+            .unshorten_link(link, &system.for_deletion(runtime.endpoint()))
+            .await
+            .unwrap();
         assert_eq!(visit().await.unwrap().status, http::StatusCode::NOT_FOUND);
 
         // §10.6: the shortener acts and its answer is lost. The daemon looks for the name derived
@@ -1057,18 +1098,14 @@ mod shortening {
                 ..custody()
             },
             origin.clone(),
-        );
+        )
+        .for_deletion(runtime.endpoint());
         let runner = rtk_sdk::EffectRunner::new(runtime.endpoint().clone());
-        let lose = async |create: bool| {
-            let lost = if create {
-                client.shorten_link(link, &losing).await.map(|_| ())
-            } else {
-                client.unshorten_link(link, &losing).await
-            };
-            rtk_types::HasOutcome::outcome(&lost.expect_err("the answer is lost"))
-        };
-        let unknown = Outcome::OutcomeUnknown { reason: None };
-        assert_eq!(lose(true).await, unknown);
+        let lost = client.shorten_link(link, &losing).await.unwrap_err();
+        assert_eq!(
+            rtk_types::HasOutcome::outcome(&lost),
+            Outcome::OutcomeUnknown { reason: None }
+        );
         assert!(
             runtime
                 .endpoint()
@@ -1139,9 +1176,41 @@ mod shortening {
         };
         assert_eq!(redirects(short.as_str().to_owned()).await, 302);
         client.revoke_link(space, link).await.unwrap();
-        assert_eq!(lose(false).await, unknown);
+        // Deletion recovers in the runner itself without a separate reconciliation.
+        client.unshorten_link(link, &losing).await.unwrap();
         assert_eq!(redirects(short.as_str().to_owned()).await, 404);
-        settle().await;
+        assert!(
+            runtime
+                .endpoint()
+                .links_to_unshorten()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Someone changed the destination after creation. Cleanup has reached
+        // its goal already and must leave the new mapping alone.
+        let link = create().await;
+        let system = Shortener::new(custody(), origin.clone()).for_deletion(runtime.endpoint());
+        let short = client.shorten_link(link, &system).await.unwrap();
+        let slug = short.as_str().rsplit('/').next().unwrap();
+        let mut edit = HttpRequest::new(
+            http::Method::PATCH,
+            Destination::parse(&format!("{origin}/rest/v3/short-urls/{slug}")).unwrap(),
+            zeroize::Zeroizing::new(br#"{"longUrl":"https://example.org/other"}"#.to_vec()),
+        );
+        edit.headers
+            .insert("x-api-key", http::HeaderValue::from_static("author-one"));
+        assert_eq!(
+            network
+                .send(edit, Limits::default(), SendProgress::default())
+                .await
+                .unwrap()
+                .status,
+            http::StatusCode::NO_CONTENT
+        );
+        client.revoke_link(space, link).await.unwrap();
+        client.unshorten_link(link, &system).await.unwrap();
+        assert_eq!(redirects(short.as_str().to_owned()).await, 302);
         assert!(
             runtime
                 .endpoint()

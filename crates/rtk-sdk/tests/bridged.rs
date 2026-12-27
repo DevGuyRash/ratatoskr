@@ -60,11 +60,19 @@ where
         .invite(unlinked, bob.principal)
         .await
         .unwrap();
+    let required: rtk_types::CapabilityId = "space.bridged-pair".parse().unwrap();
+    assert!(signed.statement.group.required.contains(&required));
     let key = bridge
         .keystore
         .signing_key(rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();
+    let mut stripped = signed.statement.clone();
+    stripped.group.required.remove(&required);
+    let invitation = rtk_proto::Signed::sign(stripped, &key).unwrap();
+    assert!(
+        matches!(bob.endpoint.consider_invitation(invitation).await, Err(e) if e.outcome() == Outcome::HeaderMismatch)
+    );
     for lock in [
         rtk_mls::MembershipLock::Pair(bridge.principal, bob.principal),
         rtk_mls::MembershipLock::Unlocked,

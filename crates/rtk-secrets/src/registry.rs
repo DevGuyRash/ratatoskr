@@ -157,6 +157,8 @@ impl LineageRegistry {
         )
         .map_err(|_| Error::malformed("receipt registration encoding"))
     }
+    /// Register a value its creator's message brought here. It joins the lineage this register has
+    /// for that value already, whatever its policy proposes (CI-3′), and the answer is that one.
     pub fn receive(
         &mut self,
         r: Registration,
@@ -178,7 +180,6 @@ impl LineageRegistry {
             );
             if record.slot != r.slot
                 || record.principal != r.principal
-                || record.lineage != r.proposed_lineage
                 || next.fingerprints.get(&key) != Some(&record.lineage)
             {
                 return Err(Error::policy("receipt disagrees with registered value"));
@@ -192,17 +193,19 @@ impl LineageRegistry {
                 .versions
                 .get_mut(&r.version)
                 .ok_or_else(|| Error::denied("receipt registration missing"))?;
-            if record.lineage != r.proposed_lineage {
-                return Err(Error::policy("receipt must join the registered lineage"));
-            }
             // A delivered, authenticated creator policy authorizes this recipient;
             // imports originating on this device still use the separate ceremony.
             record.active = true;
             next.pending.remove(&r.version);
         }
+        let lineage = next
+            .versions
+            .get(&r.version)
+            .ok_or_else(|| Error::denied("receipt registration missing"))?
+            .lineage;
         v.redeem(authorization, command, proof)?;
         *self = next;
-        Ok(r.proposed_lineage)
+        Ok(lineage)
     }
     pub fn set_import_limit(&mut self, n: u64) -> Result<()> {
         Param::NImport.check(defaults::Value::Count(n))?;

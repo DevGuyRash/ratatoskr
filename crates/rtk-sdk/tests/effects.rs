@@ -158,8 +158,9 @@ async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_
     let (entered, lookup_entered) = tokio::sync::oneshot::channel();
     let (release_lookup, release) = tokio::sync::oneshot::channel();
     *system.lookup.lock().unwrap() = Some((entered, release));
+    let running = system.clone();
     let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        let result = runner.run(&b, space, request, &*system).await;
+        let result = runner.run(&b, space, request, &*running).await;
         b.close().await;
         result
     }));
@@ -195,7 +196,20 @@ async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_
         })
         .expect("the public transport sees the final result");
     let registered_generation = send.device_generation;
+    // Stop after the final effect write, before processing the delivery can advance
+    // the generation again for unrelated outbound messages.
+    failpoints::set("executor.pb5", Action::Error);
     release.try_send(()).unwrap();
+    let stopped = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    failpoints::remove("executor.pb5");
+    assert!(stopped.is_err());
+    let committed_generation = bob
+        .endpoint
+        .device_state()
+        .await
+        .unwrap()
+        .statement
+        .generation;
     let accepted: rtk_proto::SendAccepted = broker
         .sequence_raw(bob.device, send.clone())
         .await
@@ -209,24 +223,19 @@ async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_
         })
         .await
         .unwrap();
-    let result = tokio::time::timeout(WAIT, task)
+    let b = BrokerClient::start_bootstrap(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let result = EffectRunner::new(bob.endpoint.clone())
+        .run(&b, space, request, &*system)
         .await
-        .unwrap()
-        .unwrap()
         .unwrap();
+    b.close().await;
     assert!(matches!(result, rtk_sdk::EffectOutcome::Done { .. }));
     assert_eq!(
         fake.counts().requests,
         1,
         "resuming never repeats the effect"
     );
-    let committed_generation = bob
-        .endpoint
-        .device_state()
-        .await
-        .unwrap()
-        .statement
-        .generation;
     a.close().await;
     drop(broker);
     assert_eq!(
@@ -685,6 +694,24 @@ async fn an_e3_at_most_once_effect_is_never_retried_silently_after_a_crash() {
             assert_eq!(
                 runner.run(&b, space, request, &system).await.unwrap(),
                 EffectOutcome::OutcomeUnknown { reason: None }
+            );
+        }
+        let attempts = runner.attempt_records(space, request).await.unwrap();
+        let attempt = &attempts.last().unwrap().statement;
+        let claims = bob
+            .endpoint
+            .effect_receipts(space, attempt.attempt_id)
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), usize::from(!done), "{boundary}");
+        if !done {
+            assert_eq!(
+                claims[0].statement.kind(),
+                rtk_proto::ReceiptKind::OutcomeUnknown
+            );
+            assert_eq!(
+                claims[0].statement.issuer(),
+                rtk_proto::Issuer::Device(bob.device)
             );
         }
         assert_eq!(fake.counts().requests - before, calls, "{boundary}");
@@ -1935,7 +1962,7 @@ async fn reconcile(
 
 struct Team {
     broker: common::SqliteBroker,
-    clock: ManualClock,
+    clock: common::OffClock,
     pki: Pki,
     alice: Member,
     bob: Member,
@@ -1947,8 +1974,9 @@ struct Team {
 }
 
 async fn team(seed: u64, carol_kind: PrincipalKind) -> Team {
-    let start = SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis();
-    let clock = ManualClock::new(Timestamp::from_millis(start));
+    // It runs: the members change the space's epoch at the same time, and a send that this refuses
+    // goes again a moment later. A test can still pass time, and stay behind the system's.
+    let clock = common::OffClock::new(-1_800_000);
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
@@ -2178,7 +2206,13 @@ async fn an_approval_expiring_after_prepare_cannot_reach_the_external_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_operation_needing_approval_runs_only_with_a_named_approvers_approval() {
     let _serial = FAILPOINTS.lock().await;
-    let t = team(351, PrincipalKind::Human).await;
+    // Where no person has to decide, an agent's approval counts as anybody's (§6.9).
+    for approver in [PrincipalKind::Human, PrincipalKind::Agent] {
+        approved_operation(approver).await;
+    }
+}
+async fn approved_operation(approver: PrincipalKind) {
+    let t = team(351, approver).await;
     let ca = TestCa::new();
     let fake = ExternalFake::start(
         &ca,
@@ -2241,6 +2275,10 @@ async fn an_operation_needing_approval_runs_only_with_a_named_approvers_approval
         t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
     })
     .await;
+    // The server's clock may be a little ahead of the machine that acts (§3.9).
+    let ahead = t.clock.now().saturating_add(DurationMs::from_secs(50));
+    let news = common::Pki::feeds_at(&t.pki.broker, ahead, 2);
+    t.bob.endpoint.apply_feeds(news).await.unwrap();
     let outcome = runner.run(&t.b, t.space, request, &system).await.unwrap();
     assert!(matches!(outcome, EffectOutcome::Done { .. }), "{outcome:?}");
     assert_eq!(fake.counts().performed, 1);
@@ -4001,6 +4039,7 @@ async fn restored(p: Pair, snapshot: &[u8]) -> Pair {
     p.a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = p.alice.endpoint.welcome(pending).await.unwrap();
     bob.endpoint.accept_welcome(welcome).await.unwrap();
+    p.broker.read_feeds(&b, &[p.space]).await;
     bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
     p.broker.replay_evidence(&bob.endpoint, p.space).await;
     bob.endpoint.complete_resync().await.unwrap();
@@ -4322,10 +4361,34 @@ async fn a_clock_set_back_hides_no_second_unknown() {
             .is_none()
     })
     .await;
-    t.clock
-        .set(Timestamp::from_millis(first.time.as_millis() - 1));
+    // A minute behind the first attempt, which is moments ago.
+    t.clock.set(-1_860_000);
     let second = attempt().await;
     assert!(second.time < first.time && second.attempt_id != first.attempt_id);
+    // Carol has only sealed copies. She must see the second attempt even
+    // without the journal positions Alice can read.
+    let carol = EffectRunner::new(t.carol.endpoint.clone());
+    eventually(&t.carol.endpoint, || async {
+        carol.known_attempts(t.space, request).await.unwrap().len() == 2
+    })
+    .await;
+    t.clock.advance(DurationMs::from_mins(11));
+    for member in [&t.alice, &t.bob, &t.carol] {
+        member.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    }
+    let sealed = t
+        .carol
+        .endpoint
+        .unknown_effects(Some(t.space))
+        .await
+        .unwrap();
+    assert!(
+        sealed
+            .effects
+            .iter()
+            .any(|entry| entry.attempt == Some(second.attempt_id)),
+        "{sealed:?}"
+    );
     t.a.synchronize_evidence(t.space).await.unwrap();
     let inbox = t.alice.endpoint.unknown_effects(None).await.unwrap();
     assert_eq!(
@@ -4335,6 +4398,39 @@ async fn a_clock_set_back_hides_no_second_unknown() {
             .map(|effect| effect.attempt)
             .collect::<Vec<_>>(),
         [Some(second.attempt_id)]
+    );
+    // The longer replacement retains the latest attempt but drops the
+    // earlier one. A token alone cannot settle this history.
+    unknown_effect(&t, 31).await;
+    unknown_effect(&t, 32).await;
+    t.broker
+        .omit(t.space, |_, id| id == Some(first.attempt_id))
+        .await;
+    t.a.synchronize_evidence(t.space).await.unwrap();
+    let inbox = t
+        .alice
+        .endpoint
+        .unknown_effects(Some(t.space))
+        .await
+        .unwrap();
+    assert!(
+        inbox
+            .effects
+            .iter()
+            .any(|row| row.attempt == Some(second.attempt_id) && row.evidence_gap)
+    );
+    let by_token = EffectRunner::new(t.alice.endpoint.clone())
+        .reconcile(
+            &t.a,
+            t.space,
+            request,
+            Resolution::ConfirmedNotDone,
+            String::new(),
+        )
+        .await;
+    assert!(
+        matches!(by_token, Err(SdkError::CeremonyRequired(_))),
+        "{by_token:?}"
     );
     t.a.close().await;
     t.b.close().await;
@@ -4646,4 +4742,394 @@ async fn an_unknown_effect_is_settled_by_its_own_key_and_never_called_again() {
     t.a.close().await;
     t.b.close().await;
     t.c.close().await;
+}
+
+/// §10.4, §16.4. The requester's away when the first holder dies and
+/// when the replacement answers. Neither a restart nor an extra pass repeats it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
+    extension_handover(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_different_device_delivers_after_the_settler_is_lost_and_returns() {
+    extension_handover(true).await;
+}
+
+async fn extension_handover(lost_after_settlement: bool) {
+    use rtk_sdk::{ExternalSystem, RoleMutation, RoleWrite};
+    struct Extension(HttpSystem, String);
+    impl ExternalSystem for Extension {
+        fn declaration(&self) -> ExternalDeclaration {
+            self.0.declaration()
+        }
+        fn target(&self) -> &str {
+            self.0.target()
+        }
+        fn extension_lookup(&self) -> Option<&str> {
+            Some(&self.1)
+        }
+        async fn call(
+            &self,
+            permit: &rtk_sdk::EffectPermit,
+            op: &str,
+            args: &[u8],
+        ) -> rtk_sdk::CallResult {
+            self.0.call(permit, op, args).await
+        }
+        async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+            self.0.lookup(permit).await
+        }
+    }
+
+    let _serial = FAILPOINTS.lock().await;
+    let mut t = team(6421, PrincipalKind::Human).await;
+    let space = t.space;
+    let id = t
+        .alice
+        .endpoint
+        .write_role(
+            space,
+            RoleWrite {
+                role: "settler".into(),
+                expected: Generation(0),
+                rights: [Right::new("reconcile").unwrap()].into(),
+                constraints: BTreeSet::new(),
+                holders: [t.bob.principal, t.carol.principal].into(),
+                parents: Vec::new(),
+                expires: None,
+                reason: "finish interrupted requests".into(),
+                stop: BTreeSet::new(),
+            },
+            RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.carol.endpoint, || async {
+        t.carol
+            .endpoint
+            .role_record(space, "settler".into())
+            .await
+            .is_ok()
+    })
+    .await;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, CHARGE_E2, 7).await;
+    t.a.close().await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(
+        &ca,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(3600),
+        },
+    )
+    .await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let prefix = fake.outcome_url("");
+    let system = Extension(
+        HttpSystem::new(network, Limits::default(), e2_target(&fake)),
+        prefix.clone(),
+    );
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    failpoints::set("executor.pb3", Action::Error);
+    let interrupted = bob.run(&t.b, space, request, &system).await;
+    failpoints::remove("executor.pb3");
+    assert!(interrupted.is_err());
+    assert_eq!(fake.counts().performed, 1);
+    t.broker.serve_evidence();
+    if lost_after_settlement {
+        let permit = bob
+            .open_extension_question(&t.b, space, request, &prefix, DurationMs::from_days(30))
+            .await
+            .unwrap()
+            .unwrap();
+        let rtk_sdk::LookupAnswer::Found(response) = system.lookup(&permit).await else {
+            panic!("the first holder finds its charge")
+        };
+        assert!(
+            bob.settle_shown(
+                &t.b,
+                &permit,
+                rtk_sdk::Shown {
+                    resolution: Resolution::ConfirmedDone,
+                    response: Some(response),
+                    note: String::new(),
+                }
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            bob.pending_extension_results().await.unwrap(),
+            [(space, request)]
+        );
+    }
+    drop(bob);
+    t.b.close().await;
+    let replacement = EffectRunner::new(t.carol.endpoint.clone());
+    let before_takeover = t
+        .broker
+        .log(space)
+        .await
+        .last()
+        .unwrap()
+        .annotation
+        .statement
+        .seq;
+    eventually(&t.carol.endpoint, || async {
+        t.carol.endpoint.space_info(space).await.unwrap().cursor >= before_takeover
+    })
+    .await;
+    assert_eq!(
+        replacement
+            .known_attempts(space, request)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let retention = DurationMs::from_days(30);
+    assert!(
+        replacement
+            .open_extension_question(&t.c, space, request, &prefix, retention)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    t.clock.advance(DurationMs::from_mins(11));
+    t.carol.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    if lost_after_settlement {
+        t.c.synchronize_evidence(space).await.unwrap();
+        assert!(
+            t.carol
+                .endpoint
+                .unknown_effects(None)
+                .await
+                .unwrap()
+                .effects
+                .is_empty()
+        );
+        let candidates = t.carol.endpoint.extension_questions().await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].request, request);
+        assert!(
+            replacement
+                .pending_extension_results()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        replacement
+            .open_extension_question(&t.c, space, request, "https://other.invalid/", retention)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let permit = replacement
+        .open_extension_question(&t.c, space, request, &prefix, retention)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(permit.executor, t.bob.device);
+    let rtk_sdk::LookupAnswer::Found(response) = system.lookup(&permit).await else {
+        panic!("the original key finds the charge")
+    };
+    assert_eq!(response.body, br#"{"outcome":1}"#);
+    if lost_after_settlement {
+        assert!(
+            !replacement
+                .settle_shown(
+                    &t.c,
+                    &permit,
+                    rtk_sdk::Shown {
+                        resolution: Resolution::ConfirmedNotDone,
+                        response: None,
+                        note: String::new(),
+                    }
+                )
+                .await
+                .unwrap(),
+            "a contradictory lookup cannot replace the settlement"
+        );
+        assert!(
+            replacement
+                .pending_extension_results()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(
+        replacement
+            .settle_shown(
+                &t.c,
+                &permit,
+                rtk_sdk::Shown {
+                    resolution: Resolution::ConfirmedDone,
+                    response: Some(response),
+                    note: String::new(),
+                }
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        replacement
+            .done_response(space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        br#"{"outcome":1}"#
+    );
+    drop(replacement);
+    t.c.close().await;
+    t.carol.reopen(&t.pki).await;
+    let c = BrokerClient::start(t.carol.endpoint.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    c.synchronize_evidence(space).await.unwrap();
+    t.carol.endpoint.complete_resync().await.unwrap();
+    let replacement = EffectRunner::new(t.carol.endpoint.clone());
+    assert_eq!(
+        replacement.pending_extension_results().await.unwrap(),
+        [(space, request)]
+    );
+    for _ in 0..2 {
+        replacement
+            .finish_extension_result(&c, space, request)
+            .await
+            .unwrap();
+    }
+    eventually(&t.carol.endpoint, || async {
+        t.carol
+            .endpoint
+            .request_result(space, request)
+            .await
+            .unwrap()
+            == Some(ResultStatus::Completed)
+    })
+    .await;
+    assert!(
+        replacement
+            .pending_extension_results()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    t.alice.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    let a = BrokerClient::start(t.alice.endpoint.clone(), t.broker.connector());
+    a.connected(WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.alice
+            .endpoint
+            .request_result(space, request)
+            .await
+            .unwrap()
+            == Some(ResultStatus::Completed)
+    })
+    .await;
+    let result = t
+        .alice
+        .endpoint
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap()
+        .result;
+    assert_eq!(
+        result,
+        t.carol
+            .endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+    );
+    if lost_after_settlement {
+        t.bob.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+        t.bob.reopen(&t.pki).await;
+        let b = BrokerClient::start(t.bob.endpoint.clone(), t.broker.connector());
+        b.connected(WAIT).await.unwrap();
+        eventually(&t.bob.endpoint, || async {
+            t.bob
+                .endpoint
+                .request_snapshot(space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .result
+                == result
+        })
+        .await;
+        let returned = EffectRunner::new(t.bob.endpoint.clone());
+        returned
+            .finish_extension_result(&b, space, request)
+            .await
+            .unwrap();
+        assert!(
+            returned
+                .pending_extension_results()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            t.bob
+                .endpoint
+                .extension_questions()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            returned
+                .open_extension_question(&b, space, request, &prefix, retention)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let entries = t.broker.evidence_entries(space).await;
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(
+                    rtk_broker::endpoint_evidence::evidence_event(entry).unwrap(),
+                    Some(rtk_proto::EvidenceEvent::Reconciliation(_))
+                ))
+                .count(),
+            1,
+            "the replacement must not settle the same attempt again"
+        );
+        b.close().await;
+    }
+    assert_eq!(
+        (
+            fake.counts().requests,
+            fake.counts().performed,
+            fake.counts().lookups
+        ),
+        (1, 1, if lost_after_settlement { 2 } else { 1 })
+    );
+    assert_eq!(
+        t.broker
+            .log(space)
+            .await
+            .iter()
+            .filter(|item| {
+                let h = &item.header.statement;
+                h.kind == rtk_types::Kind::Result && h.parent_request == Some(request)
+            })
+            .count(),
+        1,
+        "one sequenced result, including across retries"
+    );
+    a.close().await;
+    c.close().await;
 }

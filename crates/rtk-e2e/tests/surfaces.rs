@@ -285,10 +285,8 @@ async fn anchor_falsely(state: PathBuf, broker: &str, space: SpaceId) {
     let endpoint = runtime.endpoint();
     let roles = endpoint.managed_policy(space).await.unwrap().roles;
     let forged = roles.values().next().expect("a role").clone();
-    let lie = rtk_sdk::FalseState {
-        roles: [("forged".to_owned(), forged)].into(),
-        ..Default::default()
-    };
+    let mut lie = rtk_sdk::FalseState::default();
+    lie.roles.insert("forged".to_owned(), forged);
     endpoint.falsify_state(space, lie).await.unwrap();
     let body = endpoint.false_anchor(space).await.unwrap();
     let thread = endpoint.space_info(space).await.unwrap().main_thread;

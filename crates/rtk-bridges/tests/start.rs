@@ -16,19 +16,21 @@ mod sdk;
 mod world;
 use rtk_bridges::{
     Platform,
-    dialogue::NATIVE_OFFER,
+    dialogue::{Dialogue, NATIVE_OFFER},
     inbound::{Inbound, InboundSource},
     outbound::operation_descriptors,
     principal,
     registration::Registration,
     service::{Round, Service},
-    start::{PAIRING_UNAVAILABLE, UNREACHABLE},
+    start::{
+        ASKED_TOO_OFTEN, HAS_JOINED, NOT_IN_YET, NOT_KNOWN_YET, PAIRING_UNAVAILABLE, UNREACHABLE,
+    },
     store::BridgeStore,
 };
 use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
 use rtk_types::{ConfidentialityLabel, DurationMs, Outcome, SpaceId};
 use std::sync::{Arc, Mutex};
-use world::{BOB_HANDLE, CAROL_HANDLE, NoFiles, SERIAL, Scenario, until};
+use world::{BOB_HANDLE, CAROL_HANDLE, NoFiles, OffsetClock, SERIAL, Scenario, Terms, until};
 
 /// Hands over the events it is given, once.
 #[derive(Default)]
@@ -60,9 +62,11 @@ struct Journey {
 }
 impl Journey {
     async fn new() -> Self {
-        let s = Scenario::new().await;
-        s.bridge_knows_handles().await;
+        Self::on(Scenario::new().await).await
+    }
+    async fn on(s: Box<Scenario>) -> Self {
         s.adopted().await;
+        s.bridge_reads_the_log().await;
         let events = Arc::new(Events::default());
         let service = Service {
             bridge: s.bridge.clone(),
@@ -123,6 +127,50 @@ impl Journey {
         .await
         .unwrap()
     }
+    /// The bridge and the members hear nothing new of the space they share, or everything again.
+    fn cut_off(&self, cut_off: bool) {
+        let spaces = if cut_off { vec![self.s.space] } else { vec![] };
+        self.s.world.held.send_replace(deployment::Held {
+            spaces,
+            from_commit: false,
+        });
+    }
+    /// What the bridge reads of the dialogue in the shared space, once it holds all that Bob sent.
+    async fn read_by_the_bridge(&self) -> Vec<Dialogue> {
+        let (member, bob) = (&self.s.member.endpoint, &self.s.bob.endpoint);
+        let sent = bob.space_info(self.s.space).await.unwrap().cursor;
+        sdk::eventually(member, || async {
+            member.space_info(self.s.space).await.unwrap().cursor >= sent
+        })
+        .await;
+        let read = rtk_bridges::dialogue::read_all(member, self.s.space, rtk_types::Seq(0));
+        let read = read.await.unwrap().into_iter();
+        read.filter_map(|(_, said)| said).collect()
+    }
+    /// The bridged pairs the bridge has invited anybody into.
+    async fn invited_pairs(
+        &self,
+    ) -> std::collections::BTreeMap<rtk_types::RegistrationId, SpaceId> {
+        let read = self.read_by_the_bridge().await.into_iter();
+        read.filter_map(|said| match said {
+            Dialogue::PairInvitation {
+                registration,
+                space,
+                ..
+            } => Some((registration, space)),
+            _ => None,
+        })
+        .collect()
+    }
+    /// Rounds of the bridge until `user` was told `count` things. What they were told then.
+    async fn told_in_all(&self, user: &str, count: usize) -> Vec<String> {
+        until(&self.s.member.endpoint, || async {
+            self.service.round().await;
+            let told = self.told(user);
+            (told.len() >= count).then_some(told)
+        })
+        .await
+    }
     /// Rounds of the bridge and the counterpart until the counterpart has joined a pair.
     async fn joined(&self, who: &sdk::Member) -> SpaceId {
         until(&who.endpoint, || async {
@@ -153,6 +201,21 @@ async fn also(member: &sdk::Member, rule: ConsentRule) {
     member.endpoint.narrow_consent(narrowed).await.unwrap();
 }
 
+/// Nobody makes contact by an invitation into `space`.
+fn no_contact_in(space: SpaceId) -> ConsentRule {
+    ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Contact,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Space(space),
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap()
+}
 fn contact(subject: ConsentSubject, decision: ConsentDecision, pki: &sdk::Pki) -> ConsentRule {
     ConsentRule::new(
         subject,
@@ -181,14 +244,12 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     let round = j.talks("U-dan", BOB_HANDLE).await;
     let starts = round.attachments[0].starts.as_ref().unwrap();
     assert_eq!((starts.handled, starts.refused.len()), (1, 0), "{starts:?}");
-    // The user is told what the bridge made, in words that never say "direct".
-    let told = j.told("U-dan");
-    assert_eq!(
-        told,
-        [format!(
-            "Bridged conversation with U-dan through {bridge} on Slack. The bridge operator and Slack read everything here."
-        )]
+    // The user is told what the bridge made, in words that never say "direct", and that nobody reads
+    // there yet.
+    let opening = format!(
+        "Bridged conversation with U-dan through {bridge} on Slack. The bridge operator and Slack read everything here."
     );
+    assert_eq!(j.told("U-dan"), [format!("{opening} {NOT_IN_YET}")]);
     // Nothing the user typed entered the space as a message.
     assert!(j.s.bridged_messages().await.is_empty());
     // Bob's daemon judges the invitation by his own consent and answers it; the bridge admits
@@ -199,7 +260,39 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     })
     .await;
     assert_eq!(report.offered.len(), 1);
+    // Bob agreed and the bridge let him in. He is not there before his daemon has joined.
+    let member = &j.s.member.endpoint;
+    until(member, || async {
+        j.service.round().await;
+        let pair = member.spaces().await.unwrap().into_iter();
+        for space in pair.filter(|space| *space != j.s.space) {
+            let info = member.space_info(space).await.unwrap();
+            if info.members.contains(&j.s.bob.principal)
+                && matches!(info.kind, rtk_sdk::SpaceKind::BridgedPair { .. })
+            {
+                return Some(());
+            }
+        }
+        None
+    })
+    .await;
+    j.service.round().await;
+    assert_eq!(j.told("U-dan").len(), 1);
     let pair = j.joined(&j.s.bob).await;
+    // The user hears that once, by the name they gave, also from a bridge that started again.
+    j.told_in_all("U-dan", 2).await;
+    let joined = HAS_JOINED.replace("{handle}", BOB_HANDLE);
+    let again = Dialogue::PairJoined {
+        registration: report.offered[0],
+        space: pair,
+    };
+    rtk_bridges::dialogue::send(&j.s.bob.endpoint, &j.s.b, j.s.space, &again)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        j.service.round().await;
+    }
+    assert_eq!(&j.told("U-dan")[1..], std::slice::from_ref(&joined));
     let info = j.s.bob.endpoint.space_info(pair).await.unwrap();
     assert!(matches!(
         info.kind,
@@ -211,8 +304,23 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     // changes nothing.
     assert_eq!(j.counterpart(&j.s.bob).await, Default::default());
     j.talks("U-dan", BOB_HANDLE).await;
-    assert_eq!(j.told("U-dan").len(), 1, "told once, nothing else created");
+    assert_eq!(j.told("U-dan").len(), 2, "told once, nothing else created");
     assert_eq!(j.counterpart(&j.s.bob).await, Default::default());
+    // Asked for once more, Bob is in already: he is not asked again, although his invitation is over.
+    member
+        .end_invitations(pair, j.s.bob.principal)
+        .await
+        .unwrap();
+    j.talks("U-dan", &format!("{BOB_HANDLE} ")).await;
+    assert_eq!(j.told("U-dan")[1..], [joined, opening]);
+    j.s.says(&j.s.bob, &j.s.b, "later than any invitation")
+        .await;
+    assert_eq!(j.counterpart(&j.s.bob).await, Default::default());
+    // His daemon has said once that he is in, however often it looked since: the other word of it is
+    // the one said above.
+    let read = j.read_by_the_bridge().await.into_iter();
+    let joined = read.filter(|said| matches!(said, Dialogue::PairJoined { .. }));
+    assert_eq!(joined.count(), 2);
 }
 
 #[test]
@@ -352,6 +460,9 @@ async fn a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_us
             .then_some(())
     })
     .await;
+    // Asking again says the same, and asks him nothing.
+    j.talks("U-eve", &format!("{BOB_HANDLE} ")).await;
+    assert_eq!(j.told("U-eve")[1..], [UNREACHABLE, UNREACHABLE]);
     // Carol's consent holds the invitation in her airlock; nothing is offered until she decides.
     let held = until(&j.s.carol.endpoint, || async {
         let report = j.counterpart(&j.s.carol).await;
@@ -361,6 +472,23 @@ async fn a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_us
     assert_eq!(held.held.len(), 1);
     assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
     let pair = j.s.carol.endpoint.airlock().await.unwrap().remove(0).space;
+    // Two invitations for one pair do not displace each other: the last one is before her, once.
+    let bridge = &j.s.member.endpoint;
+    let another = Dialogue::PairInvitation {
+        registration: held.held[0],
+        space: pair,
+        invitation: bridge.invite(pair, j.s.carol.principal).await.unwrap(),
+    };
+    rtk_bridges::dialogue::send(bridge, &j.s.m, j.s.space, &another)
+        .await
+        .unwrap();
+    until(&j.s.carol.endpoint, || async {
+        let report = j.counterpart(&j.s.carol).await;
+        (report.held == held.held).then_some(())
+    })
+    .await;
+    assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
+    assert_eq!(j.s.carol.endpoint.airlock().await.unwrap().len(), 1);
     sdk::accept_from_airlock(&j.s.carol, pair).await;
     // Her accepted consent is sent to the bridge by her daemon's next pass, and she joins.
     assert_eq!(j.joined(&j.s.carol).await, pair);
@@ -397,6 +525,289 @@ async fn says_first_world() {
     assert_eq!(report.offered.len(), 1);
 }
 
+/// The broker is slow while Bob's invitation goes out, and he agrees before the bridge tries Dan's
+/// request again. Dan, who was told to wait, still hears that Bob is in, once.
+#[test]
+fn whoever_was_told_to_wait_hears_of_the_joining_after_a_slow_broker() {
+    world::on_large_stack(slow_broker_world);
+}
+
+async fn slow_broker_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    j.cut_off(true);
+    let round = j.talks("U-dan", BOB_HANDLE).await;
+    let starts = round.attachments[0].starts.as_ref().unwrap();
+    assert_eq!(starts.deferred, Some(Outcome::DurablyQueued));
+    let told = j.told("U-dan");
+    assert!(told.len() == 1 && told[0].ends_with(NOT_IN_YET), "{told:?}");
+    j.cut_off(false);
+    until(&j.s.bob.endpoint, || async {
+        let report = j.counterpart(&j.s.bob).await;
+        (!report.offered.is_empty()).then_some(())
+    })
+    .await;
+    j.joined(&j.s.bob).await;
+    let joined = HAS_JOINED.replace("{handle}", BOB_HANDLE);
+    assert_eq!(j.told_in_all("U-dan", 2).await[1..], [joined]);
+    for _ in 0..2 {
+        j.service.round().await;
+    }
+    assert_eq!(j.told("U-dan").len(), 2);
+}
+
+/// A conversation that is over says nothing about the next one with the same person: Dan reads that
+/// Bob is not in yet, and then that he is.
+#[test]
+fn asking_after_a_conversation_is_over_starts_another_and_says_so() {
+    world::on_large_stack(another_conversation_world);
+}
+
+async fn another_conversation_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    j.talks("U-dan", BOB_HANDLE).await;
+    let first = j.joined(&j.s.bob).await;
+    let told = j.told_in_all("U-dan", 2).await;
+    let leaving = j.s.member.endpoint.request_space_leave(first).await;
+    leaving.unwrap();
+    j.talks("U-dan", &format!("{BOB_HANDLE} ")).await;
+    let second = j.joined(&j.s.bob).await;
+    assert_ne!(first, second);
+    assert_eq!(
+        j.told_in_all("U-dan", 4).await,
+        [told.clone(), told].concat()
+    );
+}
+
+/// The log says whose a name is, and the bridge reads it by itself: never because somebody asked, and
+/// a few members at a time.
+#[test]
+fn a_name_leads_to_whoever_the_log_gives_it() {
+    world::on_large_stack(whose_name_world);
+}
+async fn whose_name_world() {
+    use rtk_kt::HandleStatus::{Active, Retired};
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, Terms::default()).await;
+    let j = Journey::on(s).await;
+    let (s, pki) = (&j.s, &j.s.world.pki);
+    let certificate = async |who: &sdk::Member| {
+        let own = who.endpoint.identity().await.unwrap();
+        own.certificate.statement
+    };
+    let (bob, carol) = (certificate(&s.bob).await, certificate(&s.carol).await);
+    let questions = || s.log.seen.lock().unwrap().len();
+    // The same words of the same user would be the same event, which counts once.
+    let blanks = std::cell::Cell::new(0);
+    let told = async |handle: &str| {
+        blanks.set(blanks.get() + 1);
+        let before = questions();
+        j.talks("U-dan", &format!("{handle}{}", " ".repeat(blanks.get())))
+            .await;
+        assert_eq!(
+            questions(),
+            before,
+            "the log does not learn who is asked for"
+        );
+        j.told("U-dan").last().unwrap().clone()
+    };
+    let later = async || {
+        // The log is asked for the same member again after a pause, once its word is half an hour old.
+        s.pass_time(&clock, DurationMs::from_mins(31)).await;
+        s.bridge_reads_the_log().await;
+    };
+
+    // Bob gives his name up.
+    pki.kt_named(bob.clone(), BOB_HANDLE, Retired);
+    later().await;
+    assert_eq!(told(BOB_HANDLE).await, UNREACHABLE);
+    // It is given to Carol, and at first still to Bob too: then nobody is asked, and the operator reads why.
+    pki.kt_named(bob.clone(), BOB_HANDLE, Active);
+    pki.kt_named(carol, BOB_HANDLE, Active);
+    later().await;
+    {
+        let shown = world::Shown::default();
+        let _guard = tracing::subscriber::set_default(shown.clone());
+        assert_eq!(told(BOB_HANDLE).await, UNREACHABLE);
+        assert_eq!(shown.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+    assert!(j.read_by_the_bridge().await.is_empty(), "nobody was asked");
+    // Then it is hers alone.
+    pki.kt_named(bob, BOB_HANDLE, Retired);
+    later().await;
+    assert!(told(BOB_HANDLE).await.contains(NOT_IN_YET));
+    let asked = j.read_by_the_bridge().await;
+    let invitees: Vec<_> = asked
+        .iter()
+        .filter_map(|said| match said {
+            Dialogue::PairInvitation { invitation, .. } => Some(invitation.statement.invitee),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(invitees, [s.carol.principal]);
+
+    // The bridge was away. What it says of somebody who exists and of nobody is the same.
+    s.pass_time(&clock, DurationMs::from_hours(2)).await;
+    for handle in [CAROL_HANDLE, "nobody@test.example"] {
+        assert_eq!(told(handle).await, NOT_KNOWN_YET);
+    }
+    // A name of another organization is nobody's here, whatever the log says.
+    assert_eq!(told("bob@elsewhere.example").await, UNREACHABLE);
+    s.bridge_reads_the_log().await;
+    assert_eq!(told("nobody@test.example").await, UNREACHABLE);
+}
+
+/// A large space is not asked about in one go.
+#[test]
+fn the_log_is_asked_for_a_few_members_at_a_time() {
+    world::on_large_stack(a_few_at_a_time_world);
+}
+async fn a_few_at_a_time_world() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, Terms::default()).await;
+    s.adopted().await;
+    // With Alice, Bob and Carol eleven others.
+    let mut late = Vec::new();
+    for seed in 9300..9308 {
+        let others: Vec<_> = late.iter().map(|(member, _)| member).collect();
+        let joined = s.joins_late(s.space, seed, &others).await;
+        world::acknowledge_pending(&s.alice, s.space).await;
+        late.push(joined);
+    }
+    sdk::eventually(&s.member.endpoint, || async {
+        let info = s.member.endpoint.space_info(s.space).await.unwrap();
+        info.members.len() == 12
+    })
+    .await;
+    s.pass_time(&clock, DurationMs::from_hours(2)).await;
+    let bridge = &s.member.endpoint;
+    let asked = async |log: &platform::HttpsFake, source: &rtk_sdk::KtSource| {
+        let before = log.seen.lock().unwrap().len();
+        bridge.keep_member_lookups(source, s.space).await.unwrap();
+        let seen = log.seen.lock().unwrap();
+        let lookups = seen[before..]
+            .iter()
+            .filter(|seen| seen.path == rtk_sdk::KT_LOOKUP_PATH);
+        lookups.count()
+    };
+    // One that answers nothing useful is left alone for a minute.
+    let failing = platform::HttpsFake::with(&s.log_ca, Arc::new(|_, _| (503, Vec::new()))).await;
+    let nothing = rtk_sdk::KtSource {
+        network: sdk::loopback_network(&s.log_ca, s.world.pki.clock.clone(), &[failing.port]),
+        broker: failing.origin(),
+    };
+    for questions in [8, 3, 0] {
+        assert_eq!(asked(&failing, &nothing).await, questions);
+    }
+    s.pass_time(&clock, DurationMs::from_mins(1)).await;
+    let source = s.log();
+    for questions in [8, 3, 0] {
+        assert_eq!(asked(&s.log, &source).await, questions);
+    }
+}
+
+/// An invitation nobody took ends after two weeks. Whoever asks again is not left with an empty
+/// conversation: the counterpart is asked again, into the same one, unless they said no.
+#[test]
+fn asking_again_after_an_invitation_ended_invites_again_unless_the_counterpart_declined() {
+    world::on_large_stack(asks_again_world);
+}
+
+async fn asks_again_world() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    // The attachment outlives the invitations.
+    let terms = Terms {
+        hours: 25 * 24,
+        ..Default::default()
+    };
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, terms).await;
+    let j = Journey::on(s).await;
+    let (bob, carol, pki) = (&j.s.bob, &j.s.carol, &j.s.world.pki);
+    let ask = contact(ConsentSubject::Anyone, ConsentDecision::Ask, pki);
+    let actions = [
+        ConsentAction::Admission,
+        ConsentAction::Dispatch,
+        ConsentAction::Wake,
+    ];
+    carol.narrow_consent(pki, vec![ask], &actions).await;
+    // Everybody the bridge has asked hears of it.
+    let hears = async |who: &sdk::Member| {
+        until(&who.endpoint, || async {
+            let report = j.counterpart(who).await;
+            (report != Default::default()).then_some(report)
+        })
+        .await
+    };
+    // The same words of the same user would be the same event, which counts once.
+    let blanks = std::cell::Cell::new(0);
+    let again = |handle: &str| {
+        blanks.set(blanks.get() + 1);
+        format!("{handle}{}", " ".repeat(blanks.get()))
+    };
+    let held = async || carol.endpoint.airlock().await.unwrap().pop();
+    j.talks("U-dan", BOB_HANDLE).await;
+    j.talks("U-dan", CAROL_HANDLE).await;
+    j.talks("U-eve", CAROL_HANDLE).await;
+    // Her daemon first runs days later. What it holds for her ends with the invitation all the same.
+    j.s.pass_time(&clock, DurationMs::from_days(5)).await;
+    assert_eq!(hears(carol).await.held.len(), 2);
+    // Asking again before the end asks nobody twice.
+    j.talks("U-eve", &again(CAROL_HANDLE)).await;
+    assert_eq!(j.counterpart(carol).await, Default::default());
+    // Bob agrees, and the bridge does not get to it.
+    let offered = hears(bob).await.offered;
+    assert_eq!(offered.len(), 1);
+    // Carol leaves one undecided and declines one, and her daemon does not get to that before the
+    // invitation ends.
+    let declined = held().await.unwrap().space;
+    carol.endpoint.decline_from_airlock(declined).await.unwrap();
+    let undecided = held().await.unwrap().space;
+
+    j.s.pass_time(&clock, DurationMs::from_days(10)).await;
+    // Nobody can accept it any more, so it is not before her either.
+    assert!(held().await.is_none());
+    // Nobody knows any more whose the names are, and Dan is told so. Then the bridge reads the log.
+    j.talks("U-dan", &again(BOB_HANDLE)).await;
+    assert_eq!(j.told("U-dan").last().unwrap(), NOT_KNOWN_YET);
+    j.s.bridge_reads_the_log().await;
+    // The broker does not answer while the new invitation goes out, and the request is tried again.
+    j.cut_off(true);
+    let round = j.talks("U-dan", &again(BOB_HANDLE)).await;
+    let starts = round.attachments[0].starts.as_ref().unwrap();
+    assert_eq!(starts.deferred, Some(Outcome::DurablyQueued));
+    j.cut_off(false);
+    j.talks("U-dan", &again(CAROL_HANDLE)).await;
+    j.talks("U-eve", &again(CAROL_HANDLE)).await;
+    let mut invited = Vec::new();
+    for said in j.read_by_the_bridge().await {
+        if let Dialogue::PairInvitation { invitation, .. } = said
+            && invitation.statement.invitee == bob.principal
+            && !invited.contains(&invitation)
+        {
+            invited.push(invitation);
+        }
+    }
+    assert_eq!(invited.len(), 2, "one that ended, and one new one");
+    // He agrees again. (MLS reads the machine's own clock and takes no key made after the leap, so
+    // nobody comes in here.)
+    assert_eq!(hears(bob).await.offered, offered);
+    // The pair is served for a whole term again.
+    let registration = j.s.bridge.registration(offered[0]).await.unwrap();
+    let left = registration.config().expires.as_millis() - j.s.member.endpoint.now().as_millis();
+    assert!(left > DurationMs::from_days(29).as_millis(), "{left}");
+    // Only the one she left undecided is before her again.
+    assert_eq!(hears(carol).await.held.len(), 1);
+    assert_eq!(j.counterpart(carol).await, Default::default());
+    let again = carol.endpoint.airlock().await.unwrap();
+    let again: Vec<_> = again.into_iter().map(|item| item.space).collect();
+    assert_eq!(again, [undecided]);
+    assert_ne!(undecided, declined);
+}
+
 #[test]
 fn only_the_counterpart_can_decline_a_pair_made_for_it() {
     world::on_large_stack(only_the_counterpart_world);
@@ -414,35 +825,216 @@ async fn only_the_counterpart_world() {
             .pop()
     })
     .await;
-    // Carol, who is not the counterpart, says Bob declined.
-    rtk_bridges::dialogue::send(
-        &j.s.carol.endpoint,
-        &j.s.c,
-        j.s.space,
-        &rtk_bridges::dialogue::Dialogue::PairDeclined {
-            registration,
-            space: pair,
-        },
-    )
-    .await
-    .unwrap();
-    let round = until(&j.s.member.endpoint, || async {
+    // Carol, who is not the counterpart, says that Bob declined, and that he joined. Bob says that he
+    // joined and did not.
+    let declined = Dialogue::PairDeclined {
+        registration,
+        space: pair,
+    };
+    let joined = Dialogue::PairJoined {
+        registration,
+        space: pair,
+    };
+    for (who, client, said) in [
+        (&j.s.carol, &j.s.c, &declined),
+        (&j.s.carol, &j.s.c, &joined),
+        (&j.s.bob, &j.s.b, &joined),
+    ] {
+        rtk_bridges::dialogue::send(&who.endpoint, client, j.s.space, said)
+            .await
+            .unwrap();
+    }
+    let refused = Mutex::new(Vec::new());
+    until(&j.s.member.endpoint, || async {
         let round = j.service.round().await;
-        (!round.attachments[0]
-            .dialogue
-            .as_ref()
-            .unwrap()
-            .refused
-            .is_empty())
-        .then_some(round)
+        let mut refused = refused.lock().unwrap();
+        refused.extend(
+            round.attachments[0]
+                .dialogue
+                .as_ref()
+                .unwrap()
+                .refused
+                .clone(),
+        );
+        (refused.len() == 3).then_some(())
     })
     .await;
     assert_eq!(
-        round.attachments[0].dialogue.as_ref().unwrap().refused,
-        [Outcome::PolicyDenied]
+        *refused.lock().unwrap(),
+        [
+            Outcome::PolicyDenied,
+            Outcome::PolicyDenied,
+            Outcome::NotAdmitted
+        ]
     );
-    assert!(
-        !j.told("U-dan").contains(&UNREACHABLE.to_owned()),
-        "a stranger's word does not tell the user anything"
+    assert_eq!(
+        j.told("U-dan").len(),
+        1,
+        "none of it tells the user anything"
     );
+}
+
+/// Many accounts on the platform cannot fill a person's airlock, and whom they refused does not come back.
+#[test]
+fn a_bridge_puts_only_so_many_strangers_before_a_person_at_once() {
+    world::on_large_stack(many_strangers_world);
+}
+async fn many_strangers_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let (carol, pki) = (&j.s.carol, &j.s.world.pki);
+    let ask = contact(ConsentSubject::Anyone, ConsentDecision::Ask, pki);
+    let actions = [
+        ConsentAction::Admission,
+        ConsentAction::Dispatch,
+        ConsentAction::Wake,
+    ];
+    carol.narrow_consent(pki, vec![ask], &actions).await;
+    for user in 0..18 {
+        let user = format!("U-{user}");
+        j.talks(&user, CAROL_HANDLE).await;
+        assert!(j.told(&user).last().unwrap().contains(NOT_IN_YET));
+    }
+    let sent = j.s.member.endpoint.space_info(j.s.space).await.unwrap();
+    until(&carol.endpoint, || async {
+        let read = carol.endpoint.space_info(j.s.space).await.unwrap().cursor;
+        (read >= sent.cursor).then_some(())
+    })
+    .await;
+    assert_eq!(j.counterpart(carol).await.held.len(), 16);
+    // The other two wait and hold up nothing.
+    assert_eq!(j.counterpart(carol).await, Default::default());
+    // What her rules decide needs no place, so it does not wait behind the other one.
+    let mut pairs = j.invited_pairs().await;
+    let waiting = carol.endpoint.airlock().await.unwrap();
+    pairs.retain(|_, pair| waiting.iter().all(|item| item.space != *pair));
+    let (last, pair) = pairs.pop_last().unwrap();
+    assert_eq!(pairs.len(), 1);
+    also(carol, no_contact_in(pair)).await;
+    assert_eq!(j.counterpart(carol).await.declined, [last]);
+    let before = carol.endpoint.airlock().await.unwrap();
+    assert_eq!(before.len(), 16);
+    let refused = before[0].space;
+    carol.endpoint.decline_from_airlock(refused).await.unwrap();
+    until(&carol.endpoint, || async {
+        (j.counterpart(carol).await.held.len() == 1).then_some(())
+    })
+    .await;
+    let after = carol.endpoint.airlock().await.unwrap();
+    assert_eq!(after.len(), 16);
+    assert!(after.iter().all(|item| item.space != refused));
+}
+
+/// What finds no place costs only so much in one pass, and each has its turn: the last of many is
+/// decided in the next one.
+#[test]
+fn invitations_that_find_no_place_take_turns() {
+    world::on_large_stack(turns_world);
+}
+async fn turns_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let (bridge, carol, pki) = (&j.s.member, &j.s.carol, &j.s.world.pki);
+    world::is_asked(carol, pki).await;
+    let held = world::group_invitations_held(bridge, carol, pki, 16).await;
+    assert_eq!(held, 16, "every place is taken");
+    for user in 0..6 {
+        j.talks(&format!("U-{user}"), CAROL_HANDLE).await;
+    }
+    let sent = bridge.endpoint.space_info(j.s.space).await.unwrap();
+    until(&carol.endpoint, || async {
+        let read = carol.endpoint.space_info(j.s.space).await.unwrap().cursor;
+        (read >= sent.cursor).then_some(())
+    })
+    .await;
+    let pairs = j.invited_pairs().await;
+    assert_eq!(pairs.len(), 6);
+    let (last, pair) = pairs.last_key_value().unwrap();
+    also(carol, no_contact_in(*pair)).await;
+    assert_eq!(j.counterpart(carol).await, Default::default());
+    assert_eq!(j.counterpart(carol).await.declined, [*last]);
+    // The next pass goes on with the others, and one of them gets the place that is free.
+    let refused = carol.endpoint.airlock().await.unwrap()[0].space;
+    carol.endpoint.decline_from_airlock(refused).await.unwrap();
+    assert_eq!(j.counterpart(carol).await.held.len(), 1);
+}
+
+/// Nor can the bridge by inviting them into groups of its own. Others still reach them then, and a
+/// colleague has no such limit.
+#[test]
+fn a_bridge_does_not_fill_a_persons_airlock_with_groups() {
+    world::on_large_stack(groups_world);
+}
+async fn groups_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let (bridge, alice, carol) = (&j.s.member, &j.s.alice, &j.s.carol);
+    let pki = &j.s.world.pki;
+    world::is_asked(carol, pki).await;
+    let held = async |host, count| world::group_invitations_held(host, carol, pki, count).await;
+    assert_eq!(held(bridge, 18).await, 16);
+    assert_eq!(held(alice, 18).await, 18);
+}
+
+/// The bridge offers a conversation through itself, and nothing else in its place.
+#[test]
+fn a_group_is_not_taken_for_a_conversation_through_the_bridge() {
+    world::on_large_stack(not_a_pair_world);
+}
+async fn not_a_pair_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let (bridge, carol, pki) = (&j.s.member.endpoint, &j.s.carol, &j.s.world.pki);
+    world::is_asked(carol, pki).await;
+    let team = pki.template(rtk_policy::SpaceTemplate::Team);
+    let group = bridge.create_space(team, rtk_sdk::SpaceKind::Group);
+    let group = group.await.unwrap();
+    let invitation = bridge.invite_before_publishing(group, carol.principal);
+    let offered = Dialogue::PairInvitation {
+        registration: rtk_types::RegistrationId::from_bytes([77; 16]),
+        space: group,
+        invitation: invitation.await.unwrap(),
+    };
+    let sent = rtk_bridges::dialogue::send(bridge, &j.s.m, j.s.space, &offered).await;
+    sent.unwrap();
+    let said = bridge.space_info(j.s.space).await.unwrap().cursor;
+    until(&carol.endpoint, || async {
+        let read = carol.endpoint.space_info(j.s.space).await.unwrap().cursor;
+        (read >= said).then_some(())
+    })
+    .await;
+    assert_eq!(j.counterpart(carol).await, Default::default());
+    assert!(carol.endpoint.airlock().await.unwrap().is_empty());
+}
+
+/// One account cannot go on asking, and what it is told then says nothing of whom it asks for.
+#[test]
+fn a_platform_user_asks_for_people_only_so_often() {
+    world::on_large_stack(so_often_world);
+}
+async fn so_often_world() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let terms = Terms {
+        hours: 3 * 24,
+        ..Default::default()
+    };
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, terms).await;
+    let j = Journey::on(s).await;
+    for blanks in 0..20 {
+        let text = format!("nobody@test.example{}", " ".repeat(blanks));
+        j.talks("U-dan", &text).await;
+        assert_eq!(j.told("U-dan").last().unwrap(), UNREACHABLE);
+    }
+    for handle in [CAROL_HANDLE, "somebody@test.example"] {
+        j.talks("U-dan", handle).await;
+        assert_eq!(j.told("U-dan").last().unwrap(), ASKED_TOO_OFTEN);
+    }
+    assert!(j.read_by_the_bridge().await.is_empty(), "nobody was asked");
+    // It is that user's own limit, and it ends.
+    j.talks("U-eve", "nobody@test.example").await;
+    assert_eq!(j.told("U-eve"), [UNREACHABLE]);
+    j.s.pass_time(&clock, DurationMs::from_hours(25)).await;
+    j.talks("U-dan", &format!("{CAROL_HANDLE} ")).await;
+    assert_eq!(j.told("U-dan").last().unwrap(), NOT_KNOWN_YET);
 }

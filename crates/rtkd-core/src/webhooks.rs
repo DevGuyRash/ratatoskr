@@ -238,7 +238,11 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 pub(crate) fn load(state: &Path, id: RegistrationId) -> Result<Option<Hook>> {
-    match std::fs::read(state.join("webhooks").join(format!("{id}.rce"))) {
+    match std::fs::read(
+        state
+            .join("webhooks")
+            .join(format!("{}.rce", id.to_bare_string())),
+    ) {
         Ok(bytes) => rtk_codec::from_slice_with_limits(
             &bytes,
             rtk_codec::Limits {
@@ -249,14 +253,14 @@ pub(crate) fn load(state: &Path, id: RegistrationId) -> Result<Option<Hook>> {
         )
         .map(Some)
         // One from before a change of layout says so: it is to be registered again.
-        .map_err(|error| Error::refused(error.outcome(), "webhook registration record")),
+        .map_err(Error::unreadable("webhook registration record")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 pub(crate) fn save(state: &Path, id: RegistrationId, hook: &Hook) -> Result<()> {
     write(
-        &directory(state)?.join(format!("{id}.rce")),
+        &directory(state)?.join(format!("{}.rce", id.to_bare_string())),
         &rtk_codec::to_vec(hook).map_err(domain)?,
     )
 }
@@ -276,7 +280,7 @@ pub(crate) fn registrations(state: &Path) -> Result<Vec<RegistrationId>> {
             .file_name()
             .to_str()
             .and_then(|name| name.strip_suffix(".rce"))
-            .and_then(|name| name.parse().ok())
+            .and_then(|name| RegistrationId::from_bare_str(name).ok())
         {
             ids.push(id);
         }
@@ -481,7 +485,7 @@ impl Egress {
     }
     fn event_path(&self, state: &Path, event: &EventId) -> Result<PathBuf> {
         let name = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(event.as_str().as_bytes()));
-        Ok(directory(state)?.join(format!("{}-{name}.event", self.id())))
+        Ok(directory(state)?.join(format!("{}-{name}.event", self.id().to_bare_string())))
     }
     /// Keep what is waiting, unknown or can be redriven, and the newest of the rest.
     fn trim(&mut self) {
@@ -1739,7 +1743,7 @@ impl Sink<'_> {
                             max_seq_len: 4 * 1024 * 1024,
                         },
                     )
-                    .map_err(|_| Error::malformed("webhook event record"))?;
+                    .map_err(Error::unreadable("webhook event record"))?;
                 return FrozenEvent::restore(&event, digest).map_err(domain);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

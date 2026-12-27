@@ -4,6 +4,8 @@
 //! the sealed write and hands over the space's messages.
 use crate::ops::domain;
 use crate::{Error, Result};
+#[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+use rtk_custodian::protocol::{GateAnswer, GateCall, ReserveProgress};
 use rtk_custodian::protocol::{ReserveProofBody, ReserveProofItem};
 use rtk_proto::Signed;
 use rtk_sdk::secret_gate::SpendPrefixBody;
@@ -110,4 +112,97 @@ pub(crate) async fn page(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// §7.11 `sequenced`: win the next slot of the creating space's spend register (§6.13) for the use
+/// that `passport` asks for, once the custodian's preflight of it asked for a reservation. The
+/// broker learns nothing. A sequencer this endpoint cannot reach is `secret-budget-unreachable`,
+/// and no free slot `secret-budget-exhausted`.
+#[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+pub(crate) async fn win(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    gate: &impl crate::bound_use::UseGate,
+    space: SpaceId,
+    passport: &Signed<rtk_proto::UseRequest>,
+) -> Result<()> {
+    let mut progress = match gate
+        .ask(GateCall::ReserveStatus {
+            passport: passport.clone(),
+        })
+        .await?
+    {
+        GateAnswer::ReserveProgress(progress) => progress,
+        GateAnswer::Refused(outcome) => {
+            return Err(Error::refused(outcome, "spend-register progress"));
+        }
+        _ => return Err(Error::malformed("spend-register progress")),
+    };
+    for _ in 0..ROUNDS {
+        // Sign against everything this endpoint already holds, then let the space's order decide;
+        // a lost race shows only in the custodian's replay.
+        let held = endpoint.space_position(space).await.map_err(domain)?.cursor;
+        progress = replay(endpoint, gate, space, passport, progress, held).await?;
+        if progress.winner.is_some() {
+            return Ok(());
+        }
+        let proposal = match gate
+            .ask(GateCall::PrepareReserve {
+                passport: passport.clone(),
+            })
+            .await?
+        {
+            GateAnswer::ReserveProposal(proposal) => proposal,
+            GateAnswer::Refused(outcome) => {
+                return Err(Error::refused(outcome, "spend-register reservation"));
+            }
+            _ => return Err(Error::malformed("spend-register reservation")),
+        };
+        let sequenced = publish(endpoint, client, space, &proposal).await?;
+        progress = replay(endpoint, gate, space, passport, progress, sequenced).await?;
+        if progress.winner.is_some() {
+            return Ok(());
+        }
+    }
+    Err(Error::refused(
+        Outcome::SecretBudgetUnreachable,
+        "spend-register contention",
+    ))
+}
+
+/// Carry the space's messages through `terminal` to the custodian, a bounded page at a time.
+#[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+async fn replay(
+    endpoint: &rtk_sdk::Endpoint,
+    gate: &impl crate::bound_use::UseGate,
+    space: SpaceId,
+    passport: &Signed<rtk_proto::UseRequest>,
+    mut progress: ReserveProgress,
+    terminal: Seq,
+) -> Result<ReserveProgress> {
+    while progress.through < terminal {
+        let items = page(endpoint, space, progress.through, terminal).await?;
+        let previous = progress.through;
+        progress = match gate
+            .ask(GateCall::ReplayReserve {
+                passport: passport.clone(),
+                terminal,
+                items,
+            })
+            .await?
+        {
+            GateAnswer::ReserveProgress(progress) => progress,
+            GateAnswer::Refused(outcome) => {
+                return Err(Error::refused(outcome, "spend-register proof"));
+            }
+            _ => return Err(Error::malformed("spend-register proof")),
+        };
+        if progress.through <= previous {
+            return Err(Error::refused(
+                Outcome::SecretBudgetUnreachable,
+                "the spend-register proof did not progress",
+            ));
+        }
+    }
+    Ok(progress)
 }

@@ -1928,9 +1928,6 @@ fn apply_heads(
         &kept_at(MARKS, from.map(|partner| partner.org)),
         &marks,
     )?;
-    if from.is_none() && feeds.revocation_head.is_some() && feeds.burn_head.is_some() {
-        crate::rejoin::feeds_read(ctx.tx)?;
-    }
     for tombstone in feeds.tombstones {
         if let Some(notice) = verify_tombstone(ctx, &tombstone)? {
             ctx.tx.put(

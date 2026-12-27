@@ -50,6 +50,18 @@ pub fn retry_after(
     started_at: Timestamp,
     rng: &mut dyn Rng,
 ) -> Result<RetryDecision> {
+    retry_with_samples(policy, failures, now, started_at, || Some(rng.next_u64()))
+}
+
+/// Same rejection sampling for a live source and a finite recording. A truncated
+/// recording must fail instead of looping or drawing fresh randomness.
+pub fn retry_with_samples(
+    policy: RetryPolicy,
+    failures: u32,
+    now: Timestamp,
+    started_at: Timestamp,
+    mut sample: impl FnMut() -> Option<u64>,
+) -> Result<RetryDecision> {
     policy.validate()?;
     if now < started_at {
         return Err(Outcome::Malformed.into());
@@ -71,13 +83,13 @@ pub fn retry_after(
     let delay = if let Some(span) = bound.checked_add(1) {
         let threshold = span.wrapping_neg() % span;
         loop {
-            let sample = rng.next_u64();
+            let sample = sample().ok_or(Outcome::Malformed)?;
             if sample >= threshold {
                 break sample % span;
             }
         }
     } else {
-        rng.next_u64()
+        sample().ok_or(Outcome::Malformed)?
     };
     let Some(due) = now.checked_add(DurationMs::from_millis(delay)) else {
         return Ok(RetryDecision::DeadLetter);

@@ -68,8 +68,12 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
         Standing::Copy(why) => (
             State::Broken,
             format!(
-                "This is a copy of a server: {why}. It may miss what happened since, such as revocations. Members can read here and write nothing, and the operator's daemon stays off. {}",
-                super::WAY_BACK
+                "This is a copy of a server: {why}. It may miss what happened since, such as revocations. {}",
+                if config.journal.object_store.is_some() {
+                    format!("It does not run. {}", super::GOES_ON)
+                } else {
+                    format!("Members can read here and write nothing, and the operator's daemon stays off. {}", super::WAY_BACK)
+                }
             ),
         ),
         Standing::Moved(moved) => (
@@ -135,6 +139,27 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
             )
         },
     );
+    let (state, text) = match (&config.journal.object_store, witnesses.is_member_operated()) {
+        (None, _) => (
+            State::Notable,
+            "The journals are on this server's own disk: if that is lost, the server is. Only a new server can keep them in an object store, with `rtkd server init --journals`.".into(),
+        ),
+        (Some(store), true) => (
+            State::Notable,
+            format!(
+                "The journals are in the object store at {}. If the disk is lost, only independent witnesses can show that they are complete, and there are none: add them with `rtkd server witnesses`.",
+                store.endpoint
+            ),
+        ),
+        (Some(store), false) => (
+            State::Good,
+            format!(
+                "The journals are in the object store at {}. With them, a backup and the latest `rtkd server heads`, the server comes back after its disk is lost.",
+                store.endpoint
+            ),
+        ),
+    };
+    found(state, text);
     let partners = super::peering::partners(layout)?;
     if !partners.is_empty() {
         let names: Vec<_> = partners
@@ -362,23 +387,32 @@ pub fn set_witnesses(layout: &Layout, witnesses: Vec<Witness>, required: u8) -> 
     }
     let connection_text = connection.to_toml().map_err(domain)?;
     // What the witnesses signed stays apart from the state it vouches for (§19).
-    let heads = layout.root.join(WITNESSED);
-    rtk_ipc::ensure_secure_socket_dir(&heads)?;
+    rtk_ipc::ensure_secure_socket_dir(layout.root.join(WITNESSED))?;
+    let (origin, retained_heads) = match layout.witnessing()? {
+        Some(held) if held.policy == policy => (held.origin, held.retained_heads),
+        // The heads that others signed say nothing about these witnesses.
+        Some(held) => super::journals::next_log(&held)?,
+        None => layout.first_log(connection.domain().unwrap_or("organization")),
+    };
     let witnessing = rtk_broker::witnessing::JournalWitnessing {
         policy,
-        origin: format!(
-            "rtk.{}/journals/1",
-            connection.domain().unwrap_or("organization")
-        ),
-        retained_heads: heads.join("heads.rce"),
+        origin,
+        retained_heads,
         network,
     };
     let text = std::fs::read_to_string(&configuration)?;
     let text = if config.journal.witnessing.is_some() {
         text
     } else {
-        let line = "[journal.authority]";
-        if text.matches(line).count() != 1 || text.lines().any(|line| line.trim() == "[journal]") {
+        let lines: Vec<_> = super::journals::SECTIONS
+            .into_iter()
+            .filter(|line| text.contains(line))
+            .collect();
+        let line = lines.first().copied().unwrap_or_default();
+        if lines.len() != 1
+            || text.matches(line).count() != 1
+            || text.lines().any(|line| line.trim() == "[journal]")
+        {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "broker.toml was rearranged: add `witnessing = \"witnessing.rce\"` under [journal] yourself and repeat this",
@@ -397,7 +431,7 @@ pub fn set_witnesses(layout: &Layout, witnesses: Vec<Witness>, required: u8) -> 
             .as_deref()
             .unwrap_or(Path::new("")),
     );
-    if file != layout.broker().join("witnessing.rce") {
+    if file != layout.broker().join(super::journals::WITNESSING) {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "broker.toml names a witnessing file of your own: change that one",
@@ -405,7 +439,7 @@ pub fn set_witnesses(layout: &Layout, witnesses: Vec<Witness>, required: u8) -> 
     }
     crate::connection::replace(
         &layout.broker(),
-        "witnessing.rce",
+        super::journals::WITNESSING,
         &rtk_codec::to_vec(&witnessing).map_err(domain)?,
     )?;
     crate::connection::replace(&layout.broker(), "broker.toml", text.as_bytes())?;

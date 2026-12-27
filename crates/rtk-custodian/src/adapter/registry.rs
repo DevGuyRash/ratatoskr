@@ -102,6 +102,13 @@ pub fn observed_capabilities(
             continue;
         };
         evidence.policy_mints |= adapter == "assertion-exchange";
+        // Declared as any other kind, the key would evade its floor (§25 F2).
+        #[cfg(feature = "adapter-platform")]
+        if adapter == "bridge-platform"
+            && super::platform::github::is_app_key(operation, &clause.parameters)
+        {
+            evidence.recognized_kind = Some(rtk_types::SecretKind::SigningKey);
+        }
         evidence.policy_decrypts |= built(adapter)
             .and_then(|manifest| manifest.operation(operation).ok())
             .is_some_and(|operation| {

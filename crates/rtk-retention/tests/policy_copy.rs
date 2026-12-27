@@ -880,3 +880,44 @@ fn ceiling_does_not_wait_for_obsolete_trigger_evidence_to_refresh() {
     assert_eq!(decision.sender_outcome, Some(Outcome::ExpiredUndelivered));
     assert_eq!(decision.refusal, Some(Outcome::BurnedBeforeDelivery));
 }
+
+#[test]
+fn burn_limits_distinguish_acquired_boxes_from_handles_and_gateway_access() {
+    use rtk_proto::DisclosurePath::*;
+    use rtk_types::{Kind, LinkLevel::*};
+    let ordinary = applicable(&Kind::Text, false, &[Link(L0), Link(L3), Snapshot]);
+    assert_eq!(ordinary.len(), 6);
+    for word in [
+        "Model providers",
+        "screenshots",
+        "compromised",
+        "host that copied",
+        "Broker backups",
+        "search indexes",
+    ] {
+        assert!(ordinary.iter().any(|line| line.contains(word)), "{word}");
+    }
+    let paths = [
+        Link(L2),
+        Webhook,
+        Webhook,
+        Bridge("mirror".into()),
+        Notify("reply".into()),
+        Backup,
+        Archive,
+    ];
+    let all = applicable(&Kind::Secret, true, &paths);
+    assert_eq!(all.len(), 12);
+    assert!(BURN_LIMITS.iter().all(|limit| all.contains(limit)));
+    for (path, phrase) in [
+        (Link(L1), "Acquisition"),
+        (Link(L2), "Acquisition"),
+        (Notify("reply".into()), "notices"),
+        (Webhook, "in flight"),
+        (Archive, "archive copies"),
+    ] {
+        let limits = applicable(&Kind::Text, false, &[path]);
+        assert_eq!(limits.len(), 7);
+        assert!(limits.iter().any(|line| line.contains(phrase)), "{phrase}");
+    }
+}

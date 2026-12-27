@@ -4,13 +4,19 @@
 //! (`wake_granted`, broker-signed) have separate authenticated representations (§11.2).
 
 use rtk_crypto::{FrankingTag, StatementClass};
-use rtk_types::{Generation, HeaderDigest, MessageRef, Seq, SpaceId, Timestamp, WakeLevel};
+use rtk_types::{
+    DurationMs, Generation, HeaderDigest, MessageRef, Seq, SpaceId, Timestamp, WakeLevel,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::sign::{Signed, Statement, classes};
 
 /// A delivery annotation with the sequencer's signature.
 pub type SignedAnnotation = Signed<DeliveryAnnotation>;
+
+/// How long after a granted wake further ones for the same recipient join it (§11.5). A broker
+/// grants those no wake of their own.
+pub const WAKE_WINDOW: DurationMs = DurationMs::from_secs(2);
 
 /// What the sequencer attaches to a message it accepted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +49,19 @@ impl DeliveryAnnotation {
             seq: self.seq,
             header_digest: self.header_digest,
         }
+    }
+
+    /// Whether `later` came within the wake window of the wake granted here, for the recipient both
+    /// were delivered to. A broker looks at the window before any budget, so it gave no grant
+    /// because that wake joined this one (§11.5), unless it was asked for at a higher level or the
+    /// sender's rights or the recipient's own rules forbade it. Those the endpoint checks itself.
+    pub fn covers(&self, later: &Self) -> bool {
+        self.wake_granted != WakeLevel::None
+            && later.wake_granted == WakeLevel::None
+            && self.space == later.space
+            && self.seq < later.seq
+            && self.delivered_at <= later.delivered_at
+            && later.delivered_at.saturating_since(self.delivered_at) < WAKE_WINDOW
     }
 
     /// Whether both say the same of one position. Members judge an item by the time and in the

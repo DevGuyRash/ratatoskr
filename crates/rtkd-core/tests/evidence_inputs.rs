@@ -55,10 +55,16 @@ async fn evidence_uses_running_bytes_and_never_trusts_the_artifacts_own_signer()
     let active = configuration(&signer);
     let expected = manifest(&active);
     let store = ConfigStore::open(directory.path().join("daemon.toml"), active, pool()).unwrap();
-    assert_eq!(
-        store.evidence(directory.path()).await.unwrap(),
-        expected,
-        "missing evidence leaves the exact running build unproven"
+    let missing = store.evidence(directory.path()).await.unwrap();
+    assert_eq!(missing.build_hash, expected.build_hash);
+    assert_eq!(missing.configuration, expected.configuration);
+    assert!(missing.signature.is_none());
+    assert_eq!(missing.capabilities.len(), expected.capabilities.len());
+    assert!(
+        missing
+            .capabilities
+            .values()
+            .all(|entry| entry.statuses.is_empty() && !entry.meets_requirement())
     );
     let signed = write(directory.path(), expected.clone(), &signer);
     assert_eq!(store.evidence(directory.path()).await.unwrap(), signed);

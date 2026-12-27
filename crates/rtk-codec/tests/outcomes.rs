@@ -64,6 +64,7 @@ fn every_variant_has_its_outcome() {
         Error::UnsortedKeys,
         Error::DuplicateKey,
         Error::UnknownField("x".into()),
+        Error::MissingField("x"),
         Error::FieldCount {
             expected: 1,
             found: 2,

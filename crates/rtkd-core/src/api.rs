@@ -576,9 +576,49 @@ impl AgentDirectory {
             }
         }
     }
-    pub async fn stop_monitoring(&self) {
+    /// Give every agent without a broker session one as soon as the installation has its own, until
+    /// `stop`. An installation that starts while its broker cannot be reached gets its session
+    /// later, and nobody runs `rtk up` for its agents then.
+    pub async fn keep_attached(self, stop: CancellationToken) {
+        const SOON: std::time::Duration = std::time::Duration::from_secs(5);
+        let mut wait = SOON;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            // One that is refused, as a revoked one is, is not asked about every few seconds.
+            wait = match self.attach_waiting(&stop).await {
+                true => SOON,
+                false => (wait * 2).min(std::time::Duration::from_secs(60)),
+            };
+        }
+    }
+    /// One round of [`Self::keep_attached`]: `false` when an agent could not be attached.
+    async fn attach_waiting(&self, stop: &CancellationToken) -> bool {
+        let Some(owner) = self.0.lock().await.installation.clone() else {
+            return true;
+        };
+        if owner.sequencer().await.is_err() {
+            return true;
+        }
+        let mut attached = true;
         for agent in self.endpoints().await {
-            agent.stop_monitoring().await;
+            if stop.is_cancelled() {
+                break;
+            }
+            if agent.sequencer().await.is_err()
+                && let Err(error) = agent.attach_with(&owner).await
+            {
+                tracing::debug!(principal = %agent.principal(), outcome = %error.outcome(), "agent remains offline");
+                attached = false;
+            }
+        }
+        attached
+    }
+    pub async fn shutdown(&self) {
+        for agent in self.endpoints().await {
+            agent.shutdown().await;
         }
     }
     pub(crate) async fn endpoints(&self) -> Vec<Arc<crate::endpoint::EndpointRuntime>> {
@@ -1227,7 +1267,7 @@ impl crate::ops::DispatchContext {
         }
     }
     /// Take a step of the installation's owner about the consent of its own principal or of one of
-    /// its agents (`rtk consent review`, `block`, `widen`). An agent's own token is refused: an
+    /// its agents (`rtk consent review`, `block`, `widen`, `allow-pull`). An agent's own token is refused: an
     /// agent does not extend by itself what its person once allowed.
     pub async fn consent_step(
         &self,
@@ -1268,29 +1308,26 @@ impl crate::ops::DispatchContext {
                     ),
                 }
             }
-            Step::Widen { space, value, code } => {
-                let operation = rtk_api::OperationId::ConsentLoosen;
-                match crate::consent::widen(&runtime, space, value, code.as_deref()).await? {
-                    Some((decision, text)) => {
-                        let outcome = Outcome::CeremonyRequired;
-                        reported(operation, outcome, Some(decision), Some(&text))
-                    }
-                    None => reported(
-                        operation,
-                        Outcome::DurablyQueued,
-                        None,
-                        Some(crate::consent::WIDENED),
-                    ),
-                }
-            }
+            Step::Widen { space, value, code } => shell_consent(
+                crate::consent::widen(&runtime, space, value, code.as_deref()).await?,
+                crate::consent::WIDENED,
+            ),
+            Step::AllowPull {
+                space,
+                sender,
+                code,
+            } => shell_consent(
+                crate::consent::allow_pull(&runtime, space, sender, code.as_deref()).await?,
+                crate::consent::PULLED,
+            ),
             Step::Block { principal } => {
-                crate::consent::block(&runtime, principal).await?;
+                let holds = crate::consent::block(&runtime, principal).await?;
                 let operation = rtk_api::OperationId::ConsentNarrow;
                 let whom = request
                     .agent
                     .map_or_else(|| "you".to_owned(), |name| format!("the agent {name}"));
                 let reason = format!(
-                    "{principal} is blocked from now on, for {whom} ({}) and on this device only. Every other agent of this installation and every other device needs its own block. Messages in a space you share still arrive.",
+                    "{principal} is blocked from now on, for {whom} ({}), {holds}. Every other agent of this installation needs its own block. Messages in a space you share still arrive.",
                     runtime.principal()
                 );
                 reported(operation, Outcome::DurablyQueued, None, Some(&reason))
@@ -1551,7 +1588,7 @@ impl<E: ApiExecutor> LocalApi<E> {
     }
     /// The API of an installed service (§17.5): for `operator`'s account, and for root, whom a
     /// caller is only by an elevation the operator's agents cannot make.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub async fn bind_installed(
         socket: impl AsRef<FsPath>,
         operator: u32,
@@ -1560,7 +1597,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         loopback: &LoopbackConfig,
     ) -> Result<Self> {
         let socket = socket.as_ref();
-        let local = PeerListener::bind_for(socket, &[operator, 0]).await?;
+        let local = PeerListener::bind_for(socket, &[operator, rtk_ipc::ADMINISTRATORS]).await?;
         Self::serving(local, socket, operator, tokens, executor, loopback).await
     }
     async fn serving(
@@ -1640,7 +1677,8 @@ impl<E: ApiExecutor> LocalApi<E> {
                     match accepted {
                         Ok((socket, peer)) => {
                             let mut state = Connection::new(self.shared.clone(), None);
-                            state.administrator = peer.uid == 0 && self.shared.uid != 0;
+                            state.administrator = peer.uid == rtk_ipc::ADMINISTRATORS
+                                && self.shared.uid != rtk_ipc::ADMINISTRATORS;
                             tasks.spawn(connection(socket, state));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
@@ -1874,6 +1912,23 @@ async fn from_shell<E: ApiExecutor, T: serde::de::DeserializeOwned>(
         .map(|input| (caller, input))
         .map_err(|_| StatusCode::BAD_REQUEST)
 }
+/// Only these local consent steps sign with keys accessible to the whole account.
+fn shell_consent(shown: Option<(rtk_types::ProposalId, String)>, effect: &str) -> Result<Value> {
+    let operation = rtk_api::OperationId::ConsentLoosen;
+    match shown {
+        Some((decision, text)) => reported(
+            operation,
+            Outcome::CeremonyRequired,
+            Some(decision),
+            Some(&text),
+        ),
+        None => {
+            let said = format!("{effect} ({})", crate::ceremony::SHARED_LABEL);
+            reported(operation, Outcome::DurablyQueued, None, Some(&said))
+        }
+    }
+}
+
 /// A shell route answers with the envelope of the operation it stands for, refusals included.
 fn shell_response(
     operation: rtk_api::OperationId,
@@ -1915,6 +1970,7 @@ async fn consent_step<E: ApiExecutor>(
         crate::consent::Step::Review { .. } => rtk_api::OperationId::ConsentReplace,
         crate::consent::Step::Block { .. } => rtk_api::OperationId::ConsentNarrow,
         crate::consent::Step::Widen { .. } => rtk_api::OperationId::DerivativeConsentPublish,
+        crate::consent::Step::AllowPull { .. } => rtk_api::OperationId::ConsentLoosen,
     };
     let taken = state.shared.executor.consent_step(caller, request).await;
     shell_response(operation, None, taken)
@@ -2199,6 +2255,13 @@ async fn execute<E: ApiExecutor>(
     let value = match result {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.reason())?,
+        // Both paste waits together can reach the outer deadline.
+        Err(_) if id == OperationId::Paste => reported(
+            id,
+            Outcome::TimedOut,
+            None,
+            Some(crate::ops::link::PASTE_TIMEOUT),
+        )?,
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;

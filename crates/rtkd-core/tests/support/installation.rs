@@ -344,6 +344,38 @@ fn image() {
     fourth.apply().unwrap();
     assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"fourth");
 
+    // The log key was stolen (§7.8, §25 A2). Root alone moves the installation to no other trust,
+    // and neither does one signer: a release whose signers changed the trust does, and keeps
+    // everything else.
+    let pinned = || std::fs::read(at("var/lib/rtk-installer/release-trust.rce")).unwrap();
+    let before = pinned();
+    desk.replace_log("release.ratatoskr.invalid/after-theft")
+        .unwrap();
+    let new_trust = rtk_codec::to_vec(&desk.trust().unwrap()).unwrap();
+    assert_ne!(new_trust, before);
+    let new_trust_file = Path::new(RELEASE).join("new-trust.rce");
+    std::fs::write(&new_trust_file, &new_trust).unwrap();
+    let mut named_alone = kept.clone();
+    named_alone.release_trust = Some(new_trust_file);
+    refused(named_alone.apply(), Outcome::PolicyDenied);
+    let fourth = released(&desk, "fourth", 6, None);
+    let record = fourth.release.clone().unwrap();
+    let whole = std::fs::read(&record).unwrap();
+    let mut one_signer: rtkd_core::release::ReleaseRecord = rtk_codec::from_slice(&whole).unwrap();
+    one_signer.trust_changes[0].signatures.truncate(1);
+    std::fs::write(&record, rtk_codec::to_vec(&one_signer).unwrap()).unwrap();
+    assert!(fourth.apply().is_err());
+    assert_eq!(pinned(), before);
+    std::fs::write(&record, whole).unwrap();
+    fourth.apply().unwrap();
+    assert_eq!(pinned(), new_trust);
+    assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"fourth");
+    assert_eq!(
+        std::fs::read(at("etc/ratatoskr/credentials/endpoint.link")).unwrap(),
+        seed
+    );
+    named_alone.apply().unwrap();
+
     interrupted_upgrade(&desk, &kept, &failing);
 
     swapped_configuration(&kept, &at("etc/ratatoskr/bridge-bridge-slack.toml"));

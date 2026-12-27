@@ -37,3 +37,48 @@ pub const BURN_LIMITS: [&str; 12] = [
     "Quoted excerpts already injected into a model context before the burn was applied.",
     "Local search indexes and notification flags on endpoints that do not run compliant software.",
 ];
+
+/// §8.10. Uncontrolled copies need no receipt. Supply the message's historical exposure
+/// paths (§7.10), including possible deliveries, even after expiry or revocation.
+pub fn applicable<'a>(
+    kind: &rtk_types::Kind,
+    quoted: bool,
+    paths: impl IntoIterator<Item = &'a rtk_proto::DisclosurePath>,
+) -> Vec<&'static str> {
+    use rtk_proto::DisclosurePath;
+    use rtk_types::{Kind, LinkLevel};
+    let [
+        model,
+        outside,
+        hostile,
+        host,
+        user_backup,
+        broker_backup,
+        sink,
+        mirror,
+        secret,
+        link,
+        quote,
+        indexes,
+    ] = BURN_LIMITS;
+    let mut limits = vec![model, outside, hostile, host, broker_backup, indexes];
+    if *kind == Kind::Secret {
+        limits.push(secret);
+    }
+    if quoted {
+        limits.push(quote);
+    }
+    for path in paths {
+        let limit = match path {
+            DisclosurePath::Webhook => sink,
+            DisclosurePath::Bridge(_) | DisclosurePath::Notify(_) => mirror,
+            DisclosurePath::Link(LinkLevel::L1 | LinkLevel::L2) => link,
+            DisclosurePath::Backup | DisclosurePath::Archive => user_backup,
+            _ => continue,
+        };
+        if !limits.contains(&limit) {
+            limits.push(limit);
+        }
+    }
+    limits
+}

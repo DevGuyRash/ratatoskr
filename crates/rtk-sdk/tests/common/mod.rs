@@ -343,6 +343,42 @@ impl Pki {
             .record_handle(certificate, handle, self.now())
     }
 
+    /// `handle` is the name of `certificate`'s principal from now on, or with `Retired` no longer. The
+    /// proof shows the principal's own entry, which says so.
+    pub fn kt_named(
+        &self,
+        certificate: rtk_proto::DeviceCertificate,
+        handle: &str,
+        status: rtk_kt::HandleStatus,
+    ) -> rtk_sdk::KtProof {
+        let binding = rtk_kt::HandleBinding {
+            handle: handle.into(),
+            principal: certificate.principal,
+            status,
+            kt_position: 1,
+            forward_until: None,
+        };
+        let named = vec![rtk_kt::KtAttribute::Handle(binding)];
+        self.kt_with_attributes(certificate, named)
+    }
+    /// What this log answers over HTTPS to a request for `path` with `body`, as a broker serves it.
+    pub fn kt_answers(&self) -> impl Fn(&str, &[u8]) -> (u16, Vec<u8>) + Send + Sync + 'static {
+        let (log, clock) = (self.kt_log.clone(), self.clock.clone());
+        move |path, body| {
+            let (log, now) = (log.lock().unwrap(), clock.now());
+            if path != rtk_sdk::KT_LOOKUP_PATH {
+                return (200, log.checkpoint(now).as_bytes().to_vec());
+            }
+            let Ok(rtk_kt::LookupIdentifier::Principal(asked)) = rtk_codec::from_slice(body) else {
+                return (404, Vec::new());
+            };
+            match log.find(asked, now) {
+                Some(proof) => (200, rtk_codec::to_vec(&proof.lookup).unwrap()),
+                None => (404, Vec::new()),
+            }
+        }
+    }
+
     pub fn kt_consistency(&self, old: &rtk_kt::LogHead) -> Vec<u8> {
         self.kt_log.lock().unwrap().consistency(old)
     }
@@ -691,13 +727,39 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
     ) -> Member {
+        let mut member =
+            Self::enroll_unpublished(pki, seed, kind, custody, org_managed, None).await;
+        let endpoint = &member.endpoint;
+        let certificate = endpoint.identity().await.unwrap().certificate.statement;
+        member.facts.kt.push(pki.kt(certificate));
+        endpoint
+            .record_principal(member.facts.clone())
+            .await
+            .unwrap();
+        pki.install_posture(endpoint).await;
+        endpoint.apply_feeds(feeds).await.unwrap();
+        member
+    }
+
+    /// Stop before publishing the first device, so a test with a running log can pin it
+    /// at creation and obtain the first proof from that log.
+    pub async fn enroll_unpublished(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        custody: KeyCustody,
+        org_managed: bool,
+        kt: Option<rtk_sdk::KtTrust>,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let db = dir.path().join("endpoint.db");
         let store = EndpointStore::open(&db).unwrap();
-        let endpoint = Endpoint::create(store, pki.config(keystore.clone(), seed))
-            .await
-            .unwrap();
+        let mut config = pki.config(keystore.clone(), seed);
+        if let Some(kt) = kt {
+            config.trust.kt = kt;
+        }
+        let endpoint = Endpoint::create(store, config).await.unwrap();
         let now = pki.now();
         let mut rng = SeededRng::from_u64(seed ^ 0xA5A5);
         let (mut ticket, token) = EnrollmentTicket::issue_default(
@@ -755,30 +817,14 @@ impl Member {
         .unwrap();
         endpoint
             .install_identity(Identity {
-                certificate: certificate.clone(),
+                certificate,
                 certificate_signer,
-                credential: credential.clone(),
+                credential,
                 authority: pki.authority_cert.clone(),
             })
             .await
             .unwrap();
-        let facts = PrincipalFacts {
-            credential,
-            authority: pki.authority_cert.clone(),
-            chain: vec![ChainEntry {
-                certificate,
-                signer: certificate_signer,
-            }],
-            recovery_key: None,
-            recovery_binding: None,
-            recovery_changes: Vec::new(),
-            kt: vec![pki.kt(endpoint.identity().await.unwrap().certificate.statement)],
-            removals: Vec::new(),
-            rotations: Vec::new(),
-        };
-        endpoint.record_principal(facts.clone()).await.unwrap();
-        pki.install_posture(&endpoint).await;
-        endpoint.apply_feeds(feeds).await.unwrap();
+        let facts = endpoint.identity_facts(principal).await.unwrap();
         let device = endpoint.device();
         Member {
             endpoint,
@@ -837,11 +883,15 @@ impl Member {
     }
 
     pub async fn reopen_with_wake(&mut self, pki: &Pki, wake: rtk_sdk::WakeLimits) {
-        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
-        let store = EndpointStore::open(&self.db).unwrap();
         self.seed += 1000;
         let mut config = pki.config(self.keystore.clone(), self.seed);
         config.wake = wake;
+        self.reopen_with_config(pki, config).await;
+    }
+
+    pub async fn reopen_with_config(&mut self, pki: &Pki, config: EndpointConfig) {
+        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
+        let store = EndpointStore::open(&self.db).unwrap();
         self.endpoint = Endpoint::open(store, config).await.unwrap();
         // The broker answers for every space the reopened copy asks about. One that is missing in
         // the later record is one this device was removed from, by a commit it had read.
@@ -1449,6 +1499,12 @@ impl OffClock {
         let clock = Self::default();
         clock.set(ms);
         clock
+    }
+    pub fn advance(&self, by: DurationMs) {
+        self.0.fetch_add(
+            i64::try_from(by.as_millis()).unwrap(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
     pub fn set(&self, ms: i64) {
         self.0.store(ms, std::sync::atomic::Ordering::SeqCst);

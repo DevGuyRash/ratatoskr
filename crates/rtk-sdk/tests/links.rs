@@ -1823,11 +1823,89 @@ async fn a_role_lets_a_member_create_links() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_administrator_finds_only_real_live_links_and_ends_an_older_snapshot() {
+    let world = world().await;
+    let snapshot = made(
+        &world,
+        LinkLevel::L1,
+        rtk_links::RetrievalMode::Repeatable,
+        None,
+    )
+    .await;
+    let space = snapshot.space;
+    let link = snapshot.prepared.link;
+    let ended = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    world.client.revoke_link(space, ended.link).await.unwrap();
+
+    // A genuine member declares another link but never creates it at the broker.
+    let mut claim = snapshot.created.summary.declaration.clone();
+    claim.link = rtk_types::LinkId::from_bytes([72; 16]);
+    let owner = &world.alice.endpoint;
+    let info = owner.space_info(space).await.unwrap();
+    let notice = claim.control_message().unwrap();
+    let sent = owner
+        .send(rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            rtk_proto::Payload::Control(notice),
+        ))
+        .await
+        .unwrap();
+    world.client.wait_accepted(sent, WAIT).await.unwrap();
+    common::eventually(owner, || async {
+        owner.link_scope(claim.link).await.unwrap() == Some(space)
+    })
+    .await;
+
+    let (bob, client) = second_member(&world, space, 317).await;
+    let live = client.link_inventory(space).await.unwrap();
+    assert_eq!(live.keys().copied().collect::<Vec<_>>(), [link]);
+    assert_eq!(live[&link].creator, world.alice.principal);
+    assert_eq!(live[&link].verb, rtk_links::LinkVerb::View);
+    assert_eq!(live[&link].level, LinkLevel::L1);
+    assert_eq!(bob.endpoint.link_scope(link).await.unwrap(), Some(space));
+    assert!(bob.endpoint.link_credential(link).await.unwrap().is_none());
+    assert!(
+        !bob.endpoint
+            .history(space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.message == snapshot.message)
+    );
+    assert!(client.revoke_link(space, link).await.is_err());
+
+    let admin = [rtk_policy::Right::new("space:admin").unwrap()].into();
+    let update = owner
+        .extend_authority(&world.client, space, bob.principal, admin)
+        .await
+        .unwrap();
+    world.client.wait_accepted(update, WAIT).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        client.revoke_link(space, link).await.is_ok()
+    })
+    .await;
+    assert!(client.link_inventory(space).await.unwrap().is_empty());
+    assert!(world.fetch(&snapshot.url, false).await.is_err());
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_space_admin_revokes_another_members_link() {
     let world = world().await;
     let space = bare_space(&world).await;
-    let (bob, bob_client) = second_member(&world, space, 315).await;
     let boxed = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    let (bob, bob_client) = second_member(&world, space, 315).await;
+    let listed = bob_client
+        .link_list(space, None, 1, world.origin())
+        .await
+        .unwrap();
+    assert_eq!(listed[0].declaration.link, boxed.link);
+    assert_eq!(
+        bob.endpoint.link_scope(boxed.link).await.unwrap(),
+        Some(space)
+    );
     let admin = [rtk_policy::Right::new("space:admin").unwrap()].into();
     let update = world
         .alice
@@ -1837,7 +1915,7 @@ async fn a_space_admin_revokes_another_members_link() {
         .unwrap();
     world.client.wait_accepted(update, WAIT).await.unwrap();
     // Bob, who made neither the link nor the space, ends it once his rights reach the broker
-    // and he has seen the link declared.
+    // after learning its ID through the list alone.
     common::eventually(&bob.endpoint, || async {
         bob.endpoint.link_scope(boxed.link).await.unwrap() == Some(space)
             && bob_client.revoke_link(space, boxed.link).await.is_ok()
@@ -3382,7 +3460,10 @@ async fn a_space_card_is_edited_by_policy_and_survives_a_new_admission_key() {
     assert_eq!(card.capabilities[0].as_str(), "call.sframe");
     assert_eq!(card.gateway.as_deref(), Some("https://gw.example"));
     assert_eq!(card.owner, world.alice.principal);
-    assert_eq!(card.label, endpoint.space_info(space).await.unwrap().label);
+    assert_eq!(
+        card.label,
+        Some(endpoint.space_info(space).await.unwrap().label)
+    );
     assert_eq!(
         card.label_history,
         endpoint
@@ -3498,6 +3579,64 @@ async fn community_only_lists_after_the_signed_join_key_is_available() {
         cards
     );
     shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_a_first_policy_is_not_a_queued_handle() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    // A local space whose publication has not reached the broker.
+    let space = endpoint
+        .create_space(world.pki.template(SpaceTemplate::Paste), SpaceKind::Group)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(40),
+        world.client.ensure_admission_key(space),
+    )
+    .await
+    .expect("bounded wait");
+    let outcome = result.unwrap_err().outcome();
+    shutdown(world).await;
+    assert_eq!(outcome, Outcome::TimedOut);
+}
+
+/// §13.9: the daemon looks after admission keys every other second, whatever else goes on. Wherever
+/// that falls while somebody makes the first handle of a space, both work on one key, and the handle
+/// names the one that the space's card shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handle_made_during_the_upkeep_of_the_admission_key_names_the_only_key() {
+    for moment in 0..16 {
+        let world = world().await;
+        let endpoint = &world.alice.endpoint;
+        let space = bare_space_of(&world, SpaceTemplate::Paste).await;
+        let mut changes = endpoint.changes();
+        let upkeep = async {
+            // Each step of the making changes something, and then something else falls in between.
+            for _ in 0..moment {
+                let change = changes.changed();
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), change).await;
+            }
+            // What it cannot do now it does at its next turn.
+            let _ = endpoint.maintain_admission_keys(&world.client).await;
+        };
+        let handle = async {
+            world.client.ensure_admission_key(space).await?;
+            let input = handle_input(space, &world);
+            let prepared = endpoint.prepare_link(input, world.origin(), None).await?;
+            world.client.create_link(prepared.link).await
+        };
+        let ((), created) = tokio::join!(upkeep, handle);
+        let created = created.unwrap_or_else(|error| panic!("after {moment} changes: {error}"));
+        let key = endpoint.admission_public_key(space).await.unwrap();
+        assert_eq!(created.summary.declaration.admission_key, Some(key.public));
+        assert_eq!(
+            key.generation,
+            rtk_types::Generation(1),
+            "one key is enough"
+        );
+        shutdown(world).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3650,7 +3789,7 @@ mod shortener {
         policy::{Destination as PolicyDestination, Parameter, UseClause, UseForm},
     };
     use rtk_testkit::shortener::ShortenerFake;
-    use rtk_types::{EffectClass, MraClass, SecretHandleId, Timestamp, UseClass};
+    use rtk_types::{MraClass, SecretHandleId, Timestamp, UseClass};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
     use zeroize::Zeroizing;
@@ -3660,6 +3799,7 @@ mod shortener {
     /// the author's key is placed here (never by the endpoint code under test), and the real
     /// adapter checks the answer before anything is released.
     struct Custody {
+        endpoint: rtk_sdk::Endpoint,
         network: rtk_net::Network,
         origin: String,
         caller: rtk_types::PrincipalId,
@@ -3688,7 +3828,7 @@ mod shortener {
                 },
                 class: UseClass::Mediated(MraClass::Mra3),
                 parameters: BTreeMap::new(),
-                effect: EffectClass::E3,
+                effect: Adapter.manifest().operation(name).unwrap().effect,
                 charged: false,
                 response_alphabet: Charge::bits(1).unwrap(),
                 rate: None,
@@ -3769,9 +3909,9 @@ mod shortener {
         fn declaration(&self) -> ExternalDeclaration {
             ExternalDeclaration {
                 durable_external_keys: false,
-                external_lookup: false,
+                external_lookup: true,
                 external_retention: DurationMs::ZERO,
-                duplicate_tolerant: false,
+                duplicate_tolerant: true,
             }
         }
         fn target(&self) -> &str {
@@ -3866,8 +4006,46 @@ mod shortener {
                 }
             }
         }
-        async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
-            LookupAnswer::Unknown
+        async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
+            let call = self
+                .endpoint
+                .open_shortenings()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|call| call.request == permit.request && call.space == permit.space)
+                .unwrap();
+            let short = call.deletes.unwrap();
+            let slug = short.as_str().rsplit('/').next().unwrap();
+            let params = BTreeMap::from([
+                (
+                    "hosting".into(),
+                    Parameter::Text("principal-own-instance".into()),
+                ),
+                ("slug".into(), Parameter::Text(slug.into())),
+                ("long_url".into(), Parameter::Text(call.args.long_url)),
+                (
+                    "expiry_ms".into(),
+                    Parameter::Integer(call.args.expiry.as_millis() as i64),
+                ),
+                (
+                    "max_visits".into(),
+                    Parameter::Integer(i64::from(call.args.max_visits)),
+                ),
+            ]);
+            let Ok(Finish::Output(projection)) =
+                self.run("lookup", params, call.args.expiry, permit).await
+            else {
+                return LookupAnswer::Unknown;
+            };
+            match projection.get("found") {
+                Some(ProjectedValue::Boolean(true)) => LookupAnswer::NotFound,
+                Some(ProjectedValue::Boolean(false)) => LookupAnswer::Found(ExternalResponse {
+                    status: Some(200),
+                    body: Vec::new(),
+                }),
+                _ => LookupAnswer::Unknown,
+            }
         }
     }
 
@@ -3894,6 +4072,7 @@ mod shortener {
         fn custody(&self, wrong_alias: bool, lose_answer: bool) -> Custody {
             let port = common::port_of(&self.fake.url());
             Custody {
+                endpoint: self.world.alice.endpoint.clone(),
                 network: loopback_network(&self.world.ca, self.world.pki.clock.clone(), &[port]),
                 origin: self.fake.url(),
                 caller: self.world.alice.principal,

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use xtask::{package::program, supply, vendor};
+#[cfg(unix)]
+use xtask::package::program;
+use xtask::{supply, vendor};
 
 fn fixture(root: &Path) {
     let package = root.join("vendor/fixture-1.0.0");

@@ -245,6 +245,15 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 count(std::slice::from_ref(&binding), 1000, 1000, 1000),
                 Ok(0)
             );
+            // The log's clock may be a minute ahead, and no more (§3.9).
+            assert_eq!(
+                count(std::slice::from_ref(&binding), 500, 500, 60_500),
+                Ok(1)
+            );
+            assert_eq!(
+                count(std::slice::from_ref(&binding), 500, 500, 60_501),
+                Err(IdentityError::PolicyInputStale)
+            );
             assert_eq!(
                 count(std::slice::from_ref(&binding), 500, 500, 1),
                 Err(IdentityError::PolicyInputStale)

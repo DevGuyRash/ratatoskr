@@ -170,11 +170,11 @@ async fn shared_register(store: Option<StoreConfig>) {
         assert_eq!(custodian.explain(p.handle).await.unwrap().spent_bits, 2.0);
     }
     // Another import at a different custodian joins the same lineage and spending.
-    let mut again = policy(
+    let again = policy(
         &creator,
         second.identity().custodian_key,
         SecretKind::Token,
-        vec![clause],
+        vec![clause.clone()],
         None,
         first_env.now(),
     );
@@ -196,7 +196,7 @@ async fn shared_register(store: Option<StoreConfig>) {
         IngestAnswer::PendingActivation { .. }
     ));
     let confirmation = creator.confirm(&device, again.handle, again.generation, first_env.now());
-    assert_eq!(
+    let payload = sealed(
         second
             .activate(
                 &creator.context(),
@@ -204,17 +204,6 @@ async fn shared_register(store: Option<StoreConfig>) {
                 &confirmation,
                 &device.verifying_key(),
                 &[],
-            )
-            .await,
-        IngestAnswer::NeedsPolicy { lineage: p.lineage }
-    );
-    again.lineage = p.lineage;
-    let payload = sealed(
-        second
-            .finalize(
-                &creator.context(),
-                again.handle,
-                &creator.bundle(&again, first_env.now()),
             )
             .await,
     );
@@ -228,12 +217,30 @@ async fn shared_register(store: Option<StoreConfig>) {
         panel.cap, 16,
         "receipt preserves the creator's lower entropy declaration"
     );
+    // It is used under its own policy, and what that discloses counts for the value.
+    let cell = Cell::register(&second, first_env.now()).await;
+    done(
+        &second
+            .use_secret(cell.call(
+                &creator,
+                &again,
+                &clause.name,
+                &params(&[("prefix", text("a"))]),
+                UseEffect::Internal,
+                None,
+                first_env.now(),
+            ))
+            .await,
+    );
+    for handle in [p.handle, again.handle] {
+        assert_eq!(second.explain(handle).await.unwrap().spent_bits, 3.0);
+    }
     drop(first);
     drop(second);
     let reopened = Custodian::open(config(&second_env)).await.unwrap();
     assert_eq!(
         reopened.explain(again.handle).await.unwrap().spent_bits,
-        2.0
+        3.0
     );
 }
 #[tokio::test]

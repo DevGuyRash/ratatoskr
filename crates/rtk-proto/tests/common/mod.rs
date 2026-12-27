@@ -219,6 +219,7 @@ pub fn full_body() -> SealedBody {
         sealed: vec![21; 40],
     }];
     body.attachments = vec![Attachment {
+        expires_at: None,
         sealed: SealedAttachment {
             key: AttachmentKey::from_bytes([22; 32]),
             ciphertext_hash: [23; 32],
@@ -751,6 +752,16 @@ pub fn controller_bodies() -> Vec<(&'static str, ControllerStatementBody)> {
             },
         ),
         (
+            "mention-pull",
+            ControllerStatementBody::MentionPull {
+                space: space(),
+                sender: principal(),
+                device: device(),
+                base: 2,
+                expiry: at(86_400_000),
+            },
+        ),
+        (
             "bridge-opt-in",
             ControllerStatementBody::BridgeOptIn {
                 target: BridgeTarget::Attachment(RegistrationId::from_bytes([36; 16])),
@@ -1114,20 +1125,22 @@ pub fn card() -> Card {
         accepted_operations: vec!["build.run".to_owned()],
         join_mode: Some(JoinMode::RequestToJoin),
         admission_key: Some(X25519Public::from_bytes([57; 32])),
-        label: ConfidentialityLabel::Sealed,
+        label: Some(ConfidentialityLabel::Sealed),
         label_history: "sealed since creation".to_owned(),
         owner: principal(),
-        egress: EgressSummary {
+        egress: Some(EgressSummary {
             bridges: vec![CardBridge {
                 platform: "slack".to_owned(),
                 mode: BridgeMode::Mirror,
             }],
             webhooks: 1,
             notify_registrations: 0,
-        },
+        }),
         availability: Some(CardAvailability {
             accepts_introductions: true,
-            wake_tier: WakeTier::B,
+            wake_tier: Some(WakeTier::B),
+            declared_enforcement: None,
+            declared_reach: None,
         }),
         gateway: None,
         handle: None,

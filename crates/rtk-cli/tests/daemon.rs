@@ -146,7 +146,7 @@ async fn directory_search_validates_before_the_first_direct_fetch() {
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(output.status.code(), Some(code), "{response}");
         assert_eq!(response["operation"], "directory.search");
-        assert_eq!(response["schema"], "cli.json.directory.search/3");
+        assert_eq!(response["schema"], "cli.json.directory.search/4");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr)
                 .matches("The host sees the fetch IP.")
@@ -257,7 +257,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(output.status.code(), Some(0), "{value}");
             assert_eq!(value["operation"], "locator.resolve");
-            assert_eq!(value["schema"], "cli.json.locator.resolve/5");
+            assert_eq!(value["schema"], "cli.json.locator.resolve/6");
             let result = &value["reply"]["result"];
             match kind {
                 LocatorKind::Message => {
@@ -306,7 +306,7 @@ async fn bridged_dm_uses_the_source_lock_without_a_separate_target() {
         .await
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["schema"], "cli.json.dm/8");
+    assert_eq!(value["schema"], "cli.json.dm/9");
     assert_eq!(value["reply"]["outcome"], "not-admitted");
     daemon.stop();
 }
@@ -577,4 +577,258 @@ async fn owned_inbox_uses_a_bounded_first_page_and_stops_cleanly() {
         serde_json::from_slice::<serde_json::Value>(&bad.stdout).unwrap()["reply"]["outcome"],
         "malformed"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_and_follow_a_held_request_through_the_cli() {
+    use rtk_api::dto::*;
+    use rtk_types::{DurationMs, RequestId, WakeLevel};
+    use support::{Daemon, completed};
+    let mut daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let space = up.solo.space;
+    let threads = completed(
+        daemon
+            .call::<ops::ThreadList>(&support::page(Some(space), 10))
+            .await,
+    );
+    let target = RequestRef {
+        space,
+        request: RequestId::from_bytes([102; 16]),
+    };
+    completed(
+        daemon
+            .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                independently_reproducible_evidence: false,
+                space,
+                thread: threads.items[0].thread,
+                request: target.request,
+                operation: "send".into(),
+                args: serde_json::json!({"text":"ask first"}),
+                capability_ref: None,
+                parent_request: None,
+                deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(5)),
+                wake: WakeLevel::None,
+                targets: vec![],
+                idempotency_key: RequestId::from_bytes([103; 16]),
+            })
+            .await,
+    );
+    let cli = async |verb: &str, args: serde_json::Value| {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .env("RTK_API_TOKEN", daemon.authorization.as_str())
+            .args(["--json", "--state-dir"])
+            .arg(daemon.state.path())
+            .args(["approval", verb, "--args", &args.to_string()])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if matches!(
+                daemon.call::<ops::ApprovalStatus>(&target).await.reply,
+                Reply::Completed { .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let before = cli("status", serde_json::json!(target)).await;
+        let ask = &before["reply"]["result"]["ask"];
+        assert_eq!(
+            ask["audience"]["thread-subscribers"],
+            serde_json::json!([up.principal]),
+            "{before}"
+        );
+        let queued = cli("ask", ask.clone()).await;
+        assert_eq!(queued["reply"]["outcome"], "durably-queued", "{queued}");
+        loop {
+            let status = daemon.call::<ops::ApprovalStatus>(&target).await;
+            if !completed(status).questions.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let after = cli("status", serde_json::json!(target)).await;
+        let result = &after["reply"]["result"];
+        assert_eq!(result["questions"].as_array().unwrap().len(), 1);
+        assert_eq!(result["answers"], serde_json::json!([]));
+    })
+    .await
+    .unwrap();
+    daemon.stop();
+}
+
+/// PRD §15.4. Observe the real local API, endpoint transaction and child broker.
+/// The number of register resolutions comes from calls made here, including misses.
+#[cfg(feature = "rehearse")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data() {
+    use rtk_api::dto::{RegisterInput, StateReadRequest, StateWriteRequest, ValueView};
+    use rtk_harness::{
+        secrets::Canary,
+        trace::{RuntimeInput, check_runtime_trace},
+    };
+    let mut daemon = support::Daemon::start_traced().await;
+    let space = daemon.up().await.solo.space;
+    let name = "sealed register identifier";
+    let marker = "sealed register payload";
+    support::outcome(
+        daemon
+            .call::<ops::StateWrite>(&StateWriteRequest {
+                space,
+                write: RegisterInput {
+                    register: name.into(),
+                    value: marker.into(),
+                    if_seq: None,
+                },
+            })
+            .await,
+        rtk_types::Outcome::DurablyQueued,
+    );
+    let read = StateReadRequest {
+        space,
+        register: name.into(),
+        after: None,
+        limit: 1,
+    };
+    let mut reads = 0;
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            reads += 1;
+            match daemon.call::<ops::StateRead>(&read).await.reply {
+                Reply::Completed { result } => break result,
+                Reply::Reported {
+                    outcome: rtk_types::Outcome::NotFound,
+                    ..
+                } => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => panic!("unexpected state read: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result.value, ValueView::Unvalidated { value } if value == marker));
+    daemon.stop();
+    // The broker's first run only publishes the endpoint's identity; the second one serves. The
+    // space's first commit has place 1, and every place after it up to the write's was decided.
+    for (path, machine) in [
+        ("endpoint-decisions.jsonl", "runtime.register"),
+        ("broker/broker-decisions.1.jsonl", "runtime.sequence"),
+    ] {
+        let records = rtk_env::read_json_lines(daemon.state.path().join(path)).unwrap();
+        for private in [name, marker] {
+            let canary = Canary::from_bytes(private.as_bytes().to_vec()).unwrap();
+            for record in &records {
+                canary.scan(&record.input).unwrap();
+                canary.scan(&record.decision).unwrap();
+            }
+        }
+        let mut observed: Vec<_> = records
+            .into_iter()
+            .filter(|r| r.machine == machine)
+            .collect();
+        if machine == "runtime.sequence" {
+            // A proposal is traced before the database transaction commits.
+            // Replay every attempt, including retries of the same position.
+            let place = |record: &rtk_env::TraceRecord| {
+                let RuntimeInput::Sequence {
+                    space: target,
+                    next,
+                    ..
+                } = rtk_codec::from_slice(&record.input).unwrap()
+                else {
+                    unreachable!()
+                };
+                (target == space).then_some(next.0)
+            };
+            observed.retain(|record| place(record).is_some());
+            let covers = |records: &[rtk_env::TraceRecord], through: u64| {
+                let mut position = 1;
+                for record in records {
+                    let next = place(record).unwrap();
+                    if next > through {
+                        continue;
+                    }
+                    if next < 2
+                        || next < position
+                        || next > position + 1
+                        || check_runtime_trace(std::slice::from_ref(record), &[machine]).is_err()
+                    {
+                        return false;
+                    }
+                    position = next;
+                }
+                position == through && through > 1
+            };
+            assert!(covers(&observed, result.seq.0));
+            // Another attempt at the first place, under different backpressure
+            // settings, can have made the same decision before rollback.
+            let first = &observed[0];
+            let mut input: RuntimeInput = rtk_codec::from_slice(&first.input).unwrap();
+            let RuntimeInput::Sequence { config, .. } = &mut input else {
+                unreachable!()
+            };
+            config.queue_limit += 1;
+            let attempt = rtk_env::TraceRecord::new(
+                machine,
+                rtk_codec::to_vec(&input).unwrap(),
+                first.decision.clone(),
+                first.at,
+            );
+            check_runtime_trace(std::slice::from_ref(&attempt), &[machine]).unwrap();
+            observed.insert(0, attempt);
+            assert!(covers(&observed, result.seq.0), "a rolled-back attempt");
+            observed[0].decision.clear();
+            assert!(
+                !covers(&observed, result.seq.0),
+                "wrong decision at a repeated place"
+            );
+            observed.remove(0);
+            if result.seq.0 > 2 {
+                assert!(covers(&observed, result.seq.0 - 1), "later work");
+            }
+            observed.retain(|record| place(record) != Some(result.seq.0));
+            assert!(!covers(&observed, result.seq.0), "missing last place");
+            continue;
+        }
+        let expected = vec![machine; reads];
+        check_runtime_trace(&observed, &expected).unwrap();
+        for (index, record) in observed.iter().enumerate() {
+            let RuntimeInput::Register(writes) = rtk_codec::from_slice(&record.input).unwrap()
+            else {
+                unreachable!()
+            };
+            if index + 1 == reads {
+                assert_eq!(writes, [(result.seq, false)]);
+            } else {
+                assert!(writes.is_empty());
+            }
+        }
+        observed.push(observed.last().unwrap().clone());
+        assert!(matches!(
+            check_runtime_trace(&observed, &expected),
+            Err(rtk_harness::Error::Trace {
+                kind: rtk_harness::TraceFailure::Machine,
+                ..
+            })
+        ));
+        observed.pop();
+        observed.last_mut().unwrap().decision.clear();
+        assert!(matches!(
+            check_runtime_trace(&observed, &expected),
+            Err(rtk_harness::Error::Trace {
+                kind: rtk_harness::TraceFailure::Decision,
+                ..
+            })
+        ));
+    }
 }

@@ -16,6 +16,7 @@ use rtk_types::{DeviceId, Generation, HasOutcome, Outcome, Param, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod audit;
 mod endpoint;
 mod journal_sqlite;
 mod label_records;
@@ -38,9 +39,9 @@ pub use primary_sqlite::{
     SpacePlacement, SqlitePrimaryStore, SqliteSequencedTxn, SqliteShardRouter,
 };
 pub use restore::{
-    EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore, decide_restore,
-    evidence_gap_id, evidence_gap_requests, inspect_journal, mark_evidence_gaps,
-    restore_refusal_from_record,
+    EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore, closed_after_id,
+    decide_restore, evidence_gap_id, evidence_gap_requests, inspect_journal, mark_evidence_gaps,
+    mark_witnessed_gaps, restore_refusal_from_record,
 };
 
 /// A holder of a sequencer lease. `BrokerId` is the protocol's stable broker identity and is
@@ -126,6 +127,9 @@ pub enum StoreError {
     /// A journal or database failed an integrity check.
     #[error("invalid storage state: {0}")]
     Invalid(String),
+    /// A record of a build newer than this one, which would misread it.
+    #[error("{0} {newer}", newer = rtk_codec::WRITTEN_BY_NEWER)]
+    Newer(String),
     /// An object of the journal does not carry the MAC of this broker, or of its cluster, for the
     /// place it was read from.
     #[error("the journal object {0} was not written with this broker's key")]
@@ -145,7 +149,7 @@ impl HasOutcome for StoreError {
             Self::Refused(outcome) => outcome.clone(),
             Self::Burned => Outcome::BurnedBeforeDelivery,
             Self::Compute(error) => error.outcome(),
-            Self::E1Unavailable => Outcome::CapabilityAbsent,
+            Self::E1Unavailable | Self::Newer(_) => Outcome::CapabilityAbsent,
             Self::DedupTooOld => Outcome::PolicyInputStale,
             Self::EvidenceGap => Outcome::OutcomeUnknown {
                 reason: Some(rtk_types::UnknownReason::EvidenceGap),
@@ -158,6 +162,21 @@ impl HasOutcome for StoreError {
                 parameter: *parameter,
             },
             Self::Invalid(_) | Self::Forged(_) | Self::Backend(_) => Outcome::Failed,
+        }
+    }
+
+    fn explanation(&self) -> Option<String> {
+        matches!(self, Self::Newer(_)).then(|| self.to_string())
+    }
+}
+
+impl StoreError {
+    /// Why the stored record `what` does not decode: a newer build wrote it, or it is damaged.
+    pub fn unreadable(what: &str, error: &rtk_codec::Error) -> Self {
+        if error.is_from_newer() {
+            Self::Newer(format!("stored {what}"))
+        } else {
+            Self::Invalid(format!("stored {what} does not decode: {error}"))
         }
     }
 }
@@ -238,9 +257,54 @@ pub trait JournalStore: Send + Sync {
     fn qualification(&self) -> Qualification;
 }
 
+/// Durability label for primary storage (§19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Durability {
+    /// Local, single-writer storage.
+    Local,
+    /// A PostgreSQL primary without observed replication. No failover promise.
+    Standalone,
+    /// `synchronous_commit=on` with a non-empty synchronous standby quorum.
+    SynchronousQuorum,
+    /// Acknowledged writes may be lost on failover; E1 is unavailable.
+    AsyncOnly,
+}
+
+impl Durability {
+    /// Whether this deployment can commit transactional internal effects.
+    pub const fn supports_e1(self) -> bool {
+        !matches!(self, Self::AsyncOnly)
+    }
+
+    /// Reject operations that depend on E1 when the deployment cannot provide it.
+    pub fn require_e1(self) -> StoreResult<()> {
+        if self.supports_e1() {
+            Ok(())
+        } else {
+            Err(StoreError::E1Unavailable)
+        }
+    }
+
+    /// The exact operator-facing label required by §19.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Local => "local storage",
+            Self::Standalone => "no replication observed; local durability only",
+            Self::SynchronousQuorum => "synchronous quorum",
+            Self::AsyncOnly => "acknowledged writes may be lost on failover",
+        }
+    }
+}
+
 /// The single write path for state sequenced in a space. All state that affects sequencing goes
 /// through these methods; direct table writes are private to each backend.
 pub trait PrimaryStore: Send + Sync {
+    /// Observe the primary independently of either journal. Replicated stores
+    /// must recheck this on the connection committing E1 work.
+    fn primary_durability(&self) -> impl Future<Output = StoreResult<Durability>> + Send {
+        async { Ok(Durability::Local) }
+    }
+
     /// Reads recorded claim candidates for restore reporting; never inferred from surviving journal entries.
     fn claims_since(
         &self,
@@ -294,6 +358,11 @@ pub trait PrimaryStore: Send + Sync {
 /// Methods available on a backend's sequenced transaction.
 /// Cancelling an in-flight operation invalidates this transaction.
 pub trait SequencedTxn: Sized + Send {
+    /// Require E1 through commit. Local transactions already have this property.
+    fn require_e1(&mut self) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Remove expired auxiliary state under the same sequencing fence as its updates.
     fn delete(
         &mut self,
@@ -411,7 +480,8 @@ pub struct SequencedItem {
 pub struct SeqClaim {
     /// Request this claim controls.
     pub request: rtk_types::RequestId,
-    /// Claim generation.
+    /// Zero is an accepted request awaiting its first lease. Its identity fields
+    /// identify the submitter and grant no execution authority.
     pub generation: Generation,
     pub executor: DeviceId,
     pub executor_key: rtk_crypto::VerifyingKey,
@@ -430,7 +500,7 @@ impl SeqClaim {
         bytes: &[u8],
     ) -> StoreResult<Self> {
         let claim: Self =
-            rtk_codec::from_slice(bytes).map_err(|e| StoreError::Invalid(e.to_string()))?;
+            rtk_codec::from_slice(bytes).map_err(|e| StoreError::unreadable("claim", &e))?;
         if claim.request != request
             || claim.generation != generation
             || claim.closed_at.is_some_and(|t| t < claim.claimable_at)

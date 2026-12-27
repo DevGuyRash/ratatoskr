@@ -77,6 +77,7 @@ pub(super) async fn dispatch(
             if let Some(required) = input.required_capabilities {
                 group.required = required.into_iter().collect();
             }
+            group.required_proven.extend(input.required_proven);
             if let Some(profile) = input.profile {
                 group.profile = profile_for(profile);
             }
@@ -177,6 +178,20 @@ pub(super) async fn dispatch(
                 }),
                 default_burn: Some(default_burn),
                 auditor: Some(input.auditor),
+                ..Default::default()
+            };
+            commit_policy(
+                operation,
+                input.space,
+                input.if_generation,
+                change,
+                &endpoint,
+            )
+            .await
+        }
+        (OperationId::SpacePolicySetThreshold, Request::SpacePolicySetThreshold(input)) => {
+            let change = rtk_sdk::space_management::PolicyChange {
+                approval_threshold: Some(input.threshold as usize),
                 ..Default::default()
             };
             commit_policy(
@@ -446,7 +461,12 @@ pub(super) fn template_for(
         "template.forum" => SpaceTemplate::Forum,
         "template.announce" => SpaceTemplate::Announce,
         "template.paste" => SpaceTemplate::Paste,
-        _ => return Err(Error::refused(Outcome::NotFound, "space template")),
+        _ => {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "Unknown template. This build cannot check an organization's template yet.",
+            ));
+        }
     };
     endpoint.release_template(template)
 }
@@ -579,13 +599,7 @@ async fn create(
     endpoint: &EndpointRuntime,
     context: &DispatchContext,
 ) -> Result<Value> {
-    let template = template_for(endpoint, &input.template)?;
-    let options = creation_options(endpoint, input).await?;
-    let kind = match template.template {
-        SpaceTemplate::Solo => SpaceKind::Solo,
-        SpaceTemplate::Direct => return Err(Error::malformed("direct template requires dm")),
-        _ => SpaceKind::Group,
-    };
+    let (template, kind, options) = creation_plan(endpoint, input).await?;
     let sdk = endpoint.endpoint();
     let client = endpoint.sequencer().await.ok();
     let created = match &client {
@@ -895,7 +909,7 @@ async fn auto_admit(
     )
     .await
 }
-/// A space as it is held here, with the revoked members that are still in it.
+/// A space as it is held here, with the members that have to leave and are still in it.
 async fn held(
     endpoint: &EndpointRuntime,
     space: rtk_types::SpaceId,
@@ -912,6 +926,7 @@ async fn held(
             reason: match member.reason {
                 rtk_sdk::DepartureReason::DeviceRemoved => RevokedReason::DeviceRemoved,
                 rtk_sdk::DepartureReason::Expelled => RevokedReason::Expelled,
+                rtk_sdk::DepartureReason::AttachmentEnded => RevokedReason::AttachmentEnded,
             },
         })
         .collect();
@@ -1285,6 +1300,24 @@ async fn not_done(
     }
 }
 
+pub(super) async fn creation_plan(
+    endpoint: &EndpointRuntime,
+    input: rtk_api::dto::SpaceCreateRequest,
+) -> Result<(
+    rtk_policy::TemplateDocument,
+    SpaceKind,
+    rtk_sdk::space_management::CreationOptions,
+)> {
+    let template = template_for(endpoint, &input.template)?;
+    let options = creation_options(endpoint, input).await?;
+    let kind = match template.template {
+        SpaceTemplate::Solo => SpaceKind::Solo,
+        SpaceTemplate::Direct => return Err(Error::malformed("direct template requires dm")),
+        _ => SpaceKind::Group,
+    };
+    Ok((template, kind, options))
+}
+
 async fn creation_options(
     endpoint: &EndpointRuntime,
     input: rtk_api::dto::SpaceCreateRequest,
@@ -1316,6 +1349,7 @@ async fn creation_options(
                 .burn_ceiling,
         )?,
         required: input.required_capabilities.into_iter().collect(),
+        required_proven: input.required_proven.into_iter().collect(),
         witness_keys,
         ..Default::default()
     };

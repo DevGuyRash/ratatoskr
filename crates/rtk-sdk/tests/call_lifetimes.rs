@@ -1,7 +1,7 @@
 //! Who may be in a call, for how long, and who hears of it (PRD §6.14, §4.3, §7.7, §11, §12.1),
 //! through the endpoint's public API: every rule that ends or changes a call is applied at its
 //! sequenced position, so every member holds the same call afterwards.
-#![cfg(all(unix, feature = "calls"))]
+#![cfg(feature = "calls")]
 mod common;
 use common::{Member, WAIT, eventually};
 #[path = "common/calls.rs"]
@@ -529,7 +529,7 @@ async fn a_started_call_is_announced_and_wakes_whom_it_asks_for() {
         panic!("a call announcement");
     };
     assert_eq!(
-        rtk_sdk::calls::announcement(payload),
+        rtk_sdk::calls::announcement(payload).as_deref(),
         Some("started a call")
     );
     end(message).await;
@@ -563,7 +563,7 @@ async fn a_recording_is_announced_to_every_member() {
     .await;
     let body = t.b.endpoint.body(recording).await.unwrap();
     assert_eq!(
-        rtk_sdk::calls::announcement(&body.payload),
+        rtk_sdk::calls::announcement(&body.payload).as_deref(),
         Some("started recording the call")
     );
     t.close().await;

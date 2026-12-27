@@ -586,3 +586,27 @@ async fn a_wake_for_somebody_outside_the_space_is_refused() {
     let id = send(&[t.bob.principal]).await.unwrap();
     t.a.wait_accepted(id, WAIT).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_and_over_budget_replies_stay_visible_without_another_badge() {
+    let clock = ManualClock::new(SystemClock.now());
+    let t = Team::new(Arc::new(clock.clone()), 447).await;
+    for n in 0..9 {
+        let original = t.alice_sends(text(t.space, t.thread, "status?")).await;
+        for repeat in 0..=usize::from(n == 0) {
+            let mut answer = text(t.space, t.thread, "ready");
+            answer.reply_to = Some(original);
+            let reply = t.bob_sends(answer).await;
+            let entry = t.alice.endpoint.inbox_entry(reply).await.unwrap().unwrap();
+            assert_eq!(entry.replied_to, n < 8 && repeat == 0);
+        }
+        assert_eq!(t.alice.endpoint.replied_to(original).await.unwrap(), n < 8);
+    }
+    clock.advance(DurationMs::from_secs(61));
+    let original = t.alice_sends(text(t.space, t.thread, "again?")).await;
+    let mut answer = text(t.space, t.thread, "yes");
+    answer.reply_to = Some(original);
+    t.bob_sends(answer).await;
+    assert!(t.alice.endpoint.replied_to(original).await.unwrap());
+    t.close().await;
+}

@@ -130,7 +130,7 @@ impl Fixtures {
 }
 #[derive(Default)]
 pub(super) struct External {
-    calls: Vec<ExtKey>,
+    pub(super) calls: Vec<ExtKey>,
     pub(super) effects: Vec<ExtKey>,
 }
 impl External {
@@ -1967,11 +1967,11 @@ impl World {
                 handed_to_reconciler: self.reconciler[i],
             })
             .collect();
-        let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        let digest = case_digest(
             trace_digest(self.driver.records())?,
             &self.captures,
             self.schedule,
-        ))?);
+        )?;
         Ok(CaseReport {
             seed: self.seed,
             schedule: self.schedule,
@@ -2002,10 +2002,26 @@ pub(crate) fn run(seed: u64, schedule: FaultSchedule) -> Result<CaseReport, Erro
     }
     world.finish()
 }
+fn case_digest(
+    trace: [u8; 32],
+    captures: &[Capture],
+    schedule: FaultSchedule,
+) -> Result<[u8; 32], Error> {
+    Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        trace, captures, schedule,
+    ))?))
+}
 pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> {
     let mut rng = SeededRng::from_u64(case.seed);
     let fixtures = Fixtures::new(&mut rng)?;
-    crate::check_trace(&case.trace, &fixtures.private)
+    let check = crate::check_trace(&case.trace, &fixtures.private)?;
+    if case_digest(check.digest, &case.captures, case.schedule)? != case.trace_digest {
+        return Err(Error::Trace {
+            index: check.records,
+            kind: crate::TraceFailure::Digest,
+        });
+    }
+    Ok(check)
 }
 
 /// Whole-scenario paths this model does not exercise.

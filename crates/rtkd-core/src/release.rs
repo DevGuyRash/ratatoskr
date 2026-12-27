@@ -26,6 +26,8 @@ pub struct ReleaseConfiguration {
 pub struct ReleasePackage {
     pub update: rtk_kt::ReleaseUpdate,
     pub rotations: Vec<(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_changes: Vec<rtk_kt::TrustChange>,
     /// As in [`ReleaseRecord`]: installations that skipped releases need another proof each.
     pub consistency: BTreeMap<u64, Vec<u8>>,
     #[serde(with = "serde_bytes")]
@@ -40,6 +42,9 @@ pub(crate) const MAX_PACKAGE: usize = 512 * 1024 * 1024;
 pub struct ReleaseRecord {
     pub update: rtk_kt::ReleaseUpdate,
     pub rotations: Vec<(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)>,
+    /// Every change of the log or its witnesses there was, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_changes: Vec<rtk_kt::TrustChange>,
     /// The proof that the log grew from an earlier head, by that head's size: an installation may
     /// have seen any release before this one last.
     pub consistency: BTreeMap<u64, Vec<u8>>,
@@ -51,6 +56,9 @@ pub struct Verified {
     #[serde(flatten)]
     pub artifact: rtk_kt::ReleaseArtifact,
     pub evidence: rtk_kt::ReleaseEvidence,
+    /// The log that this installation trusts from now on, where the release changed that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_trust: Option<String>,
 }
 impl Verified {
     /// The same in words, as of `now`.
@@ -61,8 +69,14 @@ impl Verified {
             .iter()
             .map(|key| data_encoding::HEXLOWER.encode(&key.to_bytes()[..8]))
             .collect();
+        let changed = self.new_trust.as_ref().map_or_else(String::new, |origin| {
+            format!(
+                "The release signers changed what this installation trusts: the log is now \
+                 {origin:?}.\n"
+            )
+        });
         format!(
-            "Release {}: signed by {} release signers ({}), {} required. Logged as entry {}, \
+            "{changed}Release {}: signed by {} release signers ({}), {} required. Logged as entry {}, \
              which {} confirmed at most {} minutes ago.",
             self.artifact.version,
             keys.len(),
@@ -80,19 +94,21 @@ impl Verified {
 /// [`accept`] for a release handed over as files. Exactly the artifact accepted last needs no new
 /// proof there, so that an installation can be tried again. A download gets no such leave: a
 /// server that keeps offering the installed release has to show that it still is the newest.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn accept_file(
     channel: &mut rtk_kt::ReleaseChannel,
+    given: &rtk_kt::ReleaseTrust,
     record: &ReleaseRecord,
     artifact: &[u8],
     now: rtk_types::Timestamp,
 ) -> Result<()> {
+    follow(channel, given, record, now)?;
     if channel.accepted().map_err(domain)?.is_some_and(|accepted| {
         accepted == record.update.artifact && accepted.digest == rtk_crypto::sha256(artifact)
     }) {
         return Ok(());
     }
-    accept(channel, record, artifact, now).map(|_| ())
+    accept_followed(channel, record, artifact, now).map(|_| ())
 }
 
 /// The one rule for what may be installed (§7.8): the threshold of the signers in force, a fresh
@@ -100,16 +116,22 @@ pub(crate) fn accept_file(
 /// the accepted one without a signed downgrade. Accepting it moves the rollback floor.
 pub(crate) fn accept(
     channel: &mut rtk_kt::ReleaseChannel,
+    given: &rtk_kt::ReleaseTrust,
     record: &ReleaseRecord,
     artifact: &[u8],
     now: rtk_types::Timestamp,
 ) -> Result<rtk_kt::ReleaseEvidence> {
-    if record.rotations.len() > 32 {
-        return Err(Error::malformed("release rotations"));
-    }
-    for (next, signatures) in &record.rotations {
-        channel.rotate(next, signatures).map_err(domain)?;
-    }
+    follow(channel, given, record, now)?;
+    accept_followed(channel, record, artifact, now)
+}
+
+/// [`accept`], once the changes in `record` are in force.
+fn accept_followed(
+    channel: &mut rtk_kt::ReleaseChannel,
+    record: &ReleaseRecord,
+    artifact: &[u8],
+    now: rtk_types::Timestamp,
+) -> Result<rtk_kt::ReleaseEvidence> {
     let mut update = record.update.clone();
     if let Some(seen) = channel.log_size().map_err(domain)?
         && let Some(proof) = record.consistency.get(&seen)
@@ -117,6 +139,45 @@ pub(crate) fn accept(
         update.consistency_proof = proof.to_vec();
     }
     channel.accept(&update, artifact, now).map_err(domain)
+}
+
+/// Take on the changes of signers, log and witnesses that `record` carries and the signers in
+/// force authorized (§7.8, §25 A2). The rotations come first, so that a signer who was removed no
+/// longer counts for a change of the trust. Afterwards `given`, the trust that the installer's
+/// file names, has to be one this installation has come to by itself: a new file alone moves
+/// nobody to another trust.
+fn follow(
+    channel: &mut rtk_kt::ReleaseChannel,
+    given: &rtk_kt::ReleaseTrust,
+    record: &ReleaseRecord,
+    now: rtk_types::Timestamp,
+) -> Result<()> {
+    if record.rotations.len() > 32 || record.trust_changes.len() > 32 {
+        return Err(Error::malformed("release rotations or trust changes"));
+    }
+    for (next, signatures) in &record.rotations {
+        channel.rotate(next, signatures).map_err(domain)?;
+    }
+    for change in &record.trust_changes {
+        channel.change_trust(change, now).map_err(domain)?;
+    }
+    if !channel.has_trusted(given).map_err(domain)? {
+        return Err(Error::denied(
+            "the release trust given is not the one pinned here, and no change that the release signers signed leads to it",
+        ));
+    }
+    Ok(())
+}
+
+/// The channel at `database` under the trust it holds, or under `first` if it holds none.
+pub(crate) fn open(
+    database: &Path,
+    first: &rtk_kt::ReleaseTrust,
+) -> Result<rtk_kt::ReleaseChannel> {
+    if let Some(channel) = rtk_kt::ReleaseChannel::reopen(database).map_err(domain)? {
+        return Ok(channel);
+    }
+    rtk_kt::ReleaseChannel::open(database, first.clone()).map_err(domain)
 }
 
 /// Check that `destination` still holds the release its channel accepted (PRD §25 B2): the
@@ -284,8 +345,8 @@ pub(crate) async fn refresh(
             },
         )
         .map_err(|_| Error::malformed("release package"))?;
-        let mut channel =
-            rtk_kt::ReleaseChannel::open(state.join("release.db"), config.trust).map_err(domain)?;
+        let mut channel = open(&state.join("release.db"), &config.trust)?;
+        let before = channel.trust().clone();
         if channel.accepted().map_err(domain)?.is_none() {
             let installer = channel
                 .installed_artifact()
@@ -315,15 +376,17 @@ pub(crate) async fn refresh(
         let ReleasePackage {
             update,
             rotations,
+            trust_changes,
             consistency,
             artifact,
         } = package;
         let record = ReleaseRecord {
             update,
             rotations,
+            trust_changes,
             consistency,
         };
-        let evidence = accept(&mut channel, &record, &artifact, now)?;
+        let evidence = accept(&mut channel, &config.trust, &record, &artifact, now)?;
         let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -343,6 +406,7 @@ pub(crate) async fn refresh(
         Ok(Verified {
             artifact: record.update.artifact,
             evidence,
+            new_trust: (*channel.trust() != before).then(|| channel.trust().origin.clone()),
         })
     })
     .map_err(domain)?

@@ -70,7 +70,7 @@ impl Socket {
         tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-calls", "rtk-forwarder"))
             .await
             .unwrap();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rtk_testkit::private_tempdir().unwrap();
         let path = directory.path().join("api.sock");
         let runtime = Arc::new(
             rtkd_core::endpoint::EndpointRuntime::from_endpoint(
@@ -123,7 +123,7 @@ impl Socket {
         context.resume_calls().await;
         let server = LocalApi::bind(
             &path,
-            nix::unistd::geteuid().as_raw(),
+            rtk_ipc::current_user_id(),
             tokens,
             Arc::new(Executor(context)),
             &Default::default(),
@@ -133,7 +133,7 @@ impl Socket {
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
-        let mut client = rtk_api::LocalClient::new(path, nix::unistd::geteuid().as_raw());
+        let mut client = rtk_api::LocalClient::new(path, rtk_ipc::current_user_id());
         client.set_token(token.authorization_header());
         Self {
             client,

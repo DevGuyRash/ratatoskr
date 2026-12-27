@@ -6,6 +6,8 @@
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtk-calls/tests/common/forwarder.rs"]
+mod forwarder;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 mod support;
@@ -59,21 +61,33 @@ async fn pair() -> Pair {
 
 /// [`pair`], with `more` daemons of the same org that are in no space of theirs.
 async fn pair_and(more: usize) -> (Pair, Vec<(Daemon, PrincipalId)>) {
-    paired(more, true).await
+    paired("", more, true).await
 }
 
-/// [`pair_and`]. Without `introduced` they know each other by the broker's own log alone, which
-/// `rtk connect` gives a person as well and whoever posts into a link's box needs.
-async fn paired(more: usize, introduced: bool) -> (Pair, Vec<(Daemon, PrincipalId)>) {
+/// [`pair_and`], with these further `calls` settings in every daemon's configuration. Without
+/// `introduced` they know each other by the broker's own log alone, which `rtk connect` gives a
+/// person as well and whoever posts into a link's box needs.
+async fn paired(calls: &str, more: usize, introduced: bool) -> (Pair, Vec<(Daemon, PrincipalId)>) {
+    transport_pair(calls, more, introduced, None).await
+}
+
+async fn transport_pair(
+    calls: &str,
+    more: usize,
+    introduced: bool,
+    faults: Option<&str>,
+) -> (Pair, Vec<(Daemon, PrincipalId)>) {
     let media = support::binary("rtk-calls", "rtk-calls-media").await;
     support::binary("rtk-calls", "rtk-forwarder").await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let config = format!(
-        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n",
+        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n{calls}",
         media.parent().unwrap()
     );
     let configs = vec![config.as_str(); 2 + more];
-    let (mut daemons, broker, remote) = if introduced {
+    let (mut daemons, broker, remote) = if let Some(faults) = faults {
+        provisioned::restricted_team(&env, &configs, faults).await
+    } else if introduced {
         provisioned::team(&env, &configs).await
     } else {
         provisioned::strangers(&env, &configs).await
@@ -96,6 +110,7 @@ async fn paired(more: usize, introduced: bool) -> (Pair, Vec<(Daemon, PrincipalI
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec!["call.sframe".parse().unwrap()],
+        required_proven: Vec::new(),
         retention: None,
         policy: Some(policy),
         profile: CryptoProfile::Standard,
@@ -250,6 +265,10 @@ impl Pair {
     }
 
     async fn has(&self, who: &Daemon, text: &str) -> bool {
+        self.message(who, text).await.is_some()
+    }
+
+    async fn message(&self, who: &Daemon, text: &str) -> Option<rtk_types::MessageRef> {
         let search = SearchRequest {
             space: Some(self.space),
             query: text.into(),
@@ -260,7 +279,8 @@ impl Pair {
         };
         let found = completed(who.call::<ops::MessageSearch>(&search).await);
         let mut items = found.items.iter();
-        items.any(|item| item.text.as_deref() == Some(text))
+        let found = items.find(|item| item.text.as_deref() == Some(text));
+        found.map(|item| item.message)
     }
 
     async fn may(&self, who: PrincipalId, operation: &str, daemon: &Daemon) -> bool {
@@ -474,6 +494,82 @@ async fn a_person_admitted_during_a_call_finds_it_and_is_heard_in_it() {
     assert!(pair.may(bob, "send", &pair.bob).await);
 }
 
+/// Somebody who is in no space of theirs forwards the call (PRD §6.14): the operator grants Alice
+/// access with the shipped program, and her daemon starts no forwarder of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
+    let program = support::binary("rtk-calls", "rtk-forwarder").await;
+    let mut service = forwarder::Service::start(&program, None);
+    let access = service.grant("alice");
+    let (pair, _) = paired(&format!("forwarder_access={access:?}\n"), 0, true).await;
+    let [(alice, alice_device), (bob, bob_device)] = pair.people;
+    pair.bob_joins().await;
+    let role = serde_json::json!({
+        "space": pair.space,
+        "role": "callers",
+        "if_generation": 0,
+        "rights": ["call:start", "call:join"],
+        "constraints": [],
+        "holders": [alice, bob],
+        "parents": [],
+        "expires": null,
+        "reason": "calls for the team",
+    })
+    .to_string();
+    let (status, reply) = pair
+        .alice
+        .cli(&["role", "create", "--args", &role], None)
+        .await;
+    assert_eq!(status.code(), Some(8), "{reply}");
+    for daemon in [&pair.alice, &pair.bob] {
+        until("both may call", || async {
+            pair.may(alice, "call:start", daemon).await && pair.may(bob, "call:join", daemon).await
+        })
+        .await;
+    }
+    let page = PageRequest {
+        space: Some(pair.space),
+        ..Default::default()
+    };
+    let threads = completed(pair.alice.call::<ops::ThreadList>(&page).await);
+    let start = CallStartRequest {
+        space: pair.space,
+        thread: threads.items[0].thread,
+        hidden_speaking: true,
+        wake: Default::default(),
+        wake_targets: vec![],
+    };
+    let started = completed(pair.alice.call::<ops::CallStart>(&start).await).call;
+    let call = CallRequest {
+        announcement: started.announcement,
+    };
+    until("Bob sees the call", || async {
+        let calls = completed(pair.bob.call::<ops::CallList>(&page).await);
+        calls.items.len() == 1
+    })
+    .await;
+    // Before he joins, his inbox tells him who will see him connect.
+    let told = format!("started a call that {} forwards", forwarder::OPERATOR);
+    until("Bob is told who forwards it", || async {
+        let (_, inbox) = pair.bob.cli(&["inbox"], None).await;
+        inbox.to_string().contains(&told)
+    })
+    .await;
+    completed(pair.alice.call::<ops::CallJoin>(&call).await);
+    completed(pair.bob.call::<ops::CallJoin>(&call).await);
+    heard(&pair.alice, alice_device, &pair.bob, &call).await;
+    heard(&pair.bob, bob_device, &pair.alice, &call).await;
+    // Nobody else forwards it: it ends with that program.
+    service.end();
+    for daemon in [&pair.alice, &pair.bob] {
+        until("the call is over", || async {
+            let calls = completed(daemon.call::<ops::CallList>(&page).await);
+            calls.items.is_empty()
+        })
+        .await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
     let mut pair = pair().await;
@@ -486,6 +582,7 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
         discoverability: None,
         retention: None,
         required_capabilities: None,
+        required_proven: Vec::new(),
         policy: None,
         profile: None,
         history_policy: None,
@@ -496,6 +593,28 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
         goes_public: false,
         register_writers: None,
     };
+    let other = pair.view(&pair.bob).await;
+    assert!(
+        other
+            .label_text
+            .contains("its own claim of capability support")
+    );
+    assert!(
+        other
+            .required_capabilities
+            .iter()
+            .any(|id| id.as_str() == "call.sframe")
+    );
+    let mut strict = update.clone();
+    strict.required_proven.push("call.sframe".parse().unwrap());
+    let response = pair.alice.call::<ops::SpaceUpdate>(&strict).await;
+    assert!(matches!(response.reply, Reply::Reported {
+        outcome: Outcome::UnsupportedRequirement { id }, ..
+    } if id.as_str() == "call.sframe"));
+    assert_eq!(
+        pair.view(&pair.alice).await.policy_generation,
+        update.if_generation
+    );
     completed(pair.alice.call::<ops::SpaceUpdate>(&update).await);
     // The daemons compare by themselves, and what waited for that leaves.
     pair.alice_says("while bob answers", 1).await;
@@ -520,6 +639,103 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
     pair.bob.restart().await;
     up(&pair.bob, &pair.remote).await;
     pair.bob_reads("while bob is away").await;
+}
+
+/// A member admitted without history can still find and close a standing disclosure (§13.8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_administrator_ends_a_link_from_the_room_indicator() {
+    let pair = pair().await;
+    let space = pair.space;
+    let expiry =
+        rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_hours(2));
+    let created = completed(
+        pair.alice
+            .call::<ops::LinkCreate>(&LinkCreateRequest {
+                passphrase_transfer: None,
+                uses: Some(3),
+                shortener: None,
+                space,
+                level: rtk_types::LinkLevel::L1,
+                verb: rtk_policy::LinkVerb::Post,
+                mode: rtk_policy::RetrievalMode::Repeatable,
+                messages: vec![],
+                expiry,
+                rights: vec![],
+                gateway: None,
+                approval: None,
+                gateway_endpoint: None,
+                secret_intake: None,
+                join: None,
+                enroll: None,
+            })
+            .await,
+    );
+    let link = created.link;
+    pair.bob_joins().await;
+    let indicator = completed(
+        pair.bob
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(indicator.contains("1 live sealed link"));
+    assert!(indicator.contains(&link.to_string()));
+    assert!(indicator.contains(&expiry.rfc3339()));
+    let view = completed(pair.bob.call::<ops::LinkGet>(&LinkRequest { link }).await);
+    assert!(view.credential_transfer.is_none());
+    assert!(!view.public_url.contains('#'));
+
+    let principal = pair.people[1].0;
+    let role = RoleWriteRequest {
+        space,
+        role: "administrators".into(),
+        if_generation: rtk_types::Generation(0),
+        rights: vec![rtk_policy::Right::new("space:admin").unwrap()],
+        constraints: vec![],
+        holders: vec![principal],
+        parents: vec![],
+        expires: None,
+        reason: "manage outstanding links".into(),
+        stop: vec![],
+    };
+    let response = pair.alice.call::<ops::RoleCreate>(&role).await;
+    assert!(matches!(
+        response.reply,
+        Reply::Reported {
+            outcome: Outcome::DurablyQueued,
+            ..
+        }
+    ));
+    until("the new member administers the space", || async {
+        let request = AuthorityRequest {
+            space,
+            principal,
+            operation: None,
+            thread: None,
+        };
+        completed(pair.bob.call::<ops::AuthorityGet>(&request).await)
+            .rights
+            .iter()
+            .any(|r| r.as_str() == "space:admin")
+    })
+    .await;
+    completed(
+        pair.bob
+            .call::<ops::LinkRevoke>(&LinkRevokeRequest {
+                link,
+                remove_guests: false,
+            })
+            .await,
+    );
+    assert!(completed(pair.alice.call::<ops::LinkGet>(&LinkRequest { link }).await).revoked);
+    let after = completed(
+        pair.bob
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(!after.contains(&link.to_string()));
+    assert!(!after.contains("unverified"));
 }
 
 /// A secret drop box in the pair's space for `creator`, by its URL.
@@ -583,7 +799,7 @@ fn deposited(daemon: &Daemon) -> Vec<rtk_types::SecretHandleId> {
     records
         .filter_map(|record| {
             let path = record.unwrap().path();
-            path.file_stem()?.to_str()?.parse().ok()
+            rtk_types::SecretHandleId::from_bare_str(path.file_stem()?.to_str()?).ok()
         })
         .collect()
 }
@@ -650,7 +866,7 @@ async fn custodian_ledger(
 /// is told of the secret in no space, so its custodian does not keep it either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
-    let (mut pair, _) = paired(0, false).await;
+    let (mut pair, _) = paired("", 0, false).await;
     pair.bob_joins().await;
     let (bob, _) = pair.people[1];
     let role = serde_json::json!({
@@ -731,6 +947,64 @@ fn copy_state(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+/// What happened while a daemon was off reaches the person when it is on again: that a message of
+/// theirs arrived (PRD §9.2), and that they were removed from the space, by whom (§4.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_that_was_off_tells_what_arrived_and_who_removed_it() {
+    let mut pair = pair().await;
+    pair.bob_joins().await;
+    drop(pair.bob.process.take());
+    pair.alice_says("before Alice goes", 100).await;
+    pair.reads(&pair.alice, "before Alice goes").await;
+    drop(pair.alice.process.take());
+
+    pair.bob.restart().await;
+    up(&pair.bob, &pair.remote).await;
+    pair.bob_reads("before Alice goes").await;
+    // His daemon reports what it read within its next pass. Nobody is there who could show it.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    drop(pair.bob.process.take());
+
+    pair.alice.restart().await;
+    up(&pair.alice, &pair.remote).await;
+    let message = pair
+        .message(&pair.alice, "before Alice goes")
+        .await
+        .unwrap();
+    let ask = ExplainRequest {
+        target: ExplainTarget::Message(message),
+        diagram: false,
+    };
+    until("Alice learns that Bob's device has it", || async {
+        let told = completed(pair.alice.call::<ops::Explain>(&ask).await);
+        told.receipts.iter().any(|receipt| {
+            receipt.kind == "delivered-to-endpoint" && receipt.device == pair.people[1].1
+        })
+    })
+    .await;
+
+    let gone = RemoveRequest {
+        space: pair.space,
+        principal: pair.people[1].0,
+        device: None,
+    };
+    completed(pair.alice.call::<ops::SpaceRemove>(&gone).await);
+    pair.bob.restart().await;
+    up(&pair.bob, &pair.remote).await;
+    until("Bob's daemon tells of the removal", || async {
+        let status = completed(pair.bob.call::<ops::DaemonStatus>(&Empty {}).await);
+        status.removals.iter().any(|removed| {
+            removed.space == pair.space
+                && removed.removal.signed
+                && removed.removal.by == Some(pair.people[0].0)
+        })
+    })
+    .await;
+    let view = pair.view(&pair.bob).await;
+    assert!(view.removed);
+    assert!(view.removal.unwrap().meaning.contains("signed that"));
+}
+
 /// PRD §4.6 step 1: an epoch that commits still waiting for the device explain is no sign of a
 /// restore. Bob's daemon is off for a night in which somebody joins and leaves, a role changes and
 /// Alice writes. It starts and goes on: it reads what was written that night, which a device
@@ -778,4 +1052,28 @@ async fn a_daemon_off_overnight_goes_on_and_an_older_copy_of_it_is_readmitted() 
     // His fresh leaf opens nothing from before it: had he passed for a device that was merely off,
     // he would have read this.
     assert!(!pair.has(&pair.bob, "written in night 2").await);
+}
+
+/// PRD §5. Same provision, join and two-way conversation with each live binding
+/// as the only one the broker will serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemons_deliver_over_wss_long_poll_and_events() {
+    for faults in [
+        "broker.block_hello=error",
+        "broker.block_upgrade=error",
+        "broker.block_upgrade=error,broker.block_poll=error",
+    ] {
+        let (pair, _) = transport_pair("", 0, true, Some(faults)).await;
+        pair.bob_joins().await;
+        assert_eq!(
+            pair.alice_says("a question", 71).await,
+            Outcome::DurablyQueued
+        );
+        pair.bob_reads("a question").await;
+        assert_eq!(
+            pair.says(&pair.bob, "an answer", 72).await,
+            Outcome::DurablyQueued
+        );
+        pair.reads(&pair.alice, "an answer").await;
+    }
 }

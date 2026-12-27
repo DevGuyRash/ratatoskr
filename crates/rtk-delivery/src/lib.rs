@@ -35,10 +35,11 @@ mod safety;
 pub use safety::{InterruptReport, SafetyCommand, SafetyView};
 mod retry;
 mod sequencer;
+pub mod trace;
 
 pub use approval::{
     ApprovalBook, ApprovalCandidate, ApprovalContext, ApprovalPlan, ProgressBook, ReactionBook,
-    ReactionSemantics, progress, reaction_semantics,
+    ReactionSemantics, progress, progress_burn, reaction_semantics,
 };
 pub use budget::{
     BudgetId, BudgetLedger, BudgetMode, CostInput, CredentialControl, DefensibleCost, PriceTable,
@@ -92,7 +93,7 @@ pub use request::{
     LifecycleEvent, RequestAdmission, RequestBook, RequestLifecycle, RequestState,
     validate_request_admission,
 };
-pub use retry::{RetryDecision, RetryPolicy, retry_after};
+pub use retry::{RetryDecision, RetryPolicy, retry_after, retry_with_samples};
 pub use sequencer::{
     Acceptance, ParentAncestry, SendKey, SendRequest, Sequencer, SequencerConfig,
     SequencerDecision, StoredAcceptance, accept_generation, validate_ancestry,

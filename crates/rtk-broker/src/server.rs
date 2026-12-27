@@ -53,6 +53,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::Liveness;
+use crate::lanes::{Lanes, Placed};
 use crate::limits::Subject;
 use crate::router::LinkAnswer;
 use crate::router::Router;
@@ -528,6 +529,18 @@ where
     let browser = origin.is_some();
     let mut response = match (method, path.as_str()) {
         (Method::OPTIONS, _) if browser => preflight(),
+        // Real-runtime transport faults (§15.4), before any session state changes.
+        (Method::GET, "/v1/ws") if rtk_env::failpoint!("broker.block_upgrade").is_err() => {
+            not_found()
+        }
+        (Method::GET, "/v1/poll") if rtk_env::failpoint!("broker.block_poll").is_err() => {
+            not_found()
+        }
+        (Method::POST, "/v1/session/hello")
+            if rtk_env::failpoint!("broker.block_hello").is_err() =>
+        {
+            not_found()
+        }
         (Method::GET, "/v1/ws") => websocket(server, request, &conn),
         (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
         (Method::POST, "/v1/session/prove") => {
@@ -579,10 +592,12 @@ where
         Ok(body) => body,
         Err(refused) => return refused.response(),
     };
-    let result = decode_frame(&body, limit)
-        .and_then(|frame| Ok(frame.open::<ClientHello>()?))
-        .and_then(|hello| server.sessions.hello(&server.shared, hello))
-        .and_then(|challenge| Ok(Frame::wrap(0, &challenge)?));
+    let result: BrokerResult<Frame> = async {
+        let hello = decode_frame(&body, limit)?.open::<ClientHello>()?;
+        let challenge = server.sessions.hello(&server.shared, hello).await?;
+        Ok(Frame::wrap(0, &challenge)?)
+    }
+    .await;
     match result {
         Ok(frame) => frame_response(&frame),
         Err(error) => frame_response(&refusal(&error)),
@@ -723,6 +738,14 @@ where
     let budget = server.shared.limits.max_body_bytes;
     let retry_after = rtk_types::DurationMs::from_millis(server.shared.limits.retry_after_ms);
     let mut size = 0usize;
+    // A signed opt-in preserves synchronous answers for request-only clients.
+    let lanes = ((server.shared.federation.is_some() || server.shared.metadata.is_some())
+        && query_value(&parts.uri, "live") == Some("1"))
+    .then(|| {
+        session
+            .http_lanes
+            .get_or_init(|| crate::lanes::HttpLanes::start(&server, &session))
+    });
     let mut responses = Vec::new();
     for frame in requests {
         // A request in the batch after the session ended (a `session.close` earlier in the
@@ -737,6 +760,18 @@ where
             responses.push(answer);
             continue;
         }
+        let frame = if let Some(lanes) = lanes {
+            match lanes.place(&server.shared.limits, frame).await {
+                Placed::Here(frame) => frame,
+                Placed::Waits => continue,
+                Placed::Full(reply) => {
+                    responses.push(reply);
+                    continue;
+                }
+            }
+        } else {
+            frame
+        };
         for response in dispatch(
             &server.shared,
             &server.sessions,
@@ -969,7 +1004,7 @@ where
     }
 }
 
-fn directory<P, J>(
+async fn directory<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
     ip: IpAddr,
@@ -1007,7 +1042,10 @@ where
         return not_found();
     }
     let query = percent_decode(query);
-    let cards = shared.directory.search(&query);
+    let mut cards = shared.directory.search(&query);
+    if let Some(policy) = &shared.metadata {
+        policy.rank(&mut cards).await;
+    }
     match rtk_codec::to_vec(&cards) {
         Ok(bytes) => respond(
             StatusCode::OK,
@@ -1041,6 +1079,19 @@ where
         ));
     }
     match (method, path.as_str()) {
+        (Method::GET, "/v1/status") => {
+            let (status, label, e1) =
+                match server.shared.journals.primary.primary_durability().await {
+                    Ok(d) => (StatusCode::OK, d.label(), d.supports_e1()),
+                    Err(_) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "primary durability unknown",
+                        false,
+                    ),
+                };
+            let body = serde_json::json!({"primary_durability": label, "e1": e1});
+            respond(status, "application/json", Bytes::from(body.to_string()))
+        }
         (Method::GET, "/v1/operator-statement") => respond(
             StatusCode::OK,
             "application/vnd.ratatoskr.operator-statement",
@@ -1054,7 +1105,7 @@ where
             ),
             None => not_found(),
         },
-        (Method::GET, "/v1/directory") => directory(server, request, ip, relayed),
+        (Method::GET, "/v1/directory") => directory(server, request, ip, relayed).await,
         (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
@@ -1225,7 +1276,17 @@ where
     let Ok(appeal) = decode_body::<crate::wire::RecoveryAppeal>(&body) else {
         return not_found();
     };
-    match crate::identity::appeal(shared, appeal).await {
+    use crate::wire::RecoveryAppeal;
+    let changed = match &appeal {
+        RecoveryAppeal::Read(_) => None,
+        RecoveryAppeal::Object(veto) => Some(veto.statement.principal),
+        RecoveryAppeal::Remove { removal, .. } => Some(removal.statement.principal),
+    };
+    let answered = crate::identity::appeal(shared, appeal).await;
+    if let (Some(principal), Ok(_)) = (changed, &answered) {
+        crate::identity::followed(shared, principal).await;
+    }
+    match answered {
         Ok(entries) => match rtk_codec::to_vec(&entries) {
             Ok(bytes) => respond(StatusCode::OK, "application/octet-stream", bytes.into()),
             Err(_) => not_found(),
@@ -1440,7 +1501,7 @@ where
     }
     let reply = tokio::select! {
         () = shared.cancel.cancelled() => return closing(not_found()),
-        reply = service.exchange(ip, Bytes::from_owner(body)) => match reply {
+        reply = exchanged(shared, service, ip, Bytes::from_owner(body)) => match reply {
             Ok(reply) => reply,
             Err(error) => return enrollment_failure(error),
         },
@@ -1457,6 +1518,30 @@ where
         "application/octet-stream",
         Bytes::from_owner(reply.body),
     )
+}
+
+/// The authority's answer to an enrollment step, once it has read what the answer rests on: a
+/// recovery by a code that its owner replaced a moment ago is refused (§4.6).
+async fn exchanged<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    service: &Arc<dyn crate::DeviceCodeService>,
+    ip: IpAddr,
+    step: Bytes,
+) -> crate::BrokerResult<crate::DeviceCodeReply>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let reply = service.exchange(ip, step.clone()).await?;
+    let Some(principal) = reply.unread else {
+        return Ok(reply);
+    };
+    crate::identity::follow(shared, principal).await?;
+    let reply = service.exchange(ip, step).await?;
+    match reply.unread {
+        None => Ok(reply),
+        Some(_) => Err(BrokerError::refused(Outcome::TargetUnavailable)),
+    }
 }
 
 async fn kt_lookup<P, J>(
@@ -1906,11 +1991,12 @@ where
             }
             match frame.op.as_str() {
                 core_ops::SESSION_HELLO => {
-                    let reply = frame
-                        .open::<ClientHello>()
-                        .map_err(BrokerError::from)
-                        .and_then(|hello| server.sessions.hello(&shared, hello))
-                        .and_then(|challenge| Ok(Frame::wrap(frame.corr, &challenge)?));
+                    let reply: BrokerResult<Frame> = async {
+                        let hello = frame.open::<ClientHello>()?;
+                        let challenge = server.sessions.hello(&shared, hello).await?;
+                        Ok(Frame::wrap(frame.corr, &challenge)?)
+                    }
+                    .await;
                     let reply = reply.unwrap_or_else(|error| refusal(&error));
                     ws_send(&mut ws, &reply, write_timeout).await?;
                 }
@@ -1982,6 +2068,7 @@ where
     let mut last_heard = tokio::time::Instant::now();
     let mut probes: Probes = Vec::new();
     let mut delivery_changed = session.delivery_changed.subscribe();
+    let mut lanes = Lanes::default();
     loop {
         if session.ended(shared.now()).is_some() {
             return Ok(());
@@ -2001,7 +2088,12 @@ where
             message = ws.next() => {
                 let Some(message) = message else { return Ok(()) };
                 last_heard = tokio::time::Instant::now();
-                handle_message(server, ws, session, message, &mut probes).await?;
+                handle_message(server, ws, session, message, &mut probes, &mut lanes).await?;
+            }
+            Some(answers) = lanes.answers(server, session) => {
+                for answer in answers? {
+                    ws_send(ws, &answer, write_timeout).await?;
+                }
             }
             _ = delivery_changed.changed() => {}
             () = async {
@@ -2054,6 +2146,7 @@ async fn handle_message<P, J, S>(
     session: &Arc<Session>,
     message: Result<Message, tokio_tungstenite::tungstenite::Error>,
     probes: &mut Probes,
+    lanes: &mut Lanes,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -2089,9 +2182,14 @@ where
                 if session.ended(shared.now()).is_some() {
                     return Ok(());
                 }
-                for response in
-                    dispatch(shared, &server.sessions, &server.router, session, frame).await
-                {
+                let responses = match lanes.place(server, session, frame).await {
+                    Placed::Here(frame) => {
+                        dispatch(shared, &server.sessions, &server.router, session, frame).await
+                    }
+                    Placed::Waits => Vec::new(),
+                    Placed::Full(answer) => vec![answer],
+                };
+                for response in responses {
                     ws_send(ws, &response, write_timeout).await?;
                 }
             }

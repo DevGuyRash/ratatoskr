@@ -12,20 +12,21 @@
 #![forbid(unsafe_code)]
 
 pub mod audio;
-#[cfg(unix)]
 pub mod driver;
 mod error;
 pub mod ipc;
 pub mod keys;
+mod link;
 pub mod machine;
 pub mod media;
-#[cfg(unix)]
 pub mod process;
-#[cfg(unix)]
 mod recording;
+pub mod service;
 pub mod signaling;
 
 pub use error::Error;
+#[cfg(feature = "test-support")]
+pub use recording::Recording;
 
 /// What this build can claim about call media (PRD §6.14, §22.3). No §22.4 record for the
 /// media transport exists, so the status is `unreviewed` and every surface labels calls

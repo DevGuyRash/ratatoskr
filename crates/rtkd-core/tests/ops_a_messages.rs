@@ -338,6 +338,7 @@ async fn native_attachment_and_retention_controls_queue_and_incomplete_quotes_re
     let up = daemon.up().await;
     let mut request = send(up.solo.space);
     request.attachments = vec![AttachmentInput {
+        expires_at: None,
         name: "input.txt".into(),
         media_type: "text/plain".into(),
         source: AttachmentSource::Inline {

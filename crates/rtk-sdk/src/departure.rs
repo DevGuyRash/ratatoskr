@@ -1,11 +1,13 @@
-//! Members that a revocation takes out of a space (PRD §4.7): it "triggers MLS Remove commits in
-//! every affected space, and the broker denies sends from the revoked party until those commits
-//! land".
+//! Members that have to leave a space: whom a revocation takes out (PRD §4.7: it "triggers MLS
+//! Remove commits in every affected space, and the broker denies sends from the revoked party until
+//! those commits land"), and a bridge whose attachment ended (§17.6), which was let in for that
+//! attachment alone and holds the space's keys until it is out.
 //!
 //! Every member reads the identity journals of the others ([`Endpoint::sync_member_identities`])
 //! and finds the signed word there: a device's removal from its principal's set, signed by another
 //! device of the principal or its recovery signer, or the principal's expulsion, signed by the
-//! identity authority of its org. Nothing else takes anybody out, least of all the broker's word.
+//! identity authority of its org. That an attachment ended says the state of the space itself, or such
+//! a word about whoever made it. Nothing else takes anybody out, least of all the broker's word.
 //!
 //! Any member that may remove the device does it by itself. They take turns in the order of the
 //! roster, which is the same for all, so that usually one commits. Where two do, the sequencer
@@ -33,7 +35,7 @@ const REISSUED: &str = "expulsion-reissued";
 const TURN: DurationMs = DurationMs::from_mins(1);
 /// The longest wait in turns, for a space where many may remove and few are online.
 const LAST_TURN: u64 = 10;
-/// How long one round looks for revoked members and waits for the broker to take their removals, in
+/// How long one round looks for such members and waits for the broker to take their removals, in
 /// all spaces together. What was committed stays queued, and the next round goes on.
 const ROUND: Duration = Duration::from_secs(20);
 
@@ -44,6 +46,8 @@ pub enum DepartureReason {
     DeviceRemoved,
     /// The org of its principal expelled that principal.
     Expelled,
+    /// It is a bridge, and no attachment to the space stands for it any more.
+    AttachmentEnded,
 }
 
 /// A device that is still in a space and has to leave it.
@@ -163,17 +167,23 @@ pub(crate) fn take_on_reissued(
     )
 }
 
-/// Why `member` has to leave the spaces it is in, if it has to.
-fn reason(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<Option<DepartureReason>> {
+/// Why `member` of `space` has to leave it, if it has to.
+pub(crate) fn reason(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    member: &DeviceCertificate,
+) -> Result<Option<DepartureReason>> {
     let (tx, trust) = (ctx.tx, &ctx.inner.trust);
     if expelled(tx, trust, ctx.now, member.principal)? {
         return Ok(Some(DepartureReason::Expelled));
     }
-    let Some(facts) = crate::facts::load(tx, member.principal)? else {
-        return Ok(None);
-    };
-    let removed = removal_of(ctx, &facts, member.device)?;
-    Ok(removed.map(|_| DepartureReason::DeviceRemoved))
+    if let Some(facts) = crate::facts::load(tx, member.principal)?
+        && removal_of(ctx, &facts, member.device)?.is_some()
+    {
+        return Ok(Some(DepartureReason::DeviceRemoved));
+    }
+    let ended = crate::bridge_approval::ended_for(ctx, space, member)?;
+    Ok(ended.then_some(DepartureReason::AttachmentEnded))
 }
 
 /// When the statement that removed `device` from its principal's set says it did, if one counts.
@@ -245,11 +255,15 @@ pub(crate) fn revoked_at(
     Ok(ends.into_iter().min())
 }
 
-fn departures(ctx: &Ctx<'_>, roster: &[DeviceCertificate]) -> Result<Vec<Departure>> {
+fn departures(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    roster: &[DeviceCertificate],
+) -> Result<Vec<Departure>> {
     let mut departures = Vec::new();
     for member in roster {
         // What cannot be judged now, such as an org whose root is not known here, stays.
-        if let Ok(Some(reason)) = crate::receive::verdict(reason(ctx, member))? {
+        if let Ok(Some(reason)) = crate::receive::verdict(reason(ctx, space, member))? {
             departures.push(Departure {
                 principal: member.principal,
                 device: member.device,
@@ -297,7 +311,7 @@ fn next(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<DeviceId>> {
         return Ok(None);
     }
     let roster = space::roster(ctx, space)?;
-    let leaving = departures(ctx, &roster)?;
+    let leaving = departures(ctx, space, &roster)?;
     // Whoever is out or stays after all is forgotten, so that a later departure waits anew.
     for (key, _) in ctx.tx.scan::<Timestamp>(KNOWN, space.as_bytes())? {
         let device = &key[space.as_bytes().len()..];
@@ -331,14 +345,41 @@ fn next(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<DeviceId>> {
 }
 
 impl Endpoint {
-    /// Who is still in `space` though a signed revocation takes it out (§4.7).
+    /// Who is still in `space` and has to leave it (§4.7, §17.6).
     pub async fn departures(&self, space: SpaceId) -> Result<Vec<Departure>> {
         self.run(move |ctx| {
             if !space::load(ctx.tx, space)?.is_operational() {
                 return Ok(Vec::new());
             }
             let roster = space::shown_roster(ctx, space)?;
-            departures(ctx, &roster)
+            departures(ctx, space, &roster)
+        })
+        .await
+    }
+
+    /// Whether `member` is on its way out of `space`: it asked to leave, or one of its devices has to.
+    pub async fn is_departing(&self, space: SpaceId, member: PrincipalId) -> Result<bool> {
+        let asked = self
+            .run(move |ctx| {
+                Ok(crate::space_management::leaving(ctx.tx, space)?.contains_key(&member))
+            })
+            .await?;
+        let departures = self.departures(space).await?;
+        Ok(asked || departures.iter().any(|gone| gone.principal == member))
+    }
+
+    /// How much `member` has said in `space` as far as this device knows, in any stay there and on any
+    /// device, also one that is out by now. So it only grows, and only a device that joined can make
+    /// it grow.
+    pub async fn heard_from(&self, space: SpaceId, member: PrincipalId) -> Result<u64> {
+        self.run(move |ctx| {
+            let mut heard = 0u64;
+            for head in crate::chain::heads(ctx.tx, space)? {
+                if crate::facts::principal_of(ctx.tx, head.sender)? == Some(member) {
+                    heard = heard.saturating_add(head.position);
+                }
+            }
+            Ok(heard)
         })
         .await
     }
@@ -361,10 +402,10 @@ impl Endpoint {
                 };
                 match removed.await {
                     Ok(_) => {
-                        tracing::info!(target: "rtk_sdk", %space, %device, "removed a revoked member");
+                        tracing::info!(target: "rtk_sdk", %space, %device, "removed a member that had to leave");
                     }
                     Err(error) => {
-                        tracing::debug!(target: "rtk_sdk", %space, %device, outcome = %error.outcome(), "a revoked member was not removed now");
+                        tracing::debug!(target: "rtk_sdk", %space, %device, outcome = %error.outcome(), "a member that has to leave was not removed now");
                         break;
                     }
                 }

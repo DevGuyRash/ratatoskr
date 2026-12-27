@@ -1253,7 +1253,7 @@ fn prepare(
             return Err(Outcome::PolicyDenied.into());
         }
         // Blob adapters re-key attachments before composition; never copy their space keys.
-        if !with_attachments && !body.attachments.is_empty() {
+        if body.has_timed_attachments() || (!with_attachments && !body.attachments.is_empty()) {
             return Err(Outcome::CapabilityAbsent.into());
         }
         attachment_count += body.attachments.len();
@@ -1527,6 +1527,46 @@ pub(crate) fn copied_from(
         .any(|source| spaces.contains(&source.space)))
 }
 
+/// Find a verified re-share supplying the current title for this exact announcement (§6.12).
+/// Other derivatives of the same message do not make its thread visible.
+pub(crate) fn shared_thread(
+    ctx: &Ctx<'_>,
+    origin: MessageRef,
+) -> Result<Option<rtk_types::ThreadId>> {
+    use crate::store::kind;
+    let mut prefix = seq_key(origin.space, origin.seq);
+    prefix.extend_from_slice(origin.space.as_bytes());
+    let mut after = None;
+    loop {
+        let rows =
+            ctx.tx
+                .scan_after::<(MessageRef, MessageRef)>(COPIES, &prefix, after.as_deref(), 64)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        for (key, (from, copy)) in rows {
+            after = Some(key);
+            let Some(thread) = ctx
+                .tx
+                .get(kind::THREAD_TITLE_INDEX, &seq_key(copy.space, copy.seq))?
+            else {
+                continue;
+            };
+            let title = crate::space::thread_key(origin.space, thread);
+            if ctx.tx.get(kind::THREAD_ORIGIN, &title)? == Some(from)
+                && ctx.tx.get(kind::THREAD_TITLE_SOURCE, &title)? == Some(copy)
+                && crate::receive::held(ctx.tx, copy)?.has_content()
+            {
+                crate::dispatch::retention_gate(ctx, copy)?.map_err(SdkError::Outcome)?;
+                if from != origin {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                return Ok(Some(thread));
+            }
+        }
+    }
+}
+
 pub(crate) fn record_copy(ctx: &Ctx<'_>, source: MessageRef, copy: MessageRef) -> Result<()> {
     if source == copy {
         return Err(Outcome::TargetMismatch.into());
@@ -1594,13 +1634,8 @@ impl Endpoint {
                         )?
                         .unwrap_or((0, ctx.now, ctx.now, reason.clone()));
                     let attempts = attempts.saturating_add(1);
-                    let retry = rtk_delivery::retry_after(
-                        crate::handling::policy(ctx)?,
-                        attempts,
-                        ctx.now,
-                        started,
-                        ctx.rng,
-                    )?;
+                    let retry =
+                        ctx.retry_after(crate::handling::policy(ctx)?, attempts, started)?;
                     match retry {
                         rtk_delivery::RetryDecision::RetryAt(due) => ctx.tx.put(
                             "fork-copy-retry",

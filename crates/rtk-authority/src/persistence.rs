@@ -44,7 +44,7 @@ fn apply<'a, T: ApplyTxn>(tx: &'a mut T, entry: &JournalEntry) -> ApplyFuture<'a
     let record = rtk_codec::from_slice::<Transaction>(entry.body());
     let receipt = entry.dedup_key();
     Box::pin(async move {
-        let record = record.map_err(|_| StoreError::Invalid("authority journal record".into()))?;
+        let record = record.map_err(|e| StoreError::unreadable("authority journal record", &e))?;
         for change in record.changes {
             match change.after {
                 Some(value) => tx.put(change.key, value).await?,

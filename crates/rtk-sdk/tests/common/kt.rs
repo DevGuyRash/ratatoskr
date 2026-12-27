@@ -125,6 +125,25 @@ impl Log {
     }
     /// `principal`'s lookup as the log answers it `now`, witnessed again whether it grew or not.
     pub fn current(&self, principal: PrincipalId, now: Timestamp) -> KtProof {
+        self.find(principal, now).expect("recorded certificate")
+    }
+    /// The same, if the log knows `principal`.
+    pub fn find(&self, principal: PrincipalId, now: Timestamp) -> Option<KtProof> {
+        let checkpoint = self.checkpoint(now);
+        match self
+            .log
+            .lookup(LookupIdentifier::Principal(principal))
+            .unwrap()
+        {
+            LookupResult::Found(lookup) => Some(KtProof {
+                checkpoint,
+                lookup: *lookup,
+            }),
+            _ => None,
+        }
+    }
+    /// The log's head, as its witnesses sign it `now`.
+    pub fn checkpoint(&self, now: Timestamp) -> CheckpointNote {
         let mut checkpoint = CheckpointNote::sign(self.log.head(), &log_key()).unwrap();
         for seed in [1, 2] {
             let key = witness(seed);
@@ -133,16 +152,6 @@ impl Log {
                 .with_signature(signature.to_note_signature(&key.public_key()))
                 .unwrap();
         }
-        let LookupResult::Found(lookup) = self
-            .log
-            .lookup(LookupIdentifier::Principal(principal))
-            .unwrap()
-        else {
-            panic!("recorded certificate");
-        };
-        KtProof {
-            checkpoint,
-            lookup: *lookup,
-        }
+        checkpoint
     }
 }

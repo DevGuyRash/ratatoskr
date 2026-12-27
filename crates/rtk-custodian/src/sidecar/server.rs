@@ -1089,15 +1089,9 @@ async fn typed_use(
     }
 }
 
-/// A veiled run's fixed-length observable as the tool reads it: the released symbol of the
-/// declared alphabet (0 `sealed`, 1 the error symbol). Its one timing bucket carries nothing.
+/// A veiled run's released symbol as the tool reads it.
 fn veiled_reply(observable: &[u8]) -> Result<Vec<u8>> {
-    let symbol = observable
-        .get(..8)
-        .and_then(|symbol| symbol.try_into().ok())
-        .map(u64::from_be_bytes)
-        .filter(|_| observable.len() == 16)
-        .ok_or_else(|| Error::malformed("veiled observable"))?;
+    let symbol = crate::cells::released_symbol(observable)?;
     serde_json::to_vec(&serde_json::json!({ "symbol": symbol }))
         .map_err(|_| Error::malformed("veiled observable"))
 }

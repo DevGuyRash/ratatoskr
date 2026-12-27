@@ -145,6 +145,12 @@ pub(super) async fn fill(
         {
             let client = runtime.sequencer().await?;
             let status = ping(&client, entry.view.space, PingHookAction::Inspect(id)).await?;
+            entry.view.last_ping_delivery = status
+                .last_delivery
+                .as_ref()
+                .map(rtk_api::dto::Rce::new)
+                .transpose()
+                .map_err(domain)?;
             described(&mut entry.view, status);
         }
         None => {}
@@ -455,6 +461,19 @@ async fn register_egress(
     }
     let endpoint = runtime.endpoint();
     let client = runtime.sequencer().await?;
+    // One's own approval of what one registers never counts, nor an agent's (PRD §6.9).
+    let approvable = endpoint
+        .people_can_approve(input.space, vec![runtime.principal()])
+        .await
+        .map_err(domain)?;
+    let unapprovable = || {
+        crate::api::reported(
+            operation,
+            Outcome::PolicyDenied,
+            None,
+            Some(super::NO_PERSON_APPROVES),
+        )
+    };
     let Some(proposal) = input.approval else {
         let now = endpoint.now();
         let id = fresh();
@@ -506,6 +525,10 @@ async fn register_egress(
         )
         .await
         .map_err(domain)?;
+        // Last: whoever cannot register for another reason need not look for an approver.
+        if !approvable {
+            return unapprovable();
+        }
         let approval = rtk_sdk::EgressWebhook {
             config: registration.config().clone(),
             age_recipient: input.age_recipient.clone(),
@@ -561,7 +584,10 @@ async fn register_egress(
             operation,
             Outcome::CeremonyRequired,
             Some(proposal),
-            Some(rtk_webhooks::registration::RETENTION_NOTICE),
+            Some(&format!(
+                "{} A different human with approval:sign must inspect rtk approval list and confirm on their own device. Repeat rtk webhook register with approval set to this proposal ID.",
+                rtk_webhooks::registration::RETENTION_NOTICE
+            )),
         );
     };
     let id = proposed(context, proposal)?;
@@ -605,6 +631,9 @@ async fn register_egress(
             .await
         {
             Ok(standing) => standing,
+            Err(rtk_sdk::SdkError::Outcome(
+                Outcome::CeremonyRequired | Outcome::SeparationRequired | Outcome::PolicyDenied,
+            )) if !approvable => return unapprovable(),
             // The space's approvers have not all decided, or not on a separated channel: the
             // same proposal stays open for them.
             Err(rtk_sdk::SdkError::Outcome(

@@ -15,6 +15,7 @@ use rtk_sdk::{BridgeAttachment, BrokerClient, ControlRecord, Endpoint};
 use rtk_types::{
     DeviceId, MessageRef, Outcome, PrincipalId, ProposalId, RegistrationId, Seq, SpaceId, Timestamp,
 };
+use std::collections::BTreeMap;
 
 /// Ask `bridge` to link `account` to this endpoint's principal. The bridge answers by posting a
 /// one-time code to the platform account and a challenge back to this principal alone.
@@ -368,20 +369,36 @@ pub async fn attachments(
     Ok(out)
 }
 
-/// Invitations into a bridged pair that `bridge` made for this principal and this endpoint has
+/// Open invitations into a bridged pair that `bridge` made for this principal and this principal has
 /// not yet answered.
 pub async fn pair_invitations(
     endpoint: &Endpoint,
     space: SpaceId,
     bridge: PrincipalId,
 ) -> Result<Vec<(RegistrationId, SpaceId, Signed<rtk_sdk::Invitation>)>> {
+    let now = endpoint.now();
+    let invited = last_invitations(endpoint, space, bridge).await?;
+    Ok(invited
+        .into_iter()
+        .filter(|(_, (_, invitation, answered))| !answered && invitation.statement.expires > now)
+        .map(|(registration, (pair, invitation, _))| (registration, pair, invitation))
+        .collect())
+}
+
+/// The last invitation into each bridged pair that `bridge` made for this principal, and whether this
+/// principal consented to it. An earlier one is over once there is another.
+async fn last_invitations(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    bridge: PrincipalId,
+) -> Result<BTreeMap<RegistrationId, (SpaceId, Signed<rtk_sdk::Invitation>, bool)>> {
     let me = principal(endpoint).await?;
     let records = read_all(endpoint, space, Seq(0)).await?;
-    let answered: std::collections::BTreeSet<_> = records
+    let answered: Vec<_> = records
         .iter()
         .filter_map(|(record, dialogue)| match dialogue {
-            Some(Dialogue::PairOffer { registration, .. }) if record.sender == me => {
-                Some(*registration)
+            Some(Dialogue::PairOffer { offer, .. }) if record.sender == me => {
+                Some(offer.invitation.clone())
             }
             _ => None,
         })
@@ -396,9 +413,12 @@ pub async fn pair_invitations(
             } if only_bridge(record.sender, bridge).is_ok()
                 && invitation.statement.invitee == me
                 && invitation.statement.space == pair
-                && !answered.contains(&registration) =>
+                && matches!(&invitation.statement.policy.kind, rtk_sdk::SpaceKind::BridgedPair {
+                    bridge: through, counterpart, ..
+                } if (*through, *counterpart) == (bridge, me)) =>
             {
-                Some((registration, pair, invitation))
+                let answered = answered.contains(&invitation);
+                Some((registration, (pair, invitation, answered)))
             }
             _ => None,
         })
@@ -461,14 +481,15 @@ pub async fn send_pair_offer(
     .await
 }
 
-/// What this endpoint did with one bridged pair invitation, kept so it is considered once.
+/// What this endpoint did with the last invitation into a bridged pair, kept with that invitation so
+/// it is considered once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Considered {
     /// The consent was sent to the bridge.
     Offered,
     /// Held in the airlock until this principal decides in a ceremony.
     Held,
-    /// Nothing more to do: declined by this principal's consent or in the airlock.
+    /// Declined by this principal's consent or in the airlock: they are not asked about this pair again.
     Closed,
 }
 
@@ -485,10 +506,14 @@ pub struct PairReport {
     pub joined: Vec<SpaceId>,
 }
 
+/// How many invitations may find no place in one pass before the others wait for the next. What a
+/// standing rule decides needs no place, so the first refusal does not end it.
+const MAX_TURNED_AWAY: usize = 4;
+
 /// Serve the bridged pairs `bridge` offers this principal in `space` (PRD §6.11, §17.6 "Start
 /// talking"): each new invitation is judged once by this principal's own `via-bridge` contact
 /// consent, an invitation held in the airlock is answered when the principal has accepted it in a
-/// ceremony, and every Welcome the bridge left is joined. The consent is the principal's, never
+/// ceremony, and every Welcome the bridge left is joined, which the bridge is told once. The consent is the principal's, never
 /// the bridge's; a decline reaches the platform user only as "cannot be reached".
 pub async fn serve_pairs(
     endpoint: &Endpoint,
@@ -498,13 +523,39 @@ pub async fn serve_pairs(
     bridge: PrincipalId,
 ) -> Result<PairReport> {
     let mut report = PairReport::default();
-    for (registration, pair, invitation) in pair_invitations(endpoint, space, bridge).await? {
+    let invited = last_invitations(endpoint, space, bridge).await?;
+    // The pass begins where the last one stopped asking for a place.
+    let turn = key("pair-turn", &(space, bridge))?;
+    let first: Option<RegistrationId> = store.get(turn.clone()).await?;
+    let (mut turned_away, mut next) = (0, None);
+    let (before, from): (Vec<_>, Vec<_>) = invited
+        .iter()
+        .partition(|(registration, _)| first.is_some_and(|first| **registration < first));
+    for (registration, (pair, invitation, answered)) in from.into_iter().chain(before) {
+        let (registration, pair, answered) = (*registration, *pair, *answered);
+        let invitation = invitation.clone();
         let seen = key("pair-considered", &registration)?;
-        let before: Option<Considered> = store.get(seen.clone()).await?;
+        let mut before: Option<(Considered, Signed<rtk_sdk::Invitation>)> =
+            store.get(seen.clone()).await?;
+        // What they declined stays declined, however late this endpoint comes to read of it.
+        if let Some((state @ Considered::Held, about)) = &mut before
+            && endpoint.invitation_declined(about).await.map_err(mapped)?
+        {
+            *state = Considered::Closed;
+            store.put(seen.clone(), (*state, about.clone())).await?;
+        }
+        let before = before.and_then(|(before, about)| {
+            (before == Considered::Closed || about == invitation).then_some(before)
+        });
+        if answered || invitation.statement.expires <= endpoint.now() {
+            continue;
+        }
+        let considered = invitation.clone();
         let now = match before {
             Some(Considered::Held) => {
-                // The airlock holds it until the ceremony; once it is gone, either the principal
-                // accepted it (an offer waits to be sent) or it was declined or lapsed.
+                // The airlock holds it until the ceremony. Once it is gone while the invitation is
+                // open, either the principal accepted it (an offer waits to be sent) or it was
+                // declined.
                 let waiting = endpoint
                     .airlock()
                     .await
@@ -528,6 +579,10 @@ pub async fn serve_pairs(
                 }
             }
             Some(_) => continue,
+            None if turned_away == MAX_TURNED_AWAY => {
+                next.get_or_insert(registration);
+                continue;
+            }
             None => {
                 // If a standing rule about contact takes it, nobody is told where their words go, and
                 // they cross only if the manifest opts in to this bridge.
@@ -543,6 +598,11 @@ pub async fn serve_pairs(
                     Ok(PairAnswer::Held) => {
                         report.held.push(registration);
                         Considered::Held
+                    }
+                    // Enough waits before this principal. This one stays outside until there is room.
+                    Err(Error(Outcome::Overloaded)) => {
+                        turned_away += 1;
+                        continue;
                     }
                     Err(Error(Outcome::DeclinedByRecipientPolicy)) => {
                         send(
@@ -562,9 +622,26 @@ pub async fn serve_pairs(
                 }
             }
         };
-        store.put(seen, now).await?;
+        store.put(seen, (now, considered)).await?;
+    }
+    if let Some(next) = next {
+        store.put(turn, next).await?;
     }
     report.joined = accept_pair_welcomes(endpoint, space, bridge).await?;
+    for (registration, (pair, ..)) in invited {
+        let said = key("pair-joined-said", &registration)?;
+        let inside = endpoint.space_info(pair).await;
+        if inside.is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active)
+            && !store.get(said.clone()).await?.unwrap_or(false)
+        {
+            let joined = Dialogue::PairJoined {
+                registration,
+                space: pair,
+            };
+            send(endpoint, client, space, &joined).await?;
+            store.put(said, true).await?;
+        }
+    }
     Ok(report)
 }
 

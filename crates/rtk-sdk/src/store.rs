@@ -209,8 +209,14 @@ pub(crate) fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    Ok(from_store(bytes)?)
+}
+
+fn from_store<T: Serialize + DeserializeOwned>(
+    bytes: &[u8],
+) -> std::result::Result<T, rtk_codec::Error> {
     tracing::trace!(target: "rtk_sdk::decode", record_type = std::any::type_name::<T>(), "decode record");
-    Ok(rtk_codec::from_slice_with_limits(bytes, STORED)?)
+    rtk_codec::from_slice_with_limits(bytes, STORED)
 }
 
 /// A record this endpoint stored that does not decode. The endpoint wrote the bytes itself, so
@@ -271,7 +277,8 @@ pub(crate) fn exact<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N]>
 
 /// Decode the stored record of `kind`.
 pub(crate) fn stored<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T> {
-    decode(bytes).map_err(|_| undecodable(&format!("{kind} record")))
+    from_store(bytes)
+        .map_err(|error| StoreError::unreadable(&format!("{kind} record"), &error).into())
 }
 
 /// The body of a message this endpoint keeps, in its history or its outbox. It decoded when the
@@ -321,11 +328,19 @@ impl Db {
     /// state included. A storage `outcome-unknown` may have committed; checkpoint-pending proves
     /// it did. Callers reload durable state and retry only through their idempotency contract.
     pub(crate) fn txn<T>(&self, apply: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        self.transaction(false, apply)
+    }
+
+    pub(crate) fn transaction<T>(
+        &self,
+        preview: bool,
+        apply: impl FnOnce(&Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
         // EndpointStore truncates the WAL after committing. SQLite serializes writes but
         // not that post-commit checkpoint against another independently opened handle.
         let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut failure = None;
-        let result = self.store.with_txn(|tx| {
+        let run = |tx: &Transaction<'_>| {
             let lookup = record_lookup(tx);
             match apply(&Tx {
                 tx,
@@ -337,7 +352,12 @@ impl Db {
                     Err(StoreError::Invalid("transaction rolled back".into()))
                 }
             }
-        });
+        };
+        let result = if preview {
+            self.store.inspect(run)
+        } else {
+            self.store.with_txn(run)
+        };
         match (result, failure) {
             (Ok(value), _) => Ok(value),
             (Err(_), Some(error)) => Err(error),

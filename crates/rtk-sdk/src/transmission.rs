@@ -76,12 +76,10 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     retry.attempts += 1;
     let refused = refusals(ctx.tx, id)?;
     policy.max_attempts = u32::MAX;
-    retry.due = match rtk_delivery::retry_after(
+    retry.due = match ctx.retry_after(
         policy,
         retry.attempts.saturating_add(refused),
-        ctx.now,
         retry.started,
-        ctx.rng,
     )? {
         RetryDecision::RetryAt(at) => at,
         RetryDecision::DeadLetter | RetryDecision::Quarantine => ctx.now,
@@ -137,6 +135,13 @@ pub(crate) fn definite_refusal(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
         ctx.tx.put(REFUSALS, &id.0, &refused)?;
     }
     Ok(())
+}
+
+/// Whether a try of `id` before the one the broker just answered went without an answer, so that the
+/// broker may have it. Answered tries are taken off the count again ([`definite_refusal`]).
+pub(crate) fn unanswered_before(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
+    let tries = ctx.tx.get::<Retry>(RETRY, &id.0)?;
+    Ok(tries.is_some_and(|retry| retry.attempts > 1) || ctx.tx.exists(EXHAUSTED_AT, &id.0)?)
 }
 
 /// How often the broker refused `id` since it was last sealed or given a new budget.

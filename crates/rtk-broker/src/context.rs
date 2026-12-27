@@ -48,6 +48,7 @@ pub(crate) type Consents = HashMap<PrincipalId, (Vec<u8>, Arc<BrokerConsentFilte
 
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
+    pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     /// Requests of devices without an identity, for their org's authority to take (§4.2).
     pub(crate) enrollment_relay: crate::enrollment_relay::Relay,
@@ -80,6 +81,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) retention_changed: tokio::sync::Notify,
     pub(crate) kt: Arc<crate::kt::KtLog>,
     pub(crate) publisher: Option<Arc<crate::witnessing::Publisher>>,
+    pub(crate) state_directory: std::path::PathBuf,
     pub(crate) mirror_directory: std::path::PathBuf,
     pub(crate) audit: crate::audit::AuditStore,
     pub(crate) blobs: crate::blob::BlobStore,
@@ -89,7 +91,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) offer: rtk_proto::CapabilityOffer,
     pub(crate) secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     /// An operator-installed policy over message headers (§16.1).
-    pub(crate) metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    pub(crate) metadata: Option<crate::metadata::Policies>,
     /// Who moderates transparent spaces for the operator (§13.1).
     pub(crate) moderators: std::collections::BTreeSet<PrincipalId>,
 }
@@ -111,6 +113,21 @@ where
 
     pub(crate) fn now(&self) -> Timestamp {
         self.clock.now()
+    }
+
+    /// One §13.3 allowance across principal and space card creation.
+    pub(crate) fn charge_card(&self, caller: &Caller, now: Timestamp) -> BrokerResult<()> {
+        let rate = self.rates.card_creation;
+        if self
+            .limiter
+            .allow_identity("card-creation", caller, rate, &self.rates, now)
+        {
+            Ok(())
+        } else {
+            Err(crate::BrokerError::Overloaded {
+                retry_after: DurationMs::from_millis(rate.per_ms),
+            })
+        }
     }
 
     pub(crate) fn broker_id(&self) -> BrokerId {

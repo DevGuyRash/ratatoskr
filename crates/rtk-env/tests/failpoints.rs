@@ -127,6 +127,18 @@ fn a_sleep_failpoint_stalls_then_continues() {
 }
 
 #[test]
+fn removing_a_sleep_failpoint_ends_its_pause() {
+    failpoints::set("test.held", Action::Sleep(60_000));
+    let start = Instant::now();
+    let held = std::thread::spawn(|| failpoint!("test.held").is_ok());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!held.is_finished());
+    failpoints::remove("test.held");
+    assert!(held.join().unwrap());
+    assert!(start.elapsed() < Duration::from_secs(60));
+}
+
+#[test]
 fn the_environment_configures_failpoints() {
     let output = run_child("env-config", "child.err=error, child.sleep=sleep(1)", &[]);
     assert!(

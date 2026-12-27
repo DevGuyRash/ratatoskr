@@ -1,0 +1,100 @@
+//! A server that goes on from a backup after its disk was lost (PRD §19, §4.6).
+//!
+//! A backup misses what happened after it was made. The broker finds that in journals that were kept
+//! elsewhere, and heads that independent witnesses signed show that nothing is missing there. The
+//! operator's daemon has no journal of its own. It reads what it decided for a member in that
+//! member's journal, forgets every open invitation, and learns from the log whom it enrolled.
+use super::{Layout, Standing, copies, journals, scratch_configuration};
+use crate::{Error, Result, connection::replace, endpoint::EndpointRuntime, ops::domain};
+use rtk_broker::{RestoreReport, ServingMode, place};
+use rtk_types::Outcome;
+
+/// What a server that goes on knows about itself.
+pub struct Resumed {
+    /// Members the log lists that the operator's daemon does not know yet: they were enrolled after
+    /// the backup. It learns of each once that member's own daemon is connected again.
+    pub unknown_members: usize,
+    /// Scopes that are newer than the last heads the witnesses signed: only the journal vouches for
+    /// them.
+    pub unwitnessed: usize,
+}
+
+/// Make the copy that `layout` describes the server itself. The caller has a person's word that the
+/// original is gone for good: two of them would act for one organization.
+pub async fn resume(layout: &Layout) -> Result<Resumed> {
+    layout.require()?;
+    let refused = |context| Err(Error::refused(Outcome::PolicyDenied, context));
+    match layout.standing()? {
+        Standing::Copy(_) => {}
+        Standing::Whole => return refused("this is the server itself already: just run it"),
+        Standing::Moved(_) => {
+            return refused(
+                "this server was moved by a final backup; run it where that was restored",
+            );
+        }
+    }
+    let _lock = layout.lock()?;
+    layout.require_own_broker()?;
+    let operator = layout.operator();
+    let _held = place::hold(&operator)?
+        .ok_or_else(|| Error::refused(Outcome::PolicyDenied, copies::RUNNING))?;
+
+    // A broker that claimed its place here has shown its journals complete before.
+    let copied = place::standing(&layout.broker())? != place::Standing::Here;
+    let (config, _scratch) = scratch_configuration(layout)?;
+    let launched = rtk_broker::launch(&config, copied)
+        .await
+        .map_err(|error| journals::explained("the broker does not start", &error))?;
+    let report = launched.report.clone();
+    launched.shutdown().await;
+    if report.mode != ServingMode::Serving || !report.kt_complete {
+        return Err(incomplete(&report));
+    }
+    rtk_env::failpoint!("server.resume.proven").map_err(domain)?;
+    let members = rtk_broker::logged_principals(&config).map_err(domain)?;
+
+    let machine = rtk_crypto::MachineId::detect().map_err(domain)?;
+    copies::bind_keys(&operator, &machine)?;
+    let unknown_members = {
+        let runtime = EndpointRuntime::open_copy(&operator).await?;
+        runtime
+            .endpoint()
+            .resume_from_copy(members)
+            .await
+            .map_err(domain)?
+    };
+    if let Some(mut witnessing) = layout.witnessing()? {
+        (witnessing.origin, witnessing.retained_heads) = journals::next_log(&witnessing)?;
+        replace(
+            &layout.broker(),
+            journals::WITNESSING,
+            &rtk_codec::to_vec(&witnessing).map_err(domain)?,
+        )?;
+    }
+    rtk_env::failpoint!("server.resume.prepared").map_err(domain)?;
+    // Last: from here on the operator's daemon starts.
+    let canonical = operator.canonicalize()?;
+    copies::take_along(&operator, &canonical)?;
+    place::claim(&operator, &canonical)?;
+    Ok(Resumed {
+        unknown_members,
+        unwitnessed: report.unwitnessed.len(),
+    })
+}
+
+fn incomplete(report: &RestoreReport) -> Error {
+    let mut reason = String::from(
+        "the journals do not show that nothing is missing, so this stays a copy. Its broker alone lets members read: `rtkd broker --config broker/broker.toml` in this directory.",
+    );
+    for (journal, scope, failure) in report.failures.iter().take(8) {
+        reason.push_str(&format!("\n  {journal:?} journal, {scope:?}: {failure:?}"));
+    }
+    if report.failures.is_empty() {
+        reason.push_str("\n  The transparency log could not be completed.");
+    }
+    reason.push_str("\nThat takes journals in an object store and the latest copy of what the witnesses signed: restore the backup again with `rtkd server restore --witnessed` if you have one.");
+    Error::Explained {
+        outcome: Outcome::JournalUnavailable,
+        reason,
+    }
+}

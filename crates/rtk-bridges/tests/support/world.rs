@@ -22,12 +22,61 @@ use rtk_proto::{
 };
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Proposal, Signed};
 use rtk_sdk::{BridgeCandidate, BrokerClient};
+use rtk_testkit::TestCa;
 use rtk_types::Outcome;
 use rtk_types::{
     DurationMs, KeyCustody, MessageRef, RegistrationId, SecretHandleId, SpaceId, Timestamp,
 };
 use rtk_webhooks::workers::{WorkerLimits, Workers};
 use std::{collections::BTreeSet, sync::Arc};
+
+/// `member` is asked about everybody who wants to reach them or to have them in a space.
+pub async fn is_asked(member: &sdk::Member, pki: &sdk::Pki) {
+    let ask = |action| {
+        let until = pki.now().saturating_add(DurationMs::from_days(29));
+        ConsentRule::new(
+            ConsentSubject::Anyone,
+            action,
+            ConsentDecision::Ask,
+            None,
+            ConsentScope::Global,
+            Some(until),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let rules = [ConsentAction::Contact, ConsentAction::Admission].map(ask);
+    let kept = [ConsentAction::Dispatch, ConsentAction::Wake];
+    member.narrow_consent(pki, rules.into(), &kept).await;
+}
+/// `host` invites `member` into `count` ordinary groups. How many of these wait for their answer; the
+/// others found too many waiting.
+pub async fn group_invitations_held(
+    host: &sdk::Member,
+    member: &sdk::Member,
+    pki: &sdk::Pki,
+    count: usize,
+) -> usize {
+    let mut held = 0;
+    for _ in 0..count {
+        let team = pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = host.endpoint.create_space(team, rtk_sdk::SpaceKind::Group);
+        let space = space.await.unwrap();
+        let invitation = host
+            .endpoint
+            .invite_before_publishing(space, member.principal)
+            .await
+            .unwrap();
+        match member.endpoint.consider_invitation(invitation).await {
+            Ok(rtk_sdk::JoinDecision::Held { .. }) => held += 1,
+            Err(error) => assert_eq!(rtk_types::HasOutcome::outcome(&error), Outcome::Overloaded),
+            Ok(other) => panic!("{other:?}"),
+        }
+    }
+    held
+}
 
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub const OPERATOR: &str = "Acme Bridges";
@@ -68,6 +117,10 @@ pub fn opt_in() -> ConsentRule {
 }
 /// The rule an author's own manifest carries to opt in to `platform`'s bridge by this operator.
 pub fn opt_in_for(platform: Platform) -> ConsentRule {
+    opt_in_by(platform, OPERATOR)
+}
+/// The same, where `operator` operates it.
+pub fn opt_in_by(platform: Platform, operator: &str) -> ConsentRule {
     ConsentRule::new(
         ConsentSubject::ViaBridge,
         ConsentAction::Derivatives,
@@ -80,7 +133,7 @@ pub fn opt_in_for(platform: Platform) -> ConsentRule {
         false,
         Some(BridgeTarget::Platform {
             platform: platform.name().into(),
-            operator: OPERATOR.into(),
+            operator: operator.into(),
         }),
         None,
     )
@@ -155,10 +208,35 @@ pub struct Base {
     pub carrier: SpaceId,
     pub platform: Platform,
     pub fake: HttpsFake,
+    /// The org's log, as a broker serves it, and who certified that server.
+    #[allow(dead_code)]
+    pub log: HttpsFake,
+    #[allow(dead_code)]
+    pub log_ca: TestCa,
     pub bridge: Arc<Bridge<FakeTransport>>,
     pub store: BridgeStore,
     pub _dir: tempfile::TempDir,
 }
+/// Counts what an installed service shows its operator.
+#[allow(dead_code)]
+#[derive(Clone, Default)]
+pub struct Shown(pub Arc<std::sync::atomic::AtomicUsize>);
+impl tracing::Subscriber for Shown {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "rtk_service" && *metadata.level() <= tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// Serves the members fresh feeds until it is dropped.
 pub struct Fresh(tokio::task::JoinHandle<()>);
 impl Drop for Fresh {
@@ -167,14 +245,23 @@ impl Drop for Fresh {
     }
 }
 impl Base {
-    /// The bridge holds what the log says of Bob's and Carol's handles. It finds nobody by a handle it
-    /// has no such proof of, and no way of its own to get one (`docs/FOLLOWUPS.md`).
+    /// Where the bridge reads the log.
     #[allow(dead_code)]
-    pub async fn bridge_knows_handles(&self) {
-        for member in [&self.bob, &self.carol] {
-            let facts = member.facts.clone();
-            self.member.endpoint.record_principal(facts).await.unwrap();
+    pub fn log(&self) -> rtk_sdk::KtSource {
+        let (port, clock) = (self.log.port, self.world.pki.clock.clone());
+        rtk_sdk::KtSource {
+            network: sdk::loopback_network(&self.log_ca, clock, &[port]),
+            broker: self.log.origin(),
         }
+    }
+    /// The bridge reads what the log says of the members, as its service does every few seconds.
+    #[allow(dead_code)]
+    pub async fn bridge_reads_the_log(&self) {
+        let bridge = &self.member.endpoint;
+        bridge
+            .keep_member_lookups(&self.log(), self.space)
+            .await
+            .unwrap();
     }
     /// A human who joins `space` only now and can read nothing said there before. Alice confirms
     /// that the audience grew.
@@ -214,19 +301,55 @@ impl Base {
         )
         .await;
         self.world.register(&late).await;
+        let client = self.admits(host, space, &late, others).await;
+        (late, client)
+    }
+    /// An agent whom Alice admits. It may approve, as every member of this space may.
+    #[allow(dead_code)]
+    pub async fn admits_agent(&self, seed: u64) -> (sdk::Member, Arc<BrokerClient>) {
+        let agent = self
+            .world
+            .member(seed, PrincipalKind::Agent, KeyCustody::PrincipalHeld)
+            .await;
+        let client = self.admits(&self.alice, self.space, &agent, &[]).await;
+        for human in [&self.alice, &self.bob, &self.carol] {
+            acknowledge_pending(human, self.space).await;
+        }
+        (agent, client)
+    }
+    pub async fn admits(
+        &self,
+        host: &sdk::Member,
+        space: SpaceId,
+        late: &sdk::Member,
+        others: &[&sdk::Member],
+    ) -> Arc<BrokerClient> {
         for member in [&self.alice, &self.bob, &self.carol, &self.member]
             .iter()
             .chain(others)
         {
-            sdk::introduce(member, &late).await;
+            sdk::introduce(member, late).await;
         }
-        let client = self.world.client(&late).await;
+        let client = self.world.client(late).await;
         // It reads nothing before this, and so never learns that it was admitted.
         client.flush();
         self.world
-            .join(host, self.client_of(host), &late, space)
+            .join(host, self.client_of(host), late, space)
             .await;
-        (late, client)
+        client
+    }
+    /// Whether `member` may approve from now on, as Alice decides it.
+    #[allow(dead_code)]
+    pub async fn may_approve(&self, member: &sdk::Member, may: bool) {
+        self.grant(member, |rights| {
+            let right = rtk_policy::Right::new("approval:sign").unwrap();
+            if may {
+                rights.insert(right);
+            } else {
+                rights.remove(&right);
+            }
+        })
+        .await;
     }
 }
 /// `author` seals `text` in `space` in the format of a bridge to `platform`, as something that a
@@ -457,6 +580,10 @@ impl Base {
                     .is_ok_and(|view| view.rights == rights)
             })
             .await;
+        }
+        // The server's word for it comes after the message, and it refuses what is sent before that.
+        for client in [&self.a, &self.b, &self.c] {
+            client.read_through(self.space, sdk::WAIT).await.unwrap();
         }
     }
     /// Alice admits one more human, whom everyone knows and has accepted: a new epoch.
@@ -691,7 +818,7 @@ impl Base {
         let mut carol = world
             .member(9203, PrincipalKind::Human, KeyCustody::PrincipalHeld)
             .await;
-        // Bob and Carol can be reached by handle: what a peer holds of them proves it.
+        // Bob and Carol have a name, and the log says so in their own entries.
         for (member, handle) in [(&mut bob, BOB_HANDLE), (&mut carol, CAROL_HANDLE)] {
             let device = member
                 .endpoint
@@ -700,7 +827,8 @@ impl Base {
                 .unwrap()
                 .certificate
                 .statement;
-            member.facts.kt.push(pki.kt_handle(device, handle));
+            let active = rtk_kt::HandleStatus::Active;
+            member.facts.kt.push(pki.kt_named(device, handle, active));
         }
         let member = world
             .member(
@@ -757,8 +885,15 @@ impl Base {
             .await
             .unwrap();
         world.publish(&member, &m, carrier).await;
-        let transport_ca = rtk_testkit::TestCa::new();
+        let transport_ca = TestCa::new();
         let fake = HttpsFake::start(&transport_ca).await;
+        let log_ca = TestCa::new();
+        let answers = pki.kt_answers();
+        let log = HttpsFake::with(
+            &log_ca,
+            Arc::new(move |seen, _| answers(&seen.path, &seen.body)),
+        )
+        .await;
         // The workspace or mailbox the credential serves, and the conversation it mirrors.
         let (namespace, target) = match platform {
             Platform::Email => ("bridge@example.test", "human@example.test"),
@@ -847,6 +982,8 @@ impl Base {
             carrier,
             platform,
             fake,
+            log,
+            log_ca,
             bridge,
             store,
             _dir: bridge_dir,
@@ -1123,15 +1260,10 @@ impl Scenario {
 
 impl Base {
     pub async fn says(&self, who: &sdk::Member, client: &BrokerClient, text: &str) -> MessageRef {
-        let thread = who
-            .endpoint
-            .space_info(self.space)
-            .await
-            .unwrap()
-            .main_thread;
+        let info = who.endpoint.space_info(self.space).await.unwrap();
         let mut compose = rtk_sdk::Compose::new(
             self.space,
-            thread,
+            info.main_thread,
             rtk_proto::Payload::Text(rtk_proto::TextPayload {
                 text: text.into(),
                 supersedes: None,
@@ -1145,10 +1277,12 @@ impl Base {
         let id = who.endpoint.send(compose).await.unwrap();
         client.wait_accepted(id, sdk::WAIT).await.unwrap();
         let reference = who.endpoint.sent_ref(id).await.unwrap();
-        sdk::eventually(&self.member.endpoint, || async {
-            self.member.endpoint.message_facts(reference).await.is_ok()
-        })
-        .await;
+        if info.members.contains(&self.member.principal) {
+            sdk::eventually(&self.member.endpoint, || async {
+                self.member.endpoint.message_facts(reference).await.is_ok()
+            })
+            .await;
+        }
         reference
     }
     pub fn texts(&self) -> Vec<String> {

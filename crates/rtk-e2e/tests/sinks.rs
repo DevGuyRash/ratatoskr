@@ -1,13 +1,11 @@
 //! PRD §15.3 W6. Real broker, SDK, SQLite journals and HTTPS on loopback.
-//! The HTTPS platforms, policy inputs and webhook evidence host are fixtures.
+//! HTTPS receivers and platform policy inputs are fixtures.
 #![cfg(target_os = "linux")]
 
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[path = "../../rtk-bridges/tests/support/enrollment.rs"]
 mod enrollment;
-#[path = "../../rtk-webhooks/tests/common/mod.rs"]
-mod hooks;
 #[path = "../../rtk-broker/tests/support/live_links.rs"]
 mod live_links;
 #[path = "support/ping_scale.rs"]
@@ -21,8 +19,7 @@ mod sdk;
 mod support;
 
 use common::{
-    Backend, Client, Env, Https, Start, Stores, TestBroker, WAIT, add_members, create_space,
-    send_text,
+    Backend, Client, Env, Https, Start, Stores, TestBroker, WAIT, create_space, send_text,
 };
 use futures::{StreamExt, stream};
 use rtk_bridges::{
@@ -41,7 +38,7 @@ use rtk_webhooks::workers::Workers;
 use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
 use tokio::time::{Instant, sleep_until};
 
-async fn make_links(env: &Env, address: SocketAddr) -> Vec<live_links::Made> {
+async fn make_links(env: &Env, address: SocketAddr, count: usize) -> Vec<live_links::Made> {
     let id = env.org.identity();
     let offers = ["link.l1".parse().unwrap()];
     let mut owner = Client::connect_offering(address, &env.ca, &id, &offers).await;
@@ -56,7 +53,7 @@ async fn make_links(env: &Env, address: SocketAddr) -> Vec<live_links::Made> {
         .await
         .unwrap();
     let mut links = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..count {
         let made = live_links::make(
             &evidence,
             space,
@@ -92,7 +89,8 @@ async fn fetch(env: &Env, address: SocketAddr, links: &[live_links::Made]) {
             client
         })
         .collect();
-    stream::iter(0..1000)
+    let requests = links.len() * 50;
+    stream::iter(0..requests)
         .for_each_concurrent(16, |i| {
             let client = &clients[i % clients.len()];
             let made = &links[i % links.len()];
@@ -117,10 +115,13 @@ async fn fetch(env: &Env, address: SocketAddr, links: &[live_links::Made]) {
         })
         .await;
     eprintln!(
-        "W6 fetched and compared 1000 ciphertexts across 20 live links in {:?}",
+        "W6 fetched and compared {requests} ciphertexts across {} live links in {:?}",
+        links.len(),
         start.elapsed()
     );
-    assert!(start.elapsed() < Duration::from_secs(61));
+    if links.len() == 20 {
+        assert!(start.elapsed() < Duration::from_secs(61));
+    }
 }
 
 async fn check_rate_limit(env: &Env, address: SocketAddr, link: &live_links::Made) {
@@ -148,10 +149,11 @@ async fn probe(
     space: SpaceId,
     phase: u8,
     added: u64,
+    count: u32,
 ) -> (Client, Vec<Duration>) {
     let start = Instant::now();
     let mut samples = Vec::new();
-    for n in 0..1200u32 {
+    for n in 0..count {
         let due = start + Duration::from_millis(50) * n;
         sleep_until(due).await;
         let mut bytes = [phase; 4096];
@@ -159,11 +161,13 @@ async fn probe(
         let accepted = send_text(&mut client, space, 1, &bytes).await;
         assert_eq!(
             accepted.annotation.statement.seq.0,
-            added + 1 + 1200 * u64::from(phase - 1) + u64::from(n)
+            added + 1 + u64::from(count) * u64::from(phase - 1) + u64::from(n)
         );
         samples.push(due.elapsed());
     }
-    support::measure("W6 scheduled to accepted", &mut samples);
+    if count == 1200 {
+        support::measure("W6 scheduled to accepted", &mut samples);
+    }
     (client, samples)
 }
 
@@ -240,6 +244,84 @@ struct Mirrors {
     platform_workers: Workers,
 }
 
+// As in the bridge service, the operator chooses the space and discloses its placement.
+async fn join_mirror(
+    owner: &sdk::Member,
+    author: &BrokerClient,
+    executor: &sdk::Member,
+    space: SpaceId,
+) {
+    let KeyCustody::OperatedBy(operator) = executor
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement
+        .key_custody
+    else {
+        panic!("mirror has an operator");
+    };
+    use rtk_labels::inventory::{
+        Destination, DestinationId, DestinationKind, EgressDeclaration, Placement,
+    };
+    let mut destination = Destination {
+        id: DestinationId([0; 16]),
+        name: Platform::Slack.display_name().into(),
+        kind: DestinationKind::Bridge {
+            platform: Platform::Slack.name().into(),
+            mode: rtk_proto::BridgeMode::Mirror,
+        },
+        placement: Placement::Service {
+            operator: Some(operator),
+            infrastructure: None,
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let bridge = &executor.endpoint;
+    let declaration = EgressDeclaration {
+        space,
+        member: executor.principal,
+        device: executor.device,
+        policy_generation: rtk_types::Generation(0),
+        issued_at: bridge.now(),
+        refresh_interval: rtk_types::DurationMs::from_days(1),
+        destinations: vec![destination],
+        persists_plaintext_to_disk: true,
+        user_backup: false,
+        backup_includes_custodian_keys: false,
+        unmediated_paths: Vec::new(),
+        unknown_paths: Vec::new(),
+    };
+    bridge.prepare_join_egress(declaration).await.unwrap();
+    let handoff = owner
+        .endpoint
+        .invite_handoff(None, space, executor.principal)
+        .await
+        .unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) =
+        bridge.consider_handoff(None, space, handoff).await.unwrap()
+    else {
+        panic!("the operator named this space");
+    };
+    owner
+        .endpoint
+        .prepare_introductions(author, None, space, executor.principal)
+        .await
+        .unwrap();
+    let pending = owner.endpoint.admit(*offer).await.unwrap();
+    author.wait_accepted(pending.commit, WAIT).await.unwrap();
+    bridge
+        .accept_handoff(space, owner.endpoint.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    sdk::eventually(bridge, || async {
+        bridge.create_space_locator(space).await.is_ok()
+    })
+    .await;
+    sdk::confirm_growth(owner, space).await;
+}
+
 impl Mirrors {
     async fn prepare(
         pki: &sdk::Pki,
@@ -247,6 +329,7 @@ impl Mirrors {
         broker: &TestBroker,
         owner: sdk::Member,
         executor: sdk::Member,
+        channels: u8,
     ) -> Self {
         let address = broker.addr;
         let start = |member: &sdk::Member| {
@@ -277,7 +360,7 @@ impl Mirrors {
         owner.endpoint.publish_space(&author, space).await.unwrap();
         author.flush();
         worker.flush();
-        sdk::join(pki, &owner, &author, &executor, space).await;
+        join_mirror(&owner, &author, &executor, space).await;
         for member in [&owner, &executor] {
             member
                 .endpoint
@@ -294,8 +377,8 @@ impl Mirrors {
         let mut notify = Vec::new();
         let now = pki.now();
         let milestones = registrations::milestones();
-        for n in 1..=220 {
-            let mode = if n <= 200 {
+        for n in 1..=channels * 11 {
+            let mode = if n <= channels * 10 {
                 registrations::notify_mode()
             } else {
                 Mode::Mirror
@@ -304,7 +387,7 @@ impl Mirrors {
                 registrations::config(n, space, executor.principal, executor.device, mode, now);
             config.target = format!("channel-{n}");
             let authority = broker.running.authority();
-            let kind = if n <= 200 {
+            let kind = if n <= channels * 10 {
                 let _: rtk_broker::wire::AuthorityAck = worker
                     .request(
                         &rtk_broker::wire::NotifyDeclare {
@@ -351,7 +434,7 @@ impl Mirrors {
             let registration = Registration::open(store.clone(), registration.config().id)
                 .await
                 .unwrap();
-            if n <= 200 {
+            if n <= channels * 10 {
                 notify.push(registration);
             } else {
                 mirrors.push(registration);
@@ -364,12 +447,8 @@ impl Mirrors {
             network: sdk::loopback_network(&env.ca, pki.clock.clone(), &[dest.port()]),
             origin: dest.origin().as_str().to_owned(),
         };
-        let platform_workers = Workers::new(rtk_webhooks::workers::WorkerLimits {
-            max_sinks: 20,
-            breaker_cooldown: DurationMs::from_mins(2),
-            ..hooks::driver::worker_limits()
-        })
-        .unwrap();
+        let platform_workers =
+            Workers::new(rtkd_core::bridge_role::worker_limits(Platform::Slack)).unwrap();
         Self {
             origin,
             platform,
@@ -500,8 +579,8 @@ impl Mirrors {
                 .claim(&self.worker, space, request, Generation(1))
                 .await
                 .unwrap();
-            // Bridge chat is at-least-once. Two ambiguous calls open the
-            // breaker. Its next permit is refused before any third POST.
+            // Bridge chat is at-least-once. Three ambiguous calls open the
+            // breaker. Its next permit is refused before any fourth POST.
             let error = dispatch
                 .run(
                     registration,
@@ -516,9 +595,13 @@ impl Mirrors {
                 .await
                 .expect_err("the open breaker stops redelivery");
             assert_eq!(error.outcome(), Outcome::TargetUnavailable);
+            assert!(
+                self.platform_workers
+                    .breaker_open(registration.config().id, pki.now())
+            );
         }
         let deliveries = self.origin.deliveries();
-        assert_eq!(deliveries.len(), 40);
+        assert_eq!(deliveries.len(), self.mirrors.len() * 3);
         for reg in &self.mirrors {
             let cfg = reg.config();
             let posts = deliveries
@@ -528,33 +611,63 @@ impl Mirrors {
                         == cfg.target
                 })
                 .count();
-            assert_eq!(posts, 2);
-            assert!(
-                matches!(self.platform_workers.acquire(cfg.id,cfg.registrant,pki.now()),Err(e) if e.outcome()==Outcome::Overloaded)
-            );
+            assert_eq!(posts, 3);
         }
         eprintln!(
-            "W6 200 active notify registrations, twenty mirror breakers open after two HTTP 429 responses each over {:?}",
+            "W6 {} active notify registrations, {} mirror breakers open after three HTTP 429 responses each over {:?}",
+            self.notify.len(),
+            self.mirrors.len(),
             start.elapsed()
         );
-        assert!(
-            start.elapsed() >= Duration::from_secs(57) && start.elapsed() < Duration::from_secs(61)
-        );
+        if self.mirrors.len() == 20 {
+            assert!(
+                start.elapsed() >= Duration::from_secs(57)
+                    && start.elapsed() < Duration::from_secs(61)
+            );
+        }
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "PRD §15.3 W6 requires a dedicated host, TLS sinks and a timed minute"]
 async fn w6_webhooks_bridges_links() {
+    workload(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w6_sinks_smoke() {
+    workload(false).await;
+}
+
+async fn workload(reference: bool) {
+    let (count, channels, registrations) = if reference {
+        (1200, 20, 200)
+    } else {
+        (4, 1, 4)
+    };
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (pki, anchor) = pki::broker_pki(&env);
     let owner = enrollment::enroll(&pki, 7801, PrincipalKind::Human).await;
     let executor = enrollment::enroll_bridge(&pki, 7802).await;
+    // A service executes only what its operator lists.
+    executor
+        .endpoint
+        .configure_consent(
+            None,
+            Some(rtk_policy::AgentConsentPolicy {
+                own_org: Some(pki.org),
+                operation_allow_list: ["rtk.bridges.slack.post".to_owned()].into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
     let mut options = Start {
         trust: Some(vec![env.org.anchor.clone(), anchor]),
         ..Default::default()
     };
     options.limits.idle_timeout_ms = 1_800_000;
+    let pings = ping_scale::Pings::new(&env, &mut options, registrations).await;
     let broker = env.start(options).await;
     let address = broker.addr;
     for member in [&owner, &executor] {
@@ -572,54 +685,63 @@ async fn w6_webhooks_bridges_links() {
             .kt_append(rtk_kt::LookupIdentifier::Principal(member.principal), entry)
             .await;
     }
-    let limits = rtk_webhooks::workers::WorkerLimits {
-        max_sinks: 200,
-        total: 8,
-        per_registrant: 8,
-        ..hooks::driver::worker_limits()
-    };
-    let workers = Workers::new(limits).unwrap();
-    let mirrors = Mirrors::prepare(&pki, &env, &broker, owner, executor).await;
+    let mirrors = Mirrors::prepare(&pki, &env, &broker, owner, executor, channels).await;
     let mut sender = Client::connect(address, &env.ca, &env.org.identity()).await;
-    let space = create_space(&mut sender).await;
-    let good = env.org.identity();
-    let bad = env.org.identity();
-    let added = add_members(&mut sender, space, 0, &[&good, &bad]).await;
-    let after = added + 1200;
-    let healthy =
-        ping_scale::Pings::prepare(&broker, space, &good, workers.clone(), after, false).await;
-    let failing = ping_scale::Pings::prepare(&broker, space, &bad, workers, after, true).await;
-    let (sender, mut idle) = tokio::spawn(probe(sender, space, 1, added)).await.unwrap();
-    // Start the link lifetimes after setup and baseline traffic.
-    let links = make_links(&env, address).await;
-    eprintln!(
-        "W6 prepared 200 verified pings, 200 notify registrations, 20 mirrors and 20 signed links"
-    );
-    let good_feed = healthy.attach(&broker, &good).await;
-    let bad_feed = failing.attach(&broker, &bad).await;
+    let (space, added) = pings.space(&mut sender).await;
+    let (sender, mut idle) = tokio::spawn(probe(sender, space, 1, added, count))
+        .await
+        .unwrap();
+    let ids = pings.register(&env, &broker, space).await;
+    let before = env
+        .journal_head(common::Db::Evidence, Scope::Space(space))
+        .await
+        .position;
+    let links = make_links(&env, address, channels.into()).await;
     let start = Instant::now();
-    let traffic = tokio::spawn(probe(sender, space, 2, added));
-    let (timed, (), (), (), ()) = tokio::join!(
-        traffic,
-        fetch(&env, address, &links),
-        mirrors.rate_limited(&pki, broker.running.authority(), start),
-        healthy.verify(start),
-        failing.verify(start),
-    );
-    let (sender, loaded) = timed.unwrap();
-    good_feed.close();
-    bad_feed.close();
-    assert!(
-        common::now() < links[0].declaration.expiry,
-        "W6 link expired before the rate-limit probe"
-    );
-    check_rate_limit(&env, address, &links[0]).await;
-    let (sender, after) = tokio::spawn(probe(sender, space, 3, added)).await.unwrap();
+    let traffic = tokio::spawn(probe(sender, space, 2, added, count));
+    let load = async {
+        let (timed, (), ()) = tokio::join!(
+            traffic,
+            fetch(&env, address, &links),
+            mirrors.rate_limited(&pki, broker.running.authority(), start),
+        );
+        if reference {
+            assert!(start.elapsed() < Duration::from_secs(61));
+            pings.check_active();
+        }
+        assert!(
+            common::now() < links[0].declaration.expiry,
+            "W6 link expired before the rate-limit probe"
+        );
+        check_rate_limit(&env, address, &links[0]).await;
+
+        timed.unwrap()
+    };
+    // Cooldowns can start and end during the minute. Observe without
+    // acquiring permits, and keep failures enabled throughout the load.
+    let ((sender, loaded), ()) = tokio::join!(load, async {
+        tokio::time::timeout(Duration::from_secs(600), pings.breakers(&broker, &ids))
+            .await
+            .expect("all failing receivers trip their breakers");
+    });
+    let cursors = added + u64::from(count) + 1..=added + 2 * u64::from(count);
+    tokio::time::timeout(
+        Duration::from_secs(1200),
+        pings.drain(&env, &broker, space, &ids, cursors, before),
+    )
+    .await
+    .expect("all pings catch up after recovery");
+    let (sender, after) = tokio::spawn(probe(sender, space, 3, added, count))
+        .await
+        .unwrap();
     idle.extend(after);
     mirrors.author.close().await;
     mirrors.worker.close().await;
     sender.close().await;
     broker.stop().await;
+    if !reference {
+        return;
+    }
     idle.sort_unstable();
     // Nonparametric 97.5% one-sided order statistics for each population's
     // p99. Binomial tails at rank 2386 of 2400 and 1181 of 1200 respectively.

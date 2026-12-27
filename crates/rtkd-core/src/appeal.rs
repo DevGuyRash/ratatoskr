@@ -188,7 +188,11 @@ pub(crate) fn proposal(record: &RecoveryRecord) -> Option<ProposalId> {
 /// What this daemon's person is told about each open recovery, with the command that objects.
 pub(crate) async fn notices(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expiring> {
     let how = if runtime.is_installed() {
-        "as root, `/opt/ratatoskr/rtkd device object --service NAME --proposal"
+        if cfg!(windows) {
+            "in an elevated command prompt, `\"%ProgramFiles%\\Ratatoskr\\rtkd.exe\" device object --service NAME --proposal"
+        } else {
+            "as root, `/opt/ratatoskr/rtkd device object --service NAME --proposal"
+        }
     } else {
         "`rtk controller object --args '{\"proposal\": \"ID\"}'` with ID"
     };

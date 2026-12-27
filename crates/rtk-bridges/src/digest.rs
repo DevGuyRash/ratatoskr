@@ -56,13 +56,32 @@ pub struct Retry {
     pub until: Timestamp,
     pub last: Option<rtk_types::Outcome>,
 }
+pub(crate) enum Accumulation {
+    Added,
+    Unchanged,
+    Full,
+}
+
 impl Registration {
     pub async fn accumulate(
+        &self,
+        activity: Activity,
+        authorization: &rtk_delivery::NotifyAuthorization,
+        now: Timestamp,
+    ) -> Result<()> {
+        match self.try_accumulate(activity, authorization, now).await? {
+            Accumulation::Full => Err(Outcome::Overloaded.into()),
+            _ => Ok(()),
+        }
+    }
+
+    // Only capacity ends a scan. A store or compute pool overload is still a fault.
+    pub(crate) async fn try_accumulate(
         &self,
         mut activity: Activity,
         authorization: &rtk_delivery::NotifyAuthorization,
         now: Timestamp,
-    ) -> Result<()> {
+    ) -> Result<Accumulation> {
         let _admit = self.admit(now).await?;
         let Mode::Notify {
             opt_ins, choice, ..
@@ -89,14 +108,15 @@ impl Registration {
             .transaction(move |tx| {
                 let mut p: Pending = get(tx, &k)?.unwrap_or_default();
                 if p.items.iter().any(|v| v.message == activity.message) {
-                    return Ok(());
+                    return Ok(Accumulation::Unchanged);
                 }
                 if p.items.len() >= 1024 {
-                    return Err(Outcome::Overloaded.into());
+                    return Ok(Accumulation::Full);
                 }
                 p.since.get_or_insert(now);
                 p.items.push(activity);
-                put(tx, &k, &p)
+                put(tx, &k, &p)?;
+                Ok(Accumulation::Added)
             })
             .await
     }

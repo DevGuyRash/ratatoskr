@@ -132,7 +132,7 @@ mod receipt;
 mod session;
 pub mod sign;
 
-pub use annotation::{DeliveryAnnotation, SignedAnnotation};
+pub use annotation::{DeliveryAnnotation, SignedAnnotation, WAKE_WINDOW};
 pub use approval::{
     Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, args_digest, operation_digest,
 };
@@ -204,7 +204,8 @@ pub use message::{
     ValidatedMessage, WakeCleared,
 };
 pub use negotiation::{
-    CapabilityOffer, CapabilitySelection, check_requirements, mandatory, negotiate,
+    CapabilityOffer, CapabilitySelection, check_requirements, check_unattested, mandatory,
+    negotiate,
 };
 pub use receipt::{Issuer, Receipt, ReceiptIssuer, ReceiptKind, ReceiptSubject};
 pub use session::{

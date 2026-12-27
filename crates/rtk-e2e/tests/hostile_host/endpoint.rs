@@ -59,7 +59,7 @@ pub fn main() {
         .enable_all()
         .build()
         .expect("runtime");
-    let mut failed = 0;
+    let (mut passed, mut failed) = (0, 0);
     let mut run = |name: &str, case: &mut dyn FnMut(&tokio::runtime::Runtime)| {
         if !filters.is_empty() && !filters.iter().any(|filter| name.contains(filter.as_str())) {
             return;
@@ -68,6 +68,7 @@ pub fn main() {
         std::io::stdout().flush().expect("flush");
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case(&runtime)));
         if outcome.is_ok() {
+            passed += 1;
             println!("ok");
         } else {
             println!("FAILED");
@@ -124,7 +125,9 @@ pub fn main() {
             rt.block_on(a_swap_returns_only_after_the_requests_of_the_old_generation_have_ended())
         },
     );
-    println!("test result: {}", if failed == 0 { "ok" } else { "FAILED" });
+    // In libtest's words: `cargo xtask ci` reads from them how many cases ran.
+    let result = if failed == 0 { "ok" } else { "FAILED" };
+    println!("test result: {result}. {passed} passed; {failed} failed;");
     std::process::exit(i32::from(failed != 0));
 }
 
@@ -420,6 +423,7 @@ fn package(origins: &[String], tag: u8, logs: bool, at_least_once: bool) -> Exte
         e3_stance: E3Stance::AtMostOnce,
         duplicate_tolerant: false,
         external_retention: None,
+        outcome_lookup: None,
         approval_required: false,
         human_ceremony: false,
         // The sinks answer 200, which this operation's contract accepts as done.

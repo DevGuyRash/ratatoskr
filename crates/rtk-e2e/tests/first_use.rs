@@ -130,6 +130,18 @@ impl Installation {
         reader.join().unwrap()
     }
 
+    // §20.1: the program controls both ends of the exchange on this account.
+    fn shared_shell(&self, agent: Option<&str>, args: &[&str]) -> Value {
+        #[cfg(unix)]
+        {
+            let printed = self.on_a_terminal(agent, args);
+            let mut response: Value = serde_json::from_str(&printed).unwrap();
+            response["reply"].take()
+        }
+        #[cfg(not(unix))]
+        self.rtk(agent, args)
+    }
+
     fn eventually<T>(&self, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -422,9 +434,16 @@ fn agents_stop_answering_each_other_and_quiet_hours_hold_back_a_wake() {
         if reply["status"] != "completed" {
             assert_eq!(reply["outcome"], "policy-denied", "{reply}");
             assert!(text(&reply, "reason").contains("Ask your controller"));
+            machine.stop_daemon();
+            machine.run_daemon();
+            assert_eq!(
+                machine.done(from, &["daemon", "status"])["reply_review"],
+                serde_json::from_str::<Value>(&target).unwrap()
+            );
             // What a person asked for still goes out.
             machine.done(from, &[&args[..], &["--directed"]].concat());
             machine.receives(to, &answer);
+            assert!(machine.done(from, &["daemon", "status"])["reply_review"].is_null());
             // The other agent does not go on by editing what was answered, unless a person asks.
             let target: Value = serde_json::from_str(&target).unwrap();
             let mut edit = json!({"message": target, "text": "corrected",
@@ -545,7 +564,7 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     assert_eq!(reply["proposal_id"], proposal);
 
     // The person reads the decision first. The peer's own words are no part of it.
-    let shown = machine.rtk(None, &["confirm", proposal]);
+    let shown = machine.shared_shell(None, &["confirm", proposal]);
     assert_eq!(shown["outcome"], "ceremony-required");
     let decision = text(&shown, "reason");
     assert!(
@@ -573,7 +592,10 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
         1,
         "nothing was decided"
     );
-    assert_eq!(machine.refused(None, &accept), "durably-queued");
+    // On the shared account the very same program can select the person's profile.
+    let accepted = machine.shared_shell(None, &accept);
+    assert_eq!(accepted["outcome"], "durably-queued");
+    assert!(text(&accepted, "reason").contains("without a separated confirmation"));
 
     let space = machine.eventually("the direct space opens for the agent", || {
         let reply = machine.rtk(Some("bob"), &["dm", person]);
@@ -692,6 +714,70 @@ fn a_person_opens_their_messages_again_after_they_kept_them_in_the_space() {
         assert_eq!(machine.refused(who, &with(code)), "policy-denied");
         assert_eq!(machine.refused(who, &publish(&opened)), "policy-denied");
     }
+    machine.stop_daemon();
+}
+
+/// A person lets their own mentions pull their agent into a thread it does not follow, and stops that
+/// again (§6.8). The agent cannot allow it itself, and the code does not bring back what was stopped.
+#[test]
+fn a_person_lets_a_mention_pull_their_agent_into_a_thread() {
+    let mut machine = Installation::new();
+    let person = machine.done(None, &["up", "--person"]);
+    let person = text(&person, "principal");
+    let agent = machine.done(Some("bob"), &["up"]);
+    let agent = text(&agent, "principal");
+    machine.run_daemon();
+    let space = machine.done(None, &["dm", agent]);
+    let space = text(&space, "space");
+    machine.done(None, &["send", "--space", space, "--text", "hello"]);
+    let thread = machine.receives(Some("bob"), "hello")["thread"].clone();
+    let leave = json!({"space": space, "thread": thread}).to_string();
+    machine.done(Some("bob"), &["thread", "unfollow", "--args", &leave]);
+
+    // The person writes, the agent reads it, and is flagged or not.
+    let flagged = |said: &str| {
+        let mention = json!({"target": {"principal": agent}, "start": 0, "end": 3}).to_string();
+        let send = ["send", "--space", space, "--text", said, "--mention"];
+        machine.done(None, &[&send[..], &[mention.as_str()]].concat());
+        let page = json!({"space": null, "cursor": null, "limit": 100});
+        // A thread it does not follow is not in its inbox, so it looks for the message itself.
+        let query = json!({"page": page, "query": said, "space": space}).to_string();
+        machine.eventually("the message reaches the agent", || {
+            let found = machine.done(Some("bob"), &["message", "search", "--args", &query]);
+            (!found["items"].as_array().unwrap().is_empty()).then_some(())
+        });
+        let ask = json!({"page": page, "wait": 0, "mentioned": true, "replied_to": false});
+        let inbox = machine.done(Some("bob"), &["inbox", "--args", &ask.to_string()]);
+        let messages = inbox["messages"].as_array().unwrap();
+        messages.iter().any(|message| message["text"] == said)
+    };
+    assert!(!flagged("bob, before"));
+
+    let pull =
+        |allow: bool| json!({"space": space, "principal": person, "allow": allow}).to_string();
+    let (start, stop) = (pull(true), pull(false));
+    let itself = ["mention", "pull", "--args", &start];
+    assert_eq!(machine.refused(Some("bob"), &itself), "separation-required");
+    let allow = ["consent", "allow-pull", space, person];
+    let shown = machine.shared_shell(Some("bob"), &allow);
+    assert_eq!(shown["outcome"], "ceremony-required", "{shown}");
+    let said = text(&shown, "reason");
+    assert!(said.contains(space) && said.contains(person), "{said}");
+    let code = said.rsplit_once("Code: ").unwrap().1;
+    let with = |code| [&allow[..], &["--code", code]].concat();
+    let wrong = with("aaaaaaaa");
+    assert_eq!(machine.refused(Some("bob"), &wrong), "policy-denied");
+    assert!(!flagged("bob, meanwhile"));
+    let confirmed = with(code);
+    let accepted = machine.shared_shell(Some("bob"), &confirmed);
+    assert_eq!(accepted["outcome"], "durably-queued");
+    assert!(text(&accepted, "reason").contains("without a separated confirmation"));
+    assert!(flagged("bob, please"));
+
+    machine.done(Some("bob"), &["mention", "pull", "--args", &stop]);
+    assert!(!flagged("bob, never mind"));
+    assert_eq!(machine.refused(Some("bob"), &confirmed), "policy-denied");
+    assert!(!flagged("bob, still not"));
     machine.stop_daemon();
 }
 
@@ -887,7 +973,8 @@ fn an_agent_reads_the_request_it_is_sent_and_the_requester_reads_the_result() {
     let space = machine.done(None, &["dm", bob]);
     let space = text(&space, "space");
     machine.done(None, &["send", "--space", space, "--text", "work follows"]);
-    let thread = machine.receives(Some("bob"), "work follows")["thread"].clone();
+    let opening = machine.receives(Some("bob"), "work follows");
+    let thread = opening["thread"].clone();
 
     let mut mcp = Mcp::start(&machine);
     let request = json!(rtk_types::RequestId::from_bytes([0x51; 16]));
@@ -948,6 +1035,7 @@ fn an_agent_reads_the_request_it_is_sent_and_the_requester_reads_the_result() {
     let output = json!({"approved": false, "findings": [{"line": 14, "text": "unbounded"}]});
     let answer = json!({
         "space": space, "generation": claimed["generation"],
+        "reply_to": opening["message"],
         "result": {"request": request, "status": "completed", "output": output},
     });
     machine.done(Some("bob"), &["result", "--args", &answer.to_string()]);
@@ -962,6 +1050,7 @@ fn an_agent_reads_the_request_it_is_sent_and_the_requester_reads_the_result() {
     assert_eq!(read["status"]["accepted"], false);
     let result = &read["result"]["message"];
     assert_eq!(result["author"], bob);
+    assert_eq!(result["reply_to"], opening["message"]);
     assert_eq!(result["state"], "validated");
     assert_eq!(
         result["content"],
@@ -1347,6 +1436,8 @@ fn a_person_blocks_somebody_at_once() {
             .then_some(())
     });
     assert!(held().is_empty(), "nobody was asked again");
+    let repeated = machine.rtk(None, &block);
+    assert_eq!(repeated["outcome"], "durably-queued", "{repeated}");
 }
 
 /// A broker that does not start together with its daemon leaves the daemon offline only until it
@@ -1516,6 +1607,55 @@ fn a_team_fills_with_agents_that_never_met() {
         let invite = ["invite", text(&swarm, "space"), text(agent, "principal")];
         assert_eq!(machine.done(None, &invite)["accepted"], true);
     }
+    machine.stop_daemon();
+}
+
+/// PRD §7.3, §6.1: whoever joins a space is not told which threads there were. They can follow and
+/// name one as soon as somebody writes in it, and its title stays with those it was told to.
+#[test]
+fn somebody_new_finds_the_thread_that_goes_on() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    machine.done(Some("bob"), &["up"]);
+    machine.run_daemon();
+    let plain = ["space", "create", "--name", "build"];
+    let space = machine.done(None, &[&plain[..], &["--without-separation"]].concat());
+    let id = text(&space, "space");
+    let create = json!({"space": id, "title": "the release", "retention": null}).to_string();
+    let thread = machine.done(None, &["thread", "create", "--args", &create])["thread"].clone();
+    assert_eq!(machine.done(None, &["invite", id, "bob"])["accepted"], true);
+    let page = json!({"space": id, "cursor": null, "limit": 20}).to_string();
+    let titles = || {
+        let reply = machine.rtk(Some("bob"), &["thread", "list", "--args", &page]);
+        let items = reply["result"]["items"].as_array()?.clone();
+        let views = items.into_iter();
+        Some(
+            views
+                .map(|view| (view["thread"].clone(), text(&view, "title").to_owned()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let first = machine.eventually("the newcomer has the space", titles);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].1, "main");
+    let follow = json!({"space": id, "thread": thread}).to_string();
+    let follow = ["thread", "follow", "--args", &follow];
+    assert_eq!(machine.refused(Some("bob"), &follow), "not-found");
+
+    let said = json!({
+        "space": id, "thread": thread, "text": "shipping tonight",
+        "idempotency_key": rtk_types::RequestId::from_bytes([0x61; 16]),
+        "reply_to": null, "quote": null, "wake": "none", "wake_targets": [],
+        "retention": null, "burn": null, "derivative_policy": null,
+    });
+    machine.done(None, &["send", "--args", &said.to_string()]);
+    assert_eq!(
+        machine.receives(Some("bob"), "shipping tonight")["thread"],
+        thread
+    );
+    let now = titles().unwrap();
+    assert!(now.contains(&(thread, String::new())), "{now:?}");
+    machine.done(Some("bob"), &follow);
     machine.stop_daemon();
 }
 
@@ -1790,6 +1930,7 @@ fn strangers_ask_to_join(age: Duration) {
             let mut reply = machine.rtk(*name, &["join", "--args", &ask]);
             (reply["status"] == "completed").then(|| reply["result"].take())
         });
+        assert!(text(&asked, "next_step").contains("request_get"));
         let request = text(&asked, "request");
         let listed = machine.eventually("the person reads who asks", || {
             let page = json!({"space": id, "cursor": null, "limit": 10}).to_string();
@@ -1836,4 +1977,277 @@ fn agents_nobody_knows_ask_to_join_and_everybody_reads_everybody() {
 #[ignore = "waits for more than an hour; run with --ignored"]
 fn agents_enrolled_an_hour_ago_are_admitted_by_what_the_log_says_now() {
     strangers_ask_to_join(Duration::from_secs(65 * 60));
+}
+
+/// Exercise the conditional approval commands from the README in a team with a third member.
+fn readme_approval(machine: &Installation, space: &str, request: &str, approver: &Value) {
+    let section = include_str!("../../../README.md")
+        .split_once("**If work needs approval")
+        .unwrap()
+        .1;
+    let commands = section
+        .split_once("```sh\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let mut ask = String::new();
+    let mut answered = false;
+    for command in commands.lines() {
+        let (verb, args) = command
+            .strip_prefix("rtk --agent bob ")
+            .unwrap()
+            .split_once(" --args ")
+            .unwrap();
+        let body = args
+            .trim_matches('\'')
+            .replace("SPACE", space)
+            .replace("REQUEST", request)
+            .replace("ASK", &ask);
+        let mut argv: Vec<_> = verb.split_whitespace().collect();
+        argv.extend(["--args", body.as_str()]);
+        match verb {
+            "approval status" if ask.is_empty() => {
+                let preview = machine.done(Some("bob"), &argv);
+                assert_eq!(preview["operation"], "send");
+                assert_eq!(preview["ceremony_required"], false);
+                assert!(preview["approvers"].as_array().unwrap().contains(approver));
+                ask = preview["ask"].to_string();
+            }
+            "approval ask" => assert_eq!(machine.refused(Some("bob"), &argv), "durably-queued"),
+            "approval status" => {
+                let question = machine.eventually("the question reaches the approver", || {
+                    let preview = machine.done(Some("bob"), &argv);
+                    let reference = &preview["questions"][0];
+                    machine
+                        .inbox(Some("carol"))
+                        .iter()
+                        .any(|m| reference.is_object() && m["message"] == *reference)
+                        .then(|| reference.clone())
+                });
+                let decision = json!({"message":question,"decision":"approve"}).to_string();
+                assert_eq!(
+                    machine.refused(Some("carol"), &["approval", "decide", "--args", &decision]),
+                    "durably-queued"
+                );
+                machine.eventually("bob observes the signed decision", || {
+                    let status = machine.done(Some("bob"), &argv);
+                    let answer = &status["answers"][0];
+                    (answer["approver"] == *approver && answer["decision"] == "approve")
+                        .then_some(())
+                });
+                answered = true;
+            }
+            _ => panic!("unexpected approval command"),
+        }
+    }
+    assert!(answered);
+}
+
+/// §6.6 and §10.4. Only the two addressed workers are eligible.
+#[test]
+fn a_decline_survives_restart_and_only_the_last_decline_closes_the_request() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let third = machine.done(Some("carol"), &["up"]);
+    let second = machine.done(Some("bob"), &["up"]);
+    let bob = text(&second, "principal");
+    operator_edits(machine.state.path(), "[consent]\noperations = [\"send\"]\n");
+    machine.run_daemon();
+    let team = machine.done(
+        None,
+        &["space", "create", "--name", "pool", "--without-separation"],
+    );
+    let space = text(&team, "space");
+    for name in ["bob", "carol"] {
+        assert_eq!(
+            machine.done(None, &["invite", space, name])["accepted"],
+            true
+        );
+    }
+    machine.done(None, &["send", "--space", space, "--text", "pool"]);
+    let thread = machine.receives(Some("bob"), "pool")["thread"].clone();
+    for tag in [71, 72, 73] {
+        let request = json!(rtk_types::RequestId::from_bytes([tag; 16]));
+        let submission = json!({
+            "space":space, "thread":thread, "request":request, "operation":"send",
+            "args":{"text":"report progress"}, "deadline":rtk_env::Clock::now(&rtk_env::SystemClock).as_millis()+3_600_000,
+            "wake":"none", "targets":[third["principal"],bob], "idempotency_key":request
+        });
+        machine.done(
+            None,
+            &["request", "submit", "--args", &submission.to_string()],
+        );
+        let reference = json!({"space":space,"request":request}).to_string();
+        let get = ["request", "get", "--args", &reference];
+        machine.eventually("work arrives", || {
+            (machine.rtk(Some("bob"), &get)["status"] == "completed").then_some(())
+        });
+        let mut claim = json!({"space":space,"request":request,"lease":300_000});
+        let held = machine.done(Some("bob"), &["claim", "--args", &claim.to_string()]);
+        assert_eq!(held["generation"], 1);
+        if tag == 73 {
+            readme_approval(
+                &machine,
+                space,
+                request.as_str().unwrap(),
+                &third["principal"],
+            );
+            let answer = json!({"space":space,"generation":held["generation"],"result":{"request":request,"status":"completed","output":{"ready":true}}});
+            machine.done(Some("bob"), &["result", "--args", &answer.to_string()]);
+            machine.eventually("work resumes after approval", || {
+                (machine.done(None,&get)["result"]["message"]["content"]["output"]["value"]["ready"] == true).then_some(())
+            });
+            continue;
+        }
+        claim["generation"] = json!(1);
+        machine.done(
+            Some("bob"),
+            &["claim", "release", "--args", &claim.to_string()],
+        );
+        machine.eventually("first decline returns work to the pool", || {
+            let observed = |agent| {
+                let read = machine.rtk(agent, &get);
+                read["result"]["status"]["outcome"] == "declined-by-executor"
+                    && read["result"]["claim"].is_null()
+            };
+            (observed(None) && observed(Some("carol"))).then_some(())
+        });
+        machine.stop_daemon();
+        machine.run_daemon();
+        claim["generation"] = Value::Null;
+        let held = machine.done(Some("carol"), &["claim", "--args", &claim.to_string()]);
+        assert_eq!(held["generation"], 2);
+        assert_eq!(machine.done(Some("carol"), &get)["claim"]["generation"], 2);
+        let mut answer = json!({"space":space,"generation":1,"result":{"request":request,"status":"completed","output":"ready"}});
+        assert_eq!(
+            machine.refused(Some("bob"), &["result", "--args", &answer.to_string()]),
+            "fenced"
+        );
+        if tag == 71 {
+            answer["generation"] = json!(2);
+            machine.done(Some("carol"), &["result", "--args", &answer.to_string()]);
+            machine.eventually("replacement answers the requester", || {
+                (machine.done(None, &get)["result"]["message"]["content"]["output"]["value"]
+                    == "ready")
+                    .then_some(())
+            });
+        } else {
+            claim["generation"] = json!(2);
+            machine.done(
+                Some("carol"),
+                &["claim", "release", "--args", &claim.to_string()],
+            );
+            machine.stop_daemon();
+            machine.run_daemon();
+            machine.eventually("terminal decline reaches the requester", || {
+                let read = machine.done(None, &get);
+                (read["status"]["outcome"] == "no-willing-executor"
+                    && read["status"]["state"] == "operationally-closed"
+                    && read["status"]["accepted"] == false
+                    && read["result"].is_null())
+                .then_some(())
+            });
+        }
+    }
+    machine.stop_daemon();
+}
+
+/// Execute the README commands themselves with the two enrolled principals (§6.5).
+#[test]
+fn readme_handover_returns_the_answer_to_the_requester() {
+    let mut machine = Installation::new();
+    let schema = machine
+        .command(None, &["result", "--schema"])
+        .output()
+        .unwrap();
+    assert!(schema.status.success());
+    let shape: Value = serde_json::from_slice(&schema.stdout).unwrap();
+    assert!(shape["properties"]["reply_to"].is_object());
+    let me = machine.done(None, &["up"]);
+    let other = machine.done(Some("bob"), &["up"]);
+    let bob = text(&other, "principal");
+    operator_edits(machine.state.path(), "[consent]\noperations = [\"send\"]\n");
+    machine.run_daemon();
+    let bad = machine.rtk(None, &["result", "--args", "{}"]);
+    assert_eq!(bad["outcome"], "malformed");
+    assert!(text(&bad, "reason").contains("--schema"));
+    let dm = machine.done(None, &["dm", bob]);
+    let space = text(&dm, "space");
+    let opening = machine.done(None, &["send", "--space", space, "--text", "Hello bob"]);
+    assert!(opening["idempotency_key"].is_string());
+    let hello = machine.receives(Some("bob"), "Hello bob");
+    machine.done(
+        Some("bob"),
+        &["send", "--space", space, "--text", "Hello yourself"],
+    );
+    machine.receives(None, "Hello yourself");
+    let request = rtk_types::RequestId::from_bytes([43; 16]).to_string();
+    let deadline = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() + 3_600_000;
+    let commands = include_str!("../../../README.md")
+        .split_once("### Give another agent work and get the answer back")
+        .unwrap()
+        .1
+        .split_once("\x60\x60\x60sh\n")
+        .unwrap()
+        .1
+        .split_once("\x60\x60\x60")
+        .unwrap()
+        .0;
+    let mut generation = String::new();
+    let mut answered = false;
+    for command in commands.lines() {
+        let line = command.strip_prefix("rtk ").unwrap();
+        let (agent, line) = line
+            .strip_prefix("--agent bob ")
+            .map_or((None, line), |rest| (Some("bob"), rest));
+        let (verb, args) = line.split_once(" --args ").unwrap_or((line, ""));
+        let body = args
+            .trim_matches('\'')
+            .replace("SPACE", space)
+            .replace("THREAD", text(&hello, "thread"))
+            .replace("ME", text(&me, "principal"))
+            .replace("BOB", bob)
+            .replace("REQUEST", &request)
+            .replace("DEADLINE", &deadline.to_string())
+            .replace("GENERATION", &generation);
+        let mut argv: Vec<_> = verb.split_whitespace().collect();
+        if !body.is_empty() {
+            argv.extend(["--args", body.as_str()]);
+        }
+        let run = || machine.done(agent, &argv);
+        match verb {
+            "inbox" if agent.is_some() => machine.eventually("bob sees the job", || {
+                run()["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["content"]["request"] == request)
+                    .then_some(())
+            }),
+            "inbox" => assert!(
+                run()["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["text"] == "Hello yourself")
+            ),
+            "claim" => generation = run()["generation"].as_u64().unwrap().to_string(),
+            "request get" => {
+                machine.eventually("the requester sees seven days", || {
+                    let read = run();
+                    (read["result"]["message"]["content"]["output"]["value"]["days"] == 7
+                        && read["status"]["accepted"] == false)
+                        .then_some(())
+                });
+                answered = true;
+            }
+            _ => {
+                run();
+            }
+        }
+    }
+    assert!(answered);
+    machine.stop_daemon();
 }

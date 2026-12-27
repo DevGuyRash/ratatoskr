@@ -166,6 +166,21 @@ async fn lifecycle(env: Env) {
         assert_eq!(again, made.declaration.link);
     }
 
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let created: Vec<_> = broker
+        .audited(space)
+        .await
+        .into_iter()
+        .filter(|event| event.kind == AuditKind::LinkCreated)
+        .map(|event| event.subject)
+        .collect();
+    assert_eq!(
+        created,
+        [
+            AuditSubject::Link(repeatable.declaration.link),
+            AuditSubject::Link(once.declaration.link)
+        ]
+    );
     // A repeatable box is served by GET without consuming anything (§13.4).
     for _ in 0..2 {
         let reply = https
@@ -497,8 +512,27 @@ async fn lifecycle(env: Env) {
     .unwrap();
     client.close().await;
     broker.stop().await;
+    env.before_first_audit();
 
     let broker = env.start(Start::default()).await;
+    let replay = broker.audited(space).await;
+    for made in [&repeatable, &once, &live] {
+        for kind in [AuditKind::LinkCreated, AuditKind::Declassified] {
+            let matching: Vec<_> = replay
+                .iter()
+                .filter(|event| {
+                    event.kind == kind && event.subject == AuditSubject::Link(made.declaration.link)
+                })
+                .collect();
+            assert_eq!(matching.len(), 1);
+            assert_eq!(matching[0].actor, Some(identity.device));
+        }
+    }
+    assert!(
+        !replay
+            .iter()
+            .any(|e| e.subject == AuditSubject::Link(unjournaled.declaration.link))
+    );
     let https = Https::new(broker.addr, &env.ca);
     let served = https
         .request("GET", &url(live.declaration.link), Vec::new(), &[])

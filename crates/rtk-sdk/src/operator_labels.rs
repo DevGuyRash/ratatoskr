@@ -177,6 +177,11 @@ pub(crate) fn record(
         &[storage, &digest].concat(),
         &signed,
     )?;
+    if space.is_none() {
+        // Admission carries a set of historical statements in digest order. Only a direct
+        // observation from the pinned broker can update what we last heard from it.
+        remember_storage(ctx, statement)?;
+    }
     ctx.tx.put("label-operator-parties", storage, &parties)?;
     ctx.tx.put("label-operator-effects", storage, &effects)
 }
@@ -205,4 +210,79 @@ pub(crate) fn embedded(tx: &crate::store::Tx<'_>) -> Result<bool> {
     Ok(tx
         .get("label-member-embedded", b"current")?
         .unwrap_or(false))
+}
+
+/// Called only after authenticating a direct observation with the pinned broker key.
+pub(crate) fn remember_storage(
+    ctx: &crate::endpoint::Ctx<'_>,
+    statement: &rtk_kt::OperatorStatement,
+) -> Result<()> {
+    ctx.tx.put(
+        "broker-storage",
+        &ctx.inner.trust.broker.to_bytes(),
+        &(&statement.at_rest_encryption, statement.backup_retention_ms),
+    )
+}
+
+/// Advisory declarations (§3.8, §19). Never apply a home broker's bound to another sequencer.
+pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<Vec<String>> {
+    let home = ctx.inner.trust.broker;
+    let sequencer = crate::sequencer::key(ctx, space)?;
+    let direct = ctx
+        .tx
+        .get::<(String, Option<u64>)>("broker-storage", &home.to_bytes())?;
+    let mut facts = Vec::new();
+    let brokers = if home == sequencer {
+        vec![("home broker and sequencer", home)]
+    } else {
+        vec![("home broker", home), ("space sequencer", sequencer)]
+    };
+    for (role, key) in brokers {
+        let observed;
+        let statement = if key == home
+            && let Some((method, retention)) = &direct
+        {
+            Some((method.as_str(), *retention))
+        } else {
+            // No ordering is authenticated for relayed statements. A conflict is unknown.
+            observed = observations(ctx, space)?;
+            let mut statements = observed.iter().filter(|s| s.verify(&key).is_ok());
+            let first = statements.next();
+            first.filter(|_| statements.next().is_none()).map(|s| {
+                (
+                    s.statement.at_rest_encryption.as_str(),
+                    s.statement.backup_retention_ms,
+                )
+            })
+        };
+        let encryption = statement
+            .map(|(method, _)| method.trim())
+            .filter(|v| {
+                !matches!(
+                    *v,
+                    "" | "not declared by the operator" | "operating system storage"
+                )
+            })
+            .filter(|v| !v.chars().any(char::is_control))
+            .unwrap_or("unknown");
+        let backup = match statement.and_then(|(_, retention)| retention) {
+            Some(ms) if ms.is_multiple_of(86_400_000) => format!(
+                "broker backups may retain ciphertext for up to {} days after deletion",
+                ms / 86_400_000
+            ),
+            Some(ms) => format!(
+                "broker backups may retain ciphertext for up to {ms} milliseconds after deletion"
+            ),
+            None => "backup retention after deletion: unknown".into(),
+        };
+        let source = if statement.is_some() {
+            "last known signed declaration, advisory"
+        } else {
+            "no unambiguous declaration held"
+        };
+        facts.push(format!(
+            "{role} ({source}) — metadata encryption at rest: {encryption}. {backup}."
+        ));
+    }
+    Ok(facts)
 }

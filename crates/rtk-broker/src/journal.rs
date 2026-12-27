@@ -2,7 +2,7 @@
 //! `rtk-store`'s journal-first commit protocol, startup repair, and the restore decision.
 //!
 //! - **Commit (§19, §10.3).** Every authority event and every evidence event goes through
-//!   [`rtk_store::commit_authority_event`] / [`rtk_store::commit_evidence_event`]: validate under
+//!   [`rtk_store::commit_journal_first`] directly or via its typed wrappers: validate under
 //!   the scope's fence, append at `applied_through + 1` with a generation check, and apply with
 //!   the broker's handlers in the same primary transaction that advances `applied_through`. The
 //!   requester is acknowledged and the consequence enforced only after that returns: a
@@ -37,7 +37,7 @@ use rtk_proto::{AuthorityEvent, EvidenceEvent, JournalEntry, RevocationTarget, S
 use rtk_store::{
     AppendOutcome, ApplyFuture, ApplyTxn, EvidenceGap, JournalApplier, JournalHealth, JournalKind,
     JournalStore, PrimaryStore, Qualification, RestoreDecision, RestoreFailure, SequencerLease,
-    StateTable, StoreError, decide_restore, evidence_gap_id, inspect_journal, mark_evidence_gaps,
+    StateTable, StoreError, decide_restore, evidence_gap_id, inspect_journal, mark_witnessed_gaps,
     replay_journal,
 };
 use rtk_types::{DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
@@ -445,6 +445,12 @@ where
         *self.mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
+    /// Serve nothing but cursor reads from now on, and refuse the rest with `refusal`.
+    pub(crate) fn close(&self, refusal: Outcome) {
+        *self.refusal.write().unwrap_or_else(|e| e.into_inner()) = Some(refusal);
+        self.set_mode(ServingMode::FailClosed);
+    }
+
     pub(crate) fn restore_refusal(&self) -> Outcome {
         self.refusal
             .read()
@@ -809,6 +815,7 @@ where
             (scope, key, body),
             move |tx| {
                 Box::pin(async move {
+                    tx.require_e1().await?;
                     if tx.get_sequenced(StateTable::Registers, state_key).await?
                         != Some(before_state)
                         || tx
@@ -846,6 +853,44 @@ where
             }
         }
         Ok(outcome)
+    }
+
+    /// §10.6. A duplicate starter is a previously authorized call, never
+    /// permission for a second HTTP send under the same attempt number.
+    pub(crate) async fn commit_ping(
+        &self,
+        lease: SequencerLease,
+        signed: rtk_proto::Signed<crate::ping_hook::Evidence>,
+        pending: Option<Vec<u8>>,
+    ) -> BrokerResult<()> {
+        self.require_serving()?;
+        let scope = Scope::Space(signed.statement.space);
+        self.ensure_registered(JournalKind::Evidence, scope).await?;
+        let key = crate::ping_hook::key(signed.statement.registration);
+        let outcome = rtk_store::commit_journal_first(
+            &self.primary,
+            &self.evidence,
+            JournalKind::Evidence,
+            lease,
+            (scope, signed.statement.dedup()?, encode(&signed)?),
+            move |tx| {
+                Box::pin(async move {
+                    if let Some(expected) = pending
+                        && tx.get_sequenced(StateTable::Registers, key).await? != Some(expected)
+                    {
+                        return Err(StoreError::Fenced);
+                    }
+                    Ok(())
+                })
+            },
+            &apply_evidence::<P::ApplyTxn>,
+        )
+        .await
+        .map_err(journal_error)?;
+        if matches!(outcome, AppendOutcome::Deduplicated(_)) {
+            return Err(BrokerError::refused(Outcome::CasConflict));
+        }
+        Ok(())
     }
 
     /// Commit an execution-evidence event journal-first (§10.3): the attempt is committed when
@@ -998,6 +1043,7 @@ where
         });
         // Whether the evidence of each scope inspected is complete.
         let mut evidence = std::collections::BTreeMap::new();
+        let mut boundaries = std::collections::BTreeMap::new();
         for kind in [JournalKind::Authority, JournalKind::Evidence] {
             let journal = self.journal(kind);
             let heads = witnessed.map(|w| w.verified(kind, now)).unwrap_or_default();
@@ -1052,6 +1098,9 @@ where
                     failures.push((kind, scope, failure.clone()));
                 }
                 if kind == JournalKind::Evidence {
+                    if let Some(position) = health.verified_witness() {
+                        boundaries.insert(scope, position);
+                    }
                     evidence.insert(scope, health.complete());
                 }
                 healths.push((kind, health));
@@ -1135,7 +1184,7 @@ where
                 && found.all(|(_, scope, _)| *scope != Scope::Deployment)
                 && self.evidence.qualification() != Qualification::LocalOnly;
             evidence_gaps = self
-                .mark_gaps(some_scopes_only.then_some(&evidence))
+                .mark_gaps(some_scopes_only.then_some(&evidence), &boundaries)
                 .await?;
         }
         self.set_mode(mode);
@@ -1197,13 +1246,12 @@ where
         }
     }
 
-    /// Mark every E2/E3 request with an open claim in a space whose evidence journal cannot be
-    /// shown complete `outcome-unknown: evidence-gap` (INV-RST-5): no witnessed head is
-    /// configured, so the window starts at the epoch. `inspected` says which scopes' evidence this
-    /// start found complete; without it no space's is.
+    /// Mark E2/E3 requests eligible since each space's verified evidence checkpoint.
+    /// Without a verified boundary the uncertainty window starts at the epoch.
     async fn mark_gaps(
         &self,
         inspected: Option<&std::collections::BTreeMap<Scope, bool>>,
+        boundaries: &std::collections::BTreeMap<Scope, u64>,
     ) -> BrokerResult<Vec<(SpaceId, EvidenceGap)>> {
         let claims = self.primary.claims_since(Timestamp::UNIX_EPOCH).await?;
         let spaces: BTreeSet<_> = claims.into_iter().map(|(space, _)| space).collect();
@@ -1222,7 +1270,8 @@ where
             if complete {
                 continue;
             }
-            let marked = mark_evidence_gaps(&self.primary, space, Timestamp::UNIX_EPOCH).await?;
+            let marked =
+                mark_witnessed_gaps(&self.primary, space, boundaries.get(&scope).copied()).await?;
             gaps.extend(marked.into_iter().map(|gap| (space, gap)));
         }
         Ok(gaps)
@@ -1231,9 +1280,10 @@ where
 
 fn journal_error(error: StoreError) -> BrokerError {
     match error {
-        StoreError::Invalid(_) | StoreError::Forged(_) | StoreError::Backend(_) => {
-            BrokerError::refused(Outcome::JournalUnavailable)
-        }
+        StoreError::Invalid(_)
+        | StoreError::Newer(_)
+        | StoreError::Forged(_)
+        | StoreError::Backend(_) => BrokerError::refused(Outcome::JournalUnavailable),
         other => BrokerError::from(other),
     }
 }
@@ -1487,13 +1537,15 @@ pub(crate) struct AttemptSummary {
     pub(crate) claim_generation: rtk_types::Generation,
     pub(crate) executor: DeviceId,
     pub(crate) effect_class: rtk_types::EffectClass,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external_delivery: bool,
 }
 
-fn store_invalid(error: impl std::fmt::Display) -> StoreError {
+pub(crate) fn store_invalid(error: impl std::fmt::Display) -> StoreError {
     StoreError::Invalid(error.to_string())
 }
 
-fn store_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn store_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
     rtk_codec::to_vec(value).map_err(store_invalid)
 }
 
@@ -1546,6 +1598,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 store_encode(&delivery)?,
             )
             .await?;
+            if let Some((sender, receipt)) = &delivery.claim {
+                crate::reports::keep_burn(tx, *sender, receipt).await?;
+            }
             if delivery.burned {
                 // The journaled history now owns these decisions, including on restore.
                 // Reclaim the per-recipient rows and candidate list atomically with it.
@@ -1566,6 +1621,11 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 }
                 tx.delete_sequenced(StateTable::Registers, candidates_key)
                     .await?;
+                tx.delete_sequenced(
+                    StateTable::Registers,
+                    crate::delivery_outcome::audience_key(delivery.target.seq),
+                )
+                .await?;
                 tx.delete_sequenced(
                     StateTable::Registers,
                     crate::quorum::message_key(delivery.target.seq),
@@ -1707,6 +1767,53 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
     })
 }
 
+/// §6.6, §9.3. An intent alone says nothing about completion. Match the signed
+/// result to the original executor's attempt before attributing an export.
+async fn record_export<T: ApplyTxn>(
+    tx: &mut T,
+    entry: &JournalEntry,
+    event: &EvidenceEvent,
+) -> Result<(), StoreError> {
+    let (attempt, request, effect, time, executor) = match event {
+        EvidenceEvent::Outcome(o) if o.statement.status == rtk_proto::OutcomeStatus::Done => {
+            let r = &o.statement;
+            (
+                r.attempt_id,
+                r.request_id,
+                r.effect_id,
+                r.time,
+                Some((r.executor, r.claim_generation)),
+            )
+        }
+        EvidenceEvent::Reconciliation(o)
+            if o.statement.resolution == rtk_proto::Resolution::ConfirmedDone =>
+        {
+            let r = &o.statement;
+            (r.attempt_id, r.request_id, r.effect_id, r.time, None)
+        }
+        _ => return Ok(()),
+    };
+    let Some(bytes) = tx.get(state_key("attempt", attempt.as_bytes())).await? else {
+        return Ok(());
+    };
+    let original: AttemptSummary = rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+    if original.external_delivery
+        && original.request == request
+        && original.effect_id == effect
+        && executor.is_none_or(|owner| owner == (original.executor, original.claim_generation))
+    {
+        rtk_store::audit::Observation {
+            action: rtk_store::audit::Action::ExternalDelivery(attempt),
+            actor: original.executor,
+            at: time,
+            generation: entry.generation(),
+        }
+        .apply(tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// The evidence apply handler: record broker-visible attempt metadata, outcomes, reconciler
 /// resolutions (which clear an evidence-gap mark) and approval consumptions.
 fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
@@ -1714,7 +1821,18 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
         if let Ok(envelope) = decode::<crate::e1::Envelope>(entry.body()) {
             return crate::e1::apply(tx, envelope.e1).await;
         }
+        if let Some(report) =
+            crate::ping_hook::Evidence::from_entry(entry).map_err(store_invalid)?
+        {
+            return tx
+                .put(
+                    crate::ping_hook::report_key(report.registration),
+                    store_encode(&report)?,
+                )
+                .await;
+        }
         let event = EvidenceEvent::from_body(entry.body()).map_err(store_invalid)?;
+        record_export(tx, entry, &event).await?;
         match &event {
             EvidenceEvent::Attempt(attempt) => {
                 let record = &attempt.record().statement;
@@ -1733,6 +1851,15 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
                     claim_generation: record.claim_generation,
                     executor: record.executor,
                     effect_class: record.effect_class,
+                    external_delivery: attempt.disclosure().is_some_and(|intent| {
+                        match &intent.statement.path {
+                            rtk_proto::DisclosurePath::Webhook => true,
+                            rtk_proto::DisclosurePath::Bridge(mode) => {
+                                matches!(mode.as_str(), "mirror" | "relay-sealed")
+                            }
+                            _ => false,
+                        }
+                    }),
                 };
                 tx.put(
                     state_key("attempt", record.attempt_id.as_bytes()),
