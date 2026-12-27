@@ -2058,8 +2058,8 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
             continue;
         }
         let held = crate::receive::held(ctx.tx, copy)?;
-        let envelope = crate::space::load(ctx.tx, copy.space)?.policy.envelope()?;
-        let floor = crate::ops::burn_floor(envelope, &held)?;
+        let record = crate::space::load(ctx.tx, copy.space)?;
+        let floor = crate::ops::burn_floor(ctx, &record, &held)?;
         // A space can lift a hold early. Only a wait for that floor
         // can be shortened by policy, never a retry after a failure.
         if waiting_for == Some(floor) && due > ctx.now {
