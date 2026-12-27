@@ -2004,18 +2004,15 @@ impl Endpoint {
                     .statements
                     .iter()
                     .any(|record| record.digest == digest);
-                let unread = journaled && {
-                    let mut held = statement.closed();
-                    crate::openings::attach(ctx.tx, &mut held)?;
-                    held == statement.closed()
-                };
                 crate::openings::attach(ctx.tx, &mut statement)?;
                 if statement == statement.closed() {
                     return Err(SdkError::Consent(crate::ConsentRefused::Closed));
                 }
-                // The file of a statement that another device journaled, which this one could not
-                // read: what it says was all that was missing.
-                if unread {
+                // The journal already decided this statement. Its opening
+                // may have arrived in a note just before this submission.
+                // In either case return its own effect, even when another
+                // unread statement would prevent a new submission.
+                if journaled {
                     crate::openings::learn(ctx, &statement)?;
                     return Ok((statement, Some(write_of(&settle(ctx)?, digest)?)));
                 }
