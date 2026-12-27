@@ -4266,8 +4266,12 @@ mod shortener {
     }
 
     /// §23.3 NG-06. A browser may keep the final URL even after the shortener removes its alias.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_cached_shortener_destination_cannot_serve_a_burned_snapshot() {
+    #[test]
+    fn a_cached_shortener_destination_cannot_serve_a_burned_snapshot() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, cached_destination);
+    }
+
+    async fn cached_destination() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         let created = shop.created(shop.input(LinkLevel::L1)).await;
@@ -4321,8 +4325,12 @@ mod shortener {
         shutdown(shop.world).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_link_is_shortened_by_its_endpoint_and_the_short_name_goes_with_its_revocation() {
+    #[test]
+    fn a_link_is_shortened_by_its_endpoint_and_the_short_name_goes_with_its_revocation() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, revocation);
+    }
+
+    async fn revocation() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         let created = shop.created(shop.input(LinkLevel::L1)).await;
@@ -4453,8 +4461,12 @@ mod shortener {
         shutdown(shop.world).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_ambiguous_shortening_is_outcome_unknown_and_the_link_stays_valid() {
+    #[test]
+    fn an_ambiguous_shortening_is_outcome_unknown_and_the_link_stays_valid() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, ambiguous_creation);
+    }
+
+    async fn ambiguous_creation() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         for (wrong_alias, lose_answer) in [(true, false), (false, true)] {
@@ -4494,8 +4506,12 @@ mod shortener {
         shutdown(shop.world).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tickets_other_levels_and_malformed_shorteners_are_refused_before_anything_exists() {
+    #[test]
+    fn tickets_other_levels_and_malformed_shorteners_are_refused_before_anything_exists() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, refused_shorteners);
+    }
+
+    async fn refused_shorteners() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         let prepare = |input: LinkCreate| {

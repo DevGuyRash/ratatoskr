@@ -19,6 +19,25 @@ use zeroize::Zeroizing;
 
 use crate::{TestCa, https::HttpsServer};
 
+/// These journeys run daemon and broker code in the test process. Use
+/// the same stack as rtkd for the entry point and every unoptimized worker.
+pub fn run_shortener<F: Future<Output = ()> + 'static>(stack: usize, test: fn() -> F) {
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(stack)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test());
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
 pub struct ShortenerFake {
     server: HttpsServer,
     state: Arc<Mutex<Inner>>,
