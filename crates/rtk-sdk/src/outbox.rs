@@ -1080,6 +1080,16 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         }
     };
     let (claimed_state_change, claim_generation) = match compose.state_change {
+        Some((StateChange::FollowBurn { grant, files }, generation)) => {
+            let grant = rtk_proto::ProjectionEnd::for_copy(
+                grant,
+                compose.space,
+                ctx.inner.device,
+                request_id,
+                id.key(),
+            )?;
+            (Some(StateChange::FollowBurn { grant, files }), generation)
+        }
         Some((change, generation)) => (Some(change), generation),
         None => (None, Generation(0)),
     };

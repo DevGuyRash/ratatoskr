@@ -68,6 +68,8 @@ pub struct ExportSelection {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionManifest {
+    /// Omitted from the clear statement in a transparent space.
+    pub binding: Option<rtk_proto::ProjectionBinding>,
     pub selection: ExportSelection,
     pub projector: rtk_types::DeviceId,
     pub source_policy: Generation,
@@ -93,6 +95,7 @@ impl ProjectionManifest {
                 audience: BTreeSet::new(),
                 ..self.selection.clone()
             },
+            binding: None,
             source_policy: Generation(0),
             ..self.clone()
         }

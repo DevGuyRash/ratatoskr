@@ -2239,7 +2239,7 @@ async fn transparent_copy(moderator: bool, reader: bool) {
         let rtk_proto::BurnAuthorization::Projection(end) = &proof.burn_authorization else {
             panic!("expected a scoped projection burn")
         };
-        assert_eq!(end.statement.copy, copy.header_digest);
+        assert_eq!(proof.signed_header.digest().unwrap(), copy.header_digest);
         assert!(end.authorizes(&proof.signed_header).is_ok());
         // A new sequencer's signature alone does not prove an appointment
         // to a reader with no access to the source quorum.
@@ -2250,12 +2250,16 @@ async fn transparent_copy(moderator: bool, reader: bool) {
         let changed = rtk_proto::Signed::sign(
             rtk_proto::ProjectionEnd {
                 sequencer: replacement.verifying_key(),
-                ..end.statement.clone()
+                ..end.answer.statement.clone()
             },
             &replacement,
         )
         .unwrap();
         assert!(changed.verify(&replacement.verifying_key()).is_ok());
+        let changed = rtk_proto::ProjectionProof {
+            answer: changed,
+            opening: end.opening,
+        };
         assert!(changed.authorizes(&proof.signed_header).is_err());
         let mut other = proof.signed_header.clone();
         other.statement.request_id = RequestId::from_bytes([211; 16]);

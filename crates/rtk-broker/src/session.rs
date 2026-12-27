@@ -3732,7 +3732,6 @@ where
             let end = Signed::sign(
                 rtk_proto::ProjectionEnd {
                     selection,
-                    copy: query.copy,
                     sequencer: key.verifying_key(),
                     checked_at,
                     burned,
@@ -3747,9 +3746,7 @@ where
             let space = header.space;
             member_of(shared, &caller, space).await?;
             let Some(rtk_proto::StateChange::FollowBurn {
-                salt,
-                files: commitment,
-                ..
+                files: commitment, ..
             }) = header.claimed_state_change
             else {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -3768,7 +3765,7 @@ where
                 || notice.seq != files.seq
                 || notice.header_digest != files.header.digest()?
                 || notice.trigger_class == rtk_proto::BurnTriggerClass::PerPrincipal
-                || rtk_proto::ProjectionEnd::files(salt, &files.hashes)? != commitment
+                || rtk_proto::ProjectionEnd::files(files.opening, &files.hashes)? != commitment
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }

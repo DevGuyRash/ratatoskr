@@ -38,6 +38,7 @@ const FILES: &str = "projection-files";
 const REMOVE: &str = "projection-files-remove";
 const UNCONFIRMED: &str = "projection-end-unconfirmed";
 const CHECKED: &str = "projection-source-checked";
+type Watch = (ProjectionCopy, rtk_proto::ProjectionBinding);
 const WATCH: &str = "projection-burn-watch";
 const POLL: &str = "projection-burn-cursor";
 const BURNS: &str = "derived-copy-burns";
@@ -909,9 +910,10 @@ pub(crate) fn seed_fork(
             &plan,
         )?;
         let burn = manifest.burn.clone();
+        let binding = manifest.binding.ok_or(Outcome::Malformed)?;
         let copy = carry(ctx, manifest, payloads, source, destination.to_string())?;
         let mut compose = Compose::new(destination, thread, Payload::External(copy));
-        bind_burn(ctx, &mut compose, &plan.sources)?;
+        bind_burn(binding, &mut compose, &plan.sources)?;
         compose.inherit(burn);
         let id = crate::outbox::queue(ctx, compose)?;
         if has_attachments {
@@ -938,19 +940,20 @@ fn unnamed_key(space: SpaceId, statement: &ProjectionManifest) -> Result<Vec<u8>
 
 /// The signature on the copy itself, including its content commitment, grants
 /// permission for this one conditional deletion. The original selection remains sealed.
-fn bind_burn(ctx: &mut Ctx<'_>, compose: &mut Compose, sources: &[MessageRef]) -> Result<()> {
-    let salt = ctx.random();
-    let selection = rtk_proto::ProjectionEnd::selection(salt, sources)?;
-    let grant =
-        rtk_proto::ProjectionEnd::grant(crate::sequencer::key(ctx, sources[0].space)?, selection)?;
+fn bind_burn(
+    binding: rtk_proto::ProjectionBinding,
+    compose: &mut Compose,
+    sources: &[MessageRef],
+) -> Result<()> {
+    let grant = binding.grant(sources)?;
     let hashes: Vec<_> = compose
         .attachments
         .iter()
         .map(|a| a.attachment.sealed.ciphertext_hash)
         .collect();
-    let files = rtk_proto::ProjectionEnd::files(salt, &hashes)?;
+    let files = rtk_proto::ProjectionEnd::files(binding.opening, &hashes)?;
     compose.state_change = Some((
-        rtk_proto::StateChange::FollowBurn { salt, grant, files },
+        rtk_proto::StateChange::FollowBurn { grant, files },
         rtk_types::Generation(0),
     ));
     compose.derived_from.extend(sources.iter().copied());
@@ -1112,6 +1115,31 @@ fn attribute(
     manifest: &Signed<ProjectionManifest>,
 ) -> Result<()> {
     let sources = &manifest.statement.selection.sources;
+    let key = seq_key(reference.space, reference.seq);
+    let header = crate::receive::held(ctx.tx, reference)?.header.statement;
+    let Some(rtk_proto::StateChange::FollowBurn { files, .. }) = header.claimed_state_change else {
+        return Err(Outcome::Malformed.into());
+    };
+    if !sources.is_empty() {
+        let binding = manifest.statement.binding.ok_or(Outcome::Malformed)?;
+        let condition = binding.grant(sources).map_err(|_| Outcome::Malformed)?;
+        rtk_proto::ProjectionEnd::check_grant(&header, condition)
+            .map_err(|_| Outcome::Malformed)?;
+        let hashes: Vec<_> = manifest
+            .statement
+            .attachments
+            .iter()
+            .map(|a| a.ciphertext_hash)
+            .collect();
+        if rtk_proto::ProjectionEnd::files(binding.opening, &hashes)? != files {
+            return Err(Outcome::Malformed.into());
+        }
+        if !hashes.is_empty() {
+            ctx.tx.put(FILES, &key, &(binding.opening, hashes))?;
+        }
+    } else if manifest.statement.binding.is_some() {
+        return Err(Outcome::Malformed.into());
+    }
     for source in sources {
         record_copy(ctx, *source, reference)?;
         // The source's space may have caught up first.
@@ -1134,8 +1162,12 @@ fn attribute(
         ctx.tx.put("projection-inventory", &key, &copy)?;
         // Routing metadata survives a local deletion. A device that never
         // held the original can still get the one permitted answer.
-        ctx.tx
-            .put(WATCH, &seq_key(reference.space, reference.seq), &copy)?;
+        let binding = manifest.statement.binding.ok_or(Outcome::Malformed)?;
+        ctx.tx.put(
+            WATCH,
+            &seq_key(reference.space, reference.seq),
+            &(copy, binding),
+        )?;
     }
     ctx.tx
         .put(MANIFEST, &seq_key(reference.space, reference.seq), manifest)
@@ -1346,7 +1378,12 @@ fn prepare(
         hide_until_floor: false,
     };
     rtk_retention::policy::check_send(&dest.policy.envelope()?, &burn, at)?;
-    let manifest = ProjectionManifest { selection: plan.clone(), projector: ctx.inner.device, source_policy: record.policy.generation, destination_policy: dest.policy.generation, retention, burn,
+    let binding = rtk_proto::ProjectionBinding {
+        salt: ctx.random(),
+        opening: ctx.random(),
+        sequencer: crate::sequencer::key(ctx, source)?,
+    };
+    let manifest = ProjectionManifest { binding:Some(binding), selection: plan.clone(), projector: ctx.inner.device, source_policy: record.policy.generation, destination_policy: dest.policy.generation, retention, burn,
         at: ctx.now, content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?, attachments, declassified: weaker, host_operated,
         limitation: "The projector is a declassification authority. Recipients cannot detect leaks of excluded source content.".into() };
     Ok((payloads, manifest))
@@ -1430,11 +1467,12 @@ impl ExternalSystem for ExportSystem {
                 let retained = manifest.retention;
                 let mut burn = manifest.burn.clone();
                 let event = permit.effect.to_string();
+                let binding = manifest.binding.ok_or(Outcome::Malformed)?;
                 let copy = carry(ctx, manifest, payloads, permit.space, event)?;
                 let mut compose =
                     Compose::new(plan.destination, plan.thread, Payload::External(copy));
                 compose.attachments = attachments;
-                bind_burn(ctx, &mut compose, &plan.sources)?;
+                bind_burn(binding, &mut compose, &plan.sources)?;
                 compose.retention = Some(retained);
                 // Retention ceilings become absolute inherited triggers so waiting in the outbox
                 // cannot reset the source's lifetime.
@@ -1523,14 +1561,13 @@ pub(crate) fn record(
     {
         return Err(Outcome::TargetMismatch.into());
     }
-    if !body.attachments.is_empty() {
-        let hashes: Vec<_> = body
-            .attachments
-            .iter()
-            .map(|a| a.sealed.ciphertext_hash)
-            .collect();
-        ctx.tx
-            .put(FILES, &seq_key(reference.space, reference.seq), &hashes)?;
+    if !body
+        .attachments
+        .iter()
+        .map(|a| a.sealed.ciphertext_hash)
+        .eq(manifest.attachments.iter().map(|a| a.ciphertext_hash))
+    {
+        return Err(Outcome::Malformed.into());
     }
     attribute(ctx, reference, reference, &content.manifest)
 }
@@ -1791,9 +1828,10 @@ impl Endpoint {
             manifest.attachments = attachments.iter().map(|a| a.info()).collect();
             let source = plan.sources.first().ok_or(Outcome::Malformed)?.space;
             let event = value.event_id.clone();
+            let opening = manifest.binding.ok_or(Outcome::Malformed)?.opening;
             *value = carry(ctx, manifest, content.payloads, source, event)?;
             body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
-            let Some(rtk_proto::StateChange::FollowBurn { salt, files, .. }) =
+            let Some(rtk_proto::StateChange::FollowBurn { files, .. }) =
                 &mut entry.meta.claimed_state_change
             else {
                 return Err(Outcome::HeaderMismatch.into());
@@ -1803,7 +1841,7 @@ impl Endpoint {
                 .iter()
                 .map(|a| a.sealed.ciphertext_hash)
                 .collect();
-            *files = rtk_proto::ProjectionEnd::files(*salt, &hashes)?;
+            *files = rtk_proto::ProjectionEnd::files(opening, &hashes)?;
             let (_, bytes) = body.to_plaintext(&[])?;
             crate::outbox::replace_queued_body(ctx.tx, &entry, &bytes)?;
             ctx.tx.delete("fork-copy-retry", &id.0)?;
@@ -1969,7 +2007,7 @@ pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
     ctx.tx.delete(CHECKED, &prefix)?;
     ctx.tx.delete(UNCONFIRMED, &prefix)?;
     ctx.tx.delete(WATCH, &prefix)?;
-    if let Some(hashes) = ctx.tx.get::<Vec<[u8; 32]>>(FILES, &prefix)? {
+    if let Some((opening, hashes)) = ctx.tx.get::<([u8; 16], Vec<[u8; 32]>)>(FILES, &prefix)? {
         let held = crate::receive::held(ctx.tx, source)?;
         if held.reference() == source
             && matches!(
@@ -1981,6 +2019,7 @@ pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
                 REMOVE,
                 &prefix,
                 &rtk_broker::wire::RemoveProjectionFiles {
+                    opening,
                     seq: source.seq,
                     header: held.header,
                     hashes,
@@ -2025,7 +2064,7 @@ fn next_page<T: Serialize + serde::de::DeserializeOwned>(
 }
 
 impl BrokerClient {
-    async fn carry_end(&self, copy: ProjectionCopy) -> Result<bool> {
+    async fn carry_end(&self, (copy, binding): Watch) -> Result<bool> {
         use rtk_broker::wire::{AuthorityAck, CheckProjection, ProjectionBurn, ProjectionStatus};
         let target = copy.message;
         let Some(header) = self
@@ -2043,30 +2082,28 @@ impl BrokerClient {
         else {
             return Ok(false);
         };
-        let Some(rtk_proto::StateChange::FollowBurn { salt, .. }) =
-            header.statement.claimed_state_change
-        else {
-            return Ok(false);
-        };
         let timeout = std::time::Duration::from_secs(5);
         let answer: Result<ProjectionStatus> = self
             .request(
                 &CheckProjection {
                     sources: copy.sources,
-                    salt,
-                    copy: target.header_digest,
+                    salt: binding.salt,
                 },
                 timeout,
             )
             .await;
         let answer = answer.and_then(|reply| {
-            reply.end.check_binding(&header)?;
-            Ok(reply.end)
+            let proof = rtk_proto::ProjectionProof {
+                answer: reply.end,
+                opening: binding.opening,
+            };
+            proof.check_binding(&header)?;
+            Ok(proof)
         });
         if let Ok(end) = &answer
-            && !end.statement.burned
+            && !end.answer.statement.burned
         {
-            let at = end.statement.checked_at;
+            let at = end.answer.statement.checked_at;
             self.endpoint
                 .run(move |ctx| {
                     let key = seq_key(target.space, target.seq);
@@ -2120,7 +2157,7 @@ impl BrokerClient {
                 {
                     return Ok(Vec::new());
                 }
-                let batch = next_page::<ProjectionCopy>(ctx.tx, WATCH)?;
+                let batch = next_page::<Watch>(ctx.tx, WATCH)?;
                 if !batch.is_empty() {
                     ctx.tx.put(POLL, &[], &ctx.now)?;
                 }
@@ -2164,8 +2201,7 @@ impl BrokerClient {
                         let watch = self
                             .endpoint
                             .run(move |ctx| {
-                                ctx.tx
-                                    .get::<ProjectionCopy>(WATCH, &seq_key(copy.space, copy.seq))
+                                ctx.tx.get::<Watch>(WATCH, &seq_key(copy.space, copy.seq))
                             })
                             .await?;
                         match watch {

@@ -554,6 +554,11 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
             supersedes: None,
         })];
         let mut manifest = rtk_sdk::ProjectionManifest {
+            binding: Some(rtk_proto::ProjectionBinding {
+                salt: [3; 16],
+                opening: [6; 16],
+                sequencer: pki.broker.verifying_key(),
+            }),
             selection: rtk_sdk::ExportSelection {
                 sources: vec![message],
                 destination: space,
@@ -617,7 +622,6 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         let header = PublicHeader {
             kind: Kind::External,
             claimed_state_change: (variant == 6).then_some(rtk_proto::StateChange::FollowBurn {
-                salt: [3; 16],
                 grant: [4; 32],
                 files: [5; 32],
             }),

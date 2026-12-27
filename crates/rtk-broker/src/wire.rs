@@ -806,7 +806,6 @@ pub struct Accepted {
 pub struct CheckProjection {
     pub sources: Vec<MessageRef>,
     pub salt: [u8; 16],
-    pub copy: HeaderDigest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -817,12 +816,13 @@ pub struct ProjectionStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionBurn {
     pub target: MessageRef,
-    pub end: Signed<rtk_proto::ProjectionEnd>,
+    pub end: rtk_proto::ProjectionProof,
 }
 
 /// The actual burned header and the opening of its signed file selection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveProjectionFiles {
+    pub opening: [u8; 16],
     pub header: SignedHeader,
     pub seq: Seq,
     pub hashes: Vec<[u8; 32]>,

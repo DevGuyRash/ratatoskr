@@ -154,7 +154,7 @@ pub use bundle::{
 };
 pub use burn::{
     BurnAuthorization, BurnNotice, BurnRequest, BurnTriggerClass, ChainHead, Checkpoint,
-    CompactTombstone, ProjectionEnd, Tombstone,
+    CompactTombstone, ProjectionBinding, ProjectionEnd, ProjectionProof, Tombstone,
 };
 pub use card::{
     BridgeMode, Card, CardAvailability, CardBridge, CardSubject, EgressSummary, JoinMode,

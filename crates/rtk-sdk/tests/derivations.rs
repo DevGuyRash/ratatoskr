@@ -495,6 +495,34 @@ async fn derivatives<P, J>(
             .any(|w| w == copy.header_digest.as_bytes())
     );
     assert!(fields.contains_key("grant") && fields.contains_key("files"));
+    let binding = content.manifest.statement.binding.unwrap();
+    assert_eq!(question.salt, binding.salt);
+    assert_ne!(binding.opening, question.salt);
+    let selection = rtk_proto::ProjectionEnd::selection(question.salt, &question.sources).unwrap();
+    let status = rtk_proto::Signed::sign(
+        rtk_proto::ProjectionEnd {
+            checked_at: pki.now(),
+            burned: false,
+            selection,
+            sequencer: pki.broker.verifying_key(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    assert!(
+        serde_json::to_value(&status.statement)
+            .unwrap()
+            .get("copy")
+            .is_none()
+    );
+    let mut proof = rtk_proto::ProjectionProof {
+        answer: status,
+        opening: question.salt,
+    };
+    assert!(proof.check_binding(&public).is_err());
+    proof.opening = binding.opening;
+    proof.check_binding(&public).unwrap();
+    assert!(proof.authorizes(&public).is_err());
     let damage = DamagedBody::record_changed(
         &carol,
         "projection-manifest",

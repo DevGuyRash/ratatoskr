@@ -204,7 +204,6 @@ pub enum StateChange {
     /// Conditional burn of this copy only (§8.8). A fresh salt keeps two
     /// public headers from linking copies of the same source selection.
     FollowBurn {
-        salt: [u8; 16],
         grant: [u8; 32],
         files: [u8; 32],
     },
