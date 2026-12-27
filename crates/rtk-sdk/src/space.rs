@@ -3029,7 +3029,7 @@ pub(crate) fn readmit(
 }
 /// The removal of `person` that is to come before a yes given now: they asked to leave, or this device
 /// takes one of theirs out.
-fn removal_under_way(
+pub(crate) fn removal_under_way(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     person: PrincipalId,

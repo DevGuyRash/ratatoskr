@@ -233,11 +233,14 @@ pub(crate) fn open_until(
     person: PrincipalId,
     invitation: &InvitationDigest,
 ) -> Result<Option<(Timestamp, Option<Ordered>)>> {
-    let held: Option<Permission> = ctx.tx.get(PERMISSION, &key(space, person, invitation))?;
-    Ok(held
-        .filter(|held| ctx.now < held.until)
-        .map(|held| (held.until, held.ordered())))
+    Ok(open(ctx, &key(space, person, invitation))?.map(|held| (held.until, held.ordered())))
 }
+
+fn open(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<Permission>> {
+    let held: Option<Permission> = ctx.tx.get(PERMISSION, key)?;
+    Ok(held.filter(|held| ctx.now < held.until))
+}
+
 /// Whether that yes is for after a removal of `person` that is still to come.
 pub(crate) fn waits_for_removal(
     ctx: &mut Ctx<'_>,
@@ -245,23 +248,33 @@ pub(crate) fn waits_for_removal(
     person: PrincipalId,
     invitation: &InvitationDigest,
 ) -> Result<bool> {
-    let held = open_until(ctx, space, person, invitation)?;
-    match held.and_then(|(_, ordered)| ordered) {
-        None => Ok(false),
+    let key = key(space, person, invitation);
+    let Some(held) = open(ctx, &key)? else {
+        return Ok(false);
+    };
+    let waiting = match held.ordered() {
+        None => return Ok(false),
         Some(Ordered::Leave) => {
-            Ok(!crate::space_management::leaving_devices(ctx.tx, space, person)?.is_empty())
+            !crate::space_management::leaving_devices(ctx.tx, space, person)?.is_empty()
         }
         Some(Ordered::Commit(id)) => match crate::outbox::load(ctx.tx, id)? {
             // Older installations kept the condition after a definitive refusal.
-            Some(entry) if matches!(entry.state, crate::outbox::EntryState::Failed(_)) => Ok(false),
-            Some(entry) if entry.waits() => Ok(true),
+            Some(entry) if matches!(entry.state, crate::outbox::EntryState::Failed(_)) => false,
+            Some(entry) if entry.waits() => true,
             // Losing the outbox record is not proof of departure. A successful
             // removal normally clears the condition with the roster change.
-            _ => Ok(space::shown_roster(ctx, space)?
-                .iter()
-                .any(|member| member.principal == person)),
+            _ => {
+                let roster = space::roster(ctx, space)?;
+                // An unreadable snapshot has no members, even this device.
+                roster.is_empty() || roster.iter().any(|member| member.principal == person)
+            }
         },
+    };
+    if !waiting {
+        // Remember the departure before an Add can put the person back on the roster.
+        ctx.tx.put(PERMISSION, &key, &held.after(None))?;
     }
+    Ok(waiting)
 }
 /// Whether the yes given in the exchange `request` still lets anybody in.
 pub(crate) fn exchange_open(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
@@ -458,6 +471,7 @@ pub(crate) fn follow_roster(
             };
             ctx.tx.put(PERMISSION, &key, &held.after(ordered))?;
         }
+        crate::contact::left_before_return(ctx, space, person, roster)?;
     }
     follow(ctx, space)
 }

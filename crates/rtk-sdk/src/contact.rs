@@ -279,9 +279,7 @@ impl Sent {
                 return Ok(Some(IntroductionStatus::Pending));
             }
             // It is for after they are out.
-            Phase::Seal(_) | Phase::Close(Next::Again)
-                if permission::waits_for_removal(ctx, space, recipient, &self.invitation)? =>
-            {
+            _ if permission::waits_for_removal(ctx, space, recipient, &self.invitation)? => {
                 return Ok(Some(IntroductionStatus::Pending));
             }
             _ => {}
@@ -805,6 +803,24 @@ fn is_member(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
 fn is_closed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     Ok(space::find(ctx.tx, space)?.is_some_and(|record| record.state == crate::SpaceState::Closed))
 }
+/// A Welcome for the device that just left cannot answer a later invitation.
+/// Keep the exchange until the removal succeeds: if it fails we still need
+/// the device's signed reply, in particular a refusal to join.
+pub(crate) fn left_before_return(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    roster: &[rtk_proto::DeviceCertificate],
+) -> Result<()> {
+    if let Some(sent) = ctx.tx.get::<Sent>(SENT, &sent_key(space, person))?
+        && let Some(device) = sent.admitting_device()
+        && !roster.iter().any(|member| member.device == device)
+        && permission::is_open(ctx, space, person, &sent.invitation)?
+    {
+        put_sent(ctx, &sent.at(Phase::Close(Next::Again)))?;
+    }
+    Ok(())
+}
 /// This device's person invites again while an exchange with an invitation that ended still has steps
 /// to take. The yes counts from now, and goes with that exchange until the next one carries it.
 fn invited_anew(ctx: &mut Ctx<'_>, sent: Sent, note: Option<String>) -> Result<Sent> {
@@ -986,9 +1002,21 @@ impl Endpoint {
             if let Some((_, sent)) = held
                 && !matches!(sent.phase, Phase::Done(_))
             {
-                // It stands. What it lets the invitee do is what it is asked for again here.
-                if permission::is_open(ctx, space, invitee, &sent.invitation)? {
-                    return Ok(());
+                // An earlier Welcome may still await its acknowledgment. Repeating the
+                // invitation during a new removal is a decision about the next stay.
+                if let Some((_, ordered)) =
+                    permission::open_until(ctx, space, invitee, &sent.invitation)?
+                {
+                    let record = space::load(ctx.tx, space)?;
+                    let removal = space::removal_under_way(ctx, &record, invitee)?;
+                    if removal.is_none() || removal == ordered {
+                        return Ok(());
+                    }
+                    permission::end(
+                        ctx,
+                        space,
+                        permission::Which::Invitation(invitee, &sent.invitation),
+                    )?;
                 }
                 let anew = invited_anew(ctx, sent, note)?;
                 return put_sent(ctx, &anew);
@@ -1569,7 +1597,7 @@ impl Endpoint {
             .run(move |ctx| {
                 Ok((
                     recipient == ctx.principal()?,
-                    sealing && permission::waits_for_removal(ctx, space, recipient, &invitation)?,
+                    permission::waits_for_removal(ctx, space, recipient, &invitation)?,
                 ))
             })
             .await?;
@@ -2032,14 +2060,10 @@ impl Endpoint {
                 return Ok(None);
             };
             let overtaken = matches!(held.phase, Phase::Close(Next::Forget | Next::Again));
-            if held.id != sent.id || overtaken {
+            if held.id != sent.id || held.invitation != sent.invitation || overtaken {
                 return Ok(Some(held));
             }
-            // Its person invited again while this step was taken.
             let sent = Sent {
-                invitation: held.invitation,
-                until: held.until,
-                note: held.note,
                 ended_by: held.ended_by,
                 ..sent
             };

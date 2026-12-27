@@ -143,10 +143,11 @@ impl Team {
     }
     /// Bob is invited and consents, and Alice's device adds his: his Welcome waits for him.
     async fn let_bob_in(&self) {
+        let after = self.size(ALICE).await + 1;
         self.invite(ALICE, BOB).await;
         self.pass(ALICE).await.unwrap();
         self.pass(BOB).await.unwrap();
-        self.until_alone(ALICE, async || self.size(ALICE).await == 2)
+        self.until_alone(ALICE, async || self.size(ALICE).await == after)
             .await;
         self.pass(ALICE).await.unwrap();
     }
@@ -1462,6 +1463,16 @@ async fn a_missing_removal_needs_the_roster_to_show_the_departure() {
         team.status(ALICE, BOB).await,
         Some(IntroductionStatus::Pending)
     );
+    // Losing the group snapshot as well is still not evidence of departure.
+    db.execute_batch(
+        "CREATE TEMP TABLE original AS SELECT k, v FROM mls_kv;
+                      UPDATE mls_kv SET v = x'7b';",
+    )
+    .unwrap();
+    let _ = team.pass(ALICE).await;
+    db.execute_batch("UPDATE mls_kv SET v = (SELECT v FROM original WHERE original.k = mls_kv.k);")
+        .unwrap();
+    assert!(!alice.sent_introductions().await.unwrap()[0].submitted);
     assert_eq!(
         db.execute(
             "UPDATE sdk_records SET kind='outbox-id' WHERE kind='held-index'",
@@ -1488,6 +1499,191 @@ async fn a_missing_removal_needs_the_roster_to_show_the_departure() {
     team.restart(ALICE).await;
     team.until("the return after removal", async || {
         team.is_in(BOB).await && team.size(ALICE).await == 2
+    })
+    .await;
+    team.close().await;
+}
+
+/// The join acknowledgment is still at the broker when the invitation to return is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_join_acknowledgment_does_not_answer_a_return_invitation() {
+    let _serial = FAILPOINTS.lock().await;
+    for leave in [false, true] {
+        let mut team = Team::new(7551, 2).await;
+        team.let_bob_in().await;
+        team.until_alone(BOB, async || team.is_in(BOB).await).await;
+        let alice = &team.members[ALICE].endpoint;
+        let bob = &team.members[BOB];
+        let held = Held::failing();
+        let removal = if leave {
+            bob.endpoint.request_space_leave(team.space).await.unwrap();
+            team.clients[BOB].flush();
+            sdk::eventually(alice, || async {
+                alice.is_departing(team.space, bob.principal).await.unwrap()
+            })
+            .await;
+            None
+        } else {
+            Some(
+                alice
+                    .queue_native_removal(team.space, bob.device)
+                    .await
+                    .unwrap(),
+            )
+        };
+        team.invite(ALICE, BOB).await;
+        assert_eq!(
+            team.status(ALICE, BOB).await,
+            Some(IntroductionStatus::Pending)
+        );
+        drop(held);
+        if let Some(id) = removal {
+            alice
+                .commit_native_change(&team.clients[ALICE], id)
+                .await
+                .unwrap();
+        }
+        sdk::eventually(alice, || async { team.size(ALICE).await == 1 }).await;
+        team.restart(ALICE).await;
+        team.until("return after the late acknowledgment", async || {
+            team.size(ALICE).await == 2 && team.is_in(BOB).await
+        })
+        .await;
+        team.close().await;
+    }
+}
+
+/// Losing a race to remove a device cannot hide its signed refusal to join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_welcome_refusal_survives_a_failed_removal() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7581, 4).await;
+    for whom in [CAROL, DAVE] {
+        team.invite(ALICE, whom).await;
+        team.until("a join", async || team.is_in(whom).await).await;
+        team.settled(ALICE, whom).await;
+    }
+    team.give(CAROL, &["read", "send", "invite", "remove", "space:admin"])
+        .await;
+    team.let_bob_in().await;
+    let carol = &team.members[CAROL].endpoint;
+    sdk::eventually(carol, || async {
+        team.at(CAROL).await == team.at(ALICE).await
+    })
+    .await;
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    team.pass(BOB).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    let removal = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.invite(ALICE, BOB).await;
+    let late = Held::unheard();
+    team.remove(CAROL, DAVE).await;
+    assert!(
+        alice
+            .commit_native_change(&team.clients[ALICE], removal)
+            .await
+            .is_err()
+    );
+    drop(late);
+    sdk::eventually(alice, || async { team.size(ALICE).await == 3 }).await;
+    team.until("removal of the device that refused", async || {
+        team.size(ALICE).await == 2
+    })
+    .await;
+    team.close().await;
+}
+
+/// The earlier Welcome was refused. Its answer belongs to the previous stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_welcome_refusal_does_not_end_a_return_invitation() {
+    let _serial = FAILPOINTS.lock().await;
+    let clock = earlier();
+    let mut team = Team::new_on(clock.clone(), 7571, 3).await;
+    team.let_bob_in().await;
+    team.refuse_for_an_hour(BOB).await;
+    team.pass(BOB).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    alice
+        .end_invitations(team.space, team.members[BOB].principal)
+        .await
+        .unwrap();
+    let removal = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.invite(ALICE, BOB).await;
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    alice
+        .commit_native_change(&team.clients[ALICE], removal)
+        .await
+        .unwrap();
+    team.restart(ALICE).await;
+    team.long_enough(&clock).await;
+    team.until("another question", async || team.is_asked(BOB).await)
+        .await;
+    sdk::accept_from_airlock(&team.members[BOB], team.space).await;
+    team.until("a new stay", async || team.is_in(BOB).await)
+        .await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.close().await;
+}
+
+/// Membership before removal does not answer a later invitation while the card is unreadable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_waits_for_current_device_card_after_removal() {
+    let _serial = FAILPOINTS.lock().await;
+    use rtk_broker::wire::{
+        Accepted, IntroductionCardPublish, IntroductionCardRead, IntroductionCards,
+    };
+    let team = Team::new(7561, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("join", async || team.is_in(BOB).await).await;
+    team.settled(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    let removal = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.invite(ALICE, BOB).await;
+    alice
+        .commit_native_change(&team.clients[ALICE], removal)
+        .await
+        .unwrap();
+    sdk::eventually(alice, || async { team.size(ALICE).await == 1 }).await;
+    // Only an unreadable card is available after the removal. A later publication repairs it.
+    let client = &team.clients[BOB];
+    let cards: IntroductionCards = client
+        .request(
+            &IntroductionCardRead {
+                principal: team.members[BOB].principal,
+            },
+            sdk::WAIT,
+        )
+        .await
+        .unwrap();
+    let publish = async |card| {
+        let _: Accepted = client
+            .request(&IntroductionCardPublish { card }, sdk::WAIT)
+            .await
+            .unwrap();
+    };
+    publish(vec![0]).await;
+    let _ = team.pass(ALICE).await;
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    publish(cards.cards[0].1.to_vec()).await;
+    team.until("return after card publication", async || {
+        team.size(ALICE).await == 2 && team.is_in(BOB).await
     })
     .await;
     team.close().await;
