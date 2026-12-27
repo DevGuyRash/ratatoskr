@@ -884,9 +884,8 @@ pub(crate) fn apply_sequenced(
             crate::request_lifecycle::CONTROL if !history_only => {
                 if let Err(error) = crate::request_lifecycle::receive(
                     ctx,
-                    record.space,
+                    &header.statement,
                     sender,
-                    header.statement.sender_device,
                     bytes,
                     annotation.statement.delivered_at,
                 ) {

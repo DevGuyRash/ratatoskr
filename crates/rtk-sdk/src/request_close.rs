@@ -123,6 +123,36 @@ const DEPENDENT: &str = "request-dependent";
 /// The requests whose state changed since [`settle`] looked at them.
 const CHANGED: &str = "request-changed";
 
+/// Check a resolution body against the same appointment as the signed timeline.
+pub(crate) fn proves_resolution(
+    tx: &Tx<'_>,
+    header: &PublicHeader,
+    sender: PrincipalId,
+    at: Timestamp,
+) -> Result<bool> {
+    let Some(change @ rtk_proto::StateChange::AppointedResolve(_)) = header.claimed_state_change
+    else {
+        return Ok(false);
+    };
+    let target = (header.space, header.subject_request());
+    let Some(mut parties) =
+        tx.get::<RequestParties>(PARTIES, &crate::request::key(target.0, target.1))?
+    else {
+        return Ok(false);
+    };
+    Ok(parties.take_in(
+        target,
+        change,
+        Author {
+            device: header.sender_device,
+            principal: sender,
+            may_claim: false,
+        },
+        header.claim_generation,
+        at,
+    )?)
+}
+
 fn statement_key(space: SpaceId, request: RequestId, header: HeaderDigest) -> Vec<u8> {
     let mut key = crate::request::key(space, request).to_vec();
     key.extend_from_slice(header.as_bytes());

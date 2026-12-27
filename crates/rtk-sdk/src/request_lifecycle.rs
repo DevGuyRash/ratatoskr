@@ -189,19 +189,25 @@ fn may_judge(
         )? == Some(principal))
 }
 
-fn apply(
+pub(crate) fn receive(
     ctx: &Ctx<'_>,
-    space: SpaceId,
+    header: &PublicHeader,
     sender: PrincipalId,
-    device: DeviceId,
-    change: Change,
+    bytes: &[u8],
     at: Timestamp,
 ) -> Result<()> {
+    let change: Change = rtk_codec::from_slice(bytes)?;
+    let (space, device) = (header.space, header.sender_device);
     let held = crate::request::require(ctx.tx, space, change.request())?;
     if held.history_only {
         return Err(Outcome::PolicyDenied.into());
     }
-    authorize(ctx, &held, sender, device, &change, at)?;
+    if !(matches!(change, Change::DisputeEvidence { resolve: true, .. })
+        && change.request() == header.subject_request()
+        && crate::request_close::proves_resolution(ctx.tx, header, sender, at)?)
+    {
+        authorize(ctx, &held, sender, device, &change, at)?;
+    }
     let mut lifecycle = load(ctx, &held)?;
     match change {
         Change::Redrive { .. } => {
@@ -313,24 +319,6 @@ pub(crate) fn follow(
         return Ok(());
     }
     store(ctx, header.space, &lifecycle)
-}
-
-pub(crate) fn receive(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    sender: PrincipalId,
-    device: DeviceId,
-    bytes: &[u8],
-    at: Timestamp,
-) -> Result<()> {
-    apply(
-        ctx,
-        space,
-        sender,
-        device,
-        rtk_codec::from_slice(bytes)?,
-        at,
-    )
 }
 
 impl Endpoint {
