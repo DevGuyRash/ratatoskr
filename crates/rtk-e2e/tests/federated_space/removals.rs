@@ -144,33 +144,40 @@ async fn administrator(world: &World, reads: Reads) -> Seat {
     Seat { member, client }
 }
 
-async fn lost_device(world: &World) -> (Seat, Seat) {
-    // Leave enough earlier principal IDs to fill every ordinary reader.
-    for seed in 9300..9364 {
-        let mut member = local(world, seed).await;
-        if member.principal.as_bytes()[0] < 192 {
-            continue;
+// Both home principals must sort after the eight foreign readers. Otherwise
+// the observer can occupy an ordinary place before the removal is discovered.
+const LATE: u8 = 192;
+
+async fn late_member(world: &World, start: u64) -> sdk::Member {
+    for seed in start..start + 64 {
+        let member = local(world, seed).await;
+        if member.principal.as_bytes()[0] >= LATE {
+            return member;
         }
-        let pki = &world.b_pki;
-        let outside = member.link_device(pki, 9365).await;
-        list_b(world, &member).await;
-        let connect = async |member: sdk::Member| {
-            let client = client(&world.env, pki, &member, world.bobs().addr);
-            client.connected(sdk::WAIT).await.unwrap();
-            Seat { member, client }
-        };
-        let lost = connect(member).await;
-        lost.client.refresh_authority().await.unwrap();
-        return (lost, connect(outside).await);
     }
     panic!("need a principal late in the ring")
 }
 
-async fn earlier(world: &World, admin: &Seat, lost: &Seat) -> Vec<Seat> {
+async fn lost_device(world: &World) -> (Seat, Seat) {
+    let mut member = late_member(world, 9300).await;
+    let pki = &world.b_pki;
+    let outside = member.link_device(pki, 9365).await;
+    list_b(world, &member).await;
+    let connect = async |member: sdk::Member| {
+        let client = client(&world.env, pki, &member, world.bobs().addr);
+        client.connected(sdk::WAIT).await.unwrap();
+        Seat { member, client }
+    };
+    let lost = connect(member).await;
+    lost.client.refresh_authority().await.unwrap();
+    (lost, connect(outside).await)
+}
+
+async fn earlier(world: &World, admin: &Seat) -> Vec<Seat> {
     let mut seats = Vec::new();
     for seed in 9400..9464 {
         let member = sdk::Member::enroll_org_managed(&world.a_pki, seed).await;
-        if member.principal >= lost.member.principal {
+        if member.principal.as_bytes()[0] >= LATE {
             continue;
         }
         let client = client(&world.env, &world.a_pki, &member, world.alices().addr);
@@ -211,7 +218,10 @@ async fn journey(backend: Backend, partner_first: bool) {
     let mut gate = Gate::new();
     let world = World::peered_through(backend, Some(&mut gate)).await;
     let remote_reads = Reads::default();
-    let (alice, observer) = seated_with(&world, |c| Observed(c, remote_reads.clone())).await;
+    let (alice, observer) = seated_with(&world, late_member(&world, 9500).await, |c| {
+        Observed(c, remote_reads.clone())
+    })
+    .await;
     let reads = Reads::default();
     let admin = administrator(&world, reads.clone()).await;
     let (lost, outside) = lost_device(&world).await;
@@ -227,7 +237,7 @@ async fn journey(backend: Backend, partner_first: bool) {
         sdk::introduce(&observer.member, &seat.member).await;
     }
     sdk::introduce(&admin.member, &lost.member).await;
-    let mut others = earlier(&world, &admin, &lost).await;
+    let mut others = earlier(&world, &admin).await;
     for (seat, pki) in [(&alice, &world.a_pki), (&admin, &world.b_pki)] {
         let signed = rtk_kt::sign_operator_statement(operator(), &pki.broker).unwrap();
         seat.member

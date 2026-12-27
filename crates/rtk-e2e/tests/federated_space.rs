@@ -361,11 +361,15 @@ fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
 /// Alice and Bob, each connected to the own broker. Bob is a person: an agent accepts no inviter of
 /// another org, whatever its manifest allows.
 async fn seated(world: &World) -> (Seat, Seat) {
-    seated_with(world, |c| c).await
+    let kind = rtk_proto::PrincipalKind::Human;
+    let feeds = world.b_pki.feeds_without_kt(1);
+    let bob = sdk::Member::enroll_with_feeds(&world.b_pki, 9102, kind, feeds).await;
+    seated_with(world, bob, |c| c).await
 }
 
 async fn seated_with<C: rtk_sdk::Connector>(
     world: &World,
+    bob: sdk::Member,
     observe: impl FnOnce(rtk_sdk::WssConnector) -> C,
 ) -> (Seat, Seat) {
     // Both devices refresh authority from their own live logs. A synthetic
@@ -379,9 +383,6 @@ async fn seated_with<C: rtk_sdk::Connector>(
         true,
     )
     .await;
-    let kind = rtk_proto::PrincipalKind::Human;
-    let feeds = world.b_pki.feeds_without_kt(1);
-    let bob = sdk::Member::enroll_with_feeds(&world.b_pki, 9102, kind, feeds).await;
     list_member(world.alices(), &alice).await;
     list_b(world, &bob).await;
     let alice_client = BrokerClient::start_bootstrap(
