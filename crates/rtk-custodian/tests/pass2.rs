@@ -3810,7 +3810,20 @@ async fn a_custodian_served_to_another_machine_lets_no_value_out() {
         let origin = rtk_proto::IngestOrigin::Generate;
         let request = creator.request(&policy, origin, named, 0, env.now());
         let spec = rtk_custodian::protocol::GenerateSpec::Ed25519SigningKey;
-        custodian.generate(&creator.context(), request, spec).await
+        let phone = device_key();
+        let mut confirmed = creator
+            .confirm_with_grants(&phone, &policy, &[], env.now())
+            .statement;
+        confirmed.class = rtk_proto::CeremonyClass::SecretActivation;
+        let approval = rtk_custodian::ingest::CreationApproval {
+            confirmation: rtk_proto::Signed::sign(confirmed, &phone).unwrap(),
+            device_key: phone.verifying_key(),
+            grants: vec![],
+            delivery: Default::default(),
+        };
+        custodian
+            .generate_confirmed(&creator.context(), request, spec, Some(&approval))
+            .await
     };
     let before = generated().await;
     assert!(matches!(before, IngestAnswer::Sealed { .. }), "{before:?}");
