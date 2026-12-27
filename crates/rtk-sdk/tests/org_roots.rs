@@ -422,6 +422,7 @@ async fn replacing_both_keys_keeps_the_original_recovery_windows() {
     for kind in [Kind::IdentityReissued, Kind::ControllerSetReestablished] {
         let mut pki = common::system_pki();
         let broker = pki.sqlite_broker();
+        broker.keep_journal(vec![]);
         let mut person = Member::enroll(&pki, 9361, PrincipalKind::Human).await;
         let client = BrokerClient::start(person.endpoint.clone(), broker.connector());
         client.connected(WAIT).await.unwrap();
