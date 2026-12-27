@@ -454,6 +454,38 @@ async fn derivatives<P, J>(
         .find(|d| d.annotation.statement.message_ref() == copy)
         .unwrap()
         .header;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let capture = seen.clone();
+    broker.answer(
+        rtk_broker::wire::ops::CHECK_PROJECTION,
+        Box::new(move |_, _, frame| {
+            let check = frame.open::<rtk_broker::wire::CheckProjection>().unwrap();
+            *capture.lock().unwrap() = Some(check);
+            Err(Outcome::PolicyDenied)
+        }),
+    );
+    assert_eq!(c.burn_copies().await.unwrap(), 0);
+    let question = seen.lock().unwrap().take().unwrap();
+    assert_eq!(question.sources, plan.sources);
+    let encoded = rtk_codec::to_vec(&question).unwrap();
+    assert!(
+        !encoded
+            .windows(32)
+            .any(|w| w == copy.header_digest.as_bytes()),
+        "the ordinary question identifies the copy"
+    );
+    let limits = carol
+        .endpoint
+        .message_disclosures(copy)
+        .await
+        .unwrap()
+        .limits;
+    assert!(
+        !limits
+            .iter()
+            .any(|s| s.contains("Projection deletion is pending"))
+    );
+    assert!(limits.iter().any(|s| s.contains("could not be checked")));
     let transition = serde_json::to_value(public.statement.claimed_state_change).unwrap();
     let fields = transition["follow-burn"].as_object().unwrap();
     assert_eq!(
