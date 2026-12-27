@@ -2385,6 +2385,24 @@ pub(crate) fn accept_entry(
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
             if let Some(body) = body {
                 let body = crate::store::stored_body(&body)?;
+                // Commit the notices with acceptance, before a burn can
+                // remove the body. Only the local retry key names a message.
+                for file in &body.attachments {
+                    if file.expires_at.is_none() && !file.erased() {
+                        let notice = rtk_broker::blob::BlobUse {
+                            space: message.space,
+                            blob: file.sealed.ciphertext_hash,
+                            sent: statement.delivered_at,
+                            class: header
+                                .statement
+                                .retention_class
+                                .with_attachment_deadline(None),
+                        };
+                        let mut key = seq_key(message.space, message.seq);
+                        key.extend_from_slice(&notice.blob);
+                        ctx.tx.put(kind::BLOB_USE_OUT, &key, &notice)?;
+                    }
+                }
                 if let Payload::Secret(secret) = &body.payload {
                     let (me, device) = (identity.certificate.statement.principal, ctx.inner.device);
                     crate::secret_standing::given(ctx, message, me, device, secret)?;

@@ -2074,10 +2074,11 @@ fn unconfirmed(tx: &Tx<'_>, key: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Queued reports by their storage keys: receipts and typed denials.
+/// Queued receipts, typed denials and file uses by their storage keys.
 pub(crate) type PendingReports = (
     Vec<(Vec<u8>, Signed<rtk_proto::Receipt>)>,
     Vec<(Vec<u8>, rtk_proto::Denial)>,
+    Vec<(Vec<u8>, rtk_broker::blob::BlobUse)>,
 );
 
 /// The space a queued receipt is about.
@@ -2088,7 +2089,7 @@ pub(crate) fn receipt_space(receipt: &Signed<rtk_proto::Receipt>) -> Option<Spac
     }
 }
 
-/// Up to `limit` receipts and as many typed denials waiting to be reported to the broker, none of them
+/// Up to `limit` of each kind waiting to be reported to the broker, none of them
 /// about a `busy` space.
 pub(crate) fn pending_reports(
     tx: &Tx<'_>,
@@ -2102,6 +2103,12 @@ pub(crate) fn pending_reports(
         queued(tx, kind::DENIAL_OUT, limit, |denial: &rtk_proto::Denial| {
             !busy.contains(&Some(denial.message.space))
         })?,
+        queued(
+            tx,
+            kind::BLOB_USE_OUT,
+            limit,
+            |notice: &rtk_broker::blob::BlobUse| !busy.contains(&Some(notice.space)),
+        )?,
     ))
 }
 

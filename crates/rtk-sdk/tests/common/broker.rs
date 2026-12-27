@@ -2362,6 +2362,19 @@ where
         }
         // Reporting fixtures only need upload acknowledgement. The production
         // broker tests exercise deletion and hold enforcement.
+        if frame.is::<rtk_broker::blob::BlobUse>() {
+            let _: rtk_broker::blob::BlobUse = frame.open().ok()?;
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::Accepted {
+                        seq: None,
+                        data: None,
+                    },
+                )
+                .ok()?,
+            ]);
+        }
         if frame.is::<rtk_broker::blob::BlobExpire>() {
             let input: rtk_broker::blob::BlobExpire = frame.open().ok()?;
             self.inner
