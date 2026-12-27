@@ -3416,20 +3416,35 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
         if mixed {
             rights.push(rtk_policy::Right::new("call:join").unwrap());
         }
-        let grant = api::completed(
-            a.call::<ops::GrantIssue>(&GrantRequest {
-                space: f.space,
-                principal: bob,
-                rights,
-                expiry: f.members[0]
-                    .endpoint()
-                    .now()
-                    .saturating_add(DurationMs::from_mins(30)),
-                delegable: false,
-                thread: None,
-            })
-            .await,
-        );
+        let request = GrantRequest {
+            space: f.space,
+            principal: bob,
+            rights,
+            expiry: f.members[0]
+                .endpoint()
+                .now()
+                .saturating_add(DurationMs::from_mins(30)),
+            delegable: false,
+            thread: None,
+        };
+        // The role is visible before the broker's following policy notice.
+        // Retry only an explicit refusal at the fence, never a pending grant.
+        let deadline = tokio::time::Instant::now() + support::WAIT;
+        let grant = loop {
+            let reply = a.call::<ops::GrantIssue>(&request).await;
+            if !matches!(
+                reply.reply,
+                Reply::Reported {
+                    outcome: Outcome::PolicyInputStale,
+                    result: None,
+                    ..
+                }
+            ) || tokio::time::Instant::now() >= deadline
+            {
+                break api::completed(reply);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
         until(async || {
             api::completed(b.call::<ops::GrantList>(&page(f.space)).await)
                 .items
