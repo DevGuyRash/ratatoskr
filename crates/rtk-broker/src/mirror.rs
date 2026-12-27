@@ -159,6 +159,35 @@ pub fn status(config: &crate::BrokerConfig, name: &str) -> BrokerResult<[u64; 2]
     inspect(&config.state.dir, &pinned(config, name)?)
 }
 
+/// Show both the verified prefix and the checkpoint still owed, even on export.
+pub fn describe(
+    config: &crate::BrokerConfig,
+    name: &str,
+    counts: [u64; 2],
+) -> BrokerResult<String> {
+    use rtk_env::Clock;
+    let key = pinned(config, name)?;
+    let latest = read_heads(&path(
+        &config.state.dir.join("peer-heads"),
+        BrokerId::from_key(&key),
+    ))?;
+    latest.check_extension(None, rtk_env::SystemClock.now())?;
+    let mut target = [0u64; 2];
+    for (kind, h) in streams(&latest) {
+        let n = &mut target[usize::from(kind)];
+        *n = n.checked_add(h.position).ok_or_else(invalid)?;
+    }
+    let state = if counts == target {
+        "caught up"
+    } else {
+        "behind, preserve the newer evidence"
+    };
+    Ok(format!(
+        "{name} {state}. Verified prefix authority={} evidence={}. Latest heads authority={} evidence={}.",
+        counts[0], counts[1], target[0], target[1]
+    ))
+}
+
 fn pinned(config: &crate::BrokerConfig, name: &str) -> BrokerResult<VerifyingKey> {
     let mut pins = config
         .federation
@@ -180,6 +209,9 @@ fn walk(
     let file = path(&state.join("peer-heads"), BrokerId::from_key(key));
     let heads = read_heads(&file.with_extension("complete"))?;
     heads.check_extension(None, rtk_env::SystemClock.now())?;
+    let latest = read_heads(&file)?;
+    latest.check_after_succession(&heads, rtk_env::SystemClock.now())?;
+    visit(&encode(&latest)?)?;
     visit(&encode(&heads)?)?;
     let reader = Reader::open(&file)?;
     let mut counts = [0u64; 2];
@@ -608,7 +640,12 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
         }
         Source::File(path) => {
             let mut input = std::fs::File::open(path).map_err(|_| invalid())?;
-            let heads = decode(&record(&mut input, MAX_HEADS)?)?;
+            let latest: WitnessedHeads = decode(&record(&mut input, MAX_HEADS)?)?;
+            let heads: WitnessedHeads = decode(&record(&mut input, MAX_HEADS)?)?;
+            latest.check_after_succession(&heads, SystemClock.now())?;
+            if heads.origin != latest.origin || !streams(&heads).eq(streams(&latest)) {
+                return Err(BrokerError::Config("the exported prefix is behind the partner's latest witnessed positions. Preserve this file and obtain the remaining entries".into()));
+            }
             (Transfer::File(input), heads)
         }
     };
