@@ -717,7 +717,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         detection_latency: "at commit and restore",
         detection_does_not_cover: "events after an unavailable or gapped journal",
         maximum_overshoot: "not applicable",
-        bounds: &[Param::VQuorum],
+        bounds: &[],
         capabilities: &["journal.authority.first"],
     },
     CatalogEntry {
