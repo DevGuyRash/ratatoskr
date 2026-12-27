@@ -40,7 +40,7 @@ pub(super) enum JournalStep {
 }
 
 /// What the authority says of a principal whose journal it read, for the broker to carry out.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct JournalNews {
     pub authority: rtk_identity::IdentityAuthorityKeyCertificate,
     pub entry: rtk_kt::KtEntry,
@@ -57,6 +57,10 @@ struct Held {
     /// What this authority declared last of each device.
     said: BTreeMap<DeviceId, MemberPosture>,
     judged: Option<Timestamp>,
+    revoked: std::collections::BTreeSet<DeviceId>,
+    // An external revocation needs redelivery even when the previous reply
+    // was lost. Retain the signed reply until the next judgment.
+    retry: Option<Box<JournalNews>>,
     /// When the broker last said that this is all of it.
     complete: Option<Timestamp>,
 }
@@ -156,18 +160,20 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
         held.through = through;
     }
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    let due = held
-        .judged
-        .is_none_or(|at| at > now || now.saturating_since(at) >= AGAIN);
+    let due = held.due(now, &record.revoked_devices);
     if held.through >= head {
         held.complete = Some(now);
     }
-    let news = if held.through >= head && (due || !record.revoked_devices.is_empty()) {
-        let news = judged(service, principal, held, now).await?;
-        held.judged = Some(now);
-        news.map(Box::new)
-    } else {
+    let news = if held.through < head {
         None
+    } else if due {
+        let news = judged(service, principal, held, now).await?.map(Box::new);
+        held.judged = Some(now);
+        held.revoked = record.revoked_devices;
+        held.retry = news.as_ref().filter(|n| !n.expelled.is_empty()).cloned();
+        news
+    } else {
+        held.retry.clone()
     };
     Ok(AuthorityResponse::Followed {
         through: held.through,
@@ -176,6 +182,12 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
 }
 
 impl Held {
+    fn due(&self, now: Timestamp, revoked: &std::collections::BTreeSet<DeviceId>) -> bool {
+        self.revoked != *revoked
+            || self
+                .judged
+                .is_none_or(|at| at > now || now.saturating_since(at) >= AGAIN)
+    }
     fn take(
         &mut self,
         principal: PrincipalId,
@@ -321,4 +333,23 @@ async fn expelled<P: JournalApplier, J: JournalStore>(
             service.expulsion(principal).await?,
         )],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_unchanged_removal_does_not_restart_replay() {
+        let first = DeviceId::from_bytes([1; 16]);
+        let second = DeviceId::from_bytes([2; 16]);
+        let now = Timestamp::from_millis(1);
+        let held = Held {
+            judged: Some(now),
+            revoked: [first].into(),
+            ..Held::default()
+        };
+        assert!(!held.due(now, &[first].into()));
+        assert!(held.due(now, &[first, second].into()));
+        assert!(held.due(now.saturating_add(AGAIN), &[first].into()));
+    }
 }
