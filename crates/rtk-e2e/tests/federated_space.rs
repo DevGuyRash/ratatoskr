@@ -977,6 +977,34 @@ async fn a_bridge_joins_from_its_own_organization() {
         .invite_handoff(None, space, member.principal)
         .await
         .unwrap();
+    // A service named by its operator still needs the inviter's own card.
+    // A genuine card for another principal cannot bootstrap that lookup.
+    let mut wrong = invitation.clone();
+    let rtk_sdk::JoinHandoff::Invitation(_, cards) = &mut wrong else {
+        panic!("expected an invitation");
+    };
+    *cards = vec![member.endpoint.own_card(None).await.unwrap()];
+    let address = world.bobs().addr;
+    let kt = rtk_sdk::KtSource {
+        network: sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[address.port()]),
+        broker: format!("https://{address}"),
+    };
+    let refused = member
+        .endpoint
+        .consider_handoff(Some(&kt), space, wrong)
+        .await;
+    assert_eq!(
+        refused.err().expect("wrong inviter card").outcome(),
+        Outcome::NotFound
+    );
+    assert!(
+        member
+            .endpoint
+            .identity_facts(alice.member.principal)
+            .await
+            .is_err()
+    );
+
     let mut submit = BridgeHandoffSubmit {
         space,
         registration,
