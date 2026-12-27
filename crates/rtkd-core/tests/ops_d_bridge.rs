@@ -1378,9 +1378,15 @@ async fn member_before() {
 /// A bridge that was detached is let in again by a new attachment. The old one says nothing of it.
 #[test]
 fn a_detached_bridge_can_be_attached_again() {
-    world::on_large_stack(attached_again);
+    world::on_large_stack(|| attached_again(false));
 }
-async fn attached_again() {
+
+#[test]
+fn a_newcomer_does_not_count_the_bridges_previous_stay() {
+    world::on_large_stack(|| attached_again(true));
+}
+
+async fn attached_again(join_during_return: bool) {
     let _serial = SERIAL.lock().await;
     let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
     let daemon = Daemon::start(&base).await;
@@ -1420,6 +1426,21 @@ async fn attached_again() {
     let state = tempfile::tempdir().unwrap();
     let (client, at) = (base.b.clone(), state.path().to_owned());
     let bobs = Daemon::start_in(&base, &base.bob, client, at, false, None).await;
+    if join_during_return {
+        // The bridge has not taken the second Welcome. A newcomer sees the
+        // old chain head but must not count it as activity in this stay.
+        let (late, client) = base.late_member(space).await;
+        held_by(&late, space, &[view.registration]).await;
+        assert!(late.endpoint.heard_from(space, bridge).await.unwrap() > 0);
+        let reader = Daemon::start_for(&base, &late, client).await;
+        let list = completed(reader.call::<ops::BridgeList>(&page()).await);
+        let item = list.items.iter().find(|item| item.registration == view.registration).unwrap();
+        assert_eq!(item.state, Some(BridgeState::Admitting));
+        reader.close().await;
+        bobs.close().await;
+        daemon.close().await;
+        return;
+    }
     for reader in [&daemon, &bobs] {
         let list = completed(reader.call::<ops::BridgeList>(&page()).await);
         let item = list
