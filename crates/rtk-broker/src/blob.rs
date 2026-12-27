@@ -248,11 +248,7 @@ where
             () = shared.cancel.cancelled() => return,
             _ = interval.tick() => {}
         }
-        if let Err(error) = shared
-            .blobs
-            .sweep(&shared.journals.primary, shared.now())
-            .await
-        {
+        if let Err(error) = shared.blobs.sweep(&shared.journals, shared.now()).await {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "ended blobs not deleted");
         }
     }
@@ -549,7 +545,6 @@ impl BlobStore {
         now: Timestamp,
     ) -> BrokerResult<()> {
         // Concurrent retries may shorten a deadline, never extend one already acknowledged.
-        let _guard = self.deadlines(expire.space).lock_owned().await;
         if self.owner(expire.space, &expire.blob).await? != Some(device) {
             return Err(BrokerError::not_found());
         }
@@ -578,11 +573,19 @@ impl BlobStore {
     }
 
     /// Delete the blobs that have ended, in every space.
-    pub(crate) async fn sweep(
+    async fn sweep<P, J>(
         &self,
-        primary: &impl PrimaryStore,
+        journals: &crate::journal::Journals<P, J>,
         now: Timestamp,
-    ) -> BrokerResult<()> {
+    ) -> BrokerResult<()>
+    where
+        P: PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+        J: rtk_store::JournalStore + Clone + 'static,
+    {
+        if journals.mode() != crate::ServingMode::Serving {
+            return Ok(());
+        }
+        let primary = &journals.primary;
         let mut failure = None;
         for space in entries(&self.dir).await? {
             let Some(id) = directory_id(&space).map(SpaceId::from_bytes) else {
@@ -593,12 +596,29 @@ impl BlobStore {
                 let Some(hash) = directory_id(&blob) else {
                     continue;
                 };
+                // A live file needs no writer lock. A pending hold can
+                // change the answer, so only the locked recheck can delete.
+                match self.ended(primary, id, &hash, now).await {
+                    Ok(false) => continue,
+                    Err(error) => {
+                        failure = Some(error);
+                        continue;
+                    }
+                    Ok(true) => {}
+                }
                 // Don't queue every later space behind a stalled journal.
                 // Reads enforce expiry even if physical cleanup must wait
                 // for the next sweep in this space.
                 let Ok(_guard) = deadlines.try_lock() else {
-                    break;
+                    continue;
                 };
+                if let Err(error) = journals.settle(rtk_proto::Scope::Space(id)).await {
+                    failure = Some(error);
+                    continue;
+                }
+                if journals.mode() != crate::ServingMode::Serving {
+                    return Ok(());
+                }
                 match self.ended(primary, id, &hash, now).await {
                     Ok(true) => {
                         if let Err(error) = tokio::fs::remove_dir_all(blob).await {
@@ -624,7 +644,6 @@ impl BlobStore {
         burn: bool,
         now: Timestamp,
     ) -> BrokerResult<()> {
-        let _guard = self.deadlines(space).lock_owned().await;
         let owner = self
             .owner(space, blob)
             .await?

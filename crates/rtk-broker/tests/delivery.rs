@@ -4886,3 +4886,43 @@ async fn file_repair_sending_during_good_and_repeated_bad_seals() {
     b.close().await;
     broker.stop().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_repair_live_sweep_does_not_block_upload() {
+    use std::io::Write;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let owner = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    let blob = upload_file(&mut a, space).await;
+    a.close().await;
+    broker.stop().await;
+    let path = env
+        .path("state")
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&blob))
+        .join("until");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let broker = env.start(Start::default()).await;
+    let mut writer = tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new().write(true).open(path).unwrap()
+    })
+    .await
+    .unwrap();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let sent = tokio::time::timeout(WAIT, upload_file(&mut a, space)).await;
+    writer.write_all(&u64::MAX.to_be_bytes()).unwrap();
+    drop(writer);
+    sent.unwrap();
+    a.close().await;
+    broker.stop().await;
+}
