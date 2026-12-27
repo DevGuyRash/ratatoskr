@@ -54,6 +54,7 @@ impl Acceptance {
             return false;
         };
         op.safe_idempotent
+            && op.predicate.is_none()
             && op.effect == EffectClass::E1
             && op.class == MraClass::Mra2
             && r.build == review_identity(adapter)

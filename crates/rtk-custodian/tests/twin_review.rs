@@ -56,6 +56,27 @@ fn only_a_threshold_for_the_exact_reviewed_read_and_build_counts() {
         "get_order",
         "https://elsewhere.example"
     ));
+    // Even a signed review cannot put a charged credential predicate
+    // (which has a separate, single-request execution path) on this list.
+    let mut predicate = record.review.clone();
+    predicate.operation = "verify_key_prefix".into();
+    let signatures = keys
+        .iter()
+        .map(|k| sign_release(k, "fixture/log", 0, &predicate.artifact().unwrap()).unwrap())
+        .collect();
+    assert!(
+        !Acceptance {
+            review: predicate,
+            signatures
+        }
+        .verifies(
+            &signers,
+            "fixture/log",
+            "acme-http",
+            "verify_key_prefix",
+            "https://read.example"
+        )
+    );
     record.review.build.push('0');
     assert!(!valid(&record));
     record.review.build.pop();

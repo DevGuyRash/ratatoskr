@@ -5343,3 +5343,75 @@ async fn neither_import_nor_generation_can_create_one_half_of_a_pair() {
     ));
     assert!(world.fake.seen().is_empty());
 }
+
+/// D3. The reference read includes text too long for its charged alphabet. After
+/// quarantine a single uncharged send is never an alternative to the pair.
+#[tokio::test]
+async fn a_high_value_read_never_releases_a_single_unpriced_response() {
+    let world = World::start(true).await;
+    let (mut primary, mut second, _, mut spec) = pair_request(&world);
+    primary.high_value = true;
+    second.high_value = true;
+    let request = |policy| {
+        world.creator.request(
+            policy,
+            IngestOrigin::Exchange,
+            world.key(),
+            0,
+            world.env.now(),
+        )
+    };
+    spec.twin.as_mut().unwrap().request = request(&second);
+    let IngestAnswer::Sealed { payload, .. } = world
+        .custodian
+        .exchange(&world.creator.context(), request(&primary), spec)
+        .await
+    else {
+        panic!("high-value pair not issued")
+    };
+    world
+        .custodian
+        .accept(payload, world.creator.facts(IngestOrigin::Exchange))
+        .await
+        .unwrap();
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let call = || {
+        cell.call(
+            &world.creator,
+            &primary,
+            "bound:acme-http:get_order",
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            world.env.now(),
+        )
+    };
+    let reads = || {
+        world
+            .fake
+            .seen()
+            .iter()
+            .filter(|s| s.path == "/v1/orders/o1")
+            .count()
+    };
+    assert_eq!(
+        json_of(&done(&world.custodian.use_secret(call()).await))["status"],
+        "paid"
+    );
+    assert_eq!(reads(), 2);
+    world.acme.lock().unwrap().reflect = true;
+    assert_eq!(
+        done(&world.custodian.use_secret(call()).await),
+        rtk_custodian::protocol::SEALED
+    );
+    assert_eq!(reads(), 6);
+    for handle in [primary.handle, second.handle] {
+        assert_eq!(
+            world.custodian.explain(handle).await.unwrap().spent_bits,
+            1.0
+        );
+    }
+    world.acme.lock().unwrap().reflect = false;
+    refusal(&world.custodian.use_secret(call()).await);
+    assert_eq!(reads(), 6);
+}
