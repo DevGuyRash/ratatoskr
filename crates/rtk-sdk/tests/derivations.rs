@@ -544,6 +544,12 @@ async fn derivatives<P, J>(
             assert_eq!(queries.load(SeqCst), 1);
         }
         let before = attempts.load(SeqCst);
+        if matches!(case, Poll::RemovedWithProof) {
+            assert_eq!(
+                before, 1,
+                "the destination has received a verified burn attempt"
+            );
+        }
         if matches!(case, Poll::Removed | Poll::RemovedWithProof) {
             let removal = alice
                 .endpoint

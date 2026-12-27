@@ -1674,6 +1674,11 @@ where
         if let Some(answer) = self.inner.answers.lock().unwrap().get(frame.op.as_str()) {
             let key = *self.inner.keys.lock().unwrap().get(&device)?;
             return Some(vec![match answer(device, key, &frame) {
+                Ok(body) if frame.is::<rtk_broker::wire::CheckProjection>() => Frame::wrap(
+                    frame.corr,
+                    &rtk_codec::from_slice::<rtk_broker::wire::ProjectionStatus>(&body).ok()?,
+                )
+                .ok()?,
                 Ok(body) => Frame { body, ..frame },
                 Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }).ok()?,
             }]);
