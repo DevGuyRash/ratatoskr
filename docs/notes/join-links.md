@@ -97,7 +97,7 @@ A link with several uses counts them together and judges each for itself: one th
 
 A link admits a principal once. If the same device redeems again while the creator still has an unsettled Add and no recorded refusal, the creator leaves the new reservation at the broker and goes on with the other reservations and the old Add. Each poll checks again. An accepted Add or a recorded no rules out the retry. A lapse lets it proceed. Waiting never extends the new reservation beyond its own T, at most a day. If it runs out first, the device may try again.
 
-If another device of that principal redeems while the first invitation is pending, the creator releases the second reservation without a bar. The first invitation keeps its deadline. If it lapses, the second device may try again.
+If another device of that principal redeems while the first invitation is pending, the creator releases the second reservation without a bar. The first invitation keeps its deadline. Once that deadline passes, the second device may try again even before the creator comes back. If the first Add is still unsettled, the new reservation waits under its own deadline as above.
 
 Of two redemptions of one device the later one counts, in whatever order they arrive. The device signs into each when it made it (`Redemption::made_at`), later than in the one before even where its clock was set back, and the broker keeps the latest it had for each link and device as long as the link's record. The creator orders overlapping collections the same way, by `(made_at, exchange)`, then by reservation turn for a repeated enrollment.
 

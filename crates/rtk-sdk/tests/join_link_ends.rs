@@ -2864,7 +2864,10 @@ async fn ordinary_invitation_to_a_guest_can_be_withdrawn() {
         bob.endpoint.link_guests(space, link).await.unwrap() == [carol.principal]
     })
     .await;
-    let nothing = bob.endpoint.withdraw_invitation(space, carol.principal).await;
+    let nothing = bob
+        .endpoint
+        .withdraw_invitation(space, carol.principal)
+        .await;
     assert_eq!(refused(nothing), Outcome::CasConflict);
     assert_eq!(
         alice.link_guests(space, link).await.unwrap(),

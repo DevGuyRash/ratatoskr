@@ -780,7 +780,9 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
             None if anew => drop(decide(ctx, earlier, Decision::Lapsed)?),
             Some(Decision::Refuse) if anew => barred = true,
             Some(Decision::Admitted) => admitted = true,
-            Some(Decision::Admit) if !anew => pending = true,
+            // Only a live exchange on another device takes precedence. After its
+            // deadline, release it or wait for its Add just as for the same device.
+            Some(Decision::Admit) if !anew && ctx.now < earlier.until => pending = true,
             // The outbox still owns the Add. Leave this reservation at the broker
             // for the next poll, with its original deadline.
             Some(Decision::Admit) if !join_flow::let_go(ctx, exchange)? => return Ok(true),
