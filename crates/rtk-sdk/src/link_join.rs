@@ -502,12 +502,27 @@ impl Endpoint {
                 match (waiting.decision, waiting.proposal) {
                     (Some(Decision::Admit), _) if approve => {}
                     (Some(Decision::Admit), _) => {
+                        let link = waiting.declaration.link;
+                        let target = rtk_links::ticket::target_space(&waiting.declaration);
+                        let guest = waiting.redemption.statement.principal;
+                        if space::find(ctx.tx, target)?.is_some_and(|record| {
+                            let came = record.policy.guest(guest);
+                            came.is_some_and(|came| came.link == link)
+                        }) {
+                            // Its exchange can be over before it took its Welcome.
+                            return Err(Outcome::CasConflict.into());
+                        }
                         waiting.decision = Some(Decision::Refuse);
                         ctx.tx.put(WAITING, &key, &waiting)?;
-                        join_flow::withdraw(ctx, request)?;
+                        join_flow::withdraw(ctx, link, request)?;
                     }
                     (Some(_), _) if approve => return Err(Outcome::CasConflict.into()),
-                    (Some(_), _) => {}
+                    // Nobody had decided, and the broker may not have let the device go yet.
+                    (Some(Decision::Lapsed), _) => {
+                        waiting.decision = Some(Decision::Refuse);
+                        ctx.tx.put(WAITING, &key, &waiting)?;
+                    }
+                    (Some(Decision::Refuse), _) => {}
                     (None, Some(proposal)) if approve => {
                         return Err(SdkError::CeremonyRequired(proposal));
                     }
@@ -823,6 +838,7 @@ impl BrokerClient {
             },
         )
         .await?;
+        rtk_env::failpoint!("link.after_refusal")?;
         Ok(())
     }
 
@@ -860,11 +876,18 @@ impl BrokerClient {
 pub(crate) fn forget_credential(ctx: &Ctx<'_>, link: LinkId) -> Result<()> {
     ctx.tx.delete(CREDENTIAL, link.as_bytes())
 }
-/// Whether the link behind an exchange of this device's ended, so that its ticket needs no freeing.
-/// The exchange itself can be over long before.
-pub(crate) fn link_over(ctx: &Ctx<'_>, link: LinkId, request: RequestId) -> Result<bool> {
-    let expiry = load_waiting(ctx, link, request)?.declaration.expiry;
-    Ok(ctx.now >= expiry || crate::links::has_ended(ctx, link)?)
+/// When the link behind an exchange of this device's ends ([`ticket_end`]). The exchange itself can be
+/// over long before.
+pub(crate) fn link_end(ctx: &Ctx<'_>, link: LinkId, request: RequestId) -> Result<Timestamp> {
+    ticket_end(ctx, &load_waiting(ctx, link, request)?.declaration)
+}
+/// When the declared link of this device ends, or ended as far as it knows: from then on its ticket
+/// needs no freeing.
+pub(crate) fn ticket_end(ctx: &Ctx<'_>, declaration: &Declaration) -> Result<Timestamp> {
+    Ok(match crate::links::has_ended(ctx, declaration.link)? {
+        true => declaration.expiry.min(ctx.now),
+        false => declaration.expiry,
+    })
 }
 /// The broker said that the exchange of this device's redemption of `link` is over at `until`.
 /// Returns when it stops.

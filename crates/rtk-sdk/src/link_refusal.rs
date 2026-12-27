@@ -9,8 +9,9 @@
 //!   that the link may be gone, and can cancel ([`Endpoint::cancel_redemption`]).
 //! - The use of a ticket goes on until the broker says yes, or `not-admitted`, which only the
 //!   ticket's creator hears: the use was not taken and cannot be any more. An enrollment asks after
-//!   the link's end too, for as long as the broker's record can be relied on
-//!   ([`rtk_links::tickets::SETTLED_FOR`]). A join is over with its exchange.
+//!   the link's end too, without an end of its own. A join is over with its exchange.
+//! - The creator's word that a reservation is let go is said until the broker took it or the link
+//!   ended. Until then the broker would still let that device in.
 
 use crate::endpoint::Ctx;
 use crate::{Endpoint, Result, SdkError};
@@ -51,11 +52,11 @@ pub(crate) fn unsettled() -> SdkError {
 
 impl Endpoint {
     /// Take the step of the exchange `request` that `ask` asks the broker for, if it is due.
-    /// `not-found` stands only after `end`.
+    /// `not-found` stands only after `end`, and never without one.
     pub(crate) async fn ask_ticket<T>(
         &self,
         request: RequestId,
-        end: Timestamp,
+        end: Option<Timestamp>,
         ask: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         let due = self
@@ -77,7 +78,7 @@ impl Endpoint {
         let waits = self
             .run(move |ctx| {
                 let held = missed(ctx, request)?;
-                if !gone || end <= ctx.now {
+                if !gone || end.is_some_and(|end| end <= ctx.now) {
                     if held.is_some() {
                         forget(ctx, request)?;
                     }
