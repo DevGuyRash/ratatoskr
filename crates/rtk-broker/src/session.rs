@@ -1872,12 +1872,7 @@ where
     let started = tokio::time::Instant::now();
     let partners =
         session.origin.is_none() && shared.federation.as_ref().is_some_and(|f| f.has_partners());
-    // No timer may abandon a write or a subscription. A forwarded lookup has
-    // no evidence of visibility at home until the partner actually replies.
-    let lookup = only_asks(frame.cap.as_str(), &frame.op) && spaces_of(&frame).is_some();
-    let visibility = Visibility(lookup.then(Arc::default));
     let mut held = Held {
-        visibility: &visibility,
         abroad: partners
             && matches!(
                 (frame.cap.as_str(), frame.op.as_str()),
@@ -1890,6 +1885,10 @@ where
         batches: 1,
         local_deadline: started + LOOKUP_ROUND,
     };
+    // No timer may abandon a write or a subscription. Cursor reads bound the
+    // local membership lookup separately so a large authorized page can finish.
+    let lookup = only_asks(frame.cap.as_str(), &frame.op) && spaces_of(&frame).is_some();
+    let cursor = frame.is::<CursorRead>();
     // A cold actor may need to replay its journal before it can answer.
     // Give local reads a full lookup round and hold misses for that same window.
     let local_window = if lookup || frame.is::<SessionResume>() {
@@ -1919,7 +1918,7 @@ where
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
-            () = visibility.deadline(started + budget), if lookup => {
+            () = tokio::time::sleep_until(started + budget), if lookup && (partners || !cursor) => {
                 Err(BrokerError::refused(Outcome::TargetUnavailable))
             }
             () = session.closer.closed() => {
@@ -1989,30 +1988,8 @@ const PEER_FLOOR: std::time::Duration = std::time::Duration::from_millis(800);
 /// Spaces one resume asks for at once.
 const RESUMES: usize = 32;
 
-/// Only space lookups have an existence deadline. The handler (or the
-/// space actor) can retire it, never session expiry or closure.
-#[derive(Clone, Default)]
-pub(crate) struct Visibility(Option<Arc<AtomicBool>>);
-
-impl Visibility {
-    /// Call only after checking every identifier the request could reveal.
-    pub(crate) fn established(&self) {
-        if let Some(visible) = &self.0 {
-            visible.store(true, Ordering::Relaxed);
-        }
-    }
-
-    async fn deadline(&self, until: tokio::time::Instant) {
-        tokio::time::sleep_until(until).await;
-        if self.0.as_ref().is_some_and(|v| v.load(Ordering::Relaxed)) {
-            std::future::pending::<()>().await;
-        }
-    }
-}
-
 /// What the time of an answer must not tell (§13.9).
-struct Held<'a> {
-    visibility: &'a Visibility,
+struct Held {
     local_deadline: tokio::time::Instant,
     /// The number of bounded groups the client asked for, including local spaces.
     batches: u32,
@@ -2278,7 +2255,7 @@ async fn dispatch_inner<P, J>(
     router: &Router,
     session: &Arc<Session>,
     frame: Frame,
-    held: &mut Held<'_>,
+    held: &mut Held,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -2309,15 +2286,7 @@ where
     // Keep the two large dispatch tables out of the per-connection future. Only the
     // selected table is allocated, and its poll frame excludes the other table.
     let result = if frame.cap.as_str() == AUTHORITY_CAP {
-        Box::pin(dispatch_authority(
-            shared,
-            sessions,
-            session,
-            caller,
-            held.visibility,
-            frame,
-        ))
-        .await
+        Box::pin(dispatch_authority(shared, sessions, session, caller, frame)).await
     } else {
         Box::pin(dispatch_here(
             shared, sessions, router, session, caller, frame, held,
@@ -2338,7 +2307,7 @@ async fn dispatch_here<P, J>(
     session: &Arc<Session>,
     caller: Caller,
     frame: Frame,
-    held: &mut Held<'_>,
+    held: &mut Held,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -2382,16 +2351,16 @@ where
             Ok(vec![Frame::wrap(0, &result)?])
         }
         (caps::SIGNATURE_BINDING, "endpoint.evidence") => Ok(vec![
-            crate::endpoint_evidence::handle(shared, &caller, &frame, held.visibility).await?,
+            crate::endpoint_evidence::handle(shared, &caller, &frame).await?,
         ]),
         (caps::SIGNATURE_BINDING, crate::endpoint_evidence::EVIDENCE_GAP) => Ok(vec![
             crate::endpoint_evidence::gap(shared, &caller, &frame).await?,
         ]),
         (caps::SIGNATURE_BINDING, "endpoint.feeds") => Ok(vec![
-            crate::endpoint_feeds::handle(shared, &caller, &frame, held.visibility).await?,
+            crate::endpoint_feeds::handle(shared, &caller, &frame).await?,
         ]),
         (caps::SIGNATURE_BINDING, "burn.sync") => Ok(vec![
-            crate::burn_feed::handle(shared, &caller, &frame, held.visibility).await?,
+            crate::burn_feed::handle(shared, &caller, &frame).await?,
         ]),
         (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => Ok(vec![
             crate::read_claim::handle(shared, &caller, &frame).await?,
@@ -2457,7 +2426,7 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {
             let search: wire::SpaceSearch = frame.open()?;
-            let found = crate::posts::search(shared, &caller, search, held.visibility).await?;
+            let found = crate::posts::search(shared, &caller, search).await?;
             Ok(vec![Frame::wrap(0, &found)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::POST_MODERATION) => {
@@ -2602,7 +2571,7 @@ where
                 &caller,
                 read,
                 selected,
-                held,
+                held.local_deadline,
                 wake_joins(&session.selection),
             )
             .await
@@ -2795,7 +2764,6 @@ where
             let input: wire::BridgeHandoffRead = frame.open()?;
             let space = handle(shared, input.space);
             let handoffs = ask_session(session, retry, space, |reply| Command::BridgeHandoffs {
-                visibility: held.visibility.clone(),
                 caller,
                 reply,
             })
@@ -2888,10 +2856,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_GET) => {
             let get: crate::blob::BlobGet = frame.open()?;
             member_of(shared, &caller, get.space).await?;
-            let chunk = shared
-                .blobs
-                .get(&get, shared.now(), held.visibility)
-                .await?;
+            let chunk = shared.blobs.get(&get, shared.now()).await?;
             Ok(vec![Frame::wrap(0, &chunk)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
@@ -2941,7 +2906,6 @@ where
         (caps::EVIDENCE_JOURNAL, wire::ops::APPROVAL_CONSUMPTION) => {
             let query: wire::ApprovalConsumptionQuery = frame.open()?;
             member_of(shared, &caller, query.space).await?;
-            held.visibility.established();
             shared
                 .journals
                 .settle(rtk_proto::Scope::Space(query.space))
@@ -3018,7 +2982,6 @@ async fn dispatch_authority<P, J>(
     sessions: &Sessions,
     session: &Arc<Session>,
     caller: Caller,
-    visibility: &Visibility,
     frame: Frame,
 ) -> BrokerResult<Vec<Frame>>
 where
@@ -3139,7 +3102,6 @@ where
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
                 return Err(BrokerError::not_found());
             }
-            visibility.established();
             let entries = crate::context::authority(shared)
                 .committed(rtk_proto::Scope::Space(input.space), input.after, 128)
                 .await?;
@@ -3238,7 +3200,6 @@ where
             {
                 return Err(BrokerError::not_found());
             }
-            visibility.established();
             Ok(vec![Frame::wrap(
                 0,
                 &wire::NotifyStatus {
@@ -3330,7 +3291,6 @@ where
             else {
                 return Err(BrokerError::not_found());
             };
-            visibility.established();
             // An attachment does not outlive its registrant's standing, and a revocation is here
             // before the Remove that tells the space.
             let device = rtk_proto::RevocationTarget::Device {
@@ -3519,7 +3479,7 @@ where
                 .and_then(|org| shared.federation.as_ref()?.home_of(org))
                 .map(|peer| session.peer_slots.take(peer, &shared.limits))
                 .transpose()?;
-            let log = crate::identity::log(shared, &caller, read, visibility).await?;
+            let log = crate::identity::log(shared, &caller, read).await?;
             Ok(vec![Frame::wrap(0, &log)?])
         }
         wire::ops::PEER_DIRECTORY => {
@@ -4399,7 +4359,7 @@ async fn cursor_read<P, J>(
     caller: &Caller,
     read: CursorRead,
     e1_selected: bool,
-    held: &Held<'_>,
+    deadline: tokio::time::Instant,
     joins: bool,
 ) -> BrokerResult<Vec<Frame>>
 where
@@ -4407,8 +4367,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     check_cursor(read.after)?;
-    let recipient = reader(shared, caller, read.space, read.after, held.local_deadline).await?;
-    held.visibility.established();
+    let recipient = reader(shared, caller, read.space, read.after, deadline).await?;
     let max = usize::try_from(read.max)
         .unwrap_or(usize::MAX)
         .clamp(1, shared.limits.catch_up_page);

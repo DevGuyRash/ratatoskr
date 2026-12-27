@@ -34,7 +34,6 @@ pub(crate) async fn handle<P, J>(
     shared: &Arc<crate::context::Shared<P, J>>,
     caller: &crate::Caller,
     frame: &Frame,
-    visibility: &crate::session::Visibility,
 ) -> BrokerResult<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -49,7 +48,6 @@ where
     let scope = Scope::Space(query.space);
     shared.journals.settle(scope).await?;
     let journal = crate::endpoint_feeds::member_head(shared, query.space, caller.device).await?;
-    visibility.established();
     let (through, at) = crate::space::observe(shared, query.space, shared.now()).await?;
     if query.after > journal.position {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));

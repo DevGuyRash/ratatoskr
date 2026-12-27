@@ -148,7 +148,6 @@ pub(crate) async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &crate::Caller,
     frame: &Frame,
-    visibility: &crate::session::Visibility,
 ) -> BrokerResult<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -162,7 +161,6 @@ where
     let signed: Signed<SyncRequest> = crate::wire::decode(&frame.body)?;
     let query = signed.verify(&caller.key)?;
     sync_rights(shared, caller.clone(), query.space).await?;
-    visibility.established();
     let head = shared
         .journals
         .evidence

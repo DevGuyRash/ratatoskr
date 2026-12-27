@@ -1380,7 +1380,6 @@ pub(crate) async fn log<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     read: IdentityLogRead,
-    visibility: &crate::session::Visibility,
 ) -> BrokerResult<IdentityLog>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1415,7 +1414,6 @@ where
             (None, None) => return Err(BrokerError::not_found()),
         }
     }
-    visibility.established();
     page(shared, read.principal, read.after).await
 }
 
