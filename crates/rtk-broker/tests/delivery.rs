@@ -41,6 +41,7 @@ on_both! {
     a_removed_device_reads_up_to_its_removal_and_its_new_stay_after_it => removed_while_away;
     a_removed_device_learns_of_it_however_many_left_after_it => removed_before_many;
     a_device_that_was_away_reads_each_of_its_stays_to_the_end => stays_while_away;
+    a_device_with_more_separate_stays_than_a_space_remembers_reads_its_last => separate_stays;
     what_recipients_report_waits_for_a_sender_that_is_away => reports_while_away;
     attachments_move_as_encrypted_chunks => attachments;
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
@@ -730,6 +731,60 @@ async fn stays_while_away(env: Env) {
         cursors: vec![Cursor {
             space,
             after: Seq(end),
+        }],
+    };
+    assert_eq!(refused(&bob.call(&past).await), Outcome::NotFound);
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+/// Bob is away while Alice removes him and adds him again 66 times, and removes him for good. The space
+/// moves on between any two of his stays, so no two of them can be kept as one. The broker remembers the
+/// 64 oldest and the latest. Bob reads each of those to its end. From the last of the 64 he comes to the
+/// latest, and learns that he is out. The two between he never gets, nor anything from outside a stay.
+async fn separate_stays(env: Env) {
+    const REMEMBERED: usize = 64;
+    let broker = env.start(Start::default()).await;
+    let (alice_id, bob_id) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, mut joined) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let position = |accepted: SendAccepted| accepted.annotation.statement.seq.0;
+    let mut stays: Vec<[u64; 3]> = Vec::new();
+    for stay in 0..REMEMBERED as u64 + 3 {
+        let epoch = 1 + 2 * stay;
+        if stay > 0 {
+            joined = add_members(&mut alice, space, epoch - 1, &[&bob_id]).await;
+        }
+        let said = position(send_text(&mut alice, space, epoch, b"for bob").await);
+        let gone = commit(
+            &alice.id,
+            space,
+            epoch,
+            Generation(1),
+            &[],
+            &[bob_id.device],
+        );
+        let gone = position(open_or_refusal(&alice.call(&gone).await).unwrap());
+        send_text(&mut alice, space, epoch + 1, b"not for bob").await;
+        stays.push([joined, said, gone]);
+    }
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let latest = stays.pop().unwrap();
+    stays.truncate(REMEMBERED);
+    let mut read = stays[0][0] - 1;
+    for expected in stays.into_iter().chain([latest]) {
+        resume(&mut bob, space, read).await;
+        let got = items_through(&mut bob, expected[2], WAIT).await;
+        assert_seqs(&got, &broker.key, &expected);
+        read = expected[2];
+    }
+    let past = SessionResume {
+        cursors: vec![Cursor {
+            space,
+            after: Seq(read),
         }],
     };
     assert_eq!(refused(&bob.call(&past).await), Outcome::NotFound);
