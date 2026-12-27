@@ -241,6 +241,9 @@ pub(crate) fn record(
                 let closed = party.cancel(at);
                 ctx.tx.put(PARTIES, &child, &party)?;
                 if closed {
+                    // A repeated control preserves the original cleanup plan,
+                    // but this can be the first evidence the child's lease ended.
+                    crate::safety::released(ctx, space, id, at)?;
                     force(ctx.tx, space, id, annotated.header_digest, at)?;
                     // A local stop alone never closes a child across a cut.
                     // Both live and header-only cancellations use these edges.
