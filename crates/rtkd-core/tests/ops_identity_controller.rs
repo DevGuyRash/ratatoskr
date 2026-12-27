@@ -854,7 +854,6 @@ async fn a_consent_replacement_outlives_every_renewal_in_its_window() {
         waiting["reply"]["proposal_id"],
         review().await["reply"]["proposal_id"]
     );
-    drop(shell);
     // A version issued all the same says what the controller decided about.
     let endpoint = daemon.runtime.endpoint();
     let again = endpoint
@@ -875,6 +874,11 @@ async fn a_consent_replacement_outlives_every_renewal_in_its_window() {
     // A round may renew it on the same day; it says nothing else than what was decided.
     assert!(settled.version >= 3);
     assert_eq!(settled.rules.len(), decided.rules.len() - 1);
+    daemon.clock.advance(DurationMs::from_days(100));
+    let expired = review().await;
+    let reason = expired["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("lapsed"), "{reason}");
+    drop(shell);
     a.close().await;
     drop(daemon.runtime);
     daemon.broker.shutdown().await;

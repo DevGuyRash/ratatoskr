@@ -625,11 +625,16 @@ pub(crate) async fn review(
                 review.due().saturating_since(now).as_millis() / DAY
             ),
             Some(_) => {
-                "The last review is over 90 days old. Allowances no longer renew themselves.\n"
-                    .to_owned()
+                "The last review has lapsed. Allowances no longer renew themselves.\n".to_owned()
             }
             None => String::new(),
         };
+        let mut timing = timing;
+        for (index, rule) in shown.manifest.rules.iter().enumerate() {
+            if rule.expiry().is_some_and(|end| end < now) {
+                timing.push_str(&format!("Rule {} has lapsed.\n", index + 1));
+            }
+        }
         let text = preview(
             &format!("{timing}{approve}"),
             &decision,
@@ -707,7 +712,8 @@ fn render(shown: &ConsentUnderReview, events: &rtk_identity::IdentityState) -> S
         "Consent of {}, version {}.\nRules in force:\n",
         shown.manifest.principal, shown.manifest.version
     );
-    for held in &shown.manifest.rules {
+    for (index, held) in shown.manifest.rules.iter().enumerate() {
+        let _ = write!(text, "{}.", index + 1);
         rule(&mut text, held);
     }
     text.push_str("Rules that accept more than the release's reference:\n");
