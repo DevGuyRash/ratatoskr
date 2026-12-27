@@ -1571,7 +1571,7 @@ where
     // no reader on through it, nor hold back an entry it covers.
     let progress = Signed::sign(
         IdentityLogProgress {
-            read_at: Some(read_at),
+            read_at: (entries.is_empty() && through == after).then_some(read_at),
             principal,
             after,
             through,
