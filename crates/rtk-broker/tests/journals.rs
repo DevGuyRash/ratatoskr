@@ -2023,6 +2023,41 @@ async fn embedded_restore(env: Env) {
         got.last().and_then(Item::body),
         Some(b"messages flow".to_vec())
     );
+    // Delivery evidence flows with the messages (§5.1, §9.2), a burn claim among it.
+    let receipts = [
+        rtk_proto::ReceiptKind::DeliveredToEndpoint,
+        rtk_proto::ReceiptKind::Burned,
+    ]
+    .map(|kind| {
+        let receipt = rtk_proto::Receipt::new(
+            kind,
+            rtk_proto::ReceiptSubject::Message(sent.annotation.statement.message_ref()),
+            rtk_proto::Issuer::Device(bob_id.device),
+            now(),
+        )
+        .unwrap();
+        rtk_proto::Signed::sign(receipt, &bob_id.key).unwrap()
+    })
+    .to_vec();
+    open_or_refusal::<rtk_broker::wire::Accepted>(
+        &bob.call(&rtk_proto::Receipts {
+            receipts: receipts.clone(),
+        })
+        .await,
+    )
+    .unwrap();
+    let page: rtk_broker::wire::KeptReports = open_or_refusal(
+        &alice
+            .call(&rtk_broker::wire::ReportsRead { space, taken: 0 })
+            .await,
+    )
+    .unwrap();
+    for signed in receipts {
+        assert!(
+            page.reports
+                .contains(&rtk_broker::wire::Report::Receipt(signed))
+        );
+    }
     alice.close().await;
     bob.close().await;
     broker.stop().await;

@@ -4854,9 +4854,14 @@ where
         // The signature and message binding have to survive primary loss.
         // Resolve the original sender before relinquishing the writer, then
         // apply each deletion claim only via the journal (also on retry).
+        // In the embedded restore exception (§5.1) ordinary traffic is
+        // available but authority writes are closed. Keep the entire
+        // batch on the primary path there, including deletion receipts.
+        let journal_deletions = self.shared.journals.mode() == crate::journal::ServingMode::Serving;
         let mut claims = Vec::new();
         for signed in &receipts {
-            if signed.statement.kind() == ReceiptKind::Burned
+            if journal_deletions
+                && signed.statement.kind() == ReceiptKind::Burned
                 && let ReceiptSubject::Message(target) = signed.statement.subject()
                 && let Some(sender) = crate::reports::sender(&mut txn, target, true).await?
             {
@@ -4883,7 +4888,7 @@ where
         let mut acknowledged = false;
         let mut reported: BTreeMap<DeviceId, Vec<Report>> = BTreeMap::new();
         for signed in &receipts {
-            if signed.statement.kind() == ReceiptKind::Burned {
+            if journal_deletions && signed.statement.kind() == ReceiptKind::Burned {
                 continue;
             }
             if let ReceiptSubject::Message(reference) = signed.statement.subject()
