@@ -299,6 +299,7 @@ async fn switching_post_mode_preserves_space_order() {
         space,
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(id.principal),
+        retention: None,
     };
     let made = client.frames(vec![Frame::wrap(1, &create).unwrap()]).await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&made[0]).unwrap();
@@ -386,6 +387,7 @@ async fn a_local_actor_does_not_block_a_live_https_batch() {
         space,
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(id.principal),
+        retention: None,
     };
     let send = |space, body: &[u8]| message(&id, space, 0, &Spec::text(), body);
     let before = send(slow, b"before");

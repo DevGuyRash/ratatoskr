@@ -54,6 +54,7 @@ async fn waiting_session(env: Env) {
                         space,
                         epoch: 0,
                         policy: rtk_broker::SpacePolicy::new_private(id.principal),
+                        retention: None,
                     },
                 )
                 .unwrap(),
@@ -1339,6 +1340,7 @@ async fn ended_sessions(env: Env) {
         space,
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+        retention: None,
     };
     let answers = https
         .frames(vec![
@@ -1384,6 +1386,7 @@ async fn ended_sessions(env: Env) {
         space: second,
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(laptop_id.principal),
+        retention: None,
     });
     laptop.send_frames(vec![revoke, after]).await;
     let ack = laptop
@@ -1406,6 +1409,7 @@ async fn ended_sessions(env: Env) {
                 space,
                 epoch: 0,
                 policy: rtk_broker::SpacePolicy::new_private(bob_id.principal),
+                retention: None,
             })
             .await;
         open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();

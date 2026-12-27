@@ -267,6 +267,10 @@ pub struct SpaceCreate {
     pub epoch: u64,
     /// The starting policy (generation 1).
     pub policy: SpacePolicy,
+    /// How long the space keeps what is said in it (§8.3). A client that does not say it leaves that
+    /// to what each message names, until somebody publishes a policy with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<rtk_types::RetentionClass>,
 }
 
 /// The space exists; the creator may send.

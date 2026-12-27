@@ -11,7 +11,7 @@ use common::*;
 use rtk_broker::config::Limits;
 use rtk_env::failpoints::{self, Action};
 use rtk_proto::{Frame, SendAccepted, SessionClose};
-use rtk_types::{Generation, Outcome, SpaceId};
+use rtk_types::{DurationMs, Generation, Outcome, RetentionClass, SpaceId};
 
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -216,6 +216,7 @@ async fn a_lost_creation_reply_is_unknown_and_the_space_exists() {
             space,
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(id.principal),
+            retention: None,
         })
         .await;
     failpoints::remove(point);
@@ -233,6 +234,51 @@ async fn a_lost_creation_reply_is_unknown_and_the_space_exists() {
             .space,
         space
     );
+    client.close().await;
+    broker.stop().await;
+}
+
+/// PRD §8.3, §19: a creation that breaks off once its policy is in the journal loses neither the policy
+/// nor how long the space keeps what is said in it. Its creator repeats it, as at every start of its
+/// device, and what it says then changes nothing in a space that is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_creation_keeps_the_ceiling_of_the_space() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let days = |days| {
+        let ceiling = Some(DurationMs::from_days(days));
+        RetentionClass::new(DurationMs::ZERO, ceiling)
+    };
+    for point in [
+        "journal.after_domain_write",
+        "broker.after_authority_commit",
+    ] {
+        let mut create = rtk_broker::wire::SpaceCreate {
+            space: SpaceId::from_bytes(random16()),
+            epoch: 0,
+            policy: rtk_broker::SpacePolicy::new_private(id.principal),
+            retention: days(7),
+        };
+        failpoints::set(point, Action::Error);
+        let answer = client.call(&create).await;
+        failpoints::remove(point);
+        refused(&answer);
+        for retention in [days(7), days(9), None] {
+            create.retention = retention;
+            let answer = client.call(&create).await;
+            open_or_refusal::<rtk_broker::wire::SpaceCreated>(&answer).unwrap();
+            let read = rtk_broker::retention_policy::Read {
+                space: create.space,
+            };
+            let kept: rtk_broker::retention_policy::Current =
+                open_or_refusal(&client.call(&read).await).unwrap();
+            assert_eq!(kept.policy.generation, Generation(1));
+            assert_eq!(kept.retention, days(7), "{point}");
+        }
+    }
     client.close().await;
     broker.stop().await;
 }
