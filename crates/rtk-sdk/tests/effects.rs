@@ -5271,6 +5271,7 @@ enum Retirement {
     Expiry,
     Erasure,
     Late,
+    Exhausted,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5291,6 +5292,11 @@ async fn extension_replay_erasure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn extension_replay_late_copy() {
     exercise_extension(End::Interrupted, false, Some(Retirement::Late)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_exhausted() {
+    exercise_extension(End::Interrupted, false, Some(Retirement::Exhausted)).await;
 }
 
 fn replay_rows(member: &Member) -> usize {
@@ -5423,7 +5429,9 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
     let system = Extension(
         HttpSystem::new(network, Limits::default(), e2_target(&fake)),
         prefix.clone(),
-        if end == End::Resume {
+        if matches!(retire, Some(Retirement::Exhausted)) {
+            End::Resume
+        } else if end == End::Resume {
             End::Interrupted
         } else {
             end
@@ -5451,8 +5459,6 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
     assert_eq!(fake.counts().performed, performed);
     t.broker.serve_evidence();
     if let Some(reason) = retire {
-        eventually(&t.carol.endpoint, || async { replay_rows(&t.carol) == 1 }).await;
-        assert_eq!(replay_rows(&t.bob), 1);
         let mut saved = None;
         for entry in t.bob.endpoint.history(space).await.unwrap() {
             if let Ok(m) = t.bob.endpoint.visible_message(entry.message).await
@@ -5462,8 +5468,17 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
             }
         }
         let copy = saved.unwrap();
+        eventually(&t.carol.endpoint, || async {
+            t.carol.endpoint.space_info(space).await.unwrap().cursor >= copy.message.seq
+        })
+        .await;
+        if matches!(reason, Retirement::Exhausted) {
+            assert_eq!((replay_rows(&t.bob), replay_rows(&t.carol)), (0, 0));
+            return;
+        }
+        assert_eq!((replay_rows(&t.bob), replay_rows(&t.carol)), (1, 1));
         match reason {
-            Retirement::Settlement | Retirement::Late => {
+            Retirement::Settlement => {
                 bob.reconcile(
                     &t.b,
                     space,
@@ -5474,7 +5489,12 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
                 .await
                 .unwrap();
                 t.c.synchronize_evidence(space).await.unwrap();
+            }
+            Retirement::Late | Retirement::Erasure | Retirement::Exhausted => {
+                let message = t.bob.endpoint.request_trace_message(request).await.unwrap();
+                t.carol.endpoint.burn_local(message).await.unwrap();
                 if matches!(reason, Retirement::Late) {
+                    // Bob still holds the request. Carol has already erased it.
                     let id = t
                         .bob
                         .endpoint
@@ -5486,15 +5506,26 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
                         t.carol.endpoint.space_info(space).await.unwrap().cursor >= seq
                     })
                     .await;
+                    let late = t
+                        .carol
+                        .endpoint
+                        .history(space)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|entry| entry.message.seq == seq)
+                        .unwrap();
+                    assert!(
+                        t.carol
+                            .endpoint
+                            .visible_message(late.message)
+                            .await
+                            .is_err()
+                    );
                 }
+                t.bob.endpoint.burn_local(message).await.unwrap();
             }
             Retirement::Expiry => t.clock.advance(DurationMs::from_days(30)),
-            Retirement::Erasure => {
-                let message = t.bob.endpoint.request_trace_message(request).await.unwrap();
-                for member in [&t.bob, &t.carol] {
-                    member.endpoint.burn_local(message).await.unwrap();
-                }
-            }
         }
         for member in [&t.bob, &t.carol] {
             member.endpoint.space_info(space).await.unwrap();
@@ -5647,6 +5678,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
             .unwrap();
         assert!(matches!(result, EffectOutcome::Done { .. }));
         assert_eq!((fake.counts().requests, fake.counts().performed), (2, 1));
+        assert_eq!(replay_rows(&t.carol), 0);
         use rtk_testkit::ExternalRequest::{Lookup, Send};
         assert!(
             matches!(fake.requests().as_slice(), [Send(Some(first)), Lookup(key), Send(Some(next))] if first == key && key == next)
