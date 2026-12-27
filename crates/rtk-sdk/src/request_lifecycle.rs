@@ -189,6 +189,26 @@ fn may_judge(
         )? == Some(principal))
 }
 
+// A verified resolution can settle a header-only dispute even when the
+// appointment was erased before the reader saw the objection.
+fn dispute_event(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    lifecycle: &mut RequestLifecycle,
+    resolve: bool,
+    at: Timestamp,
+) -> Result<LifecycleEvent> {
+    if !resolve {
+        return Ok(LifecycleEvent::Dispute { at });
+    }
+    if lifecycle.state() != rtk_delivery::RequestState::Disputed
+        && crate::request_close::open_dispute(ctx.tx, space, lifecycle.id())?
+    {
+        lifecycle.apply(LifecycleEvent::Dispute { at }, Ok(()))?;
+    }
+    Ok(LifecycleEvent::ResolveDispute { at })
+}
+
 pub(crate) fn receive(
     ctx: &Ctx<'_>,
     header: &PublicHeader,
@@ -241,14 +261,8 @@ pub(crate) fn receive(
             if reason.trim().is_empty() || reason.len() > 4096 || evidence.len() > 1024 {
                 return Err(Outcome::Malformed.into());
             }
-            lifecycle.apply(
-                if resolve {
-                    LifecycleEvent::ResolveDispute { at }
-                } else {
-                    LifecycleEvent::Dispute { at }
-                },
-                Ok(()),
-            )?;
+            let event = dispute_event(ctx, space, &mut lifecycle, resolve, at)?;
+            lifecycle.apply(event, Ok(()))?;
             ctx.tx.put(
                 if resolve {
                     "request-resolution-evidence"
@@ -275,6 +289,7 @@ pub(crate) fn follow(
     header: &PublicHeader,
     request: RequestId,
     change: StateChange,
+    sender: PrincipalId,
     at: Timestamp,
 ) -> Result<()> {
     let Some(held) = crate::request::load(ctx.tx, header.space, request)? else {
@@ -304,13 +319,16 @@ pub(crate) fn follow(
         {
             close(CloseReason::Cancelled)
         }
-        // A signed dispute can only prolong retention. The sealed appointment
-        // is still required to submit a dispute or record its private evidence.
-        StateChange::Dispute => LifecycleEvent::Dispute { at },
+        // Standing governs acceptance. The timeline separately holds evidence.
+        StateChange::Dispute if may_judge(ctx, &held, sender)? => LifecycleEvent::Dispute { at },
         // take_in verified the requester or the current appointment opening
         // against this space, request and signer, even if the appointment burned.
         StateChange::ResolveDispute | StateChange::AppointedResolve(_) => {
-            LifecycleEvent::ResolveDispute { at }
+            lifecycle.tick(at)?;
+            if lifecycle.terminal() || lifecycle.state() == rtk_delivery::RequestState::Submitted {
+                return Ok(());
+            }
+            dispute_event(ctx, header.space, &mut lifecycle, true, at)?
         }
         _ => return Ok(()),
     };
@@ -446,14 +464,8 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
             if reason.trim().is_empty() || reason.len() > 4096 || evidence.len() > 1024 {
                 return Err(Outcome::Malformed.into());
             }
-            lifecycle.apply(
-                if *resolve {
-                    LifecycleEvent::ResolveDispute { at: preview_at }
-                } else {
-                    LifecycleEvent::Dispute { at: preview_at }
-                },
-                Ok(()),
-            )?;
+            let event = dispute_event(ctx, space, &mut lifecycle, *resolve, preview_at)?;
+            lifecycle.apply(event, Ok(()))?;
         }
     }
     let mut compose = Compose::new(

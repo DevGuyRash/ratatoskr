@@ -233,7 +233,7 @@ pub(crate) fn record(
     // A decline can itself confirm a pending stop. A control queued
     // while claimed can also arrive after the holder has already declined.
     // A missing appointment can also cause a readable body to be declined.
-    // Follow the same authenticated dispute transitions as the timeline below.
+    // A verified resolution still applies when that appointment is gone.
     if replay
         || matches!(
             transition,
@@ -244,7 +244,7 @@ pub(crate) fn record(
         || (transition == rtk_proto::StateChange::Cancel
             && item.as_ref().is_some_and(MessageRecord::has_content))
     {
-        crate::request_lifecycle::follow(ctx, statement, request, transition, at)?;
+        crate::request_lifecycle::follow(ctx, statement, request, transition, sender, at)?;
     }
     let cancels_tree = sender == parties.requester()
         && statement.claim_generation == rtk_types::Generation(0)
@@ -291,6 +291,7 @@ pub(crate) fn record(
                             statement,
                             id,
                             rtk_proto::StateChange::Cancel,
+                            sender,
                             at,
                         )?;
                     }
@@ -482,6 +483,12 @@ impl Endpoint {
     }
 }
 
+pub(crate) fn open_dispute(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
+    Ok(tx
+        .get::<RequestTimeline>(TIMELINE, &crate::request::key(space, request))?
+        .is_some_and(|timeline| timeline.open_dispute()))
+}
+
 /// When the operation of `request` closed, as far as the signed headers tell.
 pub(crate) fn closed_at(
     tx: &Tx<'_>,
@@ -505,6 +512,11 @@ pub(crate) fn fired_at(
     let timeline = tx
         .get::<RequestTimeline>(TIMELINE, &crate::request::key(header.space, request))?
         .unwrap_or_default();
+    // A member need not have seen the sealed appointment. Keep evidence
+    // even when the objection could not change the local acceptance state.
+    if trigger == BurnTrigger::OnDisputeClose && timeline.open_dispute() {
+        return Ok(None);
+    }
     let stated = timeline.closes_at(trigger)?.filter(|at| *at <= now);
     let Some(held) = crate::request::load(tx, header.space, request)? else {
         return Ok(stated);
