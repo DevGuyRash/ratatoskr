@@ -1100,6 +1100,11 @@ impl Custodian {
         bundle: &PolicyBundle,
     ) -> Result<()> {
         let policy = &bundle.policy;
+        if bundle.pair.is_some()
+            || (crate::pair::clause(policy)?.is_some() && request.origin != IngestOrigin::Exchange)
+        {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
         self.check_bridge_policy(policy, request.origin)?;
         policy.validate(self.now())?;
         crate::adapter::slack_sockets::check(&policy.uses)?;

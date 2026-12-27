@@ -1540,9 +1540,8 @@ fn veiled_clause(index: usize, input: &rtk_api::dto::VeiledUseInput) -> Result<U
 
 /// A bound use of an adapter built into this binary (§7.11 "Bound uses"): its operation, effect
 /// and typed grammar come from the adapter's schema, and the creator only narrows parameters.
-/// This daemon records no independent adapter review, so every adapter use stays labeled
-/// reveal-equivalent (MRA-4), needs the creator's acknowledgment and controller grant, and
-/// carries a rate, as a contained use does (§25 E1).
+/// Only a threshold-accepted paired read can leave the daemon's ordinary
+/// reveal-equivalent classification (§25 E1). No such review ships yet.
 fn bound_clause(
     input: &rtk_api::dto::BoundUseInput,
     generation: Option<Generation>,

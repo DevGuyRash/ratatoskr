@@ -5308,3 +5308,38 @@ async fn a_rotation_cannot_reuse_an_old_companion_version_or_issue_under_an_old_
     refusal(&w.custodian.use_secret(call(&old)).await);
     done(&w.custodian.use_secret(call(&new)).await);
 }
+
+#[tokio::test]
+async fn neither_import_nor_generation_can_create_one_half_of_a_pair() {
+    let world = World::start(true).await;
+    let (policy, _, _, _) = pair_request(&world);
+    let request = |origin, len| {
+        world
+            .creator
+            .request(&policy, origin, world.key(), len, world.env.now())
+    };
+    let creator = world.creator.context();
+    assert!(matches!(
+        world
+            .custodian
+            .generate(
+                &creator,
+                request(IngestOrigin::Generate, 0),
+                rtk_custodian::protocol::GenerateSpec::Token { bytes: 32 }
+            )
+            .await,
+        IngestAnswer::Refused(Outcome::CapabilityAbsent)
+    ));
+    assert!(matches!(
+        world
+            .custodian
+            .put(
+                &creator,
+                request(IngestOrigin::Import, 32),
+                zeroize::Zeroizing::new(random32().to_vec())
+            )
+            .await,
+        IngestAnswer::Refused(Outcome::CapabilityAbsent)
+    ));
+    assert!(world.fake.seen().is_empty());
+}
