@@ -39,7 +39,7 @@ fn an_inner_level_can_only_raise_the_floor_or_shorten_the_ceiling() {
 fn a_later_hold_raises_the_old_ceiling() {
     let sent = RetentionClass::new(D::ZERO, Some(D::from_secs(5))).unwrap();
     let hold = RetentionClass::new(D::from_secs(10), Some(D::from_secs(10))).unwrap();
-    let effective = rtk_retention::policy::live_retention(hold, sent).unwrap();
+    let effective = rtk_retention::policy::live_retention(hold, sent);
     assert_eq!(effective.floor(), D::from_secs(10));
     assert_eq!(effective.ceiling(), Some(D::from_secs(10)));
 }
@@ -70,7 +70,7 @@ fn cited_attachment_must_last_through_dispute_close_even_under_a_longer_live_pol
         let signed = RetentionClass::new(D::ZERO, Some(D::from_days(60)))
             .unwrap()
             .with_attachment_deadline(Some(at));
-        envelope.retention = rtk_retention::policy::live_retention(current, signed).unwrap();
+        envelope.retention = rtk_retention::policy::live_retention(current, signed);
         let verdict = contract.check(&envelope, &Default::default(), sent);
         if allowed {
             verdict.unwrap();
@@ -81,4 +81,13 @@ fn cited_attachment_must_last_through_dispute_close_even_under_a_longer_live_pol
             );
         }
     }
+}
+
+#[test]
+fn a_lower_ceiling_caps_an_old_message_floor() {
+    let sent = RetentionClass::new(D::from_secs(80), Some(D::from_secs(120))).unwrap();
+    let current = RetentionClass::new(D::ZERO, Some(D::from_secs(60))).unwrap();
+    let effective = rtk_retention::policy::live_retention(current, sent);
+    assert_eq!(effective.floor(), D::from_secs(60));
+    assert_eq!(effective.ceiling(), Some(D::from_secs(60)));
 }

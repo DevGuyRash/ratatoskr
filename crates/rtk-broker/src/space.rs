@@ -2166,7 +2166,8 @@ where
             && self.policy == create.policy
             && holds(&self.rights_of(caller.principal), rights::ADMIN);
         if self.exists() && !interrupted {
-            if self.roster.members.contains_key(&caller.device) {
+            // Retrying creation claims write authority, so only the current key counts.
+            if self.member(&caller).is_ok() {
                 let lease = self.writable().await?;
                 return Ok(SpaceCreated {
                     space: self.space,
@@ -2270,7 +2271,11 @@ where
                 },
             );
             state.roster_version = state.roster_version.saturating_add(1);
-        } else if !roster.members.contains_key(&caller.device) {
+        } else if !roster
+            .members
+            .get(&caller.device)
+            .is_some_and(|entry| entry.matches_caller(&caller, crate::wire::MemberKey::Current))
+        {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         state.policy_generation = policy.generation;
@@ -2641,7 +2646,7 @@ where
         let accepted_at = now;
         if let Some(deadline) = header.retention_class.attachment_deadline() {
             let envelope =
-                retention::retention_envelope(&header, self.retention_policy, state.pending_floor)?;
+                retention::retention_envelope(&header, self.retention_policy, state.pending_floor);
             rtk_retention::policy::check_attachment_floor(
                 envelope.retention.with_attachment_deadline(Some(deadline)),
                 accepted_at,
@@ -5740,7 +5745,7 @@ where
                     &header.statement,
                     current,
                     self.state.pending_floor,
-                )?;
+                );
                 if now
                     < envelope
                         .floor_at(record.accepted_at())

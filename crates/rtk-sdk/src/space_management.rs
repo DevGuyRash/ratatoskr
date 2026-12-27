@@ -1152,15 +1152,7 @@ pub(crate) fn thread_envelope(
     if let Some(retention) =
         tx.get::<RetentionClass>(THREAD_RETENTION, &space::thread_key(record.space, thread))?
     {
-        // Later legal holds raise the floor even for threads created under an older policy.
-        let floor = retention.floor().max(envelope.retention.floor());
-        let ceiling = match (retention.ceiling(), envelope.retention.ceiling()) {
-            (Some(a), Some(b)) => Some(a.min(b).max(floor)),
-            (Some(a), None) => Some(a.max(floor)),
-            (None, other) => other,
-        };
-        envelope.retention =
-            RetentionClass::new(floor, ceiling).ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        envelope.retention = rtk_retention::policy::live_retention(envelope.retention, retention);
     }
     Ok(envelope)
 }
@@ -1174,7 +1166,7 @@ pub(crate) fn message_envelope(
 ) -> Result<rtk_retention::policy::Envelope> {
     let mut envelope = thread_envelope(tx, record, header.thread)?;
     envelope.retention =
-        rtk_retention::policy::live_retention(envelope.retention, header.retention_class)?;
+        rtk_retention::policy::live_retention(envelope.retention, header.retention_class);
     Ok(envelope)
 }
 

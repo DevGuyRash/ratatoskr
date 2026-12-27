@@ -1432,3 +1432,86 @@ async fn a_committed_burn_keeps_its_ack_and_retries_its_notice() {
     );
     broker.stop().await;
 }
+
+on_both! {
+    a_lower_ceiling_caps_old_floors_without_blocking_delivery => lowered;
+    a_lower_ceiling_caps_old_floors_after_restart => lowered_after_restart;
+}
+
+async fn lowered(env: Env) {
+    lowered_ceiling(env, false).await;
+}
+
+async fn lowered_after_restart(env: Env) {
+    lowered_ceiling(env, true).await;
+}
+
+async fn lowered_ceiling(env: Env, restart: bool) {
+    use rtk_proto::{CursorRead, Frame, Signed};
+    use rtk_types::{Generation, RetentionClass};
+    let _exclusive = STORE_FAULTS.lock().await;
+    let clock = Arc::new(ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let mut broker = env.start(options()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let seconds = DurationMs::from_secs;
+    let header = altered_header(&id, space, &Spec::text(), b"first", |h| {
+        h.retention_class = RetentionClass::new(seconds(80), Some(seconds(120))).unwrap();
+    });
+    let first: SendAccepted =
+        open_or_refusal(&owner.call(&message_with(header, space, 0, b"first")).await).unwrap();
+    let start = first.annotation.statement.delivered_at;
+    let first = first.annotation.statement.seq;
+    clock.set(start.saturating_add(seconds(10)));
+    let second = send_text(&mut owner, space, 0, b"second")
+        .await
+        .annotation
+        .statement
+        .seq;
+    let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+    policy.generation = Generation(2);
+    let change = rtk_broker::retention_policy::Change {
+        through: None,
+        policy: rtk_broker::wire::PolicyChange { space, policy },
+        retention: RetentionClass::new(DurationMs::ZERO, Some(seconds(60))).unwrap(),
+    };
+    let frame = Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "retention.policy".into(),
+        corr: 901,
+        body: rtk_codec::to_vec(&Signed::sign(change, &id.key).unwrap()).unwrap(),
+    };
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(&owner.call_frame(frame).await).unwrap();
+    if restart {
+        owner.close().await;
+        broker.stop().await;
+        broker = env.start(options()).await;
+        owner = Client::connect(broker.addr, &env.ca, &id).await;
+    }
+    let read = async |owner: &mut Client, seq: Seq| {
+        let reply = owner
+            .call(&CursorRead {
+                space,
+                after: Seq(seq.0 - 1),
+                max: 1,
+            })
+            .await;
+        Item::from_frame(&reply).and_then(|item| item.body())
+    };
+    clock.set(start.saturating_add(seconds(59)));
+    assert_eq!(read(&mut owner, first).await, Some(b"first".to_vec()));
+    clock.set(start.saturating_add(seconds(60)));
+    assert_ne!(read(&mut owner, first).await, Some(b"first".to_vec()));
+    assert_eq!(read(&mut owner, second).await, Some(b"second".to_vec()));
+    assert_erased(&env, space, first).await;
+    clock.set(start.saturating_add(seconds(70)));
+    assert_eq!(read(&mut owner, second).await, None);
+    assert_erased(&env, space, second).await;
+    owner.close().await;
+    broker.stop().await;
+}
