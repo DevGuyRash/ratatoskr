@@ -717,7 +717,10 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
     daemon.stop();
     for (path, machine, count) in [
         ("endpoint-decisions.jsonl", "runtime.register", reads),
-        ("broker/broker-decisions.jsonl", "runtime.sequence", 1),
+        // Fresh enrollment launches and stops a provisioning broker before
+        // spawning the child that actually sequences the register write.
+        ("broker/broker-decisions.jsonl", "runtime.sequence", 0),
+        ("broker/broker-decisions.1.jsonl", "runtime.sequence", 1),
     ] {
         let records = rtk_env::read_json_lines(daemon.state.path().join(path)).unwrap();
         for private in [name, marker] {
@@ -731,6 +734,10 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
             .into_iter()
             .filter(|r| r.machine == machine)
             .collect();
+        assert_eq!(observed.len(), count, "{path}: {machine}");
+        if count == 0 {
+            continue;
+        }
         let expected = vec![machine; count];
         check_runtime_trace(&observed, &expected).unwrap();
         observed.last_mut().unwrap().decision.clear();
