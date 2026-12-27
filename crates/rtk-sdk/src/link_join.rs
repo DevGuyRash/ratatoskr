@@ -841,6 +841,8 @@ impl BrokerClient {
         Ok(())
     }
 
+    /// Let the redeemer go, and with `bar` keep its device out from now on. A link that turned too
+    /// many away for that has leaked, so it ends, which keeps out everybody.
     pub(crate) async fn refuse_ticket(
         &self,
         space: SpaceId,
@@ -849,17 +851,20 @@ impl BrokerClient {
         turn: u64,
         bar: bool,
     ) -> Result<()> {
-        self.domain_request(
-            crate::links::capability(level)?,
-            tickets::REFUSE.into(),
-            TicketRefuse {
-                space,
-                redemption,
-                turn,
-                bar,
-            },
-        )
-        .await?;
+        let link = redemption.link;
+        let refuse = TicketRefuse {
+            space,
+            redemption,
+            turn,
+            bar,
+        };
+        let capability = crate::links::capability(level)?;
+        let answer = self
+            .domain_request(capability, tickets::REFUSE.into(), refuse)
+            .await?;
+        if !rtk_codec::from_slice::<bool>(&answer.body)? {
+            self.end_leaked(space, link).await?;
+        }
         rtk_env::failpoint!("link.after_refusal")?;
         Ok(())
     }

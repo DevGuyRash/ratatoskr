@@ -371,3 +371,38 @@ async fn reservations_that_are_over_keep_nobody_out_of_the_space() {
             .await;
     }
 }
+
+/// A link bars 64 devices. The next no changes nothing and says so: that device keeps the use, so
+/// nobody else gets it, until the creator ended the link.
+#[tokio::test]
+async fn a_no_that_a_link_cannot_keep_leaves_its_use_taken() {
+    let world = World::in_memory().await;
+    let store = world.store();
+    world
+        .within(async {
+            let link = ticket(&store, 86, LinkVerb::JoinGuest).await;
+            let redemption = |n| Guest::new(n).redemption(id(86), Some(n));
+            for n in 0..64 {
+                let redemption = redemption(n);
+                link.reserve(&store, &redemption).await.unwrap();
+                let refuse = refusal(&redemption, true);
+                assert!(store.refuse_ticket(&refuse, device()).await.unwrap());
+            }
+            // One that is barred already needs no room.
+            let again = refusal(&redemption(3), true);
+            assert!(store.refuse_ticket(&again, device()).await.unwrap());
+            let [last, other] = [64, 65].map(redemption);
+            let held = link.reserve(&store, &last).await.unwrap();
+            for _ in 0..2 {
+                let refuse = refusal(&last, true);
+                assert!(!store.refuse_ticket(&refuse, device()).await.unwrap());
+            }
+            assert_eq!(link.reserve(&store, &last).await.unwrap(), held);
+            let full = link.reserve(&store, &other).await;
+            assert_eq!(full, Err(Outcome::NotFound));
+            world.revoke(id(86)).await;
+            let gone = link.reserve(&store, &last).await;
+            assert_eq!(gone, Err(Outcome::NotFound));
+        })
+        .await;
+}

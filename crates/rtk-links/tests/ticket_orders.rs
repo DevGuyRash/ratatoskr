@@ -334,7 +334,9 @@ impl Broker {
                 let mut refuse = refusal(&made[n], matches!(step, Step::Bar(_)));
                 refuse.turn = turn[n] - u64::from(matches!(step, Step::LateLetGo(_)));
                 let refused = store.refuse_ticket(&refuse, device()).await;
-                refused.map_err(|error| error.outcome())
+                refused
+                    .map(|kept| assert!(kept))
+                    .map_err(|error| error.outcome())
             }
             Step::HalfDay => {
                 self.world.clock.advance(HALF_DAY);

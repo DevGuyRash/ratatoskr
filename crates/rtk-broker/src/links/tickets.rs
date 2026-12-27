@@ -171,11 +171,11 @@ where
             REFUSE => {
                 let refuse = verified::<TicketRefuse>(request)?;
                 let store = open(refuse.space).await?;
-                store
+                let kept_out = store
                     .refuse_ticket(&refuse, caller.device)
                     .await
                     .map_err(refused)?;
-                Ok(rtk_codec::to_vec(&())?)
+                Ok(rtk_codec::to_vec(&kept_out)?)
             }
             _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
         }

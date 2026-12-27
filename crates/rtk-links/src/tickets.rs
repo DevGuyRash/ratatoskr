@@ -40,15 +40,15 @@ pub const CONSUME: &str = "link.ticket-consume";
 /// The creating device leaves the answer for a redeemer whose use it consumed:
 /// `Signed<TicketReply>`; the reply is empty.
 pub const ANSWER: &str = "link.ticket-answer";
-/// The creating device lets a redeemer go and frees the ticket: `Signed<TicketRefuse>`; the reply
-/// is empty.
+/// The creating device lets a redeemer go and frees the ticket: `Signed<TicketRefuse>`; the reply is
+/// a `bool`, and `false` if only the link's end keeps that device out.
 pub const REFUSE: &str = "link.ticket-refuse";
 
 /// The media type of a [`TicketAnswer`].
 pub const ANSWER_CONTENT: &str = "application/vnd.ratatoskr.ticket-answer";
 /// The most a claim or a reply carries.
 pub const MAX_CLAIM: usize = 64 * 1024;
-/// The most device keys one ticket refuses before only revoking it helps.
+/// The most device keys one ticket refuses. Its creator ends a link that would need more.
 const MAX_REFUSED: usize = 64;
 /// The most reservations one space keeps waiting for their creators.
 const MAX_WAITING: usize = 256;
@@ -770,7 +770,10 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     /// but that one if it was refused. A use that was consumed stays spent. Repeating it, or
     /// asking when there is nothing to free, is answered alike. A creator that suspects the URL
     /// leaked revokes the link instead (§13.8).
-    pub async fn refuse_ticket(&self, refuse: &TicketRefuse, device: DeviceId) -> Result<()> {
+    ///
+    /// `false` if the ticket turned away as many devices as it can. It changed nothing then: the
+    /// device keeps its place until the creator ended the link, so no other one comes in by it.
+    pub async fn refuse_ticket(&self, refuse: &TicketRefuse, device: DeviceId) -> Result<bool> {
         let mut tx = self.current().await?;
         let id = refuse.redemption.link;
         let exchange = refuse.redemption.exchange()?;
@@ -794,7 +797,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         let bars = refuse.bar && !state.refused.contains(&refused);
         if bars {
             if state.refused.len() >= MAX_REFUSED {
-                return Err(Error::new(Outcome::Overloaded, "refused redeemers"));
+                return Ok(false);
             }
             state.refused.insert(refused);
             freed.extend(state.free(|_, key| *key == refused));
@@ -804,6 +807,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             settle(&mut tx, self.space, &freed).await?;
             tx.commit().await?;
         }
-        Ok(())
+        Ok(true)
     }
 }

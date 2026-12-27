@@ -11503,6 +11503,10 @@
             ],
             "description": "For a join link: how it admits, who waits for its creator, and who came by it."
           },
+          "leaked": {
+            "description": "For a ticket link of this endpoint's: this endpoint ended it by itself, because more devices\nhad to be turned away than a link can keep out. Its URL is with people it was not meant for.",
+            "type": "boolean"
+          },
           "level": {
             "$ref": "#/components/schemas/LinkLevel"
           },
