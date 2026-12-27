@@ -1361,7 +1361,8 @@ async fn a_full_handoff_backpressures_the_peer_without_losing_the_tail() {
         .await
         .unwrap()
         .unwrap();
-    let pending: BTreeMap<DedupKey, Scope> = rtk_codec::from_slice(&bytes).unwrap();
+    let pending: BTreeMap<DedupKey, (Scope, BrokerId, u64)> =
+        rtk_codec::from_slice(&bytes).unwrap();
     assert_eq!(pending.len(), 256);
     for key in pending.keys().take(2) {
         assert!(
@@ -1474,4 +1475,132 @@ async fn idle_sessions_share_one_applied_cursor() {
     drop(clients);
     other.stop().await;
     owner.stop().await;
+}
+
+/// Two proofs fit individually but not together. Another peer still queues
+/// work, and the blocked link cannot run past its checkpoint after replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proof_bytes_are_shared_per_peer_and_waiting_ends_with_the_link() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let q = Org::new(false);
+    let key = FakePeer::key_below(partner.site.id().min(second.id()));
+    let cert = partner.ca.issue("q.peers.test");
+    let pin = Peer {
+        key: key.verifying_key(),
+        name: "q.peers.test".into(),
+        orgs: [q.id].into(),
+        kt: peer_kt([q.id]),
+        ..partner.pin.clone()
+    };
+    let options = Start {
+        node: true,
+        trust: Some(vec![
+            env.org.anchor.clone(),
+            partner.complete_anchor(),
+            q.anchor.clone(),
+        ]),
+        ..Start::default()
+    };
+    let pins = vec![partner.pin.clone(), pin];
+    let (owner, reads, _) =
+        counting::start_site(&env, &partner.site, pins.clone(), options.clone()).await;
+    let (other, writes, journal) = counting::start_site(&env, &second, pins, options).await;
+    let mut first = partner.replay(&owner, &[]).await;
+    let mut known = partner.org.identity().credential.statement;
+    let scope = Scope::Principal(known.principal_id);
+    known.controller_set = Some(
+        rtk_proto::ControllerSet::new(
+            1,
+            vec![rtk_proto::KeyMaterial::Ssh("x".repeat(4 << 20))],
+            1,
+            1,
+        )
+        .unwrap(),
+    );
+    let large = Signed::sign(known, &partner.unknown).unwrap();
+    let [initial, _] = partner.device_and_person(&large, &large);
+    first.send(&initial.message).await;
+    wait_revoked(&owner, &initial).await;
+    let mut q_first = FakePeer::connect(&partner.site, &partner.ca, &cert, key.clone(), None).await;
+    let local = q.identity().credential;
+    let [mut d, mut p] = partner.device_and_person(&local, &local);
+    for entry in [&mut d, &mut p] {
+        if let PeerMessage::Authority { route, .. } = &mut entry.message {
+            route.path = vec![q_first.id];
+        }
+    }
+    q_first.send(&d.message).await;
+    wait_revoked(&owner, &d).await;
+    let index = place("proven-revocations", &[]);
+    let (paused, resume) = reads.hold_next_state(Scope::Deployment, index);
+    reached(paused, "owner paused").await;
+    let mut sender = partner.replay_to(&second, &other, &[]).await;
+    let mut q_second = FakePeer::connect(&second, &partner.ca, &cert, key, None).await;
+    journal.take_lookups();
+    let [one, two] = partner.device_and_person(&large, &large);
+    sender.send(&one.message).await;
+    sender.send(&two.message).await;
+    sender
+        .send(&PeerMessage::AuthorityPosition {
+            positions: [(scope, (3, EntryHash([2; 32])))].into(),
+        })
+        .await;
+    let tail = partner.proven();
+    sender.send(&tail.message).await;
+    tokio::time::timeout(WAIT, async {
+        let mut attempts = 0;
+        while attempts < 2 {
+            attempts += journal
+                .take_lookups()
+                .iter()
+                .filter(|&&s| s == scope)
+                .count();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("second proof reached the fenced writer");
+    q_second.send(&p.message).await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let bytes = writes
+                .state(JournalKind::Authority, Scope::Deployment, index)
+                .await
+                .unwrap()
+                .unwrap();
+            let pending: BTreeMap<DedupKey, (Scope, BrokerId, u64)> =
+                rtk_codec::from_slice(&bytes).unwrap();
+            if pending.values().any(|v| v.1 == q_second.id) {
+                assert_eq!(pending.len(), 2);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the second peer has room");
+    let mut replacement = FakePeer::connect(
+        &second,
+        &partner.ca,
+        &partner.cert,
+        partner.key.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(has(&replacement, one.principal), None);
+    resume.send(()).unwrap();
+    wait_revoked(&owner, &one).await;
+    wait_revoked(&owner, &p).await;
+    wait_kept(&writes, index, false).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!in_force(&other, tail.principal).await);
+    assert!(!in_force(&other, two.principal).await);
+    replacement.send(&two.message).await;
+    wait_revoked(&owner, &two).await;
+    drop((first, sender, replacement, q_first, q_second));
+    owner.stop().await;
+    other.stop().await;
 }

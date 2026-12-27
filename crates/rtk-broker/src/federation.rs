@@ -588,10 +588,9 @@ pub(crate) struct Federation {
     homes: Mutex<HashMap<BrokerId, HashMap<DeviceAddress, Homes>>>,
     /// Serializes proxied-session creation.
     creating: tokio::sync::Mutex<()>,
-    /// Serializes keeping peers' unproven revocations with judging the kept ones again.
-    pub(crate) unproven: tokio::sync::Mutex<()>,
-    /// Asks for the kept ones to be judged again.
+    /// Wakes links following the applied revocation index.
     pub(crate) revocations: tokio::sync::Notify,
+    /// Asks for the kept ones to be judged again.
     pub(crate) keys_changed: tokio::sync::Notify,
     /// The peers each homed device's session forwarded to, with that session.
     forwarded: Mutex<HashMap<DeviceAddress, BTreeMap<BrokerId, SessionId>>>,
@@ -770,7 +769,6 @@ impl Federation {
             proxied: Mutex::new(HashMap::new()),
             homes: Mutex::new(HashMap::new()),
             creating: tokio::sync::Mutex::new(()),
-            unproven: tokio::sync::Mutex::new(()),
             revocations: tokio::sync::Notify::new(),
             keys_changed: tokio::sync::Notify::new(),
             forwarded: Mutex::new(HashMap::new()),
@@ -1233,7 +1231,7 @@ impl Federation {
     /// Judge the peers' revocations that wait for a proof again, soon: an org's authority keys may
     /// have changed here.
     pub(crate) fn judge_unproven(&self) {
-        self.keys_changed.notify_one();
+        self.keys_changed.notify_waiters();
     }
 
     /// Only a fully synchronized link may restart to recover from overflow.
@@ -1571,9 +1569,13 @@ where
         return;
     };
     shared.tracker.spawn(accept(shared.clone(), listener));
-    shared
-        .tracker
-        .spawn(crate::unproven::run(shared.clone(), federation.clone()));
+    for peer in federation.pinned() {
+        shared.tracker.spawn(crate::unproven::run(
+            shared.clone(),
+            federation.clone(),
+            peer,
+        ));
+    }
     for (peer, org, source, network) in &federation.logs {
         shared.tracker.spawn(crate::peer_trust::watch(
             shared.clone(),
@@ -1966,7 +1968,7 @@ where
     let epoch = federation.link_epoch.fetch_add(1, Ordering::Relaxed);
     let reset = shared.cancel.child_token();
     let ready = Arc::new(LinkReady::default());
-    federation
+    let previous = federation
         .links
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1979,6 +1981,9 @@ where
                 reset: reset.clone(),
             },
         );
+    if let Some(previous) = previous {
+        previous.reset.cancel();
+    }
     tracing::info!(?peer, "peer link up");
     if priority
         .send(PeerMessage::AuthorityResume {
@@ -2075,15 +2080,17 @@ where
                 }
                 None => break,
             };
-            if let Err(error) = crate::unproven::take(
+            let taken = tokio::select! {
+                () = worker_reset.cancelled() => break,
+                result = crate::unproven::take(
                 &worker,
                 &worker_federation,
                 peer,
                 &worker_ready.turned_away,
                 entry,
-            )
-            .await
-            {
+            ) => result,
+            };
+            if let Err(error) = taken {
                 tracing::warn!(%error, ?peer, "a peer's revocation was not applied; link reset");
                 worker_reset.cancel();
                 break;
@@ -2605,7 +2612,6 @@ where
             }
             return authority
                 .send(ForeignEvent::Change(ForeignRevocation {
-                    route,
                     credential,
                     event,
                 }))

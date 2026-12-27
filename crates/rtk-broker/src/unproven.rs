@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::authority::Foreign;
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
-use crate::federation::{Federation, Route};
+use crate::federation::Federation;
 use crate::session::Sessions;
 use crate::wire::{decode, encode};
 
@@ -73,7 +73,6 @@ impl Look {
 /// A revocation as a peer sent it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ForeignRevocation {
-    pub(crate) route: Route,
     pub(crate) credential: Box<Signed<PrincipalCredential>>,
     pub(crate) event: Box<AuthorityEvent>,
 }
@@ -97,9 +96,17 @@ fn proven() -> DedupKey {
 
 const MAX_PENDING: usize = 256;
 const BATCH: usize = 16;
-type Pending = BTreeMap<DedupKey, Scope>;
+// Each configured peer can queue at least one maximum-sized frame. The
+// fixed-size index is also bounded by the per-peer entry count.
+const PENDING_BYTES: u64 = 8 * 1024 * 1024;
+type Pending = BTreeMap<DedupKey, (Scope, BrokerId, u64)>;
 
-async fn enqueue<P: JournalApplier>(primary: &P, entry: &ForeignRevocation) -> BrokerResult<bool> {
+async fn enqueue<P: JournalApplier>(
+    primary: &P,
+    peer: BrokerId,
+    entry: &ForeignRevocation,
+) -> BrokerResult<bool> {
+    let payload = encode(entry)?;
     let key = crate::wire::state_key("proven-revocation", &entry.event.dedup_key()?.0);
     let mut tx = primary
         .begin_apply(JournalKind::Authority, Scope::Deployment, None)
@@ -113,11 +120,19 @@ async fn enqueue<P: JournalApplier>(primary: &P, entry: &ForeignRevocation) -> B
     if pending.contains_key(&key) {
         return Ok(true);
     }
-    if pending.len() >= MAX_PENDING {
+    let mut used = payload.len() as u64;
+    let mut count = 0;
+    for &(_, source, bytes) in pending.values() {
+        if source == peer {
+            count += 1;
+            used = used.saturating_add(bytes);
+        }
+    }
+    if count >= MAX_PENDING || used > PENDING_BYTES {
         return Ok(false);
     }
-    pending.insert(key, entry.event.scope());
-    tx.put(key, encode(entry)?).await?;
+    pending.insert(key, (entry.event.scope(), peer, payload.len() as u64));
+    tx.put(key, payload).await?;
     tx.put(proven(), encode(&pending)?).await?;
     tx.commit().await?;
     Ok(true)
@@ -149,7 +164,7 @@ where
     .await;
     if !matches!(applied, Ok(true)) {
         // Also after a failure: when it is tried again, the key that proved it may be gone.
-        while !enqueue(&shared.journals.primary, entry).await? {
+        while !enqueue(&shared.journals.primary, peer, entry).await? {
             // Keep this proof while waiting. The peer cannot advance past it if the
             // link or broker stops; a previously unproven entry also stays on disk.
             tokio::select! {
@@ -179,9 +194,8 @@ where
     if settle(shared, federation, peer, &entry).await? {
         return Ok(());
     }
-    // Again under the lock: keys that changed in between are seen here, and those that change from
-    // now on have a judgement of what is kept after them.
-    let _serial = federation.unproven.lock().await;
+    // The transaction in change serializes inserts with forget on every node.
+    // Neither judgment nor a capacity wait may hold that transaction.
     // Read before the judgement, so that keys which change during it differ from these.
     let known = keys(shared, federation, peer).await?;
     if settle(shared, federation, peer, &entry).await? {
@@ -319,7 +333,6 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let _serial = federation.unproven.lock().await;
     let mut settled = Vec::new();
     let mut failed = Ok(());
     for entry in waiting(shared, unproven(peer)).await? {
@@ -360,7 +373,7 @@ where
     let pending: Pending = decode(&bytes)?;
     let eligible = shared
         .leases
-        .available(pending.values().copied().collect())
+        .available(pending.values().map(|value| value.0).collect())
         .await?;
     let start = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
     let mut settled = Vec::new();
@@ -368,7 +381,7 @@ where
         .range((start, std::ops::Bound::Unbounded))
         .chain(pending.iter())
         .take(pending.len())
-        .filter(|(_, scope)| eligible.contains(*scope))
+        .filter(|(_, value)| eligible.contains(&value.0))
         .take(BATCH)
     {
         if shared.cancel.is_cancelled() {
@@ -452,23 +465,25 @@ where
 
 /// Judge what is kept at the start, whenever [`Federation::judge_unproven`] asks for it and when the
 /// keys that count or the entries kept are others than before, and every [`LOOK_AGAIN`].
-pub(crate) async fn run<P, J>(shared: Arc<Shared<P, J>>, federation: Arc<Federation>)
-where
+pub(crate) async fn run<P, J>(
+    shared: Arc<Shared<P, J>>,
+    federation: Arc<Federation>,
+    peer: BrokerId,
+) where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    // The last look at each peer's, if that judged all of them.
-    let mut judged: BTreeMap<BrokerId, Option<Look>> = BTreeMap::new();
+    // This peer's durable list outlives its links. Waiting for room to move
+    // one of its proofs must not delay another peer's key changes.
+    let mut judged = None;
     loop {
-        for peer in federation.pinned() {
-            let judged = judged.entry(peer).or_default();
-            if let Err(error) = follow(&shared, &federation, peer, judged).await {
-                tracing::warn!(%error, ?peer, "revocations of a peer that wait here could not all be judged; tried again soon");
-            }
+        let changed = federation.keys_changed.notified();
+        if let Err(error) = follow(&shared, &federation, peer, &mut judged).await {
+            tracing::warn!(%error, ?peer, "revocations of a peer that wait here could not all be judged; tried again soon");
         }
         tokio::select! {
             () = shared.cancel.cancelled() => return,
-            () = federation.keys_changed.notified() => {},
+            () = changed => {},
             () = tokio::time::sleep(RETRY) => {}
         }
     }

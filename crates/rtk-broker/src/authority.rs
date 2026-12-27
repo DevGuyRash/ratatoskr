@@ -945,13 +945,13 @@ where
                 .filter(|entry| entry.position() == position)
                 .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
             if let Some(message) = announcement(shared, excluded, entry).await? {
-                // A saturated live lane restarts from the peer's last durable checkpoint.
-                lane.try_send(message).map_err(|_| unavailable())?;
+                lane.send(message).await.map_err(|_| unavailable())?;
                 positions.insert(scope, (position, entry.hash()));
             }
         }
         if !positions.is_empty() {
-            lane.try_send(PeerMessage::AuthorityPosition { positions })
+            lane.send(PeerMessage::AuthorityPosition { positions })
+                .await
                 .map_err(|_| unavailable())?;
         }
     }
