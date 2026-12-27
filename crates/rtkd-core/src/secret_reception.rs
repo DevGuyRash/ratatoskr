@@ -395,7 +395,7 @@ async fn receive(
     if waiting.is_empty() || withheld(context, custodian).await {
         return Ok(());
     }
-    by_space(waiting.into_iter().map(|g| (g.gift.space, g)), |given| {
+    by_space(waiting.into_iter().map(|g| (g.message.space, g)), |given| {
         receive_one(context, endpoint, custodian, given)
     })
     .await;
@@ -479,7 +479,7 @@ async fn accept(
     endpoint
         .sequencer()
         .await?
-        .refresh_secret_authority(given.space)
+        .refresh_secret_authority(message.space)
         .await
         .map_err(crate::secret_reception::feed_error)?;
     let identity = custodian.describe().await?.identity;
@@ -625,11 +625,15 @@ async fn refresh_held(context: &DispatchContext, endpoint: &EndpointRuntime, pee
     let dir = &context.state_dir;
     let created = secret_state::created(dir).map(|id| -> Result<_> {
         let handle = id?;
-        Ok(Some((secret_state::load(dir, handle)?.space, handle)))
+        Ok(Some((
+            secret_state::load(dir, handle)?.space,
+            (handle, None),
+        )))
     });
     let received = secret_state::received(dir).map(|id| {
         let handle = id?;
-        Ok(secret_state::load_received(dir, handle)?.map(|r| (r.gift.space, handle)))
+        Ok(secret_state::load_received(dir, handle)?
+            .map(|r| (r.facts.space, (handle, r.policy.carry_key.map(|_| r.gift)))))
     });
     let mut held = Vec::new();
     for item in created.chain(received) {
@@ -639,10 +643,10 @@ async fn refresh_held(context: &DispatchContext, endpoint: &EndpointRuntime, pee
             Err(error) => tracing::warn!(%error,"cannot read a secret awaiting a feed"),
         }
     }
-    held.sort_unstable();
+    held.sort_unstable_by_key(|(space, (handle, _))| (*space, *handle));
     held.dedup();
-    by_space(held, |handle| async move {
-        if let Err(error) = carry_feed(endpoint, &Scheduled(peer), handle).await
+    by_space(held, |(handle, gift)| async move {
+        if let Err(error) = carry_feed(endpoint, &Scheduled(peer), handle, gift).await
             && error.outcome() != Outcome::NotFound
         {
             tracing::info!(target:"rtk_service",outcome=%error.outcome(),"a custodian journal page waits");
@@ -658,7 +662,22 @@ pub(crate) async fn carry_feed(
     endpoint: &EndpointRuntime,
     peer: &impl crate::bound_use::UseGate,
     handle: SecretHandleId,
+    gift: Option<SecretGift>,
 ) -> Result<()> {
+    if let Some(gift) = gift {
+        let proof = endpoint
+            .endpoint()
+            .carried_proof(gift)
+            .await
+            .map_err(feed_error)?;
+        match peer.ask(GateCall::Standing(Box::new(proof))).await? {
+            GateAnswer::Done => {}
+            GateAnswer::Refused(outcome) => {
+                return Err(Error::refused(outcome, "creator's signed revocation check"));
+            }
+            _ => return Err(Error::malformed("gift standing reply")),
+        }
+    }
     rtk_sdk::secret_driver::carry_feed(
         &crate::secret_register::Transport(peer),
         handle,

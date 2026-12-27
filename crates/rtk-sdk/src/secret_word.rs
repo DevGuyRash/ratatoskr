@@ -58,6 +58,8 @@ const ENDED_HERE: &str = "secret-ended-here";
 /// What one device knows of its principal's secrets in a space.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    portable: bool,
     /// The generation of each secret that stands. The ones before it are over.
     stands: BTreeMap<SecretHandleId, Generation>,
     /// The secrets that are over: for good, or only up to a generation.
@@ -216,6 +218,9 @@ fn state(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         if !held_elsewhere || !made_here && !ctx.tx.exists(ENDED_HERE, &ended_key(space, handle))? {
             continue;
         }
+        if made_here && crate::secret_proof::portable(ctx, given.last().map(|g| g.message))? {
+            state.portable = true;
+        }
         match secret_standing::end(ctx, &newest, &given)? {
             Some(SecretEnd::Outside) => {}
             Some(SecretEnd::Revoked { .. }) => {
@@ -259,16 +264,27 @@ fn due(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Due> {
         };
         // Once nothing stands, it is repeated for as long as an earlier word may still count.
         let settled = state.stands.is_empty() && !within(last.since, SECRET_WORD_LASTS);
-        if !matches!(entry, Some(EntryState::Failed(_))) && (within(last.at, RENEWED) || settled) {
+        let renewal = if state.portable {
+            DurationMs::from_mins(2)
+        } else {
+            RENEWED
+        };
+        if !matches!(entry, Some(EntryState::Failed(_))) && (within(last.at, renewal) || settled) {
             return Ok(Due::Nothing);
         }
     }
-    let recent = secret_standing::read_lately(ctx, record)?;
+    let recent = if state.portable {
+        secret_standing::read_at(ctx, record.space)?
+            .is_some_and(|at| at.is_fresh(ctx.now, DurationMs::from_mins(2)))
+    } else {
+        secret_standing::read_lately(ctx, record)?
+    };
     if state.stands.is_empty() || recent {
         return Ok(Due::Now(state));
     }
     // An end waits for nothing.
     let ends = State {
+        portable: state.portable,
         stands: BTreeMap::new(),
         ended: state.ended,
     };

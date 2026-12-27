@@ -49,6 +49,26 @@ async fn carry(revoke: bool) {
         .await;
     let delivery = world.team((&carrier, &carriers), &[(&user, &users)]).await;
     gifts::read((&carrier, &carriers), &creator, handoff).await;
+    let mut rights = creator
+        .endpoint
+        .authority_view(handoff, creator.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(rtk_policy::Right::new("secret:create").unwrap());
+    let grant = creator
+        .endpoint
+        .publish_authority(
+            handoff,
+            creator.principal,
+            AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    creators.wait_accepted(grant, WAIT).await.unwrap();
     // The creator seals the value to the final user's custodian key, not the carrier's.
     let custodian = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(7104));
     let envelope =
@@ -245,8 +265,7 @@ async fn carry(revoke: bool) {
         )
     })
     .await;
-    // Even a current, signed word from the creator cannot replace a feed
-    // checked independently by the custodian. Refuse before opening the policy.
+    // The test ciphertext carries no real policy or pinned maker key.
     #[cfg(feature = "secret-driver")]
     {
         let identity = rtk_custodian::protocol::CustodianIdentity {
@@ -258,8 +277,8 @@ async fn carry(revoke: bool) {
             rtk_sdk::secret_driver::verify(&user.endpoint, identity, gift, forwarded, None)
                 .await
                 .err()
-                .expect("outside recipient cannot supply the original feed");
-        assert_eq!(refused.outcome(), Outcome::UnsupportedForRecipient);
+                .expect("a proof cannot make an invalid policy usable");
+        assert_eq!(refused.outcome(), Outcome::Malformed);
     }
     // A rotated destination asks through the same carrier. Only the maker
     // answers and no new message of kind secret comes into existence.

@@ -40,34 +40,7 @@ const SINCE: &str = "secret-member-since";
 const READ: &str = "secret-read-through";
 const REVOKED: &str = "secret-revoked-by";
 
-/// One generation of a secret as its creator gave it: what its signed statement and its policy
-/// say.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretGift {
-    pub space: SpaceId,
-    pub handle: SecretHandleId,
-    pub creator: PrincipalId,
-    /// The device that made the secret.
-    pub device: DeviceId,
-    pub generation: Generation,
-    /// How far that device had read the space's log.
-    pub after: Seq,
-    pub expires: Timestamp,
-}
-impl SecretGift {
-    /// The gift `authority` states, under a policy that expires at `expires`.
-    pub fn new(authority: &SecretAuthority, expires: Timestamp) -> Result<Self> {
-        Ok(Self {
-            space: authority.space,
-            handle: authority.handle()?,
-            creator: authority.creator,
-            device: authority.device,
-            generation: authority.generation,
-            after: authority.after,
-            expires,
-        })
-    }
-}
+pub use rtk_proto::{SecretEnd, SecretGift};
 
 /// A gift as its message brought it, with the devices the message has an envelope for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,24 +63,6 @@ pub enum SecretStanding {
     /// secret has not said for days that it stands. So the secret waits.
     Unknown,
     Ended(SecretEnd),
-}
-
-/// Why a secret is over here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SecretEnd {
-    /// Its creator revoked it, for good. The message that gave it may be burned as well.
-    Revoked {
-        burned: bool,
-    },
-    /// Its creator gave a newer generation.
-    Replaced,
-    /// The message that gave it is burned.
-    Burned,
-    Expired,
-    /// The device that made it is not in the space, or came into it again since.
-    CreatorAway,
-    /// This device is not in the space.
-    Outside,
 }
 
 /// Up to when this device has read a space's authority feed and its log.

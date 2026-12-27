@@ -17,20 +17,7 @@ const MAKER: &str = "secret-proof-maker";
 const PENDING: &str = "secret-proof-unchecked";
 const HERE: &str = "secret-proof-here";
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Proof {
-    pub(crate) gift: SecretGift,
-    /// Commits to the precise envelopes, original authority, display and policy.
-    subject: [u8; 32],
-    as_of: Timestamp,
-    end: Option<SecretEnd>,
-}
-impl rtk_proto::Statement for Proof {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new("ratatoskr.secret.standing", rtk_crypto::KeyClass::Device)
-    }
-}
-
+pub(crate) use rtk_proto::SecretProof as Proof;
 #[derive(Serialize, Deserialize)]
 struct Route {
     subject: [u8; 32],
@@ -50,7 +37,7 @@ pub(crate) fn root(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) 
     ctx.tx.put(
         ROOT,
         &crate::store::seq_key(message.space, message.seq),
-        &subject(payload)?,
+        &(subject(payload)?, Proof::binding(&payload.policy)?),
     )
 }
 pub(crate) fn portable(ctx: &Ctx<'_>, message: Option<MessageRef>) -> Result<bool> {
@@ -59,7 +46,8 @@ pub(crate) fn portable(ctx: &Ctx<'_>, message: Option<MessageRef>) -> Result<boo
         None => Ok(false),
     }
 }
-fn original(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<[u8; 32]>> {
+type Subject = ([u8; 32], [u8; 32]);
+fn original(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<Subject>> {
     ctx.tx
         .get(ROOT, &crate::store::seq_key(message.space, message.seq))
 }
@@ -73,7 +61,7 @@ pub(crate) fn make(ctx: &Ctx<'_>, space: SpaceId, live: bool) -> Result<Vec<Sign
             row.onward && row.gift.device == ctx.inner.device && row.gift.expires > ctx.now
         }) {
             let gift = row.gift;
-            let Some(subject) = original(ctx, row.message)? else {
+            let Some((subject, binding)) = original(ctx, row.message)? else {
                 continue;
             };
             let mut end = secret_standing::end(ctx, &gift, &gifts)?;
@@ -86,12 +74,17 @@ pub(crate) fn make(ctx: &Ctx<'_>, space: SpaceId, live: bool) -> Result<Vec<Sign
                 let Some(at) = read.filter(|_| live) else {
                     continue;
                 };
+                let gate = crate::secret_gate::gate_state(ctx, space, "secret:create");
+                if !gate.is_ok_and(|state| state.require().is_ok()) {
+                    continue;
+                }
                 at.min(ctx.clock)
             };
             let proof = Signed::sign(
                 Proof {
                     gift,
                     subject,
+                    binding,
                     as_of,
                     end,
                 },
@@ -129,7 +122,7 @@ pub(crate) fn heard(
     at: Timestamp,
 ) -> Result<()> {
     let p = &proof.statement;
-    if p.gift == row.gift && original(ctx, row.message)? == Some(p.subject) {
+    if p.gift == row.gift && original(ctx, row.message)? == Some((p.subject, p.binding)) {
         remember(ctx, proof, at)?;
     }
     Ok(())
@@ -149,6 +142,7 @@ fn send(ctx: &mut Ctx<'_>, key: &[u8], mut route: Route) -> Result<Option<Outbox
         return Ok(None);
     }
     if p.end.is_none() {
+        crate::secret_gate::gate_state(ctx, p.gift.space, "secret:share")?.require()?;
         secret_standing::require(ctx, &p.gift)?;
     }
     let target = crate::space::load(ctx.tx, route.space)?;
@@ -370,4 +364,23 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<Option<Secret
         }
     }
     Ok(Some(SecretStanding::Unknown))
+}
+
+impl crate::Endpoint {
+    /// Authority, journal and passport scope at the receiving endpoint.
+    pub async fn secret_local_space(&self, gift: SecretGift) -> Result<SpaceId> {
+        self.run(move |ctx| local_space(ctx, &gift)).await
+    }
+
+    /// The exact maker signature for the delivery this endpoint verified.
+    pub async fn carried_proof(&self, gift: SecretGift) -> Result<Signed<Proof>> {
+        self.run(move |ctx| {
+            let local = delivery(ctx, &gift)?.ok_or(Outcome::PolicyInputStale)?;
+            ctx.tx
+                .get::<Signed<Proof>>(LAST, &local.subject)?
+                .filter(|p| p.statement.gift == gift && p.statement.subject == local.subject)
+                .ok_or_else(|| Outcome::PolicyInputStale.into())
+        })
+        .await
+    }
 }

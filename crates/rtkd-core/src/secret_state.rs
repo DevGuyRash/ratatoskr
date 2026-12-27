@@ -731,7 +731,15 @@ impl Usable {
         endpoint: &rtk_sdk::Endpoint,
     ) -> Result<Self> {
         require_not_ended(state, handle)?;
-        if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
+        if let Some(mut received) = load_received(state, handle)?.filter(|held| held.accepted) {
+            if received.policy.carry_key.is_some() {
+                received.facts.standing = Some(Box::new(
+                    endpoint
+                        .carried_proof(received.gift)
+                        .await
+                        .map_err(crate::ops::domain)?,
+                ));
+            }
             let payload = received.payload.ok_or_else(over)?;
             return Ok(Self {
                 space: received.facts.space,
@@ -768,6 +776,7 @@ impl Usable {
             space: record.space,
             gift: record.gift()?,
             facts: AcceptFacts {
+                standing: None,
                 creator_root: record.creator.root,
                 space: record.space,
                 sequencer: Some(sequencer),

@@ -46,6 +46,10 @@ type Uses = Vec<(String, UseClass)>;
 /// this whole, so it stands for no other secret and no wider one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferedSecret {
+    /// A creator can ask in a direct conversation for consent to a gift
+    /// from this other space. Older readers cannot answer for that scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<SpaceId>,
     /// A yes to one transfer is not consent to another from the same sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<rtk_types::RequestId>,
@@ -257,7 +261,11 @@ pub(crate) fn answer(
         return Ok(());
     }
     // A third party may ask only about a real gift in this space.
-    let authorized = if sender == creator {
+    let authorized = if offer.secret.carried_from.is_some() {
+        sender == creator
+            && offer.secret.transfer.is_none()
+            && matches!(record.policy.kind, crate::SpaceKind::Direct { .. })
+    } else if sender == creator {
         true
     } else if let Some(authority) = &offer.secret.authority {
         let a = &authority.statement;
@@ -316,7 +324,7 @@ pub(crate) fn answer(
                 creator,
                 recipient: ctx.principal()?,
                 device: ctx.inner.device,
-                space: record.space,
+                space: offer.secret.carried_from.unwrap_or(record.space),
                 handle: offer.secret.handle,
                 generation: offer.secret.generation,
                 uses: offer.secret.uses,
@@ -417,7 +425,7 @@ fn standing(
             || proof.device != device
             || proof.recipient != recipient
             || proof.creator != offered.creator
-            || proof.space != space
+            || proof.space != offered.carried_from.unwrap_or(space)
             || proof.handle != offered.handle
             || proof.generation != offered.generation
             || proof.uses != offered.uses
@@ -834,6 +842,20 @@ impl BrokerClient {
             return Err(Outcome::Malformed.into());
         }
         let endpoint = &self.endpoint;
+        let space = if let Some(origin) = secret.carried_from {
+            let [(peer, _)] = recipients.as_slice() else {
+                return Err(Outcome::UnsupportedForRecipient.into());
+            };
+            if origin != space {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            endpoint
+                .direct_space(*peer)
+                .await?
+                .ok_or(Outcome::UnsupportedForRecipient)?
+        } else {
+            space
+        };
         let mut changes = endpoint.changes();
         let deadline = tokio::time::Instant::now() + wait;
         let offered = secret.digest()?;

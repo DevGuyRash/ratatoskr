@@ -338,7 +338,13 @@ async fn journey(carry: bool) {
             .await
             .reply;
         assert!(
-            matches!(&forward, Reply::Reported { outcome: Outcome::UnsupportedForRecipient, reason: Some(reason), .. } if reason.contains("revocation")),
+            matches!(
+                &forward,
+                Reply::Reported {
+                    outcome: Outcome::PolicyDenied,
+                    ..
+                }
+            ),
             "{forward:?}"
         );
         let old = holder.identity().custodian_key;

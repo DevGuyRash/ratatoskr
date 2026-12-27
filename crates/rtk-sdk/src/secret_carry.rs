@@ -9,6 +9,34 @@ use rtk_proto::{Payload, SealedBody, SecretPayload};
 use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId};
 
 impl Endpoint {
+    /// The daemon rechecks the final recipient's current custodian and
+    /// class before it queues any disclosure. The send repeats the gates.
+    #[cfg(feature = "secret-driver")]
+    pub async fn forward_policy(
+        &self,
+        source: MessageRef,
+    ) -> Result<rtk_secrets::policy::UsePolicy> {
+        self.run(move |ctx| {
+            let (payload, _) = carried(ctx, source)?;
+            let bundle = rtk_custodian::PolicyBundle::decode(&payload.policy)
+                .map_err(|_| Outcome::UnsupportedForRecipient)?;
+            let [recipient] = bundle.policy.recipients.as_slice() else {
+                return Err(Outcome::UnsupportedForRecipient.into());
+            };
+            let [envelope] = payload.envelopes.as_slice() else {
+                return Err(Outcome::UnsupportedForRecipient.into());
+            };
+            if recipient.device != Some(envelope.device)
+                || bundle.policy.carry_key.is_none()
+                || !bundle.relays.is_empty()
+            {
+                return Err(Outcome::UnsupportedForRecipient.into());
+            }
+            Ok(bundle.policy)
+        })
+        .await
+    }
+
     /// Forward the `secret` message `source` unchanged into `thread` of `space`: its handle, every
     /// envelope (each sealed to a recipient's custodian key, which this endpoint cannot open) and
     /// the creator-signed policy. Handing a secret onward needs `secret:share` where it is

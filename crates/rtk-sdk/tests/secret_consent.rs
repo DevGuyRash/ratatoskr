@@ -55,6 +55,7 @@ async fn space_with(
 
 fn secret(creator: &Member, id: u8, generation: u64, class: MraClass) -> OfferedSecret {
     OfferedSecret {
+        carried_from: None,
         transfer: None,
         authority: None,
         custodians: Default::default(),
