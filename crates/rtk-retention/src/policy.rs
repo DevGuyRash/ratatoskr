@@ -22,33 +22,28 @@ pub fn tighten_retention(
     outer: RetentionClass,
     inner: RetentionClass,
 ) -> Result<RetentionClass, Error> {
-    let ceiling = match (outer.ceiling(), inner.ceiling()) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let ceiling = earlier(outer.ceiling(), inner.ceiling());
     RetentionClass::new(outer.floor().max(inner.floor()), ceiling)
         .ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
 }
 
-/// Resolve a sent object's signed class under the current envelope. A subsequent legal hold
-/// raises an old ceiling when necessary; deleted objects are never passed to this function.
-pub fn live_retention(
-    current: RetentionClass,
-    sent: RetentionClass,
-) -> Result<RetentionClass, Error> {
+/// Resolve an existing message or thread under today's policy (§8.3). A hold raises
+/// the signed ceiling if needed. The current ceiling then caps both signed bounds.
+pub fn live_retention(current: RetentionClass, sent: RetentionClass) -> RetentionClass {
+    let held = sent.ceiling().map(|end| end.max(current.floor()));
+    let ceiling = earlier(current.ceiling(), held);
     let floor = current.floor().max(sent.floor());
-    let ceiling = match (current.ceiling(), sent.ceiling()) {
+    let floor = ceiling.map_or(floor, |end| floor.min(end));
+    RetentionClass::new(floor, ceiling)
+        .expect("floor capped at the effective ceiling")
+        .with_attachment_deadline(sent.attachment_deadline())
+}
+
+fn earlier(a: Option<DurationMs>, b: Option<DurationMs>) -> Option<DurationMs> {
+    match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
-    };
-    let ceiling = if current.floor() > sent.floor() {
-        ceiling.map(|c| c.max(floor))
-    } else {
-        ceiling
-    };
-    RetentionClass::new(floor, ceiling)
-        .map(|class| class.with_attachment_deadline(sent.attachment_deadline()))
-        .ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
