@@ -680,8 +680,8 @@ async fn a_sequenced_relay_transfers_only_what_the_register_granted() {
     assert!(b.custodian.reserve_relay(&call).await.unwrap().is_none());
     let (to_c, moved, _) = b.custodian.relay(call.clone()).await.unwrap();
     assert_eq!(moved, 3);
-    // One reservation carries one relay.
-    assert!(b.custodian.relay(call).await.is_err());
+    // One reservation carries one relay. A retry returns the very same seal.
+    assert_eq!(b.custodian.relay(call).await.unwrap().0, to_c);
     c.custodian
         .accept(to_c, c.facts(&creator, &[&b]))
         .await
@@ -760,6 +760,8 @@ async fn a_crash_after_the_transfer_never_returns_the_uses() {
     .await;
     b.custodian = open().await;
     assert_eq!(remaining(&b, &policy).await, Some(6));
+    // As in run_child, this fixture supplies the test endpoint's verified recipients.
+    b.custodian.vouch_for_recipients();
     let saved = b.custodian.relay(call.clone()).await.unwrap();
     assert_eq!(saved, b.custodian.relay(call.clone()).await.unwrap());
     assert_eq!(saved.1, 4);
