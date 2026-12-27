@@ -1911,13 +1911,12 @@ async fn a_member_that_was_away_learns_the_closure(closure: Closure) {
             && endpoint.erasure(target).await.unwrap() != rtk_sdk::Erasure::Held
     })
     .await;
+    for holder in [endpoint, owner] {
+        until(async || !holder.message_tombstones(target).await.unwrap().is_empty()).await;
+    }
     assert_eq!(
         endpoint.message_tombstones(target).await.unwrap(),
-        life.f.members[0]
-            .endpoint()
-            .message_tombstones(target)
-            .await
-            .unwrap()
+        owner.message_tombstones(target).await.unwrap()
     );
     drop(runtime);
     life.close().await;
@@ -2005,6 +2004,13 @@ async fn a_cut_parent_still_stops_its_claimed_child() {
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
     assert!(worker.cancellation(space, child).await.unwrap().is_some());
+    // No falsification is configured. This test helper captures the current
+    // digest, including changes since admission, rather than the epoch start.
+    let late = life.f.members[2].endpoint();
+    until(async || {
+        worker.false_anchor(space).await.unwrap() == late.false_anchor(space).await.unwrap()
+    })
+    .await;
     let next = life.send(0, life.message("after the cut", None)).await;
     until(async || life.read(2, next).await.is_ok()).await;
     life.close().await;
