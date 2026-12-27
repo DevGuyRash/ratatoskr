@@ -9,7 +9,9 @@ use rtk_api::{
     ops,
 };
 use rtk_types::{Confidentiality, Discoverability};
-use serde_json::Value;
+use serde_json::{Value, json};
+#[path = "../../../rtkd-core/tests/support/ops_l_api.rs"]
+mod timed_api;
 use std::{fs, time::Duration};
 
 pub async fn up(person: &Daemon, remote: &str) -> UpResult {
@@ -224,4 +226,208 @@ pub async fn separated(
     .unwrap();
     done(person, &["confirm", "--args", &args]).await;
     rendered
+}
+
+pub async fn receives(person: &Daemon, text: &str) {
+    until(text, async || {
+        let (_, reply) = person.cli(&["inbox"], None).await;
+        reply["reply"]["result"]["messages"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["text"] == text))
+    })
+    .await;
+}
+
+/// Lose the reply after each boundary of one transfer. Each new
+/// invocation has only the original operator file and the surviving stores.
+pub async fn open_after_stops(
+    organizer: &mut Daemon,
+    name: &str,
+    next: &Value,
+    file: &std::path::Path,
+    config: &str,
+) -> Value {
+    let opening = json!({"step":"opening","space":next});
+    let signed = recovery_step(organizer, opening.clone()).await;
+    assert_eq!(signed["result"]["space"], *next, "{signed}");
+    organizer.restart().await;
+    assert_eq!(signed, recovery_step(organizer, opening).await);
+    fs::write(file, json!({"reply":signed}).to_string()).unwrap();
+    let open = [
+        "operator",
+        "succession",
+        "--config",
+        config,
+        "--open",
+        file.to_str().unwrap(),
+    ];
+    // Each invocation starts a new process. Carry on from the last durable
+    // write even when the previous process died before answering at all.
+    let binary = crate::support::binary("rtk-cli", "rtk").await;
+    for point in [
+        "succession.after_primary",
+        "succession.after_authority_fence",
+        "succession.after_evidence_fence",
+        "succession.after_apply",
+        "succession.fresh_fence",
+        "succession.fresh_policy",
+        "succession.fresh_roster",
+    ] {
+        let cut = tokio::process::Command::from(rtk_testkit::crash_command(&binary))
+            .arg("--json")
+            .args(open)
+            .env("RTK_FAILPOINTS", format!("{point}=crash"))
+            .output()
+            .await
+            .unwrap();
+        assert!(!cut.status.success(), "{point} unexpectedly completed");
+        assert!(
+            String::from_utf8_lossy(&cut.stderr).contains(&format!("rtk failpoint {point}: crash")),
+            "{point}: {} {}",
+            String::from_utf8_lossy(&cut.stderr),
+            String::from_utf8_lossy(&cut.stdout)
+        );
+    }
+    let (status, ready) = organizer.cli(&open, None).await;
+    assert!(status.success(), "{ready}");
+    assert_eq!(ready["source"], name);
+    assert_eq!(ready["space"], *next);
+    assert!(ready["receipt"].is_string());
+    assert_eq!(ready, organizer.cli(&open, None).await.1);
+    let launch = json!({"step":"activate","receipt":ready["receipt"]});
+    for point in [
+        "succession.endpoint_closed",
+        "succession.endpoint_opened",
+        "succession.endpoint_saved",
+    ] {
+        organizer
+            .restart_with_failpoints(&format!("{point}=crash"))
+            .await;
+        let _ = organizer
+            .run_cli(
+                true,
+                &["space", "recover", "--args", &launch.to_string()],
+                None,
+            )
+            .await;
+        let stopped = organizer.process.as_mut().unwrap();
+        assert!(!stopped.wait().await.success());
+        assert!(
+            String::from_utf8_lossy(&stopped.stderr())
+                .contains(&format!("rtk failpoint {point}: crash"))
+        );
+    }
+    organizer.restart().await;
+    let started = recovery_step(organizer, launch.clone()).await;
+    assert_eq!(started["result"]["space"], *next, "{started}");
+    organizer.restart().await;
+    assert_eq!(started, recovery_step(organizer, launch).await);
+    let history = done(organizer, &["space", "recovery", next.as_str().unwrap()]).await;
+    assert_eq!(history["recovered_from"]["source"], name);
+    assert!(history["prepared"].is_null());
+
+    ready
+}
+
+pub async fn admit_after_stop(
+    organizer: &mut Daemon,
+    principal: rtk_types::PrincipalId,
+    answer: Value,
+    point: Option<&str>,
+) -> Value {
+    let args = json!({"step":"admit","offer":answer});
+    if let Some(point) = point {
+        organizer
+            .restart_with_failpoints(&format!("{point}=crash"))
+            .await;
+        until(point, async || {
+            let _ = organizer
+                .run_cli(
+                    true,
+                    &["space", "recover", "--args", &args.to_string()],
+                    None,
+                )
+                .await;
+            organizer
+                .process
+                .as_mut()
+                .unwrap()
+                .child
+                .try_wait()
+                .unwrap()
+                .is_some()
+        })
+        .await;
+        assert!(
+            String::from_utf8_lossy(&organizer.process.as_ref().unwrap().stderr())
+                .contains(&format!("rtk failpoint {point}: crash"))
+        );
+        organizer.restart().await;
+    }
+    let mut admitted = Value::Null;
+    until(
+        "the elected organizer commits the consenting member",
+        async || {
+            admitted = recovery_step(organizer, args.clone()).await;
+            admitted["status"] == "completed"
+        },
+    )
+    .await;
+    organizer.restart().await;
+    until("lost Welcome reply", async || {
+        recovery_step(organizer, args.clone()).await == admitted
+    })
+    .await;
+    let welcome = &admitted["result"]["handovers"][0];
+    assert_eq!(welcome["to"], json!(principal));
+
+    welcome["text"].clone()
+}
+
+/// Drive the real command and daemon API against the stopped agent's
+/// durable store. Only its endpoint clock advances. No server or operator
+/// option can select a different time for a membership decision.
+pub async fn enter_three_days_later(who: &Daemon, enter: &Value) -> Value {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtkd_core::endpoint::{EndpointRuntime, EnrollAs};
+    use std::sync::Arc;
+    assert!(who.process.is_none());
+    let state = who.state.path();
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    clock.advance(rtk_types::DurationMs::from_days(3));
+    let runtime = Arc::new(
+        EndpointRuntime::open_at(state, &EnrollAs::Agent, clock)
+            .await
+            .unwrap(),
+    );
+    let api = timed_api::Api::start(state, runtime.clone()).await;
+    let token = api.context().tokens.mint(&mut rand_core::OsRng).unwrap();
+    let output = tokio::process::Command::new(support::binary("rtk-cli", "rtk").await)
+        .env_clear()
+        .current_dir(state)
+        .env("RTK_API_SOCKET", state.join("api.sock"))
+        .env("RTK_API_TOKEN", token.authorization_header().as_str())
+        .args(["--json", "space", "recover", "--args", &enter.to_string()])
+        .output()
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).expect("late entry reply");
+    let dest = reply["reply"]["result"]["space"]
+        .as_str()
+        .unwrap_or_else(|| panic!("delayed admission: {reply}"))
+        .parse()
+        .unwrap();
+    let authority = completed(
+        api.call::<ops::AuthorityGet>(&rtk_api::dto::AuthorityRequest {
+            space: dest,
+            principal: runtime.principal(),
+            operation: None,
+            thread: None,
+        })
+        .await,
+    );
+    assert!(!authority.rights.iter().any(|r| r.as_str() == "space:admin"));
+    api.close().await;
+    runtime.shutdown().await;
+    reply["reply"].clone()
 }

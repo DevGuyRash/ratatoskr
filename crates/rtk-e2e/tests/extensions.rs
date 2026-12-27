@@ -3185,29 +3185,55 @@ async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_agai
 /// any lookup. The question and the eventual result need the new route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_interrupted_extension_is_settled_only_once_after_succession() {
-    interrupted_extension(false, KEEPS_KEYS).await;
+    interrupted_extension(common::Backend::Sqlite, false, KEEPS_KEYS).await;
 }
 
 /// After another member wrote past the executor's last checked position
 /// the old journal and the original outside key still identify the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fresh_appointment_checks_the_original_effect_once_after_restart() {
-    interrupted_extension(true, KEEPS_KEYS).await;
+    interrupted_extension(common::Backend::Sqlite, true, KEEPS_KEYS).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_missing_outside_receipt_cannot_justify_repeating_the_action() {
-    interrupted_extension(true, rtk_testkit::ExternalMode::NonConforming).await;
+async fn postgres_fresh_appointment_checks_the_original_effect_after_opening() {
+    interrupted_extension(common::Backend::Postgres, true, KEEPS_KEYS).await;
 }
 
-async fn interrupted_extension(fresh: bool, mode: rtk_testkit::ExternalMode) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_appointment_with_a_missing_outside_receipt_cannot_justify_repeating_the_action() {
+    interrupted_extension(
+        common::Backend::Sqlite,
+        true,
+        rtk_testkit::ExternalMode::NonConforming,
+    )
+    .await;
+}
+
+async fn interrupted_extension(
+    backend: common::Backend,
+    fresh: bool,
+    mode: rtk_testkit::ExternalMode,
+) {
     use std::{fs, time::Duration};
     use succession::{approve, done, group, replacement_config};
-    let env = common::Env::new(common::Backend::Sqlite).await.unwrap();
-    let (mut people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
+    let Some(env) = common::Env::new(backend).await else {
+        return;
+    };
+    let missing = matches!(mode, rtk_testkit::ExternalMode::NonConforming);
+    let (mut people, mut old, remote) = if fresh && !missing {
+        provisioned::recovery_team(&env).await
+    } else {
+        provisioned::moderated_team(&env, &["", ""], 0).await
+    };
     let mut daemon = people.remove(0);
     let key = provisioned::device_key(&mut daemon).await;
-    let missing = matches!(mode, rtk_testkit::ExternalMode::NonConforming);
+    let mut returning = Vec::new();
+    for member in people.iter_mut().skip(1) {
+        let key = provisioned::device_key(member).await;
+        let id = succession::up(member, &remote).await;
+        returning.push((id.principal, id.device, key));
+    }
     let fake = rtk_testkit::ExternalFake::start(&env.ca, mode).await;
     let url = fake.effect_url();
     let origin = origin_of(&url);
@@ -3231,7 +3257,9 @@ async fn interrupted_extension(fresh: bool, mode: rtk_testkit::ExternalMode) {
     let space = group(&daemon).await;
     if fresh {
         succession::up(&people[0], &remote).await;
-        succession::join_group(&daemon, &people[0], space).await;
+        for member in &people {
+            succession::join_group(&daemon, member, space).await;
+        }
     }
     let name = space.to_string();
     let e = Endpoint {
@@ -3297,6 +3325,9 @@ async fn interrupted_extension(fresh: bool, mode: rtk_testkit::ExternalMode) {
             ],
         )
         .await;
+        for member in people.iter().skip(1) {
+            succession::receives(member, "after the executor stopped").await;
+        }
     }
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
@@ -3315,7 +3346,9 @@ async fn interrupted_extension(fresh: bool, mode: rtk_testkit::ExternalMode) {
         use succession::recovery_step;
         let daemon = &mut k.e.daemon;
         let report = recovery_step(daemon, json!({"step":"history","offer":offer["offer"]})).await;
-        let appoint = json!({"step":"appoint","offer":offer["offer"],"reports":[report["result"]["handovers"][0]["text"]],"members":[owner.principal]});
+        let mut members = vec![owner.principal];
+        members.extend(returning.iter().map(|(person, _, _)| *person));
+        let appoint = json!({"step":"appoint","offer":offer["offer"],"reports":[report["result"]["handovers"][0]["text"]],"members":members});
         let pending = recovery_step(daemon, appoint.clone()).await;
         succession::separated(daemon, &key, owner.device, &pending["result"]["proposal"]).await;
         let ballot = recovery_step(daemon, appoint).await;
@@ -3340,7 +3373,14 @@ async fn interrupted_extension(fresh: bool, mode: rtk_testkit::ExternalMode) {
         assert_eq!(k.fake.counts().lookups, 0);
         assert_eq!(inspected["actions"][0]["space"], json!(space));
         assert_eq!(inspected["actions"][0]["request"], json!(request));
-        for repetition in 0..2 {
+        // SQLite observes the receipt before activation. PostgreSQL
+        // first looks it up after the new conversation is already live.
+        let checks = if backend == common::Backend::Postgres {
+            0
+        } else {
+            2
+        };
+        for repetition in 0..checks {
             daemon.restart().await;
             let result = recovery_step(daemon, review.clone()).await;
             if missing {
@@ -3361,13 +3401,26 @@ async fn interrupted_extension(fresh: bool, mode: rtk_testkit::ExternalMode) {
             let agree = json!({"step":"agree","certificate":certificate});
             let ask = recovery_step(daemon, agree.clone()).await;
             succession::separated(daemon, &key, owner.device, &ask["result"]["proposal"]).await;
-            let agreement = recovery_step(daemon, agree).await;
-            let all = recovery_step(
-                daemon,
-                json!({"step":"assemble","certificate":certificate,
-                "agreements":[agreement["result"]["handovers"][0]["text"]]}),
-            )
-            .await;
+            let agreement = recovery_step(daemon, agree.clone()).await;
+            let mut signatures = vec![agreement["result"]["handovers"][0]["text"].clone()];
+            for (member, (_, device, signer)) in people.iter_mut().skip(1).zip(&returning) {
+                let ask = recovery_step(member, agree.clone()).await;
+                assert_eq!(ask["status"], "completed", "{ask}");
+                succession::separated(member, signer, *device, &ask["result"]["proposal"]).await;
+                let signed = recovery_step(member, agree.clone()).await;
+                signatures.push(signed["result"]["handovers"][0]["text"].clone());
+            }
+            let assemble =
+                json!({"step":"assemble","certificate":certificate,"agreements":signatures});
+            let all = recovery_step(daemon, assemble.clone()).await;
+            assert_eq!(all["status"], "completed", "{all}");
+            for member in people.iter().skip(1) {
+                let copy = recovery_step(member, assemble.clone()).await;
+                assert_eq!(
+                    copy["result"]["handovers"][0]["text"], all["result"]["handovers"][0]["text"],
+                    "{copy}"
+                );
+            }
             fs::write(&file, json!({"reply":all}).to_string()).unwrap();
             let (_, list) = daemon
                 .cli(
@@ -3386,33 +3439,24 @@ async fn interrupted_extension(fresh: bool, mode: rtk_testkit::ExternalMode) {
             assert_eq!(dest, &inspected["destination"], "{list}");
             let invitations =
                 recovery_step(daemon, json!({"step":"invitations","space":dest})).await;
-            assert_eq!(
-                invitations["result"]["handovers"],
-                json!([]),
-                "{invitations}"
-            );
-            let opening = recovery_step(daemon, json!({"step":"opening","space":dest})).await;
-            fs::write(&file, json!({"reply":opening}).to_string()).unwrap();
-            let (_, opened) = daemon
-                .cli(
-                    &[
-                        "operator",
-                        "succession",
-                        "--config",
-                        path,
-                        "--open",
-                        file.to_str().unwrap(),
-                    ],
-                    None,
+            let letters = invitations["result"]["handovers"].as_array().unwrap();
+            assert_eq!(letters.len(), 2);
+            let mut answers = Vec::new();
+            for (member, (principal, _, _)) in people.iter_mut().skip(1).zip(&returning) {
+                let letter = letters
+                    .iter()
+                    .find(|l| l["to"] == json!(principal))
+                    .unwrap();
+                let offer = recovery_step(
+                    member,
+                    json!({"step":"consent","invitation":letter["text"]}),
                 )
                 .await;
-            assert_eq!(&opened["space"], dest, "{opened}");
-            let activate = recovery_step(
-                daemon,
-                json!({"step":"activate","receipt":opened["receipt"]}),
-            )
-            .await;
-            assert_eq!(&activate["result"]["space"], dest, "{activate}");
+                assert_eq!(offer["status"], "completed", "{offer}");
+                answers.push((*principal, offer["result"]["handovers"][0]["text"].clone()));
+            }
+            drop(people[2].process.take());
+            let opened = succession::open_after_stops(daemon, &name, dest, &file, path).await;
             let (mut replacement, _, _) = support::Process::broker(
                 &config,
                 &env.path("captures"),
@@ -3420,6 +3464,38 @@ async fn interrupted_extension(fresh: bool, mode: rtk_testkit::ExternalMode) {
                 false,
             )
             .await;
+            for (index, (principal, answer)) in answers.into_iter().enumerate() {
+                let point = if index == 0 {
+                    "succession.admission_saved"
+                } else {
+                    "succession.admission_applied"
+                };
+                let welcome =
+                    succession::admit_after_stop(daemon, principal, answer, Some(point)).await;
+                let member = &mut people[1 + index];
+                let enter = json!({"step":"enter","welcome":welcome,"receipt":opened["receipt"]});
+                let joined = if index == 0 {
+                    recovery_step(member, enter.clone()).await
+                } else {
+                    succession::enter_three_days_later(member, &enter).await
+                };
+                assert_eq!(&joined["result"]["space"], dest, "{joined}");
+                member.restart().await;
+                assert_eq!(joined, recovery_step(member, enter).await);
+            }
+            let name = dest.as_str().unwrap();
+            done(
+                &people[1],
+                &["send", "--space", name, "--text", "work continues"],
+            )
+            .await;
+            succession::receives(&people[2], "work continues").await;
+            done(
+                &people[2],
+                &["send", "--space", name, "--text", "the agent is back"],
+            )
+            .await;
+            succession::receives(daemon, "the agent is back").await;
             succession::until("the retired journal commits before the reply", async || {
                 let _ = recovery_step(daemon, review.clone()).await;
                 replacement.child.try_wait().unwrap().is_some()
