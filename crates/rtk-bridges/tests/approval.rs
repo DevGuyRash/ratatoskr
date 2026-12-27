@@ -971,3 +971,35 @@ async fn adoption_reads_the_approvers_standing_before_the_first_maintenance_roun
     assert!(!s.texts().concat().contains("no consent"));
     assert!(s.texts().iter().any(|text| text == "agreed"));
 }
+
+/// Approval is committed at announcement (§6.9). After the approver leaves, the
+/// broker no longer lets the bridge refresh their journal through this space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adoption_after_the_approver_left_uses_the_evidence_already_held() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let bridge = &s.member.endpoint;
+    sdk::eventually(bridge, || async {
+        !bridge.bridge_attachments(s.space).await.unwrap().is_empty()
+    })
+    .await;
+    bridge.sync_member_identities(&s.m).await.unwrap();
+    let removal = s
+        .alice
+        .endpoint
+        .remove_device(s.space, s.bob.device)
+        .await
+        .unwrap();
+    s.a.wait_accepted(removal, sdk::WAIT).await.unwrap();
+    sdk::eventually(bridge, || async {
+        !bridge
+            .space_info(s.space)
+            .await
+            .unwrap()
+            .members
+            .contains(&s.bob.principal)
+    })
+    .await;
+    assert_eq!(bridge.bridge_attachments(s.space).await.unwrap().len(), 1);
+    assert_eq!(s.bridge.adopt().await.unwrap(), [Adoption::Adopted(s.id)]);
+}
