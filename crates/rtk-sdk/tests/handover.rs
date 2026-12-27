@@ -666,31 +666,15 @@ async fn queued_cancel(action: WorkerAction) {
             .is_some_and(|r| r.claim.is_none() == claim_first)
     })
     .await;
-    let mut input = rtk_sdk::Compose::new(
+    let target = send_input(
+        &bob,
+        &client,
         space,
         thread,
-        rtk_proto::Payload::Text(rtk_proto::TextPayload {
-            text: "working input".into(),
-            supersedes: None,
-        }),
-    );
-    input.request = Some(rtk_sdk::RequestHeader {
-        request_id: request,
-        parent: None,
-        op_class: rtk_types::OpClass::Inform,
-        effect_class: None,
-        capability: None,
-        effect_key: None,
-    });
-    input.retention =
-        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1)));
-    input.burn = Some(rtk_proto::HeaderBurnClass {
-        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::OnOperationalClose]),
-        hide_until_floor: false,
-    });
-    let input = bob.endpoint.send(input).await.unwrap();
-    client.wait_accepted(input, WAIT).await.unwrap();
-    let target = bob.endpoint.sent_ref(input).await.unwrap();
+        request,
+        rtk_types::BurnTrigger::OnOperationalClose,
+    )
+    .await;
     eventually(worker, || async { worker.body(target).await.is_ok() }).await;
     client.close().await;
     let step = RequestId::from_bytes([119; 16]);
@@ -794,7 +778,7 @@ async fn queued_cancel(action: WorkerAction) {
                 SafetyCommand::Cancel {
                     request,
                     cleanup: vec![],
-                    reason: "force the end".into(),
+                    reason: "still waiting".into(),
                 },
             )
             .await
@@ -804,6 +788,35 @@ async fn queued_cancel(action: WorkerAction) {
             worker.space_info(space).await.unwrap().cursor >= seq
         })
         .await;
+        assert!(stored().await && worker.body(target).await.is_ok());
+        let Some(SafetyView::Cancellation(pending)) =
+            worker.cancellation(space, request).await.unwrap()
+        else {
+            panic!("missing stop request")
+        };
+        assert_eq!(pending.state(), CancellationState::Requested);
+        assert_eq!(
+            worker
+                .request_snapshot(space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            RequestState::Submitted
+        );
+        assert_eq!(
+            bob.endpoint
+                .force_close_request(&client, space, request)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        let report = worker
+            .force_close_request(&w.client, space, request)
+            .await
+            .unwrap();
+        assert_eq!(report.outstanding_cleanup, [step]);
         let Some(SafetyView::Cancellation(end)) =
             worker.cancellation(space, request).await.unwrap()
         else {
@@ -902,14 +915,13 @@ async fn queued_cancel(action: WorkerAction) {
         assert_eq!(done.state(), CancellationState::CleanedUp);
     } else if forced {
         assert_eq!(cancellation.state(), CancellationState::ForceClosed);
-        assert_eq!(
+        eventually(&bob.endpoint, || async {
             bob.endpoint
                 .force_close_report(space, request)
                 .await
-                .unwrap()
-                .outstanding_cleanup,
-            [step]
-        );
+                .is_ok_and(|report| report.outstanding_cleanup == [step])
+        })
+        .await;
     } else if claim_first {
         assert_eq!(cancellation.state(), CancellationState::Stopped);
     } else {
@@ -946,6 +958,150 @@ async fn a_stopping_holder_renews_reports_progress_and_stops() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_second_cancellation_forces_an_end_without_claiming_the_holder_stopped() {
+async fn a_second_cancellation_waits_until_an_operator_forces_the_end() {
     queued_cancel(WorkerAction::Force).await;
+}
+
+async fn send_input(
+    bob: &common::Member,
+    client: &BrokerClient,
+    space: SpaceId,
+    thread: rtk_types::ThreadId,
+    request: RequestId,
+    trigger: rtk_types::BurnTrigger,
+) -> rtk_types::MessageRef {
+    let mut input = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "working input".into(),
+            supersedes: None,
+        }),
+    );
+    input.request = Some(rtk_sdk::RequestHeader {
+        request_id: request,
+        parent: None,
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
+    input.retention =
+        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(90)));
+    input.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([trigger]),
+        hide_until_floor: false,
+    });
+    let input = bob.endpoint.send(input).await.unwrap();
+    client.wait_accepted(input, WAIT).await.unwrap();
+    bob.endpoint.sent_ref(input).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispute_outlasts_the_lapse_even_when_the_appointment_burned() {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = world::broker_pki_at(clock.clone());
+    let alice = common::Member::enroll(&pki, 311, rtk_proto::PrincipalKind::Human).await;
+    let w = world::connect_world(pki, alice).await;
+    let space = world::bare_space(&w).await;
+    let BetweenWorkers {
+        first,
+        first_client,
+        bob,
+        client,
+        request,
+    } = after_first_claim(&w, space).await;
+    let reader = &w.alice.endpoint;
+    let thread = reader.space_info(space).await.unwrap().main_thread;
+    let ordinary = submit(&bob, &client, space, &[first.principal, w.alice.principal]).await;
+    let trigger = rtk_types::BurnTrigger::OnDisputeClose;
+    let evidence = send_input(&bob, &client, space, thread, request, trigger).await;
+    let control = send_input(&bob, &client, space, thread, ordinary, trigger).await;
+    let cancel = bob
+        .endpoint
+        .safety_control(
+            space,
+            rtk_delivery::SafetyCommand::Cancel {
+                request: ordinary,
+                cleanup: vec![],
+                reason: "done".into(),
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(cancel, WAIT).await.unwrap();
+    let done = first
+        .endpoint
+        .send_result(
+            space,
+            thread,
+            request,
+            rtk_proto::ResultStatus::Completed,
+            b"complete".to_vec(),
+        )
+        .await
+        .unwrap();
+    let seq = first_client.wait_accepted(done, WAIT).await.unwrap();
+    eventually(reader, || async {
+        reader.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert!(reader.body(evidence).await.is_ok() && reader.body(control).await.is_ok());
+    w.client.stop().await.unwrap();
+    let id = bob
+        .endpoint
+        .coordinate(
+            space,
+            rtk_delivery::CoordinationCommand::AcceptanceAuthority {
+                request,
+                authority: first.principal,
+            },
+        )
+        .await
+        .unwrap();
+    let seq = client.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&first.endpoint, || async {
+        first.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let appointment = bob.endpoint.sent_ref(id).await.unwrap();
+    let dispute = first
+        .endpoint
+        .dispute_request(space, request, "review".into(), false)
+        .await
+        .unwrap();
+    let through = first_client.wait_accepted(dispute, WAIT).await.unwrap();
+    client
+        .burn(bob.endpoint.request_burn(appointment).await.unwrap())
+        .await
+        .unwrap();
+    let back = world::connect(&w, &w.alice);
+    back.connected(WAIT).await.unwrap();
+    eventually(reader, || async {
+        reader.space_info(space).await.unwrap().cursor >= through
+            && !reader
+                .message_tombstones(appointment)
+                .await
+                .unwrap()
+                .is_empty()
+    })
+    .await;
+    back.close().await;
+    clock.advance(DurationMs::from_days(45));
+    reader.settle_due_burns().await.unwrap();
+    assert_ne!(
+        reader.erasure(control).await.unwrap(),
+        rtk_sdk::Erasure::Held,
+        "undisputed window elapsed"
+    );
+    assert_eq!(
+        reader.erasure(evidence).await.unwrap(),
+        rtk_sdk::Erasure::Held,
+        "dispute still open"
+    );
+    first_client.close().await;
+    client.close().await;
+    world::shutdown(w).await;
 }
