@@ -75,30 +75,39 @@ impl Journals {
         .await;
     }
 
-    pub fn deletion_claims(&self, space: SpaceId) -> usize {
+    pub fn deleted_sequences(&self, space: SpaceId) -> Vec<u64> {
         let scope = rtk_codec::to_vec(&Scope::Space(space)).unwrap();
         let prefix = format!(
             "/bucket/journals/authority/{}/",
             data_encoding::HEXLOWER.encode(&scope)
         );
-        // The same scope carries unrelated authority changes. RCE encodes
-        // the event field name immediately followed by the enum variant.
-        let tag = [
-            rtk_codec::to_vec("event").unwrap(),
-            rtk_codec::to_vec("deletion-claim").unwrap(),
-        ]
-        .concat();
-        self.store
-            .objects
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(name, (sealed, _))| {
-                name.strip_prefix(&prefix)
-                    .is_some_and(|entry| entry.contains('-'))
-                    && sealed.windows(tag.len()).any(|bytes| bytes == tag)
-            })
-            .count()
+        // As in object_journal, the object starts with a 32-byte code.
+        // RCE orders the authority record's event last, after its data.
+        let tag = rtk_codec::to_vec("deletion-claim").unwrap();
+        let mut deleted = Vec::new();
+        for (name, (sealed, _)) in self.store.objects.lock().unwrap().iter() {
+            if !name
+                .strip_prefix(&prefix)
+                .is_some_and(|entry| entry.contains('-'))
+            {
+                continue;
+            }
+            let entry: rtk_proto::JournalEntry = rtk_codec::from_slice(&sealed[32..]).unwrap();
+            let body = entry.body();
+            if let Some(start) = body.windows(tag.len()).position(|bytes| bytes == tag) {
+                let rtk_proto::AuthorityEvent::DeletionClaim { receipt, .. } =
+                    rtk_proto::AuthorityEvent::from_body(&body[start..]).unwrap()
+                else {
+                    unreachable!()
+                };
+                let rtk_proto::ReceiptSubject::Message(message) = receipt.statement.subject()
+                else {
+                    unreachable!()
+                };
+                deleted.push(message.seq.0);
+            }
+        }
+        deleted
     }
 
     pub fn evidence(&self, space: SpaceId) -> Evidence {

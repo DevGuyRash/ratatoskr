@@ -1143,7 +1143,16 @@ async fn continued_by_another_device(first: u32, replacement: u32) {
     let (grants, generation) = prepare(&a, &b, request, KEYED, &origins[0]).await;
     assert_eq!(generation, Generation(u64::from(first)));
     claim(&a, &b, request, 1).await;
-    let before = journals.deletion_claims(space);
+    // The claim is a progress message. Closing the request burns that
+    // message normally. The saved call will have a later sequence number.
+    let progress = env
+        .query_count(
+            common::Db::Primary,
+            "SELECT MAX(seq) FROM space_log WHERE space_id = $1",
+            &[common::SqlParam::Bytes(space.as_bytes().to_vec())],
+        )
+        .await;
+    let progress = u64::try_from(progress).unwrap();
     keyed.queue(rtk_testkit::Disposition::FailBefore(503));
     crash(&mut a, request, grants, 3).await;
     assert_eq!(
@@ -1165,9 +1174,14 @@ async fn continued_by_another_device(first: u32, replacement: u32) {
         "B asked and did not send: {history:?}"
     );
     check_result(&b, request, 1).await;
+    until(
+        "the claim's progress message has a deletion receipt",
+        || async { journals.deleted_sequences(space).contains(&progress) },
+    )
+    .await;
     assert_eq!(
-        journals.deletion_claims(space),
-        before,
-        "retirement added a deletion claim"
+        journals.deleted_sequences(space),
+        [progress],
+        "only progress requires a deletion claim"
     );
 }
