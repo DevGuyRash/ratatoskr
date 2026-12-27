@@ -2148,14 +2148,15 @@ async fn a_queued_child_claim_is_fenced_after_an_admission() {
     let child = life.ask_under(238, None, Some(parent)).await;
     life.admit_newcomer().await;
     drop(life.api.remove(1));
-    drop(life.f.members.remove(1));
-    let runtime = support::open_runtime(life.f.dirs[1].path()).await;
-    let worker = runtime.endpoint();
+    let connected = life.f.members.remove(1);
+    let worker = connected.endpoint();
     worker.acknowledge_membership(space, None).await.unwrap();
+    connected.sequencer().await.unwrap().stop().await.unwrap();
     let claim = worker
         .claim(space, life.thread().await, child, rtk_types::Generation(1))
         .await
         .unwrap();
+    drop(connected);
     let owner = life.f.members[0].endpoint();
     let cancel = owner
         .safety_control(
@@ -2178,6 +2179,7 @@ async fn a_queued_child_claim_is_fenced_after_an_admission() {
             .state,
         rtk_delivery::RequestState::OperationallyClosed
     );
+    let runtime = support::open_runtime(life.f.dirs[1].path()).await;
     support::connect(&runtime, &life.f.address).await;
     let client = runtime.sequencer().await.unwrap();
     assert_eq!(
