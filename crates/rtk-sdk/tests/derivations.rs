@@ -460,12 +460,12 @@ async fn derivatives<P, J>(
         rtk_broker::wire::ops::CHECK_PROJECTION,
         Box::new(move |_, _, frame| {
             let check = frame.open::<rtk_broker::wire::CheckProjection>().unwrap();
-            *capture.lock().unwrap() = Some(check);
+            *capture.lock().unwrap() = Some((check, frame.body.clone()));
             Err(Outcome::PolicyDenied)
         }),
     );
     assert_eq!(c.burn_copies().await.unwrap(), 0);
-    let question = seen.lock().unwrap().take().unwrap();
+    let (question, bytes) = seen.lock().unwrap().take().unwrap();
     assert_eq!(question.sources, plan.sources);
     let query = serde_json::to_value(&question).unwrap();
     let limits = carol
@@ -487,6 +487,12 @@ async fn derivatives<P, J>(
         ),
         (2, 2, false, true),
         "question, public grant, deletion pending, failed check"
+    );
+    assert!(query.get("salt").is_some() && query.get("sources").is_some());
+    assert!(
+        !bytes
+            .windows(32)
+            .any(|w| w == copy.header_digest.as_bytes())
     );
     assert!(fields.contains_key("grant") && fields.contains_key("files"));
     let damage = DamagedBody::record_changed(

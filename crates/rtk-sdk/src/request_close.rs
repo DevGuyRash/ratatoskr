@@ -225,8 +225,6 @@ pub(crate) fn record(
     {
         if statement.kind == Kind::Progress {
             crate::request::apply_claim(ctx.tx, statement, sender, at)?;
-        } else if let Some(held) = crate::request::load(ctx.tx, space, request)? {
-            crate::request_lifecycle::retired_dispute(ctx, &held, sender, change, at)?;
         }
     }
     ctx.tx.put(PARTIES, &key, &parties)?;
