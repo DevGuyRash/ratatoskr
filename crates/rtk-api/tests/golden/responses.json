@@ -8331,7 +8331,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.create/5"
+    "schema": "cli.json.link.create/6"
   },
   "link.get": {
     "operation": "link.get",
@@ -8348,7 +8348,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.get/5"
+    "schema": "cli.json.link.get/6"
   },
   "link.list": {
     "operation": "link.list",
@@ -8370,7 +8370,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.list/5"
+    "schema": "cli.json.link.list/6"
   },
   "link.open": {
     "operation": "link.open",
@@ -9031,7 +9031,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.paste/7"
+    "schema": "cli.json.paste/8"
   },
   "preflight": {
     "operation": "preflight",
