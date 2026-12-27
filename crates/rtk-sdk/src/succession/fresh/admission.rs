@@ -9,7 +9,9 @@ use crate::{
     space::{self, ProposedSpace},
 };
 use rtk_proto::{ConsentDecision, Signed};
-use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
+use rtk_types::{
+    DeviceId, Generation, HasOutcome, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -572,7 +574,8 @@ fn activate(
                 .put(crate::native_broker::PUBLISHED_SPACE, dest.as_bytes(), &())?;
         }
         (None, Some(w)) => {
-            space::accept_welcome(ctx, w)?;
+            space::accept_welcome(ctx, w).map_err(|e| at_step(e,
+                "The Welcome did not pass the ordinary membership checks. Check current consent on the device that answered the invitation and ask the organizer for the Welcome for that exact answer."))?;
             // The Welcome includes a post-Add state as well as the invitation.
             // Neither can substitute a different policy or an unagreed device.
             let group = space::load(ctx.tx, dest)?;
@@ -713,6 +716,17 @@ pub(crate) fn handover(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<bool> {
     Ok(true)
 }
 
+fn at_step(error: crate::SdkError, reason: &'static str) -> crate::SdkError {
+    let outcome = error.outcome();
+    if error.explanation().is_none()
+        && matches!(outcome, Outcome::PolicyInputStale | Outcome::NotAdmitted)
+    {
+        crate::SdkError::RecoveryStep { outcome, reason }
+    } else {
+        error
+    }
+}
+
 impl Endpoint {
     /// A lost reply returns the exact Welcome saved by the ordinary native
     /// Add. Never consume the one-time permission for a second commit.
@@ -754,14 +768,26 @@ impl Endpoint {
         let admission = match pending {
             Some(p) => p,
             None => {
-                client.refresh_authority().await?;
-                let p = self.admit_native(offer).await?;
+                let now = self.now();
+                if offer.invitation.statement.expires <= now
+                    || offer.consent.statement.expiry <= now
+                {
+                    return Err(crate::SdkError::RecoveryStep {
+                        outcome: Outcome::NotAdmitted,
+                        reason: "The invitation or join consent has expired. Ask the organizer to repeat invitations and the member to repeat consent. To renew approval after retirement, use the receipt from --open as the certificate for agree.",
+                    });
+                }
+                client.refresh_authority().await.map_err(|e| at_step(e,
+                    "The replacement could not confirm its revocation and burn records. Ask its operator to check the appointed group and authority journal, then repeat admit."))?;
+                let p = self.admit_native(offer).await.map_err(|e| at_step(e,
+                    "The device or its admission proof is no longer current. Ask the home operator to check the member’s directory entry and the organizer’s authority, then repeat admit with the agreed device’s current consent."))?;
                 rtk_env::failpoint!("succession.admission_saved")?;
                 p
             }
         };
         client.flush();
-        self.commit_native_change(client, admission.commit).await?;
+        self.commit_native_change(client, admission.commit).await.map_err(|e| at_step(e,
+            "The replacement has not confirmed the membership commit. Ask its operator to check the active roster and epoch, then repeat admit with the same offer."))?;
         rtk_env::failpoint!("succession.admission_applied")?;
         self.welcome(admission).await
     }

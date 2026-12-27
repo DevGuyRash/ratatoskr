@@ -450,6 +450,7 @@ async fn recover(
                 admission = endpoint.admit_fresh(&client, offer).await;
             }
             let welcome=admission.map_err(|e| match e.outcome(){
+                _ if e.explanation().is_some() => fresh_error(e),
                 Outcome::PolicyInputStale => Error::refused(e.outcome(),"Ask the operator for current authority feeds and verified member records. Wait for the replacement to connect, then repeat admit."),
                 Outcome::NotAdmitted|Outcome::PolicyDenied=>Error::refused(e.outcome(),"Use a current consent from the exact device on the agreed list. A removed person cannot reuse this appointment."),
                 _=>domain(e)

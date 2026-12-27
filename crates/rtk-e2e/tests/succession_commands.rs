@@ -1730,6 +1730,14 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         organizer.restart_at(succession::THREE_DAYS).await;
         b.restart_at(succession::THREE_DAYS).await;
         let _home = succession::home_service(&env, organizer, succession::THREE_DAYS).await;
+        let expired = recovery_step(organizer, json!({"step":"admit","offer":prior})).await;
+        assert_eq!(expired["outcome"], "not-admitted", "{expired}");
+        assert!(
+            expired["reason"]
+                .as_str()
+                .unwrap()
+                .contains("repeat consent")
+        );
         let renew = json!({"step":"agree","certificate":ready["receipt"]});
         let asked = recovery_step(&b, renew.clone()).await;
         assert_eq!(asked["result"]["space"], next, "{asked}");
