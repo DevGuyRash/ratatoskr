@@ -1089,14 +1089,17 @@ fn gate(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = &mut *wake;
+    let paid = runtime.endpoint.paid_level(validated.digest());
+    let reuse = handling_retry && paid != WakeLevel::None;
     let local_ceiling = local_ceiling.min(runtime.ceiling);
-    runtime.budgets.limit_dispatch(
-        ctx.now,
-        message.space,
-        entry.sender,
-        &mut rights,
-        handling_retry,
-    );
+    let local_ceiling = if reuse {
+        local_ceiling.min(paid)
+    } else {
+        local_ceiling
+    };
+    runtime
+        .budgets
+        .limit_dispatch(ctx.now, message.space, entry.sender, &mut rights, reuse);
     let asked = if request.wake_targets().contains(&me) {
         request.wake_requested()
     } else {
@@ -1159,9 +1162,7 @@ fn gate(
         // readable without one.
         DispatchDecision::Held { .. } => WakeLevel::None,
         DispatchDecision::Duplicate
-            if handling_retry
-                && !cycles.is_quarantined(entry.sender)
-                && !cycles.is_quarantined(me) =>
+            if reuse && !cycles.is_quarantined(entry.sender) && !cycles.is_quarantined(me) =>
         {
             level_under(granted)
         }
@@ -1170,7 +1171,7 @@ fn gate(
         DispatchDecision::Interrupt { .. } => WakeLevel::Interrupt,
     };
     let mut looped = false;
-    if level != WakeLevel::None && !handling_retry {
+    if level != WakeLevel::None && !reuse {
         // Retrying the same logical message is not a new wake or a new cycle edge (§10.1).
         // Each sender and this recipient have a wake budget (§11.5): past it the message is
         // delivered without a wake (`wake-downgraded: rate-limit`).
@@ -1188,6 +1189,8 @@ fn gate(
             tracing::warn!(target: "rtk_sdk", "wake cycle detected; its participants are quarantined");
             level = WakeLevel::None;
             looped = true;
+        } else {
+            runtime.endpoint.record_charge(validated.digest(), level);
         }
     }
     drop(wake);

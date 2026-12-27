@@ -3416,31 +3416,7 @@ async fn successful_dispatch_clears_previous_dispatch_failures() {
         .claim(&team.b, team.space, request, Generation(1))
         .await
         .unwrap();
-    let key = [
-        team.space.as_bytes().as_slice(),
-        &message.seq.0.to_be_bytes(),
-    ]
-    .concat();
-    let db = rusqlite::Connection::open(&team.bob.db).unwrap();
-    let original: Vec<u8> = db
-        .query_row(
-            "SELECT value FROM sdk_records WHERE kind='copy' AND key=?1",
-            [&key],
-            |row| row.get(0),
-        )
-        .unwrap();
-    db.execute(
-        "UPDATE sdk_records SET value=?1 WHERE kind='copy' AND key=?2",
-        rusqlite::params![vec![255u8], key],
-    )
-    .unwrap();
-    assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
-    db.execute(
-        "UPDATE sdk_records SET value=?1 WHERE kind='copy' AND key=?2",
-        rusqlite::params![original, key],
-    )
-    .unwrap();
-    team.clock.advance(DurationMs::from_secs(5));
+    let (db, key, original) = retry_damaged_copy(&team, message).await;
     assert_eq!(
         team.bob
             .endpoint
@@ -4231,9 +4207,54 @@ async fn handling_retries_keep_a_borrowed_wake_but_a_distinct_request_needs_anot
         .request_trace_message(second)
         .await
         .unwrap();
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, team.space, second, Generation(1))
+        .await
+        .unwrap();
+    // A damaged copy schedules a retry before this request has paid for any wake.
+    drop(retry_damaged_copy(&team, message).await);
+    assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
     assert_eq!(
-        team.bob.endpoint.dispatch(message).await.unwrap().level,
-        WakeLevel::None
+        team.bob
+            .endpoint
+            .inbox_entry(message)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        rtk_sdk::InboxState::InboxOnly
     );
     team.close().await;
+}
+
+async fn retry_damaged_copy(
+    team: &Team,
+    message: rtk_types::MessageRef,
+) -> (rusqlite::Connection, Vec<u8>, Vec<u8>) {
+    let key = [
+        team.space.as_bytes().as_slice(),
+        &message.seq.0.to_be_bytes(),
+    ]
+    .concat();
+    let db = rusqlite::Connection::open(&team.bob.db).unwrap();
+    let original: Vec<u8> = db
+        .query_row(
+            "SELECT value FROM sdk_records WHERE kind='copy' AND key=?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE sdk_records SET value=?1 WHERE kind='copy' AND key=?2",
+        rusqlite::params![vec![255u8], key],
+    )
+    .unwrap();
+    assert!(team.bob.endpoint.next_dispatch().await.unwrap().is_none());
+    db.execute(
+        "UPDATE sdk_records SET value=?1 WHERE kind='copy' AND key=?2",
+        rusqlite::params![original, key],
+    )
+    .unwrap();
+    team.clock.advance(DurationMs::from_secs(5));
+    (db, key, original)
 }
