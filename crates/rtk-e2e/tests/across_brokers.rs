@@ -100,6 +100,7 @@ impl Org {
             .arg(&list)
             .args(partners)
             .env_clear()
+            .env("RTK_E2E_PARTNERS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -512,6 +513,7 @@ async fn deployments(
             broker: None,
             env,
         };
+        org.daemon.enable_partner_test().await;
         if supervised {
             org.start_daemon().await;
         } else {
