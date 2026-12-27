@@ -224,7 +224,20 @@ fn every_catalog_condition_distinguishes_missing_failure_and_success() {
         assert!(!entry.conditions.is_empty());
         let mut facts = Observations::default();
         let missing = facts.view(entry.id, None).unwrap();
-        assert!(missing.assurance.is_none());
+        let permanent = matches!(
+            entry.assurance,
+            rtk_labels::AssuranceLevel::Advisory | rtk_labels::AssuranceLevel::NotProvided
+        );
+        assert_eq!(missing.assurance, permanent.then_some(entry.assurance));
+        let answer = SecurityAnswer::guarantee(std::slice::from_ref(&missing), &Default::default());
+        let TypedAnswer::Guarantee(lines) = answer.answer() else {
+            panic!("UX-18")
+        };
+        assert_eq!(lines.guarantees[0].in_force, None);
+        assert_eq!(
+            lines.guarantees[0].assurance,
+            permanent.then(|| entry.assurance.to_string())
+        );
         assert!(missing.record.conditions.iter().all(|c| c.holds.is_none()));
         assert_eq!(
             missing.record.conditions.len(),

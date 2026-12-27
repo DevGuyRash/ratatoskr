@@ -2362,10 +2362,17 @@ pub(crate) fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCert
 /// broker yet may read (§5.1), so this does not wait for the startup comparison. Nothing may be
 /// sent, signed or changed on it.
 pub(crate) fn shown_roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
+    Ok(shown_membership(ctx, space)?.1)
+}
+
+pub(crate) fn shown_membership(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+) -> Result<(u64, Vec<DeviceCertificate>)> {
     crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space)
             .info(p, v)
-            .map(|snapshot| snapshot.members)
+            .map(|snapshot| (snapshot.epoch, snapshot.members))
             .unwrap_or_default())
     })
 }

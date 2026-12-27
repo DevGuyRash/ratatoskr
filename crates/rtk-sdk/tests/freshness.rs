@@ -440,6 +440,19 @@ async fn guarantee_failures_follow_posture_and_each_feed_deadline() {
         .unwrap();
 
     let initial = endpoint.checked_conditions(space).await.unwrap();
+    let host = initial.view("host-confidentiality", None).unwrap();
+    assert_ne!(host.states()["host-independent admission"], Some(true));
+    let report = endpoint
+        .explain_metadata(rtk_explain::explain::Target::Bound(Some(
+            Param::KtMaxStaleness,
+        )))
+        .await
+        .unwrap();
+    let Some(rtk_explain::explain::Item::Bound(bound)) = report.detail() else {
+        panic!("bound report")
+    };
+    assert_eq!(bound.observations[&space], Some(true));
+    assert!(bound.guarantees.is_empty());
     for (id, condition) in [
         ("direct-space-lock", "the space remains a direct space"),
         (

@@ -547,7 +547,7 @@ pub fn evaluate_operation(
         match observed.view(entry.id, None) {
             Ok(view) => {
                 conditions.insert(entry.id.to_owned(), view.states());
-                if view.has_failure() {
+                if view.failed_bound().is_some() {
                     unavailable_guarantees.push(Ok(view));
                 }
             }

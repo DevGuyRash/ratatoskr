@@ -315,12 +315,12 @@ async fn controller_key_bound_and_private_target_explanations_have_authorized_co
                     .bounds()
                     .violated
                     .contains(&rtk_types::Param::KtMaxStaleness);
-                assert_eq!(
+                assert_eq!(!result.bounds.is_empty(), failed);
+                assert!(
                     result
                         .bounds
                         .iter()
-                        .any(|b| b.parameter == Some(rtk_types::Param::KtMaxStaleness)),
-                    failed
+                        .all(|b| b.parameter == Some(rtk_types::Param::KtMaxStaleness))
                 );
                 let detail = result.detail.unwrap();
                 assert_eq!(detail["bound"]["parameter"], "kt-max-staleness");

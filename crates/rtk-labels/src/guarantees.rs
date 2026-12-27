@@ -1039,11 +1039,21 @@ pub type ConditionStates = std::collections::BTreeMap<String, Option<bool>>;
 pub type GuaranteeStates = std::collections::BTreeMap<String, ConditionStates>;
 
 impl GuaranteeView {
-    pub fn has_failure(&self) -> bool {
-        self.record
-            .conditions
-            .iter()
-            .any(|c| c.holds == Some(false))
+    pub fn failed_bound(&self) -> Option<Param> {
+        match self.unavailable.as_ref()?.outcome.as_ref()? {
+            Outcome::BoundViolated { parameter } => Some(*parameter),
+            _ => None,
+        }
+    }
+
+    pub fn observed_assurance(&self, complete: bool) -> Option<AssuranceLevel> {
+        self.assurance.filter(|level| {
+            complete
+                || matches!(
+                    level,
+                    AssuranceLevel::Advisory | AssuranceLevel::NotProvided
+                )
+        })
     }
 
     pub fn states(&self) -> ConditionStates {
@@ -1069,6 +1079,17 @@ impl Observations {
         id: &str,
         manifest: Option<&VerifiedManifest>,
     ) -> Result<GuaranteeView, Error> {
+        self.view_for_bound(id, manifest, None)
+    }
+
+    /// A query for a particular parameter reports that violation first, even
+    /// when another dependency failed in the same space.
+    pub fn view_for_bound(
+        &self,
+        id: &str,
+        manifest: Option<&VerifiedManifest>,
+        parameter: Option<Param>,
+    ) -> Result<GuaranteeView, Error> {
         let entry = lookup(id).ok_or_else(|| Error::new(Outcome::NotFound, "guarantee"))?;
         let unmet = entry
             .conditions
@@ -1076,7 +1097,13 @@ impl Observations {
             .filter(|&&name| self.conditions.get(name) == Some(&false))
             .map(|name| condition_id(name))
             .collect();
-        let mut view = evaluate(id, &self.bounds(), &unmet, manifest)?;
+        let mut bounds = self.bounds();
+        if let Some(p) = parameter
+            && bounds.violated.contains(&p)
+        {
+            bounds.violated.retain(|other| *other == p);
+        }
+        let mut view = evaluate(id, &bounds, &unmet, manifest)?;
         for condition in &mut view.record.conditions {
             condition.holds = self.conditions.get(&condition.name).copied();
         }
@@ -1088,7 +1115,9 @@ impl Observations {
                 holds: self.parameters.get(&parameter).copied(),
             });
         }
-        if view.assurance.is_some() && view.record.conditions.iter().any(|c| c.holds.is_none()) {
+        if view.assurance
+            != view.observed_assurance(view.record.conditions.iter().all(|c| c.holds.is_some()))
+        {
             view.assurance = None;
             view.evidence_label = "conditions unobserved".into();
         }

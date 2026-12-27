@@ -307,11 +307,13 @@ impl Endpoint {
                         for entry in rtk_labels::guarantees::catalog()
                             .filter(|e| parameter.is_none_or(|p| e.bounds.contains(&p)))
                         {
-                            let mut view = local.view(entry.id, None).map_err(|e| {
-                                SdkError::Outcome(rtk_types::HasOutcome::outcome(&e))
-                            })?;
+                            let mut view = local
+                                .view_for_bound(entry.id, None, parameter)
+                                .map_err(|e| {
+                                    SdkError::Outcome(rtk_types::HasOutcome::outcome(&e))
+                                })?;
                             states.insert(entry.id.into(), view.states());
-                            if view.has_failure() {
+                            if view.failed_bound().is_some() {
                                 if let Some(reason) = &mut view.unavailable {
                                     reason.reason = format!("{}: {}", record.space, reason.reason);
                                 }

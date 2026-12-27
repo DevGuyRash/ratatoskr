@@ -738,8 +738,7 @@ impl GuaranteeLine {
                 None
             },
             assurance: view
-                .assurance
-                .filter(|_| unchecked.is_empty())
+                .observed_assurance(unchecked.is_empty())
                 .map(|level| level.to_string()),
             unavailable: view
                 .unavailable

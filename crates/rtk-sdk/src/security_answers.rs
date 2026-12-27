@@ -430,8 +430,7 @@ fn unseen_growth(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<crate::EgressGrowt
 
 pub(crate) fn checked_conditions(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<CheckedConditions> {
     let record = space::load(ctx.tx, space)?;
-    let roster = space::shown_roster(ctx, space)?;
-    let epoch = space::view(ctx, space)?.epoch;
+    let (epoch, roster) = space::shown_membership(ctx, space)?;
     let (labels, _) = space::label_inputs(ctx, space, &record.policy, &roster, epoch)?;
     observe(ctx, &record, &labels)
 }
@@ -493,7 +492,11 @@ pub(crate) fn observe(
             .roster
             .iter()
             .all(|m| m.admission.path != crate::label_state::MISSING_ADMISSION);
-    if admission_known || open(FraudulentDevice) {
+    if open(FraudulentDevice)
+        || (admission_known
+            && (open(HostSatisfiableAdmission)
+                || !crate::operator_labels::observations(ctx, record.space)?.is_empty()))
+    {
         conditions.insert(
             "host-independent admission".into(),
             !open(HostSatisfiableAdmission) && !open(FraudulentDevice),
