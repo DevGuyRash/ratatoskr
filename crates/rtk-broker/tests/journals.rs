@@ -1869,11 +1869,26 @@ async fn expelled(env: Env) {
     session.close().await;
     broker.stop().await;
     let broker = env.start(Start::default()).await;
+    // Expulsion also withdraws the listing. After a restart the certificate
+    // therefore fails admission before the separate revocation check.
+    let mut session = Client::connect(broker.addr, &env.ca, &operator).await;
+    let current: KtCurrent = open_or_refusal(
+        &session
+            .call(&KtRead {
+                principal: member.principal,
+            })
+            .await,
+    )
+    .unwrap();
+    let entry = current.entry.unwrap();
+    assert!(entry.devices.is_empty());
+    assert!(entry.custodian_keys.is_empty());
+    session.close().await;
     assert_eq!(
         Client::establish(broker.addr, &env.ca, &member, Binding::Exporter)
             .await
             .err(),
-        Some(Outcome::PolicyDenied)
+        Some(Outcome::NotAdmitted)
     );
     broker.stop().await;
 }
