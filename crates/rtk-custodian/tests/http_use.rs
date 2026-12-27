@@ -4754,10 +4754,14 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
     c.pin_feed(broker.verifying_key()).unwrap();
     stale().await;
     let start = ask().await;
+    // Two uses fetch the same challenge. The first advances custody before
+    // the second reply reaches the gate, even before verification begins.
+    let concurrent = ask().await;
+    assert_eq!(concurrent.nonce, start.nonce);
     let other = SigningKey::generate(&mut OsRng, KeyClass::Broker);
     assert!(matches!(
         answer_gate(c, page(&start, &other, 1, true, vec![])).await,
-        GateAnswer::Refused(_)
+        GateAnswer::Refused(Outcome::SignatureInvalid)
     ));
     assert!(matches!(
         answer_gate(c, page(&start, &broker, 1, false, vec![])).await,
@@ -4765,6 +4769,16 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
     ));
     let next = ask().await;
     assert_eq!(next.cursors[0].position, 1);
+    assert!(matches!(
+        answer_gate(c, page(&concurrent, &other, 2, true, vec![])).await,
+        GateAnswer::Refused(Outcome::SignatureInvalid)
+    ));
+    assert!(matches!(
+        answer_gate(c, page(&concurrent, &broker, 2, true, vec![])).await,
+        GateAnswer::Refused(Outcome::PolicyInputStale)
+    ));
+    assert_eq!(ask().await, next);
+    stale().await;
     let mut skipped = next.clone();
     skipped.cursors[0].position = 2;
     assert!(matches!(
