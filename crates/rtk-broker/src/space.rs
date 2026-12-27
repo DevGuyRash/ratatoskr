@@ -3504,9 +3504,13 @@ where
                         .await?;
                     continue;
                 }
-                if claim.claim.is_some() {
+                if claim.claim.is_some_and(|holder| holder.valid_at(now)) {
+                    claim.cancellation = Some(CancellationEvidence::Shared);
+                    txn.put(StateTable::Registers, claim_key(id), encode(&claim)?)
+                        .await?;
                     continue;
                 }
+                claim.cancellation = None;
                 claim.closed_at = Some(now);
                 txn.put(StateTable::Registers, claim_key(id), encode(&claim)?)
                     .await?;

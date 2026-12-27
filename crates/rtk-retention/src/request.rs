@@ -97,6 +97,18 @@ impl RequestParties {
         )
     }
 
+    /// Apply an authorized cancellation of this request or a shared
+    /// ancestor. Return whether this is a new operational close.
+    pub fn cancel(&mut self, at: Timestamp) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.stopping = self.transition(StateChange::Cancel, Generation(0), at)
+            == StateChange::CancelDescendants;
+        self.closed = !self.stopping;
+        self.closed
+    }
+
     /// Replay a sequenced transition, resolving appointments against the exact signer.
     /// The sequencer fences concurrent claims. A higher generation in its log
     /// supersedes the old lease even before news of a revocation arrives.
@@ -210,11 +222,7 @@ impl RequestParties {
                 if self.requester.1 != author.principal {
                     return false;
                 }
-                if !self.closed {
-                    self.stopping =
-                        self.transition(change, generation, at) == StateChange::CancelDescendants;
-                    self.closed = !self.stopping;
-                }
+                self.cancel(at);
                 true
             }
             StateChange::Complete | StateChange::Cancel => {

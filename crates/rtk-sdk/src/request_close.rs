@@ -235,9 +235,12 @@ pub(crate) fn record(
             {
                 pending.push(id);
                 let child = crate::request::key(space, id);
-                if let Some(party) = ctx.tx.get::<RequestParties>(PARTIES, &child)?
-                    && party.holder().is_none()
-                {
+                let Some(mut party) = ctx.tx.get::<RequestParties>(PARTIES, &child)? else {
+                    continue;
+                };
+                let closed = party.cancel(at);
+                ctx.tx.put(PARTIES, &child, &party)?;
+                if closed {
                     force(ctx.tx, space, id, annotated.header_digest, at)?;
                     // A local stop alone never closes a child across a cut.
                     // Both live and header-only cancellations use these edges.
