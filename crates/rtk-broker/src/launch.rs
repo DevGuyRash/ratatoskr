@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::succession::fresh;
+use futures::FutureExt;
 use rtk_env::{Clock, SystemClock};
 use rtk_kt::OperatorStatement;
 use rtk_net::tls::TlsIdentity;
@@ -384,7 +385,7 @@ enum Job {
         metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
     },
     Inspect(rtk_types::SpaceId, Option<Box<fresh::Assembly>>),
-    Install(crate::succession::Appointment),
+    Install(Box<crate::succession::Appointment>),
     Open(Box<rtk_proto::Signed<fresh::Opening>>),
 }
 enum Opened {
@@ -492,7 +493,7 @@ pub async fn take_over(
     config: &BrokerConfig,
     decision: crate::succession::Appointment,
 ) -> BrokerResult<()> {
-    match offline(config, Job::Install(decision)).await? {
+    match offline(config, Job::Install(Box::new(decision))).await? {
         Opened::Installed => Ok(()),
         _ => Err(BrokerError::Failed("expected appointment")),
     }
@@ -844,6 +845,7 @@ where
                 &path,
                 *opening,
             )
+            .boxed()
             .await?;
             Ok(Opened::Receipt(Box::new(receipt)))
         }
@@ -853,7 +855,7 @@ where
                 &journals,
                 &leases,
                 &keys,
-                Some(decision),
+                Some(*decision),
                 &SystemClock,
                 &mut audit,
                 &blobs,

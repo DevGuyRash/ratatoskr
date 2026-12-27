@@ -185,12 +185,13 @@ async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
         .apply_initial_broker_notice(initial)
         .await
         .unwrap();
+    let request = RequestId::from_bytes([169; 16]);
     let stale: NoticeDeliver = notice(
         &pki,
         space,
         2,
         Notice::BudgetSettled {
-            request: RequestId::from_bytes([169; 16]),
+            request,
             ledger: "generation-fence".into(),
             settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
         },
@@ -279,7 +280,6 @@ async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
         member.endpoint.space_info(space).await.unwrap().cursor,
         Seq(2)
     );
-    let request = RequestId::from_bytes([169; 16]);
     let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
     let expected = member
         .endpoint

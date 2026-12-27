@@ -7,9 +7,7 @@ mod rules;
 use super::{INSPECTION_LIFETIME, VOTE, ballot_ready, membership, refused};
 use crate::endpoint::Ctx;
 use crate::store::{Tx, kind};
-use crate::{
-    Endpoint, Result, SdkError, SpaceState, TypedDecision, ceremony, receive, sequencer, space,
-};
+use crate::{Endpoint, Result, SpaceState, TypedDecision, ceremony, receive, sequencer, space};
 use rtk_broker::succession::{
     Devices, HistoryGap, Offer,
     fresh::{Ballot, Certificate, History, Plan, Signers},
