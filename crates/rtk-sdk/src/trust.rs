@@ -479,6 +479,31 @@ impl Endpoint {
         Ok(changed)
     }
 
+    /// Restore the founder's offline succession at its installed anchor (§18.6).
+    /// Keep any further steps already verified by the running endpoint.
+    pub async fn remember_installed_rotations(
+        &self,
+        org: OrgId,
+        mut path: Vec<OrgRootStatement>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let mut cursor=installed(ctx.tx,&ctx.inner.trust,org)?;
+            for step in path.iter().rev(){
+                let OrgRootStatement::Rotation{rotation}=step else { return Err(Outcome::PolicyDenied.into()) };
+                if !cursor.ends_here(step){return Err(Outcome::PolicyDenied.into());}
+                cursor=cursor.before(rotation);
+            }
+            let mut held=live(ctx.tx,&ctx.inner.trust,org)?;
+            if !held.rotations.starts_with(&path) {
+                let generation=installed(ctx.tx,&ctx.inner.trust,org)?.generation();
+                path.extend(held.rotations.into_iter().filter(|s|matches!(s,OrgRootStatement::Rotation{rotation} if rotation.rotation.generation>generation)));
+                held.rotations=path;
+                ctx.tx.put(kind::ORG_ROOT,org.as_bytes(),&held)?;
+            }
+            Ok(())
+        }).await
+    }
+
     /// Follow what the broker holds about the roots pinned here. Each statement proves itself;
     /// one that does not apply to a root as it is pinned here is passed over. Returns the orgs the
     /// broker says it does not serve: nothing was learned about their roots.

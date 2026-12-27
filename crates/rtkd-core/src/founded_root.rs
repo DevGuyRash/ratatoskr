@@ -638,6 +638,12 @@ fn leave_for_good(count: usize, own: &[&str]) -> String {
 
 /// Take `reissue` on at `endpoint`: its own credential and those it knows of others.
 pub(crate) async fn take_on(endpoint: &rtk_sdk::Endpoint, reissue: &Reissue) -> Result<()> {
+    if !reissue.rotations.is_empty() {
+        endpoint
+            .remember_installed_rotations(reissue.anchor.org, reissue.rotations.clone())
+            .await
+            .map_err(domain)?;
+    }
     if reissue.credentials.is_empty() && reissue.rotations.is_empty() {
         return Ok(());
     }

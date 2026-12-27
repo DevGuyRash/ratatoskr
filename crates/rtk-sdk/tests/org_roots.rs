@@ -129,6 +129,24 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
     let rotated = alice.endpoint.org_root(pki.org).await.unwrap();
     assert_eq!(rotated.key(), new_root.verifying_key());
     assert_eq!(rotated.generation(), 1);
+    // A founder restarting from the final offline pin has not relayed
+    // anything. The signed path preserves its partner list on first open.
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = pki.config(std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new()), 9380);
+    config.trust.org_roots[0] = rotated.clone();
+    let store = rtk_store::EndpointStore::open(&dir.path().join("pin.db")).unwrap();
+    let restarted = rtk_sdk::Endpoint::create(store, config).await.unwrap();
+    let list = pki.partners(vec![
+        pki.separate_org(9)
+            .connection("127.0.0.1:9443".parse().unwrap(), vec![1; 32]),
+    ]);
+    assert!(restarted.trust_partners(Some(list.clone())).await.is_err());
+    restarted
+        .remember_installed_rotations(pki.org, vec![statement])
+        .await
+        .unwrap();
+    restarted.trust_partners(Some(list)).await.unwrap();
+    assert_eq!(restarted.partners().await.unwrap().unwrap().len(), 1);
     // The member of the shared space applies the relayed rotation.
     eventually(&bob.endpoint, || async {
         bob.endpoint
