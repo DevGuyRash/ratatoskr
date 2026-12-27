@@ -804,13 +804,6 @@ pub(crate) fn send_envelope(
 /// As [`queue`], for wake targets that were checked when they were named. The sequencer's answer
 /// names one that has left since.
 pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
-    if let Payload::Secret(secret) = &compose.payload {
-        for envelope in &secret.envelopes {
-            if let Some(recipient) = crate::facts::principal_of(ctx.tx, envelope.device)? {
-                crate::secret_consent::require_recipient(ctx, recipient)?;
-            }
-        }
-    }
     crate::ops::prepare_quote(ctx, &mut compose)?;
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);
@@ -818,6 +811,23 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     let reply_depth = crate::ops::prepare_reply(ctx, &compose)?;
     crate::mention::prepare(ctx, &mut compose)?;
     let record = space::load(ctx.tx, compose.space)?;
+    if let Payload::Secret(secret) = &compose.payload {
+        // A bridge activates its own platform credential in its solo space (§17.5).
+        // The exception covers only this device, never an offer to another holder.
+        let me = ctx.principal()?;
+        let local = matches!(record.group.membership, rtk_mls::MembershipLock::Solo(owner) if owner == me)
+            && secret.authority.as_ref().is_some_and(|authority| {
+                authority.statement.creator == me && authority.statement.device == ctx.inner.device
+            });
+        for envelope in &secret.envelopes {
+            if local && envelope.device == ctx.inner.device {
+                continue;
+            }
+            if let Some(recipient) = crate::facts::principal_of(ctx.tx, envelope.device)? {
+                crate::secret_consent::require_recipient(ctx, recipient)?;
+            }
+        }
+    }
     space::require_sendable(&record)?;
     check_mechanisms(ctx, &record, &compose.payload, &compose.refs)?;
     crate::egress::check_send(ctx, compose.space, &compose.payload)?;

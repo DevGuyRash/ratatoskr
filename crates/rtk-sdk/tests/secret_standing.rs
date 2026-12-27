@@ -471,3 +471,42 @@ async fn ending_a_secret_whose_message_may_be_out_does_not_break_the_space() {
         client.close().await;
     }
 }
+
+/// A service can activate its own platform credential in its solo space (§17.5).
+/// Even the same device is not a gift recipient in an ordinary space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridges_local_credential_is_not_a_shared_gift() {
+    use rtk_policy::SpaceTemplate;
+    use rtk_sdk::SpaceKind;
+    let world = Deployment::start().await;
+    let bridge = world
+        .member(
+            8021,
+            PrincipalKind::Service,
+            rtk_types::KeyCustody::OperatedBy("Partner Bridges".parse().unwrap()),
+        )
+        .await;
+    let client = world.client(&bridge).await;
+    let endpoint = &bridge.endpoint;
+    let solo = endpoint
+        .create_space(world.pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    world.publish(&bridge, &client, solo).await;
+    let (payload, _) = sealed(&bridge, solo, 71, 1, &[&bridge]).await;
+    post((&bridge, &client), solo, payload).await;
+
+    let team = endpoint
+        .create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    world.publish(&bridge, &client, team).await;
+    let (payload, _) = sealed(&bridge, team, 72, 1, &[&bridge]).await;
+    let thread = endpoint.space_info(team).await.unwrap().main_thread;
+    let compose = rtk_sdk::Compose::new(team, thread, rtk_proto::Payload::Secret(payload));
+    assert_eq!(
+        endpoint.send(compose).await.unwrap_err().outcome(),
+        Outcome::UnsupportedForRecipient
+    );
+    close_broker_client(client).await;
+}
