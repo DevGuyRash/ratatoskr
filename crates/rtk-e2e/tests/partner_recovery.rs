@@ -448,3 +448,119 @@ async fn journey(case: Return) {
     s1.shutdown().await.unwrap();
     s2.shutdown().await.unwrap();
 }
+
+/// §19. A backup can predate the change of log name. A partial copy still
+/// proves the existence of a later entry even though it cannot supply it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn later_heads_under_a_newer_log_name() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let ca = PeerCa::new();
+    let other = Org::new(false);
+    let home = Site::main(&env, &ca, "owner.peers.test", env.org.id, "owner.example");
+    let remote = Site::other(&env, &ca, "holder.peers.test", other.id, "holder.example").await;
+    let path = home.config(
+        &env,
+        &ca,
+        &[remote.as_peer(&ca)],
+        &[&env.org.anchor, &other.anchor],
+        "",
+    );
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "[journal.authority]",
+        "[journal]\nwitnessing = \"witnessing.rce\"\n[journal.authority]",
+    );
+    std::fs::write(&path, text).unwrap();
+    let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    let mut seed = [0; 32];
+    rtk_crypto::hkdf_sha256(
+        b"ratatoskr.broker.keys/1",
+        &env.seed,
+        b"ratatoskr.broker.kt-log",
+        &mut seed,
+    )
+    .unwrap();
+    let key =
+        rtk_kt::TransparencySigningKey::from_seed("rtk.broker.kt", rtk_kt::NoteRole::Log, &seed)
+            .unwrap();
+    let first = rtk_proto::JournalHead::genesis(rtk_proto::Scope::Deployment);
+    let known = witnessed(&[first], &key);
+    let pins = rtk_broker::witnessing::JournalWitnessing {
+        policy: known.policy.clone(),
+        origin: known.origin.clone(),
+        retained_heads: env.path("independent.rce"),
+        network: rtk_broker::witnessing::WitnessNetwork {
+            ca: vec![],
+            internal_destinations: vec![],
+        },
+    };
+    std::fs::write(
+        config.state.dir.join("witnessing.rce"),
+        rtk_codec::to_vec(&pins).unwrap(),
+    )
+    .unwrap();
+    let bytes = rtk_codec::to_vec(&known).unwrap();
+    std::fs::write(&pins.retained_heads, &bytes).unwrap();
+    let file = env.path("complete");
+    let record = [&(bytes.len() as u32).to_be_bytes()[..], &bytes].concat();
+    std::fs::write(&file, record.repeat(2)).unwrap();
+
+    let later = rtk_proto::JournalEntry::after(
+        &first,
+        Generation(1),
+        rtk_proto::DedupKey([42; 32]),
+        vec![1],
+    )
+    .unwrap()
+    .head();
+    let folder = env.path(&remote.stores.state).join("peer-heads");
+    std::fs::create_dir_all(&folder).unwrap();
+    let name = data_encoding::HEXLOWER.encode(home.id().as_bytes());
+    let mut offered = known.clone();
+    offered.origin = "owner.example/journals/2".into();
+    let log = cosigned_log(
+        &offered.origin,
+        &[rtk_kt::encode_journal_head(&later).unwrap()],
+        &key,
+    );
+    offered.authority[0] = rtk_kt::WitnessedJournalHead {
+        journal_head: later,
+        checkpoint: log.note,
+        kt_index: 0,
+        inclusion_proof: log.proofs[0].clone(),
+    };
+    std::fs::write(
+        folder.join(format!("{name}.rce")),
+        rtk_codec::to_vec(&offered).unwrap(),
+    )
+    .unwrap();
+    let holder = remote
+        .start(
+            &env,
+            vec![home.as_peer(&ca)],
+            Start {
+                trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+                ..Start::default()
+            },
+        )
+        .await;
+    let error = recover(&config, Source::File(&file))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&remote.name) && error.contains("ahead"),
+        "{error}"
+    );
+    assert!(!config.state.dir.join("partner-recovery.rce").exists());
+    let error = recover(&config, Source::Partner(&remote.name))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&remote.name)
+            && error.contains("different journal log")
+            && error.contains("backup"),
+        "{error}"
+    );
+    holder.stop().await;
+}

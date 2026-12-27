@@ -733,6 +733,11 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             )
             .await
             .map_err(|_| invalid())??;
+            if heads.origin != expected.origin {
+                return Err(BrokerError::Config(format!(
+                    "{name} offers a different journal log from this backup. Stay offline and use a backup and independent heads for that log, or find a compatible copy covering all verified positions"
+                )));
+            }
             if !coverage.caught_up || coverage.complete != Some(totals(&heads)?) {
                 let [a, e] = totals(&heads)?;
                 return Err(BrokerError::Config(format!(
@@ -753,10 +758,10 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
         }
     };
     let positions: std::collections::BTreeMap<_, _> = streams(&heads)
-        .map(|(kind, h)| ((kind, h.scope), h.position))
+        .map(|(kind, h)| ((kind, h.scope), h))
         .collect();
     for (kind, end) in streams(&expected) {
-        let claimed = positions.get(&(kind, end.scope)).copied().unwrap_or(0);
+        let claimed = positions.get(&(kind, end.scope)).map_or(0, |h| h.position);
         if claimed < end.position {
             return Err(BrokerError::MirrorGap {
                 kind: if kind { "evidence" } else { "authority" },
@@ -802,7 +807,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             if matches!(source, Source::Partner(name) if name==pin.name) {
                 continue;
             }
-            let Ok(Ok((_, other, coverage))) = tokio::time::timeout(
+            let Ok(Ok((_, mut other, coverage))) = tokio::time::timeout(
                 Duration::from_secs(15),
                 crate::federation::Fetch::connect(config, &pin.name, &keys),
             )
@@ -811,37 +816,42 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
                 unchecked.push(pin.name.clone());
                 continue;
             };
-            // join! polls both futures on one task. Never block its reader on
-            // another partner's per-scope signatures or local succession file.
+            // The signed journal positions remain evidence across log renames, even
+            // when this backup predates the succession. Verify each independently
+            // against our pins, off the task that drains the selected copy.
             let selected = heads.clone();
-            let state = config.state.dir.clone();
-            let key = keys.verifying_key();
-            let checked = tokio::task::spawn_blocking(move || {
-                if other.policy != selected.policy
-                    || other.log_key != selected.log_key
-                    || streams(&other).next().is_none()
-                    || (other.origin != selected.origin
-                        && steps(&state)
-                            .and_then(|history| check_origin(&key, &other, &selected, &history))
-                            .is_err())
-                    || other.check_extension(None, SystemClock.now()).is_err()
-                {
-                    return Ok::<_, BrokerError>(None);
+            let (other, partial) = tokio::task::spawn_blocking(move || {
+                let now = SystemClock.now();
+                let mut partial = false;
+                for list in [&mut other.authority, &mut other.evidence] {
+                    list.retain(|head| {
+                        let valid = rtk_kt::check_journal_mirror(
+                            head,
+                            &head.journal_head,
+                            &selected.policy,
+                            &head.checkpoint.head().origin,
+                            &selected.log_key,
+                            now,
+                        )
+                        .is_ok();
+                        partial |= !valid;
+                        valid
+                    });
                 }
-                boundary("comparing")?;
-                let extends = selected.check_after_succession(&other, SystemClock.now());
-                Ok(Some((other, extends)))
+                if streams(&other).next().is_some() {
+                    boundary("comparing")?;
+                }
+                Ok::<_, BrokerError>((other, partial))
             })
             .await
             .map_err(|_| BrokerError::Failed("partner comparison worker"))??;
-            let Some((other, extends)) = checked else {
+            if partial || streams(&other).next().is_none() {
                 unchecked.push(pin.name.clone());
-                continue;
-            };
+            }
             if let Some((kind, h)) = streams(&other).find(|(kind, h)| {
                 positions
                     .get(&(*kind, h.scope))
-                    .is_none_or(|pos| *pos < h.position)
+                    .is_none_or(|end| end.position < h.position)
             }) {
                 return Err(BrokerError::Config(format!(
                     "{} is ahead at {} {:?} position {}. It reports {coverage}. Preserve all copies and stay offline until one covers every verified position",
@@ -857,7 +867,13 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
                     pin.name
                 ))
             };
-            extends.map_err(contradicts)?;
+            if streams(&other).any(|(kind, h)| {
+                positions
+                    .get(&(kind, h.scope))
+                    .is_some_and(|end| end.generation < h.generation)
+            }) {
+                return Err(contradicts(invalid()));
+            }
             include(&other, Some(&pin.name)).map_err(contradicts)?;
         }
         Ok::<_, BrokerError>(unchecked)
