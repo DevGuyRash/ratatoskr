@@ -9,6 +9,11 @@
 //!   nothing and it vouches for its state to nobody. What it lacks beside that holds nothing up.
 //!   People go on in either case. The header does not say whether a control belongs to the space's
 //!   state, so the device asks for a copy of everything it lacks.
+//! * **A control it read and cannot judge counts as one it lacks.** That is a grant under a key it
+//!   knows nothing of, where it lacks anything from before it: the certificate of the key takes nothing away and is no
+//!   hole. Everything else that rights follow from is one. So as long as there is no hole, this device
+//!   knows everybody's rights as the members do, and what somebody without a right sends is void
+//!   whatever is missing, and holds up nobody.
 //! * **Only the content ends it.** The signed header commits to it, so a copy proves itself, whoever
 //!   hands it over. Nobody's word does, nor silence, nor time, nor that all say they lack it too.
 //! * **A copy takes effect in its place.** The state from before the first gap is kept, and what was
@@ -225,6 +230,12 @@ pub(crate) fn hole(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Seq>> {
 pub(crate) fn any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(gaps(tx, space)?.values().any(|gap| !gap.agreed))
 }
+/// Whether the control at `seq` may rest on one this device lacks, which then stands before it. That
+/// a member stated the same state since does not count: it is one member's word.
+pub(crate) fn any_before(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
+    let gaps = gaps(tx, space)?;
+    Ok(tx.exists(MORE, space.as_bytes())? || gaps.range(..seq).next().is_some())
+}
 /// A holder that lacks nothing stated the state this device held at the start of `epoch`. What was
 /// missing before that made no difference, unless it is a hole: that one ends by its content alone.
 pub(crate) fn agreed(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
@@ -323,16 +334,16 @@ fn took_back(
 /// Refuse a commit of this device that rests on a right while it may have lost that right without
 /// hearing of it: the members would reject the commit, and the space would stop (§4.3).
 ///
-/// Only what never reached it holds one up. What reached it and did not open took nobody's right
-/// where the host is honest, because it opened for no other member either, and any member could hold
-/// up its own removal with it. Nor does it hold one up for good: whoever read the change had
-/// [`UNTIL`] to hand it over, and a host could otherwise leave a space without anybody who can admit
-/// or remove somebody.
+/// Only what never reached it holds one up, the hole or what the hole cannot be judged without. What
+/// reached it and did not open took nobody's right where the host is honest, because it opened for no
+/// other member either, and any member could hold up its own removal with it. Nor does it hold one up
+/// for good: whoever read the change had [`UNTIL`] to hand it over, and a host could otherwise leave a
+/// space without anybody who can admit or remove somebody.
 pub(crate) fn require_rights_known(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     if hole(ctx.tx, space)?.is_some()
         && gaps(ctx.tx, space)?
             .values()
-            .any(|gap| gap.hole && !gap.received && !gap.waited(ctx.now))
+            .any(|gap| !gap.received && !gap.waited(ctx.now))
     {
         return Err(SdkError::MayBeBehind);
     }
@@ -364,8 +375,10 @@ pub(crate) fn note(
         false => None,
     };
     let takes_away = sender.is_none() || header.statement.op_class == OpClass::Control;
-    // What is of the space's state goes to every member.
-    if !takes_away && matches!(header.statement.audience, Audience::Principals(_)) {
+    // What is of the space's state goes to every member, though it may name each of them.
+    if !takes_away
+        && !state_control::is_for_all(&header.statement.audience, &space::roster(ctx, space)?)
+    {
         return Ok(());
     }
     // What an earlier hole changed may have given its sender the right.
@@ -808,20 +821,24 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
             // This device cannot judge it now either. What was there stays.
             return Err(Outcome::PolicyInputStale.into());
         }
+        // What follows no longer waits for it.
+        close(ctx.tx, space, seq)?;
         let last = space::load(ctx.tx, space)?.cursor;
-        judge_again(
+        return judge_again(
             ctx,
             space,
             seq.0.saturating_add(1)..last.0.saturating_add(1),
-        )?;
-    } else if !receive::take_copy(ctx, copy)? {
+        );
+    }
+    if !receive::take_copy(ctx, copy)? {
         return Err(Outcome::PolicyInputStale.into());
     }
     close(ctx.tx, space, seq)
 }
 
 /// Judge the controls of the space's state at `positions` once more, in their order and at their
-/// times, on the state as it is now. No commit lies among them.
+/// times, on the state as it is now. No commit lies among them. One that this device read and could not
+/// judge before is a gap no longer if it can now.
 fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64>) -> Result<()> {
     for position in positions {
         let key = seq_key(space, Seq(position));
@@ -829,13 +846,13 @@ fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64
             continue;
         };
         if held.header.statement.kind != Kind::Control
-            || ctx.tx.exists(MISSED, &key)?
             || matches!(held.status, MessageStatus::Commit | MessageStatus::Burned)
         {
             continue;
         }
+        let missed = ctx.tx.exists(MISSED, &key)?;
         let Some(plaintext) = receive::message_body(ctx.tx, space, Seq(position))? else {
-            if held.has_content() {
+            if held.has_content() && !missed {
                 return Err(Outcome::PolicyInputStale.into());
             }
             continue;
@@ -847,8 +864,11 @@ fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64
             continue;
         }
         let judged = receive::judge_again(ctx, &held.annotation, &held.header, &body)?;
-        if ctx.unjudged.take() {
-            return Err(Outcome::PolicyInputStale.into());
+        match (ctx.unjudged.take(), missed) {
+            (true, true) => continue,
+            (true, false) => return Err(Outcome::PolicyInputStale.into()),
+            (false, true) => close(ctx.tx, space, Seq(position))?,
+            (false, false) => {}
         }
         if held.status == MessageStatus::Own {
             continue;

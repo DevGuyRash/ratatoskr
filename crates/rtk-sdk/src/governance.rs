@@ -1336,6 +1336,7 @@ pub(crate) fn apply_grant_issuance(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     author: &Author,
+    seq: Seq,
     bytes: &[u8],
 ) -> Result<()> {
     let Conferral {
@@ -1349,7 +1350,16 @@ pub(crate) fn apply_grant_issuance(
     }
     author.made(&signed, issuance.issuer, issuance.device)?;
     let roster = space::roster(ctx, space)?;
-    let issuer = crate::capability::certified(&record, &capability_of(issuance)?)?;
+    let issuer = crate::capability::certified(&record, &capability_of(issuance)?);
+    // The certificate of the key may be what this device went on without. Where the issuer may not grant
+    // this, it is void whoever certified the key.
+    if issuer.is_err()
+        && record.policy.stands_behind(issuance, ctx.now)
+        && crate::missed::any_before(ctx.tx, space, seq)?
+    {
+        ctx.unjudged.set(true);
+    }
+    let issuer = issuer?;
     check_grant_issuance(ctx, &record, &roster, issuance, issuer, &postures)?;
     record.policy.forget_expired(ctx.now);
     // A grant that can never count again is not carried: expired at this sequenced position, or
@@ -1471,8 +1481,10 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
 }
 
 /// Whether the state `now` can have come from `last`, the one this device held in the same space
-/// when it stopped: nothing in it is older, and whoever signed a document new to this device held
-/// the right to, in `last` or by documents already accepted here.
+/// when it stopped: nothing in it is older, and whoever signed a role or a policy new to this device
+/// held the right to, in `last` or by documents already accepted here. Grants are not asked for that:
+/// the members keep one whose issuer's right ran out, and it counts only while its issuer could give
+/// it ([`SpacePolicy::stands_behind`]).
 ///
 /// A device that returns to a space takes its state from one member. What the log would have shown
 /// it, who was entitled to each change, it cannot see any more, so this member could hand itself a
@@ -1571,12 +1583,7 @@ pub(crate) fn continues(
             return Ok(false);
         }
     }
-    let granted = |grant: &&Signed<GrantIssuance>| !old.grants.contains(grant);
-    Ok(new
-        .grants
-        .iter()
-        .filter(granted)
-        .all(|grant| known.stands_behind(&grant.statement, at)))
+    Ok(true)
 }
 
 /// The audited record of a role version this endpoint applied or was given.

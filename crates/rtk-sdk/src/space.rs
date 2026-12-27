@@ -595,14 +595,19 @@ impl SpacePolicy {
             && self.permitted(principal, right)
     }
 
-    /// Whether a control of `principal` can have stopped somebody else at `now` or taken a right from
-    /// them. Anybody else's can take back only what they gave, or end what they or a call of theirs
-    /// began.
+    /// Whether a control of `principal` can have stopped somebody else at `now`, taken a right from
+    /// them, or changed what such a control of others is judged by: listing the space takes a policy
+    /// generation, and whoever missed it refuses every later one. Anybody else's can take back only
+    /// what they gave, or end what they or a call of theirs began. There are two exceptions, and
+    /// neither stops anybody's agents or changes a right: whoever holds `bridge:attach` may end
+    /// anybody's attachment of a bridge, and whoever may create a join link anybody's link of that
+    /// level.
     pub(crate) fn may_restrict_others(&self, principal: PrincipalId, now: Timestamp) -> bool {
         principal == self.creator
             || [
                 "andon",
                 "space:admin",
+                "list",
                 "role:create",
                 "role:edit",
                 "grant:issue",

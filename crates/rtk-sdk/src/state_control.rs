@@ -193,6 +193,14 @@ pub(crate) enum Effect {
     Added,
 }
 
+/// Whether what is addressed to `audience` goes to everybody in `roster`.
+pub(crate) fn is_for_all(audience: &Audience, roster: &[DeviceCertificate]) -> bool {
+    match audience {
+        Audience::ThreadSubscribers => true,
+        Audience::Principals(named) => roster.iter().all(|m| named.contains(&m.principal)),
+    }
+}
+
 /// Every member receives the control, and it says nothing beside itself that a member could judge
 /// by its own history.
 fn check_form(
@@ -201,11 +209,7 @@ fn check_form(
     roster: &[DeviceCertificate],
 ) -> Result<()> {
     let header = &header.statement;
-    let everyone = match &header.audience {
-        Audience::ThreadSubscribers => true,
-        Audience::Principals(named) => roster.iter().all(|m| named.contains(&m.principal)),
-    };
-    if !everyone {
+    if !is_for_all(&header.audience, roster) {
         return Err(Outcome::PolicyDenied.into());
     }
     if header.burn_class != HeaderBurnClass::default()
@@ -299,7 +303,7 @@ pub(crate) fn apply(
             crate::governance::apply_role_edit(ctx, space, &author, seq, bytes)?
         }
         crate::governance::GRANT_CONTROL => {
-            crate::governance::apply_grant_issuance(ctx, space, &author, bytes)?;
+            crate::governance::apply_grant_issuance(ctx, space, &author, seq, bytes)?;
             Effect::Added
         }
         crate::governance::GRANT_REVOKE_CONTROL => {
