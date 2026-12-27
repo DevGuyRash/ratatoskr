@@ -279,7 +279,7 @@ impl Sent {
                 return Ok(Some(IntroductionStatus::Pending));
             }
             // It is for after they are out.
-            Phase::Seal(_)
+            Phase::Seal(_) | Phase::Close(Next::Again)
                 if permission::waits_for_removal(ctx, space, recipient, &self.invitation)? =>
             {
                 return Ok(Some(IntroductionStatus::Pending));
@@ -1561,9 +1561,21 @@ impl Endpoint {
         let (id, space, recipient) = (sent.id, sent.space, sent.recipient);
         let org = self.homed_at(recipient).await?;
         let submit = async |step| submit(client, org, recipient, id, step).await;
-        let own = self
-            .run(move |ctx| Ok(recipient == ctx.principal()?))
+        // Decide before reading cards. An old roster can show every device
+        // inside, or just some of them. Neither answers a later invitation.
+        let invitation = sent.invitation;
+        let sealing = matches!(sent.phase, Phase::Seal(_));
+        let (own, waiting) = self
+            .run(move |ctx| {
+                Ok((
+                    recipient == ctx.principal()?,
+                    sealing && permission::waits_for_removal(ctx, space, recipient, &invitation)?,
+                ))
+            })
             .await?;
+        if waiting {
+            return Ok(None);
+        }
         // Another member brought the recipient in meanwhile.
         let brought_in = match sent.phase {
             _ if sent.joined => false,
@@ -1586,13 +1598,7 @@ impl Endpoint {
                 .await;
         }
         // What was asked ended here: the other side is not left with a question nobody waits for.
-        let (invitation, asks) = (
-            sent.invitation,
-            matches!(
-                sent.phase,
-                Phase::Seal(_) | Phase::Submit(_) | Phase::Answer
-            ),
-        );
+        let asks = sealing || matches!(sent.phase, Phase::Submit(_) | Phase::Answer);
         if asks
             && !self
                 .run(move |ctx| permission::is_open(ctx, space, recipient, &invitation))
@@ -1603,7 +1609,6 @@ impl Endpoint {
                 .settle_introduction(sent.at(Phase::Close(Next::Report(over))))
                 .await;
         }
-        let given = sent.invitation;
         let next = match &sent.phase {
             Phase::Done(_) | Phase::Unheard(_) | Phase::Remove(..) => return Ok(None),
             Phase::Seal(invitation) => {
@@ -1629,17 +1634,15 @@ impl Endpoint {
                     None if self.own_device_outside(space, recipient).await? => return Ok(None),
                     // One that refused is still being taken out, and is asked after that.
                     None if self.refused_inside(space, recipient).await? => return Ok(None),
-                    // They are on their way out, and are asked once they are.
-                    None if self
-                        .run(move |ctx| {
-                            permission::waits_for_removal(ctx, space, recipient, &given)
-                        })
-                        .await? =>
-                    {
-                        return Ok(None);
-                    }
                     // Every device it has here is in.
-                    None if own || sent.joined => Phase::Done(IntroductionStatus::Accepted),
+                    None if own
+                        || (sent.joined
+                            && self
+                                .run(move |ctx| has_member(ctx, space, recipient))
+                                .await?) =>
+                    {
+                        Phase::Done(IntroductionStatus::Accepted)
+                    }
                     None => return Err(Outcome::PolicyInputStale.into()),
                 }
             }
@@ -2082,6 +2085,18 @@ impl Endpoint {
             .await?;
         // Nothing to learn, which wakes nobody who waits for a change.
         if outside.is_empty() {
+            // Test scheduling only. Let the receiver apply a committed leave
+            // after the roster read, before this caller uses its result.
+            #[cfg(feature = "test-support")]
+            if rtk_env::failpoints::eval("introduction.hold_empty_roster").is_err() {
+                rtk_env::failpoints::set(
+                    "introduction.read_empty_roster",
+                    rtk_env::failpoints::Action::Error,
+                );
+                while rtk_env::failpoints::eval("introduction.hold_empty_roster").is_err() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
             return Ok(None);
         }
         let keys = self

@@ -1376,6 +1376,104 @@ async fn an_invitation_made_while_a_removal_is_under_way_counts() {
     team.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_waits_even_when_another_device_is_already_outside() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7511, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("Bob joins", async || team.is_in(BOB).await)
+        .await;
+    team.settled(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let phone = team.link(BOB, 7519).await;
+    team.consult_log().await;
+    let alice = &team.members[ALICE].endpoint;
+    let bob = team.members[BOB].principal;
+    let nobody = Held::failing();
+    team.members[BOB]
+        .endpoint
+        .request_space_leave(team.space)
+        .await
+        .unwrap();
+    team.clients[BOB].flush();
+    sdk::eventually(alice, || async {
+        alice.is_departing(team.space, bob).await.unwrap()
+    })
+    .await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let entries = alice.sent_introductions().await.unwrap();
+    let sent = entries.iter().find(|s| s.recipient == bob).unwrap();
+    assert!(!sent.submitted, "the invitation is for after Bob leaves");
+    assert_eq!(sent.status, IntroductionStatus::Pending);
+    drop(nobody);
+    sdk::eventually(alice, || async { team.size(ALICE).await == 1 }).await;
+    team.until("both devices return", async || {
+        team.is_in(BOB).await && team.is_in(phone).await
+    })
+    .await;
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(feature = "test-support")]
+async fn a_leave_lands_between_reading_the_roster_and_finishing_the_invitation() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7501, 3).await;
+    for who in [BOB, CAROL] {
+        team.invite(ALICE, who).await;
+        team.until("the join", async || team.is_in(who).await).await;
+        team.settled(ALICE, who).await;
+    }
+    team.pass(ALICE).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    let bob = team.members[BOB].principal;
+    let nobody = Held::failing();
+    team.members[BOB]
+        .endpoint
+        .request_space_leave(team.space)
+        .await
+        .unwrap();
+    team.clients[BOB].flush();
+    sdk::eventually(alice, || async {
+        alice.is_departing(team.space, bob).await.unwrap()
+    })
+    .await;
+    team.invite(ALICE, BOB).await;
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    {
+        let pause = Held::at("introduction.hold_empty_roster", Action::Error);
+        let pass = team.pass(ALICE);
+        tokio::pin!(pass);
+        let entered = async {
+            while failpoints::eval("introduction.read_empty_roster").is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // A driver that defers before reading cards can finish this pass immediately.
+        let paused = tokio::select! {
+            () = entered => true,
+            result = &mut pass => { result.unwrap(); false },
+            () = tokio::time::sleep(sdk::WAIT) => panic!("no decision"),
+        };
+        drop(nobody);
+        sdk::eventually(alice, || async { team.size(ALICE).await == 2 }).await;
+        drop(pause);
+        failpoints::remove("introduction.read_empty_roster");
+        if paused {
+            pass.await.unwrap();
+        }
+    }
+    team.until("Bob returns", async || {
+        team.is_in(BOB).await && team.size(ALICE).await == 3
+    })
+    .await;
+    team.close().await;
+}
+
 /// Bob asks to leave, and Alice invites him again while her device takes him out. Carol's device
 /// carries his leave out first: it is the removal Alice's invitation came after, so Bob returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
