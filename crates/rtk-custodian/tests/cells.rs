@@ -57,6 +57,11 @@ fn veiled_policy(creator: &Creator, custodian: &Custodian, env: &Env) -> UsePoli
     )
 }
 
+// A raw random byte string may contain a newline and be ineligible for veiled token use.
+fn token_value() -> Vec<u8> {
+    format!("acme_{}", data_encoding::HEXLOWER.encode(&random32())).into_bytes()
+}
+
 fn symbol(output: &[u8]) -> u64 {
     u64::from_be_bytes(output[..8].try_into().unwrap())
 }
@@ -71,7 +76,7 @@ async fn a_veiled_run_releases_one_charged_symbol_and_nothing_else() {
     let custodian = custodian_with_cells(&env, seen.clone(), 2).await;
     let creator = Creator::new(1);
     let policy = veiled_policy(&creator, &custodian, &env);
-    let value = format!("acme_{}", data_encoding::HEXLOWER.encode(&random32())).into_bytes();
+    let value = token_value();
     import(&custodian, &creator, &policy, &value, env.now()).await;
     let cell = Cell::register(&custodian, env.now()).await;
     let run = || {
@@ -149,7 +154,7 @@ async fn unavailable_program_refuses_before_any_observation() {
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let policy = veiled_policy(&creator, &custodian, &env);
-    import(&custodian, &creator, &policy, &random32(), env.now()).await;
+    import(&custodian, &creator, &policy, &token_value(), env.now()).await;
     let cell = Cell::register(&custodian, env.now()).await;
     let call = cell.call(
         &creator,
@@ -181,7 +186,7 @@ async fn timed_use(start: u64, run: u64, result: u64, expected: Option<u64>) -> 
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let policy = veiled_policy(&creator, &custodian, &env);
-    import(&custodian, &creator, &policy, &random32(), env.now()).await;
+    import(&custodian, &creator, &policy, &token_value(), env.now()).await;
     let cell = Cell::register(&custodian, env.now()).await;
     let call = cell.call(
         &creator,
