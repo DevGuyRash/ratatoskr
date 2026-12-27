@@ -454,8 +454,9 @@ async fn lowered_before_a_webhook_gets_it(while_queued: bool) {
     alice.abort();
     bob.abort();
 
-    // Without a network, the broker hands the webhook nothing yet.
+    // While the member is connected its webhook gets nothing, and it asks for nothing itself.
     let broker = env.start(options(None)).await;
+    let bob = Client::connect(broker.addr, &env.ca, &member).await;
     let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
     let sent = send_text(&mut alice, space, 1, b"from before the ceiling").await;
     let sent = sent.annotation.statement;
@@ -482,8 +483,9 @@ async fn lowered_before_a_webhook_gets_it(while_queued: bool) {
         lower(&mut alice).await;
     }
     broker.stop().await;
-    alice.abort();
-    carol.abort();
+    for client in [alice, bob, carol] {
+        client.abort();
+    }
 
     // It writes down whom it hands a message before it asks whether the message is still there.
     let mut key = Vec::new();
