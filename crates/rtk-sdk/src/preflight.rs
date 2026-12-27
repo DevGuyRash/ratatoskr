@@ -598,6 +598,16 @@ fn evaluate_in(
         }
         _ => (SnapshotSource::CacheOnly, None),
     };
+    let mut inherited = crate::authority::constraints_on(&record, me, ctx.now);
+    if matches!(kind, ActionKind::Text(_)) {
+        // Ordinary text is delivered even if its wake is reduced (§11.2). The role
+        // ceiling already applies through WakeSnapshot. Keep independently inherited
+        // ceilings, even when a role carries the same value, and all capability checks.
+        inherited.retain(|constraint| {
+            !matches!(constraint, rtk_policy::Constraint::WakeCeiling(_))
+                || rules.inherited.as_set().contains(constraint)
+        });
+    }
     let mut snapshot = PolicySnapshot {
         id: rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
             space,
@@ -616,9 +626,7 @@ fn evaluate_in(
             role_rights: rights,
             grants,
             token,
-            inherited: rtk_policy::InheritedConstraints::new(crate::authority::constraints_on(
-                &record, me, ctx.now,
-            )),
+            inherited: rtk_policy::InheritedConstraints::new(inherited),
             restrictions,
             member,
             minimums: Some(rules.minimums),
