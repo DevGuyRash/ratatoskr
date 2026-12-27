@@ -720,6 +720,8 @@ async fn redemption_after_restart() {
     logged();
     let mut world = World::peered().await;
     let (alice, bob) = seated(&world).await;
+    // The shipped daemon registers its initial generation before doing any offline work.
+    bob.client.register_endpoint_state().await.unwrap();
     let carol = seat_in(&world, true, 9103).await;
     let [a, b] = world.partners();
     alice.member.endpoint.trust_partners(Some(a)).await.unwrap();
@@ -792,6 +794,7 @@ async fn redemption_after_restart() {
     bob.client.close().await;
     let (bob, state) = starts_again(&world, bob.member).await;
     assert_eq!(state, rtk_sdk::StartupState::Normal);
+    bob.client.refresh_authority().await.unwrap();
     let visitor = &bob.member.endpoint;
     assert_eq!(
         visitor
@@ -822,6 +825,14 @@ async fn redemption_after_restart() {
     let waiting = alice.member.endpoint.link_redeemers(link).await.unwrap();
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].device, bob.member.device);
+    assert_eq!(
+        finish_guest(&alice, &bob, &seen, true).await,
+        rtk_sdk::JoinStatus::Admitted
+    );
+    assert_eq!(
+        host.link_guests(space, link).await.unwrap(),
+        [bob.member.principal]
+    );
     world.close([alice, bob, carol]).await;
 }
 
@@ -2105,11 +2116,23 @@ async fn complete_guest(
     url: &str,
     approval: bool,
 ) -> rtk_sdk::JoinStatus {
-    let (host, visitor) = (&alice.member.endpoint, &bob.member.endpoint);
+    let visitor = &bob.member.endpoint;
     let port = world.alices().addr.port();
     let network = sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[port]);
     let ticket = visitor.open_join_ticket(url, None, &network).await.unwrap();
     let (_, seen) = visitor.redeem_join_ticket(ticket).await.unwrap();
+    assert_eq!((seen.space, seen.link), (space, link));
+    finish_guest(alice, bob, &seen, approval).await
+}
+
+async fn finish_guest(
+    alice: &Seat,
+    bob: &Seat,
+    seen: &rtk_sdk::LinkRedemption,
+    approval: bool,
+) -> rtk_sdk::JoinStatus {
+    let (space, link) = (seen.space, seen.link);
+    let (host, visitor) = (&alice.member.endpoint, &bob.member.endpoint);
     let mut approved = false;
     let deadline = tokio::time::Instant::now() + PATIENCE;
     loop {
