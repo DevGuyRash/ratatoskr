@@ -283,7 +283,9 @@ fn send_in(
         return Err(Outcome::PolicyDenied.into());
     }
     let info = crate::space::info(ctx, space)?;
-    let roster = crate::space::roster(ctx, space)?;
+    // Only the public roster is needed to display the cached label. This
+    // preview neither signs nor dispatches while startup comparison is pending.
+    let roster = crate::space::shown_roster(ctx, space)?;
     let open_paths = crate::space::earned_label(ctx, space, &record.policy, &roster, info.epoch)?
         .open_paths
         .into_iter()
