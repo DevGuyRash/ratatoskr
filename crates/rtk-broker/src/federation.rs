@@ -38,8 +38,8 @@
 //!   its own (§18.6), and relays it to its other peers along the same route rules, so a
 //!   sequencer behind a forwarding broker gets it too. A link coming up carries every revocation
 //!   the broker holds for the orgs the peer does not speak for.
-//!   Space-scoped secret ends instead use signed member notices on that
-//!   same priority lane. They replay by member cursor before ordinary
+//!   Space-scoped secret ends use signed member notices on their own
+//!   bounded lane behind revocations. They replay by member cursor before ordinary
 //!   items, without giving a nonmember peer a copy of the journal.
 //! - **Handles.** A handle of a domain a peer hosts resolves through that peer's KT, by exact
 //!   match, and an unknown name gets the same not-found as any other (§18.1, §13.9).
@@ -436,11 +436,12 @@ fn message_id(label: &str, parts: &[&[u8]]) -> [u8; 32] {
     rtk_crypto::sha256(&input)
 }
 
-/// A connected link's two lanes.
+/// Authority replay, scoped secret ends and ordinary traffic have separate bounded queues.
 #[derive(Clone)]
 struct Link {
     ready: Arc<LinkReady>,
     priority: mpsc::Sender<PeerMessage>,
+    ends: mpsc::Sender<PeerMessage>,
     normal: mpsc::Sender<PeerMessage>,
     /// Ends the link. A revocation that cannot be handed over, or that the peer's side could
     /// not apply for a passing reason, resets the link: when it comes up again, every
@@ -458,7 +459,7 @@ impl Link {
             && let Ok(notice) = frame.open::<crate::wire::NoticeDeliver>()
             && matches!(notice.notice, crate::wire::Notice::SecretRevoked(_))
         {
-            return &self.priority;
+            return &self.ends;
         }
         &self.normal
     }
@@ -1922,7 +1923,7 @@ enum ForeignEvent {
     Position(BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>),
 }
 
-/// Serve an authenticated link until it ends: the priority lane always first, then ordinary
+/// Serve an authenticated link until it ends: the authority first, then secret ends and ordinary
 /// traffic, incoming messages handled without blocking the link.
 async fn run_link<P, J>(shared: Arc<Shared<P, J>>, peer: BrokerId, mut wire: Wire)
 where
@@ -1977,6 +1978,7 @@ where
         }
     };
     let (priority, mut priority_rx) = mpsc::channel(LANE);
+    let (ends, mut ends_rx) = mpsc::channel(LANE);
     let (normal, mut normal_rx) = mpsc::channel(LANE);
     // Retire the previous owner before exposing a new link. A third arrival
     // also cancels a replacement that is still waiting for the old cleanup.
@@ -2003,6 +2005,7 @@ where
             Link {
                 ready: ready.clone(),
                 priority: priority.clone(),
+                ends,
                 normal,
                 reset: reset.clone(),
             },
@@ -2161,9 +2164,12 @@ where
             biased;
             () = reset.cancelled() => break,
             Some(message) = priority_rx.recv() => {
-                if matches!(message, PeerMessage::Deliver { .. })
-                    && shared.journals.require_not_fail_closed().is_err()
-                {
+                if !send_or_reset(&mut wire, &message, &reset).await { break }
+            }
+            // A full end queue can stall its own delivery pumps, but never
+            // consumes the last slot needed by an authority event (§18.6).
+            Some(message) = ends_rx.recv() => {
+                if shared.journals.require_not_fail_closed().is_err() {
                     continue;
                 }
                 if !send_or_reset(&mut wire, &message, &reset).await { break }
