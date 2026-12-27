@@ -1049,7 +1049,7 @@ fn recovered_decision(
 
 /// Read only the sealed details referenced by this attempt's signed terminal
 /// outcome. An unknown response (for example a 503) is never the result.
-fn recorded_response(
+pub(super) fn recorded_response(
     ctx: &Ctx<'_>,
     space: SpaceId,
     attempt: &AttemptRecord,

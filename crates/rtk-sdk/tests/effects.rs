@@ -967,7 +967,11 @@ async fn takeover_at<P, J>(
     }
     let outcome = replacement.run(&c, space, request, &system).await.unwrap();
     if boundary == "executor.pb4" {
-        assert!(matches!(outcome, EffectOutcome::Recovered { .. }));
+        match outcome {
+            EffectOutcome::Done { response, .. } => assert_eq!(response.body,br#"{"outcome":1}"#),
+            EffectOutcome::Recovered { record } => assert_eq!(record.statement.status,rtk_proto::OutcomeStatus::Done),
+            other => panic!("{other:?}"),
+        }
         assert_eq!(fake.counts().requests, 1);
         a.close().await;
         c.close().await;

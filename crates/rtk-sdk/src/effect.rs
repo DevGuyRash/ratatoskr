@@ -1323,6 +1323,9 @@ impl EffectRunner {
                         return Err(Outcome::PolicyDenied.into());
                     }
                     if outcome.statement.status != OutcomeStatus::Unknown {
+                        if log.outcome.as_ref() != Some(&outcome) {
+                            log.response = None;
+                        }
                         log.record = Some(record);
                         log.record_acked = true;
                         log.outcome = Some(outcome.clone());
@@ -3820,6 +3823,20 @@ impl<S: ExternalSystem> Run<'_, S> {
 
     /// PB5: send the request's result, fenced by the claim, and wait for the broker to accept it.
     async fn finish(&mut self, log: AttemptLog, status: ResultStatus) -> Result<RunStep> {
+        // PB4 may have completed on another device. A missing or private
+        // answer is different from a real, empty response.
+        let mut log = log;
+        if status == ResultStatus::Completed && log.response.is_none()
+            && !self.artifact_response() && let Some(outcome) = log.outcome.as_ref() {
+            if !self.system.private() && let Some(attempt) = log.record.clone() {
+                let space = log.space;
+                log.response = self.endpoint().run(move |ctx|
+                    settlement::recorded_response(ctx,space,&attempt.statement)).await?;
+            }
+            if log.response.is_none() {
+                return Ok(std::ops::ControlFlow::Break(EffectOutcome::Recovered { record: outcome.clone() }));
+            }
+        }
         let receipt = log.response.clone().unwrap_or_else(ExternalResponse::none);
         let response = if let Some(response) = self.artifact.take() {
             response
