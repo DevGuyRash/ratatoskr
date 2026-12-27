@@ -965,6 +965,7 @@ impl EffectRunner {
         let check = key.clone();
         let signed = record.clone();
         let inspection = certificate.offer.statement;
+        let destination = plan.destination;
         let (allowed, observed) = self
             .endpoint
             .run(move |ctx| {
@@ -972,10 +973,23 @@ impl EffectRunner {
                 let saved = ctx.tx.get::<Observation>(OBSERVED, &check)?;
                 let observed = saved.as_ref().is_some_and(|o| o.digest == digest);
                 let committed = observed && saved.is_some_and(|o| o.receipt.is_some());
-                // This is a read by an already journaled key, never a
-                // continuation. Check the same local generation and epoch
-                // as the signed appointment, even if home is still offline.
-                crate::succession::ballot_ready(ctx, &inspection)?;
+                // The original inspection pins the old work. Its device
+                // counter predates every send in the new conversation.
+                // After activation use the live destination comparison
+                // while retaining the old attempt and both sets of rights.
+                if crate::succession::retired(ctx.tx, space)? {
+                    crate::succession::require_ready(ctx, destination)?;
+                    if !space::load(ctx.tx, destination)?.is_operational()
+                        || !holds_reconcile(ctx, destination)?
+                        || crate::rejoin::restore_unresolved(ctx.tx, destination)?
+                    {
+                        return Err(SdkError::OriginalUnknown(
+                            "Ask the administrator of the new space to check the executor’s current membership and reconciliation rights.",
+                        ));
+                    }
+                } else {
+                    crate::succession::ballot_ready(ctx, &inspection)?;
+                }
                 let allowed = holds_reconcile(ctx, space)?
                     && !crate::rejoin::restore_unresolved(ctx.tx, space)?
                     && (committed || !contradicts(ctx, space, request, attempt)?);
