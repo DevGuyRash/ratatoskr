@@ -134,7 +134,7 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
     let dir = tempfile::tempdir().unwrap();
     let mut config = pki.config(std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new()), 9380);
     config.trust.org_roots[0] = rotated.clone();
-    let store = rtk_store::EndpointStore::open(&dir.path().join("pin.db")).unwrap();
+    let store = rtk_store::EndpointStore::open(dir.path().join("pin.db")).unwrap();
     let restarted = rtk_sdk::Endpoint::create(store, config).await.unwrap();
     let list = pki.partners(vec![
         pki.separate_org(9)
