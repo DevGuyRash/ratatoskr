@@ -4813,3 +4813,71 @@ async fn file_repair_restore_preserves_expired_bytes() {
     wait_for_sweep(&path).await;
     broker.stop().await;
 }
+
+// A pipe in place of the last chunk makes a long disk read deterministic.
+#[cfg(unix)]
+#[tokio::test]
+async fn file_repair_sending_during_good_and_repeated_bad_seals() {
+    use std::io::Write;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env.start(Start::default()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut b = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut a, &mut [&mut b]).await;
+    let other = upload_file(&mut b, space).await;
+    for valid in [false, true] {
+        let blob = rtk_crypto::sha256(if valid { b"actual" } else { b"wrong" });
+        open_or_refusal::<Accepted>(
+            &a.call(&BlobPut {
+                space,
+                blob,
+                index: 0,
+                chunk: b"actual".to_vec(),
+            })
+            .await,
+        )
+        .unwrap();
+        let chunk = env
+            .path("state")
+            .join("blobs")
+            .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+            .join(data_encoding::HEXLOWER.encode(&blob))
+            .join("0");
+        std::fs::remove_file(&chunk).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&chunk)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for _ in 0..if valid { 1 } else { 2 } {
+            let seal = BlobSeal {
+                space,
+                blob,
+                chunks: 1,
+            };
+            let during = async {
+                let path = chunk.clone();
+                let mut writer = tokio::task::spawn_blocking(move || {
+                    std::fs::OpenOptions::new().write(true).open(path).unwrap()
+                })
+                .await
+                .unwrap();
+                let mut send = message(&b.id, space, 1, &Spec::text(), b"concurrent");
+                send.ordinary_blobs.push(other);
+                open_or_refusal::<SendAccepted>(&b.call(&send).await).unwrap();
+                writer.write_all(b"actual").unwrap();
+            };
+            let (reply, ()) = tokio::join!(a.call(&seal), during);
+            if valid {
+                open_or_refusal::<Accepted>(&reply).unwrap();
+            } else {
+                assert_eq!(refused(&reply), Outcome::HeaderMismatch);
+            }
+        }
+    }
+    a.close().await;
+    b.close().await;
+    broker.stop().await;
+}

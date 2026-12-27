@@ -127,6 +127,15 @@ const OWNER: &str = "owner";
 const SEALED: &str = "sealed";
 const UNTIL: &str = "until";
 
+// Older uploads have only the device ID. New ones also identify the
+// particular creation, even for a same-device retry in the same clock tick.
+fn owner_id(bytes: &[u8]) -> Option<DeviceId> {
+    match bytes.len() {
+        16 | 32 => Some(DeviceId::from_bytes(bytes[..16].try_into().ok()?)),
+        _ => None,
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(bytes)
 }
@@ -280,8 +289,8 @@ impl BlobStore {
     async fn owner(&self, space: SpaceId, blob: &BlobName) -> BrokerResult<Option<DeviceId>> {
         Ok(read_optional(&self.path(space, blob).join(OWNER))
             .await?
-            .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-            .map(DeviceId::from_bytes))
+            .as_deref()
+            .and_then(owner_id))
     }
 
     async fn sealed(&self, space: SpaceId, blob: &BlobName) -> BrokerResult<Option<u32>> {
@@ -310,7 +319,13 @@ impl BlobStore {
         match self.owner(put.space, &put.blob).await? {
             None => {
                 write_atomic(&dir.join(UPLOADED), &encode(&now)?).await?;
-                write_atomic(&dir.join(OWNER), device.as_bytes()).await?;
+                let mut owner = [0; 32];
+                owner[..16].copy_from_slice(device.as_bytes());
+                rtk_crypto::rand_core::RngCore::fill_bytes(
+                    &mut rtk_crypto::OsRng,
+                    &mut owner[16..],
+                );
+                write_atomic(&dir.join(OWNER), &owner).await?;
             }
             Some(owner) if owner == device => {}
             Some(_) => return Err(BrokerError::refused(Outcome::PolicyDenied)),
@@ -333,8 +348,9 @@ impl BlobStore {
         seal: &BlobSeal,
         max_chunks: u32,
     ) -> BrokerResult<()> {
-        let _guard = self.deadlines(seal.space).lock_owned().await;
-        if self.owner(seal.space, &seal.blob).await? != Some(device) {
+        let dir = self.path(seal.space, &seal.blob);
+        let owner = read_optional(&dir.join(OWNER)).await?;
+        if owner.as_deref().and_then(owner_id) != Some(device) {
             return Err(BrokerError::not_found());
         }
         if seal.chunks == 0 || seal.chunks > max_chunks {
@@ -347,7 +363,6 @@ impl BlobStore {
                 Err(BrokerError::refused(Outcome::CasConflict))
             };
         }
-        let dir = self.path(seal.space, &seal.blob);
         let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
         for index in 0..seal.chunks {
             let Some(chunk) = read_optional(&dir.join(index.to_string())).await? else {
@@ -358,6 +373,19 @@ impl BlobStore {
         let digest: [u8; 32] = sha2::Digest::finalize(hasher).into();
         if digest != seal.blob {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
+        }
+        // Chunks are write-once within an upload. Deletion and replacement
+        // during hashing invalidate the result, even for the same owner.
+        let _guard = self.deadlines(seal.space).lock_owned().await;
+        if read_optional(&dir.join(OWNER)).await? != owner {
+            return Err(BrokerError::not_found());
+        }
+        if let Some(chunks) = self.sealed(seal.space, &seal.blob).await? {
+            return if chunks == seal.chunks {
+                Ok(())
+            } else {
+                Err(BrokerError::refused(Outcome::CasConflict))
+            };
         }
         write_atomic(&dir.join(SEALED), &seal.chunks.to_be_bytes()).await
     }
