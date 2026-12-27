@@ -5,7 +5,7 @@
 //! invitations were used or cancelled: every one that is still open here ends. And whom it enrolled:
 //! the transparency log names them, and each one's own card brings the signed credential and
 //! certificates that the authority needs to renew, publish or expel it.
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use rtk_types::PrincipalId;
 
@@ -16,20 +16,24 @@ use crate::{BrokerClient, Endpoint, KtSource, Result};
 pub(crate) const UNMET: &str = "resumed-unmet-principal";
 
 impl Endpoint {
-    /// Go on from a copy of this endpoint. `logged` are the principals that the org's complete log
-    /// lists. Returns how many of them this endpoint does not know yet; [`Self::meet_logged`]
-    /// learns of them.
-    pub async fn resume_from_copy(&self, logged: BTreeSet<PrincipalId>) -> Result<usize> {
+    /// Go on from a copy of this endpoint. `logged` maps every principal in the complete
+    /// log to whether it still has a device. Return the number of active principals
+    /// [`Self::meet_logged`] still needs to learn about.
+    pub async fn resume_from_copy(&self, logged: BTreeMap<PrincipalId, bool>) -> Result<usize> {
         self.run_changed(move |ctx| {
             ctx.tx.delete_prefix(kind::ENROLLMENT_TICKET, &[])?;
-            crate::identity_ticket::resume_reissues(ctx, &logged)?;
+            ctx.tx.delete_prefix(UNMET, &[])?;
             let mut unmet = 0;
-            for principal in &logged {
-                if crate::facts::load(ctx.tx, *principal)?.is_none() {
+            for (principal, active) in &logged {
+                // Unlike the list of cards to fetch, this evidence must outlive meeting a member.
+                ctx.tx
+                    .put(kind::LOGGED_AT_RESTORE, principal.as_bytes(), &true)?;
+                if *active && crate::facts::load(ctx.tx, *principal)?.is_none() {
                     ctx.tx.put(UNMET, principal.as_bytes(), principal)?;
                     unmet += 1;
                 }
             }
+            crate::identity_ticket::resume_reissues(ctx)?;
             Ok(unmet)
         })
         .await

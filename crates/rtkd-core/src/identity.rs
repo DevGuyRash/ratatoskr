@@ -575,6 +575,12 @@ async fn authority_announcement(
     controller_set: Option<rtk_proto::ControllerSet>,
 ) -> Result<rtk_identity::IdentityRecord> {
     let identity = endpoint.identity().await.map_err(domain)?;
+    let replacement =
+        if kind == rtk_identity::RecoveryEventKind::IdentityReissued && device.is_none() {
+            Some(new_principal(identity.credential.statement.org)?.1)
+        } else {
+            None
+        };
     Ok(rtk_identity::IdentityRecord::Recovery {
         announcement: Signed::sign(
             rtk_identity::RecoveryAnnouncement {
@@ -584,6 +590,7 @@ async fn authority_announcement(
                 device,
                 approving_device: None,
                 removed_device: None,
+                replacement,
                 org: Some(identity.credential.statement.org),
                 controller_set,
                 proposed_at: endpoint.now(),
@@ -1128,6 +1135,8 @@ async fn admit_elsewhere(
     }
 }
 
+const TICKET_REFUSED: &str = "This invitation cannot be used. Ask the organization for a new one. For a re-issue, have the operator repeat the re-issue request for the original principal. The original objection deadline still applies.";
+
 /// What the org's identity authority approves of `step`, asked through the broker.
 async fn approved_remotely(
     runtime: &EndpointRuntime,
@@ -1145,6 +1154,10 @@ async fn approved_remotely(
                 outcome,
                 reason: reason.to_owned(),
             });
+        }
+        // Give the same advice locally without printing arbitrary text from the relay.
+        if outcome == Outcome::NotAdmitted && matches!(step, EnrollLink::RedeemTicket { .. }) {
+            return Err(Error::refused(outcome, TICKET_REFUSED));
         }
         return Err(Error::refused(
             outcome,
@@ -2059,7 +2072,12 @@ pub(crate) async fn enroll_link(
             let approval = endpoint
                 .redeem_enrollment_ticket(claim, authority.clone())
                 .await
-                .map_err(domain)?;
+                .map_err(|error| match error {
+                    rtk_sdk::SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable) => {
+                        Error::refused(Outcome::NotAdmitted, TICKET_REFUSED)
+                    }
+                    other => domain(other),
+                })?;
             let principal = approval.credential.statement.principal_id;
             publish_principal(endpoint, &client, &authority, principal, None).await?;
             if let Some((previous, _)) = reissue {

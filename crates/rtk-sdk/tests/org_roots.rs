@@ -452,6 +452,7 @@ async fn replacing_both_keys_keeps_the_original_recovery_windows() {
                     device: None,
                     approving_device: None,
                     removed_device: None,
+                    replacement: None,
                     org: Some(pki.org),
                     controller_set,
                     proposed_at: now,
