@@ -5,8 +5,11 @@
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtk-sdk/tests/common/join_runtime.rs"]
+mod join_runtime;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
+use join_runtime::on_stack;
 
 use common::peers::{FakePeer, PeerCa, Site, wait_peered};
 use common::{Backend, Env, Start};
@@ -577,23 +580,6 @@ fn a_guest_ticket_reaches_the_partner_that_issued_it() {
 #[test]
 fn issuer_approval_alone_does_not_admit_a_partner_agent() {
     on_stack(|| guest_ticket(rtk_proto::PrincipalKind::Agent));
-}
-
-fn on_stack<F: std::future::Future<Output = ()> + 'static>(test: fn() -> F) {
-    std::thread::Builder::new()
-        .stack_size(rtk_env::STACK)
-        .spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .thread_stack_size(rtk_env::STACK)
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(test());
-        })
-        .unwrap()
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
 async fn seat_in(world: &World, of_b: bool, seed: u64) -> Seat {

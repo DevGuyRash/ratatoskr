@@ -5,6 +5,8 @@
 //! survives a restart at every step, and ends for everybody when it is revoked.
 
 mod common;
+#[path = "common/join_runtime.rs"]
+mod join_runtime;
 #[path = "common/join_links.rs"]
 mod parties;
 #[path = "common/world.rs"]
@@ -22,8 +24,12 @@ use rtk_types::{
 };
 use world::*;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_creator_can_reply_to_the_only_guest_without_treating_it_as_a_verifier() {
+#[test]
+fn a_creator_can_reply_to_the_only_guest_without_treating_it_as_a_verifier() {
+    join_runtime::on_stack(creator_and_guest);
+}
+
+async fn creator_and_guest() {
     let world = world().await;
     let space = bare_space(&world).await;
     let host = &world.alice.endpoint;
