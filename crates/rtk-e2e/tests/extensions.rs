@@ -3315,7 +3315,7 @@ async fn interrupted_extension(fresh: bool, mode: rtk_testkit::ExternalMode) {
         use succession::recovery_step;
         let daemon = &mut k.e.daemon;
         let report = recovery_step(daemon, json!({"step":"history","offer":offer["offer"]})).await;
-        let appoint = json!({"step":"appoint","offer":offer["offer"],"reports":[report["result"]["handovers"][0]["text"]]});
+        let appoint = json!({"step":"appoint","offer":offer["offer"],"reports":[report["result"]["handovers"][0]["text"]],"members":[owner.principal]});
         let pending = recovery_step(daemon, appoint.clone()).await;
         succession::separated(daemon, &key, owner.device, &pending["result"]["proposal"]).await;
         let ballot = recovery_step(daemon, appoint).await;
@@ -3353,6 +3353,105 @@ async fn interrupted_extension(fresh: bool, mode: rtk_testkit::ExternalMode) {
             assert_eq!(calls.len(), if missing { 2 + repetition } else { 2 });
             assert!(calls[1..].iter().all(|call|matches!(call,rtk_testkit::ExternalRequest::Lookup(found) if found==effect_key(&calls))));
             assert_eq!(k.fake.counts().performed, 1);
+        }
+        if !missing {
+            // After activation only the settlement operation can use the
+            // retired journal. A lost reply must not repeat even the lookup.
+            let certificate = &cert["result"]["handovers"][0]["text"];
+            let agree = json!({"step":"agree","certificate":certificate});
+            let ask = recovery_step(daemon, agree.clone()).await;
+            succession::separated(daemon, &key, owner.device, &ask["result"]["proposal"]).await;
+            let agreement = recovery_step(daemon, agree).await;
+            let all = recovery_step(
+                daemon,
+                json!({"step":"assemble","certificate":certificate,
+                "agreements":[agreement["result"]["handovers"][0]["text"]]}),
+            )
+            .await;
+            fs::write(&file, json!({"reply":all}).to_string()).unwrap();
+            let (_, list) = daemon
+                .cli(
+                    &[
+                        "operator",
+                        "succession",
+                        "--config",
+                        path,
+                        "--agreements",
+                        file.to_str().unwrap(),
+                    ],
+                    None,
+                )
+                .await;
+            let dest = &list["agreed_destination"];
+            assert_eq!(dest, &inspected["destination"], "{list}");
+            let invitations =
+                recovery_step(daemon, json!({"step":"invitations","space":dest})).await;
+            assert_eq!(
+                invitations["result"]["handovers"],
+                json!([]),
+                "{invitations}"
+            );
+            let opening = recovery_step(daemon, json!({"step":"opening","space":dest})).await;
+            fs::write(&file, json!({"reply":opening}).to_string()).unwrap();
+            let (_, opened) = daemon
+                .cli(
+                    &[
+                        "operator",
+                        "succession",
+                        "--config",
+                        path,
+                        "--open",
+                        file.to_str().unwrap(),
+                    ],
+                    None,
+                )
+                .await;
+            assert_eq!(&opened["space"], dest, "{opened}");
+            let activate = recovery_step(
+                daemon,
+                json!({"step":"activate","receipt":opened["receipt"]}),
+            )
+            .await;
+            assert_eq!(&activate["result"]["space"], dest, "{activate}");
+            let (mut replacement, _, _) = support::Process::broker(
+                &config,
+                &env.path("captures"),
+                Some("succession.settlement_applied=crash"),
+                false,
+            )
+            .await;
+            succession::until("the retired journal commits before the reply", async || {
+                let _ = recovery_step(daemon, review.clone()).await;
+                replacement.child.try_wait().unwrap().is_some()
+            })
+            .await;
+            assert!(
+                String::from_utf8_lossy(&replacement.stderr())
+                    .contains("succession.settlement_applied: crash")
+            );
+            drop(replacement);
+            let (_replacement, _, _) =
+                support::Process::broker(&config, &env.path("captures"), None, false).await;
+            let mut first = serde_json::Value::Null;
+            for _ in 0..2 {
+                daemon.restart().await;
+                let mut answer = serde_json::Value::Null;
+                succession::until("same journal receipt", async || {
+                    answer = recovery_step(daemon, review.clone()).await;
+                    answer["result"]["handovers"][0]["text"].is_string()
+                })
+                .await;
+                assert_eq!(answer["result"]["space"], json!(space));
+                if !first.is_null() {
+                    assert_eq!(first, answer);
+                }
+                first = answer;
+            }
+            let counts = k.fake.counts();
+            assert_eq!(
+                (counts.requests, counts.performed, counts.lookups),
+                (1, 1, 1)
+            );
         }
         return;
     }

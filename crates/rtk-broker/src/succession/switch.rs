@@ -17,6 +17,7 @@ pub(crate) fn origin_key() -> DedupKey {
 pub(super) struct Cut {
     opening: Signed<fresh::Opening>,
     inspection: [u8; 32],
+    evidence: JournalHead,
     pub plan: fresh::Plan,
     pub devices: Devices,
     pub first: RosterEntry,
@@ -166,6 +167,7 @@ where
         let cut = Cut {
             opening,
             inspection,
+            evidence: offer.proposal.evidence,
             plan,
             devices,
             first,
@@ -391,4 +393,118 @@ pub(crate) async fn admit<T: SequencedTxn>(
     tx.put(StateTable::Registers, admissions_key(), encode(&waiting)?)
         .await?;
     Ok(true)
+}
+
+/// PRD §§10.2–10.3, 18.4. There is no session or general actor for the
+/// retired space. Only a positive observation by its original executor
+/// with continuing reconciliation rights can append a resolution here.
+pub(crate) async fn settle<P, J>(
+    shared: &std::sync::Arc<crate::context::Shared<P, J>>,
+    caller: &crate::context::Caller,
+    signed: Signed<fresh::Settlement>,
+) -> BrokerResult<Signed<rtk_proto::ReconciliationCommit>>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let request = signed.verify(&caller.key)?;
+    let space = request.source;
+    let dest = request.destination;
+    let record = request.record.verify(&caller.key)?;
+    let journals = &shared.journals;
+    if shared.appointed != Some(dest)
+        || journals.mode() != ServingMode::Serving
+        || record.reconciler != caller.device
+        || record.resolution != rtk_proto::Resolution::ConfirmedDone
+        || record.next_attempt_epoch.is_some()
+        || record.ceremony.is_some()
+    {
+        return Err(denied());
+    }
+    crate::session::member_of(shared, caller, dest).await?;
+    check_removal(journals, caller.principal, caller.device).await?;
+    let cut = held(&journals.primary, space).await?.ok_or_else(fenced)?;
+    if cut.plan.destination != dest
+        || cut.plan.statement.new_broker != shared.broker_id()
+        || request.agreement != cut.plan.agreement_id()?
+        || cut.devices.get(&caller.device) != Some(&(caller.principal, caller.key))
+        || journals.is_revoked(caller.principal, caller.device).await?
+    {
+        return Err(denied());
+    }
+    for id in [space, dest] {
+        let bytes = journals
+            .authority_state(Scope::Space(id), policy_key())
+            .await?
+            .ok_or_else(fenced)?;
+        let policy: SpacePolicy = decode(&bytes)?;
+        if !crate::policy::holds(
+            &policy.rights_at(caller.principal, shared.now()),
+            crate::policy::rights::RECONCILE,
+        ) {
+            return Err(denied());
+        }
+    }
+    let original = fresh::original_work(&journals.evidence, cut.evidence, &cut.plan).await?;
+    let attempt = original
+        .attempts
+        .iter()
+        .rev()
+        .find(|a| a.request == record.request_id)
+        .ok_or_else(denied)?;
+    if attempt.digest != request.attempt_digest
+        || attempt.effect != record.effect_id
+        || attempt.attempt != record.attempt_id
+        || attempt.executor != caller.device
+        || attempt.class != rtk_types::EffectClass::E2
+        || attempt.resolution.is_some()
+        || attempt
+            .recorded
+            .is_some_and(|s| s != rtk_proto::OutcomeStatus::Unknown)
+    {
+        return Err(denied());
+    }
+    let lease = SequencerLease::new(cut.plan.statement.generation, shared.broker_id());
+    let event = rtk_proto::EvidenceEvent::Reconciliation(request.record.clone());
+    let decision = record.clone();
+    let clock = shared.clock.clone();
+    journals
+        .admit_reconciler(space, lease, caller.device, caller.key)
+        .await?;
+    let outcome = journals
+        .commit_evidence(space, lease, &event, move |tx| {
+            Box::pin(async move {
+                tx.require_e1().await?;
+                if tx
+                    .get_sequenced(StateTable::Registers, cut_key())
+                    .await?
+                    .is_none()
+                {
+                    return Err(rtk_store::StoreError::Fenced);
+                }
+                crate::journal::check_reconciliation(tx, &decision, clock.now()).await
+            })
+        })
+        .await?;
+    if let rtk_store::AppendOutcome::Deduplicated(entry) = outcome
+        && entry.body() != event.to_body()?.as_slice()
+    {
+        return Err(fenced());
+    }
+    rtk_env::failpoint!("succession.settlement_applied").map_err(|_| fenced())?;
+    let commit = rtk_proto::ReconciliationCommit {
+        space,
+        event: event.dedup_key()?,
+    };
+    let keys = shared.keys.clone();
+    Ok(journals
+        .compute()
+        .submit(move || Signed::sign(commit, keys.signing()))?
+        .await??)
+}
+
+/// Earlier resolutions can also be replayed after retirement.
+pub(crate) fn is_settlement(bytes: &[u8], generation: Generation) -> rtk_store::StoreResult<bool> {
+    let cut: Cut = rtk_codec::from_slice(bytes).map_err(crate::journal::store_invalid)?;
+    Ok(cut.plan.statement.generation == generation)
 }

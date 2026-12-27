@@ -915,6 +915,33 @@ fn claim_key(request: RequestId) -> rtk_proto::DedupKey {
     state_key("claim", request.as_bytes())
 }
 
+/// A confirmed old action ends its claim in both projections. Replay
+/// must not reopen a lease or move an earlier closing time.
+pub(crate) async fn close_retired_claim<T: rtk_store::ApplyTxn>(
+    tx: &mut T,
+    record: &rtk_proto::ReconciliationRecord,
+) -> rtk_store::StoreResult<()> {
+    let id = record.request_id;
+    let key = claim_key(id);
+    if let Some(bytes) = tx.get_sequenced(StateTable::Registers, key).await? {
+        let mut held: ClaimRecord =
+            rtk_codec::from_slice(&bytes).map_err(crate::journal::store_invalid)?;
+        held.claim = None;
+        held.closed_at.get_or_insert(record.time);
+        tx.put_sequenced(
+            StateTable::Registers,
+            key,
+            crate::journal::store_encode(&held)?,
+        )
+        .await?;
+    }
+    if let Some(mut held) = tx.claim(id).await? {
+        held.closed_at.get_or_insert(record.time);
+        tx.put_claim(held).await?;
+    }
+    Ok(())
+}
+
 /// Written atomically with a holder's removal. A card signed again with the
 /// same admission key cannot reopen intake (§13.9).
 pub(crate) fn withdrawn_key() -> rtk_proto::DedupKey {

@@ -369,8 +369,30 @@ impl Endpoint {
         .await
     }
 
+    /// A prepared archive has no authority to settle old work.
+    pub async fn retired_destination(&self, source: SpaceId) -> Result<Option<SpaceId>> {
+        self.run(move |ctx| ctx.tx.get(RETIRED, source.as_bytes()))
+            .await
+    }
+
     pub async fn appointed_space(&self, source: SpaceId) -> Result<(Plan, Certificate)> {
         self.run(move |ctx| {
+            // Activation checked and sealed the certificate and plan together.
+            // A closed source must never be treated as a fresh ballot again.
+            if let Some(dest) = ctx.tx.get::<SpaceId>(RETIRED, source.as_bytes())? {
+                let active = live(ctx.tx, dest)?.ok_or(Outcome::Fenced)?;
+                let archive: Archive = ctx
+                    .tx
+                    .get(ARCHIVE, dest.as_bytes())?
+                    .ok_or(Outcome::Fenced)?;
+                if active.plan.statement.space != source
+                    || active.plan.destination != dest
+                    || archive.certificate.offer.statement.proposal.successor != active.key
+                {
+                    return Err(Outcome::Fenced.into());
+                }
+                return Ok((active.plan, archive.certificate));
+            }
             let saved: Certificate = ctx
                 .tx
                 .get(CERTIFIED, source.as_bytes())?

@@ -2167,6 +2167,17 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
             }
             EvidenceEvent::Reconciliation(resolution) => {
                 let record = &resolution.statement;
+                if record.resolution == rtk_proto::Resolution::ConfirmedDone
+                    && let Some(bytes) = tx
+                        .get_sequenced(
+                            rtk_store::StateTable::Registers,
+                            crate::succession::switch::cut_key(),
+                        )
+                        .await?
+                    && crate::succession::switch::is_settlement(&bytes, entry.generation())?
+                {
+                    crate::space::close_retired_claim(tx, record).await?;
+                }
                 if let Some(proof) = &record.ceremony {
                     tx.put(
                         state_key(

@@ -369,12 +369,26 @@ async fn recover(
                     ),
                 );
             }
+            let handovers = if let Some(destination) = endpoint
+                .retired_destination(space)
+                .await
+                .map_err(fresh_error)?
+            {
+                let client = runtime.sequencer_for(destination).await?;
+                let receipt = runner
+                    .settle_original(&client, space, request)
+                    .await
+                    .map_err(fresh_error)?;
+                handovers(vec![(runtime.principal(), receipt)])?
+            } else {
+                vec![]
+            };
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
                     space,
                     proposal: None,
-                    handovers: vec![],
+                    handovers,
                 },
             )
         }

@@ -61,6 +61,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.register"
                 | "endpoint.startup"
                 | crate::succession::INSTALLED
+                | crate::succession::fresh::SETTLE
                 | "endpoint.feeds"
                 | crate::endpoint_feeds::SPACE_FEEDS
                 | "burn.sync"
@@ -2409,6 +2410,14 @@ where
         (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => Ok(vec![
             crate::read_claim::handle(shared, &caller, &frame).await?,
         ]),
+        (caps::SIGNATURE_BINDING, crate::succession::fresh::SETTLE) => {
+            let request = wire::decode(&frame.body)?;
+            let proof = crate::succession::switch::settle(shared, &caller, request).await?;
+            Ok(vec![Frame {
+                body: wire::encode(&proof)?,
+                ..frame
+            }])
+        }
         (caps::SIGNATURE_BINDING, crate::succession::INSTALLED) => {
             let space = wire::decode(&frame.body)?;
             member_of(shared, &caller, space).await?;
@@ -3978,6 +3987,12 @@ where
 /// The spaces a request is about.
 pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
+        (caps::SIGNATURE_BINDING, crate::succession::fresh::SETTLE) => {
+            wire::decode::<Signed<crate::succession::fresh::Settlement>>(&frame.body)
+                .ok()?
+                .statement
+                .destination
+        }
         (caps::SIGNATURE_BINDING, crate::succession::INSTALLED) => {
             wire::decode::<SpaceId>(&frame.body).ok()?
         }

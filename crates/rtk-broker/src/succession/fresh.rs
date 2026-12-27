@@ -452,7 +452,11 @@ pub(crate) async fn original_work(
     let mut epochs = BTreeMap::new();
     let mut attempts = Vec::new();
     while at.position < head.position {
-        let entries = evidence.read_from(at.scope, at.position + 1, 128).await?;
+        // Never read a later resolution into a report of the appointment prefix.
+        let count = (head.position - at.position).min(128);
+        let entries = evidence
+            .read_from(at.scope, at.position + 1, count as _)
+            .await?;
         if entries.is_empty() {
             return Err(fenced());
         }
@@ -663,5 +667,24 @@ impl Plan {
         }
         header.validate(self.destination)?;
         Ok(header)
+    }
+}
+
+/// Resolve an E2 call in its original journal. This operation carries no
+/// request body, new claim, spending authority or instruction to execute.
+pub const SETTLE: &str = "succession.settle";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settlement {
+    pub source: SpaceId,
+    pub destination: SpaceId,
+    pub agreement: [u8; 32],
+    pub attempt_digest: [u8; 32],
+    pub record: Signed<rtk_proto::ReconciliationRecord>,
+}
+
+impl Statement for Settlement {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.settlement/1", KeyClass::Device)
     }
 }
