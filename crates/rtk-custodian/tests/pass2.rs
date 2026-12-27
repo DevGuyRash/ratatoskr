@@ -3888,6 +3888,7 @@ async fn verifier_client_checks_signed_votes_and_refuses_replayed_authorizations
         command: random32(),
         release: None,
         anchor: None,
+        advance_to: None,
     };
     let signed = Signed::sign(request.clone(), &device).unwrap();
     let (authorization, proof) = client.authorize(signed.clone(), &mut state).await.unwrap();
@@ -6519,6 +6520,7 @@ async fn a_bad_verifier_is_a_non_vote_and_cannot_veto_an_honest_quorum() {
             command: random32(),
             release: None,
             anchor: None,
+            advance_to: None,
         };
         let (authorization, proof) = client
             .authorize(Signed::sign(request.clone(), &device).unwrap(), &mut state)

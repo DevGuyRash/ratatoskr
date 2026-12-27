@@ -49,6 +49,7 @@ pub(crate) struct Txn<'s> {
     /// V authorizations the staged transitions need besides the anchored commit itself
     /// (registrations, activations, release commits), redeemed against the staged V state.
     pub(crate) verifier: Option<VerifierState>,
+    pub(crate) step: Option<Signed<crate::verifier::AuthorizeRequest>>,
 }
 
 macro_rules! single {
@@ -114,6 +115,7 @@ impl<'s> Txn<'s> {
             authority: BTreeMap::new(),
             ledger: Vec::new(),
             verifier: None,
+            step: None,
         }
     }
     single!(meta, meta_mut, meta, Meta);
@@ -313,6 +315,7 @@ impl<'s> Txn<'s> {
             authority: self.authority,
             ledger: self.ledger,
             verifier: self.verifier,
+            step: self.step,
         }
     }
 }
@@ -338,6 +341,7 @@ pub(crate) struct Changes {
     authority: BTreeMap<SecretHandleId, Option<AuthorityWatch>>,
     ledger: Vec<Signed<UseLedgerEntry>>,
     verifier: Option<VerifierState>,
+    step: Option<Signed<crate::verifier::AuthorizeRequest>>,
 }
 
 impl Changes {
@@ -425,6 +429,7 @@ impl PendingCommit {
                 command,
                 release: None,
                 anchor: Some(proposal),
+                advance_to: None,
             };
             let keys = custodian.inner.keys.clone();
             let request = custodian
@@ -469,7 +474,7 @@ impl PendingCommit {
                     command,
                     None,
                     Some(proposal),
-                    &mut self.prepared.write.head.certificate,
+                    None,
                 )
                 .await?
         };
@@ -506,7 +511,12 @@ impl crate::Custodian {
             .filter(|v| v.installed)
             .ok_or(Outcome::EpochStale)?
             .client
-            .collect(request, verifier, Some(&mut write.head.certificate))
+            .collect(
+                request,
+                verifier,
+                Some(&mut write.head.certificate),
+                write.head.step.as_ref(),
+            )
             .await
     }
 
@@ -568,6 +578,7 @@ pub(crate) struct Durable {
     pub anchor: AnchorGuard,
     pub verifier: VerifierState,
     pub certificate: crate::verifier::Certificate,
+    pub step: Option<Signed<crate::verifier::AuthorizeRequest>>,
     /// The key-store counter value the anchored head records. Every commit records the next
     /// value and then advances the key store's monotonic counter to it, so a database restored
     /// behind the key store is detected at its next start (§4.6).
@@ -678,6 +689,7 @@ impl Durable {
             anchored: self.anchor.head().clone(),
             certificate: self.certificate.clone(),
             counter: self.counter,
+            step: self.step.clone(),
             pending: None,
         }
     }
@@ -696,6 +708,7 @@ impl Durable {
         let head = HeadRecord {
             pending: None,
             certificate: Vec::new(),
+            step: None,
             anchored: rtk_secrets::epoch::AnchoredHead {
                 epoch: verifier.epoch(),
                 sequence: rtk_types::Seq(0),
@@ -708,6 +721,7 @@ impl Durable {
             Self {
                 state: State::new(keys.custodian_key()),
                 certificate: Vec::new(),
+                step: None,
                 digests,
                 anchor: AnchorGuard::new(head.anchored.clone()),
                 verifier,
@@ -749,6 +763,7 @@ impl Durable {
             verifier,
             counter: head.counter,
             certificate: head.certificate,
+            step: head.step,
             halted,
         })
     }
@@ -957,6 +972,7 @@ impl Durable {
             expected: Some(self.head_record()),
             head: HeadRecord {
                 pending: None,
+                step: changes.step.clone().or_else(|| self.step.clone()),
                 certificate: self.certificate.clone(),
                 anchored: anchor.head().clone(),
                 counter,
@@ -995,6 +1011,7 @@ impl Durable {
             counter,
         } = prepared;
         let certificate = write.head.certificate.clone();
+        let step = write.head.step.clone();
         if let Err(e) = store.commit(write).await {
             // Never serve a possibly stale view if a lost COMMIT reply
             // could not be resolved under the head lock. Reopen verifies it.
@@ -1008,6 +1025,7 @@ impl Durable {
             return Err(e);
         }
         self.certificate = certificate;
+        self.step = step;
         self.publish(changes, digests, anchor, verifier);
         self.counter = counter;
         Ok(())

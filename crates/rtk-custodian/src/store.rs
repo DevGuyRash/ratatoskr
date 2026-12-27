@@ -18,6 +18,9 @@ pub(crate) struct HeadRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub certificate: crate::verifier::Certificate,
     pub counter: u64,
+    /// Last signed epoch step, for a member that missed the boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<rtk_proto::Signed<crate::verifier::AuthorizeRequest>>,
     /// Authenticated intent only. The anchored head and live records are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<serde_bytes::ByteBuf>,

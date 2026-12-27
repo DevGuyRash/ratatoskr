@@ -160,6 +160,8 @@ async fn installed_quorum_controls_a_real_use() {
     let (handle, proposal) = fixture.import(&canary).await;
     let confirmation = fixture.confirm(&proposal).await;
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    parties[2].process.take();
+    parties[2].start(bin, "verifier");
     parties[1].process.take();
     assert!(!ran(&use_once(&fixture, handle).await));
     assert_eq!(fixture.api.authorized(), 0);

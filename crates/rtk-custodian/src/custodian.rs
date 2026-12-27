@@ -867,8 +867,42 @@ impl Custodian {
             let hour = self.now().as_millis() / rtk_types::DurationMs::from_hours(1).as_millis();
             if hour > verifier.epoch().counter {
                 let command = verifier.epoch_command(hour)?;
+                if let Some(config) = self.inner.verifier.as_ref().filter(|v| v.installed) {
+                    // This ballot only approves the step. No V changes epoch until
+                    // the signed step accompanies a durably prepared anchor.
+                    let request = crate::verifier::AuthorizeRequest {
+                        custodian: self.keys().custodian_key(),
+                        id: rtk_secrets::AuthorizationId(self.random()),
+                        epoch: verifier.epoch(),
+                        command,
+                        release: None,
+                        anchor: None,
+                        advance_to: Some(hour),
+                    };
+                    let keys = self.inner.keys.clone();
+                    let step = self
+                        .compute(move || rtk_proto::Signed::sign(request, keys.device()))
+                        .await??;
+                    let (authorization, proof) = config
+                        .client
+                        .collect(
+                            step.clone(),
+                            &mut verifier,
+                            Some(&mut Vec::new()),
+                            durable.step.as_ref(),
+                        )
+                        .await?;
+                    verifier.redeem(&authorization, command, Some(&proof))?;
+                    verifier.advance_epoch(hour, Some(&proof))?;
+                    let mut txn = Txn::new(&durable.state);
+                    txn.verifier = Some(verifier);
+                    txn.step = Some(step);
+                    let changes = txn.finish();
+                    self.commit_changes(durable, changes).await?;
+                    continue;
+                }
                 let (authorization, proof) = self
-                    .authorize_v(&mut verifier, command, None, None, &mut Vec::new())
+                    .authorize_v(&mut verifier, command, None, None, None)
                     .await?;
                 verifier.redeem(&authorization, command, Some(&proof))?;
                 verifier.advance_epoch(hour, Some(&proof))?;
@@ -877,7 +911,7 @@ impl Custodian {
             let mut grants = std::collections::VecDeque::new();
             for (command, release) in commands {
                 grants.push_back(
-                    self.authorize_v(&mut verifier, command, release, None, &mut Vec::new())
+                    self.authorize_v(&mut verifier, command, release, None, durable.step.as_ref())
                         .await?,
                 );
             }
