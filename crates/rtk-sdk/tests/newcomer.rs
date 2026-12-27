@@ -6188,3 +6188,44 @@ async fn a_copy_counts_whatever_somebody_swore_before_it_came() {
     eventually(&t.bob.endpoint, || async { quotes().await.is_ok() }).await;
     t.close(vec![m, d]).await;
 }
+
+/// Bob links his phone, and Alice lets it in. Nobody else is there. His first device read everything that
+/// she did and holds the same state, so the phone is sure of it, and its agents go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_device_of_the_same_principal_confirms_what_a_newcomer_was_handed() {
+    let mut t = team(11_301).await;
+    let phone = t.bob.link_device(&t.pki, 11_303).await;
+    introduce(&t.alice, &phone).await;
+    let p = t.connect(&phone).await;
+    t.admit(&phone).await;
+    t.confirmed(&phone).await;
+    assert!(!t.held(&phone).await);
+    assert_eq!(t.digest(&phone).await, t.digest(&t.bob).await);
+    t.close(vec![p]).await;
+}
+
+/// The same, but Bob's first device did not get something of Alice's that took nothing from anybody, and
+/// says so. She did not mention it, so the phone's agents wait, and her own word cannot end that. Once
+/// Bob's first device has its copy and the phone asks, its word does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_device_of_the_same_principal_ends_the_doubt_it_raised() {
+    let clock = clock_at(-3 * 60 * 60 * 1000);
+    let mut t = team_on(Pki::new(clock.clone()), 11_311).await;
+    t.away().await;
+    let missing = aside(&t, &t.alice).await;
+    deliver_altered(&t, &t.bob, &[missing], withhold).await;
+    let phone = t.bob.link_device(&t.pki, 11_313).await;
+    introduce(&t.alice, &phone).await;
+    let p = t.connect(&phone).await;
+    t.admit(&phone).await;
+    t.back().await;
+    eventually(&phone.endpoint, || async { t.held(&phone).await }).await;
+    assert!(!t.is_confirmed(&phone).await);
+
+    let repaired = async || t.digest(&t.bob).await == t.digest(&t.alice).await;
+    t.works_it_out(&clock, &[&t.alice, &t.bob], repaired).await;
+    assert!(t.held(&phone).await);
+    let settled = async || t.is_confirmed(&phone).await && !t.held(&phone).await;
+    t.works_it_out(&clock, &[&phone], settled).await;
+    t.close(vec![p]).await;
+}

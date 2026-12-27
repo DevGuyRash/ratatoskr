@@ -853,7 +853,7 @@ fn judge_anchor(
     let mine = open.get(&ctx.inner.device);
     let resting = unconfirmed(ctx, space)?;
     let source = resting.is_some_and(|of| sources(&open, &of).contains(&sender));
-    let own_word = source || sender == ctx.principal()?;
+    let own_word = source || device == ctx.inner.device;
     if let Some(agrees) = agrees
         && !own_word
         && let Some(mut doubt) = doubt(ctx.tx, space)?
@@ -1006,22 +1006,20 @@ pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     {
         return Ok(());
     }
-    // One device answers for a principal: the lowest of those whose own state is confirmed.
-    let mut holders: BTreeMap<PrincipalId, DeviceId> = BTreeMap::new();
     let policy = space::load(ctx.tx, space)?.policy;
     let roster = space::roster(ctx, space)?;
-    for member in crate::join_link::holders(&policy, &roster) {
-        if !open.contains_key(&member.device) {
-            holders
-                .entry(member.principal)
-                .and_modify(|device| *device = (*device).min(member.device))
-                .or_insert(member.device);
-        }
-    }
+    // One device answers for a principal: the lowest of those whose own state is confirmed. A doubt of
+    // its own no device settles, so another one of its principal answers that.
+    let answering = |asker: Option<DeviceId>| -> BTreeMap<PrincipalId, DeviceId> {
+        let mut holders: Vec<_> = crate::join_link::holders(&policy, &roster);
+        holders.retain(|of| Some(of.device) != asker && !open.contains_key(&of.device));
+        holders.sort_unstable_by_key(|of| std::cmp::Reverse(of.device));
+        holders
+            .into_iter()
+            .map(|of| (of.principal, of.device))
+            .collect()
+    };
     let principal = ctx.principal()?;
-    if holders.get(&principal) != Some(&me) {
-        return Ok(());
-    }
     let view = view(ctx.tx, space)?;
     let on_its_way = match view.anchored {
         Some((id, epoch)) => is_open(ctx.tx, id)?.then_some(epoch),
@@ -1032,25 +1030,28 @@ pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         return Ok(());
     };
     let mut owed = false;
+    let holders = answering(None);
     for of in open.values() {
         let asked = (of.seq, of.asked);
-        owed |= on_its_way.is_none_or(|epoch| epoch < of.epoch)
+        owed |= holders.get(&principal) == Some(&me)
+            && on_its_way.is_none_or(|epoch| epoch < of.epoch)
             && answers(space, asked, principal, holders.keys(), &sources(&open, of))?;
     }
     // One that lacks something says so. Whether its word ends the doubt, the one that asks can tell.
     for (key, ()) in waiting {
         let device: [u8; 16] = crate::store::exact(&key[16..], "asking device")?;
         let device = DeviceId::from_bytes(device);
-        let (Some(member), Some(mut asker)) = (
-            roster.iter().find(|member| member.device == device),
-            ctx.tx.get::<missed::Asker>(ASKERS, &key)?,
-        ) else {
+        let Some(mut asker) = ctx.tx.get::<missed::Asker>(ASKERS, &key)? else {
             continue;
         };
+        if !roster.iter().any(|member| member.device == device) {
+            continue;
+        }
         let asked = (Seq(0), asker.times.saturating_sub(1));
-        let theirs = BTreeSet::from([member.principal]);
-        if on_its_way.is_none_or(|epoch| epoch < *latest)
-            && answers(space, asked, principal, holders.keys(), &theirs)?
+        let holders = answering(Some(device));
+        if holders.get(&principal) == Some(&me)
+            && on_its_way.is_none_or(|epoch| epoch < *latest)
+            && answers(space, asked, principal, holders.keys(), &BTreeSet::new())?
         {
             asker.has_one_more();
             ctx.tx.put(ASKERS, &key, &asker)?;
