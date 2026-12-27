@@ -298,7 +298,7 @@ async fn scenario() {
     assert_eq!(view.operator, OPERATOR);
     assert_eq!(view.infrastructure, "Acme Cloud");
     let id: RegistrationId = view.registration;
-    assert_eq!(view.state, Some(BridgeState::Waiting));
+    assert_eq!(view.state, BridgeState::Waiting);
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
     assert_eq!(listed, std::slice::from_ref(&view));
 
@@ -315,7 +315,7 @@ async fn scenario() {
     }
     daemon.worker_pass().await;
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
-    assert_ne!(listed[0].state, Some(BridgeState::Waiting));
+    assert_ne!(listed[0].state, BridgeState::Waiting);
     let state = listed[0].state;
     assert_eq!(listed, [BridgeView { state, ..view }]);
 
@@ -940,7 +940,7 @@ async fn void_attachment() {
 async fn withdrawn(base: &Base, daemon: &Daemon, view: &BridgeView, why: &str) {
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].state, Some(BridgeState::NotJoined));
+    assert_eq!(listed[0].state, BridgeState::NotJoined);
     let said = listed[0].withdrawn.as_deref().expect("it is over");
     assert!(said.contains(why), "{said}");
     held_by(&base.carol, base.space, &[]).await;
@@ -1042,14 +1042,37 @@ async fn unnamed_operator() {
     let attachment = rtk_codec::from_slice(&ask.request.args).unwrap();
     let (shown, _) = base.decide(&base.bob, &attachment).await;
     assert!(shown.contains("host"), "{shown}");
-    // Whether an operator is named or not, the preflight says only that people have to decide.
+    // The attachment needs a decision even when no operator is named.
     let foretold = PreflightRequest {
         action: PreflightAction::Bridge(request.clone()),
         cached_only: false,
     };
     let foretold = completed(daemon.call::<ops::Preflight>(&foretold).await);
-    let hindered = foretold.unavailable.into_iter().map(|what| what.outcome);
-    assert_eq!(hindered.collect::<Vec<_>>(), [Outcome::CeremonyRequired]);
+    // Three host-confidentiality capabilities and the admission capability
+    // depend on the unavailable witness bound, independently of the ceremony.
+    let mut witnesses = Vec::new();
+    let mut decisions = Vec::new();
+    for item in &foretold.unavailable {
+        match &item.outcome {
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::KtWitnessK,
+            } => {
+                witnesses.push(item.capability.as_str());
+            }
+            other => decisions.push(other.clone()),
+        }
+    }
+    witnesses.sort_unstable();
+    assert_eq!(
+        witnesses,
+        [
+            "core.admission-validation",
+            "core.admission-validation",
+            "core.security-bounds",
+            "core.signature-binding",
+        ]
+    );
+    assert_eq!(decisions, [Outcome::CeremonyRequired]);
     let view = sdk_until(&base, || async {
         match daemon.call::<ops::BridgeAttach>(&request).await.reply {
             Reply::Completed { result } => Some(result),
@@ -1149,11 +1172,11 @@ async fn how_far() {
     let state = async |daemon: &Daemon| {
         let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
         assert!(listed.len() < 2);
-        listed.first().and_then(|view| view.state)
+        listed.first().map(|view| view.state)
     };
     let (space, bridge) = (base.space, base.member.principal);
     let view = approved(&base, &daemon).await;
-    assert_eq!(view.state, Some(BridgeState::Waiting));
+    assert_eq!(view.state, BridgeState::Waiting);
     base.bridge.serve_handoffs(space).await.unwrap();
     assert_eq!(state(&daemon).await, Some(BridgeState::Waiting));
     assert_eq!(state(&bobs).await, None);

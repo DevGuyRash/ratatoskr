@@ -258,6 +258,14 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
 
     let mut first = p.message(p.main, "ask @reviewers about it");
     first.role_mentions = vec![mention("reviewers", &first.text)];
+    let preview = PreflightRequest {
+        action: PreflightAction::Send(first.clone()),
+        cached_only: true,
+    };
+    assert_eq!(
+        outcome(p.alice.call::<ops::Preflight>(&preview).await),
+        Outcome::MentionUnresolved
+    );
     assert_eq!(
         outcome(p.alice.call::<ops::MessageSend>(&first).await),
         Outcome::MentionUnresolved,

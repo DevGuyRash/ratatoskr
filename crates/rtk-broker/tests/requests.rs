@@ -1331,21 +1331,71 @@ async fn shared_wake_budget(env: Env) {
         },
         ..Start::default()
     };
-    let a = env.start(start()).await;
-    let stores = Stores {
-        state: "other-state".into(),
-        ..Stores::main(&env)
-    };
-    let b = env.start_with(&stores, env.seed, start(), None).await;
+    let setup = env.start(start()).await;
     let owner = env.org.identity();
     let agent = env.org.identity();
-    let mut first = Client::connect(a.addr, &env.ca, &owner).await;
-    let mut second = Client::connect(b.addr, &env.ca, &owner).await;
-    let mut recipient = Client::connect(a.addr, &env.ca, &agent).await;
-    let (space, _) = space_with(&mut first, &mut [&mut recipient]).await;
-    send_text(&mut second, space, 1, b"load second actor").await;
+    let sibling = env.org.device_of(owner.principal);
+    let mut first = Client::connect(setup.addr, &env.ca, &owner).await;
+    let mut recipient = Client::connect(setup.addr, &env.ca, &agent).await;
+    let mut second = Client::connect(setup.addr, &env.ca, &sibling).await;
+    let (space, _) = space_with(&mut first, &mut [&mut recipient, &mut second]).await;
+    for client in [first, second, recipient] {
+        client.close().await;
+    }
+    setup.stop().await;
 
-    let wake = Spec::text().wake(WakeLevel::Normal, [agent.principal]);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let load = async |state: &str, device: &Identity| {
+        let gate = barrier.clone();
+        let broker = if let Some(pg) = &env.pg {
+            let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 16))
+                .await
+                .unwrap();
+            let authority =
+                rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.authority, 8), &primary)
+                    .await
+                    .unwrap();
+            let evidence =
+                rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
+                    .await
+                    .unwrap();
+            env.run(
+                counting::Counting::rendezvous(primary, space, gate),
+                authority,
+                evidence,
+                start(),
+                true,
+                env.seed,
+                state,
+                None,
+            )
+            .await
+            .unwrap()
+        } else {
+            let primary = rtk_store::SqlitePrimaryStore::open(env.path("primary.db")).unwrap();
+            let authority = rtk_store::SqliteJournalStore::open(env.path("authority.db")).unwrap();
+            let evidence = rtk_store::SqliteJournalStore::open(env.path("evidence.db")).unwrap();
+            env.run(
+                counting::Counting::rendezvous(primary, space, gate),
+                authority,
+                evidence,
+                start(),
+                false,
+                env.seed,
+                state,
+                None,
+            )
+            .await
+            .unwrap()
+        };
+        let mut client = Client::connect(broker.addr, &env.ca, device).await;
+        send_text(&mut client, space, 1, b"load actor").await;
+        (broker, client)
+    };
+    // Neither contender should reuse the setup broker’s older tenure marker.
+    let ((a, mut first), (b, mut second)) =
+        tokio::join!(load("first-state", &owner), load("other-state", &sibling));
+
     // Reverse the winner in the next budget window to exercise both caches.
     for (via_first, elapsed_ms, granted) in [
         (true, 0, true),
@@ -1355,6 +1405,7 @@ async fn shared_wake_budget(env: Env) {
         (true, 1001, false),
     ] {
         clock.advance(DurationMs::from_millis(elapsed_ms));
+        let wake = Spec::text().wake(WakeLevel::Normal, [agent.principal]);
         let client = if via_first { &mut first } else { &mut second };
         let accepted: SendAccepted =
             open_or_refusal(&send(client, space, &wake, b"wake").await).unwrap();
@@ -1368,7 +1419,6 @@ async fn shared_wake_budget(env: Env) {
     }
     first.close().await;
     second.close().await;
-    recipient.close().await;
     a.stop().await;
     b.stop().await;
 }
@@ -3062,7 +3112,7 @@ async fn reconcile_evidence(env: Env) {
     );
     open_or_refusal::<AttemptAck>(&owner.call(&append).await).unwrap();
 
-    let confirm = |previous: Option<Resolution>| {
+    let confirm = |previous: Option<Resolution>, on: &Identity| {
         let proposal = Proposal {
             id: rtk_types::ProposalId::from_bytes(random16()),
             class: CeremonyClass::AcknowledgeEvidenceGap,
@@ -3087,11 +3137,11 @@ async fn reconcile_evidence(env: Env) {
                 class: proposal.class,
                 decision: CeremonyDecision::Confirm,
                 channel: CeremonyChannel::SeparateDevice,
-                device: id.device,
+                device: on.device,
                 confirmed_at: time,
                 rendered: rtk_proto::rendered_digest(&proposal, &text).unwrap(),
             },
-            &id.key,
+            &on.key,
         )
         .unwrap();
         ReconciliationRecord {
@@ -3107,7 +3157,7 @@ async fn reconcile_evidence(env: Env) {
             ..token.clone()
         }
     };
-    let concurrent = confirm(None);
+    let concurrent = confirm(None, &id);
     let ack = submit(&mut owner, token.clone()).await.unwrap();
     assert!(ack.reconciliation.is_some());
     assert!(
@@ -3120,7 +3170,32 @@ async fn reconcile_evidence(env: Env) {
         submit(&mut owner, concurrent).await.unwrap_err(),
         Outcome::PolicyInputStale
     );
-    let confirmed = confirm(Some(Resolution::Abandoned));
+    // The person confirms on a separate device, which is not in the space. The broker takes its
+    // key from the log, so it must be named there as theirs.
+    let phone = env.org.device_of(id.principal);
+    let confirmed = confirm(Some(Resolution::Abandoned), &phone);
+    assert_eq!(
+        submit(&mut owner, confirmed.clone()).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
+    let publication = env.org.sign_kt(rtk_broker::wire::KtPublication {
+        org: env.org.id,
+        entry: kt_entry_of(
+            id.principal,
+            &id.credential,
+            &[&id.certificate, &phone.certificate],
+        ),
+        previous: None,
+        journal: 0,
+        issued_at: now(),
+    });
+    let publish = rtk_broker::wire::KtPublish { publication };
+    open_or_refusal::<rtk_broker::wire::KtPublished>(&owner.call(&publish).await).unwrap();
+    let foreign = confirm(Some(Resolution::Abandoned), &member.id);
+    assert_eq!(
+        submit(&mut owner, foreign).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
     let mut missing = confirmed.clone();
     missing.ceremony.as_mut().unwrap().posture = None;
     assert_eq!(

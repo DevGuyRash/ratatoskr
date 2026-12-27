@@ -349,7 +349,12 @@ impl Db {
             // Derived label inputs are disposable across builds; never migrate a cache layout.
             tx.delete_prefix(LABEL_INPUT_CACHE, &[])?;
             tx.delete_prefix(kind::DEVICE_PRINCIPAL, &[])?;
-            crate::burn::discard_timed_evidence(tx)
+            // Before the first device commits, only the layout marker may exist.
+            // Even the completion marker of a migration would prevent creation.
+            if tx.exists(kind::SINGLETON, crate::endpoint::LOCAL)? {
+                crate::burn::discard_timed_evidence(tx)?;
+            }
+            Ok(())
         })?;
         Ok(db)
     }
@@ -375,6 +380,7 @@ impl Db {
             match apply(&Tx {
                 tx,
                 lookup: &lookup,
+                looking: preview,
             }) {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -400,6 +406,8 @@ impl Db {
 pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     lookup: &'a RecordLookup<'a>,
+    /// This one only looks (§21.5): nothing may be saved in it, a cache included.
+    pub(crate) looking: bool,
 }
 
 type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;

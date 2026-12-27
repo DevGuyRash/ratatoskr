@@ -1712,8 +1712,10 @@ pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<Princ
     if !owners.contains_key(&device) {
         return Ok(None);
     }
-    for (id, principal) in &owners {
-        tx.put(kind::DEVICE_PRINCIPAL, id.as_bytes(), principal)?;
+    if !tx.looking {
+        for (id, principal) in &owners {
+            tx.put(kind::DEVICE_PRINCIPAL, id.as_bytes(), principal)?;
+        }
     }
     Ok(owners.get(&device).copied())
 }

@@ -58,6 +58,7 @@ struct RegisterStall {
 #[derive(Clone)]
 pub struct Counting<S> {
     inner: S,
+    fence: Option<(SpaceId, Arc<tokio::sync::Barrier>)>,
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
@@ -73,12 +74,14 @@ pub struct Counting<S> {
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
+    begun_stall: Arc<Mutex<Option<ScopeStall>>>,
 }
 
 impl<S> Counting<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
+            fence: None,
             reads: Arc::default(),
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
@@ -94,11 +97,25 @@ impl<S> Counting<S> {
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             register_failure: Arc::default(),
+            begun_stall: Arc::default(),
+        }
+    }
+
+    /// Pause both contenders after they have observed the old journal generation
+    /// and before either can advance it. Both acquire the same holder and term.
+    pub fn rendezvous(inner: S, space: SpaceId, barrier: Arc<tokio::sync::Barrier>) -> Self {
+        Self {
+            fence: Some((space, barrier)),
+            ..Self::new(inner)
         }
     }
 
     pub fn refuse_standing(&self, scope: Scope) {
         *self.unavailable.lock().unwrap() = Some(scope);
+    }
+
+    pub fn allow_standing(&self) {
+        *self.unavailable.lock().unwrap() = None;
     }
 
     pub fn standing_reads(&self, scope: Scope) -> usize {
@@ -231,6 +248,17 @@ impl<S> Counting<S> {
         (seen, release)
     }
 
+    /// Whoever next begins a transaction about `scope` has it, and does nothing until released.
+    pub fn hold_begun(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.begun_stall, scope)
+    }
+
     pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
         self.fail_applies(scope, Outcome::JournalUnavailable, 1)
     }
@@ -337,6 +365,13 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             *self.generation_task.lock().unwrap() = Some(tokio::task::id());
             let _ = stall.observed.send(());
             let _ = stall.released.await;
+        }
+        if let Some((target, barrier)) = &self.fence
+            && space == *target
+        {
+            tokio::time::timeout(super::WAIT, barrier.wait())
+                .await
+                .expect("both actors observed the generation");
         }
         self.inner
             .advance_generation(space, generation, holder)
@@ -453,7 +488,17 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
             }
             return Err(StoreError::Refused(outcome));
         }
-        self.inner.begin_apply(kind, scope, lease).await
+        let begun = self.inner.begin_apply(kind, scope, lease).await?;
+        let stall = self
+            .begun_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        Ok(begun)
     }
 
     fn applied_head(

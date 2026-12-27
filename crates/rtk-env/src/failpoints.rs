@@ -8,7 +8,8 @@
 //!   `std::process::abort()`. Nothing else runs, as with `kill -9`.
 //! - `error`: return [`FailpointError`]; the caller maps it to the typed failure that site
 //!   produces in reality (for example `journal-unavailable`).
-//! - `sleep(ms)`: block the calling thread for `ms` milliseconds, then continue.
+//! - `sleep(ms)`: block the calling thread for `ms` milliseconds, or until the entry is changed
+//!   or removed, then continue.
 //!
 //! Example: `RTK_FAILPOINTS=executor.after_journal=crash,journal.append=sleep(250)`.
 //! A malformed `RTK_FAILPOINTS` aborts the process at first use with a message, so a typo
@@ -23,8 +24,8 @@ use rtk_types::{HasOutcome, Outcome};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Once, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Once, RwLock, mpsc};
+use std::time::{Duration, Instant};
 
 /// The environment variable holding the failpoint configuration.
 pub const ENV_VAR: &str = "RTK_FAILPOINTS";
@@ -38,7 +39,8 @@ pub enum Action {
     Crash,
     /// Return [`FailpointError`] to the caller.
     Error,
-    /// Block the thread for this many milliseconds, then continue.
+    /// Block the thread for this many milliseconds, or until the entry is changed or removed, then
+    /// continue.
     Sleep(u64),
 }
 
@@ -96,6 +98,65 @@ macro_rules! failpoint {
 static ENV_LOADED: Once = Once::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TABLE: RwLock<BTreeMap<String, Action>> = RwLock::new(BTreeMap::new());
+
+/// A one-shot pause for a real runtime test. Drop it to release the thread
+/// stopped at the named persistence boundary, including on test failure.
+pub struct Pause {
+    name: &'static str,
+    entered: Arc<AtomicBool>,
+    release: mpsc::Sender<()>,
+}
+
+struct Stop {
+    entered: Arc<AtomicBool>,
+    wait: mpsc::Receiver<()>,
+}
+
+static PAUSES: Mutex<BTreeMap<&'static str, Stop>> = Mutex::new(BTreeMap::new());
+
+/// Pause the next visit to this name before evaluating any configured action.
+pub fn pause(name: &'static str) -> Pause {
+    let (release, wait) = mpsc::channel();
+    let entered = Arc::new(AtomicBool::new(false));
+    PAUSES.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        name,
+        Stop {
+            entered: entered.clone(),
+            wait,
+        },
+    );
+    ACTIVE.store(true, Ordering::Release);
+    Pause {
+        name,
+        entered,
+        release,
+    }
+}
+
+impl Pause {
+    /// Release just this invocation with an injected error. Concurrent visits
+    /// to the same name continue normally.
+    pub fn fail(self) {
+        let _ = self.release.send(());
+    }
+
+    /// Whether the calling thread reached this pause.
+    pub fn entered(&self) -> bool {
+        self.entered.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        let mut pauses = PAUSES.lock().unwrap_or_else(|e| e.into_inner());
+        if pauses
+            .get(self.name)
+            .is_some_and(|p| Arc::ptr_eq(&p.entered, &self.entered))
+        {
+            pauses.remove(self.name);
+        }
+    }
+}
 
 /// Parses a configuration string into `(name, action)` entries. An empty string is an empty
 /// configuration.
@@ -187,6 +248,13 @@ pub fn remove(name: &str) {
     table.remove(name);
 }
 
+fn configured(name: &str) -> Option<Action> {
+    let table = TABLE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    table.get(name).copied()
+}
+
 /// Evaluates a failpoint; use the [`failpoint!`](crate::failpoint) macro at call sites.
 /// When nothing is configured this is two atomic loads.
 pub fn eval(name: &str) -> Result<(), FailpointError> {
@@ -194,19 +262,32 @@ pub fn eval(name: &str) -> Result<(), FailpointError> {
     if !ACTIVE.load(Ordering::Acquire) {
         return Ok(());
     }
-    let action = {
-        let table = TABLE
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        table.get(name).copied()
-    };
-    match action {
+    let stop = PAUSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(name);
+    if let Some(stop) = stop {
+        stop.entered.store(true, Ordering::Release);
+        if stop.wait.recv().is_ok() {
+            return Err(FailpointError {
+                name: name.to_owned(),
+            });
+        }
+    }
+    match configured(name) {
         None => Ok(()),
         Some(Action::Error) => Err(FailpointError {
             name: name.to_owned(),
         }),
         Some(Action::Sleep(ms)) => {
-            std::thread::sleep(Duration::from_millis(ms));
+            let (started, pause) = (Instant::now(), Duration::from_millis(ms));
+            while configured(name) == Some(Action::Sleep(ms)) {
+                let left = pause.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(10)));
+            }
             Ok(())
         }
         Some(Action::Crash) => {

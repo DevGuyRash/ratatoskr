@@ -1887,7 +1887,12 @@ where
     };
     // No timer may abandon a write or a subscription. Cursor reads bound the
     // local membership lookup separately so a large authorized page can finish.
-    let lookup = only_asks(frame.cap.as_str(), &frame.op) && spaces_of(&frame).is_some();
+    let asked = match only_asks(frame.cap.as_str(), &frame.op) {
+        true => spaces_of(&frame),
+        false => None,
+    };
+    let lookup = asked.is_some();
+    let asked = asked.unwrap_or_default();
     let cursor = frame.is::<CursorRead>();
     // A cold actor may need to replay its journal before it can answer.
     // Give local reads a full lookup round and hold misses for that same window.
@@ -1918,8 +1923,14 @@ where
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
-            () = tokio::time::sleep_until(started + budget), if lookup && (partners || !cursor) => {
-                Err(BrokerError::refused(Outcome::TargetUnavailable))
+            () = overdue(shared, session.caller.device, asked, started, started + budget),
+                if lookup && (partners || !cursor) =>
+            {
+                Err(if partners {
+                    BrokerError::refused(Outcome::TargetUnavailable)
+                } else {
+                    BrokerError::not_found()
+                })
             }
             () = session.closer.closed() => {
                 Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
@@ -1973,6 +1984,31 @@ where
         response.corr = corr;
     }
     frames
+}
+
+/// Wait until a look-up about `spaces` has taken too long: until `deadline`, or for good if `device`
+/// turns out before it to be a member of them all. How long an answer takes tells a member nothing it
+/// may not know, and a long page, a cold space or a slow store must not keep it from its answer.
+async fn overdue<P, J>(
+    shared: &Shared<P, J>,
+    device: DeviceId,
+    spaces: Vec<SpaceId>,
+    started: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // Most answers are there before this is worth asking.
+    tokio::time::sleep_until(started + NOT_FOUND_FLOOR).await;
+    let members = futures::stream::iter(spaces)
+        .map(|space| crate::endpoint_feeds::is_member(shared, space, device))
+        .buffer_unordered(RESUMES)
+        .all(|member| std::future::ready(matches!(member, Ok(true))));
+    if matches!(tokio::time::timeout_at(deadline, members).await, Ok(true)) {
+        std::future::pending::<()>().await;
+    }
+    tokio::time::sleep_until(deadline).await;
 }
 
 /// Every answer that says no more than not-found is held until at least this long after the request
@@ -3783,7 +3819,7 @@ where
         return Ok(Reach::Here);
     }
     let _place = session.peer_slots.reserve(&shared.limits)?;
-    Ok(match locate(federation, space).await? {
+    Ok(match federation.locate(space, LOOKUP_ROUND).await? {
         Some(peer) => Reach::Peer(peer),
         None => Reach::Nowhere,
     })
@@ -3824,20 +3860,11 @@ where
     J: JournalStore + Clone + 'static,
 {
     if let Some(federation) = &shared.federation {
-        locate(federation, SpaceId::from_bytes(random())).await?;
+        federation
+            .locate(SpaceId::from_bytes(random()), LOOKUP_ROUND)
+            .await?;
     }
     Ok(())
-}
-
-/// A slow partner is unavailable for this lookup, including the independent
-/// check before a private miss. Dropping the question removes its reply slot.
-async fn locate(
-    federation: &crate::federation::Federation,
-    space: SpaceId,
-) -> BrokerResult<Option<rtk_proto::BrokerId>> {
-    tokio::time::timeout(LOOKUP_ROUND, federation.locate(space))
-        .await
-        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
 /// The one peer that reaches the sequencer of all of `spaces`, with the first of them. A question

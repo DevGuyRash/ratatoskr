@@ -288,6 +288,15 @@ pub(crate) struct Subscribed {
     pub(crate) burns: Arc<crate::hub::Burns>,
 }
 
+/// What either side of an exchange is handed when the other one ended it, or the broker did.
+const DECLINED: &[u8] = b"ratatoskr.join.declined";
+fn declined() -> Accepted {
+    Accepted {
+        seq: None,
+        data: Some(DECLINED.to_vec()),
+    }
+}
+
 /// A handle to a running space actor.
 #[derive(Clone)]
 pub(crate) struct SpaceHandle {
@@ -5350,6 +5359,9 @@ where
             )
             .await?;
         self.policy = policy;
+        // Committed whatever becomes of the steps below. A burn is refused while this differs from
+        // what is stored.
+        self.state.policy_generation = self.policy.generation;
         if let Some((_, floor)) = floor_update {
             self.floor = floor;
         }
@@ -5359,7 +5371,6 @@ where
             // apply_authority durably schedules the same event-aware scan.
             self.retention_next = Some(Timestamp::UNIX_EPOCH);
         }
-        self.state.policy_generation = self.policy.generation;
         self.list();
         if retention.is_some() {
             // Scan inputs can change after the policy committed (§19).
@@ -6022,6 +6033,49 @@ where
         Ok(())
     }
 
+    /// Whether a link's use that `caller` reserved with `request` is over. A broker without links
+    /// reserves none.
+    async fn reservation_ended(
+        &self,
+        caller: &Caller,
+        request: RequestId,
+        now: Timestamp,
+    ) -> BrokerResult<bool> {
+        #[cfg(feature = "gateway-links")]
+        {
+            rtk_links::tickets::reservation_ended(
+                &self.shared.journals.primary,
+                self.space,
+                request,
+                caller.device,
+                now,
+            )
+            .await
+            .map_err(|error| BrokerError::from_outcome(&error))
+        }
+        #[cfg(not(feature = "gateway-links"))]
+        {
+            let _ = (caller, request, now);
+            Ok(false)
+        }
+    }
+
+    /// The answer about an exchange that is not open. The device whose redemption opened it hears
+    /// that it is over, however long it was away: it may never have learned its deadline. Everybody
+    /// else hears the same as about one that never was.
+    async fn without_exchange(
+        &self,
+        caller: &Caller,
+        request: RequestId,
+        polls: bool,
+        now: Timestamp,
+    ) -> BrokerResult<Accepted> {
+        if polls && self.reservation_ended(caller, request, now).await? {
+            return Ok(declined());
+        }
+        Err(BrokerError::not_found())
+    }
+
     /// A join request into a Listed or Unlisted space (§13.9), rate-limited per requester and
     /// per org (§13.3). It lands in the space's admission airlock as a notice; members never
     /// receive it as an instruction.
@@ -6046,7 +6100,8 @@ where
         // A private space answers an outsider as one that does not exist, whatever it asks
         // (§13.9), unless the outsider has a request open here.
         let hidden = self.policy.visibility == Discoverability::Private && !rejoining;
-        let open = if hidden || (response.is_none() && sealed.is_empty()) {
+        let polls = response.is_none() && sealed.is_empty();
+        let open = if hidden || polls {
             self.shared
                 .journals
                 .primary
@@ -6062,9 +6117,9 @@ where
                 .as_ref()
                 .is_none_or(|open| !open.asked_by(&caller) || !self.exchange_open(open, now))
         {
-            return Err(BrokerError::not_found());
+            return self.without_exchange(&caller, request, polls, now).await;
         }
-        if response.is_none() && sealed.is_empty() {
+        if polls {
             if self
                 .shared
                 .is_revoked(caller.principal, caller.device)
@@ -6073,28 +6128,21 @@ where
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let Some(value) = open.filter(|open| self.exchange_open(open, now)) else {
-                return Err(BrokerError::not_found());
+                return self.without_exchange(&caller, request, polls, now).await;
             };
             if !value.asked_by(&caller) && !value.approved_by(&caller) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
+            // However far it is, nobody comes in by a use that ended before it was consumed. Its
+            // creator may have no way left to say so: until the redeemer answered an invitation,
+            // the exchange takes nothing more from the creator.
             if value.asked_by(&caller)
-                && value.phase == JoinPhase::AwaitApproval
+                && !matches!(value.phase, JoinPhase::Complete | JoinPhase::Declined)
                 && value.sealed.is_empty()
                 && !value.readmission
-                && rtk_links::tickets::reservation_ended(
-                    &self.shared.journals.primary,
-                    self.space,
-                    request,
-                    now,
-                )
-                .await
-                .map_err(|error| BrokerError::from_outcome(&error))?
+                && self.reservation_ended(&caller, request, now).await?
             {
-                return Ok(Accepted {
-                    seq: None,
-                    data: Some(b"ratatoskr.join.declined".to_vec()),
-                });
+                return Ok(declined());
             }
             return Ok(Accepted {
                 seq: None,
@@ -6130,7 +6178,7 @@ where
                     data: None,
                 });
             }
-            let decline = response == b"ratatoskr.join.declined";
+            let decline = response == DECLINED;
             value
                 .handoffs
                 .insert(caller.device, (recipient, response.clone()));
@@ -6539,6 +6587,23 @@ where
         })
     }
 
+    /// The key of `principal`'s `device`: as this space admitted it, or as the log names it. A
+    /// person confirms on any separate device of theirs (§20.1), which need not be in the space.
+    async fn own_device_key(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> BrokerResult<Option<rtk_crypto::VerifyingKey>> {
+        if let Some(entry) = self.roster.members.get(&device) {
+            return Ok((entry.principal == principal).then(|| entry.key()));
+        }
+        let held = crate::kt::held(&self.shared, principal).await?;
+        Ok(held.and_then(|entry| {
+            let named = entry.devices.into_iter().find(|held| held.device == device);
+            named.map(|certificate| certificate.device_key)
+        }))
+    }
+
     /// Journal an execution-evidence event (§10.3): the attempt is acknowledged only once its
     /// append is durable in the independent journal.
     async fn evidence(&mut self, caller: Caller, event: EvidenceEvent) -> BrokerResult<AttemptAck> {
@@ -6581,15 +6646,13 @@ where
                     now,
                 )?;
                 if let Some(proof) = &resolution.statement.ceremony {
-                    let confirmer = self
-                        .roster
-                        .members
-                        .get(&proof.confirmation.statement.device)
-                        .filter(|entry| entry.principal == caller.principal)
+                    let key = self
+                        .own_device_key(caller.principal, proof.confirmation.statement.device)
+                        .await?
                         .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
                     resolution
                         .statement
-                        .verify_ceremony(self.space, &confirmer.key())
+                        .verify_ceremony(self.space, &key)
                         .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
                 } else if shared.journals.mode() != crate::ServingMode::Serving {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));

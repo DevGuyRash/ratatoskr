@@ -2544,19 +2544,29 @@ fn create_space(
 /// Whether the creator may hold what the space's policy gives it (F1). It is asked once the policy
 /// is final: a creator may choose a floor of its own (§6.15).
 pub(crate) fn require_creator_floor(ctx: &Ctx<'_>, policy: &SpacePolicy) -> Result<()> {
+    own_floor(ctx, policy, &expected_rights(policy, ctx.principal()?))
+}
+/// Whether this device is at the floor a space with `policy` sets for `rights` (§25 F1).
+fn own_floor(ctx: &Ctx<'_>, policy: &SpacePolicy, rights: &BTreeSet<Right>) -> Result<()> {
     if policy.kind != SpaceKind::Group {
         return Ok(());
     }
-    let me = ctx.principal()?;
     crate::posture::floor(
         ctx.tx,
         ctx.now,
         &ctx.inner.trust,
         &policy.policy,
-        me,
+        ctx.principal()?,
         ctx.inner.device,
-        &expected_rights(policy, me),
+        rights,
     )
+}
+/// Whether this device may use its `invite` in `space` at the moment, whoever comes by it: its
+/// principal's recovery window withholds that right (§4.6), and so does the floor for it. Without
+/// the right itself no link of this device stands ([`SpacePolicy::stands`]).
+pub(crate) fn require_own_invite(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    crate::identity_journal::require_high_risk(ctx)?;
+    own_floor(ctx, &load(ctx.tx, space)?.policy, &rights(&["invite"]))
 }
 
 /// Members and invitees see the same terms of the signed group policy (§25 F1).
@@ -3086,12 +3096,16 @@ pub(crate) fn readmit(
         true,
     )
 }
-/// This device's removal of a device of `person` that is not applied yet.
-fn removal_under_way(
+/// The removal of `person` that is to come before a yes given now: they asked to leave, or this device
+/// takes one of theirs out.
+pub(crate) fn removal_under_way(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     person: PrincipalId,
-) -> Result<Option<OutboxId>> {
+) -> Result<Option<permission::Ordered>> {
+    if crate::space_management::leaving(ctx.tx, record.space)?.contains_key(&person) {
+        return Ok(Some(permission::Ordered::Leave));
+    }
     let Some(commit) = record.pending_commit else {
         return Ok(None);
     };
@@ -3106,7 +3120,7 @@ fn removal_under_way(
     let theirs = roster(ctx, record.space)?
         .iter()
         .any(|member| member.device == device && member.principal == person);
-    Ok(theirs.then_some(commit))
+    Ok(theirs.then_some(permission::Ordered::Commit(commit)))
 }
 /// By which way an invitation lets its invitee in.
 enum Way {
@@ -3114,7 +3128,7 @@ enum Way {
     Person {
         note: Option<String>,
         /// When it runs out, and which removal it outlasts, where that is decided already.
-        renews: Option<(Timestamp, Option<OutboxId>)>,
+        renews: Option<(Timestamp, Option<permission::Ordered>)>,
     },
     Request(Box<crate::join::PendingJoinRequest>),
     Link(permission::Exchange),
@@ -4602,15 +4616,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     if record.policy.kind == SpaceKind::Group
         && let Some(right) = right_name(admission_right)
     {
-        crate::posture::floor(
-            ctx.tx,
-            ctx.now,
-            &ctx.inner.trust,
-            &record.policy.policy,
-            me.principal,
-            me.device,
-            &rights(&[right]),
-        )?;
+        own_floor(ctx, &record.policy, &rights(&[right]))?;
         let conferred = BTreeMap::from([(me.principal, rights(&[right]))]);
         let own = std::slice::from_ref(&me);
         admitter = crate::authority::postures(ctx, &record, own, &conferred)?.pop();
@@ -5491,6 +5497,10 @@ pub(crate) fn commit_refused(ctx: &mut Ctx<'_>, entry: &outbox::OutboxEntry) -> 
     let space = entry.space;
     with_mls(ctx, |p, _| Ok(Group::from_space(space).discard_pending(p)?))?;
     crate::identity_card::take_held(ctx, entry.id)?;
+    if matches!(&entry.kind, outbox::EntryKind::Commit(purpose) if matches!(**purpose, CommitPurpose::Remove { .. }))
+    {
+        permission::removal_refused(ctx.tx, space, entry.id)?;
+    }
     record.pending_commit = None;
     if matches!(&entry.kind, outbox::EntryKind::Commit(purpose) if matches!(&**purpose, CommitPurpose::Update))
     {

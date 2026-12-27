@@ -862,6 +862,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    rtk_env::failpoint!("broker.link_facts")
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
     shared.journals.settle(Scope::Space(d.space)).await?;
     let mut tx = shared
         .journals
@@ -898,7 +900,9 @@ where
     fn handle(&self, request: ServiceRequest) -> crate::Pending<'_, Vec<Frame>> {
         Box::pin(async move {
             use rtk_links::tickets;
-            let operation = self.process(&request);
+            // On the heap: an unoptimized build copies a future into every wrapper it passes
+            // through, and this one alone fills a worker's stack.
+            let operation = Box::pin(self.process(&request));
             let result = match request.frame.op.as_str() {
                 endpoint::GET
                 | endpoint::LIST
@@ -941,15 +945,18 @@ where
         Box::pin(async move {
             let deposit =
                 request.post && !request.body.is_empty() && request.authorization.is_some();
-            rtk_links::serving::lookup_until(deadline, async {
-                if deposit {
-                    deposits::told(self.public_deposit(request).await)
-                } else {
-                    self.public_fetch(request)
-                        .await
-                        .unwrap_or(LinkAnswer::NotFound)
-                }
-            })
+            rtk_links::serving::lookup_until(
+                deadline,
+                Box::pin(async {
+                    if deposit {
+                        deposits::told(self.public_deposit(request).await)
+                    } else {
+                        self.public_fetch(request)
+                            .await
+                            .unwrap_or(LinkAnswer::NotFound)
+                    }
+                }),
+            )
             .await
             .unwrap_or(if deposit {
                 LinkAnswer::Busy

@@ -2174,15 +2174,25 @@ pub(crate) fn apply_leave(
     Ok(())
 }
 
+/// Only devices named when this person asked to leave are due for removal.
+pub(crate) fn leaving_devices(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+) -> Result<BTreeSet<DeviceId>> {
+    Ok(tx
+        .get::<LeaveRequest>(LEAVING, &leave_key(space, principal))?
+        .map(|request| request.devices)
+        .unwrap_or_default())
+}
+
 pub(crate) fn self_remove_requested(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<bool> {
-    Ok(tx
-        .get::<LeaveRequest>(LEAVING, &leave_key(space, principal))?
-        .is_some_and(|request| request.devices.contains(&device)))
+    Ok(leaving_devices(tx, space, principal)?.contains(&device))
 }
 
 /// Consume authenticated self-removes on the transport driver's ordinary outbox pass. Any

@@ -90,9 +90,7 @@ impl Endpoint {
                     .map_err(|_| SdkError::from(Outcome::Malformed))
             })
             .transpose()?;
-        let boxed = rtk_links::client::fetch_box(network, &mut open, redeem)
-            .await
-            .map_err(mapped)?;
+        let boxed = rtk_links::client::fetch_box(network, &mut open, redeem).await?;
         let fragment = open.fragment;
         let id = public.id();
         let (unverified, known) = self
