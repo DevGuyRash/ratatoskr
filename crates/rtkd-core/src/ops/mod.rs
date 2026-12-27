@@ -392,6 +392,7 @@ async fn dispatch_scoped(
                 | OperationId::BackupCreate
                 | OperationId::BackupRestore
                 | OperationId::BackupRead
+                | OperationId::BackupManage
                 | OperationId::SecretRestore
         ) || delegate::for_gateway(&request))
             && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
@@ -631,7 +632,7 @@ async fn dispatch_scoped(
         ArchiveRead | ArchiveRotate => {
             apart(move || archive::dispatch(operation, request, context))
         }
-        BackupCreate | BackupRestore | BackupRead => {
+        BackupCreate | BackupRestore | BackupRead | BackupManage => {
             apart(move || backup::dispatch(operation, request, context))
         }
         ReminderSet | ReminderList => {

@@ -51,7 +51,7 @@ use zeroize::Zeroizing;
 const MAX_TEXT: usize = crate::device_handover::PAGE;
 const CODE_BYTES: usize = 16;
 /// A backup as `rtk backup create` or `rtk secret backup` hands it out.
-const MAX_BACKUP: u64 = 24 * 1024 * 1024;
+pub const MAX_BACKUP: u64 = 24 * 1024 * 1024;
 /// The admission a replacing device printed, beside its keys.
 const ADMISSION: &str = "recovery-admission.rce";
 /// How long a person has to find and type a code.
