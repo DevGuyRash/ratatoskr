@@ -74,6 +74,18 @@ pub struct InboxEntry {
     /// Bundle transport cannot wake, including after a hold or an explicit read (§5.1).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bundled: bool,
+    /// A successful charge follows the inbox item through handling retries (§10.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_wake: Option<WakeLevel>,
+}
+
+impl InboxEntry {
+    fn dispatched(&mut self, level: WakeLevel) {
+        if level != WakeLevel::None {
+            self.paid_wake.get_or_insert(level);
+        }
+        self.state = InboxState::Dispatched(level);
+    }
 }
 
 /// A message cleared for injection: the typestate value, framed with its provenance. Text is
@@ -346,6 +358,7 @@ pub(crate) fn enqueue(
             mentioned,
             replied_to,
             bundled,
+            paid_wake: None,
         },
         validated.annotation().statement.wake_granted >= WakeLevel::Urgent,
     )
@@ -1118,7 +1131,7 @@ fn gate(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = &mut *wake;
-    let paid = runtime.endpoint.paid_level(validated.digest());
+    let paid = entry.paid_wake.unwrap_or(WakeLevel::None);
     let reuse = handling_retry && paid != WakeLevel::None;
     let local_ceiling = local_ceiling.min(runtime.ceiling);
     let mut local_ceiling = if reuse {
@@ -1222,11 +1235,8 @@ fn gate(
             tracing::warn!(target: "rtk_sdk", "wake cycle detected; its participants are quarantined");
             level = WakeLevel::None;
             looped = true;
-        } else {
-            runtime.endpoint.record_charge(validated.digest(), level);
-            if let Some((key, window)) = window {
-                ctx.tx.put(ROLE_CHARGES, &key, &window.charged())?;
-            }
+        } else if let Some((key, window)) = window {
+            ctx.tx.put(ROLE_CHARGES, &key, &window.charged())?;
         }
     }
     drop(wake);
@@ -1527,13 +1537,13 @@ pub(crate) fn next(
             };
             match result {
                 Gate::Dispatch(dispatched) => {
-                    entry.state = InboxState::Dispatched(dispatched.level);
+                    entry.dispatched(dispatched.level);
                     crate::activation::take(ctx)?;
                     store_entry(ctx.tx, &entry)?;
                     return Ok(Pass::Dispatched(dispatched));
                 }
                 Gate::Wake(woken) => {
-                    entry.state = InboxState::Dispatched(woken.evidence.level());
+                    entry.dispatched(woken.evidence.level());
                     crate::activation::take(ctx)?;
                     store_entry(ctx.tx, &entry)?;
                     return Ok(Pass::Woken(woken));
@@ -1583,7 +1593,7 @@ pub(crate) fn component(
     }
     match gate(ctx, &entry, true, part, None)? {
         Gate::Dispatch(dispatched) => {
-            entry.state = InboxState::Dispatched(dispatched.level);
+            entry.dispatched(dispatched.level);
             store_entry(ctx.tx, &entry)?;
             Ok(Ok(*dispatched))
         }

@@ -1046,28 +1046,13 @@ pub enum DispatchDecision {
 /// would let a hostile broker replay it into a second model run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointWakeState {
-    seen: BTreeMap<HeaderDigest, (Timestamp, WakeLevel)>,
+    seen: BTreeMap<HeaderDigest, Timestamp>,
     capacity: usize,
     /// Local limiter for content-free pings. A ping can only lead to a fetch.
     pub pings: PingLimiter,
 }
 
 impl EndpointWakeState {
-    /// A failed read may schedule a retry before a wake was ever charged.
-    /// Only an already paid dispatch can reuse its level (§10.1, §11.5).
-    pub fn paid_level(&self, id: HeaderDigest) -> WakeLevel {
-        self.seen
-            .get(&id)
-            .map_or(WakeLevel::None, |(_, level)| *level)
-    }
-
-    /// Record a successful charge on the same entry that expires or burns with the message.
-    pub fn record_charge(&mut self, id: HeaderDigest, level: WakeLevel) {
-        if let Some((_, paid)) = self.seen.get_mut(&id) {
-            *paid = level;
-        }
-    }
-
     /// Creates endpoint state with the supplied ping budget. Size `capacity` for the endpoint's lifetime message volume, including inbox-only deliveries and messages without an expiry; exhaustion refuses new IDs with `overloaded` rather than evicting live replay protection.
     ///
     /// The driver must persist the dedup table atomically with inbox/dispatch updates and submit verified burns through [`DispatchGate::Burned`] to remove their entries. Replays of burned messages must keep that gate. Apart from burns, entries are removed only after their immutable, verified expiry.
@@ -1109,9 +1094,7 @@ pub fn dispatch_wake(
         DispatchGate::Ready => {}
     }
 
-    state
-        .seen
-        .retain(|_, (expires_at, _)| input.now < *expires_at);
+    state.seen.retain(|_, expires_at| input.now < *expires_at);
     if input.now >= input.expires_at {
         return Ok(DispatchDecision::Discarded {
             outcome: Outcome::ExpiredUndelivered,
@@ -1142,9 +1125,7 @@ pub fn dispatch_wake(
     if state.seen.len() >= state.capacity {
         return Err(WakeError::Overloaded);
     }
-    state
-        .seen
-        .insert(input.message_id, (input.expires_at, WakeLevel::None));
+    state.seen.insert(input.message_id, input.expires_at);
     Ok(match level {
         WakeLevel::None => DispatchDecision::InboxOnly { flags: input.flags },
         WakeLevel::Normal | WakeLevel::Urgent => DispatchDecision::Wake {

@@ -4258,3 +4258,64 @@ async fn retry_damaged_copy(
     team.clock.advance(DurationMs::from_secs(5));
     (db, key, original)
 }
+
+/// Bob's process stops and starts again, with one wake per sender in five seconds.
+async fn reopened(mut team: Team) -> Team {
+    let limits = rtk_sdk::WakeLimits {
+        per_sender: 1,
+        per_recipient: 64,
+        window: DurationMs::from_secs(5),
+    };
+    team.b.close().await;
+    team.bob.reopen_with_wake(&team.pki, limits).await;
+    team.b = BrokerClient::start(team.bob.endpoint.clone(), team.broker.connector());
+    team.b.connected(WAIT).await.unwrap();
+    team
+}
+
+/// Probe: whether the wake after a retry is dispatched, with one wake per sender in five seconds
+/// throughout, and with or without a restart before the retry (PRD §10.1, §11.5).
+async fn probe_wake_after_a_retry(seed: u64, restart: bool) -> bool {
+    let team = Team::new(seed).await;
+    let claimed = async |team: &Team| {
+        let request = team.submit().await;
+        let alice = &team.alice.endpoint;
+        let message = alice.request_trace_message(request).await.unwrap();
+        EffectRunner::new(team.bob.endpoint.clone())
+            .claim(&team.b, team.space, request, Generation(1))
+            .await
+            .unwrap();
+        (request, message)
+    };
+    let mut team = reopened(team).await;
+    let (first, woken) = claimed(&team).await;
+    let next = async |team: &Team| {
+        let next = team.bob.endpoint.next_dispatch().await.unwrap();
+        next.map(|dispatched| dispatched.message)
+    };
+    assert_eq!(next(&team).await, Some(woken));
+    team.bob
+        .endpoint
+        .report_handling(team.space, first, Generation(1), Some(Outcome::Failed))
+        .await
+        .unwrap();
+    if restart {
+        team = reopened(team).await;
+    }
+    team.clock.advance(DurationMs::from_secs(6));
+    assert_eq!(next(&team).await, Some(woken), "the retry");
+    let (_, second) = claimed(&team).await;
+    let dispatched = next(&team).await == Some(second);
+    team.close().await;
+    dispatched
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_a_retry_without_a_restart_costs_no_wake() {
+    assert!(probe_wake_after_a_retry(9_940, false).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_a_retry_after_a_restart_costs_no_wake() {
+    assert!(probe_wake_after_a_retry(9_950, true).await);
+}
