@@ -8,11 +8,7 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[features]
-argument-diagnostics = ["dep:jsonschema"]
-
 [dependencies]
-jsonschema = { workspace = true, optional = true }
 rtk-types.workspace = true
 rtk-ipc.workspace = true
 rtk-codec.workspace = true

@@ -416,3 +416,18 @@ fn canonical_artifacts_preserve_record_version_refusals() {
             .unwrap_err();
     assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
 }
+
+#[test]
+fn decoder_locates_bad_arguments_without_printing_values() {
+    let spec = ops::MessageSearch::spec();
+    for bytes in [
+        br#"{"query":"q","page":{"limit":"private"}}"#.as_slice(),
+        b"{\n  \"query\":\"q\",\n  \"page\":{}\n}",
+        br#"{"query":"q","page":{"limit":257}}"#,
+    ] {
+        assert_eq!(
+            spec.invalid_argument_path(bytes).as_deref(),
+            Some("/page/limit")
+        );
+    }
+}

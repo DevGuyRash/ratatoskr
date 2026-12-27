@@ -205,7 +205,7 @@ pub struct OperationSpec {
     profile: Profile,
     request: fn(&mut SchemaGenerator) -> Schema,
     response: fn(&mut SchemaGenerator) -> Schema,
-    decode: fn(&[u8]) -> Result<Request, ApiError>,
+    decode: fn(&[u8]) -> serde_json::Result<Request>,
     check_response: fn(&[u8]) -> Result<(), ApiError>,
 }
 impl OperationSpec {
@@ -412,36 +412,59 @@ impl OperationSpec {
     pub fn request_schema(&self) -> Value {
         self.standalone(false)
     }
-    /// JSON Pointer into a malformed request, for local diagnostics only. The
-    /// typed decoder still decides acceptance. Never print validator errors:
-    /// they can include argument values.
-    #[cfg(feature = "argument-diagnostics")]
+    /// Locate the typed decoder's error in the original JSON. Never include
+    /// its full error message, which may contain private argument values.
     pub fn invalid_argument_path(&self, bytes: &[u8]) -> Option<String> {
-        use jsonschema::error::{ValidationError, ValidationErrorKind as Kind};
-
-        fn pointer(error: &ValidationError<'_>) -> String {
-            let at = error.instance_path();
-            let field = match error.kind() {
-                Kind::Required { property } => property.as_str(),
-                Kind::AdditionalProperties { unexpected } => unexpected.first().map(String::as_str),
-                Kind::AnyOf { context } | Kind::OneOfNotValid { context } => {
-                    // Prefer the branch that got furthest into the supplied value
-                    // over e.g. the null alternative of an optional object.
-                    return context
-                        .iter()
-                        .flatten()
-                        .map(pointer)
-                        .max_by_key(|path| path.matches('/').count())
-                        .unwrap_or_else(|| at.to_string());
-                }
+        use serde_json::value::RawValue;
+        bounded(bytes).ok()?;
+        let error = (self.decode)(bytes).err()?;
+        let mut at = error.column().checked_sub(1)?;
+        for line in bytes
+            .split_inclusive(|c| *c == b'\n')
+            .take(error.line().checked_sub(1)?)
+        {
+            at += line.len();
+        }
+        // RawValue borrows the exact input span, even for escaped strings.
+        let mut node: &RawValue = serde_json::from_slice(bytes).ok()?;
+        let contains = |child: &RawValue| {
+            let start = child.get().as_ptr() as usize - bytes.as_ptr() as usize;
+            (start..start + child.get().len()).contains(&at)
+        };
+        let mut path = String::new();
+        let mut push = |name: &str| {
+            path.push('/');
+            path.push_str(&name.replace('~', "~0").replace('/', "~1"));
+        };
+        loop {
+            let next = match node.get().as_bytes().first()? {
+                b'{' => serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(
+                    node.get(),
+                )
+                .ok()?
+                .into_iter()
+                .find(|(_, child)| contains(child)),
+                b'[' => serde_json::from_str::<Vec<&RawValue>>(node.get())
+                    .ok()?
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, child)| contains(child))
+                    .map(|(i, v)| (i.to_string(), v)),
                 _ => None,
             };
-            field.map_or_else(|| at.to_string(), |name| at.join(name).to_string())
+            let Some((name, child)) = next else { break };
+            push(&name);
+            node = child;
         }
-
-        let arguments = decode::<Value>(bytes).ok()?;
-        let validator = jsonschema::validator_for(&self.request_schema()).ok()?;
-        let path = pointer(&validator.validate(&arguments).err()?);
+        // Missing fields point to the closing brace. Unknown and duplicate
+        // fields point to the key, outside the corresponding value span.
+        let message = error.to_string();
+        for prefix in ["missing field `", "unknown field `", "duplicate field `"] {
+            if let Some((name, _)) = message.strip_prefix(prefix).and_then(|s| s.split_once('`')) {
+                push(name);
+                break;
+            }
+        }
         (!path.is_empty()).then_some(path)
     }
 
@@ -501,11 +524,11 @@ impl OperationSpec {
     pub fn decode_request(&self, bytes: &[u8]) -> Result<Request, ApiError> {
         bounded(bytes)?;
         crate::exact_numbers(bytes)?;
-        (self.decode)(bytes).or_else(|error| {
+        (self.decode)(bytes).or_else(|_| {
             if let Ok(arguments) = decode::<Value>(bytes) {
                 self.check_bounds(&arguments)?;
             }
-            Err(error)
+            Err(ApiError::new(ErrorKind::InvalidInput))
         })
     }
     /// Preserve exact bound outcomes when DTO deserialization rejects a request.
@@ -684,7 +707,7 @@ macro_rules! catalogue {
             id: OperationId::$name, schema_revision: $revision, description: $description,
             streaming: $stream, profile: Profile::$profile,
             request: |g| g.subschema_for::<$req>(), response: |g| g.subschema_for::<Response<$res>>(),
-            decode: |b| decode::<$req>(b).map(Request::$name),
+            decode: |b| serde_json::from_slice::<$req>(b).map(Request::$name),
             check_response: |b| {
                 let response = decode::<Response<$res>>(b).map_err(|_| ApiError::new(ErrorKind::InvalidResponse))?;
                 validate_response(OperationId::$name.spec(), &response)
