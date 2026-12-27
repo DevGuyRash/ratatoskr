@@ -32512,12 +32512,27 @@
           "confidentiality": {
             "$ref": "#/components/schemas/Confidentiality"
           },
+          "default_burn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BurnTrigger"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Default trigger from the first message. After-ack requires a finite ceiling."
+          },
           "discoverability": {
             "$ref": "#/components/schemas/Discoverability"
           },
           "history_policy": {
             "$ref": "#/components/schemas/HistoryPolicy",
             "default": "none"
+          },
+          "keep_little": {
+            "description": "Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.",
+            "type": "boolean"
           },
           "kt_max_staleness": {
             "anyOf": [
@@ -62922,7 +62937,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/16"
+                          "const": "cli.json.preflight/17"
                         }
                       }
                     }
@@ -62947,7 +62962,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/16",
+        "x-rtk-json-capability": "cli.json.preflight/17",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -71608,7 +71623,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.create/8"
+                          "const": "cli.json.space.create/9"
                         }
                       }
                     }
@@ -71633,10 +71648,11 @@
         },
         "summary": "Create a space from a template and explicit policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.create/8",
+        "x-rtk-json-capability": "cli.json.space.create/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
+          "burn-conflicts-retention-floor",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",
@@ -71761,7 +71777,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.fork/9"
+                          "const": "cli.json.space.fork/10"
                         }
                       }
                     }
@@ -71786,7 +71802,7 @@
         },
         "summary": "Create a derived space with re-encrypted, attributed history.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.fork/9",
+        "x-rtk-json-capability": "cli.json.space.fork/10",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -75567,7 +75583,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.template.apply/8"
+                          "const": "cli.json.template.apply/9"
                         }
                       }
                     }
@@ -75592,10 +75608,11 @@
         },
         "summary": "Instantiate a space template after policy checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.template.apply/8",
+        "x-rtk-json-capability": "cli.json.template.apply/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
+          "burn-conflicts-retention-floor",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",

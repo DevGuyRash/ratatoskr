@@ -3694,6 +3694,83 @@
     "description": "Create a space from a template and explicit policy.",
     "inputSchema": {
       "$defs": {
+        "BurnTrigger": {
+          "oneOf": [
+            {
+              "enum": [
+                "view-once",
+                "after-ack",
+                "on-operational-close",
+                "on-dispute-close",
+                "on-space-close"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-n-reads": {
+                  "properties": {
+                    "n": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "n"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-n-reads"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "at-time": {
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/Timestamp"
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at-time"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-duration": {
+                  "properties": {
+                    "after": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "after"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-duration"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "CapabilityId": {
           "maxLength": 128,
           "minLength": 1,
@@ -3818,12 +3895,27 @@
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
+            "default_burn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BurnTrigger"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Default trigger from the first message. After-ack requires a finite ceiling."
+            },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
+            },
+            "keep_little": {
+              "description": "Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.",
+              "type": "boolean"
             },
             "kt_max_staleness": {
               "anyOf": [
@@ -4095,6 +4187,12 @@
           ],
           "type": "object"
         },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "VerifiedWithinPolicy": {
           "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
           "oneOf": [
@@ -4129,7 +4227,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.create/8:request",
+      "$id": "urn:ratatoskr:cli.json.space.create/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
@@ -4144,12 +4242,27 @@
         "confidentiality": {
           "$ref": "#/$defs/Confidentiality"
         },
+        "default_burn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BurnTrigger"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default trigger from the first message. After-ack requires a finite ceiling."
+        },
         "discoverability": {
           "$ref": "#/$defs/Discoverability"
         },
         "history_policy": {
           "$ref": "#/$defs/HistoryPolicy",
           "default": "none"
+        },
+        "keep_little": {
+          "description": "Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.",
+          "type": "boolean"
         },
         "kt_max_staleness": {
           "anyOf": [
@@ -5358,6 +5471,83 @@
     "description": "Create a derived space with re-encrypted, attributed history.",
     "inputSchema": {
       "$defs": {
+        "BurnTrigger": {
+          "oneOf": [
+            {
+              "enum": [
+                "view-once",
+                "after-ack",
+                "on-operational-close",
+                "on-dispute-close",
+                "on-space-close"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-n-reads": {
+                  "properties": {
+                    "n": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "n"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-n-reads"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "at-time": {
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/Timestamp"
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at-time"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-duration": {
+                  "properties": {
+                    "after": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "after"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-duration"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "CapabilityId": {
           "maxLength": 128,
           "minLength": 1,
@@ -5531,12 +5721,27 @@
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
+            "default_burn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BurnTrigger"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Default trigger from the first message. After-ack requires a finite ceiling."
+            },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
+            },
+            "keep_little": {
+              "description": "Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.",
+              "type": "boolean"
             },
             "kt_max_staleness": {
               "anyOf": [
@@ -5812,6 +6017,12 @@
           ],
           "type": "object"
         },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "VerifiedWithinPolicy": {
           "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
           "oneOf": [
@@ -5846,7 +6057,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork/9:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/10:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",
@@ -6511,6 +6722,83 @@
     "description": "Instantiate a space template after policy checks.",
     "inputSchema": {
       "$defs": {
+        "BurnTrigger": {
+          "oneOf": [
+            {
+              "enum": [
+                "view-once",
+                "after-ack",
+                "on-operational-close",
+                "on-dispute-close",
+                "on-space-close"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-n-reads": {
+                  "properties": {
+                    "n": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "n"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-n-reads"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "at-time": {
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/Timestamp"
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at-time"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-duration": {
+                  "properties": {
+                    "after": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "after"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-duration"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "CapabilityId": {
           "maxLength": 128,
           "minLength": 1,
@@ -6635,12 +6923,27 @@
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
+            "default_burn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BurnTrigger"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Default trigger from the first message. After-ack requires a finite ceiling."
+            },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
+            },
+            "keep_little": {
+              "description": "Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.",
+              "type": "boolean"
             },
             "kt_max_staleness": {
               "anyOf": [
@@ -6925,6 +7228,12 @@
           ],
           "type": "object"
         },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "VerifiedWithinPolicy": {
           "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
           "oneOf": [
@@ -6959,7 +7268,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.apply/8:request",
+      "$id": "urn:ratatoskr:cli.json.template.apply/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Instantiate a template using the same create DTO as direct creation.",
@@ -17487,12 +17796,27 @@
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
+            "default_burn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BurnTrigger"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Default trigger from the first message. After-ack requires a finite ceiling."
+            },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
+            },
+            "keep_little": {
+              "description": "Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.",
+              "type": "boolean"
             },
             "kt_max_staleness": {
               "anyOf": [
@@ -18166,7 +18490,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/16:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/17:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
