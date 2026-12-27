@@ -602,9 +602,12 @@ async fn e1_requires_a_live_quorum_configuration() {
         },
     );
     open_or_refusal::<AuthorityAck>(&client.call(&PolicyChange { space, policy }).await).unwrap();
-    let reserve = |mut spec: Spec, amount| {
+    // Every message is signed before the one it follows is known to be accepted.
+    let genesis = rtk_proto::ChainLink::GENESIS;
+    let reserve = |mut spec: Spec, amount, link| {
         spec.policy_generation = Generation(2);
         let header = altered_header(&id, space, &spec, b"reserve", |h| {
+            h.prev_link = link;
             h.budget_claim = Some(rtk_proto::BudgetClaim {
                 ledger: "compute".into(),
                 amount,
@@ -622,24 +625,22 @@ async fn e1_requires_a_live_quorum_configuration() {
 
     // Lose both answers. The space lane processes these before the next
     // reservation, whose acceptance gives us an independent sequence boundary.
-    let prior_send = reserve(Spec::request(EffectClass::E1), 3);
+    let prior_send = reserve(Spec::request(EffectClass::E1), 3, genesis);
     let prior_settlement = usage(&prior_send, 1);
     let frames = vec![client.frame(&prior_send), client.frame(&prior_settlement)];
     client.send_frames(frames).await;
-    let outstanding = reserve(Spec::text(), 6);
+    let link = genesis.next(1, &prior_send.header).unwrap();
+    let outstanding = reserve(Spec::text(), 6, link);
     let barrier = open_or_refusal::<SendAccepted>(&client.call(&outstanding).await).unwrap();
     let boundary = barrier.annotation.statement.seq.0;
     let settle = usage(&outstanding, 2);
-    let next = message(
-        &id,
-        space,
-        0,
-        &Spec {
-            policy_generation: Generation(2),
-            ..Spec::text()
-        },
-        b"next",
-    );
+    let after = |mut spec: Spec, body: &[u8], link| {
+        spec.policy_generation = Generation(2);
+        let header = altered_header(&id, space, &spec, body, |h| h.prev_link = link);
+        message_with(header, space, 0, body)
+    };
+    let link = link.next(2, &outstanding.header).unwrap();
+    let next = after(Spec::text(), b"next", link);
     let admin = pg.cluster.connect("postgres").await;
     let change = async |sync: bool| {
         admin
@@ -671,16 +672,8 @@ async fn e1_requires_a_live_quorum_configuration() {
         .await
         .unwrap();
     };
-    let required = message(
-        &id,
-        space,
-        0,
-        &Spec {
-            policy_generation: Generation(2),
-            ..Spec::request(EffectClass::E1)
-        },
-        b"needs E1",
-    );
+    let link = link.next(3, &next.header).unwrap();
+    let required = after(Spec::request(EffectClass::E1), b"needs E1", link);
     let preview = rtk_proto::CursorRead {
         space,
         after: rtk_types::Seq(0),

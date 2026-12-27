@@ -279,6 +279,12 @@ impl Sent {
             {
                 return Ok(Some(IntroductionStatus::Pending));
             }
+            // It is for after they are out.
+            Phase::Seal(_)
+                if permission::waits_for_removal(ctx, space, recipient, &self.invitation)? =>
+            {
+                return Ok(Some(IntroductionStatus::Pending));
+            }
             _ => {}
         }
         let came = self.joined
@@ -1644,6 +1650,7 @@ impl Endpoint {
                 .settle_introduction(sent.at(Phase::Close(Next::Report(over))))
                 .await;
         }
+        let given = sent.invitation;
         let next = match &sent.phase {
             Phase::Done(_) | Phase::Unheard(_) | Phase::Remove(..) => return Ok(None),
             Phase::Seal(invitation) => {
@@ -1669,6 +1676,15 @@ impl Endpoint {
                     None if self.own_device_outside(space, recipient).await? => return Ok(None),
                     // One that refused is still being taken out, and is asked after that.
                     None if self.refused_inside(space, recipient).await? => return Ok(None),
+                    // They are on their way out, and are asked once they are.
+                    None if self
+                        .run(move |ctx| {
+                            permission::waits_for_removal(ctx, space, recipient, &given)
+                        })
+                        .await? =>
+                    {
+                        return Ok(None);
+                    }
                     // Every device it has here is in.
                     None if own || sent.joined => Phase::Done(IntroductionStatus::Accepted),
                     None => return Err(Outcome::PolicyInputStale.into()),

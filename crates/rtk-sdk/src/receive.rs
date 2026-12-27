@@ -2002,7 +2002,7 @@ fn process_delivery(
         expired_undelivered: false,
     };
     if header.statement.sender_device == ctx.inner.device {
-        own_delivery(ctx, &record, &annotation, &header)?;
+        own_delivery(ctx, &record, &annotation, &header, deliver.mls)?;
         return Ok(Processed::Done(quiet));
     }
     if matches!(record.state, SpaceState::Leaving | SpaceState::Removed)
@@ -2156,6 +2156,7 @@ fn own_delivery(
     record: &SpaceRecord,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
+    mls: Vec<u8>,
 ) -> Result<()> {
     // Signed with this device's key then, which a rotation may have replaced since (§4.5).
     if !crate::device_rotation::own_keys(ctx)?
@@ -2167,6 +2168,7 @@ fn own_delivery(
     let id = outbox::OutboxId(header.statement.idempotency_key.0);
     match outbox::load(ctx.tx, id)? {
         Some(entry) if record.state != SpaceState::Rejoining => {
+            let entry = outbox::restore_sequenced(ctx, entry, header, mls)?;
             settle_own(ctx, entry, annotation.clone())?;
         }
         Some(_) => {}
@@ -2406,6 +2408,13 @@ pub(crate) fn accept_entry(
                 if let Some(outcome) = outcome {
                     let me = identity.certificate.statement.principal;
                     crate::derivation::generation_seen(ctx, entry.space, me, &body)?;
+                    // The same denied row as every other member keeps: no content.
+                    let key = seq_key(message.space, message.seq);
+                    if let Some(mut row) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)? {
+                        row.status = MessageStatus::Denied(outcome.clone());
+                        ctx.tx.put(kind::MESSAGE, &key, &row)?;
+                        ctx.tx.clear_secret(kind::MESSAGE, &key)?;
+                    }
                     return refuse_own(ctx, entry, statement.seq, &header, outcome);
                 }
             }

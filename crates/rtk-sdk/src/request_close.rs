@@ -2,8 +2,9 @@
 //! `on-dispute-close`, §8.6).
 //!
 //! What this endpoint still shows is decided by the request's own lifecycle, which it derives from
-//! the sealed statements. The sequencer sees only the state changes that signed headers claim, so
-//! a tombstone is checked against those. Where the two differ, because a named authority accepted
+//! the sealed statements, and from the signed header of a statement whose body it cannot read. The
+//! sequencer sees only the state changes that signed headers claim, so a tombstone is checked
+//! against those. Where the two differ, because a named authority accepted
 //! or an operator force-closed, a tombstone from the sequencer deletes nothing here and the
 //! lifecycle decides alone.
 use rtk_proto::{HeaderBurnClass, PublicHeader, SignedAnnotation, SignedHeader, Tombstone};
@@ -135,6 +136,14 @@ pub(crate) fn record(
         crate::request::exhausted(ctx, statement, at)?;
     } else {
         timeline.record(change, annotated.header_digest, at);
+    }
+    if crate::receive::message(ctx.tx, space, annotated.seq)?.is_some_and(|item| {
+        matches!(
+            item.status,
+            MessageStatus::Burned | MessageStatus::Withheld | MessageStatus::NotAddressed
+        )
+    }) {
+        crate::request_lifecycle::follow(ctx, statement, change, sender, at)?;
     }
     if timeline == before {
         return Ok(());
@@ -324,6 +333,18 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// When the operation of `request` closed, as far as the signed headers tell.
+pub(crate) fn closed_at(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<Timestamp>> {
+    let timeline = tx
+        .get::<RequestTimeline>(TIMELINE, &crate::request::key(space, request))?
+        .unwrap_or_default();
+    Ok(timeline.closes_at(BurnTrigger::OnOperationalClose)?)
 }
 
 /// When `trigger` fired for a message with `header`, if the request it belongs to closed by `now`.

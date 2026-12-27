@@ -727,13 +727,39 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
     ) -> Member {
+        let mut member =
+            Self::enroll_unpublished(pki, seed, kind, custody, org_managed, None).await;
+        let endpoint = &member.endpoint;
+        let certificate = endpoint.identity().await.unwrap().certificate.statement;
+        member.facts.kt.push(pki.kt(certificate));
+        endpoint
+            .record_principal(member.facts.clone())
+            .await
+            .unwrap();
+        pki.install_posture(endpoint).await;
+        endpoint.apply_feeds(feeds).await.unwrap();
+        member
+    }
+
+    /// Stop before publishing the first device, so a test with a running log can pin it
+    /// at creation and obtain the first proof from that log.
+    pub async fn enroll_unpublished(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        custody: KeyCustody,
+        org_managed: bool,
+        kt: Option<rtk_sdk::KtTrust>,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let db = dir.path().join("endpoint.db");
         let store = EndpointStore::open(&db).unwrap();
-        let endpoint = Endpoint::create(store, pki.config(keystore.clone(), seed))
-            .await
-            .unwrap();
+        let mut config = pki.config(keystore.clone(), seed);
+        if let Some(kt) = kt {
+            config.trust.kt = kt;
+        }
+        let endpoint = Endpoint::create(store, config).await.unwrap();
         let now = pki.now();
         let mut rng = SeededRng::from_u64(seed ^ 0xA5A5);
         let (mut ticket, token) = EnrollmentTicket::issue_default(
@@ -791,30 +817,14 @@ impl Member {
         .unwrap();
         endpoint
             .install_identity(Identity {
-                certificate: certificate.clone(),
+                certificate,
                 certificate_signer,
-                credential: credential.clone(),
+                credential,
                 authority: pki.authority_cert.clone(),
             })
             .await
             .unwrap();
-        let facts = PrincipalFacts {
-            credential,
-            authority: pki.authority_cert.clone(),
-            chain: vec![ChainEntry {
-                certificate,
-                signer: certificate_signer,
-            }],
-            recovery_key: None,
-            recovery_binding: None,
-            recovery_changes: Vec::new(),
-            kt: vec![pki.kt(endpoint.identity().await.unwrap().certificate.statement)],
-            removals: Vec::new(),
-            rotations: Vec::new(),
-        };
-        endpoint.record_principal(facts.clone()).await.unwrap();
-        pki.install_posture(&endpoint).await;
-        endpoint.apply_feeds(feeds).await.unwrap();
+        let facts = endpoint.identity_facts(principal).await.unwrap();
         let device = endpoint.device();
         Member {
             endpoint,
@@ -873,11 +883,15 @@ impl Member {
     }
 
     pub async fn reopen_with_wake(&mut self, pki: &Pki, wake: rtk_sdk::WakeLimits) {
-        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
-        let store = EndpointStore::open(&self.db).unwrap();
         self.seed += 1000;
         let mut config = pki.config(self.keystore.clone(), self.seed);
         config.wake = wake;
+        self.reopen_with_config(pki, config).await;
+    }
+
+    pub async fn reopen_with_config(&mut self, pki: &Pki, config: EndpointConfig) {
+        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
+        let store = EndpointStore::open(&self.db).unwrap();
         self.endpoint = Endpoint::open(store, config).await.unwrap();
         // The broker answers for every space the reopened copy asks about. One that is missing in
         // the later record is one this device was removed from, by a commit it had read.
@@ -1643,4 +1657,20 @@ pub async fn local_delegate(
         .await
         .unwrap()
         .principal
+}
+
+/// `policy` as `creator` publishes it with a new space: without the wake levels that nobody holds
+/// from the start and that the broker's own roles would give (§11.3).
+pub fn as_published(
+    policy: &rtk_broker::SpacePolicy,
+    creator: PrincipalId,
+) -> rtk_broker::SpacePolicy {
+    let withheld = ["wake:urgent", "wake:interrupt"]
+        .map(|right| rtk_policy::Right::new(right).unwrap())
+        .into();
+    let departure = rtk_broker::policy::Departure {
+        withheld,
+        ..Default::default()
+    };
+    policy.with_departures(&[(creator, departure)].into())
 }

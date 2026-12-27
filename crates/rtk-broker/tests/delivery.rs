@@ -162,6 +162,50 @@ async fn a_catch_up_page_does_not_block_the_socket() {
     broker.stop().await;
 }
 
+/// A session whose place has to be renewed (§4.4) renews it for a delivery and for a request at
+/// once, each in a transaction of the store's only writer. Neither may keep the other from its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_and_a_request_that_both_renew_the_session_go_on() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let options = Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let (broker, primary, _) = counting::start(&env, options).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut sender]).await;
+    // Without its standing the delivery waits, and tries again all the time.
+    let standing = rtk_proto::Scope::Principal(owner.id.principal);
+    primary.refuse_standing(standing);
+    let before = primary.standing_reads(standing);
+    send_text(&mut sender, space, 1, b"waits").await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while primary.standing_reads(standing) == before {
+        assert!(tokio::time::Instant::now() < deadline, "the delivery");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // The broker's own round, which is rarer, may renew the place first. So one try is not enough.
+    for _ in 0..8 {
+        let (begun, release) = primary.hold_begun(rtk_proto::Scope::Deployment);
+        clock.advance(DurationMs::from_secs(6));
+        tokio::time::timeout(WAIT, begun).await.unwrap().unwrap();
+        // The connection answers this one itself.
+        let request = owner.frame(&SessionResume { cursors: vec![] });
+        let request = owner.send_frames(vec![request]).await[0];
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        release.send(()).unwrap();
+        owner.response(request).await.expect("an answer");
+    }
+    primary.allow_standing();
+    let got = items(&mut owner, 1, WAIT).await;
+    assert_eq!(got[0].body().unwrap(), b"waits");
+    sender.close().await;
+    owner.close().await;
+    broker.stop().await;
+}
+
 /// The fan-out is armed before the final read. If that read has already
 /// taken an empty snapshot, a live item arriving meanwhile still has to
 /// reach the reader without a later message to expose the gap.
@@ -684,20 +728,28 @@ async fn reports_while_away(env: Env) {
 }
 
 /// The broker's clock is set back by an hour. What it sequences then is dated no earlier than what
-/// came before it, because members judge an item by its time (§6.13).
+/// came before it, because members judge an item by its time (§6.13). A session opened then lasts by
+/// that clock, and not by the later time the space has reached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clock_set_back_dates_nothing_before_what_it_follows() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
-    let start = Start {
+    let mut start = Start {
         clock: Some(clock.clone()),
         ..Start::default()
     };
+    start.limits.session_ttl_ms = DurationMs::from_hours(3).as_millis();
     let broker = env.start(start).await;
-    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
     let space = create_space(&mut alice).await;
     let mut last = rtk_types::Timestamp::from_millis(0);
-    for (body, hours) in [(b"one", 1), (b"two", 0), (b"six", 2)] {
+    for (body, hours) in [(b"one", 1), (b"two", 0), (b"six", 2), (b"ten", 4)] {
+        if hours == 4 {
+            alice.close().await;
+            clock.set(now().saturating_add(DurationMs::from_hours(hours)));
+            alice = Client::connect(broker.addr, &env.ca, &id).await;
+        }
         clock.set(now().saturating_add(DurationMs::from_hours(hours)));
         let sent = send_text(&mut alice, space, 0, body).await;
         let at = sent.annotation.statement.delivered_at;
@@ -705,6 +757,13 @@ async fn a_clock_set_back_dates_nothing_before_what_it_follows() {
         last = at;
     }
     assert!(last >= clock.now());
+    alice.close().await;
+
+    clock.set(now());
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    assert!(alice.expires < last);
+    let sent = send_text(&mut alice, space, 0, b"back").await;
+    assert!(sent.annotation.statement.delivered_at >= last);
     alice.close().await;
     broker.stop().await;
 }
@@ -1356,9 +1415,27 @@ async fn burn_after_queueing(env: Env) {
             &[SqlParam::Bytes(space.as_bytes().to_vec())]
         )
         .await,
-        register_rows - 72,
-        "each burn removes its candidate list and retains the journaled history"
+        // Each burn drops its candidates and expiry audience, replaces its recipient
+        // row with history, and keeps a report. All 72 share one new sender range.
+        register_rows - 72 + 1,
+        "burns retire the delivery rows and retain the sender reports"
     );
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    let page: KeptReports =
+        open_or_refusal(&alice.call(&ReportsRead { space, taken: 0 }).await).unwrap();
+    assert_eq!(page.reports.len(), 72);
+    let burned = std::iter::once(&early).chain(&later).chain([&last]);
+    for (report, sent) in page.reports.iter().zip(burned) {
+        let Report::Receipt(signed) = report else {
+            panic!("expected a broker burn receipt");
+        };
+        let receipt = signed.verify(&broker.key).unwrap();
+        assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::Burned);
+        assert_eq!(
+            receipt.subject(),
+            &rtk_proto::ReceiptSubject::Message(sent.annotation.statement.message_ref())
+        );
+    }
 
     if let Some(primary) = &counter {
         primary.take_reads();

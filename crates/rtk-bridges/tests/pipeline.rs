@@ -745,7 +745,7 @@ struct FakeTransport {
     network: rtk_net::Network,
     origin: String,
     endpoint: rtk_sdk::Endpoint,
-    seen: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>>,
+    seen: Arc<tokio::sync::Mutex<Vec<rtk_types::AttemptId>>>,
 }
 impl PlatformTransport for FakeTransport {
     fn origin(&self) -> &str {
@@ -776,7 +776,7 @@ impl PlatformTransport for FakeTransport {
         } else {
             assert_eq!(request.path, "/api/chat.delete");
         }
-        self.seen.lock().await.push(request.body.clone());
+        self.seen.lock().await.push(permit.attempt);
         let request = rtk_net::HttpRequest::new(
             request.method.parse().unwrap(),
             rtk_net::Destination::parse(&format!("{}{}", self.origin, request.path)).unwrap(),
@@ -1015,17 +1015,27 @@ where
         .await
         .unwrap();
     assert!(matches!(outcome, EffectOutcome::Done { .. }));
-    let claims = bob
-        .endpoint
-        .effect_receipts(space, intent.attempt_id)
-        .await
-        .unwrap();
+    // PB2 stopped before the provider saw the first attempt. Only the retry was sent.
+    let calls = seen.lock().await;
+    let [sent] = calls.as_slice() else {
+        panic!("expected one provider call");
+    };
+    let sent = *sent;
+    drop(calls);
+    assert_ne!(sent, intent.attempt_id);
+    assert!(
+        bob.endpoint
+            .effect_receipts(space, intent.attempt_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let claims = bob.endpoint.effect_receipts(space, sent).await.unwrap();
     assert_eq!(claims.len(), 1);
     assert_eq!(
         claims[0].statement.kind(),
         rtk_proto::ReceiptKind::NoticeSent
     );
-    assert_eq!(seen.lock().await.len(), 1);
     let traffic = received.await.unwrap();
     server.await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&traffic).unwrap();
