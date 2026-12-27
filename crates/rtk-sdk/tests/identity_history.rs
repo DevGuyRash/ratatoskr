@@ -4496,3 +4496,36 @@ async fn order_review_first_of_two_waiters_for_the_same_code_wins() {
         (j.own().into(), Some(other_code(31_103).verifying_key()))
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn order_review_a_second_objection_cannot_move_the_first_one() {
+    let mut j = Journal::new(31_130, |_| vec![]).await;
+    let principal = j.met.alice.principal;
+    let [first, second, third] = [111, 112, 113].map(Device::new);
+    let [a, b, c] = [31_131, 31_132, 31_133].map(other_code);
+    let one = first.recovered(principal, &j.code, j.at(8));
+    let two = second.recovered(principal, &a, j.at(15));
+    let three = third.recovered(principal, &b, j.at(45));
+    let mut expected = BTreeSet::from(j.own());
+    expected.insert(first.id);
+    for later in [42, 29] {
+        // The second recovery inherits the first objection before the removal.
+        // Only the date on the additional, later objection changes.
+        let entries = j.taken_at(vec![
+            (6, j.decides(&j.phone)),
+            (10, first.announcement_with(&one, &j.code, &a)),
+            (20, second.announcement_with(&two, &a, &b)),
+            (30, objection(&one, j.at(10), &j.phone.key)),
+            (
+                40,
+                IdentityRecord::DeviceSet(j.removed(&second, &j.phone.key, 39)),
+            ),
+            (later, objection(&two, j.at(20), &j.tablet.key)),
+            (50, third.announcement_with(&three, &b, &c)),
+        ]);
+        assert_eq!(
+            j.agreed(&entries, &[]).await,
+            (expected.clone(), Some(b.verifying_key()))
+        );
+    }
+}

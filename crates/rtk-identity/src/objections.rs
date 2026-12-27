@@ -16,7 +16,7 @@ use rtk_types::{DeviceId, DurationMs, PrincipalId};
 use crate::controller::{OBJECTION_CHECKS, objects_with};
 use crate::core::{DeviceSet, DeviceSetEntryKind, JournalPoint, KeySince};
 use crate::journal::{
-    DeviceSetChange, IdentityEvent, IdentityRecord, JournaledIdentity, codes_behind,
+    DeviceSetChange, IdentityEvent, IdentityRecord, JournaledIdentity, earliest_objection,
     recovery_by_code,
 };
 use crate::recovery::{RecoveryEvent, RecoveryEventKind};
@@ -306,7 +306,7 @@ struct Recovery {
     checked: usize,
     checks: usize,
     /// The first one that counts, by its place among them, and its position.
-    met: Option<(usize, u64)>,
+    met: Option<(usize, JournalPoint)>,
 }
 
 /// What came into the chain behind an objection that the journal has after it.
@@ -516,20 +516,19 @@ impl<'a> Objections<'a> {
 
     /// Everybody whose recovery met an objection, or who came of such a one, joins `contested`.
     fn gather(&self, set: &DeviceSet, contested: &mut ContestedDevices) -> Option<u64> {
-        let met = |device: &DeviceId| -> Option<u64> {
-            let recovery = self.announced.get(device)?.recovery.as_ref()?;
-            recovery.met.map(|(_, position)| position)
+        let met = |device| {
+            let recovery = self.announced.get(&device)?.recovery.as_ref()?;
+            recovery.met.map(|(_, point)| point)
         };
         let mut new: Option<u64> = None;
         for (device, held) in &self.announced {
             if held.recovery.is_none() {
                 continue;
             }
-            let behind = codes_behind(*device, set).filter_map(|by| met(&by));
-            if let Some(since) = met(device).into_iter().chain(behind).min()
-                && contested.add(*device, since)
+            if let Some(point) = earliest_objection(*device, set, met)
+                && contested.add(*device, point.position)
             {
-                new = Some(new.map_or(since, |known| known.min(since)));
+                new = Some(new.map_or(point.position, |known| known.min(point.position)));
             }
         }
         new
@@ -590,12 +589,12 @@ impl Recovery {
                 _ => false,
             };
             if counts {
-                self.met = Some((index, entry.position));
+                self.met = Some((index, entry.point()));
                 break;
             }
             if self.checks > OBJECTION_CHECKS {
                 let first = named.iter().enumerate().find(|(_, entry)| in_time(entry));
-                self.met = first.map(|(index, entry)| (index, entry.position));
+                self.met = first.map(|(index, entry)| (index, entry.point()));
                 break;
             }
         }

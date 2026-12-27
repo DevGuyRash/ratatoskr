@@ -1838,16 +1838,16 @@ fn recovered_with_code(record: &RecoveryRecord) -> bool {
         && record.announcement.statement.kind == RecoveryEventKind::RecoveredWithRecoveryKey
 }
 
-/// The recovered devices behind the code that admitted `device`: the one whose recovery brought it, the
-/// one behind that one's code, and so on.
-pub(crate) fn codes_behind(
+/// The first objection to this recovery or one that brought its code, in journal order.
+pub(crate) fn earliest_objection(
     device: DeviceId,
     device_set: &DeviceSet,
-) -> impl Iterator<Item = DeviceId> {
-    // Each code came into the chain before the device it admitted, so this ends.
-    std::iter::successors(device_set.code_brought_by(device), |by| {
-        device_set.code_brought_by(*by)
-    })
+    objection: impl Fn(DeviceId) -> Option<JournalPoint>,
+) -> Option<JournalPoint> {
+    // Each code came into the chain before the device it admitted.
+    std::iter::successors(Some(device), |by| device_set.code_brought_by(*by))
+        .filter_map(objection)
+        .min_by_key(|point| point.position)
 }
 
 /// An objection to a recovery counts against every recovery made with the code it brought, and with
@@ -1868,8 +1868,7 @@ fn inherit_objections(records: &mut [RecoveryRecord], device_set: &DeviceSet) {
         let Some(device) = record.announcement.statement.device else {
             continue;
         };
-        let behind = codes_behind(device, device_set).filter_map(|by| own.get(&by).copied());
-        record.objected = record.objected.into_iter().chain(behind).min();
+        record.objected = earliest_objection(device, device_set, |by| own.get(&by).copied());
         if record.objected.is_some() {
             record.state = RecoveryState::Vetoed;
         }
