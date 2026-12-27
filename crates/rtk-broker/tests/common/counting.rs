@@ -62,6 +62,7 @@ pub struct Counting<S> {
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
+    interrupt_append: Arc<Mutex<Option<(Scope, bool)>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
@@ -84,6 +85,7 @@ impl<S> Counting<S> {
             reads: Arc::default(),
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
+            interrupt_append: Arc::default(),
             scopes_before_failure: Arc::default(),
             unavailable: Arc::default(),
             standing_reads: Arc::default(),
@@ -147,6 +149,10 @@ impl<S> Counting<S> {
 
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
         std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+
+    pub fn interrupt_after_append(&self, scope: Scope) {
+        *self.interrupt_append.lock().unwrap() = Some((scope, false));
     }
 
     pub fn fail_scopes_after(&self, successes: usize) {
@@ -580,6 +586,15 @@ impl<S: JournalStore> JournalStore for Counting<S> {
             let _ = stall.observed.send(());
             let _ = stall.released.await;
         }
+        if self
+            .interrupt_append
+            .lock()
+            .unwrap()
+            .take_if(|v| *v == (scope, true))
+            .is_some()
+        {
+            return Err(StoreError::Unavailable);
+        }
         self.inner.head(scope).await
     }
 
@@ -623,9 +638,16 @@ impl<S: JournalStore> JournalStore for Counting<S> {
             // The caller already owns the apply fence, including the PG row lock.
             rtk_env::failpoints::rendezvous("broker.space_journal_append").await;
         }
-        self.inner
+        let result = self
+            .inner
             .append_cas(scope, position, lease, prev_hash, dedup_key, body)
-            .await
+            .await?;
+        let mut interrupt = self.interrupt_append.lock().unwrap();
+        if *interrupt == Some((scope, false)) {
+            *interrupt = Some((scope, true));
+            return Err(StoreError::CommitUnknown);
+        }
+        Ok(result)
     }
 
     fn qualification(&self) -> Qualification {

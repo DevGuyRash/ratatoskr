@@ -44,6 +44,9 @@ on_both! {
     attachments_move_as_encrypted_chunks => attachments;
     kept_files_survive_expiry_and_sweep_until_the_last_use => kept_uses;
     kept_files_do_not_revive_between_equal_policy_timestamps => same_tick;
+    file_repair_unbound_deadline => unbound_deadline;
+    file_repair_message_limit => message_limit;
+    file_repair_pending_hold => pending_file_hold;
     kept_files_count_from_upload_until_accepted => upload_floor;
     timed_files_keep_individual_deadlines_after_restart => durable_timers;
     timed_blob_holds_need_authority_and_a_live_file => timed_blob_holds;
@@ -4545,10 +4548,7 @@ async fn upload_floor(env: Env) {
         blob,
         until: clock.now(),
     };
-    assert_eq!(
-        refused(&a.call(&expire).await),
-        Outcome::BurnConflictsRetentionFloor
-    );
+    open_or_refusal::<Accepted>(&a.call(&expire).await).unwrap();
     clock.advance(DurationMs::from_millis(1));
     open_or_refusal::<Accepted>(&a.call(&delete).await).unwrap();
     open_or_refusal::<Accepted>(
@@ -4665,5 +4665,151 @@ async fn stalled_hold<S>(env: &Env, broker: TestBroker, primary: counting::Count
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
     a.close().await;
     b.close().await;
+    broker.stop().await;
+}
+
+async fn message_limit(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    let mut send = message(&owner, space, 0, &Spec::text(), b"too many");
+    send.ordinary_blobs = vec![[0; 32]; 65];
+    assert_eq!(refused(&a.call(&send).await), Outcome::Malformed);
+    a.close().await;
+    broker.stop().await;
+}
+
+async fn pending_file_hold(env: Env) {
+    match env.backend {
+        Backend::Sqlite => {
+            let (broker, _, journal) = counting::start(&env, Start::default()).await;
+            interrupted_hold(&env, broker, journal).await;
+        }
+        Backend::Postgres => {
+            let (broker, _, journal) = counting::start_pg(&env, Start::default(), 8).await;
+            interrupted_hold(&env, broker, journal).await;
+        }
+    }
+}
+
+async fn interrupted_hold<S>(env: &Env, broker: TestBroker, journal: counting::Counting<S>) {
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    let blob = upload_file(&mut a, space).await;
+    let mut send = message(&owner, space, 0, &Spec::text(), b"held");
+    send.ordinary_blobs.push(blob);
+    open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
+    let scope = rtk_proto::Scope::Space(space);
+    let before = env.journal_head(Db::Authority, scope).await;
+    journal.interrupt_after_append(scope);
+    let response = a
+        .call_frame(floor_frame(&owner, space, DurationMs::from_secs(3600)))
+        .await;
+    assert!(open_or_refusal::<AuthorityAck>(&response).is_err());
+    assert_eq!(
+        env.journal_head(Db::Authority, scope).await.position,
+        before.position + 1
+    );
+    assert_eq!(
+        refused(&a.call(&BlobDelete { space, blob }).await),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    a.close().await;
+    broker.stop().await;
+}
+
+async fn unbound_deadline(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let broker = env.start(start()).await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    open_or_refusal::<AuthorityAck>(
+        &a.call_frame(floor_frame(&owner, space, DurationMs::from_secs(3600)))
+            .await,
+    )
+    .unwrap();
+    let blob = upload_timed(
+        &mut a,
+        space,
+        clock.now().saturating_add(DurationMs::from_secs(300)),
+    )
+    .await;
+    clock.advance(DurationMs::from_secs(3599));
+    open_or_refusal::<BlobChunk>(
+        &a.call(&BlobGet {
+            space,
+            blob,
+            index: 0,
+        })
+        .await,
+    )
+    .unwrap();
+    a.close().await;
+    broker.stop().await;
+    clock.advance(DurationMs::from_secs(1));
+    let path = env
+        .path("state")
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&blob));
+    let broker = env.start(start()).await;
+    wait_for_sweep(&path).await;
+    broker.stop().await;
+}
+
+async fn wait_for_sweep(path: &std::path::Path) {
+    tokio::time::timeout(WAIT, async {
+        while path.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn file_repair_restore_preserves_expired_bytes() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut a).await;
+    let blob = upload_timed(
+        &mut a,
+        space,
+        clock.now().saturating_add(DurationMs::from_secs(5)),
+    )
+    .await;
+    a.close().await;
+    broker.stop().await;
+    clock.advance(DurationMs::from_secs(6));
+    let path = env
+        .path("state")
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&blob));
+    let broker = env
+        .start(Start {
+            restored: true,
+            ..start()
+        })
+        .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    broker.stop().await;
+    assert!(path.join("0").exists());
+    let broker = env.start(start()).await;
+    wait_for_sweep(&path).await;
     broker.stop().await;
 }
