@@ -1080,6 +1080,55 @@ async fn a_bridge_joins_from_its_own_organization() {
     assert!(bridge.serve_handoffs(space).await.unwrap().joined);
     client.follow_partners().await.unwrap();
     client.flush();
+    // Membership alone never activates a mirror. Sequence a declaration without
+    // the space's approval, then read through it on both servers.
+    use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+    let mut destination = Destination {
+        id: DestinationId([0; 16]),
+        name: "Slack".into(),
+        kind: DestinationKind::Bridge {
+            platform: "slack".into(),
+            mode: rtk_proto::BridgeMode::Mirror,
+        },
+        placement: Placement::Service {
+            operator: Some("Partner Bridges".parse().unwrap()),
+            infrastructure: None,
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let declaration = rtk_sdk::BridgeDeclaration {
+        registration,
+        generation: rtk_types::Generation(1),
+        space,
+        registrant: alice.member.principal,
+        device: alice.member.device,
+        destination,
+        expires: host
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_days(1)),
+        approval_text: "Slack".into(),
+    };
+    let body = rtk_codec::to_vec(&rtk_sdk::BridgeAnnouncement {
+        declaration,
+        bridge: member.principal,
+        approved: None,
+    })
+    .unwrap();
+    let payload = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: rtk_sdk::BRIDGE_ATTACHMENT_CONTROL.into(),
+        body,
+    });
+    let thread = host.space_info(space).await.unwrap().main_thread;
+    let sent = host
+        .send(rtk_sdk::Compose::new(space, thread, payload))
+        .await
+        .unwrap();
+    let error = alice
+        .client
+        .wait_accepted(sent, sdk::WAIT)
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::CeremonyRequired);
     say(
         &alice.member,
         &alice.client,
@@ -1091,6 +1140,10 @@ async fn a_bridge_joins_from_its_own_organization() {
         texts(&member, space).await == ["after the bridge joined"]
     })
     .await;
+    for endpoint in [host, &member.endpoint] {
+        assert!(endpoint.bridge_attachments(space).await.unwrap().is_empty());
+    }
+    assert!(bridge.adopt().await.unwrap().is_empty());
     drop(bridge);
     let client = Arc::into_inner(client).unwrap();
     world.close([alice, Seat { member, client }]).await;
