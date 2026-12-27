@@ -2050,21 +2050,27 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
             retire_burn(ctx, &key)?;
             continue;
         }
-        let (due, attempts) = ctx
+        let (due, attempts, waiting_for) = ctx
             .tx
-            .get::<(Timestamp, u8)>(BURN_RETRY, &key)?
-            .unwrap_or((ctx.now, 0));
-        if due > ctx.now {
+            .get::<(Timestamp, u8, Option<Timestamp>)>(BURN_RETRY, &key)?
+            .unwrap_or((ctx.now, 0, None));
+        if waiting_for.is_none() && due > ctx.now {
             continue;
         }
         let held = crate::receive::held(ctx.tx, copy)?;
         let envelope = crate::space::load(ctx.tx, copy.space)?.policy.envelope()?;
         let floor = crate::ops::burn_floor(envelope, &held)?;
+        // A space can lift a hold early. Only a wait for that floor
+        // can be shortened by policy, never a retry after a failure.
+        if waiting_for == Some(floor) && due > ctx.now {
+            continue;
+        }
         let spread = u64::from_be_bytes(ctx.random()) % 5_000;
-        let (next, count) = if floor > ctx.now {
+        let retry = if floor > ctx.now {
             (
                 floor.saturating_add(DurationMs::from_millis(spread)),
                 attempts,
+                Some(floor),
             )
         } else {
             ready.push((key.clone(), copy));
@@ -2072,9 +2078,10 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
             (
                 ctx.now.saturating_add(DurationMs::from_millis(delay)),
                 attempts.saturating_add(1),
+                None,
             )
         };
-        ctx.tx.put(BURN_RETRY, &key, &(next, count))?;
+        ctx.tx.put(BURN_RETRY, &key, &retry)?;
     }
     Ok(ready)
 }
