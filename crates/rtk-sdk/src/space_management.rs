@@ -1137,9 +1137,18 @@ pub(crate) fn thread_envelope(
     record: &SpaceRecord,
     thread: ThreadId,
 ) -> Result<rtk_retention::policy::Envelope> {
-    let mut envelope = record.policy.envelope()?;
+    in_thread(tx, record.space, record.policy.envelope()?, thread)
+}
+
+/// What the rules `envelope` of `space` are in `thread`.
+fn in_thread(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    mut envelope: rtk_retention::policy::Envelope,
+    thread: ThreadId,
+) -> Result<rtk_retention::policy::Envelope> {
     if let Some(retention) =
-        tx.get::<RetentionClass>(THREAD_RETENTION, &space::thread_key(record.space, thread))?
+        tx.get::<RetentionClass>(THREAD_RETENTION, &space::thread_key(space, thread))?
     {
         // Later legal holds raise the floor even for threads created under an older policy.
         let floor = retention.floor().max(envelope.retention.floor());
@@ -1161,11 +1170,20 @@ pub(crate) fn message_envelope(
     record: &SpaceRecord,
     header: &rtk_proto::PublicHeader,
 ) -> Result<rtk_retention::policy::Envelope> {
+    envelope_under(tx, record.policy.envelope()?, header)
+}
+
+/// [`message_envelope`] under the rules `envelope` of the message's space.
+pub(crate) fn envelope_under(
+    tx: &crate::store::Tx<'_>,
+    envelope: rtk_retention::policy::Envelope,
+    header: &rtk_proto::PublicHeader,
+) -> Result<rtk_retention::policy::Envelope> {
     // A control has the ceiling of its thread in its header, unless all have to read it: then it names
     // none and lasts as long as the space lets ([`crate::state_control::lasts`]).
     let mut envelope = match header.kind {
-        rtk_types::Kind::Control => record.policy.envelope()?,
-        _ => thread_envelope(tx, record, header.thread)?,
+        rtk_types::Kind::Control => envelope,
+        _ => in_thread(tx, header.space, envelope, header.thread)?,
     };
     envelope.retention =
         rtk_retention::policy::live_retention(envelope.retention, header.retention_class)?;

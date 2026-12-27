@@ -2124,13 +2124,8 @@ pub(crate) fn verify_tombstone_with(
                     rtk_retention::Error::Contradicted("ceiling policy was not in force").into(),
                 );
             }
-            let envelope = if sealed == record.policy.generation {
-                record.policy.envelope()?
-            } else {
-                match crate::space::retention_envelope(ctx.tx, space, sealed)? {
-                    Some(envelope) => envelope,
-                    None => return Ok(None),
-                }
+            let Some(envelope) = crate::space::sealed_envelope(ctx.tx, &record, sealed)? else {
+                return Ok(None);
             };
             rtk_retention::policy::Envelope {
                 generation: policy_generation,

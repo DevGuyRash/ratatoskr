@@ -1053,29 +1053,33 @@ fn quote_weakens_target(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) ->
     let Some(held) = message(ctx.tx, target.space, target.seq)? else {
         return Ok(false);
     };
+    // As the sender knew the rules: a lower ceiling since then makes no honest quote a weaker one.
+    let header = &opened.header().statement;
+    let rules = space::rules_at(ctx.tx, record, header.policy_generation)?;
+    let retention = |header: &rtk_proto::PublicHeader| -> Result<_> {
+        Ok(match rules.clone() {
+            Some(rules) => {
+                crate::space_management::envelope_under(ctx.tx, rules, header)?.retention
+            }
+            None => header.retention_class,
+        })
+    };
     let reply = rtk_retention::derivatives::SourceClass {
         source: opened.annotation().statement.message_ref(),
         sequenced_at: opened.annotation().statement.delivered_at,
-        burn: opened.header().statement.burn_class.clone(),
-        retention: crate::space_management::message_envelope(
-            ctx.tx,
-            record,
-            &opened.header().statement,
-        )?
-        .retention,
+        burn: header.burn_class.clone(),
+        retention: retention(header)?,
     };
     let target_class = rtk_retention::derivatives::SourceClass {
         source: held.reference(),
         sequenced_at: held.annotation.statement.delivered_at,
         burn: held.header.statement.burn_class.clone(),
-        retention: crate::space_management::message_envelope(
-            ctx.tx,
-            record,
-            &held.header.statement,
-        )?
-        .retention,
+        retention: retention(&held.header.statement)?,
     };
-    let envelope = record.policy.envelope()?;
+    let envelope = match rules {
+        Some(rules) => rules,
+        None => record.policy.envelope()?,
+    };
     Ok(matches!(
         rtk_retention::derivatives::check_quote_class(&reply, &target_class, &envelope),
         Err(rtk_retention::Error::Refused(Outcome::QuoteWeakensClass))

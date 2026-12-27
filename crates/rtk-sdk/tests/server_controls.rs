@@ -9,7 +9,7 @@ mod world;
 use common::{Member, WAIT};
 use rtk_broker::wire::LogRecord;
 use rtk_proto::{ControlPayload, Payload, StateChange, TextPayload};
-use rtk_sdk::{BrokerClient, Compose, SpaceState, space_management::PolicyChange};
+use rtk_sdk::{BrokerClient, Compose, HistoryStatus, SpaceState, space_management::PolicyChange};
 use rtk_store::PrimaryStore;
 use rtk_types::{
     BurnTrigger, DurationMs, Generation, HasOutcome, MessageRef, Outcome, RetentionClass, Seq,
@@ -29,7 +29,9 @@ struct Pair {
 
 impl Pair {
     async fn new(seed: u64) -> Self {
-        let world = world::world().await;
+        Self::of(world::world().await, seed).await
+    }
+    async fn of(world: World, seed: u64) -> Self {
         let space = world::bare_space(&world).await;
         let (bob, b) = world::second_member(&world, space, seed).await;
         Self {
@@ -64,15 +66,16 @@ impl Pair {
     }
     /// Alice sends `compose` under a header that names a ceiling, and hears what became of it.
     async fn under_a_ceiling(&self, compose: Compose) -> Result<Seq, Outcome> {
-        let header = (
-            RetentionClass::new(DurationMs::ZERO, Some(CEILING)).unwrap(),
-            Default::default(),
-        );
+        let header = (ending(CEILING), Default::default());
         let sent = self.world.alice.endpoint.send_under(compose, header).await;
         let answer = self.world.client.wait_accepted(sent.unwrap(), WAIT).await;
         answer.map_err(|error| error.outcome())
     }
     async fn changes(&self, retention: RetentionClass) {
+        self.changes_for(&self.members(), retention).await;
+    }
+    /// Alice changes the rules, and `present` read that.
+    async fn changes_for(&self, present: &[&Member], retention: RetentionClass) {
         let alice = &self.world.alice.endpoint;
         let base = alice.space_info(self.space).await.unwrap();
         let change = PolicyChange {
@@ -82,7 +85,7 @@ impl Pair {
         let changed = alice.change_space_policy(self.space, base.policy_generation, change);
         let (id, next) = changed.await.unwrap();
         self.world.client.wait_accepted(id, WAIT).await.unwrap();
-        for member in self.members() {
+        for member in present {
             common::eventually(&member.endpoint, || async {
                 let info = member.endpoint.space_info(self.space).await.unwrap();
                 info.policy_generation == next
@@ -162,6 +165,33 @@ impl Pair {
         self.b.close().await;
         world::shutdown(self.world).await;
     }
+}
+
+/// What `member` made of `message`, once it read that.
+async fn standing(member: &Member, message: MessageRef) -> HistoryStatus {
+    let found = async || {
+        let rows = member.endpoint.history(message.space).await.unwrap();
+        rows.into_iter().find(|row| row.message == message)
+    };
+    common::eventually(&member.endpoint, || async { found().await.is_some() }).await;
+    found().await.unwrap().status
+}
+
+/// When `member` says that `message` ends.
+async fn named(member: &Member, message: MessageRef) -> Vec<BurnTrigger> {
+    let trace = member.endpoint.message_trace(message).await.unwrap();
+    trace.burn.triggers.triggers().to_vec()
+}
+
+/// The end of `source` under the ceiling that came after it.
+async fn end(member: &Member, source: MessageRef) -> Vec<BurnTrigger> {
+    let trace = member.endpoint.message_trace(source).await.unwrap();
+    let at = trace.entry.at.saturating_add(CEILING);
+    vec![BurnTrigger::AtTime { at }]
+}
+
+fn ending(ceiling: DurationMs) -> RetentionClass {
+    RetentionClass::new(DurationMs::ZERO, Some(ceiling)).unwrap()
 }
 
 fn words(text: &str) -> Payload {
@@ -281,23 +311,14 @@ async fn what_is_made_of_a_message_ends_with_it() {
     let client = &pair.world.client;
     client.wait_accepted(consent, WAIT).await.unwrap();
     let consent = alice.sent_ref(consent).await.unwrap();
-    pair.changes(RetentionClass::new(DurationMs::ZERO, Some(CEILING)).unwrap())
-        .await;
+    pair.changes(ending(CEILING)).await;
 
-    let end = async |source: MessageRef| {
-        let trace = alice.message_trace(source).await.unwrap();
-        let at = trace.entry.at.saturating_add(CEILING);
-        vec![BurnTrigger::AtTime { at }]
-    };
-    let named = async |made: MessageRef| {
-        let trace = alice.message_trace(made).await.unwrap();
-        trace.burn.triggers.triggers().to_vec()
-    };
+    let member = &pair.world.alice;
     for source in [text, consent] {
         let mut derived = pair.compose(words("made of it")).await;
         derived.derived_from.insert(source);
         let derived = pair.sent(derived).await;
-        assert_eq!(named(derived).await, end(source).await);
+        assert_eq!(named(member, derived).await, end(member, source).await);
     }
     let info = alice.space_info(pair.space).await.unwrap();
     let summary = alice
@@ -311,6 +332,123 @@ async fn what_is_made_of_a_message_ends_with_it() {
         .unwrap();
     client.wait_accepted(summary, WAIT).await.unwrap();
     let summary = alice.sent_ref(summary).await.unwrap();
-    assert_eq!(named(summary).await, end(text).await, "the strictest");
+    let strictest = end(member, text).await;
+    assert_eq!(named(member, summary).await, strictest);
+    pair.close().await;
+}
+
+/// Bob made a text of a message and quoted it while he was away, and the space kept everything. The
+/// ceiling came before he was back. Both end with their source, and nobody refuses them: neither Alice,
+/// who holds the source, nor Carol, who holds it no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waited_to_be_sent_ends_with_its_source() {
+    let mut pair = Pair::new(15_041).await;
+    let (carol, c) = world::second_member(&pair.world, pair.space, 15_051).await;
+    common::introduce(&pair.bob, &carol).await;
+    let source = pair.says("source").await;
+    pair.caught_up().await;
+    standing(&carol, source).await;
+    carol.endpoint.burn_local(source).await.unwrap();
+
+    common::stopped(&pair.b).await;
+    let mut derived = pair.compose(words("made of it")).await;
+    derived.derived_from.insert(source);
+    let mut quote = pair.compose(words("as you said")).await;
+    let excerpt = rtk_proto::Excerpt::Text("source".into());
+    quote.reply_to = Some(source);
+    quote.quote = Some(rtk_proto::Quote {
+        excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+        excerpt,
+    });
+    let mut waiting = Vec::new();
+    for compose in [derived, quote] {
+        waiting.push(pair.bob.endpoint.send(compose).await.unwrap());
+    }
+    let present = [&pair.world.alice, &carol];
+    pair.changes_for(&present, ending(CEILING)).await;
+
+    pair.b = world::connect(&pair.world, &pair.bob);
+    for sent in waiting {
+        pair.b.wait_accepted(sent, WAIT).await.unwrap();
+        let made = pair.bob.endpoint.sent_ref(sent).await.unwrap();
+        let ends = end(&pair.bob, source).await;
+        assert_eq!(named(&pair.bob, made).await, ends);
+        for member in present {
+            assert_eq!(standing(member, made).await, HistoryStatus::Validated);
+        }
+    }
+    c.close().await;
+    pair.close().await;
+}
+
+/// As before, but the source is over when Bob is back. What he made of it is not sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waited_longer_than_its_source_lives_is_not_sent() {
+    let clock = common::OffClock::default();
+    let pki = world::broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, rtk_types::PrincipalKind::Human).await;
+    let mut pair = Pair::of(world::connect_world(pki, alice).await, 15_061).await;
+    let source = pair.says("source").await;
+    pair.caught_up().await;
+
+    common::stopped(&pair.b).await;
+    let mut derived = pair.compose(words("made of it")).await;
+    derived.derived_from.insert(source);
+    let sent = pair.bob.endpoint.send(derived).await.unwrap();
+    clock.advance(DurationMs::from_mins(10));
+    let present = [&pair.world.alice];
+    let short = ending(DurationMs::from_mins(5));
+    pair.changes_for(&present, short).await;
+
+    pair.b = world::connect(&pair.world, &pair.bob);
+    let refused = pair.b.wait_accepted(sent, WAIT).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::TargetBurned);
+    pair.close().await;
+}
+
+/// Alice made a text of a message before the ceiling came. Carol joined between the two and never saw
+/// that message. What Carol makes of the text ends with the text. Alice knows that the first message
+/// ends sooner, and Bob holds the text no more: neither refuses it. Where Carol's changed client names
+/// no end, Alice does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_answers_for_the_sources_its_sender_took_it_from() {
+    let pair = Pair::new(15_071).await;
+    let first = pair.says("first").await;
+    pair.caught_up().await;
+    let (carol, c) = world::second_member(&pair.world, pair.space, 15_081).await;
+    common::introduce(&pair.bob, &carol).await;
+    let mut second = pair.compose(words("made of it")).await;
+    second.derived_from.insert(first);
+    let second = pair.sent(second).await;
+    let alice = &pair.world.alice;
+    let everybody = [alice, &pair.bob, &carol];
+    pair.changes_for(&everybody, ending(CEILING)).await;
+    pair.bob.endpoint.burn_local(second).await.unwrap();
+
+    let third = async || {
+        let mut third = pair.compose(words("made of that")).await;
+        third.derived_from.insert(second);
+        third
+    };
+    let honest = carol.endpoint.send(third().await).await.unwrap();
+    c.wait_accepted(honest, WAIT).await.unwrap();
+    let honest = carol.endpoint.sent_ref(honest).await.unwrap();
+    assert_eq!(named(&carol, honest).await, end(&carol, second).await);
+    for member in pair.members() {
+        assert_eq!(standing(member, honest).await, HistoryStatus::Validated);
+    }
+
+    let header = (ending(CEILING), Default::default());
+    let sent = carol.endpoint.send_under(third().await, header).await;
+    sent.unwrap();
+    let after = async || {
+        let rows = alice.endpoint.history(pair.space).await.unwrap();
+        let mut rows = rows.into_iter();
+        rows.find(|row| row.sender == carol.principal && row.message.seq > honest.seq)
+    };
+    common::eventually(&alice.endpoint, || async { after().await.is_some() }).await;
+    let refused = HistoryStatus::Denied(Outcome::QuoteWeakensClass);
+    assert_eq!(after().await.unwrap().status, refused);
+    c.close().await;
     pair.close().await;
 }

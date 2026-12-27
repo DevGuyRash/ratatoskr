@@ -1683,6 +1683,13 @@ pub(crate) fn prepare_entry(
             }
         }
     }
+    let mut burn_class = entry.meta.burn_class.clone();
+    if let Err(outcome) = verdict(crate::lineage::renew(ctx, record, &body, &mut burn_class))? {
+        entry.state = EntryState::Failed(outcome);
+        store(ctx.tx, &entry)?;
+        return Ok(true);
+    }
+    entry.meta.burn_class = burn_class;
     let (bucket, padded) = body.to_plaintext(record.policy.padding())?;
     let encoded = body.encode()?;
     let meta = &entry.meta;
@@ -1714,8 +1721,9 @@ pub(crate) fn prepare_entry(
         prev_link: record.chain_link,
     };
     #[cfg(feature = "test-support")]
-    if let Some(retention) = ctx.tx.get(ALTERED_HEADER, &entry.id.0)? {
+    if let Some((retention, burn)) = ctx.tx.get(ALTERED_HEADER, &entry.id.0)? {
         header.retention_class = retention;
+        header.burn_class = burn;
     }
     header.content_commitment =
         rtk_crypto::commit(&body.franking_key, &header.commitment_input()?, &encoded);
@@ -2636,7 +2644,7 @@ impl Endpoint {
     }
 }
 
-/// The retention class that a test puts into the header of an outbox entry, by its ID.
+/// The retention and burn class that a test puts into the header of an outbox entry, by its ID.
 #[cfg(feature = "test-support")]
 const ALTERED_HEADER: &str = "test-altered-header";
 #[cfg(feature = "test-support")]
@@ -2651,9 +2659,9 @@ impl crate::Endpoint {
         self.run_changed(move |ctx| {
             let id = queue(ctx, compose)?;
             let mut entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            entry.meta.burn_class = burn;
+            entry.meta.burn_class = burn.clone();
             store(ctx.tx, &entry)?;
-            ctx.tx.put(ALTERED_HEADER, &id.0, &retention)?;
+            ctx.tx.put(ALTERED_HEADER, &id.0, &(retention, burn))?;
             Ok(id)
         })
         .await

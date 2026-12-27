@@ -908,6 +908,32 @@ pub(crate) fn retention_envelope(
     )
 }
 
+/// The retention rules of `record` in its sealed policy `sealed`; none when this endpoint did not see
+/// that one.
+pub(crate) fn sealed_envelope(
+    tx: &Tx<'_>,
+    record: &SpaceRecord,
+    sealed: Generation,
+) -> Result<Option<rtk_retention::policy::Envelope>> {
+    if sealed == record.policy.generation {
+        return Ok(Some(record.policy.envelope()?));
+    }
+    retention_envelope(tx, record.space, sealed)
+}
+
+/// The retention rules that whoever signed a header of `generation` had read; none when this endpoint
+/// did not see them.
+pub(crate) fn rules_at(
+    tx: &Tx<'_>,
+    record: &SpaceRecord,
+    generation: Generation,
+) -> Result<Option<rtk_retention::policy::Envelope>> {
+    match sealed_generation(tx, record.space, generation)? {
+        Some(sealed) => sealed_envelope(tx, record, sealed),
+        None => Ok(None),
+    }
+}
+
 const BROKER_GENERATION: &str = "native-broker-generation";
 pub(crate) fn broker_generation(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Generation>> {
     let policy = tx.get::<rtk_broker::SpacePolicy>("native-broker-policy", space.as_bytes())?;
