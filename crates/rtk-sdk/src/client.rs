@@ -214,8 +214,8 @@ async fn control_allowed(endpoint: &Endpoint, frame: &Frame) -> Result<()> {
     if frame.is::<rtk_broker::wire::NotifyDeclare>() {
         endpoint.require_mechanism("bridge.notify.fixed").await?;
     }
-    // Ping uses the authority envelope. Inspection is needed to end
-    // existing delivery, even after withdrawal.
+    // Ping uses the authority envelope. Owners can still inspect, list and remove
+    // their registrations after withdrawal.
     if frame.is::<rtk_broker::wire::PingHook>()
         && !matches!(
             frame.open::<rtk_broker::wire::PingHook>()?.action,

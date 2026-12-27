@@ -3353,6 +3353,15 @@ where
             let status = crate::member_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
+        wire::ops::OWN_PINGS => {
+            let input: wire::OwnPings = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            if session.origin.is_some() || caller.probationary {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let result = crate::ping_hook::own_pings(shared, &caller, input.space).await?;
+            Ok(vec![Frame::wrap(0, &result)?])
+        }
         wire::ops::PING_HOOK => {
             let input: wire::PingHook = frame.open()?;
             member_of(shared, &caller, input.space).await?;
@@ -4388,6 +4397,7 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             frame.open::<wire::ApprovalConsumptionQuery>().ok()?.space
         }
         (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => frame.open::<wire::MemberHook>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::OWN_PINGS) => frame.open::<wire::OwnPings>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::PING_HOOK) => frame.open::<wire::PingHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => frame.open::<wire::IngestHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::WEBHOOK_GET) => frame.open::<wire::WebhookGet>().ok()?.space,

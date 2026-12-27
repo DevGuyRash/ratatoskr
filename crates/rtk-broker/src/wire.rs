@@ -166,6 +166,8 @@ pub mod ops {
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
     pub const MEMBER_HOOK: &str = "authority.member-hook";
     pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
+    pub const OWN_PINGS: &str = "authority.own-pings";
+    pub const OWN_PINGS_RESULT: &str = "authority.own-pings-result";
     pub const PING_HOOK: &str = "authority.ping-hook";
     pub const PING_HOOK_STATUS: &str = "authority.ping-hook-status";
     pub const INGEST_HOOK: &str = "authority.ingest-hook";
@@ -1399,6 +1401,18 @@ pub struct PingHookStatus {
 }
 frame_body!(PingHook, AUTHORITY_CAP, ops::PING_HOOK);
 frame_body!(PingHookStatus, AUTHORITY_CAP, ops::PING_HOOK_STATUS);
+
+/// §17.3, §23.4. Find the caller's outstanding ping registrations for removal.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OwnPings {
+    pub space: SpaceId,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OwnPingsResult {
+    pub registrations: Vec<rtk_types::RegistrationId>,
+}
+frame_body!(OwnPings, AUTHORITY_CAP, ops::OWN_PINGS);
+frame_body!(OwnPingsResult, AUTHORITY_CAP, ops::OWN_PINGS_RESULT);
 
 /// §17.3, I-2. An ingest registration this broker terminates and verifies for its registrant's
 /// device, which seals what it is handed on the broker's word alone.

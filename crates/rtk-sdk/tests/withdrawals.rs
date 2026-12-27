@@ -721,9 +721,8 @@ async fn local_mechanisms_are_checked_without_a_group_requirement() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ping_retirement_pages_past_long_histories_and_skips_finished_and_left_spaces() {
-    use rtk_broker::wire::{AuthorityHeads, AuthorityHeadsRead, PingHook, PingHookAction, ops};
-    use rtk_proto::{AuthorityEvent, JournalHead, RegistrationKind, Scope};
+async fn ping_retirement_retries_refusals_and_skips_finished_and_left_spaces() {
+    use rtk_broker::wire::{OwnPings, OwnPingsResult, ops};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -751,46 +750,25 @@ async fn ping_retirement_pages_past_long_histories_and_skips_finished_and_left_s
     let leave = bob.endpoint.request_space_leave(spaces[0]).await.unwrap();
     b.wait_accepted(leave, WAIT).await.unwrap();
     let space = spaces[1];
-    let owner = bob.principal;
-    let id = rtk_types::RegistrationId::from_bytes([17; 16]);
-    let pages = Arc::new(AtomicUsize::new(0));
-    let reads = pages.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let reads = attempts.clone();
     broker.answer(
-        ops::AUTHORITY_HEADS,
+        ops::OWN_PINGS,
         Box::new(move |_, _, frame| {
-            let query = frame.open::<AuthorityHeadsRead>().unwrap();
-            assert_eq!(query.space, space, "a left space was queried");
-            reads.fetch_add(1, Ordering::SeqCst);
-            let mut page = AuthorityHeads {
-                heads: Vec::new(),
-                events: Vec::new(),
-            };
-            for position in query.after + 1..=(query.after + 128).min(100_001) {
-                let mut head = JournalHead::genesis(Scope::Space(space));
-                head.position = position;
-                page.heads.push(head);
-                if position == 100_001 {
-                    page.events.push((
-                        head,
-                        AuthorityEvent::RegistrationDeclared {
-                            space,
-                            registration: id,
-                            registrant: owner,
-                            kind: RegistrationKind::Webhook,
-                        },
-                    ));
-                }
+            assert_eq!(
+                frame.open::<OwnPings>().unwrap().space,
+                space,
+                "a left space was queried"
+            );
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(Outcome::NotFound);
             }
-            Ok(rtk_codec::to_vec(&page).unwrap())
+            Ok(rtk_codec::to_vec(&OwnPingsResult {
+                registrations: vec![],
+            })
+            .unwrap())
         }),
     );
-    let inspections = Arc::new(AtomicUsize::new(0));
-    let seen = inspections.clone();
-    broker.answer(ops::PING_HOOK, Box::new(move |_, _, frame| {
-        assert!(matches!(frame.open::<PingHook>().unwrap().action, PingHookAction::Inspect(registration) if registration == id));
-        seen.fetch_add(1, Ordering::SeqCst);
-        Err(Outcome::NotFound)
-    }));
     bob.endpoint
         .withdraw_capability(
             Signed::sign(
@@ -805,12 +783,14 @@ async fn ping_retirement_pages_past_long_histories_and_skips_finished_and_left_s
         )
         .await
         .unwrap();
+    assert_eq!(
+        b.retire_withdrawn_pings().await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
     b.retire_withdrawn_pings().await.unwrap();
-    let completed = pages.load(Ordering::SeqCst);
-    assert!(completed >= 782);
-    assert_eq!(inspections.load(Ordering::SeqCst), 1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
     b.retire_withdrawn_pings().await.unwrap();
-    assert_eq!(pages.load(Ordering::SeqCst), completed);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
     b.close().await;
 }
 
@@ -835,7 +815,8 @@ async fn ping_without_read<
     primary: P,
 ) {
     use rtk_broker::wire::{
-        AuthorityHeads, AuthorityHeadsRead, PingHook, PingHookAction, PingHookStatus,
+        AuthorityHeads, AuthorityHeadsRead, OwnPings, OwnPingsResult, PingHook, PingHookAction,
+        PingHookStatus,
     };
     use rtk_testkit::{TestCa, WebhookSink};
     use rtk_types::{DurationMs, RegistrationId};
@@ -950,6 +931,15 @@ async fn ping_without_read<
         )
         .await
         .unwrap();
+    b.stop().await.unwrap();
+    assert_eq!(
+        b.retire_withdrawn_pings().await.unwrap_err().outcome(),
+        Outcome::TargetUnavailable
+    );
+    let b = world::connect(&w, &bob);
+    b.connected(WAIT).await.unwrap();
+    let listed: OwnPingsResult = b.request(&OwnPings { space }, WAIT).await.unwrap();
+    assert_eq!(listed.registrations, [own]);
     b.retire_withdrawn_pings().await.unwrap();
     let thread = alice.space_info(space).await.unwrap().main_thread;
     let id = alice
@@ -974,6 +964,8 @@ async fn ping_without_read<
         .await
         .unwrap();
     assert_eq!(status.state, rtk_webhooks::registration::State::Removed);
+    let remaining: OwnPingsResult = b.request(&OwnPings { space }, WAIT).await.unwrap();
+    assert!(remaining.registrations.is_empty());
     b.close().await;
     world::shutdown(w).await;
 }

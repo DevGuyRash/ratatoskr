@@ -149,11 +149,11 @@ impl Endpoint {
 
 impl crate::BrokerClient {
     /// End the principal's broker-owned pings after a signed withdrawal (§17.3, §23.4).
-    /// Declarations can burn locally. Read one authority page at a time and ask
-    /// the broker for current ping state instead of collecting historical IDs.
+    /// The broker retains the registrations even if their local declarations burn.
     pub async fn retire_withdrawn_pings(&self) -> Result<()> {
-        const DONE: &str = "withdrawn-pings-retired";
-        let (me, spaces) = self
+        // Older clients marked a refused journal read as complete. Recheck those spaces.
+        const DONE: &str = "withdrawn-pings-retired-v2";
+        let spaces = self
             .endpoint
             .run(|ctx| {
                 let id = "webhook.ping"
@@ -168,13 +168,13 @@ impl crate::BrokerClient {
                         spaces.push(record.space);
                     }
                 }
-                Ok((ctx.principal()?, spaces))
+                Ok(spaces)
             })
             .await?;
         let mut failure = None;
         for space in spaces {
-            match self.retire_space_pings(space, me).await {
-                Ok(()) | Err(SdkError::Outcome(rtk_types::Outcome::NotFound)) => {
+            match self.retire_space_pings(space).await {
+                Ok(()) => {
                     self.endpoint
                         .run(move |ctx| ctx.tx.put(DONE, space.as_bytes(), &true))
                         .await?;
@@ -185,73 +185,20 @@ impl crate::BrokerClient {
         failure.map_or(Ok(()), Err)
     }
 
-    async fn retire_space_pings(
-        &self,
-        space: rtk_types::SpaceId,
-        me: rtk_types::PrincipalId,
-    ) -> Result<()> {
-        use rtk_broker::wire::{
-            AuthorityHeads, AuthorityHeadsRead, PingHook, PingHookAction, PingHookStatus,
-            WebhookRemove, WebhookRemoved,
-        };
-        use rtk_proto::{AuthorityEvent, RegistrationKind, Scope};
-        use rtk_types::Outcome;
+    async fn retire_space_pings(&self, space: rtk_types::SpaceId) -> Result<()> {
+        use rtk_broker::wire::{OwnPings, OwnPingsResult, WebhookRemove, WebhookRemoved};
         const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-        let mut after = 0;
-        loop {
-            let page: AuthorityHeads = self
-                .request(&AuthorityHeadsRead { space, after }, WAIT)
-                .await?;
-            if page.heads.is_empty() {
-                return Ok(());
-            }
-            for head in page.heads {
-                if head.scope != Scope::Space(space) || head.position <= after {
-                    return Err(Outcome::Malformed.into());
-                }
-                after = head.position;
-                let Some((
-                    _,
-                    AuthorityEvent::RegistrationDeclared {
-                        space: declared,
-                        registration,
-                        registrant,
-                        kind: RegistrationKind::Webhook,
-                    },
-                )) = page.events.iter().find(|(at, _)| *at == head)
-                else {
-                    continue;
-                };
-                if *declared != space || *registrant != me {
-                    continue;
-                }
-                let registration = *registration;
-                let inspect = PingHook {
+        let pings: OwnPingsResult = self.request(&OwnPings { space }, WAIT).await?;
+        for registration in pings.registrations {
+            self.request::<_, WebhookRemoved>(
+                &WebhookRemove {
                     space,
-                    action: PingHookAction::Inspect(registration),
-                };
-                match self.request::<_, PingHookStatus>(&inspect, WAIT).await {
-                    Ok(status) if status.state == rtk_webhooks::registration::State::Removed => {
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(SdkError::Outcome(Outcome::NotFound)) => continue,
-                    Err(error) => return Err(error),
-                }
-                match self
-                    .request::<_, WebhookRemoved>(
-                        &WebhookRemove {
-                            space,
-                            registration,
-                        },
-                        WAIT,
-                    )
-                    .await
-                {
-                    Ok(_) | Err(SdkError::Outcome(Outcome::NotFound)) => {}
-                    Err(error) => return Err(error),
-                }
-            }
+                    registration,
+                },
+                WAIT,
+            )
+            .await?;
         }
+        Ok(())
     }
 }
