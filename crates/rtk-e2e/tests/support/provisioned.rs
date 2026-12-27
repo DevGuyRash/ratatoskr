@@ -147,7 +147,12 @@ fn directory(identities: &[rtk_sdk::Identity], now: Timestamp) -> Vec<PrincipalF
 
 /// This principal lets others of its org invite it and share a space with it without asking its
 /// human each time.
-async fn trusts_its_org(runtime: &EndpointRuntime, org: rtk_types::OrgId, now: Timestamp) {
+async fn trusts_its_org(
+    runtime: &EndpointRuntime,
+    org: rtk_types::OrgId,
+    now: Timestamp,
+    lifetime: DurationMs,
+) {
     use rtk_proto::{
         ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
     };
@@ -162,7 +167,7 @@ async fn trusts_its_org(runtime: &EndpointRuntime, org: rtk_types::OrgId, now: T
     ]
     .into_iter()
     .map(|action| {
-        let expires = Some(now.saturating_add(DurationMs::from_days(1)));
+        let expires = Some(now.saturating_add(lifetime));
         ConsentRule::new(
             ConsentSubject::Anyone,
             action,
@@ -496,6 +501,9 @@ async fn deployment_with_faults(
                     .unwrap();
             }
         } else if !known.is_empty() {
+            // Authenticate the same organization and allow contact through
+            // day three. Only the deputies' administrative role should lapse.
+            let lifetime = DurationMs::from_days(if agent.is_some() { 4 } else { 1 });
             let live = log.as_ref().map(|_| {
                 let broker = format!("https://{address}");
                 let network = crate::support::local_https(remote.ca.clone(), &broker);
@@ -513,13 +521,10 @@ async fn deployment_with_faults(
                         .await
                         .unwrap();
                 }
-                // The mixed team tests a delayed Welcome. The controller
-                // declaration outlasts its one-day deputy assignment.
-                let days = if agent.is_some() { 4 } else { 1 };
-                let posture = declared(identity, &root, now, DurationMs::from_days(days));
+                let posture = declared(identity, &root, now, lifetime);
                 endpoint.record_posture(posture).await.unwrap();
             }
-            trusts_its_org(&runtime, remote.anchor.org, now).await;
+            trusts_its_org(&runtime, remote.anchor.org, now, lifetime).await;
         }
         let client = runtime.sequencer().await.unwrap();
         client.register_endpoint_state().await.unwrap();
