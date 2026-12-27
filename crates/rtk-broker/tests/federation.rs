@@ -5933,15 +5933,12 @@ async fn relay_routes(env: Env) {
     // records, then a valid origin. Dave's delivery below still goes to F.
     let mut alternate = FakePeer::connect(&a_site, &ca, &alternate_cert, alternate_key, None).await;
     wait_peered(&a, alternate.id).await;
-    for (id, expected) in [
-        (61u8, Outcome::NotAdmitted),
-        (62, Outcome::TargetUnavailable),
-    ] {
+    for id in 61u8..=63 {
         let mut request = forwarded(
             id.into(),
             route(alternate.id, id),
             space,
-            home,
+            if id == 63 { SessionId::from_bytes(random16()) } else { home },
             &dave,
             Frame::wrap(7, &read(space)).unwrap(),
         );
@@ -5951,10 +5948,15 @@ async fn relay_routes(env: Env) {
             origin.credential = f_org.identity().credential;
         }
         alternate.send(&request).await;
-        assert_eq!(
-            refused(&response(&mut alternate, id.into()).await[0]),
-            expected
-        );
+        let frames = response(&mut alternate, id.into()).await;
+        match id {
+            61 => assert_eq!(refused(&frames[0]), Outcome::NotAdmitted),
+            62 => {
+                let end = frames.last().unwrap().open::<rtk_proto::CursorEnd>().unwrap();
+                assert_eq!((end.space, end.through), (space, Seq(added)));
+            }
+            _ => assert_eq!(refused(&frames[0]), Outcome::TargetUnavailable),
+        }
     }
     drop(alternate);
     let send = |corr: u64, body: &[u8]| {
