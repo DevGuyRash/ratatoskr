@@ -1309,7 +1309,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         world.propose(space, SECOND).await.unwrap_err().outcome(),
         Outcome::PolicyDenied
     );
-    let successors = [SECOND, THIRD].map(|seed| {
+    let successors = [SECOND, THIRD, [94; 32]].map(|seed| {
         BrokerKeys::from_seed(&seed, "rtk.broker.kt")
             .unwrap()
             .broker_id()
@@ -2303,6 +2303,19 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     a.client.close().await;
     b.client.close().await;
     third.shutdown().await;
+    // A burn by the third broker proves the original position without
+    // preserving the ciphertext or replacing its commitment.
+    let after_burn = world.propose(space, [94; 32]).await.unwrap();
+    assert!(after_burn.history.starts_with(&proposal.history));
+    assert!(
+        world
+            .primary
+            .read_space_from(space, attached.seq, 1)
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.seq != attached.seq)
+    );
     // Read the stored pin before a fresh process has compared startup state.
     let db = rtk_store::EndpointStore::open(&a.member.db).unwrap();
     let config = pki.config(a.member.keystore.clone(), 12001);
