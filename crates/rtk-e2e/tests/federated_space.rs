@@ -647,7 +647,8 @@ async fn seat_in(world: &World, of_b: bool, seed: u64) -> Seat {
         false => (&world.a_pki, world.alices()),
     };
     let feeds = pki.feeds_without_kt(1);
-    let member = sdk::Member::enroll_with_custody(pki, seed, kind, feeds, custody).await;
+    // A colleague must be asked before accepting, without a standing manifest that answers for them.
+    let member = sdk::Member::enroll_undecided(pki, seed, kind, feeds, custody, false).await;
     list_member(broker, &member).await;
     let client = client(&world.env, pki, &member, broker.addr);
     client.connected(sdk::WAIT).await.unwrap();
