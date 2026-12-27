@@ -1590,6 +1590,7 @@ pub(crate) const ISSUER_INFO: &[u8] = b"ratatoskr.sdk.capability-issuer";
 /// What a committer sends the members before an Add so each can run checks (a)–(f).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmissionData {
+    pub bridge: Option<rtk_types::RegistrationId>,
     pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
     pub consent: Signed<JoinConsent>,
     pub certificate: Signed<DeviceCertificate>,
@@ -1612,6 +1613,8 @@ pub(crate) struct AdmissionData {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "AdmissionData")]
 struct AdmissionDataFieldsV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge: Option<rtk_types::RegistrationId>,
     egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
     consent: Signed<JoinConsent>,
     certificate: Signed<DeviceCertificate>,
@@ -1829,8 +1832,8 @@ impl Endpoint {
                     .into_iter()
                     .filter(|member| member.principal == peer)
                     .peekable();
-                // While they have not joined yet, nobody is missing.
-                if theirs.peek().is_none()
+                // While they have not joined yet, nobody is missing. Once they had, everybody is.
+                if (theirs.peek().is_none() && record.paired_at.is_none())
                     || theirs.any(|member| set.active_devices().any(|id| id == member.device))
                 {
                     return Ok(Some(record.space));
@@ -3094,6 +3097,7 @@ pub(crate) fn readmit(
             certificate: request.certificate,
         },
         true,
+        None,
     )
 }
 /// The removal of `person` that is to come before a yes given now: they asked to leave, or this device
@@ -3447,6 +3451,43 @@ fn admission_world(
     Ok((action, world))
 }
 
+/// A linked account can be refused independently of the bridge inviting
+/// us. Its identity never supplies an allowance to the bridge (§17.6).
+fn linked_refusal(
+    ctx: &Ctx<'_>,
+    policy: &SpacePolicy,
+    manifest: &rtk_proto::ConsentManifest,
+    world: &rtk_policy::ConsentWorld,
+    at: Timestamp,
+) -> Result<bool> {
+    let SpaceKind::BridgedPair {
+        linked_principal: Some(principal),
+        counterpart,
+        ..
+    } = &policy.kind
+    else {
+        return Ok(false);
+    };
+    if *counterpart != ctx.principal()? {
+        return Ok(false);
+    }
+    let credential = facts::load(ctx.tx, *principal)?.map(|facts| facts.credential.statement);
+    let linked = rtk_policy::ConsentWorld {
+        sender: Some(*principal),
+        sender_roles: crate::consent::named_roles(ctx, *principal)?,
+        sender_org: credential.as_ref().map(|c| c.org),
+        sender_kind: credential.map(|c| c.kind),
+        sender_rights: policy.rights_at(*principal, at),
+        ..world.clone()
+    };
+    Ok(rtk_policy::withdraws(
+        at,
+        manifest,
+        ConsentAction::Contact,
+        &linked,
+    ))
+}
+
 /// Whether this restored device knew `principal` as a member of `record`'s space, or it is this
 /// device's own (§4.6 step 4). Everything else it learns of the space now, it learns from the
 /// broker, or from somebody the broker chose. So it returns only through a member of its own
@@ -3477,7 +3518,11 @@ pub(crate) fn consent_withdrawn(
         &record.group,
         ctx.now,
     )?;
-    Ok(manifest.is_some_and(|held| rtk_policy::withdraws(ctx.now, &held, action, &world)))
+    let Some(held) = manifest else {
+        return Ok(false);
+    };
+    Ok(rtk_policy::withdraws(ctx.now, &held, action, &world)
+        || linked_refusal(ctx, &record.policy, &held, &world, ctx.now)?)
 }
 
 /// The invitee's consent to an invitation, and whether it is an introduction. Opening a direct
@@ -3560,6 +3605,11 @@ fn admission_consent_at(
         world.sender_rights.extend(rights(&["invite"]));
     }
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+    if let Some(held) = &manifest
+        && linked_refusal(ctx, &invitation.policy, held, &world, ctx.now)?
+    {
+        return Ok((rtk_proto::ConsentDecision::Deny, !shares_a_space));
+    }
     // Contact is whether a stranger reaches this principal at all, whatever it proposes: a live
     // `deny` there ends an invitation to a group too (§12.9).
     if action == ConsentAction::Admission
@@ -4257,12 +4307,21 @@ pub(crate) fn check_admission(
         .policy
         .recovery
         .as_ref()
-        .is_some_and(|r| r.excluded == Some(candidate.principal))
+        .is_some_and(|r| r.excluded.contains(&candidate.principal))
     {
         return Err(Outcome::PolicyDenied.into());
     }
     let candidate_facts = facts::load(tx, candidate.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    if data.bridge.is_some()
+        && (!matches!(record.policy.kind, SpaceKind::Group)
+            || !record
+                .policy
+                .holds_at(committer.principal, crate::bridge_approval::OP, at)
+            || candidate_facts.credential.statement.kind == rtk_proto::PrincipalKind::Human)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if !record
         .policy
         .takes(candidate_facts.credential.statement.kind)
@@ -4542,6 +4601,8 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         {
             return Err(Outcome::NotAdmitted.into());
         }
+        // This runs twice for a guest of a link, before the use of its ticket and for the Add.
+        let own = crate::native_broker::permission_key(&offer.consent)?;
         let pending = ctx
             .tx
             .scan_after::<Signed<rtk_broker::identity_admission::JournalPermission>>(
@@ -4554,18 +4615,14 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         for (key, held) in pending {
             if held.statement.expires <= ctx.now {
                 ctx.tx.delete("identity-join-permission", &key)?;
-            } else {
+            } else if key != own {
                 live += 1;
             }
         }
         if live >= 128 {
             return Err(Outcome::Overloaded.into());
         }
-        ctx.tx.put(
-            "identity-join-permission",
-            &crate::native_broker::permission_key(&offer.consent)?,
-            permission,
-        )?;
+        ctx.tx.put("identity-join-permission", &own, permission)?;
     }
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;
@@ -4675,6 +4732,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     #[cfg(feature = "test-support")]
     let card = card.filter(|_| !matches!(ctx.tx.exists(CARDLESS, space.as_bytes()), Ok(true)));
     let admission = AdmissionData {
+        bridge: None,
         redemption,
         approval,
         candidate: card,
@@ -4782,23 +4840,25 @@ impl crate::Endpoint {
 }
 
 pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
-    admit_device(ctx, offer, false)
+    admit_device(ctx, offer, false, None)
 }
 
 /// Queue the commit that adds the offered device, or with `readmission` the one that replaces its
 /// old leaf.
-fn admit_device(
+pub(crate) fn admit_device(
     ctx: &mut Ctx<'_>,
     offer: JoinOffer,
     readmission: bool,
+    bridge: Option<rtk_types::RegistrationId>,
 ) -> Result<PendingAdmission> {
     let Staged {
         mut record,
         committer: me,
-        admission,
+        mut admission,
         introduced,
         until,
     } = stage(ctx, &offer, readmission)?;
+    admission.bridge = bridge;
     let replaces = readmission.then_some(offer.certificate.statement.device);
     let space = record.space;
     let admission_data = outbox::queue(
@@ -4932,7 +4992,14 @@ pub(crate) fn remove_device(
             .map(|m| m.principal))
     })?
     .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let right = removal_right(ctx, &record, me, (target_principal, device))?;
+    let right = match removal_right(ctx, &record, me, (target_principal, device)) {
+        Err(SdkError::Outcome(Outcome::PolicyDenied)) => {
+            crate::departure::announce(ctx, &record, target_principal, device)?;
+            record = load(ctx.tx, space)?;
+            None
+        }
+        result => result?,
+    };
     if let Some(right) = right {
         outbox::require_lasting(ctx, &record, right)?;
     }
@@ -4972,8 +5039,11 @@ pub(crate) fn rules_out(ctx: &Ctx<'_>, welcome: &Welcome) -> Result<bool> {
         added_at,
     )?;
     world.sender_roles.clear();
-    let live = |at| rtk_policy::withdraws(at, &manifest, action, &world);
-    Ok(live(added_at) && live(ctx.now))
+    let live = |at| -> Result<bool> {
+        Ok(rtk_policy::withdraws(at, &manifest, action, &world)
+            || linked_refusal(ctx, &invitation.policy, &manifest, &world, at)?)
+    };
+    Ok(live(added_at)? && live(ctx.now)?)
 }
 
 pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
@@ -5376,6 +5446,16 @@ pub(crate) fn commit_accepted(
             }
             let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
             let data = admission_data(ctx.tx, space, consent.statement.key_package_ref, me.device)?;
+            if let Some(id) = data.bridge
+                && replaces.is_none()
+            {
+                crate::let_in::bind(
+                    ctx.tx,
+                    space,
+                    data.certificate.statement.device,
+                    crate::let_in::Binding::new(id),
+                )?;
+            }
             crate::governance::arrived(&mut record.policy, *candidate, data.redemption.as_ref());
             for certificate in &snapshot.members {
                 if certificate.device == data.certificate.statement.device {
@@ -5560,6 +5640,7 @@ pub(crate) fn process_commit(
         consents.push(data.consent);
     }
     if removes_unasked(tx, record, summary)?
+        && !crate::departure::proved(tx, record, summary)?
         && !record
             .policy
             .holds_at(summary.committer.principal, "space:admin", at)
@@ -5645,6 +5726,16 @@ pub(crate) fn record_commit(
                 added.key_package_ref,
                 summary.committer.device,
             )?;
+            if let Some(id) = data.bridge
+                && !readmitted.contains(&added.certificate.device)
+            {
+                crate::let_in::bind(
+                    ctx.tx,
+                    space,
+                    added.certificate.device,
+                    crate::let_in::Binding::new(id),
+                )?;
+            }
             crate::governance::arrived(
                 &mut record.policy,
                 added.certificate.principal,

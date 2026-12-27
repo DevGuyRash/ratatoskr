@@ -716,28 +716,23 @@ async fn the_ticket_behind_a_link_is_not_redeemed_past_the_code() {
     shutdown(world).await;
 }
 
-/// Whoever found the URL can redeem it as somebody they made up. The creator keeps nothing about
-/// that and asks its human nothing, and the use is free again for a device that proves who it is.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_made_up_redeemer_leaves_nothing_behind() {
-    let world = world().await;
-    let (space, thread, _bob, bob_client) = room(&world).await;
-    let (carol, carol_client) = stranger(&world, 491).await;
+/// Redeem the link at `url` as `count` devices that somebody who found it made up, one after another.
+/// The link admits one at a time, so the next one gets its place only once the last was let go.
+async fn made_up_redeemers(world: &World, link: LinkId, url: &str, count: u8) {
     let alice = &world.alice.endpoint;
-    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
-    let boxed = world.fetch(&url, true).await.unwrap();
-    let open = rtk_links::urls::OpenUrl::parse(&url).unwrap();
+    let boxed = world.fetch(url, true).await.unwrap();
+    let open = rtk_links::urls::OpenUrl::parse(url).unwrap();
     let certificate = alice.identity().await.unwrap().certificate.statement;
     let opened =
         rtk_links::ticket::open_box(&boxed, &open.fragment, None, &certificate, link).unwrap();
-    for n in [1u8, 2, 3] {
+    for n in 1..=count {
         let key = rtk_crypto::SigningKey::generate(
             &mut rtk_crypto::SeededRng::from_u64(n.into()),
             rtk_crypto::KeyClass::Device,
         );
         let redemption = rtk_links::ticket::Redemption::sign(
             link,
-            carol.principal,
+            world.alice.principal,
             rtk_types::DeviceId::from_bytes([n; 16]),
             Some(rtk_proto::KeyPackageRef([n; 32])),
             alice.now(),
@@ -755,13 +750,107 @@ async fn a_made_up_redeemer_leaves_nothing_behind() {
         rtk_links::client::redeem_ticket(&world.holder(), public, body)
             .await
             .unwrap();
-        // The link admits one, so the next one gets its place only once this one was let go.
         alice.drive_pending_joins(&world.client).await.unwrap();
         assert!(alice.join_progress(exchange).await.unwrap().is_none());
         assert!(alice.link_redeemers(link).await.unwrap().is_empty());
     }
+}
+
+/// Whoever found the URL can redeem it as somebody they made up. The creator keeps nothing about
+/// that and asks its human nothing, and the use is free again for a device that proves who it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_made_up_redeemer_leaves_nothing_behind() {
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 491).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    made_up_redeemers(&world, link, &url, 3).await;
     admit(&world, link, &url, &carol, &carol_client).await;
     for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// A link keeps 64 devices out. One that has to turn away another has leaked: the no holds, because
+/// the creator's device ends the link, and its creator reads why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_turned_too_many_away_ends() {
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 496).await;
+    let (dave, dave_client) = stranger(&world, 497).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    made_up_redeemers(&world, link, &url, 64).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let parties = [
+        (&carol.endpoint, &carol_client),
+        (&dave.endpoint, &dave_client),
+        (alice, &world.client),
+    ];
+    drive(&parties, "the redemption", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    assert!(!alice.link_leaked(link).await.unwrap());
+    decide(&world, link, &seen, CeremonyDecision::Decline).await;
+    drive(&parties, "the no reaches the guest", || async {
+        status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+            && status(alice, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    assert!(alice.link_leaked(link).await.unwrap());
+    let served = world.client.link_get(space, link, world.origin()).await;
+    assert_eq!(
+        served.unwrap().state,
+        rtk_links::machine::State::Revoked,
+        "nobody comes by it any more"
+    );
+    assert!(redeem(&world, &dave, &url).await.is_err());
+    for client in [bob_client, carol_client, dave_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// A device admits 128 at a time. The guest it is admitting is one of them, once: beside 127 others
+/// it comes in, and beside 128 it waits until one of those is through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_counts_once_among_those_being_admitted() {
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let alice = &world.alice.endpoint;
+    let mut clients = vec![bob_client];
+    for (seed, others) in [(494, 127), (495, 128)] {
+        let (guest, client) = stranger(&world, seed).await;
+        let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+        alice.hold_admissions(space, others).await.unwrap();
+        if others == 128 {
+            let seen = redeem(&world, &guest, &url).await.unwrap();
+            let parties = [(&guest.endpoint, &client), (alice, &world.client)];
+            drive(&parties, "the redemption", || async {
+                !alice.link_redeemers(link).await.unwrap().is_empty()
+            })
+            .await;
+            decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+            drive(&parties, "the guest waits", || async {
+                let progress = alice.join_progress(seen.request).await.unwrap().unwrap();
+                assert_eq!(progress.status, JoinStatus::Pending);
+                progress.waiting.as_deref() == Some("the next try, after `overloaded`")
+            })
+            .await;
+            alice.hold_admissions(space, 127).await.unwrap();
+            drive(&parties, "the guest joins", || async {
+                status(&guest.endpoint, &seen).await == JoinStatus::Admitted
+            })
+            .await;
+        } else {
+            admit(&world, link, &url, &guest, &client).await;
+        }
+        clients.push(client);
+    }
+    for client in clients {
         client.stop().await.ok();
     }
     shutdown(world).await;

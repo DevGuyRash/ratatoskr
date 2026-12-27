@@ -167,6 +167,7 @@ fn check_form(
         || !body.refs.is_empty()
         || !body.attachments.is_empty()
         || !body.lineage.derived_from.is_empty()
+        || body.bridge_only
         || body.derivative_policy != Default::default()
         || body.effect_key.is_some()
     {

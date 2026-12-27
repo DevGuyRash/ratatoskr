@@ -107,6 +107,8 @@ struct Road {
 const OPEN: u8 = 0;
 const CLOSED: u8 = 1;
 const SWALLOWS_ANSWERS: u8 = 2;
+/// The type of a TLS record that carries data, or in TLS 1.3 the client's last handshake message.
+const ENCRYPTED: u8 = 23;
 impl Road {
     async fn to(target: u16, port: u16) -> Self {
         let state = Arc::new(AtomicU8::new(OPEN));
@@ -139,25 +141,34 @@ impl Road {
                         }
                         return;
                     }
-                    // Let the handshake and the request through. What the sink says after the
-                    // client's hello was answered goes nowhere, and then the connection ends.
+                    // Let the handshake and the request through. What the sink says from the client's
+                    // first encrypted record on goes nowhere, and then the connection ends.
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let (mut up, mut down) = (vec![0; 65536], vec![0; 65536]);
-                    let (mut sent, mut swallowed) = (0, false);
+                    let (mut records, mut encrypted, mut swallowed) = (Vec::new(), false, false);
                     loop {
                         tokio::select! {
                             read = near.read(&mut up) => match read {
                                 Ok(0) | Err(_) => return,
                                 Ok(read) => {
-                                    sent += 1;
+                                    // One read can hold a part of a record, or several.
+                                    records.extend_from_slice(&up[..read]);
+                                    while let [kind, _, _, high, low, ..] = records[..] {
+                                        encrypted |= kind == ENCRYPTED;
+                                        let len = usize::from(u16::from_be_bytes([high, low]));
+                                        if records.len() < 5 + len {
+                                            break;
+                                        }
+                                        records.drain(..5 + len);
+                                    }
                                     far.write_all(&up[..read]).await.unwrap();
                                 }
                             },
                             read = far.read(&mut down) => match read {
                                 Ok(0) | Err(_) => return,
-                                // The client's first flight is its hello; its finish and the
-                                // request follow, together or apart.
-                                Ok(read) if sent < 2 => near.write_all(&down[..read]).await.unwrap(),
+                                Ok(read) if !encrypted => {
+                                    near.write_all(&down[..read]).await.unwrap();
+                                }
                                 Ok(_) => swallowed = true,
                             },
                             () = tokio::time::sleep(Duration::from_secs(1)), if swallowed => return,
@@ -1902,8 +1913,10 @@ async fn forged_asks(r: &Running) {
         let sent = alice.endpoint.request_approval(request).await.unwrap();
         r.base.a.wait_accepted(sent, sdk::WAIT).await.unwrap();
         let message = alice.endpoint.sent_ref(sent).await.unwrap();
+        // One whose scope is not what its arguments say is never readable as a question.
         awaited("the ask to reach Bob", || async {
-            r.base.bob.endpoint.approval_ask(message).await.is_ok()
+            let info = r.base.bob.endpoint.space_info(r.base.space).await.unwrap();
+            info.cursor >= message.seq
         })
         .await;
         r.bob

@@ -1219,6 +1219,29 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
         .accept_welcome(endpoint.welcome(pending).await.unwrap())
         .await
         .unwrap();
+    // The owner of a space holds no urgent wake from the start (§11.3).
+    let client = sender.sequencer().await.unwrap();
+    let role = rtk_sdk::RoleWrite {
+        role: "on-call".into(),
+        expected: rtk_types::Generation(0),
+        rights: [rtk_policy::Right::new("wake:urgent").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [sender.principal()].into(),
+        parents: vec![],
+        expires: None,
+        reason: "escalate a pending wake".into(),
+        stop: Default::default(),
+    };
+    let role = endpoint
+        .write_role(other_space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    let role = client.wait_accepted(role, governance::WAIT).await.unwrap();
+    endpoint
+        .align_broker_rights(&client, other_space)
+        .await
+        .unwrap();
+    until(async || endpoint.space_info(other_space).await.unwrap().cursor > role).await;
     let (first, second) = (
         fixture.members[1].principal(),
         fixture.members[2].principal(),

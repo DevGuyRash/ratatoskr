@@ -370,6 +370,8 @@ struct Carried {
     /// How the approver came to the device that confirmed: a second device is often one that no
     /// other member has met.
     devices: crate::facts::DeviceHistory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posture: Option<Signed<crate::MemberPosture>>,
 }
 
 impl StandingApproval {
@@ -451,6 +453,22 @@ fn decidable<S: Standing + serde::de::DeserializeOwned>(
     })
 }
 
+/// Whether the request closed after the question about it was put, as the signed headers tell a
+/// device that does not hold the request. One that was taken up again asks anew.
+fn closed_since(ctx: &crate::endpoint::Ctx<'_>, request: &ApprovalRequest) -> Result<bool> {
+    let Some(question) = request.question else {
+        return Ok(false);
+    };
+    let Some(asked) = crate::receive::message(ctx.tx, question.space, question.seq)? else {
+        return Ok(false);
+    };
+    let asked_at = asked.annotation.statement.delivered_at;
+    Ok(
+        crate::request_close::closed_at(ctx.tx, request.space, request.request)?
+            .is_some_and(|closed| asked_at <= closed),
+    )
+}
+
 /// For an ordinary operation the executor excludes the original requester (§6.9).
 /// A later member may have only the question. Until it knows the original sender
 /// it excludes the asker, so other approvers can still answer the typed question.
@@ -480,6 +498,7 @@ pub(crate) fn can_answer(
                 crate::safety::header_record(ctx, space, request.request)?
                     .map_or(asker, |header| header.sender)
                     != member
+                    && !closed_since(ctx, request)?
             }
         },
     })
@@ -956,15 +975,21 @@ fn verify_standing<S: Standing>(
             )
         })
         .collect();
+    for carried in &standing.approvals {
+        verify_posture(
+            ctx,
+            carried,
+            carried.approval.statement.approver_principal,
+            at,
+        )?;
+    }
     let mut judged = decision(ctx, &record, attachment, &args, &schema)?;
-    // The approvals are judged where they were signed and when the attachment was
-    // sequenced. The revocation feed cannot vouch for that past moment, and this member
-    // never held the approvers' device postures: the attacher's commit point checked both.
+    // The approval carries its own signed posture as of sequencing.
+    // The bridge can additionally check the current keys it holds.
     judged.named = standing.approvers();
     judged.threshold = judged.named.len().max(1);
     judged.generation = standing.generation;
     judged.at = at;
-    judged.standing_fresh = true;
     judged.posture = false;
     let counted = approval::judge(ctx, &judged, held)?;
     if counted.len() != standing.approvals.len() {
@@ -1081,9 +1106,8 @@ pub(crate) fn is_attached(ctx: &crate::endpoint::Ctx<'_>, principal: PrincipalId
 }
 
 /// Whether `member` was let into `space` for an attachment that ended, by whatever ended it, while no
-/// other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand. How a member
-/// came in that this endpoint did not see come is left to those who did ([`crate::let_in`]), and a
-/// person is taken out for no attachment.
+/// other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand.
+/// A person is taken out for no attachment.
 pub(crate) fn ended_for(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
@@ -1226,14 +1250,7 @@ pub(crate) fn apply_announced(
     }
     let approved = approved.ok_or(Outcome::CeremonyRequired)?;
     judge_in_space(ctx, &record, roster, &row.attachment, &approved.approval)?;
-    // Whether it let its bridge in is no part of the state: a member that does not hold the approvals
-    // themselves, whose place in the log no clock moves, does not know it.
-    let given = approved.approval.digests()?;
-    let request = row.attachment.request_id();
-    if let Some(at) = approval::all_sequenced(ctx.tx, space, request, &given)? {
-        let attachment = (declaration.registration, bridge, declaration.device);
-        crate::let_in::announced(ctx.tx, space, roster, attachment, at)?;
-    }
+    crate::let_in::announced(ctx.tx, space, roster, declaration.registration, bridge)?;
     ctx.tx.put(ANNOUNCED, &key, &row)
 }
 
@@ -1268,6 +1285,7 @@ fn judge_in_space(
         else {
             continue;
         };
+        shown_posture(ctx, carried, signer.principal, ctx.now)?;
         let confirmed = match &carried.ceremony {
             Some(evidence) => approval::confirmed_by(
                 evidence,
@@ -1344,6 +1362,102 @@ pub(crate) fn apply_detached(
     Ok(())
 }
 
+// The last position already received when both journals were checked. A later
+// negative answer has no trustworthy timestamp and cannot rewrite that history.
+const CHECKED: &str = "bridge-attribution-through";
+const EXTERNAL: &str = "last-external-message";
+
+pub(crate) fn note_external(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
+    tx.put(EXTERNAL, message.space.as_bytes(), &message.seq)
+}
+
+fn checked(tx: &Tx<'_>, space: SpaceId, row: &HeldAttachment) -> Result<Seq> {
+    let key = row_key(space, row.attachment.registration);
+    Ok(tx.get::<Seq>(CHECKED, &key)?.unwrap_or(row.begun))
+}
+
+impl crate::BrokerClient {
+    /// Check the identity and registration journals for attribution (§4.7, §17.6).
+    /// Until checked, a new external message carries only the sending member's word.
+    /// A broker refusal never authorizes a membership change.
+    pub async fn confirm_bridge_messages(&self, space: SpaceId) -> Result<()> {
+        // One slow registration must not hold up a read or the daemon's consent pass indefinitely.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.check_attributions(space),
+        )
+        .await
+        .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
+    }
+
+    async fn check_attributions(&self, space: SpaceId) -> Result<()> {
+        let (through, rows) = self
+            .endpoint
+            .run(move |ctx| {
+                let mut due = Vec::new();
+                let Some(through) = ctx.tx.get::<Seq>(EXTERNAL, space.as_bytes())? else {
+                    return Ok((Seq(0), due));
+                };
+                if space::load(ctx.tx, space)?.is_operational() {
+                    for row in standing(ctx, space)? {
+                        if checked(ctx.tx, space, &row)? < through {
+                            due.push(row);
+                        }
+                    }
+                }
+                Ok((through, due))
+            })
+            .await?;
+        let mut failure = None;
+        for row in rows {
+            if let Err(error) = self.confirm_attachment(space, through, row).await {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn confirm_attachment(
+        &self,
+        space: SpaceId,
+        through: Seq,
+        row: HeldAttachment,
+    ) -> Result<()> {
+        let attacher = row.attachment.attacher;
+        let registration = row.attachment.registration;
+        let status: rtk_broker::wire::BridgeStatus = self
+            .request(
+                &rtk_broker::wire::BridgeGet {
+                    space,
+                    registration,
+                    device: row.device,
+                },
+                std::time::Duration::from_secs(5),
+            )
+            .await?;
+        if status.removed
+            || status.registrant != attacher
+            || !self
+                .endpoint
+                .attacher_current(self, attacher, space)
+                .await?
+        {
+            return Ok(());
+        }
+        self.endpoint
+            .run(move |ctx| {
+                let key = row_key(space, registration);
+                if ctx.tx.get::<HeldAttachment>(ANNOUNCED, &key)?.as_ref() == Some(&row)
+                    && checked(ctx.tx, space, &row)? < through
+                {
+                    ctx.tx.put(CHECKED, &key, &through)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+}
+
 /// Whether `principal` was, where `message` was sequenced `at`, a bridge attached to its space for
 /// `platform` (PRD §17.6), or is the bridge its own membership lock names (§6.11). A member that is
 /// neither speaks for no platform, whatever its messages look like, and a bridge before its
@@ -1367,12 +1481,58 @@ pub(crate) fn is_bridge(
         if row.attachment.bridge == principal
             && row.attachment.platform == platform
             && row.covers(message, at)
+            && message.seq <= checked(ctx.tx, space, row)?
             && row.unrevoked(ctx, record.space, at)?
         {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// What the approver's org declared of the device that confirmed, as it came with the approval. Every
+/// member judges it alike.
+fn shown_posture(
+    ctx: &crate::endpoint::Ctx<'_>,
+    carried: &Carried,
+    principal: PrincipalId,
+    at: Timestamp,
+) -> Result<crate::MemberPosture> {
+    let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
+    let device = evidence.confirmation.statement.device;
+    let signed = carried
+        .posture
+        .as_ref()
+        .ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::presented(ctx, signed, (principal, device), at)?;
+    if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
+        return Err(Outcome::SeparationRequired.into());
+    }
+    Ok(posture)
+}
+
+/// The same, with what this endpoint itself knows of the approver's devices. Members know different
+/// things of them, so this decides nothing that the space's state follows from.
+fn verify_posture(
+    ctx: &crate::endpoint::Ctx<'_>,
+    carried: &Carried,
+    principal: PrincipalId,
+    at: Timestamp,
+) -> Result<()> {
+    let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
+    let device = evidence.confirmation.statement.device;
+    let posture = shown_posture(ctx, carried, principal, at)?;
+    // A chain supplied by the attacher cannot override a removal or
+    // rotation already known to this member.
+    if let Some(facts) = crate::facts::load(ctx.tx, principal)? {
+        let local = facts.device_set_with_trust(ctx.tx, at, &ctx.inner.trust)?;
+        if let Some(known) = local.device(device)
+            && (!known.is_active() || evidence.confirmation.verify(&known.current_key()).is_err())
+        {
+            return Err(Outcome::SeparationRequired.into());
+        }
+    }
+    crate::ceremony::check_separation(ctx, &posture)
 }
 
 fn carry(
@@ -1391,6 +1551,15 @@ fn carry(
         approvals.push(Carried {
             approval: approval.approval,
             device: approval.device,
+            posture: match &ceremony {
+                Some(evidence) => crate::posture::signed(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    evidence.confirmation.statement.device,
+                    ctx.now,
+                )?,
+                None => None,
+            },
             ceremony,
             devices: approver.device_history(),
         });

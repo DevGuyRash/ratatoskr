@@ -298,6 +298,11 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
     rtk_env::failpoints::remove("executor.pb4");
     assert!(interrupted.unwrap().deferred.is_some());
     s.pass_time(&clock, DurationMs::from_mins(61)).await;
+    let cut = "bridge.copy.announced";
+    rtk_env::failpoints::set(cut, rtk_env::failpoints::Action::Error);
+    let announced = s.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove(cut);
+    assert!(announced.is_err());
     let report = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(report.deletions.len(), 1, "{report:?}");
     assert_eq!(report.deletions[0].0, message);
@@ -326,6 +331,18 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
     })
     .await;
     assert_eq!((told.1, told.2), (CopyState::Requested, CopyFiles::None));
+    let replies = world::bridge_replies(&s, &s.alice.endpoint, message).await;
+    let notices = replies.iter().filter(|reply| {
+        matches!(
+            reply,
+            rtk_bridges::dialogue::Dialogue::CopyBurned {
+                message: about,
+                state: CopyState::Requested,
+                ..
+            } if *about == message
+        )
+    });
+    assert_eq!(notices.count(), 1);
     // The deletion is requested once.
     s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(
@@ -345,17 +362,44 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_bridges_carried_copy_of_a_mirrored_message_burns_with_it() {
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(Arc::new(clock.clone())).await;
     let registration = s.adopted().await;
     s.opts_in(&s.alice, &s.a).await;
     let words = "a thought that must not outlive its burn";
     let message = s.says(&s.alice, &s.a, words).await;
+    // Let the broker take the request but withhold its acceptance from the
+    // bridge, including during a second pass over the same flight.
+    s.world.held.send_replace(deployment::Held {
+        spaces: vec![s.carrier],
+        from_commit: false,
+    });
+    let cut = "outbound.queued";
+    rtk_env::failpoints::set(cut, rtk_env::failpoints::Action::Error);
+    let queued = s.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove(cut);
+    assert_eq!(queued.unwrap().deferred, Some(rtk_types::Outcome::Failed));
+    let waiting = s.bridge.mirror_pass(&registration).await;
+    s.world.held.send_replace(Default::default());
+    assert_eq!(
+        waiting.unwrap().deferred,
+        Some(rtk_types::Outcome::DurablyQueued)
+    );
+    assert_eq!(s.fake.count(), 0);
+    sdk::eventually(&s.member.endpoint, || async {
+        carried(&s, words).await == 1
+    })
+    .await;
+    // Now expire the accepted request so its replacement must erase it.
+    s.pass_time(&clock, DurationMs::from_mins(61)).await;
+    s.opts_in(&s.alice, &s.a).await;
     assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 1);
     assert_eq!(
         carried(&s, words).await,
         1,
         "the carrier holds the posted copy"
     );
+    assert_eq!(s.texts(), [words]);
     let request = s.alice.endpoint.request_burn(message).await.unwrap();
     s.a.burn(request).await.unwrap();
     sdk::eventually(&s.member.endpoint, || async {

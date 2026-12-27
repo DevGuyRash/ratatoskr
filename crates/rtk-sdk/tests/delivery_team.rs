@@ -2781,15 +2781,21 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clock_behind_the_sequencer_can_preview_and_accept_a_closed_request() {
-    acceptance_clock_skew(-500).await;
+    for busy in [false, true] {
+        acceptance_clock_skew(-500, busy).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clock_ahead_of_the_sequencer_keeps_the_lifecycle_acceptance_allowance() {
-    acceptance_clock_skew(500).await;
+    for busy in [false, true] {
+        acceptance_clock_skew(500, busy).await;
+    }
 }
 
-async fn acceptance_clock_skew(offset_millis: i64) {
+/// The first try to send the acceptance is refused, by a busy broker or because another commit came
+/// first. Each has a wait of its own, and both pass by the clock of the one who accepts.
+async fn acceptance_clock_skew(offset_millis: i64, busy: bool) {
     let mut team = Team::new(7780).await;
     let recorded = team.alice.endpoint.device_state().await.unwrap().statement;
     team.a.close().await;
@@ -2852,7 +2858,11 @@ async fn acceptance_clock_skew(offset_millis: i64) {
         RequestState::OperationallyClosed
     );
     let sent = team.broker.send_attempts();
-    team.broker.refuse_sends(1, Outcome::EpochStale);
+    if busy {
+        team.broker.overload_sends(1, false);
+    } else {
+        team.broker.refuse_sends(1, Outcome::EpochStale);
+    }
     let id = team
         .alice
         .endpoint

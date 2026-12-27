@@ -2059,30 +2059,10 @@ async fn transparent_copy(moderator: bool) {
         !team
             .bob
             .endpoint
-            .request_burn(input.sources[0])
+            .message_tombstones(input.sources[0])
             .await
-            .unwrap();
-        team.a.burn(request).await.unwrap();
-    } else {
-        completed(
-            a.call::<ops::Burn>(&BurnRequest {
-                message: input.sources[0],
-                preserve_for_report: None,
-            })
-            .await,
-        );
-        a.close().await;
-    }
-    // The running daemon asks the copy's broker as well: it would go on showing the words, and
-    // members who are not in the source's space would keep them.
-    let member = if moderator { &team.bob } else { &team.alice };
-    eventually(&member.endpoint, || async {
-        let proofs = member.endpoint.message_tombstones(copy).await.unwrap();
-        proofs.iter().any(|proof| {
-            matches!(&proof.statement.burn_authorization,
-                rtk_proto::BurnAuthorization::Explicit(request)
-                    if request.statement.requester == member.device)
-        })
+            .unwrap()
+            .is_empty()
     })
     .await;
     if !moderator {

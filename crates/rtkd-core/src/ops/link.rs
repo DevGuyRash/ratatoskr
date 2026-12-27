@@ -339,6 +339,7 @@ fn link_view(
         }),
         enrolling: None,
         enroll_problem: None,
+        leaked: false,
     }
 }
 
@@ -350,6 +351,7 @@ async fn add_redeemers(
     view: &mut rtk_api::dto::LinkView,
 ) -> Result<()> {
     let endpoint = endpoint.endpoint();
+    view.leaked = endpoint.link_leaked(view.link).await.map_err(domain)?;
     if let Some(join) = &mut view.join {
         let waiting = endpoint.link_redeemers(view.link).await.map_err(domain)?;
         join.redeemers = waiting.into_iter().map(redeemer_view).collect();
