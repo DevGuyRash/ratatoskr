@@ -181,7 +181,7 @@ async fn show_code(
     if endpoint.recovery_signer().await.map_err(domain)? != Some(key) {
         recipient.discard(runtime)?;
         return Err(Error::denied(
-            "the recovery code from enrollment is no longer in force on this device",
+            "the recovery code from enrollment is no longer in force on this device. Run `rtk daemon status` to see which device used it and the deadline for an objection. If that was not you, use the `rtk controller object` command shown there before that deadline. The 72 hours began when the recovery was announced",
         ));
     }
     println!(
