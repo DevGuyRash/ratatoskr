@@ -630,7 +630,7 @@ impl Tx<'_> {
         after: &[u8],
         limit: usize,
     ) -> Result<Vec<Vec<u8>>> {
-        let mut query = self.tx.prepare_cached(
+        let mut query = self.tx.prepare(
             "SELECT key FROM sdk_records WHERE kind=?1 AND key>?2 ORDER BY key LIMIT ?3",
         )?;
         let rows = query.query_map(
