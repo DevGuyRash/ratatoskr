@@ -1228,7 +1228,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .read::<crate::ReissueNotice>(key("reissue", &plan.principal)?)
             .await?
         {
-            if notice.vetoed || notice.ticket != ticket {
+            // Re-read under the same KT transaction that records the replacement.
+            // An operator may have expelled the person since the invitation was issued.
+            let previous: PrincipalRecord = self
+                .db
+                .read(key("principal", &notice.old)?)
+                .await?
+                .ok_or_else(missing)?;
+            if previous.revoked || notice.vetoed || notice.ticket != ticket {
                 return Err(denied());
             }
             record.reissued_from = Some(notice.old);
