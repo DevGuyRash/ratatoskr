@@ -2,65 +2,53 @@
 //! `secret:share` where the message is forwards a `secret` message whose envelope is sealed to
 //! the final user's custodian key unchanged, into a space with that user. The carrier holds
 //! nothing that opens it; the final user's endpoint hands that same envelope to its custodian.
-mod common;
+#[path = "../../rtk-bridges/tests/support/deployment.rs"]
+mod deployment;
+mod enrollment {
+    //! What the deployment enrolls its members with.
+    use super::sdk::{Member, Pki};
+    pub async fn enroll_custody(
+        pki: &Pki,
+        seed: u64,
+        kind: rtk_proto::PrincipalKind,
+        custody: rtk_types::KeyCustody,
+    ) -> Member {
+        Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
+    }
+}
 #[path = "common/gifts.rs"]
 mod gifts;
-use common::{Member, Pki, WAIT, eventually, introduce};
-use rtk_policy::SpaceTemplate;
+#[path = "common/mod.rs"]
+mod sdk;
+use deployment::Deployment;
 use rtk_proto::{Payload, PrincipalKind, SecretEnvelope, SecretPayload};
-use rtk_sdk::{AuthorityRules, BrokerClient, Compose, JoinDecision, SpaceKind};
-use rtk_types::{DurationMs, HasOutcome, Outcome, SpaceId};
+use rtk_sdk::{AuthorityRules, Compose};
+use rtk_types::{DurationMs, HasOutcome, KeyCustody, Outcome};
+use sdk::{WAIT, close_broker_client, eventually, introduce};
 
-/// A group space `owner` creates with `member` admitted.
-async fn space_with(pki: &Pki, owner: &Member, client: &BrokerClient, member: &Member) -> SpaceId {
-    let space = owner
-        .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
-        .await
-        .unwrap();
-    let invitation = owner
-        .endpoint
-        .invite(space, member.principal)
-        .await
-        .unwrap();
-    let JoinDecision::Offer(offer) = member
-        .endpoint
-        .consider_invitation(invitation)
-        .await
-        .unwrap()
-    else {
-        panic!("group admission allowed")
-    };
-    let pending = owner.endpoint.admit(*offer).await.unwrap();
-    client.wait_accepted(pending.commit, WAIT).await.unwrap();
-    let welcome = owner.endpoint.welcome(pending).await.unwrap();
-    member.endpoint.accept_welcome(welcome).await.unwrap();
-    eventually(&member.endpoint, || async {
-        member.endpoint.space_info(space).await.is_ok()
-    })
-    .await;
-    space
-}
-
-async fn carry<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>, revoke: bool)
-where
-    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
-    J: rtk_store::JournalStore + Send + Sync + 'static,
-{
-    let creator = Member::enroll(pki, 7101, PrincipalKind::Human).await;
-    let carrier = Member::enroll(pki, 7102, PrincipalKind::Agent).await;
-    let user = Member::enroll(pki, 7103, PrincipalKind::Human).await;
+async fn carry(revoke: bool) {
+    let world = Deployment::start().await;
+    let pki = &world.pki;
+    let creator = world
+        .member(7101, PrincipalKind::Human, KeyCustody::PrincipalHeld)
+        .await;
+    let carrier = world
+        .member(7102, PrincipalKind::Agent, KeyCustody::PrincipalHeld)
+        .await;
+    let user = world
+        .member(7103, PrincipalKind::Human, KeyCustody::PrincipalHeld)
+        .await;
     for (a, b) in [(&creator, &carrier), (&carrier, &user), (&creator, &user)] {
         introduce(a, b).await;
     }
-    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
-    let carriers = BrokerClient::start(carrier.endpoint.clone(), broker.connector());
-    let users = BrokerClient::start(user.endpoint.clone(), broker.connector());
-    for client in [&creators, &carriers, &users] {
-        client.connected(WAIT).await.unwrap();
-    }
-    let handoff = space_with(pki, &creator, &creators, &carrier).await;
-    let delivery = space_with(pki, &carrier, &carriers, &user).await;
+    let creators = world.client(&creator).await;
+    let carriers = world.client(&carrier).await;
+    let users = world.client(&user).await;
+    let handoff = world
+        .team((&creator, &creators), &[(&carrier, &carriers)])
+        .await;
+    let delivery = world.team((&carrier, &carriers), &[(&user, &users)]).await;
+    gifts::read((&carrier, &carriers), &creator, handoff).await;
     // The creator seals the value to the final user's custodian key, not the carrier's.
     let custodian = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(7104));
     let envelope =
@@ -382,17 +370,15 @@ where
     );
     assert!(user.endpoint.space_info(handoff).await.is_err());
     for client in [creators, carriers, users] {
-        client.close().await;
+        close_broker_client(client).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_carrier_forwards_a_sealed_envelope_unchanged_on_sqlite() {
-    let pki = common::system_pki();
-    carry(&pki, &pki.sqlite_broker(), false).await;
+    carry(false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_outside_holder_learns_revocation_without_joining_the_source() {
-    let pki = common::system_pki();
-    carry(&pki, &pki.sqlite_broker(), true).await;
+    carry(true).await;
 }
