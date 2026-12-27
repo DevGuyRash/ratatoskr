@@ -181,14 +181,17 @@ async fn a_delivery_and_a_request_that_both_renew_the_session_go_on() {
     primary.refuse_standing(standing);
     let before = primary.standing_reads(standing);
     send_text(&mut sender, space, 1, b"waits").await;
+    // The sender subscribes too. Finish its delivery before either lease can expire.
+    assert_eq!(items(&mut sender, 1, WAIT).await[0].body().unwrap(), b"waits");
     let deadline = tokio::time::Instant::now() + WAIT;
-    while primary.standing_reads(standing) == before {
+    let delivery = loop {
+        let last = primary.standing(standing);
+        if last.count > before {
+            break last.task.expect("the delivery's task");
+        }
         assert!(tokio::time::Instant::now() < deadline, "the delivery");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    let delivery = primary
-        .standing_asker(standing)
-        .expect("the delivery's task");
+    };
     let writer = rtk_proto::Scope::Deployment;
     // The broker's own round, which is rarer, may renew the place first, also for a time that has
     // only just come. Then the delivery has nothing to renew until the clock moves again.

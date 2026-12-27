@@ -71,6 +71,12 @@ struct RegisterStall {
     released: tokio::sync::oneshot::Receiver<()>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct StandingReads {
+    pub count: usize,
+    pub task: Option<tokio::task::Id>,
+}
+
 #[derive(Clone)]
 pub struct Counting<S> {
     inner: S,
@@ -80,7 +86,7 @@ pub struct Counting<S> {
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
-    standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
+    standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, StandingReads>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
     generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
@@ -89,7 +95,6 @@ pub struct Counting<S> {
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
-    standing_askers: Arc<Mutex<std::collections::BTreeMap<Scope, tokio::task::Id>>>,
     begin_waiters: Arc<Mutex<Vec<Scope>>>,
     begun_stall: Arc<Mutex<Option<(tokio::task::Id, ScopeStall)>>>,
     refused_fences: Arc<Mutex<Vec<SpaceId>>>,
@@ -114,7 +119,6 @@ impl<S> Counting<S> {
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             register_failure: Arc::default(),
-            standing_askers: Arc::default(),
             begin_waiters: Arc::default(),
             refused_fences: Arc::default(),
             begun_stall: Arc::default(),
@@ -143,17 +147,16 @@ impl<S> Counting<S> {
     }
 
     pub fn standing_reads(&self, scope: Scope) -> usize {
+        self.standing(scope).count
+    }
+
+    pub fn standing(&self, scope: Scope) -> StandingReads {
         self.standing_reads
             .lock()
             .unwrap()
             .get(&scope)
             .copied()
             .unwrap_or_default()
-    }
-
-    /// The task that last asked for the standing of `scope`.
-    pub fn standing_asker(&self, scope: Scope) -> Option<tokio::task::Id> {
-        self.standing_askers.lock().unwrap().get(&scope).copied()
     }
 
     pub fn hold_standing(
@@ -588,14 +591,11 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         scope: Scope,
         keys: [DedupKey; 2],
     ) -> StoreResult<bool> {
-        *self
-            .standing_reads
-            .lock()
-            .unwrap()
-            .entry(scope)
-            .or_default() += 1;
-        if let Some(task) = tokio::task::try_id() {
-            self.standing_askers.lock().unwrap().insert(scope, task);
+        {
+            let mut reads = self.standing_reads.lock().unwrap();
+            let last = reads.entry(scope).or_default();
+            last.count += 1;
+            last.task = tokio::task::try_id();
         }
         if *self.unavailable.lock().unwrap() == Some(scope) {
             return Err(StoreError::Refused(Outcome::JournalUnavailable));
