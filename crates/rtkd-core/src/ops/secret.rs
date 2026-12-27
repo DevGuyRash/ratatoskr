@@ -247,12 +247,21 @@ async fn backup(
     let custodian = peer(&context)?;
     let mut endpoints = std::collections::BTreeMap::new();
     let mut standing = rtk_custodian::backup::Standing::new();
+    let mut omitted = std::collections::BTreeSet::new();
+    let mut omitted_secrets = std::collections::BTreeSet::new();
     let mut bindings = context.agents.bindings().await;
     bindings.push((endpoint, context.state_dir.clone()));
     for (agent, state) in bindings {
         let scoped = context.acting_as(agent.clone(), state);
         let who = agent.principal();
-        let current = crate::secret_ends::standing_here(&scoped, &agent, custodian).await?;
+        let mut unreadable = std::collections::BTreeSet::new();
+        let current =
+            crate::secret_ends::standing_here(&scoped, &agent, custodian, &mut unreadable).await;
+        if !unreadable.is_empty() || current.is_err() {
+            omitted.insert(who);
+            omitted_secrets.extend(unreadable);
+        }
+        let Ok(current) = current else { continue };
         standing.extend(
             current
                 .into_iter()
@@ -263,6 +272,8 @@ async fn backup(
     let (backup, coverage) = custodian
         .backup(recovery, input.declaration, standing)
         .await?;
+    omitted.extend(coverage.omitted);
+    omitted_secrets.extend(coverage.omitted_secrets);
     // Each endpoint journals and declares its own backup before the ciphertext leaves.
     // Two agents in the same space have distinct disclosure ledgers.
     let spaces: std::collections::BTreeSet<_> = coverage
@@ -291,7 +302,8 @@ async fn backup(
                 .map(|(_, handle, _)| handle)
                 .collect(),
             included_principals: included.into_iter().collect(),
-            omitted_principals: coverage.omitted.into_iter().collect(),
+            omitted_principals: omitted.into_iter().collect(),
+            omitted_secrets: omitted_secrets.into_iter().collect(),
         },
     )
 }

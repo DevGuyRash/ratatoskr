@@ -4991,3 +4991,51 @@ async fn custody_leftovers_are_removed_at_restart_and_end() {
     assert!(record.exists() && unrelated.exists());
     fixture.stop().await;
 }
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_backup_names_unreadable_records_and_keeps_the_rest() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "none"});
+        })
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    assert!(ran(&use_once(&fixture, handle).await));
+    let damaged = rtk_types::SecretHandleId::from_bytes([19; 16]);
+    let path = fixture
+        .daemon
+        .state
+        .path()
+        .join("secret-policies")
+        .join(format!("{}.rce", damaged.to_bare_string()));
+    std::fs::write(path, b"truncated").unwrap();
+    let arguments = custody_backup(
+        fixture.up.principal,
+        fixture.phone.code(),
+        rtk_custodian::keys::BACKUP_DECLARATION,
+    );
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["secret", "backup", "--args", &arguments], None)
+        .await;
+    assert!(
+        status.success(),
+        "backup failed: {}",
+        answer["reply"]["outcome"]
+    );
+    let result = &answer["reply"]["result"];
+    assert_eq!(result["secrets"], serde_json::json!([handle]));
+    assert_eq!(
+        result["omitted_principals"],
+        serde_json::json!([fixture.up.principal])
+    );
+    assert_eq!(result["omitted_secrets"], serde_json::json!([damaged]));
+    fixture.stop().await;
+}

@@ -149,6 +149,8 @@ pub struct BackupCoverage {
     pub included: Vec<(PrincipalId, SecretHandleId, SpaceId)>,
     /// Principals with at least one omitted secret, including pending imports.
     pub omitted: BTreeSet<PrincipalId>,
+    /// Handles left out, including records whose recipient cannot be read.
+    pub omitted_secrets: BTreeSet<SecretHandleId>,
 }
 
 impl Custodian {
@@ -168,7 +170,7 @@ impl Custodian {
         let own = backup_key(&seed).public_key();
         let keys = self.inner.keys.backup(own, declaration)?;
         let now = self.now();
-        let (records, retired, omitted, certifier) = self
+        let (records, retired, mut omitted, mut omitted_secrets, certifier) = self
             .read(|state, _| {
                 let (mut kept, mut retired) = (Vec::new(), Vec::new());
                 let mut omitted: BTreeSet<_> = state
@@ -176,22 +178,34 @@ impl Custodian {
                     .values()
                     .map(|pending| pending.principal)
                     .collect();
-                for record in state.handles.values() {
+                let mut omitted_secrets: BTreeSet<_> = state.pending.keys().copied().collect();
+                for (&handle, record) in &state.handles {
                     let policy = &record.bundle.policy;
-                    let who = self.inner.keys.local_recipient(policy)?.principal;
+                    let recipient = self.inner.keys.local_recipient(policy);
                     if record.state.live(policy, now, now).is_err()
                         || record.envelope.is_some() && !policy.budget.mode.backed_up()
                     {
                         retired.push(policy.handle);
                     } else if record.envelope.is_some()
-                        && standing.contains(&(who, policy.handle, policy.generation))
+                        && let Ok(who) = &recipient
+                        && handle == policy.handle
+                        && standing.contains(&(who.principal, handle, policy.generation))
                     {
-                        kept.push((who, record.clone()));
+                        kept.push((who.principal, record.clone()));
                         continue;
                     }
-                    omitted.insert(who);
+                    omitted_secrets.insert(handle);
+                    if let Ok(who) = recipient {
+                        omitted.insert(who.principal);
+                    }
                 }
-                Ok((kept, retired, omitted, state.meta.certifier))
+                Ok((
+                    kept,
+                    retired,
+                    omitted,
+                    omitted_secrets,
+                    state.meta.certifier,
+                ))
             })
             .await?;
         let mut held = Vec::with_capacity(records.len());
@@ -201,12 +215,21 @@ impl Custodian {
                 .envelope
                 .clone()
                 .ok_or_else(|| Error::failed("missing backup envelope"))?;
-            included.push((who, record.bundle.policy.handle, record.space));
+            let id = record.bundle.policy.handle;
+            let (Ok(handle), Ok(policy)) = (self.render(&record).await, record.bundle.encode())
+            else {
+                // A halted store still refuses the entire operation.
+                self.read(|_, _| Ok(())).await?;
+                omitted.insert(who);
+                omitted_secrets.insert(id);
+                continue;
+            };
+            included.push((who, id, record.space));
             held.push(Held {
                 payload: SecretPayload {
-                    handle: self.render(&record).await?,
+                    handle,
                     envelopes: vec![envelope],
-                    policy: record.bundle.encode()?,
+                    policy,
                     authority: record.authority.clone(),
                 },
                 facts: AcceptFacts {
@@ -245,7 +268,11 @@ impl Custodian {
                 keys: keys.envelope,
                 secrets,
             },
-            BackupCoverage { included, omitted },
+            BackupCoverage {
+                included,
+                omitted,
+                omitted_secrets,
+            },
         ))
     }
 

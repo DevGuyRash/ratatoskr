@@ -480,6 +480,10 @@ pub struct SecretBackupView {
     /// Principals with at least one secret left out, even if others were included.
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub omitted_principals: Vec<PrincipalId>,
+    /// Handles left out, including unreadable records and partitioned slices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<SecretHandleId>>")]
+    pub omitted_secrets: Vec<SecretHandleId>,
 }
 
 /// Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,

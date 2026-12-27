@@ -30705,6 +30705,13 @@
             },
             "type": "array"
           },
+          "omitted_secrets": {
+            "description": "Handles left out, including unreadable records and partitioned slices.",
+            "items": {
+              "$ref": "#/components/schemas/SecretHandleId"
+            },
+            "type": "array"
+          },
           "secrets": {
             "items": {
               "$ref": "#/components/schemas/SecretHandleId"
