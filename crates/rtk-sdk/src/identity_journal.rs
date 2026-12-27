@@ -2215,7 +2215,10 @@ impl Endpoint {
         space: SpaceId,
         approval: &crate::StandingApproval,
     ) -> Result<()> {
-        for principal in approval.approvers() {
+        // After commitment an approver may leave. The broker then withholds their
+        // journal. The bridge must still verify the approval with the evidence it holds.
+        let members = self.space_info(space).await?.members;
+        for &principal in approval.approvers().intersection(&members) {
             let mut pages = 0;
             while self.read_member_page(client, principal, space).await? {
                 pages += 1;
