@@ -22,6 +22,7 @@ on_both! {
     a_crash_between_append_and_apply_is_repaired_before_serving => crash_after_append;
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
+    partner_marks_survive_a_narrower_inspection_and_replay_until_reconciled => partner_marks;
     a_restore_over_local_journals_only_lets_members_read => local_restore;
     an_open_restore_stays_open_over_an_ordinary_restart => restore_stays_open;
     a_restored_broker_in_its_owners_daemon_lets_messages_flow => embedded_restore;
@@ -43,6 +44,198 @@ on_both! {
     a_server_that_another_replaced_leaves_the_key_transparency_log_usable => kt_two_servers;
     a_crash_between_a_key_transparency_record_and_the_log_is_completed => kt_crash;
     a_first_lease_the_journal_did_not_take_is_tried_again => first_lease_failed;
+}
+
+/// §19 step 4. Start with the partner note but an unreadable checkpoint.
+/// Repair it, repeat the return, then replay the journal into an older primary.
+async fn partner_marks(env: Env) {
+    use rtk_proto::{
+        AttemptAppend, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
+        EvidenceEvent, GapResolution, Proposal, ReconciliationCeremony, ReconciliationRecord,
+        Resolution, Signed,
+    };
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let scope = Scope::Space(space);
+    let closed = request_and_claim(&mut owner, space, EffectClass::E2).await;
+    let done = Spec::claim(closed, rtk_proto::StateChange::Complete, Generation(1));
+    open_or_refusal::<rtk_proto::SendAccepted>(
+        &owner.call(&message(&id, space, 1, &done, b"done")).await,
+    )
+    .unwrap();
+    let request = request_and_claim(&mut owner, space, EffectClass::E3).await;
+    let attempted = attempt(&id, space, request, Generation(1), EffectClass::E3);
+    let ack = open_or_refusal::<AttemptAck>(&owner.call(&attempted).await).unwrap();
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+
+    let head = env.journal_head(Db::Evidence, scope).await;
+    assert_eq!(head.position, 1);
+    let heads = witnessed_pair(&[], &[head], &log_key(7));
+    let pending = env.path("state/partner-recovery.rce");
+    let note = rtk_codec::to_vec(&heads).unwrap();
+    std::fs::write(&pending, &note).unwrap();
+    let options = || Start {
+        witnessed: Some(heads.clone()),
+        ..Start::default()
+    };
+    let report = || std::fs::read_to_string(env.path("state/partner-gaps.txt")).unwrap();
+    env.execute(
+        Db::Evidence,
+        "UPDATE journal_heads SET position=0 WHERE scope=$1",
+        &[scope_bytes(scope)],
+    )
+    .await;
+    let failed = env.start(options()).await;
+    assert_ne!(failed.mode, ServingMode::Serving);
+    assert!(pending.exists());
+    assert!(report().contains(&closed.to_string()));
+    failed.stop().await;
+    env.execute(
+        Db::Evidence,
+        "UPDATE journal_heads SET position=1 WHERE scope=$1",
+        &[scope_bytes(scope)],
+    )
+    .await;
+
+    for _ in 0..2 {
+        std::fs::write(&pending, &note).unwrap();
+        let returned = env.start(options()).await;
+        assert_eq!(returned.mode, ServingMode::Serving);
+        assert!(!pending.exists());
+        assert_eq!(returned.report.evidence_gaps.len(), 2);
+        let saved = report();
+        for affected in [request, closed] {
+            assert!(
+                saved.contains(&format!("space={space} request={affected} ")),
+                "{saved}"
+            );
+        }
+        returned.stop().await;
+        assert_eq!(env.journal_head(Db::Evidence, scope).await.position, 2);
+    }
+
+    let gap = GapResolution {
+        space,
+        request,
+        attempt: Some(ack.attempt_id),
+        resolution: Resolution::ConfirmedDone,
+        previous: None,
+    };
+    let time = now();
+    let proposal = Proposal {
+        id: rtk_types::ProposalId::from_bytes(random16()),
+        class: CeremonyClass::AcknowledgeEvidenceGap,
+        principal: id.principal,
+        created_at: time,
+        expiry: time.saturating_add(rtk_types::DurationMs::from_hours(1)),
+        decision: Vec::new(),
+    };
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            decision: CeremonyDecision::Confirm,
+            channel: CeremonyChannel::SeparateDevice,
+            device: id.device,
+            confirmed_at: time,
+            rendered: rtk_proto::rendered_digest(
+                &proposal,
+                &gap.render(proposal.id, proposal.expiry),
+            )
+            .unwrap(),
+        },
+        &id.key,
+    )
+    .unwrap();
+    let resolution = ReconciliationRecord {
+        attempt_id: ack.attempt_id,
+        request_id: request,
+        effect_id: rtk_crypto::effect_id(&space, &request, b"step-1"),
+        resolution: gap.resolution,
+        reconciler: id.device,
+        time,
+        next_attempt_epoch: None,
+        ceremony: Some(Box::new(ReconciliationCeremony {
+            posture: Some(vec![1].into()),
+            created_at: time,
+            expiry: proposal.expiry,
+            confirmation,
+            previous: None,
+        })),
+    };
+    let broker = env.start(options()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let event = EvidenceEvent::Reconciliation(Signed::sign(resolution, &id.key).unwrap());
+    let settled =
+        open_or_refusal::<AttemptAck>(&owner.call(&AttemptAppend { space, event }).await).unwrap();
+    assert_eq!(settled.position, 3);
+    owner.close().await;
+    broker.stop().await;
+
+    // A backup can predate even the claim mirrored in a partner's journal.
+    for sql in [
+        "DELETE FROM journal_state WHERE kind='evidence' AND scope=$1",
+        "DELETE FROM journal_progress WHERE kind='evidence' AND scope=$1",
+    ] {
+        env.execute(Db::Primary, sql, &[scope_bytes(scope)]).await;
+    }
+    env.execute(
+        Db::Primary,
+        "DELETE FROM claims WHERE key=$1",
+        &[SqlParam::Bytes(closed.as_bytes().to_vec())],
+    )
+    .await;
+    let replayed = env.start(options()).await;
+    assert_eq!(replayed.mode, ServingMode::Serving);
+    assert_eq!(
+        replayed.report.evidence_gaps,
+        vec![(space, rtk_store::EvidenceGap::new(closed))]
+    );
+    let mut owner = Client::connect(replayed.addr, &env.ca, &id).await;
+    use rtk_broker::endpoint_evidence::{
+        EVIDENCE_GAP, EvidencePage, GapRequest, SyncRequest, evidence_event,
+    };
+    let query = Signed::sign(
+        SyncRequest {
+            space,
+            nonce: [15; 32],
+            after: 1,
+        },
+        &id.key,
+    )
+    .unwrap();
+    let frame = owner.corr_frame(rtk_proto::Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.evidence".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&query).unwrap(),
+    });
+    let answer = owner.call_frame(frame).await;
+    let page: EvidencePage = rtk_codec::from_slice(&answer.body).unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert!(evidence_event(&page.entries[0]).unwrap().is_none());
+    assert!(matches!(
+        evidence_event(&page.entries[1]).unwrap(),
+        Some(EvidenceEvent::Reconciliation(_))
+    ));
+    for (request, marked) in [(closed, true), (request, false)] {
+        let query = Signed::sign(GapRequest { space, request }, &id.key).unwrap();
+        let frame = owner.corr_frame(rtk_proto::Frame {
+            cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            op: EVIDENCE_GAP.into(),
+            corr: 0,
+            body: rtk_codec::to_vec(&query).unwrap(),
+        });
+        let answer = owner.call_frame(frame).await;
+        assert_eq!(rtk_codec::from_slice::<bool>(&answer.body).unwrap(), marked);
+    }
+    owner.close().await;
+    replayed.stop().await;
 }
 
 async fn older_layout(env: Env) {

@@ -40,7 +40,7 @@ use rtk_store::{
     SequencerLease, StateTable, StoreError, decide_restore, evidence_gap_id, inspect_journal,
     mark_witnessed_gaps, replay_journal,
 };
-use rtk_types::{DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BrokerError, BrokerResult};
@@ -1171,7 +1171,7 @@ where
         partner_return: bool,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
-    ) -> BrokerResult<RestoreReport> {
+    ) -> BrokerResult<(RestoreReport, BTreeMap<SpaceId, Vec<RequestId>>)> {
         let registry = self.registry().await?;
         let mut failures = Vec::new();
         let mut healths = Vec::new();
@@ -1317,7 +1317,17 @@ where
                 .iter()
                 .any(|(kind, _)| *kind == JournalKind::Evidence),
         };
-        let mut evidence_gaps = Vec::new();
+        let mut spaces = BTreeSet::new();
+        for scope in evidence
+            .keys()
+            .chain(registry.iter().filter_map(|(kind, scope)| {
+                (*kind == kind_tag(JournalKind::Evidence)).then_some(scope)
+            }))
+        {
+            if let Scope::Space(space) = scope {
+                spaces.insert(*space);
+            }
+        }
         if evidence_incomplete || partner_return {
             // A space keeps its requests only where an independent journal shows its evidence
             // whole, and nothing is wrong with the journal as such.
@@ -1326,19 +1336,38 @@ where
                 && found.clone().next().is_some()
                 && found.all(|(_, scope, _)| *scope != Scope::Deployment)
                 && self.evidence.qualification() != Qualification::LocalOnly;
-            evidence_gaps = self
-                .mark_gaps(some_scopes_only.then_some(&evidence), &boundaries)
-                .await?;
+            spaces.extend(
+                self.mark_gaps(some_scopes_only.then_some(&evidence), &boundaries)
+                    .await?,
+            );
+        }
+        // Report the outstanding marks, including those replayed from another
+        // server and those made on an earlier, less complete inspection.
+        let mut evidence_gaps = Vec::new();
+        let mut pending = BTreeMap::<SpaceId, Vec<RequestId>>::new();
+        for space in spaces {
+            for (request, source) in rtk_store::evidence_marks(&self.primary, space).await? {
+                evidence_gaps.push((space, EvidenceGap::new(request)));
+                if partner_return
+                    && mode == ServingMode::Serving
+                    && source == rtk_store::GapSource::Primary
+                {
+                    pending.entry(space).or_default().push(request);
+                }
+            }
         }
         self.set_mode(mode);
-        Ok(RestoreReport {
-            mode,
-            failures,
-            evidence_gaps,
-            unwitnessed,
-            // `crate::kt::recover` decides, once the journals are repaired.
-            kt_complete: false,
-        })
+        Ok((
+            RestoreReport {
+                mode,
+                failures,
+                evidence_gaps,
+                unwitnessed,
+                // `crate::kt::recover` decides, once the journals are repaired.
+                kt_complete: false,
+            },
+            pending,
+        ))
     }
 
     /// Replay one scope past `applied_through` and inspect its chain, against its last
@@ -1395,11 +1424,10 @@ where
         &self,
         inspected: Option<&std::collections::BTreeMap<Scope, bool>>,
         boundaries: &std::collections::BTreeMap<Scope, u64>,
-    ) -> BrokerResult<Vec<(SpaceId, EvidenceGap)>> {
+    ) -> BrokerResult<BTreeSet<SpaceId>> {
         let claims = self.primary.claims_since(Timestamp::UNIX_EPOCH).await?;
         let spaces: BTreeSet<_> = claims.into_iter().map(|(space, _)| space).collect();
-        let mut gaps = Vec::new();
-        for space in spaces {
+        for &space in &spaces {
             let scope = Scope::Space(space);
             let complete = match inspected.map(|inspected| inspected.get(&scope)) {
                 None => false,
@@ -1413,12 +1441,82 @@ where
             if complete {
                 continue;
             }
-            let marked =
-                mark_witnessed_gaps(&self.primary, space, boundaries.get(&scope).copied()).await?;
-            gaps.extend(marked.into_iter().map(|gap| (space, gap)));
+            mark_witnessed_gaps(&self.primary, space, boundaries.get(&scope).copied()).await?;
         }
-        Ok(gaps)
+        Ok(spaces)
     }
+
+    /// The recovery note stays in place through every append and apply. On
+    /// restart replay promotes committed batches before choosing what remains.
+    pub(crate) async fn journal_gaps(
+        &self,
+        space: SpaceId,
+        lease: SequencerLease,
+        requests: &[RequestId],
+    ) -> BrokerResult<()> {
+        let scope = Scope::Space(space);
+        self.ensure_registered(JournalKind::Evidence, scope).await?;
+        let mut after = self
+            .primary
+            .applied_head(JournalKind::Evidence, scope)
+            .await?
+            .position;
+        for batch in requests.chunks(GAP_BATCH) {
+            let body = encode(&GapRecord {
+                after,
+                evidence_gaps: batch.to_vec(),
+            })?;
+            let key = state_key("restore-gaps", &body);
+            let outcome = rtk_store::commit_journal_first(
+                &self.primary,
+                &self.evidence,
+                JournalKind::Evidence,
+                lease,
+                (scope, key, body),
+                move |tx| {
+                    Box::pin(async move {
+                        if tx.head().position != after {
+                            return Err(StoreError::Fenced);
+                        }
+                        Ok(())
+                    })
+                },
+                &apply_evidence::<P::ApplyTxn>,
+            )
+            .await
+            .map_err(journal_error)?;
+            after = match outcome {
+                AppendOutcome::Committed(head) => head.position,
+                AppendOutcome::Deduplicated(entry) => entry.position(),
+            };
+        }
+        Ok(())
+    }
+}
+
+/// A broker-only evidence entry (§19 step 4). Its predecessor distinguishes
+/// a new gap after reconciliation from a retry of an interrupted append.
+#[derive(Serialize, Deserialize)]
+struct GapRecord {
+    after: u64,
+    evidence_gaps: Vec<RequestId>,
+}
+
+const GAP_BATCH: usize = 1024;
+
+pub(crate) fn gap_record(entry: &JournalEntry) -> BrokerResult<Option<Vec<RequestId>>> {
+    let Ok(record) = decode::<GapRecord>(entry.body()) else {
+        return Ok(None);
+    };
+    if record.after.checked_add(1) != Some(entry.position())
+        || !matches!(entry.scope(), Scope::Space(_))
+        || record.evidence_gaps.is_empty()
+        || record.evidence_gaps.len() > GAP_BATCH
+        || entry.dedup_key() != state_key("restore-gaps", entry.body())
+    {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    Ok(Some(record.evidence_gaps))
 }
 
 fn journal_error(error: StoreError) -> BrokerError {
@@ -2115,6 +2213,9 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
                 )
                 .await;
         }
+        if let Some(requests) = gap_record(entry).map_err(store_invalid)? {
+            return rtk_store::apply_evidence_gaps(tx, &requests).await;
+        }
         let event = EvidenceEvent::from_body(entry.body()).map_err(store_invalid)?;
         record_export(tx, entry, &event).await?;
         match &event {
@@ -2185,7 +2286,7 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
                     store_encode(&record.resolution)?,
                 )
                 .await?;
-                tx.delete(evidence_gap_id(record.request_id)).await
+                rtk_store::clear_evidence_gap(tx, record.request_id).await
             }
             EvidenceEvent::ApprovalConsumption(consumption) => {
                 tx.put(

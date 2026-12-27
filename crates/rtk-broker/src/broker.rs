@@ -387,7 +387,7 @@ where
             })?;
             self.witnessed = Some(recovered);
         }
-        let mut report = journals
+        let (mut report, pending_gaps) = journals
             .restore(
                 self.restored,
                 self.embedded,
@@ -396,8 +396,7 @@ where
                 self.clock.now(),
             )
             .await?;
-        if partner_return {
-            crate::mirror::boundary("marked")?;
+        if partner_return || self.restored && !report.evidence_gaps.is_empty() {
             let mut list = String::new();
             for (space, gap) in &report.evidence_gaps {
                 list.push_str(&format!(
@@ -409,17 +408,6 @@ where
                 &self.state_dir.join(crate::mirror::GAP_REPORT),
                 list.as_bytes(),
             )?;
-            if report.mode == ServingMode::Serving {
-                // Replay has advanced the primary's applied heads and committed all gap
-                // marks. Retire the import before any publisher or client can advance
-                // the journals. Neither a place claim nor KT catch-up owns this state.
-                crate::mirror::boundary("reported")?;
-                std::fs::remove_file(&pending)
-                    .and_then(|()| rtk_crypto::private_fs::sync_directory(&self.state_dir))
-                    .map_err(|e| BrokerError::Config(format!(
-                        "cannot retire partner-recovery.rce: {e}. Repair the state directory and retry ordinary startup"
-                    )))?;
-            }
         }
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
@@ -615,7 +603,31 @@ where
             shared.tracker.wait().await;
             return Err(error);
         }
-        let begun = match crate::tenure::begin(&shared, self.restored).await {
+        let begin = async {
+            let begun = crate::tenure::begin(&shared, self.restored).await?;
+            if partner_return && report.mode == ServingMode::Serving {
+                if !begun && !pending_gaps.is_empty() {
+                    return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+                }
+                crate::mirror::boundary("reported")?;
+                for (space, requests) in pending_gaps {
+                    let owned = crate::space::acquire_space_lease(&shared, space).await?;
+                    shared
+                        .journals
+                        .journal_gaps(space, owned.lease, &requests)
+                        .await?;
+                }
+                // No publisher or client runs until every mark is replayable.
+                crate::mirror::boundary("marked")?;
+                std::fs::remove_file(&pending)
+                    .and_then(|()| rtk_crypto::private_fs::sync_directory(&shared.state_directory))
+                    .map_err(|e| BrokerError::Config(format!(
+                        "cannot retire partner-recovery.rce: {e}. Repair the state directory and retry ordinary startup"
+                    )))?;
+            }
+            Ok(begun)
+        };
+        let begun = match begin.await {
             Ok(begun) => begun,
             Err(error) => {
                 shared.cancel.cancel();
