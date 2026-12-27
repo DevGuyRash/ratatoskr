@@ -66,6 +66,7 @@ pub struct Counting<S> {
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
+    read_stall: Arc<Mutex<Option<ScopeStall>>>,
     generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
     generation_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
@@ -86,6 +87,7 @@ impl<S> Counting<S> {
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
             head_stall: Arc::default(),
+            read_stall: Arc::default(),
             generation_task: Arc::default(),
             generation_stall: Arc::default(),
             page_stall: Arc::default(),
@@ -126,6 +128,16 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Sender<()>,
     ) {
         hold_scope(&self.head_stall, scope)
+    }
+
+    pub fn hold_journal_read(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.read_stall, scope)
     }
 
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
@@ -517,14 +529,24 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.head(scope).await
     }
 
-    fn read_from(
+    async fn read_from(
         &self,
         scope: Scope,
         position: u64,
         max: usize,
-    ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send {
+    ) -> StoreResult<Vec<JournalEntry>> {
         self.reads.lock().unwrap().push((scope, position));
-        self.inner.read_from(scope, position, max)
+        let entries = self.inner.read_from(scope, position, max).await?;
+        let stall = self
+            .read_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        Ok(entries)
     }
 
     fn find_dedup(
