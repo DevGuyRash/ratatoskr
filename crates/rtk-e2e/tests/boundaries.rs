@@ -4953,3 +4953,41 @@ async fn custody_outage_does_not_stop_messages_and_recovers() {
             .await,
     );
 }
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_leftovers_are_removed_at_restart_and_end() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let directory = fixture.daemon.state.path().join("secret-policies");
+    let record = directory.join(format!("{}.rce", handle.to_bare_string()));
+    let leftover = || {
+        let (_, path) = tempfile::NamedTempFile::new_in(&directory)
+            .unwrap()
+            .keep()
+            .unwrap();
+        std::fs::copy(&record, &path).unwrap();
+        path
+    };
+    let unrelated = directory.join(".tmp-not-a-record");
+    std::fs::write(&unrelated, []).unwrap();
+    let first = leftover();
+    fixture.restart(None).await;
+    assert!(!first.exists());
+    let second = leftover();
+    completed(
+        fixture
+            .daemon
+            .call::<ops::SecretRevoke>(&SecretRequest { handle })
+            .await,
+    );
+    assert!(!second.exists());
+    assert!(record.exists() && unrelated.exists());
+    fixture.stop().await;
+}

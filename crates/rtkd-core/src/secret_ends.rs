@@ -122,6 +122,7 @@ pub(crate) async fn end(
     });
     end.burned |= burned;
     secret_state::save_end(state, handle, &end)?;
+    secret_state::clear_staging(state);
     secret_state::remove_rotation(state, handle)?;
     failpoint("secret.end.written")?;
     let withdrawn = match context.endpoint() {
@@ -698,6 +699,7 @@ async fn drop_envelopes(context: &DispatchContext, handle: SecretHandleId) -> Re
 /// The signed obligation survives even a crash between erasure and durable enqueue.
 async fn drop_created(context: &DispatchContext, record: &mut Record) -> Result<()> {
     if record.payload.is_some() || record.disclosure.revealed.is_some() {
+        secret_state::clear_staging(&context.state_dir);
         record.payload = None;
         record.disclosure.revealed = None;
         secret_state::save(&context.state_dir, record)?;
@@ -716,6 +718,7 @@ async fn drop_received(
     received: &mut secret_state::Received,
 ) -> Result<()> {
     if received.payload.take().is_some() || received.disclosure.revealed.is_some() {
+        secret_state::clear_staging(&context.state_dir);
         received.disclosure.revealed = None;
         secret_state::save_received(&context.state_dir, received)?;
     }
