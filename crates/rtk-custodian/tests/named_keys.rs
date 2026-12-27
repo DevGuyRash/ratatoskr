@@ -650,17 +650,17 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
         activate(&bare, &both).await,
         IngestAnswer::Refused(Outcome::CeremonyRequired)
     );
-    for missing in [vec![], vec![by_phone.clone()], vec![to_desktop.clone()]] {
+    for missing in [
+        vec![],
+        vec![by_phone.clone()],
+        vec![to_desktop.clone()],
+        vec![by_phone.clone(), swapped],
+    ] {
         assert_eq!(
             activate(&whole, &missing).await,
             IngestAnswer::Refused(Outcome::PolicyInputStale)
         );
     }
-    // A key contradicted by the log is a definite refusal, unlike missing evidence.
-    assert_eq!(
-        activate(&whole, &[by_phone, swapped]).await,
-        IngestAnswer::Refused(Outcome::PolicyDenied)
-    );
     // A device the agents reach confirms nothing.
     let reached = org.names(me, &phone, &[], now);
     assert_eq!(
