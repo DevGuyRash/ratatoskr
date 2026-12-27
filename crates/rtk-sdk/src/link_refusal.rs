@@ -5,7 +5,8 @@
 //! the same request gets the same answer.
 //!
 //! - A redemption ends with the third `not-found`, each after the ordinary wait between two tries.
-//!   Whoever redeemed can begin again.
+//!   Whoever redeems the link again goes on with the same exchange, because the broker may have
+//!   reserved the ticket for it.
 //! - The use of a ticket does not end with any number of them. The broker may have taken the first
 //!   request, with only its answer lost: then the ticket is used up, and nobody else can finish what
 //!   it was used for. It is asked for until the broker says yes, less and less often, while this

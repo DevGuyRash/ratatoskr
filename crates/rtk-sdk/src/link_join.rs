@@ -336,7 +336,8 @@ impl Endpoint {
 
     /// Redeem an opened ticket: sign the redemption with a fresh KeyPackage and store it with the
     /// exchange that carries it, which the join driver submits. Redeeming a link again resumes
-    /// the redemption this device already made of it.
+    /// the redemption this device already made of it, also one that ended without the broker's
+    /// clear answer.
     pub async fn redeem_join_ticket(
         &self,
         ticket: OpenedJoinTicket,
@@ -347,7 +348,9 @@ impl Endpoint {
             let target = rtk_links::ticket::target_space(&declaration);
             let inside = space::find(ctx.tx, target)?
                 .is_some_and(|held| !matches!(held.state, crate::SpaceState::Removed));
-            if let Some(held) = ctx.tx.get::<Redeemed>(REDEEMED, link.as_bytes())? {
+            let held = ctx.tx.get::<Redeemed>(REDEEMED, link.as_bytes())?;
+            let mut earlier = None;
+            if let Some(held) = &held {
                 let redemption = &held.redemption.statement;
                 let name = Some(held.space_name.clone());
                 let view = redemption_view(ctx, &held.declaration, redemption, None, name)?;
@@ -360,6 +363,7 @@ impl Endpoint {
                 {
                     return Ok((progress, view));
                 }
+                earlier = Some(view);
             }
             if inside {
                 // A member does not become a guest.
@@ -367,6 +371,13 @@ impl Endpoint {
             }
             if ctx.now >= declaration.expiry {
                 return Err(Outcome::NotAdmitted.into());
+            }
+            let credential = ticket.credential.expose_for_redemption();
+            if let Some(view) = earlier
+                && let Some(progress) = join_flow::resume_redemption(ctx, view.request)?
+            {
+                private_put(ctx, CREDENTIAL, link, credential.as_bytes())?;
+                return Ok((progress, view));
             }
             let certificate = ctx.identity()?.certificate.statement;
             let (package, reference) = with_mls(ctx, |provider, validation| {
@@ -392,12 +403,7 @@ impl Endpoint {
             let expires = declaration.expiry.min(ctx.now.saturating_add(PATIENCE));
             crate::join_packages::answered_by(ctx, reference, expires)?;
             let progress = join_flow::redeem(ctx, link, target, view.request, expires)?;
-            private_put(
-                ctx,
-                CREDENTIAL,
-                link,
-                ticket.credential.expose_for_redemption().as_bytes(),
-            )?;
+            private_put(ctx, CREDENTIAL, link, credential.as_bytes())?;
             ctx.tx.put(
                 REDEEMED,
                 link.as_bytes(),

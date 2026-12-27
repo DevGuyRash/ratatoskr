@@ -415,6 +415,26 @@ pub(crate) fn redeem(
     let exchange = (link, space, request, expires);
     start(ctx, exchange, ctx.principal()?, Phase::Redeem)
 }
+/// Go on with the redemption `request` that ended without the broker's yes. Its first try may have
+/// reserved the ticket with only the answer lost, and then the broker lets no other exchange of this
+/// device in. `None` if the exchange ended in another way or its time is over.
+pub(crate) fn resume_redemption(ctx: &Ctx<'_>, request: RequestId) -> Result<Option<JoinProgress>> {
+    let unsettled = ctx
+        .tx
+        .get::<Flow>(FLOW, request.as_bytes())?
+        .filter(|flow| {
+            matches!(flow.phase, Phase::Redeem)
+                && flow.progress.status == JoinStatus::NotAdmitted
+                && ctx.now < flow.progress.expires
+        });
+    let Some(mut flow) = unsettled else {
+        return Ok(None);
+    };
+    flow.progress.status = JoinStatus::Pending;
+    flow.progress.waiting = None;
+    store(ctx, &flow)?;
+    Ok(Some(flow.progress))
+}
 /// Start it on the creator's side, once the creator approved the redeemer.
 pub(crate) fn invite(
     ctx: &mut Ctx<'_>,
@@ -907,6 +927,11 @@ impl Endpoint {
                                     flow.progress.waiting = Some(TICKET_GONE.into());
                                 }
                                 terminal(ctx, &mut flow, status)?;
+                                if ticket_gone {
+                                    // The broker may hold the ticket for this very exchange.
+                                    flow.phase = Phase::Redeem;
+                                    store(ctx, &flow)?;
+                                }
                             }
                         }
                         Ok(())
@@ -970,6 +995,9 @@ impl Endpoint {
             Phase::Redeem => {
                 let link = flow.link.ok_or(Outcome::Malformed)?;
                 let answer = client.submit_redemption(link).await;
+                if answer.is_ok() {
+                    rtk_env::failpoint!("link.after_redeem")?;
+                }
                 self.believed(request, answer).await?;
                 flow.phase = Phase::Invitation;
             }
