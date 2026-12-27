@@ -268,6 +268,9 @@ async fn serve_gate(
 pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
+        // Local gate clients have a separate creator channel.
+        GateCall::PlanEntry { .. } | GateCall::ActivateEntry { .. } =>
+            GateAnswer::Refused(Outcome::CapabilityAbsent),
         GateCall::PreflightReserve(call) => custodian
             .preflight_reserve(*call)
             .await

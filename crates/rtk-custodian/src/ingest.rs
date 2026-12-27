@@ -45,6 +45,13 @@ pub fn exposure(source: ValueSource, unconfined_same_user_agent: bool) -> Vec<St
     out
 }
 
+/// The public reference to the exact import policy shown for activation (§20.1).
+pub fn proposal_id(policy: &rtk_secrets::policy::UsePolicy) -> Result<rtk_types::ProposalId> {
+    let mut id = [0; 16];
+    id.copy_from_slice(&policy.digest()?[..16]);
+    Ok(rtk_types::ProposalId::from_bytes(id))
+}
+
 /// The version identity of a handle's generation (CI-3′ versions; twins name it in policies).
 pub fn version_id(handle: SecretHandleId, generation: rtk_types::Generation) -> VersionId {
     let digest = rtk_proto::tagged_digest("ratatoskr.secret.version", &(handle, generation))

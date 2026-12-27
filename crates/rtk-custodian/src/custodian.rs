@@ -89,6 +89,8 @@ pub(crate) struct Inner {
     pub use_tasks: Mutex<tokio::task::JoinSet<()>>,
     pub cell_uses:
         Mutex<std::collections::BTreeMap<[u8; 32], std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    #[cfg(feature = "remote-custodian")]
+    pub entries: crate::remote::Entries,
     pub in_flight: Mutex<std::collections::BTreeSet<[u8; 32]>>,
     /// The recipient key made to follow the one in force, until its device certifies it (§4.5).
     pub next_recipient:
@@ -225,7 +227,9 @@ impl Custodian {
                     gate_minted_lifetime,
                     use_tasks: Mutex::new(tokio::task::JoinSet::new()),
                     cell_uses: Mutex::new(std::collections::BTreeMap::new()),
-                    in_flight: Mutex::new(std::collections::BTreeSet::new()),
+                    #[cfg(feature = "remote-custodian")]
+            entries: Default::default(),
+            in_flight: Mutex::new(std::collections::BTreeSet::new()),
                     next_recipient: Default::default(),
                     rng: Mutex::new(rng),
                 });
@@ -279,6 +283,8 @@ impl Custodian {
             gate_minted_lifetime,
             use_tasks: Mutex::new(tokio::task::JoinSet::new()),
             cell_uses: Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "remote-custodian")]
+            entries: Default::default(),
             in_flight: Mutex::new(std::collections::BTreeSet::new()),
             next_recipient: Default::default(),
             rng: Mutex::new(rng),

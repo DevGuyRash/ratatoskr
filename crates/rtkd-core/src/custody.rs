@@ -751,7 +751,7 @@ impl CustodianPeer {
             #[cfg(feature = "remote-custodian")]
             Self::Remote(_) => Err(Error::refused(
                 Outcome::CapabilityAbsent,
-                "a remote custodian takes gate calls only; its ingest and cells stay on its own host",
+                "a remote custodian takes no value here. For import use secret put --at-custodian and enter the value on its machine",
             )),
         }
     }
@@ -866,6 +866,16 @@ impl CustodianPeer {
         grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
         evidence: Vec<rtk_custodian::KeyEvidence>,
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
+        #[cfg(feature = "remote-custodian")]
+        if matches!(self, Self::Remote(_)) {
+            return match self.gate(GateCall::ActivateEntry {
+                creator, handle, confirmation, device_key, grants, evidence
+            }).await? {
+                GateAnswer::Activated(answer) => Ok(*answer),
+                GateAnswer::Refused(outcome) => Err(Error::refused(outcome, "remote activation")),
+                _ => Err(Error::malformed("remote activation reply")),
+            };
+        }
         match decode(
             &self
                 .command(encode(&Command::Activate {
@@ -1251,6 +1261,11 @@ impl CustodianPeer {
 }
 /// The §17.5 row a custodian on another machine constructs, as `rtk_labels::platform` names it.
 pub const REMOTE: &str = "remote-use-api";
+
+/// The separate creator channel, only on the machine running remote-custodian serve.
+pub fn entry_socket(state: &Path) -> PathBuf {
+    state.join("remote-custodian/entry.sock")
+}
 
 /// A custodian that a stronger class than SC-3 is claimed for. The class is in force only once
 /// this device's principal publishes the custodian's statement in KT (§25 F2), so each identity

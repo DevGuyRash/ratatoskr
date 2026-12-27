@@ -43,6 +43,13 @@ pub enum ValueSource {
     File,
 }
 
+/// The exact policy and byte count shown before local entry (§7.11).
+#[derive(Serialize, Deserialize)]
+pub struct EntryPreview {
+    pub policy: UsePolicy,
+    pub value_len: u64,
+}
+
 /// The local creator's authenticated context on the ingest socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatorContext {
@@ -589,6 +596,22 @@ pub struct ReserveProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// The authenticated daemon reserves local entry at its remote custodian (§7.11).
+    /// Only the custodian's own ingest listener accepts the value.
+    PlanEntry {
+        creator: CreatorContext,
+        request: IngestRequest,
+        expires: Timestamp,
+    },
+    /// The separate confirmation of that import, after local entry.
+    ActivateEntry {
+        creator: CreatorContext,
+        handle: SecretHandleId,
+        confirmation: Signed<CeremonyConfirmation>,
+        device_key: VerifyingKey,
+        grants: Vec<Signed<ControllerGrant>>,
+        evidence: Vec<crate::KeyEvidence>,
+    },
     /// A sequenced use's checks without its use: every preceding check passes, then the passport
     /// waits for its spend-register winner (§7.11 `sequenced`). `Done` means a winner or an
     /// existing attempt is already held here; the use itself rechecks all of it.
@@ -726,6 +749,10 @@ impl GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    /// A single-use reference to the policy awaiting local entry.
+    Entry(rtk_types::RequestId),
+    /// Only the sealed payload and public metadata can return from activation.
+    Activated(Box<IngestAnswer>),
     /// Private spend-register progress, and this passport's won slot once proven.
     ReserveProgress(ReserveProgress),
     /// A reservation signed by this custodian, to publish in the creating space.

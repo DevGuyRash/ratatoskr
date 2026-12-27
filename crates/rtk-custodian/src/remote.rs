@@ -10,6 +10,10 @@
 //! unless the marks prove two machines and the client has read this statement's digest in its
 //! principal's KT entry (§25 F2). It decides that for each call by itself, so that no other call
 //! changes the answer.
+mod entry;
+pub use entry::serve_entries;
+pub(crate) use entry::Entries;
+
 use crate::protocol::{CustodianIdentity, GateAnswer, GateCall, MAX_CALL_BYTES};
 use crate::{Custodian, Error, NetworkConfig, Result};
 use rtk_env::Clock;
@@ -224,7 +228,7 @@ pub async fn serve_remote(
                         let established = separate && published == Some(digest);
                         if established { custodian.establish_conformance(true); }
                         let answer = if established || !call.needs_class() {
-                            crate::serve::answer_gate(&custodian, call).await
+                            entry::answer(&custodian, call).await
                         } else {
                             GateAnswer::Refused(Outcome::UnsupportedForRecipient)
                         };

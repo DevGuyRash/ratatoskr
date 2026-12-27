@@ -10,8 +10,8 @@
 //!    address and keys. A custodian serves one daemon.
 //! 4. On the agent's machine, [`connect`] configures the daemon with them.
 //!
-//! [`serve`] then answers the use API and nothing else: a value reaches this custodian only
-//! sealed to its key, as an import from another device (§7.11). The class it states is SC-1. It
+//! [`serve`] answers the use API and runs a separate local ingest listener for
+//! `rtk secret put --entry` (§7.11). The class it states is SC-1. It
 //! is in force only while the release signers' record covers this build, the daemon has read the
 //! statement's digest in its principal's KT entry, and the daemon runs on another machine. A
 //! virtual machine that the agent's machine runs cannot be told from a separate one: whoever
@@ -454,6 +454,14 @@ async fn serve_on(
     custodian.establish_conformance(false);
     let listener = tokio::net::TcpListener::bind(host.listen).await?;
     tracing::info!(target: "rtk_service", listen = %host.listen, "serving the custodian's use API");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rtk_crypto::OsRng)?;
+    let local = rtk_ipc::IpcListener::bind(
+        super::entry_socket(state),
+        rtk_ipc::PeerAuthorization::for_current_user(tokens),
+    ).await?;
+    write(&super::entry_socket(state).with_extension("token"), token.authorization_header().as_str().as_bytes())?;
+    let ingest = rtk_custodian::remote::serve_entries(custodian.clone(), local);
     let monitor = custodian.run_authority_monitor(cancellation.cancelled());
     let served = rtk_custodian::remote::serve_remote(
         custodian.clone(),
@@ -465,6 +473,7 @@ async fn serve_on(
         stop,
     );
     let result = tokio::select! {
+        result = ingest => result.map_err(domain),
         served = served => served.map_err(|error| {
             Error::refused(error.outcome(), "the custodian's use API")
         }),
