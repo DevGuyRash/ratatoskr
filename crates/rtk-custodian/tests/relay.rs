@@ -1184,3 +1184,136 @@ async fn an_in_flight_relay_keeps_one_slice_across_rotation_and_late_copies() {
         Outcome::NotFound
     );
 }
+
+/// §7.11. The local broker and gate keep answering. Only the source
+/// observation is missing, stale, signed by the wrong party or swapped.
+#[tokio::test]
+async fn a_carried_gift_requires_the_makers_fresh_observation_even_with_a_live_local_feed() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    use rtk_custodian::serve::answer_gate;
+    use rtk_proto::{SecretEnd, SecretGift, SecretProof};
+
+    let creator = Creator::new(1);
+    let b = Party::new(3).await;
+    let maker = device_key();
+    let broker = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    let c = &b.custodian;
+    c.pin_feed(broker.verifying_key()).unwrap();
+    let mut policy = policy_for(&creator, &[(&b, 5)], &[&b], 1);
+    policy.carry_key = Some(maker.verifying_key());
+    policy.recipients[0].device = Some(b.target().device);
+    let mut authority = authority(&creator, &policy).statement;
+    authority.onward = Some(vec![b.target().device]);
+    let handle = authority.handle().unwrap();
+    policy.handle = handle;
+    let gift = SecretGift::new(&authority, policy.expires).unwrap();
+    let mut payload = seal(&creator, &policy, &[&b]).await;
+    payload.authority = Some(Signed::sign(authority, &maker).unwrap());
+    let proof = SecretProof {
+        gift,
+        subject: rtk_proto::tagged_digest("ratatoskr.secret.carried", &payload).unwrap(),
+        binding: SecretProof::binding(&payload.policy).unwrap(),
+        as_of: b.env.now(),
+        end: None,
+    };
+    let local = rtk_types::SpaceId::from_bytes(random16());
+    let mut facts = b.facts(&creator, &[]);
+    facts.space = local;
+    assert_eq!(
+        c.accept(payload.clone(), facts.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let sign = |p| Box::new(Signed::sign(p, &maker).unwrap());
+    let mut swapped = proof.clone();
+    swapped.binding = random32();
+    facts.standing = Some(sign(swapped.clone()));
+    assert_eq!(
+        c.accept(payload.clone(), facts.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    facts.standing = Some(sign(proof.clone()));
+    c.accept(payload, facts).await.unwrap();
+
+    let cell = b.cell().await;
+    let call = || {
+        let mut call = b.call(&cell, &policy);
+        call.passport.statement.space = local;
+        call.passport = Signed::sign(call.passport.statement, &cell.key).unwrap();
+        call
+    };
+    let refresh = async || {
+        let GateAnswer::Feed(query) = answer_gate(c, GateCall::Feed { handle }).await else {
+            panic!("missing challenge");
+        };
+        assert_eq!(query.spaces, [local]);
+        assert_eq!(
+            answer_gate(
+                c,
+                GateCall::ApplyFeed {
+                    handle,
+                    snapshot: fixture_snapshot(query, &broker, b.env.now()),
+                    admission: None,
+                }
+            )
+            .await,
+            GateAnswer::Done
+        );
+    };
+    refresh().await;
+    done(&c.use_secret(call()).await);
+    b.env.clock.advance(policy.revocation_freshness);
+    b.env.clock.advance(DurationMs::from_secs(1));
+    refresh().await;
+    // No update, then replay, then a different gift signed by the same maker.
+    assert_eq!(
+        refusal(&c.use_secret(call()).await),
+        Outcome::PolicyInputStale
+    );
+    let observe = async |p| answer_gate(c, GateCall::Standing(p)).await;
+    assert_eq!(
+        observe(sign(proof.clone())).await,
+        GateAnswer::Refused(Outcome::PolicyInputStale)
+    );
+    swapped.as_of = b.env.now();
+    assert_eq!(
+        observe(sign(swapped)).await,
+        GateAnswer::Refused(Outcome::SignatureInvalid)
+    );
+    let mut fresh = proof;
+    fresh.as_of = b.env.now();
+    let mut rotated = fresh.clone();
+    rotated.gift.generation.0 += 1;
+    assert_eq!(
+        observe(sign(rotated)).await,
+        GateAnswer::Refused(Outcome::SignatureInvalid)
+    );
+    assert_eq!(
+        observe(Box::new(
+            Signed::sign(fresh.clone(), &device_key()).unwrap()
+        ))
+        .await,
+        GateAnswer::Refused(Outcome::SignatureInvalid)
+    );
+    assert_eq!(
+        refusal(&c.use_secret(call()).await),
+        Outcome::PolicyInputStale
+    );
+    assert_eq!(remaining(&b, &policy).await, Some(4));
+    assert_eq!(observe(sign(fresh.clone())).await, GateAnswer::Done);
+    done(&c.use_secret(call()).await);
+    let mut ended = fresh.clone();
+    ended.end = Some(SecretEnd::Revoked { burned: false });
+    assert_eq!(observe(sign(ended)).await, GateAnswer::Done);
+    assert!(matches!(
+        observe(sign(fresh)).await,
+        GateAnswer::Refused(Outcome::SecretUseDenied { .. })
+    ));
+    assert!(denied(&refusal(&c.use_secret(call()).await)));
+    assert_eq!(remaining(&b, &policy).await, Some(3));
+}
