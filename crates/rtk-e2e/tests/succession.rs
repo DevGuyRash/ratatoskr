@@ -1287,6 +1287,25 @@ async fn rejected_replay(
     );
 }
 
+// Keep the folder through startup sweeps too. The early exit when
+// PostgreSQL loses its quorum must also lift this process-wide fault.
+struct PendingUnlink;
+
+impl PendingUnlink {
+    const POINT: &'static str = "blob.after_inventory_delete";
+
+    fn interrupt() -> Self {
+        failpoints::set(Self::POINT, Action::Error);
+        Self
+    }
+}
+
+impl Drop for PendingUnlink {
+    fn drop(&mut self) {
+        failpoints::remove(Self::POINT);
+    }
+}
+
 async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
     world: World<P, J>,
     lose_quorum: bool,
@@ -1508,6 +1527,27 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .await
             .unwrap(),
     );
+    // The original time is still in the future after the takeover.
+    // Explicit deletion must win while the folder survives a stop.
+    let deadline = pki
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_days(1));
+    let retiring = owner
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(b"retired before the move".to_vec()),
+            "retired.txt".into(),
+            "text/plain".into(),
+            4096,
+            &a.client,
+        )
+        .await
+        .unwrap()
+        .expire_at(deadline, &a.client)
+        .await
+        .unwrap();
+    let retired = retiring.info().ciphertext_hash;
+    compose.attachments.push(retiring);
     let id = owner.send(compose).await.unwrap();
     let one = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
     let attached = owner.sent_ref(id).await.unwrap();
@@ -1519,6 +1559,29 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         a.member.endpoint.space_info(space).await.unwrap().state,
         rtk_sdk::SpaceState::Active
     );
+    let deletion = rtk_broker::blob::BlobDelete {
+        space,
+        blob: retired,
+    };
+    let read = rtk_broker::blob::BlobGet {
+        space,
+        blob: retired,
+        index: 0,
+    };
+    let chunk = env
+        .path("first/blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&retired))
+        .join("0");
+    let _: rtk_broker::blob::BlobChunk = b.client.request(&read, sdk::WAIT).await.unwrap();
+    let interrupted = PendingUnlink::interrupt();
+    let reply: rtk_sdk::Result<rtk_broker::wire::Accepted> =
+        a.client.request(&deletion, sdk::WAIT).await;
+    assert!(reply.is_err());
+    let ended: rtk_sdk::Result<rtk_broker::blob::BlobChunk> =
+        b.client.request(&read, sdk::WAIT).await;
+    assert_eq!(ended.unwrap_err().outcome(), Outcome::NotFound);
+    assert!(chunk.is_file());
     a.client.stop().await.unwrap();
     b.client.stop().await.unwrap();
     let audit = first.audit_records(scope, 1).await.unwrap();
@@ -1531,6 +1594,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     // the old process permanently, let the ordinary restart replay them.
     let replay = world.start(env.seed, None).await.unwrap();
     replay.shutdown().await;
+    assert!(chunk.is_file());
     let applied = primary
         .applied_head(JournalKind::Evidence, scope)
         .await
@@ -1962,6 +2026,15 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             rtk_sdk::SpaceState::Active
         );
     }
+    // Read over the replacement connection, not the recipient's cache.
+    assert!(pki.now() < deadline);
+    let ended: rtk_sdk::Result<rtk_broker::blob::BlobChunk> =
+        b.client.request(&read, sdk::WAIT).await;
+    assert_eq!(ended.unwrap_err().outcome(), Outcome::NotFound);
+    assert!(chunk.is_file());
+    drop(interrupted);
+    let _: rtk_broker::wire::Accepted = a.client.request(&deletion, sdk::WAIT).await.unwrap();
+    assert!(!chunk.exists());
     // The other endpoint had no independent replay of these attempts.
     // Its very first replay still has to include the voted journal.
     rejected_replay(

@@ -410,6 +410,8 @@ impl BlobStore {
     ) -> BrokerResult<()> {
         write_atomic(&self.path(space, blob).join(UNTIL), &0u64.to_be_bytes()).await?;
         record(primary, space, *blob, None).await?;
+        rtk_env::failpoint!("blob.after_inventory_delete")
+            .map_err(|_| BrokerError::Failed("blob directory removal interrupted"))?;
         match tokio::fs::remove_dir_all(self.path(space, blob)).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
