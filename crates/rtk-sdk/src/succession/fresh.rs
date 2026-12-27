@@ -174,6 +174,24 @@ fn fresh(ctx: &mut Ctx<'_>, offer: &Offer) -> Result<()> {
     ballot_ready(ctx, offer)
 }
 
+// The executor emits these sealed copies between journaling the attempt
+// and starting an outside call (§10.3). They carry no change of governance.
+// A withheld or erased control cannot establish this exception.
+fn attempt_copy(ctx: &Ctx<'_>, row: &receive::MessageRecord) -> Result<bool> {
+    use rtk_proto::{ControlPayload, Payload};
+    if !row.has_content() {
+        return Ok(false);
+    }
+    Ok(match receive::held_opened(ctx.tx, row)?.1.payload {
+        Payload::Control(ControlPayload::Attempt(_)) => true,
+        Payload::Control(ControlPayload::Domain { name, .. }) => {
+            name == crate::effect::DISCLOSURE_CONTROL
+                || name == crate::effect::EXTENSION_TARGET_CONTROL
+        }
+        _ => false,
+    })
+}
+
 // A current policy is usable at the checkpoint only when nothing in
 // the excluded stretch could have installed it. Never grant authority
 // from a later membership change, role edit or policy notice.
@@ -183,7 +201,8 @@ fn unchanged_governance(ctx: &Ctx<'_>, source: SpaceId, through: Seq) -> Result<
         let seq = Seq(n);
         if let Some(row) = receive::message(ctx.tx, source, seq)? {
             if row.header.statement.op_class == rtk_types::OpClass::Membership
-                || row.header.statement.kind == rtk_types::Kind::Control
+                || (row.header.statement.kind == rtk_types::Kind::Control
+                    && !attempt_copy(ctx, &row)?)
             {
                 return Err(HistoryGap::Governance { position: n }.into());
             }

@@ -3255,16 +3255,6 @@ async fn interrupted_extension(
     daemon.restart().await;
     let owner = succession::up(&daemon, &remote).await;
     let space = group(&daemon).await;
-    let last_writer = if fresh {
-        let key = provisioned::device_key(&mut people[0]).await;
-        let who = succession::up(&people[0], &remote).await;
-        for member in &people {
-            succession::join_group(&daemon, member, space).await;
-        }
-        Some((key, who.device))
-    } else {
-        None
-    };
     let name = space.to_string();
     let e = Endpoint {
         thread: main_thread(&daemon, space).await,
@@ -3279,6 +3269,16 @@ async fn interrupted_extension(
         "ext:grant:output",
     ])
     .await;
+    let last_writer = if fresh {
+        let key = provisioned::device_key(&mut people[0]).await;
+        let who = succession::up(&people[0], &remote).await;
+        for member in &people {
+            succession::join_group(&e.daemon, member, space).await;
+        }
+        Some((key, who.device))
+    } else {
+        None
+    };
     let (state, config, _) = replacement_config(&env, &remote);
     let path = config.to_str().unwrap();
     let (_, candidate) = e
@@ -3385,7 +3385,12 @@ async fn interrupted_extension(
                 assert_eq!(result["outcome"], "outcome-unknown", "{result}");
                 assert!(result["reason"].as_str().unwrap().contains("Do not repeat"));
             } else {
-                assert_eq!(result["result"]["space"], json!(space), "{result}");
+                assert_eq!(
+                    result["result"]["space"],
+                    json!(space),
+                    "check {repetition}, lookups {}: {result}",
+                    k.fake.counts().lookups
+                );
             }
             let calls = k.fake.requests();
             assert_eq!(calls.len(), if missing { 2 + repetition } else { 2 });

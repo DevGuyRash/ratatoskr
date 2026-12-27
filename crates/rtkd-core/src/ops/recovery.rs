@@ -353,22 +353,12 @@ async fn recover(
                     op.external_retention?,
                 ))
             });
-            let done = runner
+            runner
                 .check_original(space, request, work, contract, async |permit| {
                     extensions?.looked_up(entry?, permit, false).await
                 })
                 .await
                 .map_err(fresh_error)?;
-            if !done {
-                return crate::api::reported(
-                    operation,
-                    Outcome::OutcomeUnknown { reason: None },
-                    None,
-                    Some(
-                        "Keep the original record. Ask the original executor and the outside service for proof of what happened. Do not repeat the action. An unplaced E3 action stays unknown.",
-                    ),
-                );
-            }
             let handovers = if let Some(destination) = endpoint
                 .retired_destination(space)
                 .await

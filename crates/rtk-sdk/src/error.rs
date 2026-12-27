@@ -7,6 +7,9 @@ use rtk_types::{HasOutcome, Outcome, Timestamp};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SdkError {
+    /// A positive receipt cannot be established for the original action (§18.4).
+    #[error("{0} Keep the original record. Do not repeat the action.")]
+    OriginalUnknown(&'static str),
     /// A ballot or installation would omit or skip positions (§18.4).
     #[error(transparent)]
     SuccessionHistory(#[from] rtk_broker::succession::HistoryGap),
@@ -193,6 +196,7 @@ impl HasOutcome for SdkError {
     /// nothing after it ran.
     fn outcome(&self) -> Outcome {
         match self {
+            SdkError::OriginalUnknown(_) => Outcome::OutcomeUnknown { reason: None },
             SdkError::SuccessionHistory(gap) => gap.outcome(),
             SdkError::Kt(error) => error.outcome(),
             SdkError::Outcome(outcome) => outcome.clone(),
@@ -234,6 +238,7 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
+            SdkError::OriginalUnknown(_) => Some(self.to_string()),
             SdkError::SuccessionHistory(gap) => gap.explanation(),
             SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check reply_review in rtk daemon status with your controller. Return a result without reply_to if only the work needs closing.".into()),

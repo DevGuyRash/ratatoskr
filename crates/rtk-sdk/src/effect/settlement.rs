@@ -881,7 +881,7 @@ impl EffectRunner {
         work: Signed<rtk_broker::succession::fresh::Work>,
         contract: Option<(&str, &str, DurationMs)>,
         lookup: impl AsyncFnOnce(&EffectPermit) -> Option<Shown>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let _guard = self.lock(space, request).await;
         let (plan, certificate) = self.endpoint.appointed_space(space).await?;
         let proposal = &certificate.offer.statement.proposal;
@@ -890,22 +890,38 @@ impl EffectRunner {
             return Err(Outcome::Fenced.into());
         }
         let Some(item) = proof.attempts.iter().rev().find(|a| a.request == request) else {
-            return Ok(false);
+            return Err(SdkError::OriginalUnknown(
+                "The signed work report lacks this attempt. Ask the appointed operator for the original journal entry.",
+            ));
         };
         // No point-in-time evidence head has placed an E3 attempt before
         // this anchor. Its original evidence survives, its status is unknown.
-        if item.class != EffectClass::E2 || item.executor != self.endpoint.device() {
-            return Ok(false);
+        if item.class != EffectClass::E2 {
+            return Err(SdkError::OriginalUnknown(
+                "The journal cannot place this E3 action before the checkpoint. Ask the original executor for evidence.",
+            ));
+        }
+        if item.executor != self.endpoint.device() {
+            return Err(SdkError::OriginalUnknown(
+                "Ask the device that ran this request to check its original receipt.",
+            ));
         }
         let Some(log) = self.held_log(space, request).await? else {
-            return Ok(false);
+            return Err(SdkError::OriginalUnknown(
+                "Ask the original executor to restore its local request journal.",
+            ));
         };
         let Some(record) = &log.record else {
-            return Ok(false);
+            return Err(SdkError::OriginalUnknown(
+                "Ask the original executor for its signed attempt.",
+            ));
         };
-        if !log.record_acked
-            || log.evidence_gap
-            || log.effect != item.effect
+        if !log.record_acked || log.evidence_gap {
+            return Err(SdkError::OriginalUnknown(
+                "This device lacks a complete journal acknowledgment. Ask the operator to recover the original evidence journal.",
+            ));
+        }
+        if log.effect != item.effect
             || !item
                 .matches(record)
                 .map_err(|_| SdkError::Outcome(Outcome::HeaderMismatch))?
@@ -917,7 +933,9 @@ impl EffectRunner {
                 })
             })
         {
-            return Ok(false);
+            return Err(SdkError::OriginalUnknown(
+                "The signed attempts disagree. Ask the operator and executor to compare their records.",
+            ));
         }
         let (attempt, digest, effect, revision) =
             (item.attempt, item.digest, item.effect, log.revision);
@@ -937,18 +955,28 @@ impl EffectRunner {
                 Ok((allowed, observed))
             })
             .await?;
-        if !allowed
-            || item.resolution.is_some()
-            || item.recorded.is_some_and(|r| r != OutcomeStatus::Unknown)
-        {
-            return Ok(false);
+        if !allowed {
+            return Err(SdkError::OriginalUnknown(
+                "Ask the original administrator to check reconciliation rights and the executor to compare its saved decisions with the journal.",
+            ));
+        }
+        if item.resolution.is_some() || item.recorded.is_some_and(|r| r != OutcomeStatus::Unknown) {
+            return Err(SdkError::OriginalUnknown(
+                "The journal already records a decision. Ask the reconciler for that receipt.",
+            ));
         }
         if observed {
-            return Ok(true);
+            return Ok(());
         }
-        let (Some((name, prefix, retention)), Some(original)) = (contract, log.extension.as_ref())
-        else {
-            return Ok(false);
+        let Some((name, prefix, retention)) = contract else {
+            return Err(SdkError::OriginalUnknown(
+                "Ask the operator for the original extension with its signed outcome lookup and retention period.",
+            ));
+        };
+        let Some(original) = log.extension.as_ref() else {
+            return Err(SdkError::OriginalUnknown(
+                "This device has no saved lookup contract. Ask the original executor for proof of the outcome.",
+            ));
         };
         let held = self.request_record(space, request).await?;
         if held.op != name
@@ -958,14 +986,20 @@ impl EffectRunner {
             || log.call_started != Some(attempt)
             || log.not_sent == Some(attempt)
         {
-            return Ok(false);
+            return Err(SdkError::OriginalUnknown(
+                "This request is no longer open for lookup here. Ask the original executor for its latest result.",
+            ));
         }
         let configured = ExtensionLookup::new(prefix, retention, original.destination);
         if configured.target() != original.target() {
-            return Ok(false);
+            return Err(SdkError::OriginalUnknown(
+                "The lookup contract changed. Ask the operator to restore the original extension and destination.",
+            ));
         }
         let Some(permit) = self.permit_by_key(&log, attempt).await? else {
-            return Ok(false);
+            return Err(SdkError::OriginalUnknown(
+                "The original request key is unavailable. Ask the outside service for a receipt.",
+            ));
         };
         let effect_key = self.effect_key(space, request).await?;
         let args = self.args(space, request).await?;
@@ -982,10 +1016,14 @@ impl EffectRunner {
             return Err(Outcome::PolicyDenied.into());
         }
         let Some(shown) = lookup(&permit).await else {
-            return Ok(false);
+            return Err(SdkError::OriginalUnknown(
+                "The outside service did not confirm completion. Ask it for the receipt for the original key.",
+            ));
         };
         if shown.resolution != Resolution::ConfirmedDone || shown.response.is_none() {
-            return Ok(false);
+            return Err(SdkError::OriginalUnknown(
+                "The outside service supplied no positive receipt. Ask it to check the original key.",
+            ));
         }
         // Save only the positive observation against the old attempt. A
         // lost reply can repeat a read but cannot repeat the action.
@@ -998,7 +1036,7 @@ impl EffectRunner {
                     || !holds_reconcile(ctx, space)?
                     || contradicts(ctx, space, request, attempt)?
                 {
-                    return Ok(false);
+                    return Err(SdkError::OriginalUnknown("The local record changed during lookup. Ask the executor to compare its latest evidence before checking again."));
                 }
                 let record = Signed::sign(
                     ReconciliationRecord {
@@ -1026,7 +1064,7 @@ impl EffectRunner {
                     },
                 )?;
                 ctx.next_generation()?;
-                Ok(true)
+                Ok(())
             })
             .await
     }
