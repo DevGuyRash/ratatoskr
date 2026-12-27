@@ -4570,6 +4570,14 @@ struct Staged {
     /// comparison of codes, and the link with its approval.
     until: Timestamp,
 }
+/// A prepared admission holds one place until it is abandoned or its Add settles.
+pub(crate) fn release_admission(tx: &Tx<'_>, consent: &Signed<JoinConsent>) -> Result<()> {
+    tx.delete(
+        "identity-join-permission",
+        &crate::native_broker::permission_key(consent)?,
+    )
+}
+
 fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Staged> {
     // Admitting a device is never done on stale authority (§5.1).
     facts::require_fresh_in(ctx, offer.invitation.statement.space)?;
@@ -5577,15 +5585,15 @@ pub(crate) fn commit_refused(ctx: &mut Ctx<'_>, entry: &outbox::OutboxEntry) -> 
     let space = entry.space;
     with_mls(ctx, |p, _| Ok(Group::from_space(space).discard_pending(p)?))?;
     crate::identity_card::take_held(ctx, entry.id)?;
-    if matches!(&entry.kind, outbox::EntryKind::Commit(purpose) if matches!(**purpose, CommitPurpose::Remove { .. }))
-    {
-        permission::removal_refused(ctx.tx, space, entry.id)?;
+    if let outbox::EntryKind::Commit(purpose) = &entry.kind {
+        match &**purpose {
+            CommitPurpose::Add { consent, .. } => release_admission(ctx.tx, consent)?,
+            CommitPurpose::Remove { .. } => permission::removal_refused(ctx.tx, space, entry.id)?,
+            CommitPurpose::Update => record.erasure_pending = true,
+            CommitPurpose::Rotate(_) => {}
+        }
     }
     record.pending_commit = None;
-    if matches!(&entry.kind, outbox::EntryKind::Commit(purpose) if matches!(&**purpose, CommitPurpose::Update))
-    {
-        record.erasure_pending = true;
-    }
     store(ctx.tx, &record)
 }
 

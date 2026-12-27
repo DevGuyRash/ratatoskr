@@ -130,6 +130,13 @@ impl Flow {
             _ => deadline,
         }
     }
+    /// Once the Add is under way the outbox owns the permission, until acceptance or refusal.
+    fn abandon_grant(&self, ctx: &Ctx<'_>) -> Result<()> {
+        if let Phase::Consume { offer, .. } = &self.phase {
+            space::release_admission(ctx.tx, &offer.consent)?;
+        }
+        Ok(())
+    }
     /// Whether this side said yes to a guest and did not use the link's ticket up for it yet.
     fn awaits_guest(&self) -> bool {
         self.invites() || matches!(self.phase, Phase::Consume { .. })
@@ -461,6 +468,7 @@ fn give_up(ctx: &Ctx<'_>, flow: &mut Flow) -> Result<()> {
 /// redeemer.
 fn let_go_of(ctx: &Ctx<'_>, link: LinkId, flow: &mut Flow) -> Result<()> {
     crate::link_refusal::forget(ctx, flow.progress.request)?;
+    flow.abandon_grant(ctx)?;
     flow.phase = Phase::Refuse {
         redemption: Box::new(crate::link_join::waiting(ctx, link, flow.progress.request)?.0),
         next: AfterSend::Declined,
@@ -1052,9 +1060,9 @@ impl Endpoint {
                                         // This side judges the guest's answer before it asks for
                                         // the use, and refusing that is a rule's no. An Add that
                                         // fails after the use is nobody's decision against it.
-                                        if matches!(flow.phase, Phase::Consume { .. }) {
-                                            crate::link_join::end_yes(ctx, link, request, false)?;
-                                        }
+                                        let judged = matches!(flow.phase, Phase::Offer { .. });
+                                        crate::link_join::end_yes(ctx, link, request, judged)?;
+                                        flow.abandon_grant(ctx)?;
                                         Phase::Refuse {
                                             redemption: Box::new(
                                                 crate::link_join::waiting(ctx, link, request)?.0,
@@ -1295,6 +1303,7 @@ impl Endpoint {
                     Err(error) if !waits_for_retry(&error) => {
                         return self
                             .end_step(began, move |ctx| {
+                                flow.abandon_grant(ctx)?;
                                 flow.phase = Phase::Offer { requester };
                                 store(ctx, &flow)
                             })
