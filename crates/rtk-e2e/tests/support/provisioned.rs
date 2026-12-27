@@ -311,16 +311,19 @@ pub async fn restricted_team(
 
 /// PRD §21.3: the same two agents with an independent journal and a second trusted
 /// organization whose operator can revoke a device while both agents are off.
+/// When enrolling a real second device, pin the live log and let the devices declare
+/// custody. A static declaration of separation would preclude first enrollment.
 pub async fn journal_team(
     env: &Env,
+    enroll_device: bool,
     configure: &(dyn Fn(&Path) + Sync),
 ) -> (Vec<Daemon>, Process, String) {
     deployment_with_faults(
         env,
         &["", ""],
-        true,
+        !enroll_device,
         None,
-        &(EnrollAs::Agent, true),
+        &(EnrollAs::Agent, !enroll_device),
         None,
         Some(configure),
     )

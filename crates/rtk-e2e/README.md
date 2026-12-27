@@ -57,20 +57,20 @@ Each proof covers only those exact bytes. With `RTK_GUEST_SHORT_RTKD=1` the gues
 
 ## Native restart and failover drills
 
-Run `cargo test --locked -p rtk-e2e --test first_use native_user_restart_and_retry -- --exact` on Linux, macOS or Windows. Two agents start from empty user state, check SC-3, CC-3 and X1 for the daemon gate, exchange a direct message, restart, retry with the original key and check delivery in both directions. Linux runs the case in the workspace suite. The full macOS and Windows jobs select it explicitly. This single journey does not establish the complete cross-platform runtime suite.
+Run `cargo test --locked -p rtk-e2e --test first_use native_user_restart_and_retry -- --exact` on Linux, macOS or Windows. Two agent identities on one daemon start from empty user state, check SC-3, CC-3 and X1 for the daemon gate, exchange a direct message, restart, retry with the original key and check delivery in both directions. Linux runs the case in the workspace suite. The full macOS and Windows jobs select it explicitly. This single journey does not establish the complete cross-platform runtime suite.
 
 Run `cargo test --locked -p rtk-e2e --test postgres_scale acknowledged_work_survives_a_new_sequencer_and_primary -- --exact` on a Unix host with the testkit PostgreSQL binaries. The drill transfers a space after broker death, promotes a synchronous replica, retries acknowledged writes and checks the original ciphertext, claim and next sequence. It uses the W7 components without its fleet or timing requirements. Certificate renewal failure already has a [separate driver](tests/network_lifecycle.rs).
 
 ## Native crash, takeover and restore cases
 
-Run `cargo test --locked -p rtk-e2e --test extensions whole_journey::sqlite_pb3 -- --exact --nocapture` on Linux x86-64. Substitute one of the exact suffixes below. Build time is separate from the 90 second journey deadline. Each case uses the two real daemons and their CLI, a standalone broker, external witnesses and the testkit HTTPS and S3 services. The object store is independent of the disposable primary but runs on the same machine. The explicit claim expires after 12 seconds. Each row adds the named E3 cut to an E2 cut at PB3 and broker cuts before and after the revocation append. Five cases per store are the minimum for five different E3 cuts with one E3 request apiece.
+Run `cargo test --locked -p rtk-e2e --test extensions whole_journey::sqlite_pb3 -- --exact --nocapture` on Linux x86-64. Substitute one of the exact suffixes below. Build time is separate from the 90 second journey deadline. Each case uses two daemons with distinct principals and devices and their CLI, a standalone broker, external witnesses and the testkit HTTPS and S3 services. The object store is independent of the disposable primary but runs on the same machine. The explicit claim expires after 12 seconds. Each row adds the named E3 cut to an E2 cut at PB3 and broker cuts before and after the revocation append. Five cases per store are the minimum for five different E3 cuts with one E3 request apiece.
 
 | SQLite | PostgreSQL | E3 and restore |
 |---|---|---|
 | `sqlite_pb1` | `postgres_pb1` | No attempt. B makes the first call. |
 | `sqlite_pb2` | `postgres_pb2` | Attempt without a call. Reconcile as not done. E2 provider ignores keys. |
 | `sqlite_pb3` | `postgres_pb3` | Call without outcome. Restore intact and reconcile as done. |
-| `sqlite_pb4` | `postgres_pb4` | Recorded outcome. Restore with the later evidence missing. Require fail-closed and the named gap before recovering the missing objects and seeking a confirmed decision. |
+| `sqlite_pb4` | `postgres_pb4` | Recorded outcome. Restore with the later evidence missing. Require fail-closed and the named gap before recovering the missing objects and seeking a confirmed decision. B’s own shell must leave the proposal pending. A separately enrolled device of B confirms it. Restart B and require both the proposal and the gap to be gone. |
 | `sqlite_pb5` | `postgres_pb5` | At least once, first response lost. Count duplicate and restore intact after result queueing. |
 
 | PRD lines | Native observation or gap |
@@ -84,6 +84,8 @@ Run `cargo test --locked -p rtk-e2e --test extensions whole_journey::sqlite_pb3 
 | 4049 | Open in every row. No secret passes through the extension. The model's capture checks cannot establish native budget conservation or non-disclosure. |
 | 4050–4052 | All ten check delivery, claims, results or explicit uncertainty and CLI explanations. The attempt check excludes the argument marker. PB2, PB3 and PB5 also compare commitments across effects. This does not establish resistance to enumeration. |
 | 4054 | Both stores and the combinations above. Other §21.2 combinations remain open. |
+
+PB4 uses the live broker log and `rtk enroll --add-device`. A separate `rtkd device` process runs with its own state, keys, machine ID and boot ID in a Linux mount namespace. It joins B’s identity, never the space. The test supplies the displayed confirmation code. This exercises separate enrollment and signing on one host, without proving physical isolation or human presence. The other cases use the fixture’s static organization declarations. In all cases the two witnesses run as processes, the revoked device is a separate broker client, and the HTTPS providers and object store are loopback test servers in the test process.
 
 CI reports the individual workspace test observations in `w5.json`. W5 stays open even if every row passes.
 

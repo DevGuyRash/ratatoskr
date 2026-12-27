@@ -52,9 +52,10 @@ async fn journey(backend: Backend, pb: u8) {
     let env = Env::new(backend)
         .await
         .expect("PostgreSQL required for this case");
+    let lost = pb == 4;
     let journals = storage::Journals::start(&env).await;
     let (mut agents, broker, remote) =
-        provisioned::journal_team(&env, &|path| journals.configure(path)).await;
+        provisioned::journal_team(&env, lost, &|path| journals.configure(path)).await;
     let address: SocketAddr = remote
         .strip_prefix("wss://")
         .unwrap()
@@ -105,6 +106,19 @@ async fn journey(backend: Backend, pb: u8) {
 
     let b_id = attach(&b, &remote).await;
     let a_id = attach(&a, &remote).await;
+    assert_ne!(a_id.principal, b_id.principal);
+    assert_ne!(a_id.device, b_id.device);
+    assert!(!a_id.embedded_broker && !b_id.embedded_broker);
+    assert_ne!(
+        a.process.as_ref().unwrap().child.id(),
+        b.process.as_ref().unwrap().child.id()
+    );
+    let controller = if lost {
+        eprintln!("PB4: enroll B's other device before creating the space");
+        Some(org_daemons::phone_of(&b, &env.path("controller")).await)
+    } else {
+        None
+    };
     let space = join::space(&b, vec![]).await;
     join::admit(&b, &a, space).await;
     let thread = main_thread(&b, space).await;
@@ -248,7 +262,6 @@ async fn journey(backend: Backend, pb: u8) {
     let phone = revoke(&env, address).await;
     let broker = storage::restart(&env, address, None, false, "Serving").await;
     denied(&env, address, &phone).await;
-    let lost = pb == 4;
     let _broker = if pb >= 3 {
         eprintln!("restore the pre-attempt primary; lost evidence = {lost}");
         journals
@@ -314,24 +327,29 @@ async fn journey(backend: Backend, pb: u8) {
             }
         );
         let proposal = reconcile(&b, request, true, true).await.unwrap();
-        let controller = provisioned::device_key(&mut b.daemon).await;
-        let (_, _, confirmation) =
-            provisioned::confirmed(&b.daemon, &controller, b_id.device, proposal).await;
-        let confirmation = ConfirmRequest {
+        Box::pin(settle_gap(
+            &b,
+            request,
             proposal,
-            confirmation: Some(confirmation),
-            secret_grants: vec![],
-        };
-        let reply = b.daemon.call::<ops::Confirm>(&confirmation).await;
-        assert_eq!(
-            reply.reply.outcome(),
-            Some(&Outcome::DurablyQueued),
-            "{reply:?}"
-        );
-        until("the confirmed gap resolution is applied", || async {
-            pending(&b, request).await.is_none()
-        })
+            controller.as_ref().unwrap(),
+        ))
         .await;
+        eprintln!("PB4: restart B and check the proposal and reconciliation inbox");
+        b.daemon.restart().await;
+        let resumed = attach(&b.daemon, &remote).await;
+        assert_eq!(
+            (resumed.principal, resumed.device),
+            (b_id.principal, b_id.device)
+        );
+        let gone = b
+            .daemon
+            .call::<ops::ProposalGet>(&ProposalRequest { proposal })
+            .await;
+        assert_eq!(gone.reply.outcome(), Some(&Outcome::NotFound), "{gone:?}");
+        assert!(
+            pending(&b, request).await.is_none(),
+            "gap reopened on restart"
+        );
         let settled = explain(&b, ExplainTarget::Request(request)).await;
         assert!(
             !settled
@@ -765,6 +783,89 @@ async fn reconcile(
         .await;
         None
     }
+}
+
+/// PRD §20.1 and §21.3. The agent can read the proposal and even repeat its
+/// displayed code, but only the separately enrolled device can decide it.
+async fn settle_gap(
+    b: &Endpoint,
+    request: RequestId,
+    proposal: rtk_types::ProposalId,
+    controller: &second_device::SecondDevice,
+) {
+    let daemon = &b.daemon;
+    let id = proposal.to_string();
+    let local = org_daemons::reply(daemon, &["confirm", &id]).await;
+    let (_, code) = org_daemons::text(&local["reason"])
+        .rsplit_once("Code: ")
+        .expect("decision code");
+    let refused = org_daemons::reply(daemon, &["confirm", &id, "--code", code]).await;
+    assert_eq!(refused["outcome"], "separation-required", "{refused}");
+    let waiting = pending(b, request)
+        .await
+        .expect("B alone cannot settle a gap");
+    assert!(waiting.evidence_gap);
+    let view = completed(
+        daemon
+            .call::<ops::ProposalGet>(&ProposalRequest { proposal })
+            .await,
+    );
+    let held = view.proposal.decode().unwrap();
+    assert_eq!((held.id, held.principal), (proposal, b.principal));
+    let rtk_sdk::TypedDecision::ReconcileEvidenceGap(gap) =
+        rtk_sdk::proposal_decision(&held).unwrap()
+    else {
+        panic!("expected a reconciliation proposal")
+    };
+    assert_eq!(
+        (gap.space, gap.request, gap.attempt),
+        (b.space, request, waiting.attempt)
+    );
+    assert_eq!(gap.resolution, rtk_proto::Resolution::ConfirmedDone);
+
+    eprintln!("PB4: B's enrolled device renders and confirms the same proposal");
+    let (shown, answer) = controller.confirm(
+        daemon.executable(),
+        "confirm",
+        &serde_json::to_string(&view).unwrap(),
+    );
+    let input: ConfirmRequest = serde_json::from_str(&answer).unwrap();
+    assert_eq!(input.proposal, proposal);
+    let signed = input.confirmation.as_ref().unwrap().decode().unwrap();
+    let devices = completed(
+        daemon
+            .call::<ops::DeviceList>(&PrincipalPageRequest {
+                principal: b.principal,
+                cursor: None,
+                limit: 10,
+            })
+            .await,
+    );
+    let other = devices
+        .items
+        .iter()
+        .find(|d| !d.this_device && d.device == signed.statement.device)
+        .expect("signature from B's enrolled second device");
+    let certificate = other.certificate.decode().unwrap().statement;
+    assert_eq!(certificate.principal, b.principal);
+    let own = daemon.public_bootstrap().identity.certificate.statement;
+    assert_ne!(certificate.device, own.device);
+    assert_ne!(certificate.device_key, own.device_key);
+    let decision = signed.verify(&certificate.device_key).unwrap();
+    assert_eq!(decision.proposal, proposal);
+    assert_eq!(decision.channel, rtk_proto::CeremonyChannel::SeparateDevice);
+    assert_eq!(shown["device"], serde_json::json!(certificate.device));
+    assert!(org_daemons::text(&shown["rendered"]).contains(&request.to_string()));
+    let reply = daemon.call::<ops::Confirm>(&input).await;
+    assert_eq!(
+        reply.reply.outcome(),
+        Some(&Outcome::DurablyQueued),
+        "{reply:?}"
+    );
+    until("the confirmed gap resolution is applied", || async {
+        pending(b, request).await.is_none()
+    })
+    .await;
 }
 
 async fn denied(env: &Env, address: SocketAddr, phone: &common::Identity) {

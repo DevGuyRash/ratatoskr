@@ -3467,7 +3467,11 @@ async fn broker_swaps_live_and_keeps_only_a_healthy_candidate() {
 
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "support/org_daemons.rs"]
+mod org_daemons;
 #[path = "support/provisioned.rs"]
 mod provisioned;
+#[path = "support/second_device.rs"]
+mod second_device;
 #[path = "support/whole_journey.rs"]
 mod whole_journey;
