@@ -3226,6 +3226,17 @@ async fn an_interrupted_extension_is_settled_only_once_after_succession() {
         "ext:grant:output",
     ])
     .await;
+    let (state, config, _) = replacement_config(&env, &remote);
+    let path = config.to_str().unwrap();
+    let (_, candidate) = e
+        .daemon
+        .cli(&["operator", "succession", "--config", path], None)
+        .await;
+    let broker = candidate["broker"].as_str().unwrap();
+    // The group has one administrator. Naming the operator does not give
+    // the operator that administrator's vote.
+    done(&e.daemon, &["space", "successors", &name, "--name", broker]).await;
+    // Bind the extension declaration to the policy generation that names the successor.
     let installation = e.install_namespace("test.net").await;
     let mut k = Keyed {
         e,
@@ -3233,20 +3244,6 @@ async fn an_interrupted_extension_is_settled_only_once_after_succession() {
         fake,
         origin,
     };
-    let (state, config, _) = replacement_config(&env, &remote);
-    let path = config.to_str().unwrap();
-    let (_, candidate) =
-        k.e.daemon
-            .cli(&["operator", "succession", "--config", path], None)
-            .await;
-    let broker = candidate["broker"].as_str().unwrap();
-    // The group has one administrator. Naming the operator does not give
-    // the operator that administrator's vote.
-    done(
-        &k.e.daemon,
-        &["space", "successors", &name, "--name", broker],
-    )
-    .await;
     k.fake
         .queue(rtk_testkit::Disposition::DelayAfter(Duration::from_secs(
             25,

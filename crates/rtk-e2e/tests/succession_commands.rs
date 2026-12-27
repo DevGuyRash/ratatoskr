@@ -122,7 +122,39 @@ async fn journey(env: Env) {
             .unwrap()
             .contains("private notebook")
     );
-    let chat = done(&a, &["dm", &other.principal.to_string()]).await;
+    let peer = other.principal.to_string();
+    let (_, asked) = a.cli(&["dm", &peer], None).await;
+    if asked["reply"]["outcome"] == "ceremony-required" {
+        let mut accepted = false;
+        until("the recipient accepts the direct invitation", async || {
+            let airlock = done(&b, &["airlock", "list"]).await;
+            let held = &airlock["held"][0];
+            if !held.is_null() && !accepted {
+                assert_eq!(held["sender"], json!(owner.principal));
+                assert_eq!(held["direct"], true);
+                let proposal = serde_json::from_value(held["proposal"].clone()).unwrap();
+                let (_, _, yes) = provisioned::confirmed(&b, &kb, other.device, proposal).await;
+                let args = serde_json::to_string(&rtk_api::dto::ConfirmRequest {
+                    proposal,
+                    confirmation: Some(yes),
+                    secret_grants: vec![],
+                })
+                .unwrap();
+                let (_, answer) = b.cli(&["confirm", "--args", &args], None).await;
+                assert!(
+                    answer["reply"]["status"] == "completed"
+                        || answer["reply"]["outcome"] == "durably-queued",
+                    "{answer}"
+                );
+                accepted = true;
+            }
+            a.cli(&["dm", &peer], None).await.1["reply"]["status"] == "completed"
+        })
+        .await;
+    } else {
+        assert_eq!(asked["reply"]["status"], "completed", "{asked}");
+    }
+    let chat = done(&a, &["dm", &peer]).await;
     let space = chat["space"].as_str().unwrap();
     let list = ["space", "successors", space];
     until("the peer joined the direct conversation", async || {
