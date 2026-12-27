@@ -3403,6 +3403,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 Ok(saved.revision)
             })
             .await?;
+        rtk_env::failpoint!("executor.before_attempt_copy")?;
         self.emit_attempt_copy(&log, record).await?;
         rtk_env::failpoint!("executor.pb2")?;
         Box::pin(self.call(log, machine)).await

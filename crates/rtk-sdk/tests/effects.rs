@@ -845,7 +845,7 @@ async fn takeover(op: &str, target: impl Fn(&ExternalFake) -> EffectTarget, mode
     let clock = ManualClock::new(Timestamp::from_millis(start));
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
-    takeover_at(&pki, &clock, &broker, op, target, mode, false).await;
+    takeover_at(&pki, &clock, &broker, op, target, mode, "executor.pb3").await;
 }
 
 async fn takeover_at<P, J>(
@@ -855,11 +855,12 @@ async fn takeover_at<P, J>(
     op: &str,
     target: impl Fn(&ExternalFake) -> EffectTarget,
     mode: ExternalMode,
-    transient_lookup: bool,
+    boundary: &str,
 ) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
+    let transient_lookup = boundary == "lost lookup";
     if op == CHARGE_E2 {
         broker.serve_evidence();
     }
@@ -923,9 +924,9 @@ async fn takeover_at<P, J>(
         .await;
         broker.replay_evidence(&carol.endpoint, space).await;
     } else {
-        failpoints::set("executor.pb3", Action::Error);
+        failpoints::set(boundary, Action::Error);
         assert!(runner.run(&b, space, request, &system).await.is_err());
-        failpoints::remove("executor.pb3");
+        failpoints::remove(boundary);
         b.close().await;
     }
     assert_eq!(fake.counts().performed, 1);
@@ -965,6 +966,13 @@ async fn takeover_at<P, J>(
         replacement = EffectRunner::new(carol.endpoint.clone());
     }
     let outcome = replacement.run(&c, space, request, &system).await.unwrap();
+    if boundary == "executor.pb4" {
+        assert!(matches!(outcome, EffectOutcome::Recovered { .. }));
+        assert_eq!(fake.counts().requests, 1);
+        a.close().await;
+        c.close().await;
+        return;
+    }
     let repeated = op == CHARGE_E2 && mode == ExternalMode::NonConforming;
     assert_eq!(fake.counts().performed, 1 + u64::from(repeated));
     assert_eq!(fake.counts().duplicates, u64::from(repeated));
@@ -1311,6 +1319,28 @@ impl rtk_sdk::ExternalSystem for LoseLookup<'_> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_done_without_content_returns_recovered() {
+    let _serial = FAILPOINTS.lock().await;
+    let clock = ManualClock::new(Timestamp::from_millis(
+        SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis(),
+    ));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    Box::pin(takeover_at(
+        &pki,
+        &clock,
+        &broker,
+        CHARGE_E2,
+        e2_target,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+        "executor.pb4",
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_e2_replacement_resumes_after_a_lost_lookup_on_sqlite() {
     let _serial = FAILPOINTS.lock().await;
     let clock = ManualClock::new(Timestamp::from_millis(
@@ -1327,7 +1357,7 @@ async fn an_e2_replacement_resumes_after_a_lost_lookup_on_sqlite() {
         ExternalMode::Conforming {
             retention: Duration::from_secs(30 * 24 * 3600),
         },
-        true,
+        "lost lookup",
     ))
     .await;
 }
@@ -1351,7 +1381,7 @@ async fn an_e2_replacement_resumes_after_a_lost_lookup_on_postgresql() {
         ExternalMode::Conforming {
             retention: Duration::from_secs(30 * 24 * 3600),
         },
-        true,
+        "lost lookup",
     ))
     .await;
 }
@@ -5243,6 +5273,8 @@ async fn second_holder_with_the_answer_finishes_after_the_third_disappears() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
+    BeforeCopy,
+    LocalOnly,
     ReservedLast,
     Resume,
     Interrupted,
@@ -5305,6 +5337,15 @@ async fn extension_replay_ends_when_a_replacement_reserves_the_last_send() {
     extension_handover(End::ReservedLast).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_before_copy_allows_third_holder_lookup() {
+    extension_handover(End::BeforeCopy).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_after_local_reservation_reopens_on_restart() {
+    extension_handover(End::LocalOnly).await;
+}
+
 fn replay_rows(member: &Member) -> i64 {
     rusqlite::Connection::open(&member.db)
         .unwrap()
@@ -5326,6 +5367,8 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         End::Refused | End::NotSent | End::NotDone => ResultStatus::Failed(Outcome::Failed),
         End::Abandoned => ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None }),
         End::ReservedLast
+        | End::BeforeCopy
+        | End::LocalOnly
         | End::Resume
         | End::Interrupted
         | End::Settled
@@ -5438,7 +5481,10 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         prefix.clone(),
         if matches!(retire, Some(Retirement::Exhausted)) {
             End::Resume
-        } else if matches!(end, End::Resume | End::ReservedLast) {
+        } else if matches!(
+            end,
+            End::Resume | End::ReservedLast | End::BeforeCopy | End::LocalOnly
+        ) {
             End::Interrupted
         } else {
             end
@@ -5457,7 +5503,12 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         fake.queue(Disposition::FailBefore(422));
     } else if matches!(
         end,
-        End::Resume | End::ReservedLast | End::NotDone | End::Abandoned
+        End::Resume
+            | End::ReservedLast
+            | End::BeforeCopy
+            | End::LocalOnly
+            | End::NotDone
+            | End::Abandoned
     ) {
         fake.queue(Disposition::FailBefore(503));
     }
@@ -5487,6 +5538,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
             return;
         }
         assert_eq!((replay_rows(&t.bob), replay_rows(&t.carol)), (1, 1));
+        let epoch = t.bob.endpoint.space_info(space).await.unwrap().epoch;
         match reason {
             Retirement::Settlement => {
                 bob.reconcile(
@@ -5541,6 +5593,20 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
             member.endpoint.space_info(space).await.unwrap();
             assert_eq!(replay_rows(member), 0);
             assert!(member.endpoint.visible_message(copy.message).await.is_err());
+            if matches!(reason, Retirement::Settlement) {
+                let claims = member.endpoint.receipts(copy.message).await.unwrap();
+                assert_eq!(
+                    claims
+                        .iter()
+                        .filter(|r| r.kind() == rtk_proto::ReceiptKind::Burned)
+                        .count(),
+                    0
+                );
+                assert_eq!(
+                    member.endpoint.space_info(space).await.unwrap().epoch,
+                    epoch
+                );
+            }
             assert_eq!(
                 EffectRunner::new(member.endpoint.clone())
                     .known_attempts(space, request)
@@ -5638,7 +5704,12 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
     if marked {
         t.broker.mark_evidence_gap(request);
     }
-    if !marked && !matches!(end, End::Interrupted | End::Resume | End::ReservedLast) {
+    if !marked
+        && !matches!(
+            end,
+            End::Interrupted | End::Resume | End::ReservedLast | End::BeforeCopy | End::LocalOnly
+        )
+    {
         t.c.synchronize_evidence(space).await.unwrap();
         assert!(
             t.carol
@@ -5672,7 +5743,10 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         .open_extension_question(&t.c, space, request, &prefix, retention)
         .await
         .unwrap();
-    if matches!(end, End::Resume | End::ReservedLast) {
+    if matches!(
+        end,
+        End::Resume | End::ReservedLast | End::BeforeCopy | End::LocalOnly
+    ) {
         let permit = question.unwrap();
         let saved = replacement
             .extension_replay(&t.c, &permit)
@@ -5682,13 +5756,67 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         assert_eq!(saved.2, 1);
         let mut system = system;
         system.2 = End::Resume;
-        if end == End::ReservedLast {
+        if end != End::Resume {
             assert_eq!(replay_rows(&t.carol), 1);
-            failpoints::set("executor.pb2", Action::Error);
+            let boundary = match end {
+                End::LocalOnly => "executor.pb1",
+                End::BeforeCopy => "executor.before_attempt_copy",
+                _ => "executor.pb2",
+            };
+            failpoints::set(boundary, Action::Error);
             let stopped = replacement.resume_extension(&t.c, &permit, &system).await;
-            failpoints::remove("executor.pb2");
+            failpoints::remove(boundary);
             assert!(stopped.is_err());
             assert_eq!(fake.counts().requests, 1);
+            if end == End::BeforeCopy {
+                t.c.close().await;
+                t.clock.advance(DurationMs::from_mins(11));
+                t.alice.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+                let a = BrokerClient::start(t.alice.endpoint.clone(), t.broker.connector());
+                a.connected(WAIT).await.unwrap();
+                eventually(&t.alice.endpoint, || async {
+                    t.alice
+                        .endpoint
+                        .request_snapshot(space, request)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .claim
+                        .is_some_and(|(d, g, _)| d == t.carol.device && g == Generation(2))
+                })
+                .await;
+                let third = EffectRunner::new(t.alice.endpoint.clone());
+                assert!(
+                    third
+                        .open_extension_question(&a, space, request, &prefix, retention)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                a.close().await;
+                return;
+            }
+            if end == End::LocalOnly {
+                drop(replacement);
+                t.c.close().await;
+                t.carol.reopen(&t.pki).await;
+                let c = BrokerClient::start(t.carol.endpoint.clone(), t.broker.connector());
+                c.connected(WAIT).await.unwrap();
+                c.synchronize_evidence(space).await.unwrap();
+                let runner = EffectRunner::new(t.carol.endpoint.clone());
+                let permit = runner
+                    .open_extension_question(&c, space, request, &prefix, retention)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    runner.resume_extension(&c, &permit, &system).await.unwrap(),
+                    EffectOutcome::Done { .. }
+                ));
+                assert_eq!((fake.counts().requests, fake.counts().performed), (2, 1));
+                c.close().await;
+                return;
+            }
             assert_eq!(replay_rows(&t.carol), 0);
             assert_eq!(
                 replacement
@@ -6412,5 +6540,45 @@ async fn replay_refuses_a_reconciliation_with_another_devices_posture() {
             .is_some()
     );
     t.a.close().await;
+    t.c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closed_round_does_not_charge_duplicates_to_the_next() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3181, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, CHARGE_E2, 7).await;
+
+    let runner = EffectRunner::new(t.bob.endpoint.clone());
+    runner
+        .claim(&t.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        fake.queue(Disposition::FailBefore(503));
+        failpoints::set("executor.pb3", Action::Error);
+        let stop = runner.run(&t.b, space, request, &system).await;
+        failpoints::remove("executor.pb3");
+        assert!(stop.is_err());
+    }
+    assert_eq!(runner.duplicates(space, request).await.unwrap(), 1);
+    t.a.synchronize_evidence(space).await.unwrap();
+    reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedNotDone)
+        .await
+        .unwrap();
+    t.b.synchronize_evidence(space).await.unwrap();
+    assert!(matches!(
+        runner.run(&t.b, space, request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(runner.duplicates(space, request).await.unwrap(), 0);
+    t.a.close().await;
+    t.b.close().await;
     t.c.close().await;
 }
