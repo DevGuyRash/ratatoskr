@@ -595,21 +595,9 @@ async fn a_snapshot_takes_no_control() {
     let world = world().await;
     let (space, message) = space_with_message(&world, "beside a control").await;
     let endpoint = &world.alice.endpoint;
-    let stop = (
-        rtk_sdk::AndonScope::Space,
-        rtk_proto::AndonControl::StopExecution,
-        false,
-    );
-    let mut control = rtk_sdk::Compose::new(
-        space,
-        endpoint.space_info(space).await.unwrap().main_thread,
-        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-            name: "rtk-sdk.andon/2".into(),
-            body: rtk_codec::to_vec(&stop).unwrap(),
-        }),
-    );
-    control.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
-    let control = endpoint.send(control).await.unwrap();
+    let allows = rtk_proto::DerivativeValue::Allow;
+    let control = endpoint.publish_derivative_consent(space, allows).await;
+    let control = control.unwrap();
     let seq = world.client.wait_accepted(control, WAIT).await.unwrap();
     common::eventually(endpoint, || async {
         endpoint.space_info(space).await.unwrap().cursor >= seq

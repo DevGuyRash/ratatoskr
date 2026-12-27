@@ -279,8 +279,8 @@ impl Endpoint {
         })
         .await
     }
-    /// Use canonical `ArchivePlan` arguments in an approved `declassify` request. A control is no source, and
-    /// so neither is a summary: its header does not say when its content goes (`docs/FOLLOWUPS.md`).
+    /// Use canonical `ArchivePlan` arguments in an approved `declassify` request. A control is no source,
+    /// nor then is a summary: its header does not say when its content goes (`docs/FOLLOWUPS.md`).
     pub async fn archive_system(&self, plan: ArchivePlan) -> Result<ArchiveSystem> {
         if plan.sources.is_empty() {
             return Err(Outcome::Malformed.into());

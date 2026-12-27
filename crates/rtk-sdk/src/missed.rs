@@ -10,8 +10,8 @@
 //!   nothing and it vouches for its state to nobody. What it lacks beside that holds nothing up.
 //!   People go on in either case. The header does not say whether a control belongs to the space's
 //!   state, so the device asks for a copy of everything it lacks.
-//! * **What says in its header when it goes is no gap.** It is void for everybody
-//!   ([`state_control::names_its_end`]), so nobody can make a control that only some can read.
+//! * **What says in its header when it goes is no gap.** A control that all have to read is void for
+//!   everybody then ([`state_control::names_its_end`]), so nobody can make one that only some can read.
 //! * **A control it read and cannot judge counts as one it lacks.** That is a grant where it may lack
 //!   an earlier certificate of the issuing device ([`lacks_key_of`]): one from before that member could
 //!   restrict anybody is no hole. Everything else that rights follow from is one. So as long as there
@@ -409,7 +409,7 @@ pub(crate) fn note(
     };
     // What an earlier hole changed may have given its sender the right.
     let behind = hole(ctx.tx, space)?.is_some();
-    // The header shows that it was void for everybody.
+    // The header shows that it was void for everybody, or nothing that all have to read.
     if sender.is_some() && state_control::names_its_end(&header.statement) {
         return Ok(());
     }

@@ -6,12 +6,12 @@ use damage::{Damage, DamagedBody, DamagedCall};
 use rtk_crypto::KeyStore;
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{
-    AndonControl, ApprovalDecision, Audience, CeremonyChannel, CeremonyDecision, ControlPayload,
-    DerivativeValue, Payload, PrincipalKind, Signed, TextPayload,
+    ApprovalDecision, Audience, CeremonyChannel, CeremonyDecision, DerivativeValue, Payload,
+    PrincipalKind, Signed, TextPayload,
 };
 use rtk_sdk::{
-    AndonScope, ArchiveId, ArchivePackage, ArchivePlan, AuthorityRules, BrokerClient, Compose,
-    EffectOutcome, EffectRunner, ExternalSystem, RequestSpec, SdkError, SpaceKind,
+    ArchiveId, ArchivePackage, ArchivePlan, AuthorityRules, BrokerClient, Compose, EffectOutcome,
+    EffectRunner, ExternalSystem, RequestSpec, SdkError, SpaceKind,
 };
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, SpaceId, WakeLevel};
 use std::collections::BTreeSet;
@@ -117,6 +117,7 @@ where
         .await
         .unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
+    let control = alice.endpoint.sent_ref(id).await.unwrap();
     let mut sources = Vec::new();
     for text in ["archive erased canary", "archive surviving canary"] {
         let mut message = Compose::new(
@@ -157,26 +158,8 @@ where
         custodians: vec![consent_a, consent_b],
     };
     // A control names no ceiling although the space's ends it, so none is archived.
-    let mut control = Compose::new(
-        space,
-        thread,
-        Payload::Control(ControlPayload::Domain {
-            name: "rtk-sdk.andon/2".into(),
-            body: rtk_codec::to_vec(&(AndonScope::Space, AndonControl::StopExecution, false))
-                .unwrap(),
-        }),
-    );
-    control.derivative_policy.snapshot = DerivativeValue::Allow;
-    let control = alice.endpoint.send(control).await.unwrap();
-    let seq = a.wait_accepted(control, WAIT).await.unwrap();
-    eventually(&bob.endpoint, || async {
-        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
-    })
-    .await;
     let mut with_control = plan.clone();
-    with_control
-        .sources
-        .push(alice.endpoint.sent_ref(control).await.unwrap());
+    with_control.sources.push(control);
     let refused = bob.endpoint.archive_system(with_control).await;
     assert_eq!(refused.err().unwrap().outcome(), Outcome::PolicyDenied);
     let system = ObservedArchive {
