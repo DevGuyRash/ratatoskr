@@ -2271,3 +2271,77 @@ async fn child_leases_are_checked_when_the_parent_cancellation_arrives() {
     life.gone(1, second).await;
     life.close().await;
 }
+
+/// §14.4. Retrying the parent's cancellation can supply the first
+/// sequenced evidence that a child's executor no longer holds a lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_parent_cancellation_rechecks_outstanding_child_leases() {
+    use rtk_delivery::{CancellationState, SafetyCommand, SafetyView};
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let space = life.space();
+    let parent = life.ask(242, None).await;
+    let child = life.ask_under(243, None, Some(parent)).await;
+    let input = life
+        .about(
+            0,
+            child,
+            "still working",
+            Some(BurnTrigger::OnOperationalClose),
+            None,
+        )
+        .await;
+    let worker = life.f.members[1].endpoint();
+    let owner = life.f.members[0].endpoint();
+    until(async || worker.body(input).await.is_ok()).await;
+    let claim = worker
+        .claim_for(
+            space,
+            life.thread().await,
+            child,
+            rtk_types::Generation(1),
+            DurationMs::from_secs(8),
+        )
+        .await
+        .unwrap();
+    life.accepted(1, claim).await;
+    let cancel = async |reason: &str| {
+        let id = owner
+            .safety_control(
+                space,
+                SafetyCommand::Cancel {
+                    request: parent,
+                    cleanup: vec![],
+                    reason: reason.into(),
+                },
+            )
+            .await
+            .unwrap();
+        life.accepted(0, id).await;
+    };
+    cancel("stop").await;
+    assert!(worker.body(input).await.is_ok());
+    assert!(life.host(input).await.is_some());
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    assert!(worker.body(input).await.is_ok());
+    cancel("lease expired").await;
+    until(async || life.host(input).await.is_none()).await;
+    life.gone(1, input).await;
+    for member in [owner, worker] {
+        assert_eq!(
+            member
+                .request_snapshot(space, child)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            rtk_delivery::RequestState::OperationallyClosed
+        );
+        let Some(SafetyView::Cancellation(done)) = member.cancellation(space, child).await.unwrap()
+        else {
+            panic!("missing cancellation")
+        };
+        assert_eq!(done.state(), CancellationState::CleanedUp);
+    }
+    life.close().await;
+}
