@@ -103,7 +103,7 @@ async fn notify_preview(
 }
 
 async fn journey(env: Env) {
-    let (mut people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
+    let (mut people, mut old, remote) = provisioned::direct_pair(&env).await;
     let mut b = people.pop().unwrap();
     let mut a = people.pop().unwrap();
     let ka = provisioned::device_key(&mut a).await;
@@ -574,6 +574,7 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
             None,
         )
         .await;
+    assert_eq!(offer["broker"], id, "{offer}");
     let path = env.path("group-offer.json");
     fs::write(&path, serde_json::to_vec(&offer).unwrap()).unwrap();
     let file = path.to_str().unwrap();
