@@ -1259,6 +1259,11 @@ where
         .await
         .unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
+    alice
+        .endpoint
+        .publish_managed_policy(&a, space)
+        .await
+        .unwrap();
     let file = alice
         .endpoint
         .prepare_attachment(

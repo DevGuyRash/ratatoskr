@@ -177,6 +177,11 @@ async fn stored_cards_need_a_confirmed_end_and_outlive_the_message_ceiling() {
         .await
         .unwrap();
     world.client.wait_accepted(id, WAIT).await.unwrap();
+    alice
+        .endpoint
+        .publish_managed_policy(&world.client, space)
+        .await
+        .unwrap();
     let carol = Member::enroll(&world.pki, 9771, PrincipalKind::Human).await;
     introduce(alice, &carol).await;
     let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();

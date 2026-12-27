@@ -1347,13 +1347,29 @@ async fn burn_after_queueing(env: Env) {
     }
     let last = send_text(&mut alice, space, 1, b"burned last").await;
     items_through(&mut alice, last.annotation.statement.seq.0, WAIT).await;
-    let register_rows = env
-        .query_count(
-            Db::Primary,
-            "SELECT count(*) FROM registers WHERE space_id = $1",
-            &[SqlParam::Bytes(space.as_bytes().to_vec())],
-        )
-        .await;
+    // Other space-wide registers can appear during the first burn.
+    // Check the actual candidate and history rows for these messages.
+    let rows = |label: &str| {
+        let mut params = vec![SqlParam::Bytes(space.as_bytes().to_vec())];
+        for accepted in std::iter::once(&early).chain(&later).chain([&last]) {
+            let mut bytes = Vec::new();
+            rtk_codec::write_bytes(&mut bytes, label.as_bytes());
+            rtk_codec::write_bytes(
+                &mut bytes,
+                &accepted.annotation.statement.seq.0.to_be_bytes(),
+            );
+            params.push(SqlParam::Bytes(rtk_crypto::sha256(&bytes).to_vec()));
+        }
+        params
+    };
+    let candidates = rows("delivery-candidates");
+    let history = rows("delivery-history");
+    let keys = (2..=candidates.len())
+        .map(|n| format!("${n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let query = format!("SELECT count(*) FROM registers WHERE space_id=$1 AND key IN ({keys})");
+    assert_eq!(env.query_count(Db::Primary, &query, &candidates).await, 72);
     // Every burn is acknowledged before Bob fetches anything.
     open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &early)).await).unwrap();
     for accepted in &later {
@@ -1361,16 +1377,8 @@ async fn burn_after_queueing(env: Env) {
             .unwrap();
     }
     open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &last)).await).unwrap();
-    assert_eq!(
-        env.query_count(
-            Db::Primary,
-            "SELECT count(*) FROM registers WHERE space_id = $1",
-            &[SqlParam::Bytes(space.as_bytes().to_vec())]
-        )
-        .await,
-        register_rows - 72,
-        "each burn removes its candidate list and retains the journaled history"
-    );
+    assert_eq!(env.query_count(Db::Primary, &query, &candidates).await, 0);
+    assert_eq!(env.query_count(Db::Primary, &query, &history).await, 72);
 
     if let Some(primary) = &counter {
         primary.take_reads();
@@ -5122,11 +5130,11 @@ async fn restored_upload(env: Env) {
     clock.advance(DurationMs::from_secs(5));
     let broker = env.start(start()).await;
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
-    let spec = Spec {
-        policy_generation: Generation(2),
-        ..Spec::text()
-    };
     for (file, floor, cap) in [(short, 0, 2), (blob, 8, 10)] {
+        let spec = Spec {
+            policy_generation: Generation(2),
+            ..Spec::text()
+        };
         let header = altered_header(&owner, space, &spec, b"later", |h| {
             h.retention_class = rtk_types::RetentionClass::new(
                 DurationMs::from_secs(floor),
