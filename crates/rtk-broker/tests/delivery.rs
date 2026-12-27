@@ -182,7 +182,10 @@ async fn a_delivery_and_a_request_that_both_renew_the_session_go_on() {
     let before = primary.standing_reads(standing);
     send_text(&mut sender, space, 1, b"waits").await;
     // The sender subscribes too. Finish its delivery before either lease can expire.
-    assert_eq!(items(&mut sender, 1, WAIT).await[0].body().unwrap(), b"waits");
+    assert_eq!(
+        items(&mut sender, 1, WAIT).await[0].body().unwrap(),
+        b"waits"
+    );
     let deadline = tokio::time::Instant::now() + WAIT;
     let delivery = loop {
         let last = primary.standing(standing);
