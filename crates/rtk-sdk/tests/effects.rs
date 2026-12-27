@@ -4099,6 +4099,7 @@ async fn reconciliation_adoption_and_log_reads_check_the_stored_signatures() {
 async fn an_inbox_names_the_unknown_effect_of_whoever_took_a_request_over() {
     let _serial = FAILPOINTS.lock().await;
     let t = team(4171, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
     let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
@@ -4128,8 +4129,9 @@ async fn an_inbox_names_the_unknown_effect_of_whoever_took_a_request_over() {
         .unwrap();
     t.broker.replay_evidence(&t.carol.endpoint, t.space).await;
     failpoints::set("executor.pb3", Action::Error);
-    assert!(carol.run(&t.c, t.space, request, &system).await.is_err());
+    let interrupted = carol.run(&t.c, t.space, request, &system).await;
     failpoints::remove("executor.pb3");
+    assert!(interrupted.is_err(), "{interrupted:?}");
     assert_eq!(fake.counts().performed, 1);
     let attempt = carol
         .journaled_attempt(t.space, request)
@@ -5537,7 +5539,7 @@ async fn extension_case(end: End, marked: bool) {
                         .is_none()
                 );
             }
-            if end == End::Interrupted {
+            if !marked && end == End::Interrupted {
                 let saved = replacement
                     .extension_replay(&t.c, &permit)
                     .await
