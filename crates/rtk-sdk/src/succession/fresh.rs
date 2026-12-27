@@ -2,7 +2,9 @@
 //! Reports can travel in any order. Only a separated confirmation makes a
 //! vote. Neither a report nor a vote is consent to join the new group.
 mod admission;
+mod home;
 pub(crate) use admission::{agreed_add, agreed_snapshot, consume, handover, invited};
+pub(crate) use home::{record_home, require_home};
 mod rules;
 use super::{INSPECTION_LIFETIME, VOTE, ballot_ready, membership, refused};
 use crate::endpoint::Ctx;

@@ -1230,7 +1230,7 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
-    fs::remove_file(state.join("broker.seed")).unwrap();
+    succession::separate_home(&env, &state).await;
     b.restart().await;
     if different {
         assert_eq!(
@@ -1658,6 +1658,31 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         drop(b.process.take());
     }
     let organizer = founder.as_mut().unwrap_or(&mut a);
+    // A new agreement cannot by itself authorize retiring the old log.
+    let unavailable = recovery_step(organizer, opening).await;
+    assert_eq!(
+        unavailable["outcome"], "policy-input-stale",
+        "{unavailable}"
+    );
+    assert!(unavailable["reason"].as_str().unwrap().contains("home"));
+    let check_old = [
+        "operator",
+        "succession",
+        "--config",
+        config,
+        "--space",
+        name,
+    ];
+    let (_, still) = organizer.cli(&check_old, None).await;
+    assert_eq!(still["through"], offer["through"]);
+    assert_eq!(still["agreed_destination"], next, "{still}");
+    let home = succession::home_service(&env, organizer, 0).await;
+    if delayed {
+        succession::expired_before_retirement(organizer, &next, config, &file).await;
+        let (_, intact) = organizer.cli(&check_old, None).await;
+        assert_eq!(intact["through"], offer["through"]);
+        assert_eq!(intact["agreed_destination"], next, "{intact}");
+    }
     let ready = succession::open_after_stops(organizer, name, &next, &file, config).await;
     if !team {
         let kept = done(organizer, &["state", "read", "--args", &read(name)]).await;
@@ -1669,14 +1694,34 @@ async fn fresh_journey(env: Env, team: bool, different: bool) {
         .cli(&["send", "--space", name, "--text", "retired"], None)
         .await;
     assert_eq!(blocked["reply"]["status"], "reported", "{blocked}");
-    let (_new, _, mode) = Process::broker(
+    drop(home);
+    let elapsed = if delayed { succession::SIX_MINUTES } else { 0 };
+    let (_new, _, mode) = Process::broker_at(
         std::path::Path::new(config),
         &env.path("captures"),
         None,
         false,
+        elapsed,
     )
     .await;
     assert_eq!(mode, "Serving");
+    let _returned = if delayed {
+        organizer.restart_at(elapsed).await;
+        let args = json!({"step":"admit","offer":answers[0].1});
+        let mut blocked = Value::Null;
+        until("expired home check stops admission", async || {
+            blocked = recovery_step(organizer, args.clone()).await;
+            assert_ne!(blocked["status"], "completed", "{blocked}");
+            blocked["outcome"] == "policy-input-stale"
+                && blocked["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("home"))
+        })
+        .await;
+        Some(succession::home_service(&env, organizer, elapsed).await)
+    } else {
+        None
+    };
     let mut welcomes = Vec::new();
     for (principal, answer) in answers {
         let point = delayed.then_some(if principal == alice.principal {

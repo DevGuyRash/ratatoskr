@@ -1961,7 +1961,11 @@ async fn run_session<T: FrameTransport>(
                             .exists(crate::native_broker::PUBLISHED_SPACE, space.as_bytes())?)
                 })
                 .await?;
-        if !unpublished && (pair || endpoint.startup_state() == crate::StartupState::Synchronizing)
+        let fresh = endpoint
+            .run(move |ctx| crate::succession::is_fresh_group(ctx.tx, space))
+            .await?;
+        if !unpublished
+            && (pair || fresh || endpoint.startup_state() == crate::StartupState::Synchronizing)
         {
             let (nonce, query) = endpoint
                 .run(move |ctx| {

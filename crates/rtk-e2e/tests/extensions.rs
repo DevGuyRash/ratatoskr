@@ -3338,7 +3338,11 @@ async fn interrupted_extension(
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
-    fs::remove_file(state.join("broker.seed")).unwrap();
+    if fresh && !missing {
+        succession::separate_home(&env, &state).await;
+    } else {
+        fs::remove_file(state.join("broker.seed")).unwrap();
+    }
     k.e.daemon.restart().await;
     let (_, offer) =
         k.e.daemon
@@ -3470,6 +3474,7 @@ async fn interrupted_extension(
                 answers.push((*principal, offer["result"]["handovers"][0]["text"].clone()));
             }
             drop(people[2].process.take());
+            let _home = succession::home_service(&env, daemon, 0).await;
             let opened = succession::open_after_stops(daemon, &name, dest, &file, path).await;
             let (initial, _, _) =
                 support::Process::broker(&config, &env.path("captures"), None, false).await;

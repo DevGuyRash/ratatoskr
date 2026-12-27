@@ -407,6 +407,22 @@ fn feed_spaces(ctx: &Ctx<'_>, at: Option<&Partner>, only: Option<SpaceId>) -> Re
     Ok(spaces)
 }
 
+fn feed_cursors(
+    ctx: &Ctx<'_>,
+    at: Option<&Partner>,
+    only: Option<SpaceId>,
+    spaces: &[SpaceId],
+) -> Result<Vec<FeedCursor>> {
+    let cursors = ctx
+        .tx
+        .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(at))?
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|cursor| queried(cursor, spaces, only))
+        .collect();
+    Ok(cursors)
+}
+
 /// What the next round of the feeds asks for: everything after what was applied of them.
 fn feed_query(
     ctx: &mut Ctx<'_>,
@@ -414,13 +430,7 @@ fn feed_query(
     only: Option<SpaceId>,
 ) -> Result<rtk_broker::endpoint_feeds::FeedQuery> {
     let spaces = feed_spaces(ctx, at, only)?;
-    let cursors = ctx
-        .tx
-        .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(at))?
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|cursor| queried(cursor, &spaces, only))
-        .collect();
+    let cursors = feed_cursors(ctx, at, only, &spaces)?;
     Ok(rtk_broker::endpoint_feeds::FeedQuery {
         nonce: ctx.random(),
         device: ctx.inner.device,
@@ -465,7 +475,7 @@ pub(crate) async fn take_feeds(
         rtk_codec::from_slice(&answer.body)?;
     endpoint
         .run(move |ctx| {
-            let round = apply_feed_snapshot(ctx, at.as_ref(), only, &query, &snapshot)?;
+            let round = apply_feed_snapshot(ctx, at.as_ref(), only, &query, &snapshot, None)?;
             let mut waiting = false;
             for space in &query.spaces {
                 waiting |= ctx.tx.exists("burn-sync-error", space.as_bytes())?
@@ -527,6 +537,49 @@ pub(crate) async fn refresh_authority(
     Ok(waiting)
 }
 
+/// A fresh group may need the original home while its source has no
+/// writer. Ask only for non-space scopes. Never advance any space's
+/// cursors, enable the outbox or mark device-wide resync complete.
+pub(crate) async fn read_organizer_home(
+    client: &crate::BrokerClient,
+    dest: SpaceId,
+    agreement: [u8; 32],
+) -> Result<()> {
+    use rtk_broker::endpoint_feeds::{FeedQuery, FeedSnapshot};
+    if client.successor_space.is_some() {
+        return Err(Outcome::Fenced.into());
+    }
+    for _ in 0..FEED_ROUNDS {
+        let (query, frame) = client
+            .endpoint
+            .run(move |ctx| {
+                let query = FeedQuery {
+                    device: ctx.inner.device,
+                    nonce: agreement,
+                    spaces: vec![],
+                    cursors: feed_cursors(ctx, None, None, &[])?,
+                };
+                let cap = rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+                let frame =
+                    crate::client::domain_frame(ctx, cap, "endpoint.feeds".into(), query.clone())?;
+                Ok((query, frame))
+            })
+            .await?;
+        let answer = client.domain(frame).await?;
+        let snapshot: rtk_proto::Signed<FeedSnapshot> = rtk_codec::from_slice(&answer.body)?;
+        let round = client
+            .endpoint
+            .run(move |ctx| apply_feed_snapshot(ctx, None, None, &query, &snapshot, Some(dest)))
+            .await?;
+        if matches!(round, FeedRound::Complete) {
+            return Ok(());
+        }
+    }
+    Err(Outcome::PolicyInputStale.into())
+}
+
 /// Apply one broker-signed feed snapshot and persist its cursors in the same transaction.
 /// Revocations and burns journaled after the cursors are recorded; heads (and with them the
 /// freshness gate) advance only when the snapshot read every scope through its head.
@@ -536,6 +589,7 @@ fn apply_feed_snapshot(
     only: Option<SpaceId>,
     query: &rtk_broker::endpoint_feeds::FeedQuery,
     snapshot: &rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot>,
+    organizer: Option<SpaceId>,
 ) -> Result<FeedRound> {
     let sequencer = match only {
         Some(space) => crate::succession::current(ctx.tx, space)?.ok_or(Outcome::Fenced)?,
@@ -562,7 +616,7 @@ fn apply_feed_snapshot(
         .unwrap_or_default();
     // A space came in since, or came back with a fresh leaf. The answer is dated after that and says
     // nothing of it (§4.6 step 5): ask again.
-    if feed_spaces(ctx, at, only)? != query.spaces {
+    if organizer.is_none() && feed_spaces(ctx, at, only)? != query.spaces {
         return Ok(FeedRound::Raced);
     }
     // Another refresh applied newer cursors since this query was built; ask again from them.
@@ -601,7 +655,16 @@ fn apply_feed_snapshot(
         // Two commands read at the same time, and the later answer was applied first. This one is no
         // step back of the broker's, and what it says is older than what is held: ask again.
         let read_at = feeds.statement.revocation_head.map(|(_, at)| at);
-        if let Some(space) = only {
+        if let Some(dest) = organizer {
+            let home = snapshot.home.as_ref().ok_or(Outcome::PolicyInputStale)?;
+            crate::succession::record_home(
+                ctx,
+                dest,
+                query.nonce,
+                home,
+                feeds.verify(&sequencer)?,
+            )?;
+        } else if let Some(space) = only {
             crate::facts::apply_appointed_feeds(ctx, space, feeds.verify(&sequencer)?)?;
         } else {
             if crate::facts::overtaken(ctx, &feeds.statement, at)? {
@@ -656,7 +719,9 @@ fn apply_feed_snapshot(
     stored.sort_by_key(|cursor| cursor.scope);
     ctx.tx.put(FEED_CURSORS, &cursors_of(at), &stored)?;
     if snapshot.feeds.is_some() {
-        crate::receive::retry_waiting(ctx)?;
+        if organizer.is_none() {
+            crate::receive::retry_waiting(ctx)?;
+        }
         Ok(FeedRound::Complete)
     } else {
         Ok(FeedRound::Partial)

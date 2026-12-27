@@ -441,7 +441,17 @@ async fn recover(
             let space = offer.invitation.statement.space;
             let person = offer.certificate.statement.principal;
             let client = runtime.sequencer_for(space).await?;
-            let welcome=endpoint.admit_fresh(&client,offer).await.map_err(|e| match e.outcome(){
+            let mut admission = endpoint.admit_fresh(&client, offer.clone()).await;
+            if matches!(&admission, Err(e) if e.outcome() == Outcome::PolicyInputStale)
+                && endpoint
+                    .opening_home_due(space)
+                    .await
+                    .map_err(fresh_error)?
+            {
+                runtime.refresh_opening_home(space).await?;
+                admission = endpoint.admit_fresh(&client, offer).await;
+            }
+            let welcome=admission.map_err(|e| match e.outcome(){
                 Outcome::PolicyInputStale => Error::refused(e.outcome(),"Ask the operator for current authority feeds and verified member records. Wait for the replacement to connect, then repeat admit."),
                 Outcome::NotAdmitted|Outcome::PolicyDenied=>Error::refused(e.outcome(),"Use a current consent from the exact device on the agreed list. A removed person cannot reuse this appointment."),
                 _=>domain(e)
@@ -496,7 +506,12 @@ async fn recover(
         }
         SpaceRecoverRequest::Opening { space } => {
             runtime.require_succession_route()?;
-            let opening = endpoint.fresh_opening(space).await.map_err(|e| match e.outcome() {
+            let mut result = endpoint.fresh_opening(space).await;
+            if matches!(&result, Err(e) if e.outcome() == Outcome::PolicyInputStale) {
+                runtime.refresh_opening_home(space).await?;
+                result = endpoint.fresh_opening(space).await;
+            }
+            let opening = result.map_err(|e| match e.outcome() {
                 Outcome::NotFound => Error::refused(e.outcome(), "Run invitations on the organizer's device before requesting the opening."),
                 Outcome::PolicyDenied | Outcome::NotAdmitted => Error::refused(e.outcome(), "Ask the organizer named in the confirmation to run opening on the device that agreed to this membership."),
                 _=>fresh_error(e),

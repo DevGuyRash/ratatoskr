@@ -618,6 +618,39 @@ pub(crate) fn accepted(
     Ok(Some(signed.statement))
 }
 
+/// A complete, non-space feed response for this device and agreement.
+/// It supplies no membership or signing authority. The receipt can be
+/// checked independently without exporting the home journal cursors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeCheck {
+    pub agreement: [u8; 32],
+    pub device: DeviceId,
+    pub at: Timestamp,
+}
+impl Statement for HomeCheck {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.home/1", KeyClass::Broker)
+    }
+}
+
+impl HomeCheck {
+    /// All three inputs came from the same observation.
+    pub fn current(&self, agreement: [u8; 32], device: DeviceId, now: Timestamp) -> bool {
+        use rtk_types::defaults::{
+            BURN_SYNC_MAX_STALENESS, KT_MAX_STALENESS, REVOCATION_FEED_FRESHNESS,
+        };
+        self.agreement == agreement
+            && self.device == device
+            && [
+                REVOCATION_FEED_FRESHNESS,
+                BURN_SYNC_MAX_STALENESS,
+                KT_MAX_STALENESS,
+            ]
+            .iter()
+            .all(|age| self.at.is_fresh(now, *age))
+    }
+}
+
 /// Only the consenting organizer can bind the agreed destination to the
 /// new public policy commitment and main thread. No MLS secret is exported.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -626,7 +659,23 @@ pub struct Opening {
     pub agreement: [u8; 32],
     pub device: DeviceId,
     pub binding: [u8; 32],
+    pub home: Signed<HomeCheck>,
 }
+
+impl Opening {
+    /// Check at the old writer's retirement, even on a later Welcome.
+    pub fn check_home(&self, key: &VerifyingKey, at: Timestamp) -> BrokerResult<()> {
+        if !self
+            .home
+            .verify(key)?
+            .current(self.agreement, self.device, at)
+        {
+            return Err(crate::BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        Ok(())
+    }
+}
+
 impl Statement for Opening {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.succession.opening/1", KeyClass::Device)

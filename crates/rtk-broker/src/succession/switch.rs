@@ -25,7 +25,13 @@ pub(super) struct Cut {
 }
 
 impl Cut {
-    pub(super) async fn retire<T: SequencedTxn>(&self, tx: &mut T) -> BrokerResult<()> {
+    pub(super) async fn retire<T: SequencedTxn>(
+        &self,
+        tx: &mut T,
+        home: &VerifyingKey,
+        at: Timestamp,
+    ) -> BrokerResult<()> {
+        self.opening.statement.check_home(home, at)?;
         let mut saved = self.clone();
         for (name, slice) in &mut saved.header.budgets {
             *slice = crate::budget::remaining(tx, name, slice).await?;

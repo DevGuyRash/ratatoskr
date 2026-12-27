@@ -24,7 +24,11 @@ struct Opening {
 
 /// The archive binds the principal and the device that actually agreed.
 /// Other devices of that person need their own ordinary admission later.
-fn agreed_device(ctx: &Ctx<'_>, id: SpaceId, principal: PrincipalId) -> Result<DeviceId> {
+pub(super) fn agreed_device(
+    ctx: &Ctx<'_>,
+    id: SpaceId,
+    principal: PrincipalId,
+) -> Result<DeviceId> {
     let saved: Archive = ctx
         .tx
         .get(ARCHIVE, id.as_bytes())?
@@ -398,6 +402,7 @@ impl Endpoint {
                 .ok_or(Outcome::NotFound)?;
             let group = &saved.planned;
             let statement = rtk_broker::succession::fresh::Opening {
+                home: super::require_home(ctx, &plan)?,
                 source: plan.statement.space,
                 device: ctx.inner.device,
                 agreement: super::agreement_id(&plan)?,
@@ -445,6 +450,9 @@ fn activate(
     let issuer =
         crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, plan.organizer, device)?;
     let opening = ready.opening.verify(&issuer)?;
+    opening
+        .check_home(&ctx.inner.trust.broker, ready.at)
+        .map_err(super::refused)?;
     if plan.destination != dest
         || ready.generation != plan.statement.generation
         || ready.at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)

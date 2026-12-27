@@ -1348,6 +1348,43 @@ impl EndpointRuntime {
         Ok(())
     }
 
+    /// The home authority can be restored separately from the retired
+    /// sequencer (§§5.1, 18.4). This one request never enables subscription
+    /// or transmission for the old space, or adopts a new identity root.
+    pub(crate) async fn refresh_opening_home(&self, destination: rtk_types::SpaceId) -> Result<()> {
+        let missing = || {
+            Error::refused(
+                Outcome::PolicyInputStale,
+                "The organizer needs current home authority. Ask the operator to restore the original home service and supply succession-home.rce, then repeat this step with the same agreements.",
+            )
+        };
+        let original = load_remote_provision(&self.state_dir)?.ok_or_else(missing)?;
+        let bytes =
+            std::fs::read(self.state_dir.join("succession-home.rce")).map_err(|_| missing())?;
+        let home = decode_remote_provision(&bytes)?;
+        if home.broker != original.broker || home.anchor != original.anchor {
+            return Err(Error::denied(
+                "Ask the operator for the home service with the original broker and organization keys. The replacement cannot act as home.",
+            ));
+        }
+        let route = provisioned_route(home, None).await?;
+        let client = rtk_sdk::BrokerClient::start_bootstrap(
+            self.endpoint.clone(),
+            routed_connector(&route)?,
+        );
+        let check = async {
+            client.connected(std::time::Duration::from_secs(5)).await?;
+            client.check_opening_home(destination).await
+        }
+        .await;
+        let _ = client.stop().await;
+        check.map_err(|e| match e.outcome() {
+            Outcome::PolicyDenied | Outcome::NotAdmitted | Outcome::SignatureInvalid => Error::refused(e.outcome(),
+                "Home could not confirm the organizer's authority. Ask the operator to verify the original directory, device and revocation journals."),
+            _ => missing(),
+        })
+    }
+
     async fn successor_route(&self, space: rtk_types::SpaceId) -> Result<RemoteRoute> {
         let provision = match self.endpoint.pair_service(space).await.map_err(domain)? {
             Some(pin) => pin.service,

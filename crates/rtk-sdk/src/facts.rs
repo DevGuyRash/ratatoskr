@@ -1901,6 +1901,16 @@ pub(crate) fn apply_scoped_feeds(
     })
 }
 
+pub(crate) fn check_log_head(previous: Option<KtTreeHead>, kt: KtTreeHead) -> Result<()> {
+    if let Some(old) = previous
+        && (kt.tree_size < old.tree_size
+            || (kt.tree_size == old.tree_size && kt.root_hash != old.root_hash))
+    {
+        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    }
+    Ok(())
+}
+
 fn apply_heads(
     ctx: &Ctx<'_>,
     signed: Signed<AuthorityFeeds>,
@@ -1963,12 +1973,7 @@ fn apply_heads(
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     if let Some(kt) = feeds.kt_head {
-        if let Some(old) = marks.kt
-            && (kt.tree_size < old.tree_size
-                || (kt.tree_size == old.tree_size && kt.root_hash != old.root_hash))
-        {
-            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
-        }
+        check_log_head(marks.kt, kt)?;
         // The broker alone states this head. It does not take the place of one that independent
         // witnesses cosigned while that one counts: the label of a space rests on them (§7.6), and
         // it would fall at every regular read of these feeds.
@@ -2106,7 +2111,7 @@ pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks
 /// space comparison. Never clear the device-wide hold on new effects.
 /// Both sets of authority inputs must still be fresh.
 pub(crate) fn require_agreed_feeds(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
-    current_home_feeds(ctx.tx, ctx.now)?;
+    // The caller has verified the separate home check for this agreement.
     if crate::rejoin::restore_unresolved(ctx.tx, space)?
         || !crate::sequencer::followed(ctx, space)?
         || !feeds_fresh(&marks_in(ctx, space)?, ctx.now)

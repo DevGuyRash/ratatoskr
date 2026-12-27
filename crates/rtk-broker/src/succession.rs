@@ -1383,7 +1383,7 @@ where
             return Err(BrokerError::refused(Outcome::PolicyStaleSyncRequired));
         }
         if let Some(cut) = cut {
-            cut.retire(&mut tx).await?;
+            cut.retire(&mut tx, &plan.origin, at).await?;
         }
         history.decided_at = Some(at);
         history.devices.clone_from(&source.devices);

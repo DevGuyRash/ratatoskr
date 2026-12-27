@@ -439,6 +439,47 @@ pub async fn admit_after_stop(
     welcome["text"].clone()
 }
 
+pub const SIX_MINUTES: u64 = 6 * 60 * 1000;
+
+pub async fn expired_before_retirement(
+    organizer: &Daemon,
+    next: &Value,
+    config: &str,
+    file: &std::path::Path,
+) {
+    let binary = tokio::task::spawn_blocking(|| {
+        rtk_testkit::bin_path_with_features("rtk-cli", "rtk", &["test-clock"])
+    })
+    .await
+    .unwrap();
+    let signed = recovery_step(organizer, json!({"step":"opening","space":next})).await;
+    assert_eq!(signed["result"]["space"], *next, "{signed}");
+    fs::write(file, json!({"reply":signed}).to_string()).unwrap();
+    let output = tokio::process::Command::new(binary)
+        .env_clear()
+        .env("RTK_TEST_ELAPSED_MS", SIX_MINUTES.to_string())
+        .args([
+            "--json",
+            "operator",
+            "succession",
+            "--config",
+            config,
+            "--open",
+        ])
+        .arg(file)
+        .output()
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["reply"]["outcome"], "policy-input-stale", "{reply}");
+    assert!(
+        reply["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("before retirement")
+    );
+}
+
 pub const THREE_DAYS: u64 = 3 * 24 * 60 * 60 * 1000;
 
 pub async fn no_admin(who: &Daemon, space: &str, principal: rtk_types::PrincipalId) {
@@ -452,4 +493,115 @@ pub async fn no_admin(who: &Daemon, space: &str, principal: rtk_types::Principal
         .await,
     );
     assert!(!authority.rights.iter().any(|r| r.as_str() == "space:admin"));
+}
+
+/// Fixture for an organization whose home can be brought back independently
+/// of the lost ordering service (§§5.1, 18.4). Only non-space journals go
+/// to the separate home stores. Rebuild the directory from its own journal.
+pub async fn separate_home(env: &Env, state: &std::path::Path) {
+    use crate::common::{Db, Stores};
+    let dir = env.path("home");
+    let anchor = rtk_codec::from_slice(&fs::read(state.join("org.rce")).unwrap()).unwrap();
+    let stores = Stores::named(env, "home").await;
+    crate::common::write_config_for(env, &dir, &stores, &[&anchor], "");
+    fs::rename(state.join("broker.seed"), dir.join("broker.seed")).unwrap();
+    let holder = rtk_broker::BrokerKeys::load_or_create(&dir, rtk_broker::KT_KEY_NAME)
+        .unwrap()
+        .broker_id();
+    for (db, name) in [
+        (Db::Authority, &stores.authority),
+        (Db::Evidence, &stores.evidence),
+    ] {
+        if let Some(pg) = &env.pg {
+            let primary =
+                rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 2))
+                    .await
+                    .unwrap();
+            let home = rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(name, 2), &primary)
+                .await
+                .unwrap();
+            non_space_journal(&env.pg_journal(db).await, &home, holder).await;
+        } else {
+            let main = Stores::main(env);
+            let from = if db == Db::Authority {
+                main.authority
+            } else {
+                main.evidence
+            };
+            let old = rtk_store::SqliteJournalStore::open(env.path(&from)).unwrap();
+            let home = rtk_store::SqliteJournalStore::open(env.path(name)).unwrap();
+            non_space_journal(&old, &home, holder).await;
+        }
+    }
+}
+
+async fn non_space_journal<J: rtk_store::JournalStore>(
+    old: &J,
+    home: &J,
+    holder: rtk_proto::BrokerId,
+) {
+    for scope in old.scopes().await.unwrap() {
+        if matches!(scope, rtk_proto::Scope::Space(_)) {
+            continue;
+        }
+        let head = old.head(scope).await.unwrap();
+        let mut through = rtk_proto::JournalHead::genesis(scope);
+        while through.position < head.position {
+            let entries = old
+                .read_from(scope, through.position + 1, 128)
+                .await
+                .unwrap();
+            assert!(!entries.is_empty());
+            for entry in entries {
+                if through.generation != entry.generation() {
+                    home.advance_generation(scope, entry.generation(), holder)
+                        .await
+                        .unwrap();
+                }
+                home.append_cas(
+                    scope,
+                    entry.position(),
+                    rtk_store::SequencerLease::new(entry.generation(), holder),
+                    entry.prev_hash(),
+                    entry.dedup_key(),
+                    entry.body().to_vec(),
+                )
+                .await
+                .unwrap();
+                through = entry.head();
+            }
+        }
+        if through.generation != head.generation {
+            home.advance_generation(scope, head.generation, holder)
+                .await
+                .unwrap();
+        }
+        assert_eq!(home.head(scope).await.unwrap(), head);
+    }
+}
+
+pub async fn home_service(
+    env: &Env,
+    organizer: &Daemon,
+    elapsed_ms: u64,
+) -> crate::support::Process {
+    let (service, address, mode) = crate::support::Process::broker_at(
+        &env.path("home/broker.toml"),
+        &env.path("home/captures"),
+        None,
+        false,
+        elapsed_ms,
+    )
+    .await;
+    assert_eq!(mode, "Serving");
+    let state = organizer.state.path();
+    let mut home: rtkd_core::endpoint::RemoteBrokerProvision =
+        rtk_codec::from_slice(&fs::read(state.join("remote-broker.rce")).unwrap()).unwrap();
+    home.endpoint = format!("wss://{address}/v1/ws");
+    fs::write(
+        state.join("succession-home.rce"),
+        rtk_codec::to_vec(&home).unwrap(),
+    )
+    .unwrap();
+    service
 }

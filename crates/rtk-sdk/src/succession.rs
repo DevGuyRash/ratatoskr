@@ -5,7 +5,7 @@
 mod fresh;
 pub use fresh::FreshArchive;
 pub(crate) use fresh::{
-    ARCHIVE, agreed_add, agreed_snapshot, consume, handover, invited, read_prefix,
+    ARCHIVE, agreed_add, agreed_snapshot, consume, handover, invited, read_prefix, record_home,
 };
 
 use rtk_broker::succession::{
@@ -611,11 +611,16 @@ pub(crate) fn require_ready(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     Err(Outcome::PolicyInputStale.into())
 }
 
+pub(crate) fn is_fresh_group(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.exists(fresh::ACTIVE, space.as_bytes())
+}
+
 pub(crate) fn require_agreed_add(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     let active = fresh::live(ctx.tx, space)?.ok_or(Outcome::Fenced)?;
     if !compared(ctx, space, active.key) || current(ctx.tx, space)? != Some(active.key) {
         return Err(Outcome::PolicyInputStale.into());
     }
+    fresh::require_home(ctx, &active.plan)?;
     crate::facts::require_agreed_feeds(ctx, space)
 }
 

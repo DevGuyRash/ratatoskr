@@ -217,6 +217,7 @@ pub async fn open(config: &Path, encoded: &str) -> Result<serde_json::Value> {
     let opening = rtk_codec::from_slice(&bytes).map_err(|_| invalid())?;
     let receipt = rtk_broker::open_successor(&config,opening).await.map_err(|e| match e.outcome() {
         Outcome::PolicyDenied=>Error::refused(e.outcome(),"Save every person's agreement with --agreements first. Use the organizer's opening for that exact appointment."),
+        Outcome::PolicyInputStale=>Error::refused(e.outcome(),"The organizer’s home check expired before retirement. The old space is unchanged. Have the organizer repeat opening with home available and use that result for --open."),
         Outcome::CasConflict=>Error::refused(e.outcome(),"This destination or a different opening is already recorded. Use the original opening. Never replace an existing space."),
         Outcome::Fenced|Outcome::JournalUnavailable=>Error::refused(e.outcome(),"Keep the original server stopped. Check the primary and both journals. Repeat --open with the same file to resume the switch. If the original records changed before retirement, inspect them again."),
         _=>refusal(e),

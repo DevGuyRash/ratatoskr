@@ -83,6 +83,11 @@ pub struct FeedSnapshot {
     /// Signed heads, present only when every scope was read through its head. A partial
     /// snapshot claims no freshness: the endpoint persists its cursors and asks again.
     pub feeds: Option<Signed<AuthorityFeeds>>,
+    /// For an empty space set, a portable confirmation of the home
+    /// check. No journal positions, identities of peers or log heads
+    /// need to leave the device to authorize a fresh opening (§18.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Signed<crate::succession::fresh::HomeCheck>>,
     /// Secret revocations journaled after the cursors.
     pub revoked_secrets: Vec<RevokedSecret>,
     /// Burn-feed notices journaled in the queried spaces after the cursors (§8.5).
@@ -337,8 +342,25 @@ where
     } else {
         None
     };
+    let home = if query.spaces.is_empty()
+        && feeds
+            .as_ref()
+            .is_some_and(|s| s.statement.kt_head.is_some())
+    {
+        Some(Signed::sign(
+            crate::succession::fresh::HomeCheck {
+                agreement: query.nonce,
+                device: caller.device,
+                at,
+            },
+            shared.keys.signing(),
+        )?)
+    } else {
+        None
+    };
     let snapshot = Signed::sign(
         FeedSnapshot {
+            home,
             nonce: query.nonce,
             device: query.device,
             spaces: query.spaces.clone(),
