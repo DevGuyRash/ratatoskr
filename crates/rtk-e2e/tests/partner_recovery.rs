@@ -49,14 +49,20 @@ async fn incomplete_log_can_run_on_and_restart() {
     Box::pin(journey(Return::Incomplete)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restoring_the_same_backup_again_keeps_the_lost_attempt_blocked() {
+    Box::pin(journey(Return::Again)).await;
+}
+
 enum Return {
     Crash,
     Incomplete,
     Publish,
+    Again,
 }
 
 async fn journey(case: Return) {
-    let publish = matches!(case, Return::Publish);
+    let publish = matches!(case, Return::Publish | Return::Again);
     let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
         .await
         .unwrap();
@@ -228,6 +234,19 @@ async fn journey(case: Return) {
     )
     .unwrap();
     std::fs::write(&configuration.retained_heads, older).unwrap();
+    let backup = tempfile::tempdir().unwrap();
+    let primary = env.path("restored-primary.db");
+    if matches!(case, Return::Again) {
+        let state = backup.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), state.join(entry.file_name())).unwrap();
+            }
+        }
+        std::fs::copy(&primary, backup.path().join("primary")).unwrap();
+    }
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
     let holder = remote.start(&env, pins.clone(), options()).await;
     let third_holder = if !publish {
@@ -277,9 +296,9 @@ async fn journey(case: Return) {
             .unwrap();
     if !publish {
         if matches!(case, Return::Crash) {
-            for step in ["marked", "reported"] {
+            for step in ["mirror.reported", "journal.after_append", "mirror.marked"] {
                 let cut = tokio::process::Command::new(&standalone)
-                    .env("RTK_FAILPOINTS", format!("mirror.{step}=error"))
+                    .env("RTK_FAILPOINTS", format!("{step}=error"))
                     .args(["--restore", "--parent-stdin"])
                     .arg(&path)
                     .output()
@@ -287,8 +306,9 @@ async fn journey(case: Return) {
                     .unwrap();
                 assert!(
                     !cut.status.success()
-                        && String::from_utf8_lossy(&cut.stderr)
-                            .contains("interrupted partner restore"),
+                        && (step == "journal.after_append"
+                            || String::from_utf8_lossy(&cut.stderr)
+                                .contains("interrupted partner restore")),
                     "{step}: {cut:?}"
                 );
                 assert!(pending.exists());
@@ -370,7 +390,55 @@ async fn journey(case: Return) {
         ))
         .await,
     );
-    assert!(again.is_err());
+    let gap = rtk_types::Outcome::OutcomeUnknown {
+        reason: Some(rtk_types::UnknownReason::EvidenceGap),
+    };
+    assert_eq!(again.unwrap_err(), gap);
+    if matches!(case, Return::Again) {
+        bob.close().await;
+        launched.shutdown().await;
+        holder.stop().await;
+        // Put the original backup back without the report, recovery note or
+        // primary marks. Keep the independent store the first return filled.
+        std::fs::remove_dir_all(&directory).unwrap();
+        std::fs::rename(backup.path().join("state"), &directory).unwrap();
+        for end in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(env.path(&format!("restored-primary.db{end}")));
+        }
+        std::fs::copy(backup.path().join("primary"), primary).unwrap();
+        assert!(!pending.exists());
+        let second = Box::pin(rtk_broker::launch(&config, true)).await.unwrap();
+        assert_eq!(second.report.mode, rtk_broker::ServingMode::Serving);
+        assert!(
+            second
+                .report
+                .evidence_gaps
+                .iter()
+                .any(|(id, mark)| *id == space && mark.request_id == open)
+        );
+        assert!(
+            std::fs::read_to_string(directory.join("partner-gaps.txt"))
+                .unwrap()
+                .contains(&open.to_string())
+        );
+        let mut bob = Client::connect(second.local_addr, &env.ca, &bob_id).await;
+        let repeated = open_or_refusal::<rtk_proto::AttemptAck>(
+            &bob.call(&attempt(
+                &bob_id,
+                space,
+                open,
+                Generation(1),
+                EffectClass::E3,
+            ))
+            .await,
+        );
+        bob.close().await;
+        second.shutdown().await;
+        s1.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
+        assert_eq!(repeated.unwrap_err(), gap);
+        return;
+    }
     if publish {
         // Publish a multi-page tail from the object journal. Count only replication traffic.
         holder.stop().await;
