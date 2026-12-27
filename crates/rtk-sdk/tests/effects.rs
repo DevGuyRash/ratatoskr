@@ -5243,6 +5243,7 @@ async fn second_holder_with_the_answer_finishes_after_the_third_disappears() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
+    ReservedLast,
     Resume,
     Interrupted,
     Settled,
@@ -5299,6 +5300,11 @@ async fn extension_replay_exhausted() {
     exercise_extension(End::Interrupted, false, Some(Retirement::Exhausted)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_ends_when_a_replacement_reserves_the_last_send() {
+    extension_handover(End::ReservedLast).await;
+}
+
 fn replay_rows(member: &Member) -> usize {
     rusqlite::Connection::open(&member.db)
         .unwrap()
@@ -5319,7 +5325,8 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
     let expected = match end {
         End::Refused | End::NotSent | End::NotDone => ResultStatus::Failed(Outcome::Failed),
         End::Abandoned => ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None }),
-        End::Resume
+        End::ReservedLast
+        | End::Resume
         | End::Interrupted
         | End::Settled
         | End::Outage
@@ -5431,7 +5438,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         prefix.clone(),
         if matches!(retire, Some(Retirement::Exhausted)) {
             End::Resume
-        } else if end == End::Resume {
+        } else if matches!(end, End::Resume | End::ReservedLast) {
             End::Interrupted
         } else {
             end
@@ -5448,7 +5455,10 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         .unwrap();
     if end == End::Refused {
         fake.queue(Disposition::FailBefore(422));
-    } else if matches!(end, End::Resume | End::NotDone | End::Abandoned) {
+    } else if matches!(
+        end,
+        End::Resume | End::ReservedLast | End::NotDone | End::Abandoned
+    ) {
         fake.queue(Disposition::FailBefore(503));
     }
     let boundary = if pb4 { "executor.pb4" } else { "executor.pb3" };
@@ -5628,7 +5638,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
     if marked {
         t.broker.mark_evidence_gap(request);
     }
-    if !marked && !matches!(end, End::Interrupted | End::Resume) {
+    if !marked && !matches!(end, End::Interrupted | End::Resume | End::ReservedLast) {
         t.c.synchronize_evidence(space).await.unwrap();
         assert!(
             t.carol
@@ -5662,7 +5672,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         .open_extension_question(&t.c, space, request, &prefix, retention)
         .await
         .unwrap();
-    if end == End::Resume {
+    if matches!(end, End::Resume | End::ReservedLast) {
         let permit = question.unwrap();
         let saved = replacement
             .extension_replay(&t.c, &permit)
@@ -5672,6 +5682,24 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         assert_eq!(saved.2, 1);
         let mut system = system;
         system.2 = End::Resume;
+        if end == End::ReservedLast {
+            assert_eq!(replay_rows(&t.carol), 1);
+            failpoints::set("executor.pb2", Action::Error);
+            let stopped = replacement.resume_extension(&t.c, &permit, &system).await;
+            failpoints::remove("executor.pb2");
+            assert!(stopped.is_err());
+            assert_eq!(fake.counts().requests, 1);
+            assert_eq!(replay_rows(&t.carol), 0);
+            assert_eq!(
+                replacement
+                    .known_attempts(space, request)
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
+            return;
+        }
         let result = replacement
             .resume_extension(&t.c, &permit, &system)
             .await
