@@ -36,7 +36,7 @@ pub(crate) async fn run(
 }
 
 #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
-mod implementation {
+pub(crate) mod implementation {
     use super::*;
     use crate::Error;
     use crate::ops::domain;
@@ -51,12 +51,12 @@ mod implementation {
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
     use rtk_sdk::{
         CallResult, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse,
-        ExternalSystem, LookupAnswer, RequestSpec,
+        ExternalSystem, LookupAnswer,
     };
     use rtk_secrets::policy::{Destination, Parameter, UseClause, UseForm};
     use rtk_types::{DurationMs, EnforcementClass, HasOutcome, MraClass, RequestId, UseClass};
     use std::{
-        collections::{BTreeMap, BTreeSet},
+        collections::BTreeMap,
         path::{Path, PathBuf},
         sync::{
             Mutex, PoisonError,
@@ -78,9 +78,32 @@ mod implementation {
         expires: rtk_types::Timestamp,
     ) -> rtk_types::Timestamp {
         // The sequencer can date the request ahead of this clock (§3.9).
-        now.saturating_add(DurationMs::from_secs(30))
+        now.saturating_add(DurationMs::from_mins(15))
             .saturating_add(rtk_types::defaults::CLOCK_LEAD)
             .min(expires)
+    }
+
+    type RetryKey = (Option<rtk_ipc::TokenId>, [u8; 32]);
+    type Pending = (RequestId, rtk_types::Timestamp);
+
+    /// A tool cannot supply the request ID on a new invocation. Only keep
+    /// requests that timed out before a claim, reservation or use.
+    #[derive(Clone, Default)]
+    pub(crate) struct PendingApprovals(Arc<Mutex<BTreeMap<RetryKey, Pending>>>);
+
+    impl PendingApprovals {
+        fn take(&self, key: RetryKey, now: rtk_types::Timestamp) -> Option<Pending> {
+            let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            pending.retain(|_, (_, deadline)| *deadline > now);
+            pending.remove(&key)
+        }
+
+        fn defer(&self, key: RetryKey, id: RequestId, deadline: rtk_types::Timestamp) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, (id, deadline));
+        }
     }
 
     #[test]
@@ -92,6 +115,17 @@ mod implementation {
             .saturating_add(DurationMs::from_secs(31));
         assert!(approval_deadline(now, expires) > after_wait);
         assert_eq!(approval_deadline(now, after_wait), after_wait);
+
+        let pending = PendingApprovals::default();
+        let first = random_id();
+        let key = (None, [1; 32]);
+        let deadline = approval_deadline(now, expires);
+        pending.defer(key, first, deadline);
+        assert_eq!(pending.take((None, [2; 32]), after_wait), None);
+        assert_eq!(pending.take(key, after_wait), Some((first, deadline)));
+        assert_eq!(pending.take(key, after_wait), None);
+        pending.defer(key, first, deadline);
+        assert_eq!(pending.take(key, deadline), None);
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -99,6 +133,9 @@ mod implementation {
     }
 
     struct Binding {
+        approvals: PendingApprovals,
+        caller: Option<rtk_ipc::TokenId>,
+        invocation: [u8; 32],
         endpoint: rtk_sdk::Endpoint,
         peer: crate::custody::CustodianPeer,
         policy_keys: Arc<rtk_crypto::FileKeyStore>,
@@ -680,58 +717,54 @@ mod implementation {
             .await
             .and_then(|state| state.require())
             .map_err(|error| Error::refused(error.outcome(), "secret effect authority"))?;
-        let id = random_id();
-        let position = binding
-            .endpoint
-            .space_position(binding.record.space)
-            .await
-            .map_err(domain)?;
-        let mut deadline = approval_deadline(binding.endpoint.now(), binding.record.policy.expires);
-        let mut thread = position.main_thread;
-        if let Some(live) = &binding.behalf {
-            deadline = deadline.min(live.delegate.scope.expires);
-            thread = live.journal_thread(thread);
-        }
-        let mut spec = RequestSpec {
-            space: binding.record.space,
-            thread,
-            op: "secret.use".into(),
-            args: content,
-            capability: rtk_proto::CapabilityRef(Vec::new()),
-            deadline,
-            parent: None,
-            audience: rtk_proto::Audience::Principals(BTreeSet::from([binding.principal])),
-            wake: rtk_types::WakeLevel::None,
-            wake_targets: BTreeSet::new(),
-        };
-        let submitted = match &binding.behalf {
+        let intent = rtk_proto::tagged_digest(
+            "ratatoskr.daemon.intercepted-use/1",
+            &(binding.invocation, &system.target, &content),
+        )
+        .map_err(domain)?;
+        let key = (binding.caller, intent);
+        let now = binding.endpoint.now();
+        let pending = binding.approvals.take(key, now);
+        let id = pending.map_or_else(random_id, |(id, _)| id);
+        // Refresh delegated authority on a retry too, before using the approval.
+        let delegate = match &binding.behalf {
             Some(live) => {
-                crate::ops::delegate::using(live, binding.record.policy.handle, id)
-                    .await?
-                    .request(id, spec)
-                    .await
+                Some(crate::ops::delegate::using(live, binding.record.policy.handle, id).await?)
             }
-            None => {
-                spec.capability = binding
-                    .endpoint
-                    .request_capability(
-                        binding.record.space,
-                        "secret.use".into(),
-                        deadline.saturating_since(binding.endpoint.now()),
-                    )
-                    .await
-                    .map_err(|error| Error::refused(error.outcome(), "secret effect capability"))?;
-                binding.endpoint.request_with_id(spec, id).await
-            }
+            None => None,
         };
-        let (outbox, _) =
-            submitted.map_err(|error| Error::refused(error.outcome(), "secret effect request"))?;
-        client
-            .wait_accepted(outbox, WAIT)
+        let deadline = if let Some((_, deadline)) = pending {
+            deadline
+        } else {
+            let position = binding
+                .endpoint
+                .space_position(binding.record.space)
+                .await
+                .map_err(domain)?;
+            let mut deadline = approval_deadline(now, binding.record.policy.expires);
+            let mut thread = position.main_thread;
+            if let Some(live) = &binding.behalf {
+                deadline = deadline.min(live.delegate.scope.expires);
+                thread = live.journal_thread(thread);
+            }
+            let outbox = rtk_sdk::secret_driver::bound::submit(
+                &binding.endpoint,
+                binding.principal,
+                delegate,
+                binding.record.space,
+                thread,
+                id,
+                deadline,
+                content,
+                intent,
+            )
             .await
-            .map_err(|error| Error::refused(error.outcome(), "secret effect request acceptance"))?;
-        // The confined tool cannot resubmit this intercepted request by ID.
-        // Keep this same request pending, without a claim or a paid reservation.
+            .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?;
+            client.wait_accepted(outbox, WAIT).await.map_err(|error| {
+                Error::refused(error.outcome(), "secret effect request acceptance")
+            })?;
+            deadline
+        };
         let approval = async {
             while !rtk_sdk::secret_driver::bound::approved(
                 &binding.endpoint,
@@ -755,9 +788,13 @@ mod implementation {
             }
             Ok(())
         };
-        tokio::time::timeout(Duration::from_secs(30), approval)
-            .await
-            .map_err(|_| Error::refused(Outcome::TimedOut, "secret approval deadline"))??;
+        tokio::time::timeout(WAIT, approval).await.map_err(|_| {
+            binding.approvals.defer(key, id, deadline);
+            Error::refused(
+                Outcome::TimedOut,
+                "waiting for approval; repeat the same tool request after approval",
+            )
+        })??;
         if let Some(budget) = binding.provider_budget(system, id).await? {
             *system
                 .provider
@@ -869,6 +906,17 @@ mod implementation {
                 Some("secret import activation"),
             );
         };
+        let invocation = rtk_proto::tagged_digest(
+            "ratatoskr.daemon.tool-invocation/1",
+            &(
+                principal,
+                behalf.as_ref().map(|live| live.delegate.principal),
+                record.space,
+                record.policy.generation,
+                &input,
+            ),
+        )
+        .map_err(domain)?;
         let pass_through = |clause: &&UseClause| clause.class == UseClass::Mediated(MraClass::Mra4);
         let policy_keys = endpoint.policy_keys(false).await?;
         if clauses
@@ -995,7 +1043,7 @@ mod implementation {
             peer.accept_in_cell(payload, record.facts.clone(), cell).await?;
             crate::secret_reception::carry_feed(&endpoint,&peer,mount.handle).await?;
             crate::secret_state::note_held(&context.state_dir, mount.handle, record.policy.generation).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf, begun: begun.clone(), used: used.clone() };
+            let binding = Binding { approvals: context.lifecycle.approvals.clone(), caller: context.caller.map(|caller| caller.token), invocation, endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf, begun: begun.clone(), used: used.clone() };
             // Recheck D4 in this cell. Only the creator publishes the grant.
             for clause in binding.clauses.iter().filter(pass_through) {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;
