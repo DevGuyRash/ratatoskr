@@ -389,6 +389,11 @@ impl Replica {
     pub(crate) fn reporting(&self) -> bool {
         self.pending.is_empty() || self.stored.is_multiple_of(128)
     }
+    pub(crate) fn rotate(&mut self) {
+        if let Some(item) = self.pending.pop_front() {
+            self.pending.push_back(item);
+        }
+    }
     pub(crate) fn want(&self) -> Option<(bool, JournalHead)> {
         self.pending.front().map(|(kind, head, _)| (*kind, *head))
     }
@@ -836,7 +841,7 @@ impl Statement for Succession {
     }
 }
 const STEPS: &str = "journal-successions.rce";
-pub(crate) const MAX_HEADS: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_HEADS: usize = 32 * 1024 * 1024;
 pub(crate) fn steps(state: &Path) -> BrokerResult<Vec<Signed<Succession>>> {
     let path = state.join(STEPS);
     if !path.try_exists().map_err(|_| invalid())? {
