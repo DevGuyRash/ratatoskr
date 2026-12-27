@@ -668,16 +668,20 @@ pub async fn journey(report: &mut Report) {
             .ok_or_else(|| inbox.to_string())
     };
     let hears = |text: &str| eventually(text, || heard(text));
-    let message = hears("hello from the channel");
-    assert_eq!(message["author"], principal, "{message}");
-    assert_eq!(
-        message["provenance"],
-        format!(
-            "asserted by its bridge: \"U0ANN\" on \"slack/{}\"",
-            known::TEAM
-        ),
-        "{message}"
+    // Inbox delivery can precede the daemon's checks of the registration and
+    // attacher's identity journals (docs/notes/newcomer-state.md).
+    let expected = format!(
+        "asserted by its bridge: \"U0ANN\" on \"slack/{}\"",
+        known::TEAM
     );
+    let message = eventually("the checked bridge attribution", || {
+        let message = heard("hello from the channel")?;
+        if message["provenance"] != expected {
+            return Err(message.to_string());
+        }
+        Ok(message)
+    });
+    assert_eq!(message["author"], principal, "{message}");
     // Slack ends a connection after some hours, and the next one is at another host.
     platform.fake.disconnect(false);
     // What is said before that can still come over the old connection.
