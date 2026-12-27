@@ -485,7 +485,7 @@ impl Sessions {
         enlist(shared, asker, &certificate).await?;
         verify_certificate(shared, &prove.certificate, &credential, now, false).await?;
         if shared
-            .is_revoked_at_home(certificate.principal, certificate.device)
+            .is_revoked(certificate.principal, certificate.device)
             .await?
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -802,7 +802,11 @@ impl Sessions {
                         continue;
                     }
                     match shared
-                        .inactive(session.caller.principal, session.caller.device)
+                        .inactive(
+                            session.caller.principal,
+                            session.caller.device,
+                            Some(session.caller.org),
+                        )
                         .await
                     {
                         Ok(false) => continue,
@@ -946,18 +950,13 @@ where
         verified.require_home().map_err(BrokerError::refused)?;
     }
     verify_certificate(shared, certificate, &verified, now, remote).await?;
-    let revoked = match remote {
-        true => {
-            shared
-                .is_revoked(statement.principal, statement.device)
-                .await?
-        }
-        false => {
-            shared
-                .is_revoked_at_home(statement.principal, statement.device)
-                .await?
-        }
-    };
+    let revoked = shared
+        .revoked_in(
+            statement.principal,
+            statement.device,
+            remote.then_some(verified.org),
+        )
+        .await?;
     if revoked {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
@@ -1206,10 +1205,7 @@ impl Session {
         rtk_env::failpoint!("broker.session_standing")
             .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
         crate::device_sessions::check(shared, self).await?;
-        match shared
-            .is_revoked(self.caller.principal, self.caller.device)
-            .await
-        {
+        match shared.caller_revoked(&self.caller).await {
             Ok(true) => {
                 self.closer.close(Outcome::PolicyDenied);
                 Err(BrokerError::refused(Outcome::PolicyDenied))
@@ -4308,7 +4304,7 @@ where
     enlist(shared, asker, &certificate).await?;
     verify_certificate(shared, &relayed.certificate, &credential, now, false).await?;
     if shared
-        .is_revoked_at_home(certificate.principal, certificate.device)
+        .is_revoked(certificate.principal, certificate.device)
         .await?
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));

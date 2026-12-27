@@ -1989,11 +1989,7 @@ where
     async fn member_write(&self, caller: &Caller) -> BrokerResult<()> {
         self.shared.journals.require_not_fail_closed()?;
         self.member(caller)?;
-        if self
-            .shared
-            .is_revoked(caller.principal, caller.device)
-            .await?
-        {
+        if self.shared.caller_revoked(caller).await? {
             // The broker denies a revoked party's sends until its Removes land (§4.7).
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
@@ -2484,16 +2480,36 @@ where
             // No earlier enrollment answer spans another repair wait.
             if self
                 .shared
-                .inactive(caller.principal, caller.device)
+                .inactive(caller.principal, caller.device, Some(caller.org))
                 .await?
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             enrollment.clear();
             for (principal, device) in devices {
+                let org = if principal == caller.principal {
+                    Some(caller.org)
+                } else {
+                    self.roster.members.get(&device).and_then(|member| {
+                        let crate::wire::JournalAdmission::Admitted(receipt) =
+                            member.journal_admission.as_ref()?
+                        else {
+                            return None;
+                        };
+                        Some(
+                            receipt
+                                .statement
+                                .validation
+                                .statement
+                                .permission
+                                .statement
+                                .org,
+                        )
+                    })
+                };
                 enrollment.insert(
                     (principal, device),
-                    self.shared.inactive(principal, device).await?,
+                    self.shared.inactive(principal, device, org).await?,
                 );
             }
         };
@@ -3238,7 +3254,7 @@ where
             && holds(&self.rights_of(entry.principal), rights::READ)
             && !self
                 .shared
-                .is_revoked(caller.principal, caller.device)
+                .caller_revoked(caller)
                 .await?
         {
             member = Some(entry);
@@ -3280,10 +3296,7 @@ where
         if !self.exists()
             || self.policy.confidentiality != rtk_types::Confidentiality::Transparent
             || !self.shared.moderators.contains(&caller.principal)
-            || self
-                .shared
-                .is_revoked(caller.principal, caller.device)
-                .await?
+            || self.shared.caller_revoked(caller).await?
         {
             return Err(BrokerError::not_found());
         }
@@ -4304,10 +4317,7 @@ where
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
-        let revoked = self
-            .shared
-            .is_revoked(caller.principal, caller.device)
-            .await?;
+        let revoked = self.shared.caller_revoked(&caller).await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let header = commit.header.statement.clone();
@@ -6107,11 +6117,7 @@ where
             return Err(BrokerError::not_found());
         }
         if response.is_none() && sealed.is_empty() {
-            if self
-                .shared
-                .is_revoked(caller.principal, caller.device)
-                .await?
-            {
+            if self.shared.caller_revoked(&caller).await? {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let Some(value) = open.filter(|open| self.exchange_open(open, now)) else {
@@ -6476,11 +6482,7 @@ where
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
-        if self
-            .shared
-            .is_revoked(caller.principal, caller.device)
-            .await?
-        {
+        if self.shared.caller_revoked(caller).await? {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let now = self.now();

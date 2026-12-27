@@ -162,34 +162,33 @@ where
         principal: PrincipalId,
         device: DeviceId,
     ) -> BrokerResult<bool> {
-        if self.inactive(principal, device).await? {
-            return Ok(true);
-        }
-        self.journal_revoked(None, principal, device).await
+        self.revoked_in(principal, device, None).await
     }
 
-    /// [`Self::is_revoked`] of a device that comes to this broker as one of its own org's: the
-    /// authority beside it has to know that one.
-    pub(crate) async fn is_revoked_at_home(
+    pub(crate) async fn caller_revoked(&self, caller: &Caller) -> BrokerResult<bool> {
+        self.revoked_in(caller.principal, caller.device, Some(caller.org))
+            .await
+    }
+
+    pub(crate) async fn revoked_in(
         &self,
         principal: PrincipalId,
         device: DeviceId,
+        org: Option<OrgId>,
     ) -> BrokerResult<bool> {
-        if let Some(service) = &self.enrollment
-            && service.active(principal, device).await? != Some(true)
-        {
+        if self.inactive(principal, device, org).await? {
             return Ok(true);
         }
         self.journal_revoked(None, principal, device).await
     }
 
-    /// Check the external enrollment service only outside a store transaction. It speaks for the people
-    /// of its own org. Whom it never enrolled and the log here does not name is a peer's, whose
-    /// revocations are in the journal (§18.1), and without peers there is nobody else.
+    /// Only a verified home outside this directory's remit explains a missing record.
+    /// Check enrollment outside the store transaction, including for roster devices.
     pub(crate) async fn inactive(
         &self,
         principal: PrincipalId,
         device: DeviceId,
+        org: Option<OrgId>,
     ) -> BrokerResult<bool> {
         if self.cached_revocation(principal, device) {
             return Ok(true);
@@ -197,7 +196,9 @@ where
         match &self.enrollment {
             Some(service) => Ok(match service.active(principal, device).await? {
                 Some(active) => !active,
-                None => self.federation.is_none() || self.kt.entry(principal)?.is_some(),
+                None => org
+                    .and_then(|org| self.federation.as_ref()?.home_of(org))
+                    .is_none(),
             }),
             None => Ok(false),
         }

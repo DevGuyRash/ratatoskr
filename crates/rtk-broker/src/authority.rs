@@ -261,7 +261,10 @@ where
     J: JournalStore + Clone + 'static,
 {
     let principal = caller.principal;
-    if shared.is_revoked(principal, caller.device).await? {
+    if shared
+        .revoked_in(principal, caller.device, Some(caller.org))
+        .await?
+    {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     // From an objection on, whom the recovery brought removes nobody.
@@ -1083,7 +1086,7 @@ where
     let scope = Scope::Principal(caller.principal);
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let (visibility, stored) = principal_listing(shared, caller.principal).await?;

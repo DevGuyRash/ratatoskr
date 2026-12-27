@@ -994,7 +994,7 @@ where
 {
     shared.journals.require_not_fail_closed()?;
     let principal = principal_of(&submit.event)?;
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let record = match rtk_identity::IdentityEvent::from_authority(&submit.event) {

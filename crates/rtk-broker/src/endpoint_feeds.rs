@@ -162,7 +162,7 @@ where
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     // The timestamp precedes all observations: later concurrent commits remain within the

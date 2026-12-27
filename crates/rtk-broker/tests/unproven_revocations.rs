@@ -1081,15 +1081,27 @@ async fn a_peer_joining_during_handoff_gets_the_committed_revocation() {
     };
     let options = Start {
         node: true,
-        trust: Some(vec![env.org.anchor.clone(), partner.org.anchor.clone(), q.anchor.clone()]),
+        trust: Some(vec![
+            env.org.anchor.clone(),
+            partner.org.anchor.clone(),
+            q.anchor.clone(),
+        ]),
         ..Start::default()
     };
     let (owner, reads, _) = counting::start_site(
-        &env, &partner.site, vec![partner.pin.clone()], options.clone(),
-    ).await;
+        &env,
+        &partner.site,
+        vec![partner.pin.clone()],
+        options.clone(),
+    )
+    .await;
     let (other, writes, _) = counting::start_site(
-        &env, &second, vec![partner.pin.clone(), neighbor_pin], options,
-    ).await;
+        &env,
+        &second,
+        vec![partner.pin.clone(), neighbor_pin],
+        options,
+    )
+    .await;
     let known = partner.org.identity().credential;
     let [device, person] = partner.device_and_person(&known, &known);
     let mut first = partner.replay(&owner, &[]).await;
@@ -1119,7 +1131,9 @@ async fn a_peer_joining_during_handoff_gets_the_committed_revocation() {
             }
         }
         panic!("the live downstream peer missed the committed revocation");
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     drop((first, sender, neighbor));
     owner.stop().await;
     other.stop().await;
