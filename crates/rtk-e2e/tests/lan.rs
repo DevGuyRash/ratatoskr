@@ -88,8 +88,11 @@ async fn exercise(scenario: Scenario) {
         "listen = \"127.0.0.1:0\"\n",
         &format!("listen = \"0.0.0.0:{port}\"\nclient_ca = \"ca.pem\"\n"),
     );
-    let first = if restart { "[::1]" } else { "0.0.0.0" };
-    std::fs::write(&config, text.replace("0.0.0.0", first)).unwrap();
+    if restart {
+        std::fs::write(&config, text.replacen("0.0.0.0", "[::1]", 1)).unwrap();
+    } else {
+        std::fs::write(&config, &text).unwrap();
+    }
     let mut command = std::process::Command::new(daemon.executable());
     command.arg("broker");
     if !moving {
@@ -215,12 +218,13 @@ async fn exercise(scenario: Scenario) {
         .await;
     let id = created["reply"]["result"]["space"].as_str().unwrap();
     let space = id.parse().unwrap();
-    let mut live = Some(broker);
-    if restart {
-        drop(live.take());
+    let running = if restart {
+        drop(broker);
+        None
     } else {
         routes.shutdown().await;
-    }
+        Some(broker)
+    };
     let (_, queued) = daemon
         .cli(&["send", "--space", id, "--text", "roaming"], None)
         .await;
@@ -239,7 +243,12 @@ async fn exercise(scenario: Scenario) {
     ];
     let (_, repeated) = daemon.cli(&retry, None).await;
     assert_eq!(repeated["reply"]["result"]["idempotency_key"], key);
-    let announcement = if restart {
+    let (mut broker, announcement) = if let Some(broker) = running {
+        (
+            broker,
+            Some(rtkd_core::lan::Announced::start(port).unwrap()),
+        )
+    } else {
         // First-use assertions can conflict with the principal's newer
         // publications. Reopen the hosted log without seeding it again.
         let resumed: String = text
@@ -251,19 +260,20 @@ async fn exercise(scenario: Scenario) {
         command
             .args(["broker", "--announce-lan", "--config"])
             .arg(&config)
-            .env("RUST_LOG", "info,rtk_broker=debug,rtkd=info");
-        live = Some(support::Process::spawn(
-            command,
-            &env.path("captures"),
-            "moved",
-        ));
-        None
-    } else {
-        Some(rtkd_core::lan::Announced::start(port).unwrap())
+            .env("RUST_LOG", "warn");
+        (
+            support::Process::spawn(command, &env.path("captures"), "moved"),
+            None,
+        )
     };
-    let mut broker = live.unwrap();
     let delivery = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
+            if let Some(exit) = broker.child.try_wait().unwrap() {
+                panic!(
+                    "broker exited {exit}: {}",
+                    String::from_utf8_lossy(&broker.stderr())
+                );
+            }
             let page = completed(
                 daemon
                     .call::<ops::MessageSearch>(&SearchRequest {
@@ -297,19 +307,6 @@ async fn exercise(scenario: Scenario) {
     .await;
     if let Some(announcement) = announcement {
         announcement.withdraw().await.unwrap();
-    }
-    for (role, process) in [
-        ("daemon", daemon.process.as_ref().unwrap()),
-        ("broker", &broker),
-    ] {
-        let log = process.stderr();
-        if restart {
-            for line in String::from_utf8_lossy(&log).lines() {
-                if !line.contains("outbox pass") || line.contains("ready=1 ") {
-                    eprintln!("{role}: {line}");
-                }
-            }
-        }
     }
     if delivery.is_err() {
         let (_, status) = daemon.cli(&["daemon", "status"], None).await;

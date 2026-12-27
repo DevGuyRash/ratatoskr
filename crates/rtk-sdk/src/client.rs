@@ -1236,7 +1236,6 @@ async fn drive<C: Connector>(
             status.send_replace(ClientStatus::Closed);
             return;
         };
-        tracing::info!(connected = connected.is_ok(), "broker dial completed");
         let end = match connected {
             Ok((transport, exporter)) => {
                 let rotated =
@@ -2382,12 +2381,6 @@ async fn flush<T: FrameTransport>(
         inflight.retry.remove(&id);
     }
     let mut frames = Vec::new();
-    tracing::info!(
-        ready = ready.len(),
-        subscribed = inflight.subscribed.len(),
-        catching_up = inflight.catching_up.len(),
-        "outbox pass"
-    );
     let admitted: Vec<_> = ready.iter().map(|(id, _)| *id).collect();
     for (admission, message) in ready {
         let id = admission.id;
@@ -2734,7 +2727,6 @@ async fn handle_frame(
         } else {
             frame.open::<Refused>()?.outcome
         };
-        tracing::info!(%outcome, "broker refusal");
         if let Some(admission) = inflight.sends.remove(&frame.corr) {
             let id = admission.id;
             if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {

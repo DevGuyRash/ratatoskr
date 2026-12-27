@@ -240,7 +240,6 @@ impl Daemon {
             command.env("RTK_FAILPOINTS", spec);
         }
         // What the daemon logs, for whoever looks for the cause of a failure.
-        command.env("RUST_LOG", "warn,rtk_sdk=info,rtkd_core::endpoint=info");
         if let Some(filter) = std::env::var_os("RTK_E2E_LOG") {
             command.env("RUST_LOG", filter);
         }

@@ -1475,7 +1475,6 @@ fn execute(cli: Cli) -> Result<()> {
                     }
                     #[cfg(feature = "lan")]
                     let announced = if announce_lan {
-                        tracing::info!(complete = broker.report.kt_complete, "broker launched, announcing");
                         match rtkd_core::lan::Announced::start(broker.local_addr.port()) {
                             Ok(announced) => Some(announced),
                             Err(error) => {
