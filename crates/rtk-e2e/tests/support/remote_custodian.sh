@@ -1,0 +1,99 @@
+#!/usr/bin/bash
+set -eu
+export PATH=/usr/bin
+cd /proof
+# The host stamps what is written here with its own time, so this clock is off by exactly `clock`.
+keep_time() {
+  local off host
+  off=$(< clock)
+  [ "$off" != "${kept:-}" ] || return 0
+  : > stamp
+  host=$(stat -c %.3Y stamp)
+  host=$((${host/./} + off))
+  date -s "@$((host / 1000)).$(printf %03d $((host % 1000)))"
+  kept=$off
+  echo "$off" > kept.part
+  mv kept.part kept
+}
+keep_time
+modprobe virtio_net
+device=
+until [ -n "$device" ]; do
+  device=$(ls /sys/class/net | grep -v '^lo$' | head -n 1) || sleep 0.1
+done
+ip link set lo up
+ip link set "$device" up
+ip address add 10.0.2.15/24 dev "$device"
+state=/root/custodian
+driver=$(cat driver)
+options=()
+pin=/dev/null
+umask 077
+random_hex() {
+  od -An -N32 -tx1 /dev/urandom | tr -d ' \n'
+}
+case "$driver" in
+  pkcs11)
+    module=/usr/lib/softhsm/libsofthsm2.so
+    export SOFTHSM2_CONF=/root/softhsm2.conf
+    mkdir /root/tokens
+    echo 'directories.tokendir = /root/tokens' > "$SOFTHSM2_CONF"
+    token=(pkcs11-tool --module "$module")
+    so=$(random_hex | cut -c1-16)
+    user=$(random_hex | cut -c1-16)
+    SO="$so" "${token[@]}" --init-token --slot-index 0 --label custody --so-pin env:SO
+    token+=(--token-label custody)
+    SO="$so" PIN="$user" "${token[@]}" --init-pin --login --so-pin env:SO --pin env:PIN
+    PIN="$user" "${token[@]}" --login --pin env:PIN --keygen --key-type GENERIC:32 --id 01 --sensitive --private --usage-sign
+    pin=/root/pin
+    echo "$user" > "$pin"
+    unset so user
+    options=(--pkcs11-module "$module" --pkcs11-token custody --pkcs11-id 01)
+    ;;
+  secret-service)
+    export HOME=/root XDG_RUNTIME_DIR=/run/keyring-test
+    mkdir -m700 "$XDG_RUNTIME_DIR"
+    DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --config-file=/usr/share/dbus-1/session.conf --fork --print-address=1)
+    export DBUS_SESSION_BUS_ADDRESS
+    random_hex | gnome-keyring-daemon --unlock --components=secrets
+    random_hex > /root/original
+    secret-tool store --label=custody ratatoskr-custodian signing < /root/original
+    options=(--secret-service signing)
+    ;;
+  machine) ;;
+  *) exit 1 ;;
+esac
+bin/rtkd remote-custodian init --state-dir "$state" "${options[@]}" < "$pin" --url "$(cat url)" --address 127.0.0.1 \
+  --listen 0.0.0.0:8443 --release-trust records/release-trust.rce \
+  --conformance records/conformance.rce > status.part
+mv status.part status
+until [ -e request ]; do sleep 0.1; done
+bin/rtkd remote-custodian admit --state-dir $state --code "$(cat code)" < request > answer.part
+mv answer.part answer
+serve=(bin/rtkd remote-custodian serve --state-dir "$state")
+refuses() {
+  if timeout 60 "${serve[@]}" < "$pin" > /root/refusal 2>&1; then exit 1; fi
+  grep -q "$1" /root/refusal || { echo "expected $1"; exit 1; }
+  test ! -e "$state/custodian/machine.key"
+}
+case "$driver" in
+  pkcs11)
+    mv /root/tokens /root/removed
+    mkdir /root/tokens
+    refuses 'target-unavailable.*PKCS#11'
+    rmdir /root/tokens
+    mv /root/removed /root/tokens
+    ;;
+  secret-service)
+    secret-tool clear ratatoskr-custodian signing
+    refuses 'target-unavailable.*Secret Service'
+    random_hex | secret-tool store --label=wrong ratatoskr-custodian signing
+    refuses 'policy-denied.*unlock'
+    secret-tool store --label=custody ratatoskr-custodian signing < /root/original
+    ;;
+esac
+"${serve[@]}" < "$pin" &
+until [ -e stop ]; do kill -0 $!; keep_time; sleep 0.2; done
+kill $!
+wait $!
+touch finished

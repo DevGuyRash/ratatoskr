@@ -14,46 +14,7 @@ use std::{
 const PATIENCE: Duration = Duration::from_secs(300);
 
 /// What the operator of the custodian's machine types there.
-const OPERATOR: &str = r#"#!/usr/bin/bash
-set -eu
-export PATH=/usr/bin
-cd /proof
-# The host stamps what is written here with its own time, so this clock is off by exactly `clock`.
-keep_time() {
-  local off host
-  off=$(< clock)
-  [ "$off" != "${kept:-}" ] || return 0
-  : > stamp
-  host=$(stat -c %.3Y stamp)
-  host=$((${host/./} + off))
-  date -s "@$((host / 1000)).$(printf %03d $((host % 1000)))"
-  kept=$off
-  echo "$off" > kept.part
-  mv kept.part kept
-}
-keep_time
-modprobe virtio_net
-device=
-until [ -n "$device" ]; do
-  device=$(ls /sys/class/net | grep -v '^lo$' | head -n 1) || sleep 0.1
-done
-ip link set lo up
-ip link set "$device" up
-ip address add 10.0.2.15/24 dev "$device"
-state=/root/custodian
-bin/rtkd remote-custodian init --state-dir $state --url "$(cat url)" --address 127.0.0.1 \
-  --listen 0.0.0.0:8443 --release-trust records/release-trust.rce \
-  --conformance records/conformance.rce > status.part
-mv status.part status
-until [ -e request ]; do sleep 0.1; done
-bin/rtkd remote-custodian admit --state-dir $state --code "$(cat code)" < request > answer.part
-mv answer.part answer
-bin/rtkd remote-custodian serve --state-dir $state &
-until [ -e stop ]; do kill -0 $!; keep_time; sleep 0.2; done
-kill $!
-wait $!
-touch finished
-"#;
+const OPERATOR: &str = include_str!("remote_custodian.sh");
 
 /// Run one shipped `rtkd remote-custodian` step and read what it prints.
 pub fn step(rtkd: &Path, arguments: &[&str], state: &Path, carried: Option<&str>) -> Value {
@@ -199,7 +160,7 @@ pub struct Machine {
 }
 impl Machine {
     /// Start it with its clock `ahead` milliseconds ahead of this machine's.
-    pub fn start(rtkd: &Path, ahead: i64) -> Self {
+    pub fn start(rtkd: &Path, ahead: i64, driver: &str) -> Self {
         let share = tempfile::Builder::new()
             .prefix("remote-custodian-")
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -208,6 +169,7 @@ impl Machine {
         std::fs::create_dir(&bin).unwrap();
         std::fs::copy(rtkd, bin.join("rtkd")).unwrap();
         std::fs::write(bin.join("program"), OPERATOR).unwrap();
+        std::fs::write(share.path().join("driver"), driver).unwrap();
         std::fs::write(share.path().join("clock"), ahead.to_string()).unwrap();
         std::fs::set_permissions(bin.join("program"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
