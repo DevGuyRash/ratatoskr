@@ -907,6 +907,16 @@ async fn secret_page(
     handle: rtk_types::SecretHandleId,
     after: u64,
 ) -> Result<rtk_custodian::lifecycle::Explanation> {
+    held_page(context, handle, after)
+        .await?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "secret metadata"))
+}
+
+async fn held_page(
+    context: &DispatchContext,
+    handle: rtk_types::SecretHandleId,
+    after: u64,
+) -> Result<Option<rtk_custodian::lifecycle::Explanation>> {
     let runtime = context.endpoint()?;
     let custodian = context
         .custodian
@@ -920,11 +930,12 @@ async fn secret_page(
             if panel.policy.creator == runtime.principal()
                 || panel.held_for == runtime.principal() =>
         {
-            Ok(panel)
+            Ok(Some(panel))
         }
         rtk_custodian::protocol::GateAnswer::Explained(_) => {
             Err(Error::refused(Outcome::NotFound, "secret metadata access"))
         }
+        rtk_custodian::protocol::GateAnswer::Refused(Outcome::NotFound) => Ok(None),
         rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
             Err(Error::refused(outcome, "secret metadata"))
         }
@@ -2195,9 +2206,20 @@ async fn preflight_other(
             )
         }
         PreflightAction::SecretUse(secret) => {
-            let panel = secret_panel(context, secret.handle).await?;
-            let clause = panel
-                .policy
+            // The creator can preview an upload before activation, or a
+            // confirmed use before the first delivery to custody. A denied
+            // panel never falls through to the local policy.
+            let (policy, ended) = match held_page(context, secret.handle, 0).await? {
+                Some(panel) => (panel.policy, panel.revoked || panel.burned),
+                None => {
+                    let record = crate::bound_use::usable(context, secret.handle).await?;
+                    if record.space != secret.space || record.policy.creator != me {
+                        return Err(Error::refused(Outcome::NotFound, "secret metadata"));
+                    }
+                    (record.policy, false)
+                }
+            };
+            let clause = policy
                 .uses
                 .iter()
                 .find(|clause| clause.name == secret.use_name)
@@ -2220,8 +2242,7 @@ async fn preflight_other(
                 use_class: Some(clause.class),
                 reveal_equivalent: clause.class
                     == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4),
-                outcome: outcome
-                    .or_else(|| (panel.revoked || panel.burned).then_some(Outcome::PolicyDenied)),
+                outcome: outcome.or_else(|| ended.then_some(Outcome::PolicyDenied)),
             });
             (
                 "secret.use".into(),
