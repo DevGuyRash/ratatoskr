@@ -381,35 +381,89 @@ async fn what_waited_to_be_sent_ends_with_its_source() {
     pair.close().await;
 }
 
-/// As before, but the source is over when Bob is back. What he made of it is not sent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_waited_longer_than_its_source_lives_is_not_sent() {
+/// A pair on a clock that the test moves.
+async fn clocked(seed: u64) -> (common::OffClock, Pair) {
     let clock = common::OffClock::default();
     let pki = world::broker_pki_at(std::sync::Arc::new(clock.clone()));
     let alice = Member::enroll(&pki, 311, rtk_types::PrincipalKind::Human).await;
-    let mut pair = Pair::of(world::connect_world(pki, alice).await, 15_061).await;
-    let source = pair.says("source").await;
+    let world = world::connect_world(pki, alice).await;
+    (clock, Pair::of(world, seed).await)
+}
+
+/// As before, but the first message is over when Bob is back, and one that Alice made of it is not.
+/// Whatever he made of the first is not sent: also where it answers that one, and where the second
+/// names it too. What he made of the second alone is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waited_longer_than_its_source_lives_is_not_sent() {
+    let (clock, mut pair) = clocked(15_061).await;
+    let first = pair.says("first").await;
+    clock.advance(DurationMs::from_mins(6));
+    let mut second = pair.compose(words("made of it")).await;
+    second.derived_from.insert(first);
+    let second = pair.sent(second).await;
     pair.caught_up().await;
 
+    common::stopped(&pair.b).await;
+    let mut waiting = Vec::new();
+    for (sources, answers, sent) in [
+        (vec![first], None, false),
+        (vec![first], Some(first), false),
+        (vec![first, second], None, false),
+        (vec![second], None, true),
+    ] {
+        let mut made = pair.compose(words("made of them")).await;
+        made.derived_from.extend(sources);
+        made.reply_to = answers;
+        waiting.push((pair.bob.endpoint.send(made).await.unwrap(), sent));
+    }
+    clock.advance(DurationMs::from_mins(6));
+    let present = [&pair.world.alice];
+    pair.changes_for(&present, ending(DurationMs::from_mins(10)))
+        .await;
+
+    pair.b = world::connect(&pair.world, &pair.bob);
+    for (id, sent) in waiting {
+        let heard = pair.b.wait_accepted(id, WAIT).await;
+        let heard = heard.map(drop).map_err(|error| error.outcome());
+        let expected = if sent {
+            Ok(())
+        } else {
+            Err(Outcome::TargetBurned)
+        };
+        assert_eq!(heard, expected);
+    }
+    pair.close().await;
+}
+
+/// The rules that came keep every message for longer than the source has left. Bob hears that, and no
+/// member gets a text that some of them would refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_would_end_before_the_floor_is_not_sent() {
+    let (clock, mut pair) = clocked(15_091).await;
+    let source = pair.says("source").await;
+    pair.caught_up().await;
     common::stopped(&pair.b).await;
     let mut derived = pair.compose(words("made of it")).await;
     derived.derived_from.insert(source);
     let sent = pair.bob.endpoint.send(derived).await.unwrap();
-    clock.advance(DurationMs::from_mins(10));
-    let present = [&pair.world.alice];
-    let short = ending(DurationMs::from_mins(5));
-    pair.changes_for(&present, short).await;
+    clock.advance(DurationMs::from_mins(8));
+    let (floor, ceiling) = (DurationMs::from_mins(5), DurationMs::from_mins(10));
+    let rules = RetentionClass::new(floor, Some(ceiling)).unwrap();
+    pair.changes_for(&[&pair.world.alice], rules).await;
 
     pair.b = world::connect(&pair.world, &pair.bob);
     let refused = pair.b.wait_accepted(sent, WAIT).await.unwrap_err();
-    assert_eq!(refused.outcome(), Outcome::TargetBurned);
+    assert_eq!(refused.outcome(), Outcome::BurnConflictsRetentionFloor);
+    let sender = pair.bob.principal;
+    let rows = pair.world.alice.endpoint.history(pair.space).await.unwrap();
+    let texts = rows.iter().filter(|row| row.kind == rtk_types::Kind::Text);
+    assert_eq!(texts.filter(|row| row.sender == sender).count(), 0);
     pair.close().await;
 }
 
 /// Alice made a text of a message before the ceiling came. Carol joined between the two and never saw
 /// that message. What Carol makes of the text ends with the text. Alice knows that the first message
-/// ends sooner, and Bob holds the text no more: neither refuses it. Where Carol's changed client names
-/// no end, Alice does.
+/// ends sooner, and Bob holds the text no more: neither refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_text_answers_for_the_sources_its_sender_took_it_from() {
     let pair = Pair::new(15_071).await;
@@ -425,12 +479,9 @@ async fn a_text_answers_for_the_sources_its_sender_took_it_from() {
     pair.changes_for(&everybody, ending(CEILING)).await;
     pair.bob.endpoint.burn_local(second).await.unwrap();
 
-    let third = async || {
-        let mut third = pair.compose(words("made of that")).await;
-        third.derived_from.insert(second);
-        third
-    };
-    let honest = carol.endpoint.send(third().await).await.unwrap();
+    let mut third = pair.compose(words("made of that")).await;
+    third.derived_from.insert(second);
+    let honest = carol.endpoint.send(third).await.unwrap();
     c.wait_accepted(honest, WAIT).await.unwrap();
     let honest = carol.endpoint.sent_ref(honest).await.unwrap();
     assert_eq!(named(&carol, honest).await, end(&carol, second).await);
@@ -438,17 +489,6 @@ async fn a_text_answers_for_the_sources_its_sender_took_it_from() {
         assert_eq!(standing(member, honest).await, HistoryStatus::Validated);
     }
 
-    let header = (ending(CEILING), Default::default());
-    let sent = carol.endpoint.send_under(third().await, header).await;
-    sent.unwrap();
-    let after = async || {
-        let rows = alice.endpoint.history(pair.space).await.unwrap();
-        let mut rows = rows.into_iter();
-        rows.find(|row| row.sender == carol.principal && row.message.seq > honest.seq)
-    };
-    common::eventually(&alice.endpoint, || async { after().await.is_some() }).await;
-    let refused = HistoryStatus::Denied(Outcome::QuoteWeakensClass);
-    assert_eq!(after().await.unwrap().status, refused);
     c.close().await;
     pair.close().await;
 }

@@ -774,6 +774,9 @@ pub(crate) fn check_wake_targets(
     }
 }
 
+/// The messages that a waiting one is made of itself ([`crate::lineage::direct`]), by its ID.
+const MADE_OF: &str = "outbox-made-of";
+
 /// The class that will be queued after applying the sender's choice and the
 /// restrictions inherited from managed quotes and other sources (§8.8).
 pub(crate) fn inherited_burn(
@@ -883,6 +886,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         crate::join_link::guest_says(&compose.payload)?;
     }
     let (mut burn_class, lineage) = inherited_burn(ctx, &record, &compose)?;
+    let made_of = crate::lineage::direct(ctx.tx, &compose)?;
     let mut envelope = if crate::state_control::lasts(&compose.payload) {
         let envelope = record.policy.envelope()?;
         // Everybody would take it for void ([`crate::state_control::names_its_end`]).
@@ -969,6 +973,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     let id = OutboxId(ctx.random());
     if compose.retention.is_some() {
         ctx.tx.put("outbox-retention", &id.0, &envelope.retention)?;
+    }
+    if !made_of.is_empty() {
+        ctx.tx.put(MADE_OF, &id.0, &made_of)?;
     }
     let delegated_capability = crate::delegate::record(ctx, &compose, id)?;
     if matches!(compose.payload, Payload::Request(_)) {
@@ -1807,7 +1814,11 @@ fn prepare_in_order(
         }
     }
     let mut burn_class = entry.meta.burn_class.clone();
-    if let Err(outcome) = verdict(crate::lineage::renew(ctx, record, &body, &mut burn_class))? {
+    let made_of = ctx.tx.get(MADE_OF, &entry.id.0)?.unwrap_or_default();
+    let retention = retention_class(ctx.tx, record, (&entry, &body.payload))?;
+    let made = (&body, &made_of);
+    let renewed = crate::lineage::renew(ctx, record, made, retention, &mut burn_class);
+    if let Err(outcome) = verdict(renewed)? {
         entry.state = EntryState::Failed(outcome);
         store(ctx.tx, &entry)?;
         return Ok(true);
@@ -1834,8 +1845,7 @@ fn prepare_in_order(
         wake_targets: meta.wake_targets.clone(),
         budget_claim: meta.budget_claim.clone(),
         burn_class: meta.burn_class.clone(),
-        retention_class: retention_class(ctx.tx, record, (&entry, &body.payload))?
-            .with_attachment_deadline(body.attachment_deadline()),
+        retention_class: retention.with_attachment_deadline(body.attachment_deadline()),
         effect_class: meta.effect_class,
         idempotency_key: entry.id.key(),
         content_commitment: ContentCommitment([0; 32]),

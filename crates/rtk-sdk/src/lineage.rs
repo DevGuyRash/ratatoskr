@@ -7,7 +7,19 @@ use crate::space::SpaceRecord;
 use crate::store::Tx;
 use crate::{Compose, Result, SdkError};
 use rtk_proto::{HeaderBurnClass, MessageLineage, Payload, SealedBody, TrustFloor};
-use rtk_types::{BurnClass, BurnTrigger, MessageRef, Outcome, Timestamp};
+use rtk_types::{BurnClass, BurnTrigger, MessageRef, Outcome, RetentionClass, Timestamp};
+
+/// What `compose` is made of itself. The lineage names the sources of these as well. The target of a
+/// quote is not among them: a reply goes on without an excerpt that ended.
+pub(crate) fn direct(tx: &Tx<'_>, compose: &Compose) -> Result<BTreeSet<MessageRef>> {
+    let mut sources = compose.derived_from.clone();
+    let copied = compose.attachments.iter();
+    sources.extend(copied.filter_map(|attachment| attachment.source));
+    if let Some(parent) = compose.request.as_ref().and_then(|r| r.parent) {
+        sources.insert(crate::request::require(tx, compose.space, parent.0)?.message());
+    }
+    Ok(sources)
+}
 
 pub(crate) fn compose(
     ctx: &mut Ctx<'_>,
@@ -15,19 +27,10 @@ pub(crate) fn compose(
     compose: &Compose,
     burn: &mut HeaderBurnClass,
 ) -> Result<MessageLineage> {
-    let mut sources = compose.derived_from.clone();
-    sources.extend(
-        compose
-            .attachments
-            .iter()
-            .filter_map(|attachment| attachment.source),
-    );
+    let mut sources = direct(ctx.tx, compose)?;
     // A bare reply references its target without copying content (§6.7).
     if compose.quote.is_some() {
         sources.extend(compose.reply_to);
-    }
-    if let Some(parent) = compose.request.as_ref().and_then(|r| r.parent) {
-        sources.insert(crate::request::require(ctx.tx, record.space, parent.0)?.message());
     }
     if sources.len() > 1024 {
         return Err(Outcome::Malformed.into());
@@ -85,40 +88,6 @@ pub(crate) fn compose(
     Ok(result)
 }
 
-/// How the sources a text names came into it. It names those it was made of itself and also theirs.
-struct Named {
-    /// What another source names. That one has its limits since it was sent, under the rules of then.
-    through: BTreeSet<MessageRef>,
-    /// The sources whose content is not here: each may have brought any older one.
-    unread: Vec<MessageRef>,
-}
-
-impl Named {
-    fn of(tx: &Tx<'_>, lineage: &MessageLineage) -> Result<Self> {
-        let (mut through, mut unread) = (BTreeSet::new(), Vec::new());
-        for named in &lineage.derived_from {
-            match held(tx, *named)?.filter(|held| held.has_content()) {
-                Some(held) => {
-                    through.extend(crate::receive::held_body(tx, &held)?.lineage.derived_from);
-                }
-                None => unread.push(*named),
-            }
-        }
-        Ok(Self { through, unread })
-    }
-    /// Whether the text was made of `source` itself for all this device can tell.
-    fn is_direct(&self, source: MessageRef) -> bool {
-        let older = |unread: &MessageRef| unread.space == source.space && unread.seq < source.seq;
-        !self.through.contains(&source) && self.unread.iter().all(older)
-    }
-}
-
-/// Whether `body` answers `source` without its words, as a reply also does whose excerpt ended while it
-/// waited: that one goes out and keeps nothing of `source`.
-fn only_answers(body: &SealedBody, source: MessageRef) -> bool {
-    body.reply_to == Some(source) && body.quote.is_none()
-}
-
 fn held(tx: &Tx<'_>, source: MessageRef) -> Result<Option<MessageRecord>> {
     let held = crate::receive::message(tx, source.space, source.seq)?;
     Ok(held.filter(|held| held.reference() == source))
@@ -126,20 +95,21 @@ fn held(tx: &Tx<'_>, source: MessageRef) -> Result<Option<MessageRecord>> {
 
 /// The end that `body` takes from its sources, once more when it is sealed: the ceiling can have come
 /// or fallen while it waited (§8.3, §8.8). A source that is not here any more leaves what was found
-/// when `body` was queued.
+/// when `body` was queued. `made_of` are the [`direct`] ones: without one of them, or the quoted one,
+/// `body` is not sent. `retention` is what its header will name.
 pub(crate) fn renew(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
-    body: &SealedBody,
+    (body, made_of): (&SealedBody, &BTreeSet<MessageRef>),
+    retention: RetentionClass,
     burn: &mut HeaderBurnClass,
 ) -> Result<()> {
-    if body.lineage.derived_from.is_empty() || crate::state_control::lasts(&body.payload) {
+    if crate::state_control::lasts(&body.payload) {
         return Ok(());
     }
-    let named = Named::of(ctx.tx, &body.lineage)?;
     let signed = crate::space::header_generation(ctx.tx, record)?;
     let mut end: Option<Timestamp> = None;
-    for source in &body.lineage.derived_from {
+    for source in body.lineage.derived_from.union(made_of) {
         let Some(held) = held(ctx.tx, *source)? else {
             continue;
         };
@@ -148,7 +118,7 @@ pub(crate) fn renew(
         };
         let mut rules = vec![from.policy.envelope()?];
         if source.space == record.space {
-            // The members judge by these ([`check`]), which can be older.
+            // The members judge a quote by these, which can be older.
             rules.extend(crate::space::rules_at(ctx.tx, record, signed)?);
         }
         for rules in rules {
@@ -164,7 +134,9 @@ pub(crate) fn renew(
                 .saturating_add(ceiling);
             if at > ctx.now {
                 end = Some(end.map_or(at, |end| end.min(at)));
-            } else if !named.through.contains(source) && !only_answers(body, *source) {
+            } else if made_of.contains(source)
+                || (body.quote.is_some() && body.reply_to == Some(*source))
+            {
                 return Err(Outcome::TargetBurned.into());
             }
         }
@@ -172,6 +144,11 @@ pub(crate) fn renew(
     if let Some(at) = end {
         let triggers = burn.triggers.triggers().iter().copied();
         burn.triggers = BurnClass::new(triggers.chain([BurnTrigger::AtTime { at }]));
+        let envelope = rtk_retention::policy::Envelope {
+            retention,
+            ..record.policy.envelope()?
+        };
+        rtk_retention::policy::check_send(&envelope, burn, ctx.now)?;
     }
     Ok(())
 }
@@ -197,13 +174,8 @@ pub(crate) fn check(
     }
     let header = &opened.header().statement;
     // One in the clear names no other space, so it cannot repeat what a source says of one.
-    let record = crate::space::load(ctx.tx, header.space)?;
-    let clear = crate::transparent::travels(&record, &header.kind)?;
-    let rules = match crate::state_control::lasts(&body.payload) {
-        true => None,
-        false => crate::space::rules_at(ctx.tx, &record, header.policy_generation)?,
-    };
-    let named = Named::of(ctx.tx, &body.lineage)?;
+    let clear =
+        crate::transparent::travels(&crate::space::load(ctx.tx, header.space)?, &header.kind)?;
     for reference in &body.lineage.derived_from {
         if reference.space == header.space && reference.seq >= opened.annotation().statement.seq {
             return Err(Outcome::HeaderMismatch.into());
@@ -228,20 +200,7 @@ pub(crate) fn check(
             }
         }
         let source_header = &held.header.statement;
-        // The rules of the space end a source whose header names no end. They count as the sender knew
-        // them, and for what the text was made of itself: the sender may hold nothing of what came
-        // through that, and may know other rules of another space.
-        let retention = match &rules {
-            Some(rules)
-                if reference.space == header.space
-                    && named.is_direct(*reference)
-                    && !only_answers(body, *reference) =>
-            {
-                crate::space_management::envelope_under(ctx.tx, rules.clone(), source_header)?
-                    .retention
-            }
-            _ => source_header.retention_class,
-        };
+        let record = crate::space::load(ctx.tx, header.space)?;
         let envelope = crate::space_management::thread_envelope(ctx.tx, &record, header.thread)?;
         rtk_retention::derivatives::check_quote_class(
             &rtk_retention::derivatives::SourceClass {
@@ -257,7 +216,7 @@ pub(crate) fn check(
                     &header.kind,
                     source_header.burn_class.clone(),
                 ),
-                retention,
+                retention: source_header.retention_class,
             },
             &envelope,
         )?;
