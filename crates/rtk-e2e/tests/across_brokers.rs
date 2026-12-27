@@ -43,6 +43,11 @@ struct Org {
     site: Site,
     broker: Option<Process>,
     env: Env,
+    device: rtk_types::DeviceId,
+    /// Signs the person's answers as from a separate device, where the daemon expects those of somebody
+    /// who has one (§20.1). It is the daemon's own key: this stands in for the form of such an answer
+    /// and does not show that a device operated apart from the daemon gave it.
+    apart: Option<rtk_crypto::SigningKey>,
 }
 
 impl Org {
@@ -66,6 +71,7 @@ impl Org {
         let up = completed(self.daemon.call::<ops::Up>(&request).await);
         self.principal = up.principal.to_string();
         self.solo = up.solo.space;
+        self.device = up.device;
     }
 
     /// Both of its programs end and start again.
@@ -216,8 +222,25 @@ impl Org {
             assert!(decision.contains(detail), "{decision}");
         }
         assert!(decision.contains(who), "{decision}");
-        let (_, code) = decision.rsplit_once("Code: ").unwrap();
-        let said = self.reply(&["confirm", proposal, "--code", code]).await;
+        let said = match &self.apart {
+            Some(key) => {
+                let proposal = proposal.parse().unwrap();
+                let (_, text, confirmation) =
+                    provisioned::confirmed(&self.daemon, key, self.device, proposal).await;
+                assert!(text.contains(who), "{text}");
+                let confirm = ConfirmRequest {
+                    secret_grants: Vec::new(),
+                    confirmation: Some(confirmation),
+                    proposal,
+                };
+                let confirm = serde_json::to_string(&confirm).unwrap();
+                self.reply(&["confirm", "--args", &confirm]).await
+            }
+            None => {
+                let (_, code) = decision.rsplit_once("Code: ").unwrap();
+                self.reply(&["confirm", proposal, "--code", code]).await
+            }
+        };
         assert_eq!(said["outcome"], "durably-queued", "{said}");
         held["space"].as_str().unwrap().to_owned()
     }
@@ -512,6 +535,8 @@ async fn deployments(
             site,
             broker: None,
             env,
+            device: rtk_types::DeviceId::from_bytes([0; 16]),
+            apart: None,
         };
         org.daemon.enable_partner_test().await;
         if supervised {
@@ -549,6 +574,7 @@ async fn two_partners(backend: Backend) {
     let mut bob = orgs.pop().unwrap();
     let mut alice = orgs.pop().unwrap();
     let host = host.unwrap();
+    bob.apart = Some(provisioned::device_key(&mut bob.daemon).await);
     let (org, person, number) = homes::home(alice.daemon.state.path());
     assert_eq!(org, service.org);
     assert_eq!(person.to_string(), alice.principal);
