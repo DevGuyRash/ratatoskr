@@ -1028,6 +1028,12 @@ impl Endpoint {
                                 // else, unless it was used up already.
                                 flow.phase = match (flow.link, &flow.phase) {
                                     (Some(link), Phase::Offer { .. } | Phase::Consume { .. }) => {
+                                        // This side judges the guest's answer before it asks for
+                                        // the use, and refusing that is a rule's no. An Add that
+                                        // fails after the use is nobody's decision against it.
+                                        if matches!(flow.phase, Phase::Consume { .. }) {
+                                            crate::link_join::end_yes(ctx, link, request, false)?;
+                                        }
                                         Phase::Refuse {
                                             redemption: Box::new(
                                                 crate::link_join::waiting(ctx, link, request)?.0,
