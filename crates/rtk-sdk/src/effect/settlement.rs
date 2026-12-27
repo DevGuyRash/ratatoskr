@@ -548,7 +548,7 @@ impl EffectRunner {
             let known = self.attempt_copies(log.effect, true).await?;
             self.endpoint
                 .run(move |ctx| {
-                    inherit_e2_history(ctx, &mut log, &known)?;
+                    inherit_attempt_history(ctx, &mut log, &known)?;
                     log.disclosure = None;
                     log.approvals.clear();
                     journaled_elsewhere(ctx, &mut log, record)?;
@@ -745,6 +745,9 @@ impl EffectRunner {
 }
 
 pub(super) fn can_queue_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
+    if crate::evidence::marked(ctx, log.space)?.contains(&log.request) {
+        return Ok(false);
+    }
     result_released(ctx, log, None)
 }
 

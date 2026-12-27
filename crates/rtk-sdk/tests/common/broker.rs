@@ -469,6 +469,7 @@ where
                     head,
                     at: self.inner.clock.now(),
                     claims: self.claim_generations(query.space).await,
+                    gaps: self.inner.gaps.lock().unwrap().clone(),
                 },
                 &self.inner.key,
             )
@@ -1412,6 +1413,7 @@ where
         let claims = self.claim_generations(space).await;
         let proof = Signed::sign(
             rtk_sdk::EvidenceHead {
+                gaps: Default::default(),
                 space,
                 nonce,
                 head,

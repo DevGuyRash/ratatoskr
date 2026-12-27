@@ -541,7 +541,7 @@ async fn run(
         .journaled_attempt(space, request)
         .await
         .map_err(|error| error.outcome())?
-        .ok_or(Outcome::JournalUnavailable)?
+        .ok_or_else(|| outcome.clone().unwrap_or(Outcome::JournalUnavailable))?
         .statement;
     Ok(GatewayExecution {
         attempt,

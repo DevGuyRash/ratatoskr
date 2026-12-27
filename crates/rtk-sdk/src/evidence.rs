@@ -1,11 +1,9 @@
 //! Bounded replay of authenticated execution evidence (§10.3–§10.4, §19).
 use crate::endpoint::{Ctx, Endpoint};
 use crate::{Result, SdkError};
-use rtk_crypto::{KeyClass, StatementClass};
-use rtk_proto::{EvidenceEvent, JournalEntry, JournalHead, Scope, Signed, Statement};
-use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp, UnknownReason};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+pub use rtk_broker::endpoint_evidence::EvidenceHead;
+use rtk_proto::{EvidenceEvent, JournalEntry, JournalHead, Scope, Signed};
+use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SpaceId, UnknownReason};
 
 pub(crate) type ReplayLocks = crate::endpoint::SharedLocks<SpaceId>;
 
@@ -154,26 +152,18 @@ pub(crate) fn outcome_key(space: SpaceId, attempt: rtk_types::AttemptId) -> Vec<
     key
 }
 
-/// The journal service's authenticated, challenge-bound completeness statement.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvidenceHead {
-    /// Space whose independent execution-evidence journal was read.
-    pub space: SpaceId,
-    /// Endpoint's fresh replay challenge.
-    pub nonce: [u8; 32],
-    /// Complete journal head, including scope, generation and chain hash.
-    pub head: JournalHead,
-    /// Read time; old snapshots cannot complete a new restore.
-    pub at: Timestamp,
-    /// Claim generations under which the journal was read. A takeover may start a fresh
-    /// attempt only if its current claim appears here and no earlier attempt was found.
-    pub claims: BTreeMap<RequestId, Generation>,
+/// Use the most recent complete signed snapshot, including while offline.
+pub(crate) fn marked(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<std::collections::BTreeSet<RequestId>> {
+    Ok(ctx
+        .tx
+        .get::<EvidenceHead>(LAST_COMPLETE, space.as_bytes())?
+        .map(|head| head.gaps)
+        .unwrap_or_default())
 }
-impl Statement for EvidenceHead {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.evidence-head", KeyClass::Broker)
-    }
-}
+
 fn gap() -> SdkError {
     SdkError::Outcome(Outcome::OutcomeUnknown {
         reason: Some(UnknownReason::EvidenceGap),
@@ -206,7 +196,9 @@ pub(crate) fn covers(
 ) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
     Ok(proof.is_some_and(|head| {
-        head.claims.get(&request) == Some(&claim) && !head.at.is_ahead_of(ctx.now)
+        !head.gaps.contains(&request)
+            && head.claims.get(&request) == Some(&claim)
+            && !head.at.is_ahead_of(ctx.now)
     }))
 }
 /// A statement kept as evidence may use any key in its device's authenticated continuity

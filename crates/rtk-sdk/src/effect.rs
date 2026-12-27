@@ -1252,11 +1252,17 @@ impl EffectRunner {
         if !matches!(classification.class(), EffectClass::E2 | EffectClass::E3) {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
-        // A replacement needs the independent journal under its own
-        // claim before a negative E2 lookup can authorize another send.
-        let synchronized = log.claim_generation == Generation(1)
-            || classification.class() != EffectClass::E2
-            || client.evidence_is_whole(space, request).await;
+        // A replacement needs both the independent journal and the
+        // primary's restore decision before acting on a recovered outcome.
+        let synchronized =
+            log.claim_generation == Generation(1) || client.evidence_is_whole(space, request).await;
+        if self
+            .endpoint
+            .run(move |ctx| Ok(crate::evidence::marked(ctx, space)?.contains(&request)))
+            .await?
+        {
+            return Ok(EffectOutcome::unknown(true));
+        }
         if !synchronized {
             log.evidence_gap = true;
         }
@@ -1271,13 +1277,13 @@ impl EffectRunner {
         if complete {
             log.evidence_gap = false;
             let mut records = self.attempt_copies(log.effect, true).await?;
-            if classification.class() == EffectClass::E2 && records.len() > 1 {
+            if records.len() > 1 {
                 // A third holder may have no local log at all. Count earlier
                 // attempts before deciding whether to look up, finish or retry.
                 (log, records) = self
                     .endpoint
                     .run(move |ctx| {
-                        inherit_e2_history(ctx, &mut log, &records)?;
+                        inherit_attempt_history(ctx, &mut log, &records)?;
                         Ok((log, records))
                     })
                     .await?;
@@ -2813,7 +2819,7 @@ fn take_over_latest(
 /// permits were unused. Within one key epoch, every attempt after the
 /// first may have duplicated an earlier send. Keep a local count when
 /// the latest attempt is still our own (we know our unused permits).
-fn inherit_e2_history(
+fn inherit_attempt_history(
     ctx: &Ctx<'_>,
     log: &mut AttemptLog,
     records: &[Signed<AttemptRecord>],
@@ -2821,9 +2827,7 @@ fn inherit_e2_history(
     let Some(latest) = latest_of(ctx, log.space, log.request, records)? else {
         return Ok(());
     };
-    if latest.statement.effect_class != EffectClass::E2 {
-        return Ok(());
-    }
+    let class = latest.statement.effect_class;
     let position = |attempt| {
         ctx.tx.get::<Seq>(
             "attempt-position",
@@ -2842,7 +2846,7 @@ fn inherit_e2_history(
         let attempt = &record.statement;
         if attempt.request_id == log.request
             && attempt.effect_id == log.effect
-            && attempt.effect_class == EffectClass::E2
+            && attempt.effect_class == class
             && let Some(seq) = position(attempt.attempt_id)?
             && Some(seq) > last_closed
         {
@@ -2851,7 +2855,9 @@ fn inherit_e2_history(
             sends += 1;
         }
     }
-    if let Some((_, at)) = first {
+    if class == EffectClass::E2
+        && let Some((_, at)) = first
+    {
         log.key_started = Some(log.key_started.map_or(at, |prior| prior.min(at)));
     }
     if log.record.as_ref() != Some(latest) {
@@ -2933,7 +2939,7 @@ pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>, only: Option<SpaceId>) -> 
             }
         }
         if !same {
-            inherit_e2_history(ctx, &mut log, &journaled)?;
+            inherit_attempt_history(ctx, &mut log, &journaled)?;
             log.disclosure = None;
             log.approvals.clear();
         }
@@ -4034,8 +4040,33 @@ impl Endpoint {
                 // The attempt each local log speaks for. A log says nothing about a later attempt
                 // of another executor, which took the request over (§10.4).
                 let replayed = crate::evidence::complete(ctx, id)?;
+                let marked = crate::evidence::marked(ctx, id)?;
+                // A restore mark names the request even if the journal was
+                // later repaired or the attempt itself remains missing.
+                for request in &marked {
+                    let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
+                        continue;
+                    };
+                    let records = known.get(request).map_or(&[][..], Vec::as_slice);
+                    let attempt = latest_of(ctx, id, *request, records)?.map(|r| &r.statement);
+                    inbox.effects.push(rtk_labels::ux::UnknownEffect {
+                        space: id,
+                        request: *request,
+                        operation: held.op,
+                        attempt: attempt.map(|r| r.attempt_id),
+                        effect_class: attempt.map(|r| r.effect_class),
+                        executor: attempt.map(|r| r.executor),
+                        attempted_at: attempt.map(|r| r.time),
+                        evidence_gap: true,
+                        call_started: None,
+                        may_reconcile,
+                    });
+                }
                 let mut own = BTreeSet::new();
                 for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, id.as_bytes())? {
+                    if marked.contains(&log.request) {
+                        continue;
+                    }
                     own.extend(
                         log.record
                             .as_ref()
@@ -4098,6 +4129,9 @@ impl Endpoint {
                     continue;
                 }
                 for (request, records) in &known {
+                    if marked.contains(request) {
+                        continue;
+                    }
                     let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
                         continue;
                     };

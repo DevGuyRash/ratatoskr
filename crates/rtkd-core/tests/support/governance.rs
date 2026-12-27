@@ -789,6 +789,7 @@ pub async fn synchronize(
             .finish_evidence_replay(
                 Signed::sign(
                     rtk_sdk::EvidenceHead {
+                        gaps: Default::default(),
                         space,
                         nonce,
                         head,

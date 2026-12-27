@@ -803,12 +803,29 @@ pub(crate) fn record_event(ctx: &Ctx<'_>, space: SpaceId, event: &EvidenceEvent)
         {
             return Ok(());
         }
-        EvidenceEvent::Reconciliation(r)
-            if !book
+        EvidenceEvent::Reconciliation(r) => {
+            let decision = &r.statement;
+            let Some(entry) = book
                 .entries()
-                .any(|e| e.attempt().attempt_id == r.statement.attempt_id) =>
-        {
-            return Ok(());
+                .find(|e| e.attempt().attempt_id == decision.attempt_id)
+            else {
+                return Ok(());
+            };
+            // A person may have to confirm an already acknowledged delivery
+            // after a restore. It resolves the execution gap without making
+            // the disclosure again or weakening the sink's acknowledgment.
+            if decision.ceremony.is_some()
+                && decision.resolution == rtk_proto::Resolution::ConfirmedDone
+                && decision.effect_id == entry.attempt().effect_id
+                && decision.request_id == entry.attempt().request_id
+                && matches!(
+                    entry.state(),
+                    rtk_proto::DisclosureState::Acknowledged
+                        | rtk_proto::DisclosureState::EndpointClaimed
+                )
+            {
+                return Ok(());
+            }
         }
         EvidenceEvent::ApprovalConsumption(_) => return Ok(()),
         _ => {}

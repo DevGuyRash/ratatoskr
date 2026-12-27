@@ -282,6 +282,7 @@ where
     head.hash = rtk_proto::EntryHash([7; 32]);
     let incomplete = rtk_proto::Signed::sign(
         rtk_sdk::EvidenceHead {
+            gaps: Default::default(),
             space,
             nonce,
             head,
@@ -1130,6 +1131,90 @@ async fn a_third_executor_reports_both_possible_e2_duplicates() {
     t.c.close().await;
 }
 
+/// §19, §21.3. A complete replay does not retire a restore mark.
+/// Without that mark the successor can deliver the recorded result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_reports_tolerated_e3_duplicates_unless_restore_requires_confirmation() {
+    let _serial = FAILPOINTS.lock().await;
+    for marked in [true, false] {
+        let t = team(3191, PrincipalKind::Agent).await;
+        t.broker.serve_evidence();
+        let ca = TestCa::new();
+        let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+        let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let system = HttpSystem::new(network, Limits::default(), e3_tolerant_target(&fake));
+        let space = t.space;
+        let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, PING_E3, 7).await;
+        let first = EffectRunner::new(t.bob.endpoint.clone());
+        first
+            .claim(&t.b, space, request, Generation(1))
+            .await
+            .unwrap();
+        fake.queue(Disposition::FailAfter(503));
+        // Stop at each outcome append. The first is ambiguous, the
+        // second definite, neither one has a queued result.
+        for count in 1..=2 {
+            failpoints::set("executor.pb4", Action::Error);
+            let interrupted = first.run(&t.b, space, request, &system).await;
+            failpoints::remove("executor.pb4");
+            assert!(interrupted.is_err());
+            assert_eq!(fake.counts().performed, count);
+        }
+        assert_eq!(fake.counts().performed, 2);
+        t.b.close().await;
+        if marked {
+            t.broker.mark_evidence_gap(request);
+        }
+        t.clock.advance(DurationMs::from_mins(11));
+        t.carol.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+        let endpoint = &t.carol.endpoint;
+        let next = EffectRunner::new(endpoint.clone());
+        next.claim(&t.c, space, request, Generation(2))
+            .await
+            .unwrap();
+        t.c.synchronize_evidence(space).await.unwrap();
+        let inbox = endpoint.unknown_effects(Some(space)).await.unwrap();
+        assert_eq!(
+            inbox
+                .effects
+                .iter()
+                .any(|e| e.request == request && e.evidence_gap),
+            marked
+        );
+        let ended = next.run(&t.c, space, request, &system).await.unwrap();
+        assert_eq!(fake.counts().performed, 2);
+        if marked {
+            assert_eq!(
+                ended,
+                EffectOutcome::OutcomeUnknown {
+                    reason: Some(UnknownReason::EvidenceGap)
+                }
+            );
+        } else {
+            let EffectOutcome::Done { result, .. } = ended else {
+                panic!("missing delivery")
+            };
+            let rtk_proto::Payload::Result(payload) =
+                endpoint.visible_message(result).await.unwrap().payload
+            else {
+                panic!("missing result")
+            };
+            assert_eq!(payload.possible_duplicates, 1);
+            let message = endpoint.request_trace_message(request).await.unwrap();
+            let report = endpoint
+                .explain_message(message, false, Some(request))
+                .await
+                .unwrap();
+            let Some(rtk_explain::explain::Item::Request(detail)) = report.detail() else {
+                panic!("missing explanation")
+            };
+            assert_eq!(detail.possible_duplicates, 1);
+        }
+        t.a.close().await;
+        t.c.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_executor_hands_an_unknown_e3_outcome_to_the_reconciler() {
     let _serial = FAILPOINTS.lock().await;
@@ -1617,6 +1702,7 @@ async fn effect_attempt_process_child() {
         .finish_evidence_replay(
             rtk_proto::Signed::sign(
                 rtk_sdk::EvidenceHead {
+                    gaps: Default::default(),
                     space,
                     nonce,
                     head,
@@ -3089,6 +3175,7 @@ async fn a_second_interrupted_e2_call_cannot_renew_the_providers_window() {
         let nonce = endpoint.begin_evidence_replay(space).await.unwrap();
         let head = endpoint.replay_evidence(space, entries).await.unwrap();
         let proof = p.broker.signs(rtk_sdk::EvidenceHead {
+            gaps: Default::default(),
             space,
             nonce,
             head,
@@ -3237,6 +3324,7 @@ async fn evidence_replay_authenticates_reconciliations_after_authority_loss() {
             .unwrap();
         let proof = rtk_proto::Signed::sign(
             rtk_sdk::EvidenceHead {
+                gaps: Default::default(),
                 space: t.space,
                 nonce,
                 head,
@@ -5939,6 +6027,7 @@ async fn replay_refuses_a_reconciliation_with_another_devices_posture() {
     let nonce = endpoint.begin_evidence_replay(t.space).await.unwrap();
     let head = endpoint.replay_evidence(t.space, entries).await.unwrap();
     let proof = t.broker.signs(rtk_sdk::EvidenceHead {
+        gaps: Default::default(),
         space: t.space,
         nonce,
         head,

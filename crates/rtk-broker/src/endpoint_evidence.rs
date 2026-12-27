@@ -19,12 +19,16 @@ impl Statement for SyncRequest {
         StatementClass::new("ratatoskr.gateway.sync-request/1", KeyClass::Device)
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Signed replay and claim snapshot. The primary's outstanding restore
+/// marks remain authoritative even after missing journal objects return.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceHead {
     pub space: SpaceId,
     pub nonce: [u8; 32],
     pub head: rtk_proto::JournalHead,
     pub at: rtk_types::Timestamp,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub gaps: std::collections::BTreeSet<rtk_types::RequestId>,
     pub claims: std::collections::BTreeMap<rtk_types::RequestId, rtk_types::Generation>,
 }
 impl Statement for EvidenceHead {
@@ -188,15 +192,24 @@ where
     let final_page = entries
         .last()
         .is_none_or(|entry| entry.position() >= head.position);
+    let mut gaps = std::collections::BTreeSet::new();
     let claims = if final_page {
         let mut tx = shared
             .journals
             .primary
             .begin_apply(JournalKind::Evidence, Scope::Space(query.space), None)
             .await?;
-        let claims = tx.claims().await?;
-        drop(tx);
-        relevant_claims(claims, caller.device)
+        let claims = relevant_claims(tx.claims().await?, caller.device);
+        for request in claims.keys() {
+            if tx
+                .get(rtk_store::evidence_gap_id(*request))
+                .await?
+                .is_some()
+            {
+                gaps.insert(*request);
+            }
+        }
+        claims
     } else {
         std::collections::BTreeMap::new()
     };
@@ -205,6 +218,7 @@ where
         nonce: query.nonce,
         head,
         at: shared.now(),
+        gaps,
         claims,
     };
     let key = shared.keys.signing().clone();

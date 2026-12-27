@@ -1424,6 +1424,7 @@ async fn host_sink_probe(target: String, unauthorized_retraction: bool) {
             .finish_evidence_replay(
                 Signed::sign(
                     rtk_sdk::EvidenceHead {
+                        gaps: Default::default(),
                         space,
                         nonce,
                         head,
