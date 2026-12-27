@@ -674,6 +674,9 @@ async fn a_guest_ticket_reaches_the_partner_that_issued_it() {
     .await;
     say(&bob.member, &bob.client, space, "from a guest").await;
     has(&alice, space, &["from a guest"]).await;
+    say(&alice.member, &alice.client, space, "to a guest").await;
+    has(&bob, space, &["from a guest", "to a guest"]).await;
+    assert!(!matches!(host.peer_verification(space).await.unwrap(), rtk_kt::VerificationState::Verified { .. }));
     world.close([alice, bob]).await;
 }
 

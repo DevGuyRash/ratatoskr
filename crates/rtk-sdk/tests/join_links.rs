@@ -23,6 +23,22 @@ use rtk_types::{
 use world::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_creator_can_reply_to_the_only_guest_without_treating_it_as_a_verifier() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let host = &world.alice.endpoint;
+    let main = host.space_info(space).await.unwrap().main_thread;
+    let (guest, client) = stranger(&world, 313).await;
+    let (link, url) = create(&world, request(&world, space, &[main], true)).await;
+    admit(&world, link, &url, &guest, &client).await;
+    hears(&world.alice, &guest, &client, text(space, main, "hello")).await;
+    hears(&guest, &world.alice, &world.client, text(space, main, "welcome")).await;
+    assert!(!matches!(host.peer_verification(space).await.unwrap(), rtk_kt::VerificationState::Verified { .. }));
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stranger_joins_by_link_after_the_code_is_compared_and_sends_only_where_the_link_says() {
     let world = world().await;
     let (space, thread, bob, bob_client) = room(&world).await;

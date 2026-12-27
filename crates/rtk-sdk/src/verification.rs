@@ -179,7 +179,10 @@ pub(crate) fn epoch_started(
     }
     let me = ctx.principal()?;
     let mut exchange = exchange(ctx.tx, space)?;
-    exchange.others = members.iter().any(|member| member.principal != me);
+    // A guest cannot verify a member's view. Its independently provable
+    // contradictions are still processed by observe.
+    let policy = crate::space::load(ctx.tx, space)?.policy;
+    exchange.others = members.iter().any(|member| member.principal != me && !policy.is_guest(member.principal));
     put_exchange(ctx.tx, space, &exchange)
 }
 
