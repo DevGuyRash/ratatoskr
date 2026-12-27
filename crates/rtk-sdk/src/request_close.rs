@@ -129,7 +129,7 @@ pub(crate) fn record(
     annotation: &SignedAnnotation,
     header: &SignedHeader,
     sender: PrincipalId,
-    retired_progress: bool,
+    retired_transition: bool,
 ) -> Result<()> {
     let statement = &header.statement;
     let (space, request) = (statement.space, statement.subject_request());
@@ -217,13 +217,17 @@ pub(crate) fn record(
     // On catch-up the claim and renewals can already be tombstones (§6.9).
     // Only project a transition that passed the same signer, authority, lease
     // and generation checks as the closure evidence. Never recreate the note.
-    if retired_progress
+    if retired_transition
         && policy.posts(sender, &statement.kind, statement.thread, at)
         && crate::space::roster(ctx, space)?
             .iter()
             .any(|member| member.device == author.device && member.principal == sender)
     {
-        crate::request::apply_claim(ctx.tx, statement, sender, at)?;
+        if statement.kind == Kind::Progress {
+            crate::request::apply_claim(ctx.tx, statement, sender, at)?;
+        } else if let Some(held) = crate::request::load(ctx.tx, space, request)? {
+            crate::request_lifecycle::retired_dispute(ctx, &held, sender, change, at)?;
+        }
     }
     ctx.tx.put(PARTIES, &key, &parties)?;
     let before = ctx

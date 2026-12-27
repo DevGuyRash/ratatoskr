@@ -168,13 +168,47 @@ pub(crate) fn authorize(
         }) {
             return Err(Outcome::Fenced.into());
         }
-    } else if held.requester != sender
-        && ctx.tx.get::<PrincipalId>(
+    } else if !decides(ctx, held, sender)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+fn decides(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+    sender: PrincipalId,
+) -> Result<bool> {
+    Ok(held.requester == sender
+        || ctx.tx.get::<PrincipalId>(
             "request-acceptance-authority",
             &crate::request::key(held.space, held.request_id()),
-        )? != Some(sender)
-    {
-        return Err(Outcome::PolicyDenied.into());
+        )? == Some(sender))
+}
+
+/// A dispute can burn with its resolution before catch-up (§8.6). Project only
+/// the authenticated transition. The reason and evidence stay erased.
+pub(crate) fn retired_dispute(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+    sender: PrincipalId,
+    change: StateChange,
+    at: Timestamp,
+) -> Result<()> {
+    if held.history_only || !decides(ctx, held, sender)? {
+        return Ok(());
+    }
+    let event = match change {
+        StateChange::Dispute => LifecycleEvent::Dispute { at },
+        StateChange::ResolveDispute | StateChange::AppointedResolve(_) => {
+            LifecycleEvent::ResolveDispute { at }
+        }
+        _ => return Ok(()),
+    };
+    let mut lifecycle = load(ctx, held)?;
+    // A transition that would fail in the live machine cannot advance it on replay.
+    if lifecycle.apply(event, Ok(())).is_ok() {
+        store(ctx, held.space, &lifecycle)?;
     }
     Ok(())
 }

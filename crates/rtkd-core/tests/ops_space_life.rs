@@ -1743,9 +1743,28 @@ async fn both_members_apply_the_same_dispute_resolution() {
         RequestStateView::DisputeClosed
     );
     until(async || life.host(target).await.is_none()).await;
+    // The dispute and resolution themselves inherit the request trigger.
+    // They can already be tombstones when the second member catches up.
+    let cursor = life.f.members[0]
+        .endpoint()
+        .space_info(space)
+        .await
+        .unwrap()
+        .cursor;
     let mut proofs = Vec::new();
     for member in 0..2 {
         let endpoint = life.f.members[member].endpoint();
+        until(async || endpoint.space_info(space).await.unwrap().cursor >= cursor).await;
+        let snapshot = endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snapshot.state,
+            rtk_delivery::RequestState::DisputeClosed,
+            "member {member}"
+        );
         until(async || {
             !endpoint
                 .message_tombstones(target)
