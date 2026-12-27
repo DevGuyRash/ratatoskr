@@ -63,39 +63,13 @@ impl ExtensionLookup {
 
 pub(crate) const EXTENSION_TARGET_CONTROL: &str = "rtk-sdk.extension-target";
 
-fn target_key(space: SpaceId, executor: DeviceId, attempt: AttemptId) -> Vec<u8> {
+pub(super) fn target_key(space: SpaceId, executor: DeviceId, attempt: AttemptId) -> Vec<u8> {
     [
         space.as_bytes().as_slice(),
         executor.as_bytes(),
         attempt.as_bytes(),
     ]
     .concat()
-}
-
-/// Only the authenticated executor's copy can match the journal entry, and
-/// the replacement verifies the commitment before using it.
-pub(crate) fn receive_extension_target(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    executor: DeviceId,
-    bytes: &[u8],
-) -> Result<()> {
-    if let Ok((attempt, target, replay)) =
-        rtk_codec::from_slice::<(AttemptId, [u8; 32], Option<Replay>)>(bytes)
-    {
-        let key = target_key(space, executor, attempt);
-        ctx.tx.put(EXTENSION_TARGET_CONTROL, &key, &target)?;
-        if let Some(replay) = replay {
-            ctx.tx.put("extension-replay", &key, &replay)?;
-        }
-    } else if let Ok((attempt, target)) = rtk_codec::from_slice::<(AttemptId, [u8; 32])>(bytes) {
-        ctx.tx.put(
-            EXTENSION_TARGET_CONTROL,
-            &target_key(space, executor, attempt),
-            &target,
-        )?;
-    }
-    Ok(())
 }
 
 /// What showed how an attempt ended.
@@ -477,10 +451,10 @@ impl EffectRunner {
             return Ok(None);
         }
         let log = self.log(space, request).await?;
-        let Some(contract) = log.extension else {
+        let Some(contract) = &log.extension else {
             return Ok(None);
         };
-        let Some(replay) = contract.replay else {
+        let Some(replay) = self.saved_input(&log).await? else {
             return Ok(None);
         };
         let key = self.effect_key(space, request).await?;
@@ -581,15 +555,7 @@ impl EffectRunner {
         else {
             return Ok(None);
         };
-        let mut contract = ExtensionLookup::new(prefix, retention, destination);
-        let executor = record.statement.executor;
-        contract.replay = self
-            .endpoint
-            .run(move |ctx| {
-                ctx.tx
-                    .get("extension-replay", &target_key(space, executor, attempt))
-            })
-            .await?;
+        let contract = ExtensionLookup::new(prefix, retention, destination);
         let key = self.effect_key(space, request).await?;
         let args = self.args(space, request).await?;
         let expected = rtk_crypto::args_commitment(

@@ -1217,10 +1217,12 @@ impl Inner {
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.
             crate::backup::purge_expired(&mut ctx)?;
+            crate::effect::replay::purge(&ctx, true)?;
             let value = apply(&mut ctx);
             // Also catch up a generation committed by an earlier transaction whose reply was
             // lost. Reading it does not retry that transaction's mutation.
             if value.is_ok() {
+                crate::effect::replay::purge(&ctx, false)?;
                 durable_generation.set(
                     tx.get::<LocalDevice>(kind::SINGLETON, LOCAL)?
                         .map(|v| v.generation),

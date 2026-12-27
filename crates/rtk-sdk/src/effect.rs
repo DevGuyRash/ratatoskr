@@ -54,9 +54,10 @@ use crate::request::RequestRecord;
 use crate::space;
 use crate::store::kind;
 
+pub(crate) mod replay;
 mod settlement;
+pub(crate) use settlement::EXTENSION_TARGET_CONTROL;
 pub use settlement::Shown;
-pub(crate) use settlement::{EXTENSION_TARGET_CONTROL, receive_extension_target};
 
 /// What the deployment declares about an external system (§10.2): only a system that keeps
 /// idempotency keys durably, offers lookup by key and retains keys longer than every retry
@@ -723,6 +724,7 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
     if tx.exists(RECONCILE_PENDING, &key)? {
         tx.delete(RECONCILE_PENDING, &key)?;
     }
+    replay::reserve(ctx, log)?;
     tx.put(kind::ATTEMPT, &key, log)?;
     if log.record_acked
         && let Some(record) = &log.record
@@ -1222,11 +1224,7 @@ impl EffectRunner {
             let Some((_, source, sends)) = system.extension_replay() else {
                 return Err(Outcome::PolicyDenied.into());
             };
-            let saved = self
-                .log(space, request)
-                .await?
-                .extension
-                .and_then(|c| c.replay);
+            let saved = self.saved_input(&self.log(space, request).await?).await?;
             if current.attempt != asked.attempt
                 || current.ext_key != asked.ext_key
                 || sends == 0
@@ -3410,7 +3408,10 @@ impl<S: ExternalSystem> Run<'_, S> {
         log: &AttemptLog,
         record: Signed<AttemptRecord>,
     ) -> Result<()> {
-        let attempt = record.statement.attempt_id;
+        let window = log
+            .extension
+            .as_ref()
+            .map(|c| replay::Window::new(log, &record.statement, c.retention));
         self.endpoint()
             .send(Compose::new(
                 log.space,
@@ -3430,13 +3431,18 @@ impl<S: ExternalSystem> Run<'_, S> {
                 ))
                 .await?;
         }
-        if let Some(contract) = &log.extension {
+        if let (Some(contract), Some(window)) = (&log.extension, window) {
             let mut copy = Compose::new(
                 log.space,
                 log.thread,
                 Payload::Control(ControlPayload::Domain {
                     name: EXTENSION_TARGET_CONTROL.into(),
-                    body: rtk_codec::to_vec(&(attempt, contract.destination, &contract.replay))?,
+                    body: rtk_codec::to_vec(&(
+                        2u8,
+                        window,
+                        contract.destination,
+                        self.runner.saved_input(log).await?,
+                    ))?,
                 }),
             );
             copy.audience = self.held.audience();

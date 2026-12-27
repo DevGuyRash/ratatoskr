@@ -1015,6 +1015,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     body.effect_key = effect_key;
     crate::derivation::track_summary_draft(ctx, id, &body)?;
     crate::burn::track_pending(ctx.tx, id, &mut body)?;
+    crate::effect::replay::track_draft(ctx, id, &body.payload)?;
     crate::attachment::schedule(ctx.tx, crate::attachment::CopyOf::Draft(id), &body)?;
     let (_, plaintext) = body.to_plaintext(&[])?;
     let (
