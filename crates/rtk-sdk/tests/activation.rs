@@ -224,15 +224,14 @@ async fn slot_pressure_leaves_a_request_pending_and_never_reports_quiet_mail() {
     })
     .await;
     assert_eq!(alice.activation_overload(quiet).await.unwrap(), None);
-    assert_eq!(
-        alice
-            .request_snapshot(t.space, request)
-            .await
-            .unwrap()
-            .unwrap()
-            .outcome,
-        None
-    );
+    let pending = alice
+        .request_snapshot(t.space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.outcome, Some(Outcome::DurablyQueued));
+    assert!(!pending.accepted);
+    assert_eq!(pending.result, None);
     assert_eq!(t.state(message).await, InboxState::Pending);
     let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
     assert_eq!(messages(&wakes), vec![message]);

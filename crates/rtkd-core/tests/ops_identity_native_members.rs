@@ -65,8 +65,8 @@ async fn sibling_revocation() {
     };
     let pending = a.admit(*offer).await.unwrap();
     a.bind_native_admission(pending).await.unwrap();
-    // A requested remote attachment preserves a running embedded session. Only changing
-    // an already remote session's provisioned URL replaces its client.
+    // A requested remote attachment is refused while the embedded broker runs, and preserves its
+    // session. Only changing an already remote session's provisioned URL replaces its client.
     let directory = alice.directory.path().join("broker");
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
         endpoint: "wss://127.0.0.1:1/v1/ws".into(),
@@ -77,11 +77,12 @@ async fn sibling_revocation() {
     };
     let path = alice.directory.path().join("remote-broker.rce");
     std::fs::write(&path, rtk_codec::to_vec(&provision).unwrap()).unwrap();
-    alice
+    let refused = alice
         .runtime
         .start_remote_broker(&provision.endpoint)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(refused.outcome(), rtk_types::Outcome::PolicyDenied);
     assert!(Arc::ptr_eq(
         &client,
         &alice.runtime.sequencer().await.unwrap()

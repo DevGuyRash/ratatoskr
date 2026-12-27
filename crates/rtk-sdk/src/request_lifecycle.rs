@@ -2,8 +2,10 @@
 //! The sealed control is authenticated by the sender chain; acceptance additionally retains its domain-separated signature. Replays apply once with the message transaction.
 use std::collections::BTreeSet;
 
-use rtk_delivery::{AcceptanceEvidence, AcceptanceStatement, LifecycleEvent, RequestLifecycle};
-use rtk_proto::{ControlPayload, Payload, Signed, StateChange};
+use rtk_delivery::{
+    AcceptanceEvidence, AcceptanceStatement, CloseReason, LifecycleEvent, RequestLifecycle,
+};
+use rtk_proto::{ControlPayload, Payload, PublicHeader, Signed, StateChange};
 use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -107,7 +109,7 @@ pub(crate) fn ensure(
             .delivered_at;
         lifecycle.apply(
             LifecycleEvent::OperationalClose {
-                reason: rtk_delivery::CloseReason::Completed,
+                reason: CloseReason::Completed,
                 at: closed_at,
             },
             Ok(()),
@@ -168,49 +170,23 @@ pub(crate) fn authorize(
         }) {
             return Err(Outcome::Fenced.into());
         }
-    } else if !decides(ctx, held, sender)? {
+    } else if !may_judge(ctx, held, sender)? {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
 }
 
-fn decides(
+/// Whether `principal` is the requester or the acceptance authority that the request names (§6.5).
+fn may_judge(
     ctx: &Ctx<'_>,
     held: &crate::request::RequestRecord,
-    sender: PrincipalId,
+    principal: PrincipalId,
 ) -> Result<bool> {
-    Ok(held.requester == sender
+    Ok(held.requester == principal
         || ctx.tx.get::<PrincipalId>(
             "request-acceptance-authority",
             &crate::request::key(held.space, held.request_id()),
-        )? == Some(sender))
-}
-
-/// A dispute can burn with its resolution before catch-up (§8.6). Project only
-/// the authenticated transition. The reason and evidence stay erased.
-pub(crate) fn retired_dispute(
-    ctx: &Ctx<'_>,
-    held: &crate::request::RequestRecord,
-    sender: PrincipalId,
-    change: StateChange,
-    at: Timestamp,
-) -> Result<()> {
-    if held.history_only || !decides(ctx, held, sender)? {
-        return Ok(());
-    }
-    let event = match change {
-        StateChange::Dispute => LifecycleEvent::Dispute { at },
-        StateChange::ResolveDispute | StateChange::AppointedResolve(_) => {
-            LifecycleEvent::ResolveDispute { at }
-        }
-        _ => return Ok(()),
-    };
-    let mut lifecycle = load(ctx, held)?;
-    // A transition that would fail in the live machine cannot advance it on replay.
-    if lifecycle.apply(event, Ok(())).is_ok() {
-        store(ctx, held.space, &lifecycle)?;
-    }
-    Ok(())
+        )? == Some(principal))
 }
 
 fn apply(
@@ -243,7 +219,7 @@ fn apply(
         Change::DeadLetter { reason, .. } => {
             lifecycle.apply(
                 LifecycleEvent::OperationalClose {
-                    reason: rtk_delivery::CloseReason::DeadLettered,
+                    reason: CloseReason::DeadLettered,
                     at,
                 },
                 Ok(()),
@@ -279,6 +255,51 @@ fn apply(
         }
     }
     store(ctx, space, &lifecycle)
+}
+
+/// Take the change that a signed header claims, where this endpoint has no body to take it from. A
+/// statement burns with the closure it brings (§8.4), so it can be gone before a member read it,
+/// and a member that never learned of the closure would keep what the closure deletes.
+///
+/// `crate::request_close` has checked that `sender` may make the change as far as headers tell.
+/// An acceptance needs the statement in its body. Without it the request lapses, which keeps
+/// evidence longer and never shorter.
+pub(crate) fn follow(
+    ctx: &Ctx<'_>,
+    header: &PublicHeader,
+    change: StateChange,
+    sender: PrincipalId,
+    at: Timestamp,
+) -> Result<()> {
+    let Some(held) = crate::request::load(ctx.tx, header.space, header.subject_request())? else {
+        return Ok(());
+    };
+    if held.history_only {
+        return Ok(());
+    }
+    let mut lifecycle = load(ctx, &held)?;
+    let at = at.max(lifecycle.observed_at());
+    let close = |reason| LifecycleEvent::OperationalClose { reason, at };
+    let event = match change {
+        StateChange::Complete => close(CloseReason::Completed),
+        StateChange::DeadLetter => close(CloseReason::DeadLettered),
+        // A claimed request closes only once its holder stopped (§14.4).
+        StateChange::Cancel
+            if held
+                .claim
+                .is_none_or(|claim| claim.device == header.sender_device) =>
+        {
+            close(CloseReason::Cancelled)
+        }
+        StateChange::Dispute if may_judge(ctx, &held, sender)? => LifecycleEvent::Dispute { at },
+        StateChange::ResolveDispute => LifecycleEvent::ResolveDispute { at },
+        _ => return Ok(()),
+    };
+    // A change that does not follow from the request's state changes nothing, as with a body.
+    if lifecycle.apply(event, Ok(())).is_err() {
+        return Ok(());
+    }
+    store(ctx, header.space, &lifecycle)
 }
 
 pub(crate) fn receive(
@@ -408,7 +429,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
         Change::DeadLetter { reason, .. } => {
             lifecycle.apply(
                 LifecycleEvent::OperationalClose {
-                    reason: rtk_delivery::CloseReason::DeadLettered,
+                    reason: CloseReason::DeadLettered,
                     at: preview_at,
                 },
                 Ok(()),

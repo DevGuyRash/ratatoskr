@@ -49,6 +49,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
@@ -2115,10 +2116,13 @@ where
     let mut lanes = Lanes::default();
     // Keep a partially consumed page across socket and request wins, even
     // when delivery is waiting for a space actor.
-    let delivery = next_page(&shared, session);
-    tokio::pin!(delivery);
+    let mut delivery = next_page(&shared, session);
     loop {
-        if session.ended(shared.now()).is_some() {
+        if let Some(reason) = session.ended(shared.now()) {
+            if reason == Outcome::Fenced {
+                let last = last_answers(server, ws, session, &mut lanes);
+                let _ = tokio::time::timeout(LAST_ANSWERS, last).await;
+            }
             return Ok(());
         }
         let expires_in =
@@ -2135,16 +2139,18 @@ where
                 }
             }
             page = &mut delivery => {
+                let page = page.map_err(|_| BrokerError::Failed("a delivery's task"))?;
                 let Some(frames) = page? else { return Ok(()) };
                 for frame in frames {
                     ws_send(ws, &frame, write_timeout).await?;
                 }
-                delivery.set(next_page(&shared, session));
+                delivery = next_page(&shared, session);
             }
             Some(probe) = probe_rx.recv() => {
                 ping(ws, &mut probes, probe, write_timeout).await?;
             }
-            () = session.closer.closed() => return Ok(()),
+            // Judged at the top of the loop.
+            () = session.closer.closed() => {}
             () = tokio::time::sleep_until(last_heard + idle) => {
                 return Err(BrokerError::Failed("idle timeout"));
             }
@@ -2157,11 +2163,46 @@ where
     }
 }
 
-/// Only the connection ending cancels a delivery in progress.
-async fn next_page<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    session: &Session,
-) -> BrokerResult<Option<Vec<Frame>>>
+/// How long a connection whose space went to another sequencer waits for answers it still owes.
+const LAST_ANSWERS: Duration = Duration::from_secs(1);
+
+/// A session closed as `fenced` lost no right: its space goes on elsewhere. What was asked before
+/// is answered, so that a refusal does not look like an unknown outcome.
+async fn last_answers<P, J, S>(
+    server: &Arc<Server<P, J>>,
+    ws: &mut WebSocketStream<S>,
+    session: &Arc<Session>,
+    lanes: &mut Lanes,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    while let Some(answers) = lanes.answers(server, session).await {
+        for answer in answers? {
+            ws_send(ws, &answer, LAST_ANSWERS).await?;
+        }
+    }
+    Ok(())
+}
+
+type Page = BrokerResult<Option<Vec<Frame>>>;
+
+/// Only the connection ending cancels a delivery in progress. It goes on in a task of its own while
+/// the connection reads, writes or answers a request: it can hold the store's only writer, which the
+/// request may be waiting for.
+fn next_page<P, J>(shared: &Arc<Shared<P, J>>, session: &Arc<Session>) -> AbortOnDropHandle<Page>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (owner, session) = (shared.clone(), session.clone());
+    let page = async move { wait_for_page(&owner, &session).await };
+    AbortOnDropHandle::new(shared.tracker.spawn(page))
+}
+
+async fn wait_for_page<P, J>(shared: &Arc<Shared<P, J>>, session: &Session) -> Page
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -2169,13 +2210,17 @@ where
     let mut delivery_changed = session.delivery_changed.subscribe();
     loop {
         delivery_changed.borrow_and_update();
-        let frames = session
-            .ready_frames(shared, shared.limits.catch_up_page)
-            .await?;
-        if !frames.is_empty() {
-            return Ok(Some(frames));
+        // Ask whether the device still has standing only when there is something to send.
+        let mut pending = session.delivery_pending().await;
+        if pending {
+            let frames = session
+                .ready_frames(shared, shared.limits.catch_up_page)
+                .await?;
+            if !frames.is_empty() {
+                return Ok(Some(frames));
+            }
+            pending = session.delivery_pending().await;
         }
-        let pending = session.delivery_pending().await;
         tokio::select! {
             _ = delivery_changed.changed() => {}
             () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}

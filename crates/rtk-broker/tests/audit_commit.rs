@@ -6,6 +6,7 @@ use common::*;
 use rtk_broker::wire::{KeptReports, Report, ReportsRead};
 use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts, Signed};
 use rtk_retention::audit::{AuditKind, AuditSubject};
+use rtk_types::Outcome;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delivery_and_audit_survive_the_same_commit_without_retry() {
@@ -22,6 +23,7 @@ async fn delivery_and_audit_survive_the_same_commit_without_retry() {
         let first = send_text(&mut alice, space, 1, b"rolled back").await;
         let second = send_text(&mut alice, space, 1, b"committed").await;
         alice.close().await;
+        bob.close().await;
         let receipt = |message| {
             Signed::sign(
                 Receipt::new(
@@ -37,23 +39,30 @@ async fn delivery_and_audit_survive_the_same_commit_without_retry() {
         };
         let target = second.annotation.statement.message_ref();
         let committed = receipt(target);
-        for (boundary, signed) in [
+        for (boundary, signed, expected) in [
             (
                 "sequenced.before_commit",
                 receipt(first.annotation.statement.message_ref()),
+                Outcome::Failed,
             ),
-            ("sequenced.after_commit", committed.clone()),
+            (
+                "sequenced.after_commit",
+                committed.clone(),
+                Outcome::OutcomeUnknown { reason: None },
+            ),
         ] {
+            // Isolate each fault from the original delivery stream and the other failed call.
+            let mut bob = Client::connect(broker.addr, &env.ca, &recipient).await;
             rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);
             let response = bob
-                .call(&Receipts {
+                .try_call(&Receipts {
                     receipts: vec![signed],
                 })
                 .await;
             rtk_env::failpoints::remove(boundary);
-            assert!(response.open::<rtk_proto::Refused>().is_ok());
+            assert_eq!(response.as_ref().map(refused), Some(expected), "{boundary}");
+            bob.close().await;
         }
-        bob.close().await;
         broker.stop().await;
         let broker = env.start(Start::default()).await;
         let mut alice = Client::connect(broker.addr, &env.ca, &sender).await;

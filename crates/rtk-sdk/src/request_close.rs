@@ -267,6 +267,14 @@ pub(crate) fn record(
     } else {
         timeline.record(change, annotated.header_digest, at);
     }
+    if crate::receive::message(ctx.tx, space, annotated.seq)?.is_some_and(|item| {
+        matches!(
+            item.status,
+            MessageStatus::Burned | MessageStatus::Withheld | MessageStatus::NotAddressed
+        )
+    }) {
+        crate::request_lifecycle::follow(ctx, statement, change, sender, at)?;
+    }
     if timeline == before {
         return Ok(());
     }
@@ -474,6 +482,18 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// When the operation of `request` closed, as far as the signed headers tell.
+pub(crate) fn closed_at(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<Timestamp>> {
+    let timeline = tx
+        .get::<RequestTimeline>(TIMELINE, &crate::request::key(space, request))?
+        .unwrap_or_default();
+    Ok(timeline.closes_at(BurnTrigger::OnOperationalClose)?)
 }
 
 /// When `trigger` fired for a message with `header`, if the request it belongs to closed by `now`.

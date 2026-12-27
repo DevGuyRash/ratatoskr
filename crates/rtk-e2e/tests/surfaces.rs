@@ -364,7 +364,7 @@ async fn honest_members_go_on_after_a_false_anchor() {
     let status = bob
         .done(&["space", "recovery"], json!({ "space": next }))
         .await;
-    assert_eq!(status["recovered_from"]["excluded"], Value::Null);
+    assert_eq!(status["recovered_from"]["excluded"], json!([]));
     assert_eq!(status["recovered_from"]["carried"], json!([agreed]));
 }
 
@@ -703,7 +703,7 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
         assert_eq!(status["contradiction"], Value::Null);
         assert_eq!(
             status["recovered_from"]["excluded"],
-            json!(mallory.principal)
+            json!([mallory.principal])
         );
         assert_eq!(status["recovered_from"]["carried"], json!([agreed]));
         assert_eq!(

@@ -2755,7 +2755,19 @@ async fn a_controller_can_withdraw_each_class_without_losing_the_listing() {
         ),
     ] {
         clock.advance(DurationMs::from_hours(1));
-        world.client.edit_listing(edit).await.unwrap();
+        // The hour ends the session as well, and with it an answer on its way. An edit sets what
+        // it names, so it can be given again.
+        let edited = async {
+            loop {
+                match world.client.edit_listing(edit.clone()).await {
+                    Err(rtk_sdk::SdkError::Outcome(
+                        Outcome::OutcomeUnknown { .. } | Outcome::TargetUnavailable,
+                    )) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    answered => break answered,
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, edited).await.unwrap().unwrap();
         let response = world
             .plain(&format!("{}/v1/directory?q=Worker", world.origin()), false)
             .await;
@@ -3752,6 +3764,44 @@ async fn community_only_lists_after_the_signed_join_key_is_available() {
         cards
     );
     shutdown(world).await;
+}
+
+/// §13.9: the daemon looks after admission keys every other second, whatever else goes on. Wherever
+/// that falls while somebody makes the first handle of a space, both work on one key, and the handle
+/// names the one that the space's card shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handle_made_during_the_upkeep_of_the_admission_key_names_the_only_key() {
+    for moment in 0..16 {
+        let world = world().await;
+        let endpoint = &world.alice.endpoint;
+        let space = bare_space_of(&world, SpaceTemplate::Paste).await;
+        let mut changes = endpoint.changes();
+        let upkeep = async {
+            // Each step of the making changes something, and then something else falls in between.
+            for _ in 0..moment {
+                let change = changes.changed();
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), change).await;
+            }
+            // What it cannot do now it does at its next turn.
+            let _ = endpoint.maintain_admission_keys(&world.client).await;
+        };
+        let handle = async {
+            world.client.ensure_admission_key(space).await?;
+            let input = handle_input(space, &world);
+            let prepared = endpoint.prepare_link(input, world.origin(), None).await?;
+            world.client.create_link(prepared.link).await
+        };
+        let ((), created) = tokio::join!(upkeep, handle);
+        let created = created.unwrap_or_else(|error| panic!("after {moment} changes: {error}"));
+        let key = endpoint.admission_public_key(space).await.unwrap();
+        assert_eq!(created.summary.declaration.admission_key, Some(key.public));
+        assert_eq!(
+            key.generation,
+            rtk_types::Generation(1),
+            "one key is enough"
+        );
+        shutdown(world).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
