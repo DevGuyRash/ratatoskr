@@ -188,9 +188,18 @@ async fn a_delivery_and_a_request_that_both_renew_the_session_go_on() {
     }
     // The broker's own round, which is rarer, may renew the place first. So one try is not enough.
     for _ in 0..8 {
-        let (begun, release) = primary.hold_begun(rtk_proto::Scope::Deployment);
-        clock.advance(DurationMs::from_secs(6));
-        tokio::time::timeout(WAIT, begun).await.unwrap().unwrap();
+        let (mut begun, release) = primary.hold_begun(rtk_proto::Scope::Deployment);
+        // A renewal still under way from the try before may already count from the new time, and
+        // then none is due until the clock, which stands still by itself, moves again.
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            clock.advance(DurationMs::from_secs(6));
+            let next = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+            if let Ok(held) = tokio::time::timeout_at(next, &mut begun).await {
+                break held.unwrap();
+            }
+            assert!(next < deadline, "nobody renews the session");
+        }
         // The connection answers this one itself.
         let request = owner.frame(&SessionResume { cursors: vec![] });
         let request = owner.send_frames(vec![request]).await[0];
