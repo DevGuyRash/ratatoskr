@@ -4577,13 +4577,29 @@ struct Staged {
     until: Timestamp,
 }
 fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Staged> {
+    let space = offer.invitation.statement.space;
+    let requested = offer.invitation.statement.join_intent.as_ref();
+    let candidate = &offer.certificate.statement;
+    let agreed = !readmission
+        && requested.is_none()
+        && offer.invitation.statement.link.is_none()
+        && crate::succession::agreed_add(
+            ctx.tx,
+            space,
+            ctx.inner.device,
+            candidate.principal,
+            Some(candidate),
+        )?;
     // Admitting a device is never done on stale authority (§5.1).
-    facts::require_fresh_in(ctx, offer.invitation.statement.space)?;
+    if agreed {
+        crate::succession::require_agreed_add(ctx, space)?;
+    } else {
+        facts::require_fresh_in(ctx, space)?;
+    }
     // Nor while this principal's recovery window withholds `invite` and `admit` (§4.6).
     crate::identity_journal::require_high_risk(ctx)?;
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.clone();
-    let space = offer.invitation.statement.space;
     // The peer answered a proposed direct space: it goes live now (§6.11).
     if find(ctx.tx, space)?.is_none()
         && offer.invitation.statement.inviter_device == ctx.inner.device
@@ -4647,19 +4663,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     if !readmission {
         until = until.min(permission::take(ctx, &record, offer)?);
     }
-    let requested = offer.invitation.statement.join_intent.as_ref();
-    let candidate = &offer.certificate.statement;
     crate::partner::require_two_orgs(ctx, space, candidate.principal)?;
-    let agreed = !readmission
-        && requested.is_none()
-        && offer.invitation.statement.link.is_none()
-        && crate::succession::agreed_add(
-            ctx.tx,
-            space,
-            me.device,
-            candidate.principal,
-            Some(candidate),
-        )?;
     let admission_right = if readmission {
         readmission_right(ctx, &record, candidate.principal)?
     } else if agreed {

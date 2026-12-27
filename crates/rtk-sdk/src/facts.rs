@@ -2095,6 +2095,29 @@ pub(crate) fn read_too_old(ctx: &Ctx<'_>) -> Result<bool> {
 }
 
 pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
+    let marks = current_home_feeds(tx, now)?;
+    if crate::rejoin::rejoin_state(tx)?.resync_pending {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(marks)
+}
+
+/// An agreed Add after a normal restart uses the replacement's live
+/// space comparison. Never clear the device-wide hold on new effects.
+/// Both sets of authority inputs must still be fresh.
+pub(crate) fn require_agreed_feeds(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    current_home_feeds(ctx.tx, ctx.now)?;
+    if crate::rejoin::restore_unresolved(ctx.tx, space)?
+        || !crate::sequencer::followed(ctx, space)?
+        || !feeds_fresh(&marks_in(ctx, space)?, ctx.now)
+        || ctx.tx.exists("burn-sync-error", space.as_bytes())?
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(())
+}
+
+fn current_home_feeds(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
     // An authenticated log fork is sticky evidence, not an ordinary stale/offline condition.
     // Every effect/secret boundary using this common gate stops with the affected spaces.
     if tx.exists(kind::SINGLETON, crate::partner::CONFLICT)? {
@@ -2103,7 +2126,7 @@ pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks
     let marks = marks(tx)?;
     let fresh =
         feeds_fresh(&marks, now) && within(marks.kt_at, now, rtk_types::defaults::KT_MAX_STALENESS);
-    if !fresh || crate::rejoin::rejoin_state(tx)?.resync_pending {
+    if !fresh {
         tracing::info!(target: "rtk_sdk", "refused an effect-starting action under stale authority");
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }

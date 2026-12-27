@@ -611,6 +611,14 @@ pub(crate) fn require_ready(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     Err(Outcome::PolicyInputStale.into())
 }
 
+pub(crate) fn require_agreed_add(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    let active = fresh::live(ctx.tx, space)?.ok_or(Outcome::Fenced)?;
+    if !compared(ctx, space, active.key) || current(ctx.tx, space)? != Some(active.key) {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    crate::facts::require_agreed_feeds(ctx, space)
+}
+
 fn compared(ctx: &Ctx<'_>, space: SpaceId, key: VerifyingKey) -> bool {
     ctx.inner
         .successors_compared
@@ -674,7 +682,10 @@ fn compare_state(
     Ok(())
 }
 
-fn ballot_ready(ctx: &mut Ctx<'_>, inspection: &rtk_broker::succession::Offer) -> Result<()> {
+pub(crate) fn ballot_ready(
+    ctx: &mut Ctx<'_>,
+    inspection: &rtk_broker::succession::Offer,
+) -> Result<()> {
     let space = inspection.proposal.space;
     if require_ready(ctx, space).is_ok() {
         return Ok(());
