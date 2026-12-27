@@ -473,7 +473,10 @@ pub(super) async fn dispatch(
             };
             match pending {
                 rtk_sdk::GrantPublication::Unconfirmed(outcome) => crate::api::reported_result(
-                    operation, outcome, result, "Space acceptance is unknown. Keep the reference and do not issue the grant again.",
+                    operation,
+                    outcome,
+                    result,
+                    "Space acceptance is unknown. Keep the reference and do not issue the grant again.",
                 ),
                 rtk_sdk::GrantPublication::Queued => crate::api::done_but(
                     operation,
@@ -483,7 +486,9 @@ pub(super) async fn dispatch(
                 rtk_sdk::GrantPublication::BrokerPending(error) => {
                     crate::api::done_but(operation, result, &publication_pending(&error))
                 }
-                rtk_sdk::GrantPublication::Published | rtk_sdk::GrantPublication::NoProjection => crate::api::completed(operation, result),
+                rtk_sdk::GrantPublication::Published | rtk_sdk::GrantPublication::NoProjection => {
+                    crate::api::completed(operation, result)
+                }
             }
         }
         (OperationId::ConsentList, Request::ConsentList(input)) => {

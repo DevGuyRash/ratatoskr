@@ -2733,7 +2733,7 @@ where
                 &pending.budgets,
                 &pending.coalescer,
                 &pending.cycles,
-                now,
+                accepted_at,
             );
             txn.put(StateTable::Registers, wake_history_key(), encode(&history)?)
                 .await?;

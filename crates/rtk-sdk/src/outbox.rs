@@ -318,7 +318,8 @@ pub(crate) fn effective_wake(
     annotation: &rtk_proto::DeliveryAnnotation,
 ) -> Result<WakeLevel> {
     Ok(
-        crate::activation::wake_summary(tx, annotation.message_ref())?.0
+        crate::activation::wake_summary(tx, annotation.message_ref())?
+            .0
             .map_or(annotation.wake_granted, |level| {
                 level.min(annotation.wake_granted)
             }),

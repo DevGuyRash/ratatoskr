@@ -230,12 +230,17 @@ impl WakeTargetScope {
     }
 }
 
+/// The interval signed by the short form of a role's wake budget (§11.3).
+pub const ROLE_WINDOW: DurationMs = DurationMs::from_secs(60);
+
 /// Bounds on a single source of wake authority (§11.3, §12.2).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeBounds {
     pub ceiling: Option<WakeLevel>,
     pub targets: Option<BTreeSet<PrincipalId>>,
     pub maximum: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<DurationMs>,
 }
 
 impl WakeBounds {
@@ -244,6 +249,11 @@ impl WakeBounds {
             self.ceiling = Some(self.ceiling.map_or(level, |old| old.min(level)));
         }
         if let Some(maximum) = other.maximum {
+            let mut window = other.window.unwrap_or(ROLE_WINDOW);
+            if self.maximum.is_some() {
+                window = window.max(self.window.unwrap_or(ROLE_WINDOW));
+            }
+            self.window = (window != ROLE_WINDOW).then_some(window);
             self.maximum = Some(self.maximum.map_or(maximum, |old| old.min(maximum)));
         }
         if let Some(allowed) = &other.targets {
@@ -257,9 +267,10 @@ impl WakeBounds {
     pub fn tightens(&self, prior: &Self) -> bool {
         self.ceiling.unwrap_or(WakeLevel::Interrupt)
             <= prior.ceiling.unwrap_or(WakeLevel::Interrupt)
-            && prior
-                .maximum
-                .is_none_or(|old| self.maximum.is_some_and(|new| new <= old))
+            && prior.maximum.is_none_or(|old| {
+                self.maximum.is_some_and(|new| new <= old)
+                    && self.window.unwrap_or(ROLE_WINDOW) >= prior.window.unwrap_or(ROLE_WINDOW)
+            })
             && prior
                 .targets
                 .as_ref()
@@ -284,6 +295,9 @@ pub struct WakeRights {
     /// Per-holder cap in the existing sender window (§11.3). Never increases the operator budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_limit: Option<u32>,
+    /// Counting interval from the signed roles. Operator buckets are independent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_duration: Option<DurationMs>,
     /// Alternatives for levels supported only by whole-space grants.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub borrowed: BTreeMap<WakeLevel, Vec<WakeBounds>>,
@@ -294,6 +308,22 @@ pub struct WakeRights {
 }
 
 impl WakeRights {
+    /// One shared counter per sender in the space. A smaller cap and a longer
+    /// interval each restrict it, including restrictions carried by grants.
+    pub fn role_window(&self) -> DurationMs {
+        self.sender_limit
+            .map(|_| self.sender_duration.unwrap_or(ROLE_WINDOW))
+            .into_iter()
+            .chain(
+                self.borrowed
+                    .values()
+                    .flatten()
+                    .filter_map(|b| b.maximum.map(|_| b.window.unwrap_or(ROLE_WINDOW))),
+            )
+            .max()
+            .unwrap_or(ROLE_WINDOW)
+    }
+
     /// Whether a join capable of starting a later briefing needs a role charge.
     pub fn budgeted(&self) -> bool {
         self.sender_limit.is_some()
@@ -312,6 +342,7 @@ impl WakeRights {
             multicast: false,
             targets: WakeTargetScope::default(),
             sender_limit: None,
+            sender_duration: None,
             borrowed: Default::default(),
             valid_from: None,
             valid_until: None,
@@ -527,7 +558,21 @@ impl DispatchWindow {
         }
     }
 
-    /// The exclusive upper bound used to index the interval.
+    /// The fixed origin survives changes to the signed length of a live interval.
+    pub fn start(self) -> Timestamp {
+        self.start
+    }
+
+    /// Adjust a live window at its original start. Never revive an expired one.
+    pub fn adjusted(mut self, now: Timestamp, duration: DurationMs) -> Option<Self> {
+        if now >= self.end {
+            return None;
+        }
+        self.end = self.start.saturating_add(duration);
+        (now < self.end).then_some(self)
+    }
+
+    /// The exclusive upper bound of the interval.
     pub fn end(self) -> Timestamp {
         self.end
     }
@@ -562,6 +607,8 @@ pub struct WakeBudgetLedger {
     default_sender: WakeBudget,
     default_recipient: WakeBudget,
     buckets: BTreeMap<BudgetKey, WakeBudget>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    role_charges: BTreeMap<PrincipalId, DispatchWindow>,
 }
 
 impl Default for WakeBudgetLedger {
@@ -580,6 +627,7 @@ impl WakeBudgetLedger {
             default_sender,
             default_recipient,
             buckets: BTreeMap::new(),
+            role_charges: BTreeMap::new(),
         }
     }
 
@@ -603,6 +651,12 @@ impl WakeBudgetLedger {
         self.buckets.insert(BudgetKey::Role(role), budget);
     }
 
+    /// The signed role interval, independent of any operator configuration.
+    pub fn sender_window(&self, sender: PrincipalId) -> Option<(Timestamp, DurationMs)> {
+        let window = self.role_charges.get(&sender)?;
+        Some((window.start, window.end.saturating_since(window.start)))
+    }
+
     /// Atomically consumes one token from each configured applicable bucket.
     pub fn try_consume(
         &mut self,
@@ -612,43 +666,11 @@ impl WakeBudgetLedger {
         group: Option<SpaceId>,
         role: Option<&RoleId>,
     ) -> bool {
-        self.try_consume_limited(now, sender, recipient, group, role, None)
-    }
-
-    fn used(&mut self, now: Timestamp, key: BudgetKey) -> u32 {
-        self.buckets.get_mut(&key).map_or(0, |bucket| {
-            bucket.reset_if_expired(now);
-            bucket.used
-        })
-    }
-
-    /// The sender window charged by the sequencer, including grants to other recipients.
-    pub fn sender_window(&self, sender: PrincipalId) -> Option<(Timestamp, DurationMs)> {
-        let budget = self.buckets.get(&BudgetKey::Sender(sender))?;
-        Some((budget.window_started?, budget.window))
-    }
-
-    /// Check the current role cap against actual sender usage, including charges before
-    /// an edit or restart. A denial consumes nothing in any bucket.
-    fn try_consume_limited(
-        &mut self,
-        now: Timestamp,
-        sender: PrincipalId,
-        recipient: PrincipalId,
-        group: Option<SpaceId>,
-        role: Option<&RoleId>,
-        sender_limit: Option<u32>,
-    ) -> bool {
         let sender_key = BudgetKey::Sender(sender);
         let recipient_key = BudgetKey::Recipient(recipient);
-        let sending = self
-            .buckets
+        self.buckets
             .entry(sender_key.clone())
             .or_insert_with(|| self.default_sender.clone());
-        sending.reset_if_expired(now);
-        if sender_limit.is_some_and(|limit| sending.used >= limit) {
-            return false;
-        }
         self.buckets
             .entry(recipient_key.clone())
             .or_insert_with(|| self.default_recipient.clone());
@@ -813,7 +835,17 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
         });
     }
 
-    let used = budgets.used(now, BudgetKey::Sender(sender));
+    let duration = rights.role_window();
+    let window = budgets
+        .role_charges
+        .get(&sender)
+        .and_then(|w| w.adjusted(now, duration))
+        .unwrap_or(DispatchWindow {
+            start: now,
+            end: now.saturating_add(duration),
+            used: 0,
+        });
+    let used = window.used;
     // Consent can turn an interrupt into ordinary work. Recheck the level
     // actually offered, since an interrupt alone never authorizes urgent work.
     let offered = authorized.min(consent_ceiling).min(quiet_hours_ceiling);
@@ -845,8 +877,11 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
     };
     // A join arriving after the covering briefing can start another run.
     // Reserve that possibility under the same role cap, across recipients.
-    if (covering.is_none() || rights.budgeted())
-        && !budgets.try_consume_limited(now, sender, recipient, group, role, rights.sender_limit)
+    let charge = covering.is_none() || rights.budgeted();
+    if charge
+        && (duration == DurationMs::ZERO
+            || rights.sender_limit.is_some_and(|limit| used >= limit)
+            || !budgets.try_consume(now, sender, recipient, group, role))
     {
         return Ok(WakeGrant {
             requested,
@@ -855,6 +890,9 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
             coalesced: false,
             coalesced_level: None,
         });
+    }
+    if charge {
+        budgets.role_charges.insert(sender, window.charged());
     }
     if let Some(covering_level) = covering {
         return Ok(WakeGrant {
@@ -1734,6 +1772,8 @@ pub fn resolve_mention(
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct WakeHistory {
     charges: Vec<(PrincipalId, bool, Timestamp, u32)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    role_charges: BTreeMap<PrincipalId, DispatchWindow>,
     covering: BTreeMap<PrincipalId, (Timestamp, WakeLevel)>,
     edges: BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u64)>>,
     quarantined: BTreeSet<PrincipalId>,
@@ -1766,6 +1806,12 @@ impl WakeHistory {
             .collect();
         Self {
             charges,
+            role_charges: budgets
+                .role_charges
+                .iter()
+                .filter(|(_, w)| now < w.end)
+                .map(|(p, w)| (*p, *w))
+                .collect(),
             covering: coalescer.entries.clone(),
             edges: cycles.edges.clone(),
             quarantined: cycles.quarantined.clone(),
@@ -1779,6 +1825,7 @@ impl WakeHistory {
         window: DurationMs,
     ) -> (WakeBudgetLedger, WakeCoalescer, WakeCycleDetector) {
         let mut ledger = WakeBudgetLedger::new(sender, recipient);
+        ledger.role_charges = self.role_charges;
         for (principal, sending, started, used) in self.charges {
             let (key, mut bucket) = if sending {
                 (BudgetKey::Sender(principal), ledger.default_sender.clone())

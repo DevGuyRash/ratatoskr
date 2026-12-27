@@ -18417,7 +18417,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Role only. Maximum grants per holder per sender budget window.",
+              "description": "Role only. Maximum grants per holder in one minute.",
               "properties": {
                 "WakeBudget": {
                   "format": "uint32",
@@ -18428,6 +18428,33 @@
               },
               "required": [
                 "WakeBudget"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeBudgetOver": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "WakeBudgetOver"
               ],
               "type": "object"
             },
@@ -18810,7 +18837,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Role only. Maximum grants per holder per sender budget window.",
+              "description": "Role only. Maximum grants per holder in one minute.",
               "properties": {
                 "WakeBudget": {
                   "format": "uint32",
@@ -18821,6 +18848,33 @@
               },
               "required": [
                 "WakeBudget"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeBudgetOver": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "WakeBudgetOver"
               ],
               "type": "object"
             },
@@ -19203,7 +19257,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Role only. Maximum grants per holder per sender budget window.",
+              "description": "Role only. Maximum grants per holder in one minute.",
               "properties": {
                 "WakeBudget": {
                   "format": "uint32",
@@ -19214,6 +19268,33 @@
               },
               "required": [
                 "WakeBudget"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeBudgetOver": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "WakeBudgetOver"
               ],
               "type": "object"
             },

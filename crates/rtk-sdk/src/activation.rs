@@ -212,8 +212,10 @@ pub(crate) fn arrived(
         if let Some(mut entry) = dispatch::inbox_entry(ctx.tx, annotation.message_ref())?
             && entry.state == InboxState::Pending
         {
+            let record = space::load(ctx.tx, annotation.space)?;
             dispatch::register_window(
-                ctx.tx,
+                ctx,
+                &record,
                 &mut entry,
                 annotation.delivered_at,
                 join.statement.wake_window,
@@ -370,12 +372,17 @@ fn newer_receipt_key(
 pub(crate) fn wake_summary(tx: &Tx<'_>, message: MessageRef) -> Result<(Option<WakeLevel>, bool)> {
     let mut targets = BTreeMap::<PrincipalId, WakeLevel>::new();
     let mut reduced = false;
-    for (_, receipt) in tx.scan::<Signed<Receipt>>(RECEIPT_SEEN, &seq_key(message.space, message.seq))? {
+    for (_, receipt) in
+        tx.scan::<Signed<Receipt>>(RECEIPT_SEEN, &seq_key(message.space, message.seq))?
+    {
         if *receipt.statement.subject() == ReceiptSubject::Message(message)
             && let Some((target, granted, admitted)) = receipt.statement.wake_decision()
         {
             reduced |= admitted < granted;
-            targets.entry(target).and_modify(|level| *level = (*level).max(admitted)).or_insert(admitted);
+            targets
+                .entry(target)
+                .and_modify(|level| *level = (*level).max(admitted))
+                .or_insert(admitted);
         }
     }
     Ok((targets.into_values().min(), reduced))
@@ -439,8 +446,11 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
             else {
                 continue;
             };
-            if target != named || !receive::message(ctx.tx, message.space, message.seq)?
-                .is_some_and(|held| granted <= held.header.statement.wake_requested && held.header.statement.wake_targets.contains(&target))
+            if target != named
+                || !receive::message(ctx.tx, message.space, message.seq)?.is_some_and(|held| {
+                    granted <= held.header.statement.wake_requested
+                        && held.header.statement.wake_targets.contains(&target)
+                })
             {
                 continue;
             }

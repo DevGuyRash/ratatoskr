@@ -355,7 +355,8 @@ pub(crate) fn enqueue(
     if !bundled && entry.state == InboxState::Pending && annotation.wake_granted != WakeLevel::None
     {
         register_window(
-            ctx.tx,
+            ctx,
+            record,
             &mut entry,
             annotation.delivered_at,
             annotation.wake_window,
@@ -876,6 +877,7 @@ pub(crate) fn wake_rights(ctx: &Ctx<'_>, record: &SpaceRecord, sender: Principal
         multicast: holds("wake:multicast"),
         targets: WakeTargetScope::Any,
         sender_limit: None,
+        sender_duration: None,
         borrowed: Default::default(),
         valid_from: None,
         valid_until: None,
@@ -946,16 +948,17 @@ fn sender_key(entry: &InboxEntry) -> Vec<u8> {
     .concat()
 }
 
-fn window_key(entry: &InboxEntry, end: rtk_types::Timestamp) -> Vec<u8> {
+fn window_key(entry: &InboxEntry, start: rtk_types::Timestamp) -> Vec<u8> {
     let mut key = sender_key(entry);
-    key.extend_from_slice(&end.as_millis().to_be_bytes());
+    key.extend_from_slice(&start.as_millis().to_be_bytes());
     key
 }
 
 /// Delivery is sequenced. Only the latest interval can receive more grants.
 /// Older ones live exactly as long as there are undecided inbox items in them.
 pub(crate) fn register_window(
-    tx: &Tx<'_>,
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
     entry: &mut InboxEntry,
     at: rtk_types::Timestamp,
     interval: Option<(rtk_types::Timestamp, rtk_types::DurationMs)>,
@@ -963,30 +966,39 @@ pub(crate) fn register_window(
     let Some((start, duration)) = interval else {
         return Ok(());
     };
+    let tx = ctx.tx;
     let prior = tx.last::<Charges>(ROLE_CHARGES, &sender_key(entry))?;
-    let Some(window) = rtk_wake::DispatchWindow::select(
-        at,
-        start,
-        duration,
-        prior
-            .as_ref()
-            .map(|(_, c)| c.window)
-            .filter(|w| w.end() > start),
-    ) else {
+    let signed = crate::authority::wake_limits(&record.policy, entry.sender, at);
+    let mut rights = WakeRights::none();
+    signed.apply(&mut rights);
+    // A stale projection can still have a longer interval. Never let a
+    // shorter broker interval reset the counter before the signed role allows.
+    if duration < rights.role_window() {
+        return Ok(());
+    }
+    let previous = prior.as_ref().map(|(_, c)| c.window);
+    if previous.is_some_and(|w| start < w.start()) {
+        return Ok(());
+    }
+    let active = previous.and_then(|w| w.adjusted(at, duration));
+    if active.is_some_and(|w| w.start() != start) {
+        return Ok(());
+    }
+    let Some(window) = rtk_wake::DispatchWindow::select(at, start, duration, active) else {
         return Ok(());
     };
     let mut pending = 0;
     if let Some((key, old)) = prior {
-        if old.window.end() == window.end() {
+        if old.window.start() == window.start() {
             pending = old.pending;
         } else if old.pending == 0 {
             tx.delete(ROLE_CHARGES, &key)?;
         }
     }
-    entry.pending_window = Some(window.end());
+    entry.pending_window = Some(window.start());
     tx.put(
         ROLE_CHARGES,
-        &window_key(entry, window.end()),
+        &window_key(entry, window.start()),
         &Charges {
             window,
             pending: pending.saturating_add(1),
@@ -995,10 +1007,10 @@ pub(crate) fn register_window(
 }
 
 fn finish_window(tx: &Tx<'_>, entry: &mut InboxEntry, paid: bool) -> Result<()> {
-    let Some(end) = entry.pending_window.take() else {
+    let Some(start) = entry.pending_window.take() else {
         return Ok(());
     };
-    let key = window_key(entry, end);
+    let key = window_key(entry, start);
     let Some(mut charges) = tx.get::<Charges>(ROLE_CHARGES, &key)? else {
         return Err(crate::store::corrupt("missing wake interval"));
     };

@@ -370,6 +370,10 @@ fn bounds<'a>(constraints: impl Iterator<Item = &'a Constraint>) -> rtk_wake::Wa
             Constraint::WakeCeiling(level) => limit.ceiling = Some(*level),
             Constraint::WakeTargets(allowed) => limit.targets = Some(allowed.clone()),
             Constraint::WakeBudget(maximum) => limit.maximum = Some(*maximum),
+            Constraint::WakeBudgetOver { maximum, window } => {
+                limit.maximum = Some(*maximum);
+                limit.window = Some(*window);
+            }
             _ => continue,
         }
         result.intersect(&limit);
@@ -505,6 +509,7 @@ pub(crate) fn constraints_on(
                         Constraint::WakeCeiling(_)
                             | Constraint::WakeTargets(_)
                             | Constraint::WakeBudget(_)
+                            | Constraint::WakeBudgetOver { .. }
                     )
                 })
                 .cloned(),

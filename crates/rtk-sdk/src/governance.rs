@@ -932,6 +932,10 @@ pub(crate) fn current_role(
 /// Every member compares the signed time with the sequenced one, never with its own clock.
 pub(crate) const CLOCK_SKEW: rtk_types::DurationMs = rtk_types::defaults::SIGNER_LEAD;
 
+fn valid_constraints(edit: &RoleEdit) -> bool {
+    edit.constraints.len() <= MAX_CONSTRAINTS && !edit.constraints.iter().any(|c| matches!(c, Constraint::WakeBudgetOver { window, .. } if *window == rtk_types::DurationMs::ZERO))
+}
+
 fn validate_role_fields(record: &SpaceRecord, edit: &RoleEdit, now: Timestamp) -> Result<()> {
     let parents = &edit.parents;
     let unique_parents: BTreeSet<&str> = parents.iter().map(String::as_str).collect();
@@ -942,7 +946,7 @@ fn validate_role_fields(record: &SpaceRecord, edit: &RoleEdit, now: Timestamp) -
             .iter()
             .any(|parent| parent.is_empty() || parent.len() > 128 || *parent == edit.role)
         || unique_parents.len() != parents.len()
-        || edit.constraints.len() > MAX_CONSTRAINTS
+        || !valid_constraints(edit)
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
@@ -1507,7 +1511,7 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
             || edit.space != space
             || edit.version == Generation(0)
             || edit.rights.len() > MAX_RIGHTS
-            || edit.constraints.len() > MAX_CONSTRAINTS
+            || !valid_constraints(edit)
             || edit.holders.len() > MAX_HOLDERS
             || edit
                 .parents
@@ -2338,14 +2342,25 @@ impl crate::BrokerClient {
         if !align {
             return Ok((capability, GrantPublication::NoProjection));
         }
-        if self.wait_accepted(queued, std::time::Duration::from_secs(20)).await.is_err() {
+        if self
+            .wait_accepted(queued, std::time::Duration::from_secs(20))
+            .await
+            .is_err()
+        {
             match self.endpoint.outbox_status(queued).await {
-                Ok(crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_)) =>
-                    return Ok((capability, GrantPublication::Queued)),
+                Ok(crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_)) => {
+                    return Ok((capability, GrantPublication::Queued));
+                }
                 // An exhausted transmission may still settle or be redriven after a read.
-                Ok(crate::OutboxStatus::Failed(outcome @ Outcome::OutcomeUnknown { .. })) =>
-                    return Ok((capability, GrantPublication::Unconfirmed(outcome))),
-                Err(_) => return Ok((capability, GrantPublication::Unconfirmed(Outcome::OutcomeUnknown { reason: None }))),
+                Ok(crate::OutboxStatus::Failed(outcome @ Outcome::OutcomeUnknown { .. })) => {
+                    return Ok((capability, GrantPublication::Unconfirmed(outcome)));
+                }
+                Err(_) => {
+                    return Ok((
+                        capability,
+                        GrantPublication::Unconfirmed(Outcome::OutcomeUnknown { reason: None }),
+                    ));
+                }
                 Ok(crate::OutboxStatus::Failed(outcome)) => return Err(outcome.into()),
                 Ok(crate::OutboxStatus::Accepted { .. }) => {}
             }

@@ -235,10 +235,16 @@ impl Receipt {
 
     /// The target device's admission decision, independent of reading or injection
     /// (§11.2, §12.9). Only the grant and resulting level are disclosed.
-    pub fn with_wake_decision(mut self, target: PrincipalId, granted: WakeLevel, admitted: WakeLevel) -> Result<Self, ProtoError> {
+    pub fn with_wake_decision(
+        mut self,
+        target: PrincipalId,
+        granted: WakeLevel,
+        admitted: WakeLevel,
+    ) -> Result<Self, ProtoError> {
         if self.kind != ReceiptKind::Validated
             || !matches!(self.subject, ReceiptSubject::Message(_))
-            || granted == WakeLevel::None || admitted > granted
+            || granted == WakeLevel::None
+            || admitted > granted
         {
             return Err(ProtoError::WrongIssuer);
         }
@@ -334,7 +340,9 @@ impl<'de> Deserialize<'de> for Receipt {
             fields.observed_at,
         )
         .and_then(|receipt| match fields.wake_decision.0 {
-            Some((target, granted, admitted)) => receipt.with_wake_decision(target, granted, admitted),
+            Some((target, granted, admitted)) => {
+                receipt.with_wake_decision(target, granted, admitted)
+            }
             None => Ok(receipt),
         })
         .and_then(|receipt| match fields.tier.0 {

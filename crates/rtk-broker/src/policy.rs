@@ -710,6 +710,7 @@ impl WakeLimits {
             rights.targets = WakeTargetScope::AllowList(allowed.clone());
         }
         rights.sender_limit = self.direct.maximum;
+        rights.sender_duration = self.direct.window;
         rights.borrowed.clone_from(&self.borrowed);
     }
 }
@@ -731,6 +732,7 @@ pub fn wake_rights(role_rights: &BTreeSet<Right>, probationary: bool) -> WakeRig
         multicast: !probationary && holds(role_rights, rights::WAKE_MULTICAST),
         targets: WakeTargetScope::Any,
         sender_limit: None,
+        sender_duration: None,
         borrowed: Default::default(),
         valid_from: None,
         valid_until: None,
