@@ -721,11 +721,21 @@ async fn a_bridge_joins_from_its_own_organization() {
         SpaceKind::Group,
     )
     .await;
+    let mut rights = host.authority_view(space, alice.member.principal).await.unwrap().rights;
+    rights.insert(rtk_policy::Right::new("bridge:attach").unwrap());
+    let grant = host.publish_authority(space, alice.member.principal, rtk_sdk::AuthorityRules {
+        rights: Some(rights), ..Default::default()
+    }).await.unwrap();
+    alice.client.wait_accepted(grant, sdk::WAIT).await.unwrap();
+    host.publish_managed_policy(&alice.client, space).await.unwrap();
+    let registration = rtk_types::RegistrationId::from_bytes([37; 16]);
+    let _: rtk_broker::wire::AuthorityAck = alice.client.request(
+        &rtk_broker::wire::BridgeDeclare {space, registration}, sdk::WAIT
+    ).await.unwrap();
     let invitation = host
         .invite_handoff(None, space, member.principal)
         .await
         .unwrap();
-    let registration = rtk_types::RegistrationId::from_bytes([37; 16]);
     let mut submit = BridgeHandoffSubmit {
         space,
         registration,
