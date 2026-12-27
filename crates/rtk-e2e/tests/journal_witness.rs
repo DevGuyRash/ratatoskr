@@ -493,7 +493,9 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
                 .iter()
                 .find(|h| h.journal_head.position > 0)
                 .unwrap();
-            // A burst of feedback must not displace the first page request.
+            // Hold the consumer until the wire reader has processed the entire burst.
+            let held =
+                hold_checkpoint(&mut peer, PeerMessage::JournalHeads(Box::new(good.clone()))).await;
             for _ in 0..4 {
                 peer.send(&PeerMessage::MirrorStatus {
                     stored: 0,
@@ -508,6 +510,12 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
                 after: rtk_proto::JournalHead::genesis(stream.journal_head.scope),
             })
             .await;
+            wire_barrier(&mut peer).await;
+            drop(held);
+            while !matches!(
+                peer.recv(WAIT).await.unwrap(),
+                PeerMessage::JournalStored(_)
+            ) {}
             loop {
                 if let PeerMessage::JournalPart {
                     checkpoint: false,
@@ -520,12 +528,6 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
                     break;
                 }
             }
-            peer.send(&PeerMessage::JournalHeads(Box::new(good.clone())))
-                .await;
-            while !matches!(
-                peer.recv(WAIT).await.unwrap(),
-                PeerMessage::JournalStored(_)
-            ) {}
             let peer_id = peer.id;
             drop(peer);
             tokio::time::timeout(WAIT, async {
@@ -769,33 +771,21 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     ));
     // While verification holds the single bundle permit, a second assembled
     // checkpoint cannot enter the queue. Locate is a barrier on the wire reader.
-    let boundary = Box::leak(
-        format!(
-            "mirror.verified.{}",
-            path.file_stem().unwrap().to_str().unwrap()
-        )
-        .into_boxed_str(),
-    );
-    let held = rtk_env::failpoints::pause(boundary);
     let bundle = rtk_codec::to_vec(&(
         &snapshot,
         Vec::<rtk_proto::Signed<rtk_broker::mirror::Succession>>::new(),
     ))
     .unwrap();
-    peer.send(&PeerMessage::JournalPart {
-        checkpoint: true,
-        first: true,
-        last: true,
-        bytes: bundle,
-    })
+    let held = hold_checkpoint(
+        &mut peer,
+        PeerMessage::JournalPart {
+            checkpoint: true,
+            first: true,
+            last: true,
+            bytes: bundle,
+        },
+    )
     .await;
-    tokio::time::timeout(WAIT, async {
-        while !held.entered() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
     peer.send(&PeerMessage::JournalPart {
         checkpoint: true,
         first: true,
@@ -803,16 +793,7 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
         bytes: vec![255],
     })
     .await;
-    peer.send(&PeerMessage::Locate {
-        id: 769,
-        space: rtk_types::SpaceId::from_bytes(random16()),
-        path: vec![peer.id],
-    })
-    .await;
-    while !matches!(
-        peer.recv(WAIT).await.unwrap(),
-        PeerMessage::Located { id: 769, .. }
-    ) {}
+    wire_barrier(&mut peer).await;
     drop(held);
     tokio::time::timeout(WAIT, async {
         while !path.is_file() {
@@ -1996,4 +1977,36 @@ fn checkpoint_preparation_cost_per_space() {
         "32 spaces, 128 journal checks in {elapsed:?}, old ten-second threshold about {:.0} spaces",
         320.0 / elapsed.as_secs_f64()
     );
+}
+
+async fn hold_checkpoint(
+    peer: &mut common::peers::FakePeer,
+    message: rtk_broker::federation::PeerMessage,
+) -> rtk_env::failpoints::Pause {
+    let id = data_encoding::HEXLOWER.encode(peer.id.as_bytes());
+    let held =
+        rtk_env::failpoints::pause(Box::leak(format!("mirror.verified.{id}").into_boxed_str()));
+    peer.send(&message).await;
+    tokio::time::timeout(WAIT, async {
+        while !held.entered() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    held
+}
+
+async fn wire_barrier(peer: &mut common::peers::FakePeer) {
+    use rtk_broker::federation::PeerMessage;
+    peer.send(&PeerMessage::Locate {
+        id: 769,
+        space: rtk_types::SpaceId::from_bytes(random16()),
+        path: vec![peer.id],
+    })
+    .await;
+    while !matches!(
+        peer.recv(WAIT).await.unwrap(),
+        PeerMessage::Located { id: 769, .. }
+    ) {}
 }
