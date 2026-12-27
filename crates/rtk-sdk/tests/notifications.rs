@@ -917,3 +917,83 @@ async fn withdrawn_manifest_cannot_publish_availability() {
     );
     t.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_availability_is_rechecked_after_reconnect() {
+    for withdraw in [false, true] {
+        let mut t = Team::new(Arc::new(SystemClock), 497).await;
+        t.b.close().await;
+        t.bob
+            .endpoint
+            .declare_availability(true, false)
+            .await
+            .unwrap();
+        if withdraw {
+            t.bob.withdraw_manifest(&t.pki).await;
+        }
+        t.b = BrokerClient::start(t.bob.endpoint.clone(), t._broker.connector());
+        t.b.connected(WAIT).await.unwrap();
+        t.bob_sends(text(t.space, t.thread, "after reconnect"))
+            .await;
+        let seen = t.alice.endpoint.member_availability(t.space).await.unwrap();
+        assert_eq!(
+            seen.iter().any(|row| row.principal == t.bob.principal),
+            !withdraw
+        );
+        t.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cached_availability_is_not_forwarded_to_a_new_member_after_withdrawal() {
+    let t = Team::new(Arc::new(SystemClock), 499).await;
+    t.alice
+        .endpoint
+        .declare_availability(true, false)
+        .await
+        .unwrap();
+    for member in [&t.alice, &t.bob] {
+        eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .member_availability(t.space)
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.principal == t.alice.principal)
+        })
+        .await;
+    }
+    t.alice.withdraw_manifest(&t.pki).await;
+    eventually(&t.bob.endpoint, || async {
+        !t.bob.endpoint.withdrawals().await.unwrap().is_empty()
+    })
+    .await;
+    let carol = Member::enroll(&t.pki, 501, PrincipalKind::Human).await;
+    introduce(&t.alice, &carol).await;
+    introduce(&t.bob, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), t._broker.connector());
+    c.connected(WAIT).await.unwrap();
+    join(&t.pki, &t.alice, &t.a, &carol, t.space).await;
+    eventually(&carol.endpoint, || async {
+        !carol.endpoint.withdrawals().await.unwrap().is_empty()
+    })
+    .await;
+    let id = t
+        .alice
+        .endpoint
+        .send_text(t.space, t.thread, "after admission".into())
+        .await
+        .unwrap();
+    t.delivered(&t.alice, &t.a, id, &carol).await;
+    assert!(
+        carol
+            .endpoint
+            .member_availability(t.space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    c.close().await;
+    t.close().await;
+}
