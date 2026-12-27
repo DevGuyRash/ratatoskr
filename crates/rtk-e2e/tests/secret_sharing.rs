@@ -888,6 +888,32 @@ async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() 
     let shared = CustodianPeer::Remote(Arc::new(shared.assume_vouched()));
     let creator = CustodianPeer::Local(role);
     let mut person = Party::start(&world, human, Some(creator.clone())).await;
+    // Start with a stale class report, whichever T-CELL this host has.
+    let mut recovered = (*person.daemon.context).clone();
+    let unavailable = creator
+        .describe()
+        .await
+        .unwrap()
+        .veiled_unavailable()
+        .is_some();
+    let veiled: rtk_types::CapabilityId = "secret.veiled".parse().unwrap();
+    recovered.classes.unavailable.retain(|id| id != &veiled);
+    if !unavailable {
+        recovered.classes.unavailable.push(veiled.clone());
+    }
+    let runtime = recovered.endpoint.as_ref().unwrap();
+    assert_eq!(
+        recovered.lifecycle.prepare_custody(&creator, runtime).await,
+        unavailable
+    );
+    assert_eq!(
+        recovered
+            .current_classes()
+            .await
+            .unavailable
+            .contains(&veiled),
+        unavailable
+    );
     let agent = world.member(9303, PrincipalKind::Agent, held()).await;
     let mut b = Party::start(&world, agent, Some(shared.clone())).await;
     let agent = world.member(9304, PrincipalKind::Agent, held()).await;
