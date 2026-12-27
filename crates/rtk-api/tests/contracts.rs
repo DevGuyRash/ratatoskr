@@ -423,11 +423,12 @@ fn decoder_locates_bad_arguments_without_printing_values() {
     for bytes in [
         br#"{"query":"q","page":{"limit":"private"}}"#.as_slice(),
         b"{\n  \"query\":\"q\",\n  \"page\":{}\n}",
-        br#"{"query":"q","page":{"limit":257}}"#,
+        br#"{"query":"q","page":{"limit":257  }}"#,
     ] {
         assert_eq!(
             spec.invalid_argument_path(bytes).as_deref(),
-            Some("/page/limit")
+            Some("/page/limit"),
+            "input {bytes:?}"
         );
     }
 }

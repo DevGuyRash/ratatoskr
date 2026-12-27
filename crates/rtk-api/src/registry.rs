@@ -425,6 +425,15 @@ impl OperationSpec {
         {
             at += line.len();
         }
+        let message = error.to_string();
+        // serde_json closes the map before assigning a position to a
+        // custom field error. A missing field belongs to the map itself.
+        if !message.starts_with("missing field `") && matches!(bytes.get(at), Some(b'}' | b']')) {
+            at = at.checked_sub(1)?;
+        }
+        while bytes.get(at)?.is_ascii_whitespace() {
+            at = at.checked_sub(1)?;
+        }
         // RawValue borrows the exact input span, even for escaped strings.
         let mut node: &RawValue = serde_json::from_slice(bytes).ok()?;
         let contains = |child: &RawValue| {
@@ -458,7 +467,6 @@ impl OperationSpec {
         }
         // Missing fields point to the closing brace. Unknown and duplicate
         // fields point to the key, outside the corresponding value span.
-        let message = error.to_string();
         for prefix in ["missing field `", "unknown field `", "duplicate field `"] {
             if let Some((name, _)) = message.strip_prefix(prefix).and_then(|s| s.split_once('`')) {
                 push(name);
