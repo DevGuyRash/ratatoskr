@@ -1085,6 +1085,9 @@ pub(crate) fn check_policy(
 /// consent manifest is evaluated against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invitation {
+    /// An ordinary direct open can yield to a crossing proposal (§6.11).
+    /// Explicit new topics and invitations to existing spaces cannot.
+    pub reuse_direct: bool,
     /// Legacy invitation-time inputs. New invitations hand them over only with the Welcome.
     pub label_snapshot: crate::LabelStateSnapshot,
     /// The space.
@@ -1127,6 +1130,8 @@ pub struct Invitation {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Invitation")]
 struct InvitationFieldsV2 {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reuse_direct: bool,
     label_snapshot: crate::LabelStateSnapshot,
 
     space: SpaceId,
@@ -1752,7 +1757,7 @@ impl Endpoint {
             return Ok(DirectSpace::Existing(space));
         }
         let (space, invitation) = self
-            .run_changed(move |ctx| propose_direct(ctx, template, peer, note))
+            .run_changed(move |ctx| propose_direct(ctx, template, peer, note, !new))
             .await?;
         Ok(DirectSpace::Proposed {
             space,
@@ -3214,6 +3219,7 @@ fn invite_by(
         .get(LEGACY_LABELS, space.as_bytes())?
         .unwrap_or(label_snapshot);
     let invitation = Invitation {
+        reuse_direct: false,
         label_snapshot,
         space,
         inviter: me,
@@ -3245,12 +3251,13 @@ fn propose_direct(
     template: TemplateDocument,
     peer: PrincipalId,
     note: Option<String>,
+    reuse_direct: bool,
 ) -> Result<(SpaceId, Signed<Invitation>)> {
     // It invites the peer, whom this device could not admit either (§4.6): said now, and not once
     // the peer has answered.
     crate::identity_journal::require_high_risk(ctx)?;
     let planned = plan_space(ctx, template, SpaceKind::Direct { peer }, None)?;
-    let invitation = invite_planned(ctx, &planned, peer, note)?;
+    let invitation = invite_planned(ctx, &planned, peer, note, reuse_direct)?;
     ctx.tx
         .put(kind::DIRECT_PROPOSAL, planned.space.as_bytes(), &planned)?;
     Ok((planned.space, invitation))
@@ -3262,6 +3269,7 @@ pub(crate) fn invite_planned(
     planned: &ProposedSpace,
     invitee: PrincipalId,
     note: Option<String>,
+    reuse_direct: bool,
 ) -> Result<Signed<Invitation>> {
     check_note(note.as_deref())?;
     let mut policy = planned.policy.clone();
@@ -3270,6 +3278,7 @@ pub(crate) fn invite_planned(
         .entry(invitee)
         .or_insert_with(|| expected_rights(&planned.policy, invitee));
     let invitation = Invitation {
+        reuse_direct,
         label_snapshot: Default::default(),
         space: planned.space,
         inviter: ctx.principal()?,

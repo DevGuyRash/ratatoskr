@@ -108,6 +108,8 @@ pub enum IntroductionStatus {
 /// An introduction or invitation this principal sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SentIntroduction {
+    /// Whether a crossing ordinary direct proposal can take its place.
+    pub reuse_direct: bool,
     pub space: SpaceId,
     pub recipient: PrincipalId,
     pub until: Timestamp,
@@ -137,6 +139,8 @@ pub enum Withdrawn {
 /// What this device sent one principal about one space.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Sent {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reuse_direct: bool,
     /// The exchange under way. One that is asked again gets another.
     id: IntroductionId,
     space: SpaceId,
@@ -240,6 +244,7 @@ impl Sent {
     fn new(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>, joined: bool) -> Result<Self> {
         let statement = &invitation.statement;
         Ok(Self {
+            reuse_direct: statement.reuse_direct,
             id: IntroductionId::from_bytes(ctx.random()),
             space: statement.space,
             recipient: statement.invitee,
@@ -857,6 +862,7 @@ fn invited_anew(ctx: &mut Ctx<'_>, sent: Sent, note: Option<String>) -> Result<S
         has_member(ctx, space, recipient)?
     };
     Ok(Sent {
+        reuse_direct: false,
         id: sent.id,
         space,
         recipient,
@@ -1171,6 +1177,7 @@ impl Endpoint {
                         unheard.retain(|member| *member == device);
                     }
                     items.push(SentIntroduction {
+                        reuse_direct: sent.reuse_direct,
                         space: sent.space,
                         recipient: sent.recipient,
                         until: sent.until,
@@ -1191,6 +1198,7 @@ impl Endpoint {
                     let known = items.iter().position(|item| of(item) == (space, recipient));
                     let index = known.unwrap_or_else(|| {
                         items.push(SentIntroduction {
+                            reuse_direct: false,
                             space,
                             recipient,
                             until: admitted.until,
@@ -2328,6 +2336,30 @@ fn decide(
     // that in the space, or this device has yet to learn that it was removed. Both settle later.
     if is_member(ctx, asked.space)? {
         return Ok(Decided::Waits);
+    }
+    // Two ordinary opens crossed on the wire. Both sides prefer the same
+    // proposal, independently of arrival order. Never cancel an admission
+    // already underway, and never treat opening a DM as consent to join one.
+    if statement.reuse_direct && sender != own
+        && statement.invitee == own
+        && matches!(statement.group.membership, rtk_mls::MembershipLock::Pair(a,b)
+            if a == sender && b == own)
+    {
+        for (_, sent) in kept_sent(ctx, &[])? {
+            if sent.recipient != sender || !sent.reuse_direct || sent.until <= ctx.now
+                || !matches!(sent.phase, Phase::Seal(_) | Phase::Submit(_) | Phase::Answer)
+            {
+                continue;
+            }
+            if own < sender {
+                // Let the other side close its own proposal upon receipt of
+                // ours. Ending it here would look like a refusal there.
+                return Ok(Decided::Waits);
+            }
+            space::verify_invitation(ctx, &invitation)?;
+            let ended = Next::Report(IntroductionStatus::Ended(Outcome::NotAdmitted));
+            put_sent(ctx, &sent.at(Phase::Close(ended)))?;
+        }
     }
     Ok(match space::consider(ctx, invitation)? {
         JoinDecision::Held { .. } => {
