@@ -257,11 +257,11 @@ fn apply(
     store(ctx, space, &lifecycle)
 }
 
-/// Apply an authenticated header transition for a missing body or linked child. A
+/// Apply an authenticated header transition even without the sealed statement. A
 /// statement burns with the closure it brings (§8.4), so it can be gone before a member read it,
 /// and a member that never learned of the closure would keep what the closure deletes.
 ///
-/// `crate::request_close` has checked that `sender` may make the change as far as headers tell.
+/// `crate::request_close` has checked that the signer may make the change as far as headers tell.
 /// An acceptance needs the statement in its body. Without it the request lapses, which keeps
 /// evidence longer and never shorter.
 pub(crate) fn follow(
@@ -269,7 +269,6 @@ pub(crate) fn follow(
     header: &PublicHeader,
     request: RequestId,
     change: StateChange,
-    sender: PrincipalId,
     at: Timestamp,
 ) -> Result<()> {
     let Some(held) = crate::request::load(ctx.tx, header.space, request)? else {
@@ -299,7 +298,9 @@ pub(crate) fn follow(
         {
             close(CloseReason::Cancelled)
         }
-        StateChange::Dispute if may_judge(ctx, &held, sender)? => LifecycleEvent::Dispute { at },
+        // A signed dispute can only prolong retention. The sealed appointment
+        // is still required to submit a dispute or record its private evidence.
+        StateChange::Dispute => LifecycleEvent::Dispute { at },
         // take_in verified the requester or the current appointment opening
         // against this space, request and signer, even if the appointment burned.
         StateChange::ResolveDispute | StateChange::AppointedResolve(_) => {

@@ -202,11 +202,19 @@ pub(crate) fn record(
     }
     // A decline can itself confirm a pending stop. A control queued
     // while claimed can also arrive after the holder has already declined.
+    // A missing appointment can also cause a readable body to be declined.
+    // Follow the same authenticated dispute transitions as the timeline below.
     if replay
+        || matches!(
+            transition,
+            rtk_proto::StateChange::Dispute
+                | rtk_proto::StateChange::ResolveDispute
+                | rtk_proto::StateChange::AppointedResolve(_)
+        )
         || (transition == rtk_proto::StateChange::Cancel
             && item.as_ref().is_some_and(MessageRecord::has_content))
     {
-        crate::request_lifecycle::follow(ctx, statement, request, transition, sender, at)?;
+        crate::request_lifecycle::follow(ctx, statement, request, transition, at)?;
     }
     let cancels_tree = sender == parties.requester()
         && statement.claim_generation == rtk_types::Generation(0)
@@ -253,7 +261,6 @@ pub(crate) fn record(
                             statement,
                             id,
                             rtk_proto::StateChange::Cancel,
-                            sender,
                             at,
                         )?;
                     }
