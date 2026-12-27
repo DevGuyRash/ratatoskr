@@ -3496,6 +3496,12 @@ async fn interrupted_extension(
             )
             .await;
             succession::receives(daemon, "the agent is back").await;
+            // Neither activation nor the first exchange in the new space
+            // may do the lookup on behalf of the retired executor.
+            assert_eq!(
+                k.fake.counts().lookups,
+                u64::from(backend == common::Backend::Sqlite)
+            );
             succession::until("the retired journal commits before the reply", async || {
                 let _ = recovery_step(daemon, review.clone()).await;
                 replacement.child.try_wait().unwrap().is_some()
@@ -3523,6 +3529,13 @@ async fn interrupted_extension(
                 }
                 first = answer;
             }
+            let calls = k.fake.requests();
+            let key = effect_key(&calls);
+            assert!(matches!(
+                calls.as_slice(),
+                [rtk_testkit::ExternalRequest::Send(_), rtk_testkit::ExternalRequest::Lookup(found)]
+                    if found == key
+            ));
             let counts = k.fake.counts();
             assert_eq!(
                 (counts.requests, counts.performed, counts.lookups),
