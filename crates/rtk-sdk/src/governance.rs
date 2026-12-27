@@ -369,7 +369,7 @@ impl Endpoint {
     /// (and the grantee's endpoint, which receives the capability) know it (§12.3). This is
     /// local issuance for a space without a native broker; published spaces use
     /// [crate::BrokerClient::issue_grant] so the current sequencer can fence the operation.
-    #[allow(clippy::too_many_arguments)]
+    /// For the sequencing and broker status use [`Self::issue_grant_with_publication`].
     pub async fn issue_grant(
         &self,
         space: SpaceId,
@@ -2256,10 +2256,25 @@ pub(crate) fn derivative_narrowing_gate(
     Ok(())
 }
 
+/// What remains after the local grant transaction (§12.3).
+#[derive(Debug)]
+pub enum GrantPublication {
+    /// No separate header update is needed for this grant.
+    NoProjection,
+    /// The grant is in the outbox and has not been confirmed yet.
+    Queued,
+    /// The grant may have reached the sequencer. Keep its original reference.
+    Unconfirmed(Outcome),
+    /// The grant was sequenced but the broker projection is pending.
+    BrokerPending(SdkError),
+    /// The broker projection is current.
+    Published,
+}
+
 impl crate::BrokerClient {
     /// Fence issuance against the current sequencer, then recheck the issuer's
     /// rights and authority generations in the transaction that records the grant (§12.1, §18.4).
-    #[allow(clippy::too_many_arguments)]
+    /// For the sequencing and broker status use [`Self::issue_grant_with_publication`].
     pub async fn issue_grant(
         &self,
         space: SpaceId,
@@ -2284,7 +2299,7 @@ impl crate::BrokerClient {
         rights: BTreeSet<Right>,
         expiry: Timestamp,
         thread: Option<rtk_types::ThreadId>,
-    ) -> Result<(CapabilityRef, Option<SdkError>)> {
+    ) -> Result<(CapabilityRef, GrantPublication)> {
         let (applied, policy, membership) = self
             .endpoint
             .run(move |ctx| {
@@ -2321,21 +2336,24 @@ impl crate::BrokerClient {
             )
             .await?;
         if !align {
-            return Ok((capability, None));
+            return Ok((capability, GrantPublication::NoProjection));
         }
-        if let Err(error) = self
-            .wait_accepted(queued, std::time::Duration::from_secs(20))
-            .await
-        {
-            match self.endpoint.outbox_status(queued).await? {
-                crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_) => {
-                    return Ok((capability, Some(Outcome::DurablyQueued.into())));
-                }
-                crate::OutboxStatus::Failed(_) => return Err(error),
-                crate::OutboxStatus::Accepted { .. } => {}
+        if self.wait_accepted(queued, std::time::Duration::from_secs(20)).await.is_err() {
+            match self.endpoint.outbox_status(queued).await {
+                Ok(crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_)) =>
+                    return Ok((capability, GrantPublication::Queued)),
+                // An exhausted transmission may still settle or be redriven after a read.
+                Ok(crate::OutboxStatus::Failed(outcome @ Outcome::OutcomeUnknown { .. })) =>
+                    return Ok((capability, GrantPublication::Unconfirmed(outcome))),
+                Err(_) => return Ok((capability, GrantPublication::Unconfirmed(Outcome::OutcomeUnknown { reason: None }))),
+                Ok(crate::OutboxStatus::Failed(outcome)) => return Err(outcome.into()),
+                Ok(crate::OutboxStatus::Accepted { .. }) => {}
             }
         }
-        let pending = self.endpoint.align_broker_rights(self, space).await.err();
-        Ok((capability, pending))
+        let status = match self.endpoint.align_broker_rights(self, space).await {
+            Ok(_) => GrantPublication::Published,
+            Err(error) => GrantPublication::BrokerPending(error),
+        };
+        Ok((capability, status))
     }
 }

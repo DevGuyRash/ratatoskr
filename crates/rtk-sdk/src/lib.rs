@@ -342,7 +342,7 @@ pub use first_code::AcceptedCode;
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
 pub use governance::{
-    ControllerWrite, GrantIssuance, GrantRecord, Replacement, RoleEdit, RoleMutation, RoleRecord,
+    ControllerWrite, GrantIssuance, GrantPublication, GrantRecord, Replacement, RoleEdit, RoleMutation, RoleRecord,
     RoleWrite,
 };
 pub use handoff::{

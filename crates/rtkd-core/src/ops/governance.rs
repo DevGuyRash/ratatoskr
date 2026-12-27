@@ -472,15 +472,18 @@ pub(super) async fn dispatch(
                     .map_err(|_| Error::malformed("capability reference"))?,
             };
             match pending {
-                Some(rtk_sdk::SdkError::Outcome(Outcome::DurablyQueued)) => crate::api::done_but(
+                rtk_sdk::GrantPublication::Unconfirmed(outcome) => crate::api::reported_result(
+                    operation, outcome, result, "Space acceptance is unknown. Keep the reference and do not issue the grant again.",
+                ),
+                rtk_sdk::GrantPublication::Queued => crate::api::done_but(
                     operation,
                     result,
                     "Grant queued. Space acceptance is pending. Keep the reference and do not issue it again.",
                 ),
-                Some(error) => {
+                rtk_sdk::GrantPublication::BrokerPending(error) => {
                     crate::api::done_but(operation, result, &publication_pending(&error))
                 }
-                None => crate::api::completed(operation, result),
+                rtk_sdk::GrantPublication::Published | rtk_sdk::GrantPublication::NoProjection => crate::api::completed(operation, result),
             }
         }
         (OperationId::ConsentList, Request::ConsentList(input)) => {
