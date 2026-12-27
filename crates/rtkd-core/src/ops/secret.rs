@@ -617,7 +617,7 @@ async fn prepare_put(
             if let Some(pending) = &pending
                 && pending.policy.generation > current.policy.generation
                 && pending.exchanging.is_none()
-                && pending.proposal.expiry > endpoint.endpoint().now()
+                && !pending.rotation_lapsed(endpoint.endpoint().now())
             {
                 return crate::api::reported(
                     OperationId::SecretPut,
@@ -1151,6 +1151,7 @@ async fn plan_record(
         outbox: None,
         held: false,
         exchanging: None,
+        spent_rotation: false,
         retire_exchanges: Vec::new(),
     };
     Ok((record, request))
@@ -2231,6 +2232,9 @@ async fn ceremony_inner(
     };
     if record.proposal.id != proposal || record.creator.principal != endpoint.principal() {
         return Ok(None);
+    }
+    if record.spent_rotation {
+        return Err(Error::refused(Outcome::NotFound, "settled rotation"));
     }
     if matches!(request, Request::ProposalGet(_)) {
         return crate::api::completed(

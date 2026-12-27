@@ -485,8 +485,8 @@ async fn settle_created(
     // Keep the proposal's generation as the high-water mark until it is replaced.
     let now = endpoint.endpoint().now();
     if let Some(rotation) = secret_state::load_rotation(state, handle)?
-        && rotation.proposal.expiry <= now
         && rotation.exchanging.is_none()
+        && rotation.rotation_lapsed(now)
         && told.insert((handle, Word::Lapsed(rotation.policy.generation)))
     {
         finish_import(custodian, &rotation).await?;

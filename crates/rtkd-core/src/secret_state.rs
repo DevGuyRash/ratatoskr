@@ -90,6 +90,10 @@ pub(crate) struct Record {
     /// to have created none (§10.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchanging: Option<Exchanging>,
+    /// A rotation settled without a credential. Its generation is still
+    /// reserved, but the proposal can no longer be activated (§7.11, §10.6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spent_rotation: bool,
     /// Installed exchanges whose sealed recovery copies still need acknowledgement.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retire_exchanges: Vec<rtk_types::RequestId>,
@@ -116,6 +120,11 @@ pub(crate) struct Activation {
 }
 
 impl Record {
+    /// Whether a proposal has expired or its code has already been spent.
+    pub(crate) fn rotation_lapsed(&self, now: rtk_types::Timestamp) -> bool {
+        self.spent_rotation || self.proposal.expiry <= now
+    }
+
     /// What its standing is asked with.
     pub(crate) fn gift(&self) -> Result<rtk_sdk::SecretGift> {
         let authority = self

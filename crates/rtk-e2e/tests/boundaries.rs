@@ -2889,9 +2889,35 @@ async fn an_unknown_exchange_holds_its_rotation_until_it_is_abandoned() {
         "{:?}",
         confirmed.reply
     );
-    let next = rotate().await;
-    assert_eq!(next["outcome"], "ceremony-required", "{next}");
-    assert_ne!(next["proposal_id"], serde_json::json!(rotation.id));
+    // Give the background reconciler the first turn. Once it has closed
+    // the exchange, a restart must not revive the old proposal or reuse
+    // generation two. No second redemption is needed.
+    let old = ProposalRequest {
+        proposal: rotation.id,
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        loop {
+            match fixture.daemon.call::<ops::ProposalGet>(&old).await.reply {
+                Reply::Reported {
+                    outcome: rtk_types::Outcome::NotFound,
+                    ..
+                } => break,
+                Reply::Completed { .. } => {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await
+                }
+                _ => panic!("unexpected reply while waiting for the abandoned rotation"),
+            }
+        }
+    })
+    .await
+    .expect("the reconciler retires the spent proposal");
+    fixture.restart(None).await;
+    let (same, next) = fixture.generate(token, Some(handle), |_| {}).await;
+    assert_eq!(same, handle);
+    let next = next.expect_err("the replacement still needs a grant");
+    assert_ne!(next.id, rotation.id);
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&next.decision).unwrap();
+    assert_eq!(policy.generation, rtk_types::Generation(3));
     assert_eq!(fixture.api.redeemed(), 1);
     fixture.stop().await;
 }

@@ -339,11 +339,17 @@ pub(crate) async fn finish_exchange(
             )
             .await?;
         }
-        _ if over
-            && secret_state::load_rotation(&context.state_dir, handle)?
-                .is_some_and(|rotation| rotation.proposal.id == record.proposal.id) =>
+        _ if secret_state::load_rotation(&context.state_dir, handle)?
+            .is_some_and(|rotation| rotation.proposal.id == record.proposal.id) =>
         {
-            secret_state::finish_rotation(&context.state_dir, handle)?;
+            if over {
+                secret_state::finish_rotation(&context.state_dir, handle)?;
+            } else {
+                // Clearing exchanging alone would make this spent code look
+                // like a rotation still waiting for its first confirmation.
+                record.spent_rotation = true;
+                secret_state::save_rotation(&context.state_dir, &record)?;
+            }
         }
         _ => secret_state::save_waiting(&context.state_dir, &record)?,
     }
