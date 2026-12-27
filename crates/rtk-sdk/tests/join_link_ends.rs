@@ -1170,6 +1170,9 @@ enum Thinking {
     Declines,
     /// They do, and the creator's person says no while the server is told that nobody came.
     DeclinesAndIsRefused,
+    /// They do, and the creator's person says no once the server let the device go, before the guest
+    /// is told.
+    DeclinesAndIsRefusedLast,
     /// The creator takes its yes back.
     IsRefused,
 }
@@ -1185,6 +1188,7 @@ async fn an_invitation_can_end_until_it_is_accepted() {
         (437, Thinking::Declines),
         (438, Thinking::DeclinesAndIsRefused),
         (439, Thinking::IsRefused),
+        (450, Thinking::DeclinesAndIsRefusedLast),
     ] {
         let world = world().await;
         let (space, thread, _bob, bob_client) = room(&world).await;
@@ -1221,13 +1225,23 @@ async fn an_invitation_can_end_until_it_is_accepted() {
                 })
                 .await;
             }
-            Thinking::DeclinesAndIsRefused => {
+            Thinking::DeclinesAndIsRefused | Thinking::DeclinesAndIsRefusedLast => {
+                let last = thinking == Thinking::DeclinesAndIsRefusedLast;
                 carol.endpoint.decline_from_airlock(space).await.unwrap();
                 let mut pause = Some(failpoints::pause(LET_GO));
                 let deadline = tokio::time::Instant::now() + WAIT * 2;
-                while !held_pass(alice, &world.client, &mut pause, refuse()) {
+                let meanwhile = async || {
+                    if !last {
+                        refuse().await;
+                    }
+                };
+                while !held_pass(alice, &world.client, &mut pause, meanwhile()) {
                     assert!(tokio::time::Instant::now() < deadline, "it is let go");
                     carol.endpoint.drive_pending_joins(&client).await.unwrap();
+                }
+                if last {
+                    assert_eq!(status(alice, &seen).await, JoinStatus::Pending);
+                    refuse().await;
                 }
             }
             Thinking::IsRefused => refuse().await,

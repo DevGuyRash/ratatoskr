@@ -392,6 +392,9 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     if let Some(link) = flow.link {
         crate::link_join::forget_credential(ctx, link)?;
         crate::link_refusal::forget(ctx, request)?;
+        if flow.progress.status != JoinStatus::Admitted {
+            crate::link_join::forget_redeemer(ctx, link, request)?;
+        }
     }
     crate::join::forget_own(ctx, flow.progress.request)?;
     ctx.tx.delete(
@@ -1256,7 +1259,6 @@ impl Endpoint {
                         if crate::link_join::waiting(ctx, link, request)?.3 != lapsed {
                             return Ok(());
                         }
-                        crate::link_join::forget_redeemer(ctx, link, request)?;
                         flow.phase = phase;
                         store(ctx, &flow)
                     })

@@ -262,8 +262,11 @@ pub(crate) fn redeemed(ctx: &Ctx<'_>, link: LinkId, device: DeviceId) -> Result<
         .scan::<Waiting>(WAITING, link.as_bytes())?
         .into_iter()
         .map(|(_, waiting)| waiting)
-        .find(|waiting| waiting.redemption.statement.device == device)
-        .filter(|waiting| waiting.decision == Some(Decision::Admit))
+        .find(|waiting| {
+            // An earlier redemption of the device is there until its exchange is over.
+            waiting.redemption.statement.device == device
+                && waiting.decision == Some(Decision::Admit)
+        })
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     if crate::links::has_ended(ctx, link)? {
         return Err(Outcome::NotAdmitted.into());
@@ -517,10 +520,11 @@ impl Endpoint {
                         join_flow::withdraw(ctx, link, request)?;
                     }
                     (Some(_), _) if approve => return Err(Outcome::CasConflict.into()),
-                    // Nobody had decided, and the broker may not have let the device go yet.
+                    // Nobody had decided. Also a device that the broker let go already is barred now.
                     (Some(Decision::Lapsed), _) => {
                         waiting.decision = Some(Decision::Refuse);
                         ctx.tx.put(WAITING, &key, &waiting)?;
+                        join_flow::withdraw(ctx, waiting.declaration.link, request)?;
                     }
                     (Some(Decision::Refuse), _) => {}
                     (None, Some(proposal)) if approve => {
