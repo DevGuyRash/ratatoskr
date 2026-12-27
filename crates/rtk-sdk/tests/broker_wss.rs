@@ -697,6 +697,21 @@ async fn regression_a_second_device_cannot_hide_a_wake() {
     use rtk_types::WakeLevel;
     let shared = shared_view(rtk_types::BurnTrigger::ViewOnce).await;
     let sender = &shared.alice.endpoint;
+    // Adding the phone pauses automation on the first device until it has
+    // acknowledged the change, independently of the wake decision.
+    let space = shared.message.space;
+    let bob = &shared.bob.endpoint;
+    if bob
+        .membership_changes(space)
+        .await
+        .unwrap()
+        .proposal
+        .is_some()
+    {
+        common::confirm_growth(&shared.bob, space).await;
+    } else {
+        bob.acknowledge_membership(space, None).await.unwrap();
+    }
     shared.phone.endpoint.set_wake_ceiling(WakeLevel::None);
     assert!(
         shared
@@ -716,7 +731,7 @@ async fn regression_a_second_device_cannot_hide_a_wake() {
             .any(|r| r.reduced_wake() == Some(WakeLevel::None))
     })
     .await;
-    let wakes = shared.bob.endpoint.take_wakes(1).await.unwrap();
+    let wakes = bob.take_wakes(1).await.unwrap();
     assert_eq!(wakes.len(), 1);
     shared.clients[1].flush();
     common::eventually(sender, || async {
