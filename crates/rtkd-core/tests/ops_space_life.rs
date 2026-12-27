@@ -2134,3 +2134,61 @@ async fn the_broker_preserves_a_cut_child_for_an_offline_reader() {
     drop(runtime);
     life.close().await;
 }
+
+/// §14.4. The broker can fence a cancelled child even when it cannot
+/// establish which edges survived an admission for deletion purposes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_child_claim_is_fenced_after_an_admission() {
+    use rtk_types::HasOutcome;
+
+    let mut life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let space = life.space();
+    let parent = life.ask(237, None).await;
+    let child = life.ask_under(238, None, Some(parent)).await;
+    life.admit_newcomer().await;
+    drop(life.api.remove(1));
+    drop(life.f.members.remove(1));
+    let runtime = support::open_runtime(life.f.dirs[1].path()).await;
+    let worker = runtime.endpoint();
+    worker.acknowledge_membership(space, None).await.unwrap();
+    let claim = worker
+        .claim(space, life.thread().await, child, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    let owner = life.f.members[0].endpoint();
+    let cancel = owner
+        .safety_control(
+            space,
+            rtk_delivery::SafetyCommand::Cancel {
+                request: parent,
+                cleanup: vec![],
+                reason: "stop".into(),
+            },
+        )
+        .await
+        .unwrap();
+    life.accepted(0, cancel).await;
+    assert_eq!(
+        owner
+            .request_snapshot(space, child)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        rtk_delivery::RequestState::OperationallyClosed
+    );
+    support::connect(&runtime, &life.f.address).await;
+    let client = runtime.sequencer().await.unwrap();
+    assert_eq!(
+        client
+            .wait_accepted(claim, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::Fenced
+    );
+    drop(client);
+    drop(runtime);
+    life.close().await;
+}
