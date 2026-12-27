@@ -20,7 +20,11 @@ on_both! {
 
 /// A store that answers late keeps no member from what it asked for. For everybody else a private
 /// space and one that does not exist stay alike, in what is said and in when (§13.9).
+/// Whoever pauses the broker at a named point does it alone: the first visit of anybody counts.
+static PAUSES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 async fn slow(env: Env) {
+    let _others = PAUSES.read().await;
     // Only this backend lets a test hold up the one table the answer needs.
     let Some(pg) = &env.pg else { return };
     let broker = env.start(Start::default()).await;
@@ -136,6 +140,7 @@ async fn burn_page(client: &mut Client, space: SpaceId) -> Frame {
 }
 
 async fn incremental(env: Env) {
+    let _others = PAUSES.read().await;
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let handle = SecretHandleId::from_bytes(random16());
@@ -299,6 +304,7 @@ async fn incremental(env: Env) {
 
 #[tokio::test]
 async fn feed_refresh_requires_a_roster_read_without_a_writer_session() {
+    let _others = PAUSES.read().await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (broker, primary, _) = counting::start(&env, Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
@@ -332,8 +338,9 @@ async fn feed_refresh_requires_a_roster_read_without_a_writer_session() {
 
 #[tokio::test]
 async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
+    let _alone = PAUSES.write().await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let (broker, _, journal) = counting::start(&env, Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
@@ -342,9 +349,19 @@ async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
         .await
         .unwrap();
     let removed = member.id.device;
-    // The first read is of the space's time, and comes before any head.
-    let (seen, release) = primary.hold_register_read(space, 1);
+    // The feed holds a head of the journal and has just found the device in the roster. A slow
+    // journal lets the session look the device up on its own before that, which is not the moment.
+    let (reading, read) = journal.hold_head(Scope::Space(space));
+    let (entered, seen) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    rtk_env::failpoints::pause_once("broker.member_head", async move {
+        let _ = entered.send(());
+        let _ = released.await;
+    });
     let change = async {
+        reading.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        read.send(()).unwrap();
         seen.await.unwrap();
         let removal = commit(
             &owner.id,

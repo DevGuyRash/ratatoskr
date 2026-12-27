@@ -51,8 +51,6 @@ struct PageStall {
 
 struct RegisterStall {
     space: SpaceId,
-    /// How many reads go by before the one that is held.
-    before: usize,
     observed: tokio::sync::oneshot::Sender<()>,
     released: tokio::sync::oneshot::Receiver<()>,
 }
@@ -211,23 +209,10 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        self.hold_register_read(space, 0)
-    }
-
-    /// The same for the read that comes after `before` others.
-    pub fn hold_register_read(
-        &self,
-        space: SpaceId,
-        before: usize,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
         let (observed, seen) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         *self.register_stall.lock().unwrap() = Some(RegisterStall {
             space,
-            before,
             observed,
             released,
         });
@@ -456,13 +441,10 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         }
         let stall = {
             let mut stall = self.register_stall.lock().unwrap();
-            match stall.as_mut() {
-                Some(held) if held.space == space && held.before > 0 => {
-                    held.before -= 1;
-                    None
-                }
-                Some(held) if held.space == space => stall.take(),
-                _ => None,
+            if stall.as_ref().is_some_and(|stall| stall.space == space) {
+                stall.take()
+            } else {
+                None
             }
         };
         let value = self.inner.read_register(space, key).await;
