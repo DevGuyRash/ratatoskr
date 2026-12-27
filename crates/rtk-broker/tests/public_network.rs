@@ -15,7 +15,7 @@ async fn proxy_tls_and_direct_device_code_enrollment_cannot_share_a_listener() {
             &self,
             _: rtk_types::PrincipalId,
             _: rtk_types::DeviceId,
-        ) -> Pending<'_, BrokerResult<bool>> {
+        ) -> Pending<'_, BrokerResult<Option<bool>>> {
             panic!("a rejected listener must never check a session")
         }
         fn listing(

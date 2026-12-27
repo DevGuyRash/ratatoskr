@@ -485,7 +485,7 @@ impl Sessions {
         enlist(shared, asker, &certificate).await?;
         verify_certificate(shared, &prove.certificate, &credential, now, false).await?;
         if shared
-            .is_revoked(certificate.principal, certificate.device)
+            .is_revoked_at_home(certificate.principal, certificate.device)
             .await?
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -801,12 +801,12 @@ impl Sessions {
                     if session.ended(shared.now()).is_some() {
                         continue;
                     }
-                    match service
-                        .active(session.caller.principal, session.caller.device)
+                    match shared
+                        .inactive(session.caller.principal, session.caller.device)
                         .await
                     {
-                        Ok(true) => continue,
-                        Ok(false) => session.closer.close(Outcome::PolicyDenied),
+                        Ok(false) => continue,
+                        Ok(true) => session.closer.close(Outcome::PolicyDenied),
                         // Too many questions at once say nothing about this one's standing. The
                         // next round asks again, and every action still asks for itself.
                         Err(BrokerError::Overloaded { .. }) => continue,
@@ -946,10 +946,19 @@ where
         verified.require_home().map_err(BrokerError::refused)?;
     }
     verify_certificate(shared, certificate, &verified, now, remote).await?;
-    if shared
-        .is_revoked(statement.principal, statement.device)
-        .await?
-    {
+    let revoked = match remote {
+        true => {
+            shared
+                .is_revoked(statement.principal, statement.device)
+                .await?
+        }
+        false => {
+            shared
+                .is_revoked_at_home(statement.principal, statement.device)
+                .await?
+        }
+    };
+    if revoked {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     Ok(verified)
@@ -4299,7 +4308,7 @@ where
     enlist(shared, asker, &certificate).await?;
     verify_certificate(shared, &relayed.certificate, &credential, now, false).await?;
     if shared
-        .is_revoked(certificate.principal, certificate.device)
+        .is_revoked_at_home(certificate.principal, certificate.device)
         .await?
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));

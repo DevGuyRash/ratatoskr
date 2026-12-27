@@ -33,12 +33,13 @@ pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The supervised org authority serves enrollment, membership and public KT reads (§4.2, §7.6).
 pub trait DeviceCodeService: Send + Sync {
-    /// Check standing with the issuing authority, including after broker restarts.
+    /// Check standing with the issuing authority, including after broker restarts. `None` for a
+    /// principal it did not enroll.
     fn active(
         &self,
         principal: rtk_types::PrincipalId,
         device: DeviceId,
-    ) -> Pending<'_, BrokerResult<bool>>;
+    ) -> Pending<'_, BrokerResult<Option<bool>>>;
     /// What the log is to say of `device`'s principal, when the authority enrolled the device and
     /// the log does not list it yet; `None` for a device it does not know.
     fn listing(

@@ -31,6 +31,8 @@ pub(super) const LISTING: u8 = 4;
 
 pub(super) const JOURNAL: u8 = 5;
 
+/// The record of an active device. `not-found` for a principal this authority never enrolled, who may
+/// be a partner's.
 pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     query: &[u8],
@@ -40,7 +42,12 @@ pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
     }
     let (principal, device): (PrincipalId, rtk_types::DeviceId) =
         rtk_codec::from_slice(query).map_err(|_| AuthorityFailure::of(Outcome::Malformed))?;
-    let record = service.principal(principal).await?;
+    let record = match service.principal(principal).await {
+        Err(error) if error.outcome() == Outcome::NotAdmitted => {
+            return Err(AuthorityFailure::of(Outcome::NotFound));
+        }
+        record => record?,
+    };
     if record.revoked
         || record.revoked_devices.contains(&device)
         || !record

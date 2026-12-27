@@ -168,7 +168,24 @@ where
         self.journal_revoked(None, principal, device).await
     }
 
-    /// Check the external enrollment service only outside a store transaction.
+    /// [`Self::is_revoked`] of a device that comes to this broker as one of its own org's: the
+    /// authority beside it has to know that one.
+    pub(crate) async fn is_revoked_at_home(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> BrokerResult<bool> {
+        if let Some(service) = &self.enrollment
+            && service.active(principal, device).await? != Some(true)
+        {
+            return Ok(true);
+        }
+        self.journal_revoked(None, principal, device).await
+    }
+
+    /// Check the external enrollment service only outside a store transaction. It speaks for the people
+    /// of its own org. Whom it never enrolled and the log here does not name is a peer's, whose
+    /// revocations are in the journal (§18.1), and without peers there is nobody else.
     pub(crate) async fn inactive(
         &self,
         principal: PrincipalId,
@@ -178,7 +195,10 @@ where
             return Ok(true);
         }
         match &self.enrollment {
-            Some(service) => Ok(!service.active(principal, device).await?),
+            Some(service) => Ok(match service.active(principal, device).await? {
+                Some(active) => !active,
+                None => self.federation.is_none() || self.kt.entry(principal)?.is_some(),
+            }),
             None => Ok(false),
         }
     }
