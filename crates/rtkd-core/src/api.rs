@@ -2255,6 +2255,13 @@ async fn execute<E: ApiExecutor>(
     let value = match result {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.reason())?,
+        // Both paste waits together can reach the outer deadline.
+        Err(_) if id == OperationId::Paste => reported(
+            id,
+            Outcome::TimedOut,
+            None,
+            Some(crate::ops::link::PASTE_TIMEOUT),
+        )?,
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;
