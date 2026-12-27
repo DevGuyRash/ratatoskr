@@ -2207,6 +2207,26 @@ impl Endpoint {
         Ok(false)
     }
 
+    /// A newly joined bridge may have the signed approval before it has the confirming
+    /// device's standing. Catch up before making a permanent separation decision (§17.6).
+    pub async fn sync_bridge_approvers(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        approval: &crate::StandingApproval,
+    ) -> Result<()> {
+        for principal in approval.approvers() {
+            let mut pages = 0;
+            while self.read_member_page(client, principal, space).await? {
+                pages += 1;
+                if pages == MAX_LOG_PAGES {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Read one page of `principal`'s identity journal after where this endpoint read it
     /// through, as a member of `space`; `true` when more may follow it. The read names the
     /// principal's org, so a space's sequencer that does not home the principal reaches the
@@ -2242,6 +2262,10 @@ impl Endpoint {
             .await?;
         let more = !page.entries.is_empty();
         self.run_changed(move |ctx| {
+            // Periodic maintenance and bridge adoption can read the same page concurrently.
+            if read_through(ctx, principal)? != after {
+                return Err(Outcome::PolicyInputStale.into());
+            }
             record_read(ctx, principal, after, page)?;
             crate::declaration::catch_up(ctx, principal)
         })

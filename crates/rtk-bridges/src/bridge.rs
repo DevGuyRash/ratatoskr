@@ -252,6 +252,11 @@ impl<T> Bridge<T> {
         {
             return refuse(Outcome::PolicyDenied);
         }
+        // Leave the scan cursor before the announcement if the journal cannot be read yet.
+        self.endpoint
+            .sync_bridge_approvers(&self.client, space, &approved.approval)
+            .await
+            .map_err(|_| Error(Outcome::JournalUnavailable))?;
         // The members agree on who approved this and that it was enough. Whether a human of each
         // approver confirmed it on a device of theirs is judged here, from the approvals: the
         // attacher's word that they did is not enough (PRD §17.6, §6.9).
