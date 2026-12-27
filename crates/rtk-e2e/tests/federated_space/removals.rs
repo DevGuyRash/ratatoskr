@@ -74,8 +74,14 @@ async fn relay(
     }
 }
 
-/// Observe the actual requests sent over B's authenticated session.
-type Reads = Arc<Mutex<Vec<IdentityLogRead>>>;
+/// Observe the reads still outstanding when each new request leaves the session.
+/// A local refusal can free a slot even while the peering stream stays blocked.
+struct Read {
+    request: IdentityLogRead,
+    corr: u64,
+    answered_after: Option<usize>,
+}
+type Reads = Arc<Mutex<Vec<Read>>>;
 struct Observed<T>(T, Reads);
 
 impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Observed<C> {
@@ -91,14 +97,24 @@ impl<T: FrameTransport> FrameTransport for Observed<T> {
         self.0.max_frame_len()
     }
     async fn recv(&mut self) -> Result<Frame, TransportError> {
-        self.0.recv().await
+        let frame = self.0.recv().await?;
+        let mut reads = self.1.lock().unwrap();
+        let sent = reads.len();
+        if let Some(read) = reads.iter_mut().rev().find(|r| r.corr == frame.corr) {
+            read.answered_after.get_or_insert(sent);
+        }
+        Ok(frame)
     }
     async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
         if rtk_sdk::SessionBatch::is(&frame) {
             let batch = rtk_sdk::SessionBatch::open(&frame).unwrap();
             for inner in batch.statement.frames {
                 if inner.is::<IdentityLogRead>() {
-                    self.1.lock().unwrap().push(inner.open().unwrap());
+                    self.1.lock().unwrap().push(Read {
+                        request: inner.open().unwrap(),
+                        corr: inner.corr,
+                        answered_after: None,
+                    });
                 }
             }
         }
@@ -303,7 +319,7 @@ async fn journey(backend: Backend, partner_first: bool) {
     reads.lock().unwrap().clear();
     remote_reads.lock().unwrap().clear();
     let check = async {
-        // Before even one peer timeout. Observe both the bytes held on the
+        // While the peer is silent. Observe both the bytes held on the
         // link and the individual reads in B's signed WSS batches.
         let during = async {
             gate.held.notified().await;
@@ -318,13 +334,10 @@ async fn journey(backend: Backend, partner_first: bool) {
             })
             .await;
             // Observe A asking for precisely the missing journal while the
-            // link is still blocked, before letting its read complete.
-            while !remote_reads
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|r| r.principal == lost.member.principal && r.space == Some(away))
-            {
+            // link is still blocked, before allowing any reply from the partner.
+            while !remote_reads.lock().unwrap().iter().any(|r| {
+                r.request.principal == lost.member.principal && r.request.space == Some(away)
+            }) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             let unchanged = there.space_info(away).await.unwrap();
@@ -336,22 +349,29 @@ async fn journey(backend: Backend, partner_first: bool) {
             for peer in &others {
                 let count = requests
                     .iter()
-                    .filter(|r| r.principal == peer.member.principal)
+                    .filter(|r| r.request.principal == peer.member.principal)
                     .count();
-                // One of eight must still wait for admission.
+                // A failed route is not retried during this pass.
                 assert!(count <= 1);
             }
-            assert_eq!(
-                requests
+            // The direct read gets through even with all seven general slots busy.
+            // Count concurrent requests, not later replacements for answered ones.
+            let mut target = None;
+            for (index, read) in requests.iter().enumerate() {
+                let foreign = requests[..=index]
                     .iter()
-                    .filter(|r| r.org == Some(world.a_pki.org))
-                    .count(),
-                7
-            );
-            let target = requests
-                .iter()
-                .find(|r| r.principal == lost.member.principal)
-                .unwrap();
+                    .filter(|r| {
+                        r.request.org == Some(world.a_pki.org)
+                            && r.answered_after.is_none_or(|n| n > index)
+                    })
+                    .count();
+                assert!(foreign <= 7, "{foreign} foreign reads outstanding");
+                if read.request.principal == lost.member.principal && target.is_none() {
+                    assert_eq!(foreign, 7);
+                    target = Some(&read.request);
+                }
+            }
+            let target = target.expect("the reserved home read");
             assert_eq!((target.space, target.after), (Some(home), 0));
         };
         let result = tokio::time::timeout(Duration::from_secs(18), during).await;
