@@ -1454,6 +1454,13 @@ async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
 
     client.close().await;
     author.reopen(&pki).await;
+    // A restart needs fresh burn evidence before it can show any quote.
+    // Refresh only that head, leaving every consent decision on disk.
+    author
+        .endpoint
+        .apply_burn_feed(space, vec![], pki.burn_head(space, after_veto.seq))
+        .await
+        .unwrap();
     assert_eq!(
         author.endpoint.reply_state(after_veto).await.unwrap(),
         visible
