@@ -99,8 +99,18 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
     let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
-    // Others read their journal through a space once their device has permitted that.
+    // Others read a member's journal through a space once the log names the member's device and that
+    // device has permitted it.
     let member = bob.id.clone();
+    let named = wire::KtPublication {
+        org: env.org.id,
+        entry: kt_entry_of(member.principal, &member.credential, &[&member.certificate]),
+        previous: None,
+        journal: 0,
+        issued_at: now(),
+    };
+    let publication = env.org.sign_kt(named);
+    accepted(&mut bob, wire::KtPublish { publication }).await;
     upgrade_journal(&mut bob, &member, space, broker.id).await;
     let other = member.principal;
     bob.close().await;
