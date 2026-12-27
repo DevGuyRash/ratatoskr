@@ -813,3 +813,167 @@ async fn ping_retirement_pages_past_long_histories_and_skips_finished_and_left_s
     assert_eq!(pages.load(Ordering::SeqCst), completed);
     b.close().await;
 }
+
+#[path = "common/world.rs"]
+mod world;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ping_withdrawal_without_read_sqlite() {
+    ping_without_read(rtk_store::SqlitePrimaryStore::in_memory().unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ping_withdrawal_without_read_postgres() {
+    if let Some((primary, _journal, _cluster)) = common::pg::stores().await {
+        ping_without_read(primary).await;
+    }
+}
+
+async fn ping_without_read<
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+>(
+    primary: P,
+) {
+    use rtk_broker::wire::{
+        AuthorityHeads, AuthorityHeadsRead, PingHook, PingHookAction, PingHookStatus,
+    };
+    use rtk_testkit::{TestCa, WebhookSink};
+    use rtk_types::{DurationMs, RegistrationId};
+    let ca = TestCa::new();
+    let other = WebhookSink::start(&ca).await;
+    let mine = WebhookSink::start(&ca).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pki = world::broker_pki();
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let network = common::loopback_network(
+        &ca,
+        pki.clock.clone(),
+        &[common::port_of(&mine.url()), common::port_of(&other.url())],
+    );
+    let broker = world::builder(&pki, &dir, primary.clone(), &ca, pki.clock.clone())
+        .member_network(network)
+        .start()
+        .await
+        .unwrap();
+    let w = world::attach(pki, alice, dir, primary, ca, broker).await;
+    let space = world::bare_space(&w).await;
+    let (bob, b) = world::second_member(&w, space, 312).await;
+    let a = &w.client;
+    let alice = &w.alice.endpoint;
+    common::confirm_growth(&w.alice, space).await;
+    let grant = async |member: &Member, read: bool| {
+        let mut rights = alice
+            .authority_view(space, member.principal)
+            .await
+            .unwrap()
+            .rights;
+        rights.insert(rtk_policy::Right::new("webhook:register:ping").unwrap());
+        if !read {
+            assert!(rights.remove(&rtk_policy::Right::new("read").unwrap()));
+        }
+        let id = alice
+            .publish_authority(
+                space,
+                member.principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(rights),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        eventually(alice, || async {
+            alice.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        alice.publish_managed_policy(a, space).await.unwrap();
+    };
+    grant(&w.alice, true).await;
+    grant(&bob, true).await;
+    let own = RegistrationId::from_bytes([2; 16]);
+    for (client, sink, registration) in [
+        (a, &other, RegistrationId::from_bytes([1; 16])),
+        (&b, &mine, own),
+    ] {
+        let status: PingHookStatus = client
+            .request(
+                &PingHook {
+                    space,
+                    action: PingHookAction::Declare {
+                        registration,
+                        sink_url: sink.url(),
+                        expires: w.pki.now().saturating_add(DurationMs::from_hours(1)),
+                        signing: Default::default(),
+                        kind: false,
+                        wake_granted: false,
+                    },
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        let proof = status.challenge.unwrap();
+        let uri: http::Uri = proof.url.parse().unwrap();
+        sink.install_challenge(uri.path().to_owned(), proof.token);
+        let verified: PingHookStatus = client
+            .request(
+                &PingHook {
+                    space,
+                    action: PingHookAction::Verify(registration),
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(verified.state, rtk_webhooks::registration::State::Verified);
+    }
+    grant(&bob, false).await;
+    assert_eq!(
+        b.request::<_, AuthorityHeads>(&AuthorityHeadsRead { space, after: 0 }, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    bob.endpoint
+        .withdraw_capability(
+            Signed::sign(
+                CapabilityWithdrawal {
+                    capability: "webhook.ping".parse().unwrap(),
+                    withdrawn_at: w.pki.now(),
+                    reason: "retire".into(),
+                },
+                &w.pki.release,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    b.retire_withdrawn_pings().await.unwrap();
+    let thread = alice.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .send_text(space, thread, "after withdrawal".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    other.wait_for(1, WAIT).await;
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert!(
+        mine.deliveries().is_empty(),
+        "withdrawn ping reached the sink"
+    );
+    let status: PingHookStatus = b
+        .request(
+            &PingHook {
+                space,
+                action: PingHookAction::Inspect(own),
+            },
+            WAIT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.state, rtk_webhooks::registration::State::Removed);
+    b.close().await;
+    world::shutdown(w).await;
+}
