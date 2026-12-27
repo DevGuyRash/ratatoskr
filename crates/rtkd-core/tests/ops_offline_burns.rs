@@ -912,6 +912,7 @@ impl Away {
     /// The broker dropped the content of `message` by its ceiling: the second member, who is online,
     /// holds the proof of that for this very message.
     async fn dropped(&self, message: MessageRef) {
+        self.reaches(1, message.seq).await;
         until(async || {
             let proofs = self.endpoint(1).message_tombstones(message).await.unwrap();
             proofs.iter().any(|proof| {
@@ -976,9 +977,7 @@ async fn a_stop_that_is_gone_before_it_is_read_holds_nobody() {
     let stop = rtk_codec::to_vec(&stop).unwrap();
     let at_once = DurationMs::from_millis(1);
     let first = away.short_lived(STOP, stop.clone(), at_once).await;
-    for member in 0..2 {
-        away.reaches(member, first.seq).await;
-    }
+    away.reaches(0, first.seq).await;
     away.dropped(first).await;
     away.stopped(0).await;
     let second = away.short_lived(STOP, stop, DurationMs::from_secs(1)).await;
@@ -1016,7 +1015,6 @@ async fn a_request_to_leave_that_is_gone_before_it_is_read_removes_nobody() {
     let asked = away
         .short_lived(LEAVE, leave, DurationMs::from_secs(1))
         .await;
-    away.reaches(1, asked.seq).await;
     away.dropped(asked).await;
     let back = away.connect(0).await;
     away.reaches(0, asked.seq).await;
