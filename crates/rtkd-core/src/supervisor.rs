@@ -239,15 +239,21 @@ mod local {
         pub runtime_directory: PathBuf,
         pub supervisor_uid: u32,
         pub cancellation: CancellationToken,
-        ready: Option<oneshot::Sender<()>>,
+        ready: Option<oneshot::Sender<Option<rtk_custodian::Custodian>>>,
     }
     impl RoleContext {
         /// Call after initialization and required-peer authentication, before accepting work.
         pub fn ready(&mut self) -> Result<()> {
+            self.ready_with(None)
+        }
+        pub(crate) fn ready_with(
+            &mut self,
+            custody: Option<rtk_custodian::Custodian>,
+        ) -> Result<()> {
             self.ready
                 .take()
                 .ok_or_else(|| Error::denied("role already ready"))?
-                .send(())
+                .send(custody)
                 .map_err(|_| Error::refused(Outcome::TargetUnavailable, "supervisor gone"))
         }
     }
@@ -314,14 +320,17 @@ mod local {
         });
         tokio::pin!(work);
         // recv cancellation below always discards its stream; partial framing is never reused.
-        tokio::select! {
+        let custody = tokio::select! {
             result=&mut work=>return result,
-            result=wait_ready=>{result.map_err(|_|Error::refused(Outcome::TargetUnavailable,"role not ready"))?;},
+            result=wait_ready=>{result.map_err(|_|Error::refused(Outcome::TargetUnavailable,"role not ready"))?},
             _=monitor.recv()=>{tokens.revoke(token.id());cancellation.cancel();return work.await;}
-        }
+        };
         monitor.send(READY).await?;
         let heartbeat = async {
             while let Ok(frame) = monitor.recv().await {
+                if let Some(custodian) = &custody {
+                    custodian.wait_responsive().await;
+                }
                 if frame != READY || monitor.send(READY).await.is_err() {
                     break;
                 }

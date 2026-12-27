@@ -200,43 +200,68 @@ async fn read_head(pool: &deadpool_postgres::Pool, lock: bool) -> Result<Option<
     Ok(head)
 }
 
-pub(crate) async fn load(pool: &deadpool_postgres::Pool) -> Result<Loaded> {
+/// Allow an arbitrarily long snapshot while records keep arriving. A
+/// cancelled operation drops the session and discards its connection.
+pub(crate) async fn load(
+    pool: &deadpool_postgres::Pool,
+    progress: &tokio::sync::Notify,
+) -> Result<Loaded> {
+    use futures::TryStreamExt;
     let session = bounded(Session::begin(pool, "REPEATABLE READ READ ONLY")).await?;
     let client = session.client()?;
-    // A complete authenticated snapshot grows with the ledger. Limit lock
-    // waits and checkout as usual, but give the scan time to finish.
-    client
-        .batch_execute("SET LOCAL statement_timeout = 0")
-        .await
-        .map_err(pg("configure custodian snapshot"))?;
-    let head = client
-        .query_opt("SELECT head FROM custodian_head WHERE id = 1", &[])
-        .await
-        .map_err(pg("read custodian head"))?
-        .map(|row| rtk_codec::from_slice::<HeadRecord>(&row.get::<_, Vec<u8>>(0)))
-        .transpose()
-        .map_err(Error::unreadable)?;
-    let records = client
-        .query(
-            "SELECT key, sealed FROM custodian_records ORDER BY key",
-            &[],
+    let head = bounded(async {
+        client
+            .batch_execute("SET LOCAL statement_timeout = 0")
+            .await
+            .map_err(pg("configure custodian snapshot"))?;
+        client
+            .query_opt("SELECT head FROM custodian_head WHERE id = 1", &[])
+            .await
+            .map_err(pg("read custodian head"))?
+            .map(|row| rtk_codec::from_slice::<HeadRecord>(&row.get::<_, Vec<u8>>(0)))
+            .transpose()
+            .map_err(Error::unreadable)
+    })
+    .await?;
+    let mut records = Vec::new();
+    {
+        const IDLE: Duration = Duration::from_secs(5);
+        let stalled = |_| Error::new(Outcome::Overloaded, "custodian scan stalled");
+        let rows = timeout(
+            IDLE,
+            client.query_raw(
+                "SELECT key, sealed FROM custodian_records",
+                std::iter::empty::<&i32>(),
+            ),
         )
         .await
-        .map_err(pg("read custodian records"))?
-        .into_iter()
-        .map(|row| (row.get::<_, String>(0), row.get::<_, Vec<u8>>(1)))
-        .collect();
-    let verifier = client
-        .query_opt("SELECT state FROM custodian_verifier WHERE id = 1", &[])
-        .await
-        .map_err(pg("read verifier state"))?
-        .map(|row| row.get::<_, Vec<u8>>(0));
-    let seeds = client
-        .query_opt("SELECT wrapped FROM custodian_seeds WHERE id = 1", &[])
-        .await
-        .map_err(pg("read custodian seeds"))?
-        .map(|row| row.get::<_, Vec<u8>>(0));
-    session.commit().await?;
+        .map_err(stalled)?
+        .map_err(pg("start custodian scan"))?;
+        tokio::pin!(rows);
+        while let Some(row) = timeout(IDLE, rows.try_next())
+            .await
+            .map_err(stalled)?
+            .map_err(pg("read custodian records"))?
+        {
+            records.push((row.get::<_, String>(0), row.get::<_, Vec<u8>>(1)));
+            progress.notify_waiters();
+        }
+    }
+    let (verifier, seeds) = bounded(async {
+        let verifier = client
+            .query_opt("SELECT state FROM custodian_verifier WHERE id = 1", &[])
+            .await
+            .map_err(pg("read verifier state"))?
+            .map(|row| row.get::<_, Vec<u8>>(0));
+        let seeds = client
+            .query_opt("SELECT wrapped FROM custodian_seeds WHERE id = 1", &[])
+            .await
+            .map_err(pg("read custodian seeds"))?
+            .map(|row| row.get::<_, Vec<u8>>(0));
+        Ok((verifier, seeds))
+    })
+    .await?;
+    bounded(session.commit()).await?;
     Ok(Loaded {
         head,
         records,

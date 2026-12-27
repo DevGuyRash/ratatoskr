@@ -2395,7 +2395,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         sessions: TaskTracker::new(),
         failed,
     };
-    context.ready()?;
+    context.ready_with(Some(custodian.clone()))?;
     let result = {
         let platforms =
             futures::future::try_join_all(context.platforms.into_iter().map(|mut stream| {

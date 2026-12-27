@@ -668,6 +668,20 @@ impl Custodian {
         self.inner.durable.lock().await.halted.clone()
     }
 
+    /// The supervisor must reach the same lock as a caller. A growing
+    /// snapshot can also prove forward progress while holding that lock.
+    pub async fn wait_responsive(&self) {
+        #[cfg(feature = "postgres")]
+        if let crate::store::Store::Postgres(_, progress) = &self.inner.store {
+            tokio::select! {
+                _ = progress.notified() => {},
+                _ = self.inner.durable.lock() => {},
+            }
+            return;
+        }
+        drop(self.inner.durable.lock().await);
+    }
+
     /// Take over the anchored head from a previous holder: compare-and-set its fencing token to
     /// the next value. After this, every commit the previous holder attempts is `fenced`.
     pub async fn take_over(&self) -> Result<u64> {
