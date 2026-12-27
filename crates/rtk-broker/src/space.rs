@@ -276,6 +276,8 @@ pub(crate) enum Command {
         event: rtk_proto::AuthorityEvent,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
+    /// Recover an inherited journal suffix without a new client command.
+    Repair,
     /// The lease coordinator lost this space's lease: stop sequencing.
     LeaseLost,
 }
@@ -659,7 +661,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::BridgeHandoff { reply, .. } => drop(reply.send(Err(error))),
         Command::BridgeHandoffs { reply, .. } => drop(reply.send(Err(error))),
         Command::Evidence { reply, .. } => drop(reply.send(Err(error))),
-        Command::Unsubscribe { .. } | Command::LeaseLost => {}
+        Command::Unsubscribe { .. } | Command::Repair | Command::LeaseLost => {}
     }
 }
 
@@ -1467,6 +1469,7 @@ where
                 | Command::Subscribe { .. }
                 | Command::Unsubscribe { .. }
                 | Command::Exists { .. }
+                | Command::Repair
                 | Command::LeaseLost
         );
         if !reads && self.shared.journals.needs_repair(Scope::Space(self.space)) {
@@ -1866,6 +1869,20 @@ where
                 let result = self.hosted_event(event).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
+            }
+            Command::Repair => {
+                let result = async {
+                    self.writable().await?;
+                    self.shared
+                        .journals
+                        .repair_evidence(self.space, true)
+                        .await?;
+                    self.refresh().await
+                }
+                .await;
+                if let Err(error) = self.fenced(result).await {
+                    tracing::warn!(%error, space = %self.space, "space journal repair will be retried");
+                }
             }
             Command::LeaseLost => {
                 // A delayed notification can reach a replacement actor.

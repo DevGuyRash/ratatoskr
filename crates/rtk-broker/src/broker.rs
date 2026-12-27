@@ -665,6 +665,14 @@ where
             inclusion,
         });
         if let Some(cursor) = watch_from {
+            for kind in [
+                rtk_store::JournalKind::Authority,
+                rtk_store::JournalKind::Evidence,
+            ] {
+                shared
+                    .tracker
+                    .spawn(crate::journal::recover_pending(shared.clone(), kind));
+            }
             shared
                 .tracker
                 .spawn(sessions.clone().watch_revocations(shared.clone(), cursor));

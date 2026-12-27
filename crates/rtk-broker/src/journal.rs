@@ -1371,6 +1371,96 @@ where
     }
 }
 
+/// PRD §19 steps 3–4. A running node can inherit committed work without a
+/// new request. The hint is never a decision: compare actual primary progress,
+/// and go through the ordinary lease and replay path before acting.
+pub(crate) async fn recover_pending<P, J>(
+    shared: Arc<crate::context::Shared<P, J>>,
+    kind: JournalKind,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let follow = async {
+        let mut after = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if shared.journals.mode() != ServingMode::Serving {
+                continue;
+            }
+            match recover_page(&shared, kind, after).await {
+                Ok(next) => after = next,
+                Err(error) => {
+                    tracing::warn!(%error, ?kind, "pending journal applications could not be checked")
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = shared.cancel.cancelled() => {}
+        () = follow => {}
+    }
+}
+
+async fn recover_page<P, J>(
+    shared: &Arc<crate::context::Shared<P, J>>,
+    kind: JournalKind,
+    after: Option<Scope>,
+) -> BrokerResult<Option<Scope>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    const PAGE: usize = 128;
+    let journals = &shared.journals;
+    let journal = journals.journal(kind);
+    let page = journal.pending_applications(after, PAGE).await?;
+    if page.is_empty() {
+        return Ok(None);
+    }
+    let available = shared
+        .leases
+        .available(page.iter().map(|row| row.0).collect())
+        .await?;
+    let mut done = Vec::new();
+    for &(scope, position) in &page {
+        if !available.contains(&scope) {
+            continue;
+        }
+        let check = async {
+            if journals.primary.applied_head(kind, scope).await?.position >= position {
+                done.push((scope, position));
+            } else if let Scope::Space(space) = scope {
+                // Only the actor can advance the space fences and reload its view.
+                // A busy actor need not stop unrelated repairs. Until application
+                // is observed on a later pass the scope remains in the index.
+                crate::space::handle(shared, space).submit(
+                    crate::space::Command::Repair,
+                    rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+                )?;
+            } else if kind == JournalKind::Authority {
+                let lock = shared.scope_lock(scope);
+                if let Ok(_guard) = lock.try_lock() {
+                    crate::authority::scope_lease(shared, scope).await?;
+                    journals.repair(scope).await?;
+                }
+            }
+            Ok::<_, BrokerError>(())
+        };
+        if let Err(error) = check.await {
+            tracing::warn!(%error, ?kind, ?scope, "journal application will be retried");
+        }
+    }
+    if !done.is_empty() {
+        journal.acknowledge_applications(&done).await?;
+    }
+    Ok(if page.len() == PAGE {
+        page.last().map(|row| row.0)
+    } else {
+        None
+    })
+}
+
 fn journal_error(error: StoreError) -> BrokerError {
     match error {
         StoreError::Invalid(_)
