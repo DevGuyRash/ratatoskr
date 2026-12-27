@@ -47,10 +47,28 @@ async fn failed_writes_never_look_like_a_restore() {
     // A full disk during the observation commit must leave the old observation intact. No
     // acknowledgment, even on an otherwise identical retry, until it can be recorded.
     rtk_env::failpoints::set("sqlite.progress_sync", rtk_env::failpoints::Action::Error);
-    for _ in 0..2 {
+    {
         let result = store.advance_generation(space, Generation(2), holder).await;
         assert!(matches!(result, Err(rtk_store::StoreError::CommitUnknown)));
     }
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let version = || {
+        db.query_row("SELECT version FROM rtk_local_progress", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let last = version();
+    for generation in 2..=20 {
+        assert!(
+            store
+                .advance_generation(space, Generation(generation), holder)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(version(), last);
+    drop(db);
     rtk_env::failpoints::remove("sqlite.progress_sync");
     drop(store);
     // The record still matches the backup. Opening the newer database catches

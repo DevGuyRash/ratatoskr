@@ -411,7 +411,7 @@ impl Session {
 
 fn configure(connection: &Connection) -> StoreResult<()> {
     connection
-        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;")
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA secure_delete=ON;")
         .map_err(error)?;
     connection
         .busy_timeout(Duration::from_secs(5))
@@ -476,7 +476,7 @@ impl Progress {
 
 fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>, progress: Option<Progress>) {
     // Keep an unpublished commit through a retry that makes no changes (e.g. dedup).
-    let mut unpublished = None;
+    let mut unpublished: Option<(&Progress, i64)> = None;
     let mut queues: BTreeMap<Scope, VecDeque<Work>> = BTreeMap::new();
     let mut rotation = VecDeque::new();
     while let Some(first) = receiver.blocking_recv() {
@@ -488,7 +488,17 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>, progress: Opti
             enqueue(work, &mut queues, &mut rotation);
         }
         while !rotation.is_empty() {
-            let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            // Publish the preceding group before allowing even an isolated writer to run.
+            let ready = unpublished.take().is_none_or(|(record, version)| {
+                if record.publish(version).is_err() {
+                    unpublished = Some((record, version));
+                    return false;
+                }
+                true
+            });
+            let Some(Ok(tx)) =
+                ready.then(|| db.transaction_with_behavior(TransactionBehavior::Immediate))
+            else {
                 for queue in queues.values_mut() {
                     for work in queue.drain(..) {
                         (work.abort)();
@@ -549,7 +559,7 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>, progress: Opti
                     break;
                 }
             }
-            let mut observation = unpublished;
+            let mut observation = None;
             if healthy
                 && let Some(record) = &progress
                 && tx.total_changes() != before
@@ -599,4 +609,17 @@ fn enqueue(
 }
 pub(crate) fn error(error: rusqlite::Error) -> StoreError {
     StoreError::Backend(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sqlite_requests_drive_flushes() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        super::configure(&db).unwrap();
+        assert!(
+            db.query_row("PRAGMA fullfsync", [], |row| row.get::<_, bool>(0))
+                .unwrap()
+        );
+    }
 }
