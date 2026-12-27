@@ -22,7 +22,7 @@ use crate::{
 };
 use rtk_crypto::{ComputePool, KeyClass, StatementClass};
 use rtk_proto::{DedupKey, KeyPackageRef, Signed, Statement};
-use rtk_store::{ApplyTxn, JournalApplier, JournalStore, StateTable};
+use rtk_store::{ApplyTxn, JournalApplier, JournalStore, StateTable, StoreResult};
 use rtk_types::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -343,7 +343,8 @@ impl PackageUse {
     }
 }
 
-type Waiting = BTreeMap<RequestId, DeviceId>;
+/// Who created the link of each reservation that waits in a space, and when that reservation ends.
+type Waiting = BTreeMap<RequestId, (DeviceId, Timestamp)>;
 
 async fn read<T: serde::de::DeserializeOwned + Serialize>(
     tx: &mut impl ApplyTxn,
@@ -398,6 +399,27 @@ async fn settle(tx: &mut impl ApplyTxn, space: SpaceId, exchanges: &[RequestId])
     let mut waiting: Waiting = read(tx, waiting_key(space)).await?.unwrap_or_default();
     waiting.retain(|exchange, _| !exchanges.contains(exchange));
     write(tx, waiting_key(space), &waiting).await
+}
+/// No reservation of `link` waits any more. Part of applying the link's end, whoever ended it.
+pub(crate) async fn end_waiting<T: ApplyTxn>(
+    tx: &mut T,
+    space: SpaceId,
+    link: LinkId,
+) -> StoreResult<()> {
+    let state = tx
+        .get_sequenced(StateTable::Registers, state_key(link))
+        .await?;
+    let state: TicketState =
+        state.map_or_else(|| Ok(Default::default()), |bytes| decode(&bytes))?;
+    let key = waiting_key(space);
+    let waiting = tx.get_sequenced(StateTable::Registers, key).await?;
+    if let Some(bytes) = waiting.filter(|_| !state.reserved.is_empty()) {
+        let mut waiting: Waiting = decode(&bytes)?;
+        waiting.retain(|exchange, _| !state.reserved.contains_key(exchange));
+        tx.put_sequenced(StateTable::Registers, key, encode(&waiting)?)
+            .await?;
+    }
+    Ok(())
 }
 
 impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
@@ -502,11 +524,12 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         let mut waiting: Waiting = read(&mut tx, waiting_key(self.space))
             .await?
             .unwrap_or_default();
-        waiting.retain(|exchange, _| !freed.contains(exchange));
+        waiting.retain(|exchange, (_, until)| now < *until && !freed.contains(exchange));
         if waiting.len() >= MAX_WAITING {
             return Err(Error::new(Outcome::Overloaded, "tickets waiting"));
         }
-        waiting.insert(exchange, row.declaration.device);
+        let until = row.declaration.expiry.min(now.saturating_add(PATIENCE));
+        waiting.insert(exchange, (row.declaration.device, until));
         if let Some(package) = request.key_package {
             // A KeyPackage admits its device once, so it redeems one ticket.
             if read::<PackageUse>(&mut tx, package_key(package))
@@ -537,7 +560,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             consumed_at: None,
             reply: None,
         };
-        let until = row.declaration.expiry.min(now.saturating_add(PATIENCE));
         state.holders.insert(exchange, false);
         state.reserved.insert(exchange, (until, device));
         write(&mut tx, waiting_key(self.space), &waiting).await?;
@@ -565,8 +587,8 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .unwrap_or_default();
         let mut kept = waiting.clone();
         let mut tasks = Vec::new();
-        let mine = waiting.iter().filter(|(exchange, creator)| {
-            **creator == device && after.is_none_or(|after| **exchange > after)
+        let mine = waiting.iter().filter(|(exchange, (creator, _))| {
+            *creator == device && after.is_none_or(|after| **exchange > after)
         });
         for (exchange, _) in mine {
             let holder: Option<Holder> = read(&mut tx, holder_key(*exchange)).await?;

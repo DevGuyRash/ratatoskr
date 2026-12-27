@@ -334,3 +334,40 @@ async fn a_device_holds_one_use_and_a_late_no_bars_it() {
         link.reserve(&store, &other).await.unwrap();
     });
 }
+
+/// A link that as many devices redeemed as may wait in its space, and whose creator never looks.
+/// Once their time is over, or somebody ended the link, they keep nobody out of another link.
+#[tokio::test]
+async fn reservations_that_are_over_keep_nobody_out_of_the_space() {
+    for revoked in [false, true] {
+        let world = World::in_memory().await;
+        let (store, clock) = (world.store(), &world.clock);
+        world
+            .within(async {
+                let mut many = spec(84, LinkLevel::L1, LinkVerb::JoinGuest);
+                many.mode = Some(rtk_links::RetrievalMode::Repeatable);
+                many.uses = Some(256);
+                many.expiry = Some(NOW.saturating_add(DurationMs::from_days(3)));
+                let full = issue(&store, many).await;
+                for n in 0..=u8::MAX {
+                    let redemption = Guest::new(n).redemption(id(84), Some(n));
+                    full.reserve(&store, &redemption).await.unwrap();
+                }
+                let other = ticket(&store, 85, LinkVerb::Enroll).await;
+                let somebody = Guest::new(90).redemption(id(85), None);
+                let answer = other.reserve(&store, &somebody).await;
+                assert_eq!(answer, Err(Outcome::Overloaded), "the list is full");
+                if revoked {
+                    world.revoke(id(84)).await;
+                } else {
+                    clock.advance(tickets::PATIENCE);
+                }
+                let answer = other.reserve(&store, &somebody).await;
+                assert!(answer.is_ok(), "revoked: {revoked}, {answer:?}");
+                let tasks = store.waiting_tickets(device(), None).await.unwrap();
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].redemption, somebody);
+            })
+            .await;
+    }
+}
