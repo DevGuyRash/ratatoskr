@@ -617,6 +617,8 @@ pub enum GateCall {
     },
     /// Obtain or repeat this delivery's challenge. Only a signed reply advances it.
     Feed { handle: SecretHandleId },
+    /// A scheduled refresh, as distinct from a foreground request for a challenge.
+    RefreshFeed { handle: SecretHandleId },
     ApplyFeed {
         /// Required for a partner page, absent for home.
         admission: Option<Box<Signed<rtk_proto::admission::AdmissionReceipt>>>,
@@ -777,6 +779,7 @@ impl GateCall {
         !matches!(
             self,
             Self::Feed { .. }
+                | Self::RefreshFeed { .. }
                 | Self::ApplyFeed { .. }
                 | Self::Inventory { .. }
                 | Self::Explain { .. }

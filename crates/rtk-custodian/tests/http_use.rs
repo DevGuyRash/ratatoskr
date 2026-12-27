@@ -4846,3 +4846,56 @@ async fn a_carrier_cannot_choose_another_spaces_feed_at_delivery() {
     facts.space = rtk_types::SpaceId::from_bytes([7; 16]);
     assert!(matches!(c.accept(payload,facts).await,Err(e) if e.outcome==Outcome::DecryptFailed));
 }
+
+#[tokio::test]
+async fn custody_refresh_requests_wait_for_half_the_signed_lifetime() {
+    use rtk_crypto::{KeyClass, SigningKey, rand_core::OsRng};
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+    let world = World::start(true).await;
+    let broker = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    let c = &world.custodian;
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let (policy, _) = world
+            .secret(vec![create_order(world.fake.destination())], Some(10))
+            .await;
+        held.push(policy.handle);
+    }
+    c.pin_feed(broker.verifying_key()).unwrap();
+    let refresh = async || {
+        let mut requests = 0;
+        for &handle in &held {
+            match answer_gate(c, GateCall::RefreshFeed { handle }).await {
+                GateAnswer::Done => continue,
+                GateAnswer::Feed(q) => {
+                    requests += 1;
+                    let snapshot = fixture_snapshot(q, &broker, world.env.now());
+                    assert_eq!(
+                        answer_gate(
+                            c,
+                            GateCall::ApplyFeed {
+                                handle,
+                                snapshot,
+                                admission: None
+                            }
+                        )
+                        .await,
+                        GateAnswer::Done
+                    );
+                }
+                _ => panic!("scheduled feed refused"),
+            }
+        }
+        requests
+    };
+    assert_eq!(refresh().await, 8);
+    for _ in 0..4 {
+        world.env.clock.advance(DurationMs::from_secs(30));
+        assert_eq!(refresh().await, 0);
+    }
+    world.env.clock.advance(DurationMs::from_secs(30));
+    assert_eq!(refresh().await, 8);
+}

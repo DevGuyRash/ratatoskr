@@ -279,7 +279,14 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                 GateAnswer::Refused(Outcome::NotFound)
             }
         }
-        GateCall::Feed { handle } => custodian.feed_query(handle).await.unwrap_or_else(refused),
+        GateCall::Feed { handle } => custodian
+            .feed_query(handle, false)
+            .await
+            .unwrap_or_else(refused),
+        GateCall::RefreshFeed { handle } => custodian
+            .feed_query(handle, true)
+            .await
+            .unwrap_or_else(refused),
         GateCall::ApplyFeed {
             handle,
             snapshot,

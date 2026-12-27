@@ -111,7 +111,11 @@ impl Custodian {
         Ok(())
     }
 
-    pub(crate) async fn feed_query(&self, handle: SecretHandleId) -> Result<GateAnswer> {
+    pub(crate) async fn feed_query(
+        &self,
+        handle: SecretHandleId,
+        scheduled: bool,
+    ) -> Result<GateAnswer> {
         let Some(key) = self.feed_key()? else {
             return Ok(GateAnswer::Done);
         };
@@ -124,6 +128,18 @@ impl Custodian {
             if let Some(progress) = &record.feed {
                 if progress.key != key {
                     return Err(Outcome::PolicyInputStale.into());
+                }
+                // Only a complete, verified pair of heads starts the clock.
+                // Foreground callers and partial pages never wait for a round.
+                let now = self.now();
+                if scheduled
+                    && progress.complete
+                    && let Some(at) = progress.read
+                    && !at.is_ahead_of(now)
+                    && now.saturating_since(at).as_millis()
+                        < record.bundle.policy.revocation_freshness.as_millis() / 2
+                {
+                    return Ok(GateAnswer::Done);
                 }
                 return Ok(GateAnswer::Feed(progress.next.clone()));
             }
