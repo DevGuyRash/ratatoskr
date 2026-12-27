@@ -5759,26 +5759,32 @@ where
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
     assert_eq!(fake.counts().requests, 0);
     assert!(runner.attempts(space, request).await.unwrap().is_empty());
-    eventually(&approver.endpoint, || async {
-        !approver
-            .endpoint
-            .approval_asks(space)
-            .await
-            .unwrap()
-            .is_empty()
-    })
-    .await;
-    let asks = approver.endpoint.approval_asks(space).await.unwrap();
-    assert_eq!(asks.len(), 1);
-    let question = approver
-        .endpoint
-        .approval_ask(asks[0].message)
+    // This policy requires a named signature. Only human ceremonies are
+    // listed by approval_asks, so read the actual private question.
+    let status = endpoint
+        .approval_status(rtk_api::dto::RequestRef { space, request })
         .await
         .unwrap();
+    assert!(!status.ceremony_required);
+    assert_eq!(status.questions.len(), 1);
+    assert_eq!(status.approvers, [approver.principal]);
+    let message = status.questions[0];
+    let signer = &approver.endpoint;
+    eventually(signer, || async {
+        signer.space_info(space).await.unwrap().cursor >= message.seq
+    })
+    .await;
+    let rtk_proto::Payload::ApprovalRequest(question) = signer.body(message).await.unwrap().payload
+    else {
+        panic!("expected the private approval question");
+    };
+    assert_eq!(question.request_id, request);
     assert_eq!(question.args, args);
-    let signed = approver
-        .endpoint
-        .approve(question, ApprovalDecision::Approve, deadline)
+    let signed = signer
+        .decide_approval(rtk_api::dto::ApprovalDecisionRequest {
+            message,
+            decision: rtk_api::dto::ApprovalDecisionView::Approve,
+        })
         .await
         .unwrap();
     b.wait_accepted(signed, WAIT).await.unwrap();
