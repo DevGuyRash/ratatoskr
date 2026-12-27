@@ -106,7 +106,11 @@ async fn the_documented_command_on_a_fresh_copy_spares_the_original() {
     std::fs::copy(&config, copy.join("broker/broker.toml")).unwrap();
     let said = start(&copy.join("broker/broker.toml"), true).await;
     assert!(
-        said.contains("[state]") && said.contains(&*copy.to_string_lossy()) && said.contains("dir"),
+        said.contains("[state]")
+            && said.contains(&*copy.to_string_lossy())
+            && said.contains("dir")
+            && said.contains("move the original")
+            && said.contains("permanently"),
         "{said}"
     );
     assert_eq!(start(&config, false).await, "Serving", "the original");
@@ -121,7 +125,7 @@ async fn a_refusal_over_an_unreadable_original_names_the_way() {
     let config = personal(&env, &first.join("personal"));
     assert_eq!(start(&config, false).await, "Serving");
     let other = copy_installation(&first.join("personal"), &env.path("second/personal"));
-    std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o000)).unwrap();
     let said = start(&other, false).await;
     std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(

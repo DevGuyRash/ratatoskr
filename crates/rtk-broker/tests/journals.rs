@@ -2687,30 +2687,40 @@ async fn a_personal_installation_notices_older_files_but_can_move() {
     let process = Process::spawn(&config, None, false).await;
     assert_eq!(process.mode, "Serving");
     process.stop().await;
-    // Simulate the fallback on a later start with a read-only parent. The
-    // writable local directory must not hide the older sibling observations.
-    let sibling = std::fs::read_dir(env.dir.path())
-        .unwrap()
-        .flatten()
-        .find(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".ratatoskr-progress-")
-        })
-        .unwrap();
-    let fallback = new.join(sibling.file_name());
-    broker_directory(&fallback);
+    // Prevent new writes beside the installation on the first restart.
+    // Its readable observations must still expose the missing commit.
     #[cfg(unix)]
-    {
+    let sibling = {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+        let path = std::fs::read_dir(env.dir.path())
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".ratatoskr-progress-")
+            })
+            .unwrap()
+            .path();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        path
+    };
     for (path, contents) in yesterday {
         std::fs::write(path, contents).unwrap();
     }
     for _ in 0..2 {
         let process = Process::spawn(&config, None, false).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                new.join(sibling.file_name().unwrap())
+                    .join("primary")
+                    .is_file()
+            );
+        }
         assert_eq!(process.mode, "EvidenceGap");
         let mut alice = Client::connect(process.addr, &env.ca, &id).await;
         let revoke = RevokeSubmit {

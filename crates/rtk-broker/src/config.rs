@@ -83,10 +83,11 @@ impl BrokerConfig {
                 Err(error) => error.to_string(),
             };
             return Err(BrokerError::Config(format!(
-                "{} names {} in [state] dir ({reason}). Set dir to the absolute path of {} before starting this installation.",
+                "{} names {} in [state] dir ({reason}). Set dir to the absolute path of {} before starting this installation. {}",
                 path.display(),
                 named.display(),
-                directory.display()
+                directory.display(),
+                crate::place::advice(directory)
             )));
         }
         Ok(config)
