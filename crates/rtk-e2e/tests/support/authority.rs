@@ -223,7 +223,7 @@ impl Daemon {
         });
         daemon
     }
-    fn errors(&self) -> String {
+    pub(super) fn errors(&self) -> String {
         use std::os::unix::fs::FileExt;
         let mut bytes = vec![0; 64 * 1024];
         let read = self.errors.read_at(&mut bytes, 0).unwrap_or(0);

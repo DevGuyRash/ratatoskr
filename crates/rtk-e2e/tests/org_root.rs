@@ -1075,18 +1075,79 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
     assert_eq!(members[0]["principal"], owner_id);
     assert_eq!(members[1]["principal"], guest_id);
     let guest_device = members[1]["devices"][0].as_str().unwrap();
+    // A new member has no local copy of the other member's card. Verify
+    // the server's actual checkpoint against the guest's independent pins.
+    let connection =
+        rtkd_core::connection::read(&guest.state.path().join("connection.toml")).unwrap();
+    let source = connection
+        .kt_source(std::sync::Arc::new(SystemClock))
+        .unwrap();
+    let url = format!("{}{}", source.broker, rtk_sdk::KT_CHECKPOINT_PATH);
+    let response = source
+        .network
+        .send(
+            rtk_net::HttpRequest::new(
+                http::Method::GET,
+                rtk_net::Destination::parse(&url).unwrap(),
+                zeroize::Zeroizing::new(Vec::new()),
+            ),
+            rtk_net::Limits::default(),
+            rtk_net::SendProgress::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status,
+        http::StatusCode::OK,
+        "independent checkpoint"
+    );
+    let note = rtk_kt::CheckpointNote::from_note(response.body.to_vec()).unwrap();
+    let trust = &connection.kt;
+    let now = SystemClock.now();
+    let freshness = rtk_kt::evaluate_freshness(
+        &note,
+        None,
+        &[],
+        &trust.witnesses,
+        now,
+        rtk_types::defaults::KT_MAX_STALENESS,
+        &trust.origin,
+        &trust.log_key,
+    )
+    .unwrap();
+    assert_eq!(freshness.require_fresh(now).unwrap().counted(), 2);
+
     let owner_daemon = Daemon::start_shared(owner.state.path()).await;
     let guest_daemon = Daemon::start_shared(guest.state.path()).await;
     assert_eq!(owner.up(&provision)["result"]["principal"], owner_id);
     assert_eq!(guest.up(&provision)["result"]["principal"], guest_id);
     let until = |member: &Member, args: &[&str], ready: &dyn Fn(&Value) -> bool| {
         let end = std::time::Instant::now() + Duration::from_secs(180);
+        let mut outcomes = std::collections::BTreeMap::new();
         loop {
             let reply = member.run(args);
+            *outcomes.entry(reply["outcome"].to_string()).or_insert(0u32) += 1;
             if ready(&reply) {
                 break reply["result"].clone();
             }
-            assert!(std::time::Instant::now() < end, "{args:?}: {reply}");
+            if std::time::Instant::now() >= end {
+                for role in [&owner_daemon, &guest_daemon, &host] {
+                    for line in role
+                        .errors()
+                        .lines()
+                        .filter(|line| {
+                            line.contains("admission key")
+                                || line.contains("policy publication")
+                                || line.contains("transparency")
+                                || line.contains("witness")
+                        })
+                        .take(6)
+                    {
+                        eprintln!("{line}");
+                    }
+                }
+                panic!("{args:?} {outcomes:?}: {reply}");
+            }
             std::thread::sleep(Duration::from_millis(500));
         }
     };
