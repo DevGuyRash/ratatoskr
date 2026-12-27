@@ -5,8 +5,9 @@ use super::*;
 use settlement::{EXTENSION_TARGET_CONTROL, Replay, target_key};
 
 const INPUT: &str = "extension-replay";
-const LIVE: &str = "extension-replay-live/1";
-const DRAFT: &str = "extension-replay-draft/1";
+const LIVE: &str = "extension-replay-live/2";
+const EXPIRY: &str = "extension-replay-expiry/1";
+const DRAFT: &str = "extension-replay-draft/2";
 const CLOSED: &str = "extension-replay-closed/1";
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
@@ -36,6 +37,17 @@ impl Window {
 
     fn key(self) -> Vec<u8> {
         target_key(self.space, self.executor, self.attempt)
+    }
+
+    fn index(self, ctx: &Ctx<'_>, suffix: &[u8]) -> Result<Vec<u8>> {
+        let request = log_key(self.space, self.request);
+        let key = [request.as_slice(), suffix].concat();
+        ctx.tx.put(
+            EXPIRY,
+            &expiry_key(self.expires, &key),
+            &(self.expires, request),
+        )?;
+        Ok(key)
     }
 
     fn ended(self, ctx: &Ctx<'_>) -> Result<bool> {
@@ -90,14 +102,15 @@ impl Window {
             }
             return Ok(());
         }
-        if let Some((_, Some(prior))) = ctx.tx.get::<(Window, Option<MessageRef>)>(LIVE, &key)? {
+        let live = self.index(ctx, &key)?;
+        if let Some((_, Some(prior))) = ctx.tx.get::<(Window, Option<MessageRef>)>(LIVE, &live)? {
             if let Some(m) = message.filter(|m| *m != prior) {
                 crate::receive::burn_copy(ctx, m.space, m.seq)?;
             }
             return Ok(());
         }
         ctx.tx.put(INPUT, &key, input)?;
-        ctx.tx.put(LIVE, &key, &(self, message))
+        ctx.tx.put(LIVE, &live, &(self, message))
     }
 }
 
@@ -132,11 +145,10 @@ impl EffectRunner {
 type Target = (u8, Window, [u8; 32], Option<Replay>);
 
 pub(crate) fn track_draft(ctx: &Ctx<'_>, id: OutboxId, payload: &Payload) -> Result<()> {
-    if let Payload::Control(ControlPayload::Domain { name, body }) = payload
-        && name == EXTENSION_TARGET_CONTROL
-        && let Ok((2, window, _, Some(_))) = rtk_codec::from_slice::<Target>(body)
-    {
-        ctx.tx.put(DRAFT, &id.0, &(id, window))?;
+    if let Some(window) = input_window(payload) {
+        changed(ctx.tx, window.space, window.request);
+        ctx.tx
+            .put(DRAFT, &window.index(ctx, &id.0)?, &(id, window))?;
     }
     Ok(())
 }
@@ -155,6 +167,7 @@ pub(crate) fn receive_extension_target(
     {
         ctx.tx
             .put(EXTENSION_TARGET_CONTROL, &window.key(), &target)?;
+        changed(ctx.tx, window.space, window.request);
         if let Some(input) = input {
             window.keep(ctx, &input, Some(message))?;
         }
@@ -177,34 +190,79 @@ pub(crate) fn receive_extension_target(
     Ok(())
 }
 
-// Before a read only the clock can have advanced. After a write, check
-// the facts learned in this transaction before committing any local copy.
-pub(crate) fn purge(ctx: &Ctx<'_>, before: bool) -> Result<()> {
-    for (key, (window, message)) in ctx.tx.scan::<(Window, Option<MessageRef>)>(LIVE, &[])? {
-        if before && window.expires > ctx.now {
-            continue;
+fn expiry_key(expires: Timestamp, key: &[u8]) -> Vec<u8> {
+    [&expires.as_millis().to_be_bytes()[..], key].concat()
+}
+
+pub(crate) fn changed(tx: &crate::store::Tx<'_>, space: SpaceId, request: RequestId) {
+    tx.replay_checks
+        .borrow_mut()
+        .insert(log_key(space, request));
+}
+
+fn input_window(payload: &Payload) -> Option<Window> {
+    if let Payload::Control(ControlPayload::Domain { name, body }) = payload
+        && name == EXTENSION_TARGET_CONTROL
+        && let Ok((2, window, _, Some(_))) = rtk_codec::from_slice::<Target>(body)
+    {
+        Some(window)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn burned(tx: &crate::store::Tx<'_>, payload: &Payload) {
+    if let Some(window) = input_window(payload) {
+        changed(tx, window.space, window.request);
+    }
+}
+
+// Only the earliest deadline matters on an unrelated endpoint read.
+pub(crate) fn expire(ctx: &Ctx<'_>) -> Result<()> {
+    while let Some((key, (expires, request))) = ctx
+        .tx
+        .scan_after::<(Timestamp, Vec<u8>)>(EXPIRY, &[], None, 1)?
+        .pop()
+    {
+        if expires > ctx.now {
+            break;
         }
+        ctx.tx.delete(EXPIRY, &key)?;
+        purge(ctx, &request)?;
+    }
+    Ok(())
+}
+
+// Check new evidence before commit, after request and message projections agree.
+pub(crate) fn finish(ctx: &Ctx<'_>) -> Result<()> {
+    for request in ctx.tx.replay_checks.take() {
+        purge(ctx, &request)?;
+    }
+    Ok(())
+}
+
+fn purge(ctx: &Ctx<'_>, request: &[u8]) -> Result<()> {
+    for (key, (window, message)) in ctx.tx.scan::<(Window, Option<MessageRef>)>(LIVE, request)? {
         if window.ended(ctx)?
             || match message {
                 Some(m) => crate::dispatch::content_gone(ctx.tx, m)?,
                 None => false,
             }
         {
-            ctx.tx.delete(INPUT, &key)?;
+            ctx.tx.delete(INPUT, &window.key())?;
+            ctx.tx.delete(EXPIRY, &expiry_key(window.expires, &key))?;
             ctx.tx.delete(LIVE, &key)?;
-            ctx.tx.put(CLOSED, &key, &())?;
+            ctx.tx.put(CLOSED, &window.key(), &())?;
             if let Some(m) = message {
                 crate::receive::burn_copy(ctx, m.space, m.seq)?;
             }
         }
     }
-    for (key, (id, window)) in ctx.tx.scan::<(OutboxId, Window)>(DRAFT, &[])? {
-        if before && window.expires > ctx.now {
-            continue;
-        }
-        if !crate::outbox::holds_body(ctx.tx, id.key())? {
-            ctx.tx.delete(DRAFT, &key)?;
-        } else if window.ended(ctx)? {
+    for (key, (id, window)) in ctx.tx.scan::<(OutboxId, Window)>(DRAFT, request)? {
+        if crate::outbox::holds_body(ctx.tx, id.key())? {
+            if !window.ended(ctx)? {
+                continue;
+            }
             crate::outbox::burn_derived_draft(ctx, id)?;
             crate::outbox::forget_body(ctx.tx, id.key())?;
             if let Some(mut entry) = crate::outbox::load(ctx.tx, id)?
@@ -213,8 +271,9 @@ pub(crate) fn purge(ctx: &Ctx<'_>, before: bool) -> Result<()> {
                 mls.clear();
                 crate::outbox::store(ctx.tx, &entry)?;
             }
-            ctx.tx.delete(DRAFT, &key)?;
         }
+        ctx.tx.delete(DRAFT, &key)?;
+        ctx.tx.delete(EXPIRY, &expiry_key(window.expires, &key))?;
     }
     Ok(())
 }

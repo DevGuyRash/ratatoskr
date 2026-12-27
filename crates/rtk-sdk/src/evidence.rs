@@ -424,6 +424,7 @@ fn apply_event(
                 crate::effect::record_disclosure(ctx, intent)?;
             }
             crate::label_state::record_event(ctx, space, &EvidenceEvent::Attempt(event.clone()))?;
+            crate::effect::replay::changed(ctx.tx, space, record.statement.request_id);
             crate::effect::record_attempt(ctx, ATTEMPT, record)?;
             let key = outcome_key(space, record.statement.attempt_id);
             ctx.tx.put("attempt-position", &key, &position)?;
@@ -454,6 +455,7 @@ fn apply_event(
             if let Some(decision) = outcome_decision(outcome.statement.status) {
                 remember_settlement(ctx, space, outcome.statement.attempt_id, decision)?;
             }
+            crate::effect::replay::changed(ctx.tx, space, outcome.statement.request_id);
             ctx.tx.put(
                 OUTCOME,
                 &outcome_key(space, outcome.statement.attempt_id),

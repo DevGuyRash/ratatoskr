@@ -724,6 +724,9 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
     if tx.exists(RECONCILE_PENDING, &key)? {
         tx.delete(RECONCILE_PENDING, &key)?;
     }
+    if log.extension.is_some() {
+        replay::changed(ctx.tx, log.space, log.request);
+    }
     replay::reserve(ctx, log)?;
     tx.put(kind::ATTEMPT, &key, log)?;
     if log.record_acked
@@ -2653,6 +2656,7 @@ pub(crate) fn record_former_decision(
     let mut key = log_key(space, record.request_id);
     key.extend_from_slice(record.attempt_id.as_bytes());
     key.extend_from_slice(&record.time.as_millis().to_be_bytes());
+    replay::changed(ctx.tx, space, record.request_id);
     ctx.tx.put(FORMER_DECISION, &key, record)
 }
 
@@ -2756,6 +2760,7 @@ pub(crate) fn apply_reconciliation(
         record.statement.request_id,
         record.statement.resolution,
     )?;
+    replay::changed(ctx.tx, space, decision.request_id);
     ctx.tx.put(kind::RECONCILIATION, &storage, record)?;
     crate::label_state::record_event(ctx, space, &EvidenceEvent::Reconciliation(record.clone()))
 }

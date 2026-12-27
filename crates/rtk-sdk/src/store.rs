@@ -382,6 +382,7 @@ impl Db {
                 tx,
                 lookup: &lookup,
                 looking: preview,
+                replay_checks: Default::default(),
             }) {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -409,6 +410,8 @@ pub(crate) struct Tx<'a> {
     lookup: &'a RecordLookup<'a>,
     /// This one only looks (§21.5): nothing may be saved in it, a cache included.
     pub(crate) looking: bool,
+    /// Requests whose replay inputs may have ended in this transaction.
+    pub(crate) replay_checks: std::cell::RefCell<std::collections::BTreeSet<Vec<u8>>>,
 }
 
 type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;
