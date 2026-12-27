@@ -929,6 +929,20 @@ impl Away {
         })
         .await;
     }
+    /// The ceiling in the header of `message`, as the broker's store holds it.
+    async fn ceiling_named_by(&self, message: MessageRef) -> Option<DurationMs> {
+        use rtk_broker::wire::LogRecord;
+        use rtk_store::PrimaryStore;
+        let path = self.f.dirs[0].path().join("broker/primary.db");
+        let store = rtk_store::SqlitePrimaryStore::open(path).unwrap();
+        let items = store.read_space_from(message.space, message.seq, 1).await;
+        let item = items.unwrap().remove(0);
+        assert_eq!(item.seq, message.seq);
+        let LogRecord::Message(sent) = LogRecord::decode(&item.ciphertext).unwrap() else {
+            panic!("the broker holds no message at {:?}", message.seq)
+        };
+        sent.header.statement.retention_class.ceiling()
+    }
     async fn reaches(&self, member: usize, seq: rtk_types::Seq) {
         until(async || {
             let info = self.endpoint(member).space_info(self.f.space).await;
@@ -1108,6 +1122,7 @@ async fn the_ceiling_a_space_was_made_with_ends_a_control_that_names_none() {
 }
 
 /// The same after the ceiling was lowered, for what was sent before that and for what is sent after it.
+/// Neither names a ceiling itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lowered_ceiling_ends_controls_that_name_none() {
     use rtk_proto::DerivativeValue::{Allow, WithinSpace};
@@ -1122,6 +1137,9 @@ async fn a_lowered_ceiling_ends_controls_that_name_none() {
     let before = decides(Allow).await;
     away.ceiling(&owner, 20, 0..3).await;
     let after = decides(WithinSpace).await;
+    for message in [before, after] {
+        assert_eq!(away.ceiling_named_by(message).await, None);
+    }
     for message in [before, after] {
         away.dropped(message).await;
     }
