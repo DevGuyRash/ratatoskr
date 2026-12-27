@@ -339,6 +339,62 @@ async fn http(
     }
     response
 }
+// A read can be refused while the native feed is catching up. Wait only on
+// an explicit refusal with no disclosure. Send and secret calls never pass here.
+async fn bearer_read(
+    network: &rtk_net::Network,
+    origin: &str,
+    bearer: &str,
+    arguments: serde_json::Value,
+    mcp: bool,
+) -> serde_json::Value {
+    let (path, body) = if mcp {
+        (
+            "/mcp",
+            serde_json::json!({
+                "jsonrpc":"2.0", "id":3, "method":"tools/call",
+                "params":{"name":"message_read","arguments":arguments}
+            }),
+        )
+    } else {
+        ("/v1/operations/message.read", arguments)
+    };
+    let until = tokio::time::Instant::now() + sdk::WAIT;
+    loop {
+        let response = http(
+            network,
+            format!("{origin}{path}"),
+            Some(body.clone()),
+            Some(bearer),
+            None,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        let reply = if mcp {
+            assert!(
+                value["error"].is_null(),
+                "RPC error {}",
+                value["error"]["code"]
+            );
+            &value["result"]["structuredContent"]["reply"]
+        } else {
+            &value["reply"]
+        };
+        if reply["outcome"] != "policy-input-stale" || tokio::time::Instant::now() >= until {
+            assert_eq!(
+                reply["status"], "completed",
+                "{path} outcome {}",
+                reply["outcome"]
+            );
+            return reply["result"].clone();
+        }
+        assert_eq!(reply["status"], "reported");
+        assert!(reply["result"].is_null());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn scenario(mut env: Env) {
     let group::Group {
         broker,
@@ -1714,40 +1770,8 @@ async fn scenario(mut env: Env) {
     let classification: serde_json::Value = serde_json::from_slice(&classification.body).unwrap();
     assert_eq!(classification["display"]["reach"], "not yet examined");
     assert_eq!(classification["construction_floor"]["reach"], "R0");
-    // The preceding sends can leave a read waiting for current authority.
-    // Retry only the explicit refusal, never an ambiguous transport error.
-    let read_tool = serde_json::json!({
-        "jsonrpc":"2.0", "id":3, "method":"tools/call",
-        "params":{"name":"message_read","arguments":read_args}
-    });
-    let until = tokio::time::Instant::now() + sdk::WAIT;
-    let (status, mcp) = loop {
-        let response = http(
-            &network,
-            format!("{origin}/mcp"),
-            Some(read_tool.clone()),
-            Some(&bearer_header),
-            None,
-        )
-        .await;
-        let mcp: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        let reply = &mcp["result"]["structuredContent"]["reply"];
-        if reply["outcome"] != "policy-input-stale" || tokio::time::Instant::now() >= until {
-            break (response.status, mcp);
-        }
-        assert!(reply["result"].is_null());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    let structured = &mcp["result"]["structuredContent"]["reply"];
-    assert_eq!(
-        structured["result"]["text"],
-        "R1 source content",
-        "MCP read HTTP {}, outcome {}, RPC error {}, log warnings {:?}",
-        status,
-        structured["outcome"],
-        mcp["error"]["code"],
-        transparency_warnings(&path("config.stderr"))
-    );
+    let read = bearer_read(&network, &origin, &bearer_header, read_args.clone(), true).await;
+    assert_eq!(read["text"], "R1 source content");
     let inbox_args = serde_json::json!({"page":{"space":space,"cursor":null,"limit":8},"wait":0,"mentioned":false,"replied_to":false});
     let started = tokio::time::Instant::now();
     let waited = http(&network, format!("{origin}/v1/operations/inbox"),
@@ -2006,18 +2030,8 @@ async fn scenario(mut env: Env) {
     // missing bearer files left with an expiry marker.
     std::fs::remove_file(&credential_file).unwrap();
     std::fs::remove_file(handoffs.join(format!("{proposal}.expires"))).unwrap();
-    let accepted = http(
-        &network,
-        format!("{origin}/v1/operations/message.read"),
-        Some(serde_json::json!({"message":source})),
-        Some(&created_header),
-        None,
-    )
-    .await;
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&accepted.body).unwrap()["reply"]["status"],
-        "completed"
-    );
+    let read = bearer_read(&network, &origin, &created_header, read_args.clone(), false).await;
+    assert_eq!(read["text"], "R1 source content");
     let revoked = managed_call(
         &mut input,
         &mut output,
