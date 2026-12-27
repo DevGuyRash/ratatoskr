@@ -1,6 +1,6 @@
 //! Installed gateway supervisor (§17.5, §25 B2). The independently verified executable
 //! owns its identity, MLS state and HTTPS listener. Only its service account has this
-//! private socket. Only the supervisor holds the authenticated service link.
+//! private socket. The supervisor opens the authenticated service link.
 use super::{Answer, Command, Error, Result, Service, ServicePeer, decode, encode};
 use rtk_custodian::protocol::{GateAnswer, GateCall, InstalledReply, InstalledUse};
 use rtk_types::{HasOutcome, Outcome};
@@ -87,7 +87,6 @@ pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
     let mut probes = JoinSet::new();
     let mut ready = false;
     let mut serving = false;
-    let mut marked = false;
     tokio::pin!(stop);
     let result = loop {
         tokio::select! {
@@ -105,6 +104,9 @@ pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
                 serving = answer["listening"].is_string();
                 if !serving && answer["provisioning"] != true {
                     break Err(Error::malformed("gateway startup"));
+                }
+                if serving {
+                    installation.mark_serving(service)?;
                 }
                 if !ready {
                     crate::service::notify_ready()?;
@@ -126,11 +128,6 @@ pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
             }
             incoming = listener.accept(), if calls.len() < 32 => {
                 if let Ok((stream, _)) = incoming {
-                    // Mark before the first request, which precedes opening HTTPS for use.
-                    if !marked {
-                        installation.mark_serving(service)?;
-                        marked = true;
-                    }
                     let peer = peer.clone();
                     calls.spawn(async move {
                         if let Err(error) = exchange(&peer, stream).await {

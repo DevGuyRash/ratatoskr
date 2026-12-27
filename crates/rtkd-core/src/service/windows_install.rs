@@ -749,6 +749,9 @@ impl SystemInstaller {
             files.insert(record, proof);
         } else if !first {
             for path in [gateway, record] {
+                if !path.try_exists()? {
+                    return Err(Error::denied("supply the missing gateway release again"));
+                }
                 let bytes = acl::read_administered(&path, MAX_EXECUTABLE)?;
                 if old.and_then(|r| r.files.get(&path)) != Some(&hex(rtk_crypto::sha256(&bytes))) {
                     return Err(Error::denied("the installed gateway release changed"));

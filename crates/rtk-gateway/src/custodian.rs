@@ -154,7 +154,11 @@ impl CustodianClient {
         checked.map(drop)
     }
 
-    async fn publication(remote:&Separate,endpoint:&rtk_sdk::Endpoint,broker:&rtk_sdk::BrokerClient)->Result<Option<[u8;32]>>{
+    async fn publication(
+        remote: &Separate,
+        endpoint: &rtk_sdk::Endpoint,
+        broker: &rtk_sdk::BrokerClient,
+    ) -> Result<Option<[u8; 32]>> {
         let identity = &remote.identity;
         let (answer, accepted) = remote
             .exchange(custodian::protocol::GateCall::Conformance, None)
