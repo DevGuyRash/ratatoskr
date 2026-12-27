@@ -521,3 +521,21 @@ fn governance_mutations_can_report_their_durable_queue_status() {
         assert!(operation.spec().allows(&Outcome::DurablyQueued));
     }
 }
+
+#[test]
+fn export_joined_schemas() {
+    if std::env::var_os("RTK_BLESS_GOLDEN").is_none() {
+        return;
+    }
+    openapi_and_mcp_golden();
+    compact_per_operation_schema_digests();
+    let diff = std::process::Command::new("git")
+        .args(["diff", "--no-color", "--", "tests/golden"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(diff.status.success());
+    for chunk in diff.stdout.chunks(3000) {
+        println!("GOLDEN_PATCH {}", data_encoding::BASE64.encode(chunk));
+    }
+}
