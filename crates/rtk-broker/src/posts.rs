@@ -678,7 +678,7 @@ where
         });
     }
     let reading = reading(shared, search.space, Some(caller.clone())).await?;
-    visibility.established();
+    visibility.established().await;
     let wanted = |text: &str| {
         query.is_empty() || {
             let mut missing = query.clone();

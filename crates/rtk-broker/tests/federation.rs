@@ -76,6 +76,7 @@ on_both! {
     remote_receipts_need_one_matching_confirmation => receipt_confirmation;
     a_refused_space_keeps_no_receipt_from_another => receipts_beside_a_refusal;
     journals_a_peer_does_not_send_leave_room_to_look_for_a_space => room_beside_journals;
+    a_member_reads_a_journal_that_a_slow_partner_keeps => slow_partner_journal;
     a_real_partner_tells_no_private_space_from_a_missing_one => real_partner;
     the_next_answer_tells_no_private_space_from_a_missing_one => next_answer;
     a_removed_device_goes_on_at_once => removed_goes_on;
@@ -6654,6 +6655,57 @@ async fn silent_https(env: Env) {
         result = tokio::time::timeout(PROMPT, story) => result.expect("the home send finished before the peer answered"),
         () = answer_no_request(&mut fake, home, &seen) => {}
     }
+    alice.close().await;
+    drop(fake);
+    a.stop().await;
+}
+
+/// A member's read of another member's journal goes on while the partner that keeps it takes longer
+/// than a look-up may.
+async fn slow_partner_journal(env: Env) {
+    let f_org = Org::new(false);
+    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let about = f_org.identity();
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&about]).await;
+    let read = rtk_broker::wire::IdentityLogRead {
+        principal: about.principal,
+        after: 0,
+        authority: None,
+        space: Some(space),
+        org: Some(f_org.id),
+    };
+    let page = rtk_broker::wire::IdentityLog {
+        entries: Vec::new(),
+        through: 0,
+        progress: None,
+    };
+    let answer = async {
+        let id = loop {
+            if let Some(PeerMessage::AdmittedJournalRead { id, .. }) = fake.recv(WAIT).await {
+                break id;
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let journal = PeerMessage::Journal {
+            id,
+            page: Some(Box::new(page.clone())),
+            refused: None,
+        };
+        fake.send(&journal).await;
+    };
+    let began = std::time::Instant::now();
+    let (reply, ()) = tokio::join!(
+        async {
+            let reply = alice.call(&read).await;
+            (reply, began.elapsed())
+        },
+        answer
+    );
+    let (reply, took) = reply;
+    let got = open_or_refusal::<rtk_broker::wire::IdentityLog>(&reply);
+    assert_eq!(got.map_err(|e| (e, took)), Ok(page));
     alice.close().await;
     drop(fake);
     a.stop().await;

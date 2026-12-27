@@ -190,7 +190,7 @@ where
         let head = member_head(shared, *space, caller.device).await?;
         scopes.insert(Scope::Space(*space), Some(head));
     }
-    visibility.established();
+    visibility.established().await;
     for space in &query.spaces {
         let (through, _) = crate::space::observe(shared, *space, at).await?;
         logs.push((*space, through));

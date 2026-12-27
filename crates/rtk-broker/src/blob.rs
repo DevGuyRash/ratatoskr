@@ -299,7 +299,7 @@ impl BlobStore {
         if get.index >= chunks {
             return Err(BrokerError::not_found());
         }
-        visibility.established();
+        visibility.established().await;
         let chunk = read_optional(&self.path(get.space, &get.blob).join(get.index.to_string()))
             .await?
             .ok_or_else(BrokerError::not_found)?;

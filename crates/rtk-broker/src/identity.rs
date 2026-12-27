@@ -1393,6 +1393,8 @@ where
                 let (evidence, proof_required) =
                     co_member(shared, caller, space, read.principal).await?;
                 if !journal_homed_here(shared, read.principal).await? {
+                    // The space decided. The peer that keeps the journal has its own time to answer.
+                    visibility.established().await;
                     return from_home(shared, &read, space, caller.principal, evidence).await;
                 }
                 if proof_required {
@@ -1415,7 +1417,7 @@ where
             (None, None) => return Err(BrokerError::not_found()),
         }
     }
-    visibility.established();
+    visibility.established().await;
     page(shared, read.principal, read.after).await
 }
 

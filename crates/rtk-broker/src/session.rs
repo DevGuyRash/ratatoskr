@@ -2361,10 +2361,11 @@ pub(crate) struct Visibility {
 }
 
 impl Visibility {
-    pub(crate) fn established(&self) {
+    pub(crate) async fn established(&self) {
         if let Some(known) = &self.confirmed {
             known.store(true, Ordering::Relaxed);
         }
+        rtk_env::failpoints::rendezvous("broker.visible").await;
     }
 
     fn known(&self) -> bool {
@@ -2374,8 +2375,9 @@ impl Visibility {
     }
 }
 
-/// Bound only unresolved visibility. A positive decision leaves the read
-/// under session closure and expiry, even if a later roster read stalls.
+/// Bound only unresolved visibility. Resolves to whether the roster shows a stranger. A positive
+/// decision leaves the read [`crate::federation::ANSWER_WAIT`] beyond the deadline, even if a later
+/// roster read stalls. A read that hangs for longer gives its places back.
 async fn overdue<P, J>(
     shared: &Shared<P, J>,
     device: DeviceId,
@@ -2388,10 +2390,14 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let hanging = async {
+        tokio::time::sleep_until(deadline + crate::federation::ANSWER_WAIT).await;
+        false
+    };
     // Most answers are there before this is worth asking.
     tokio::time::sleep_until(started + NOT_FOUND_FLOOR).await;
     if visibility.known() {
-        std::future::pending::<()>().await;
+        return hanging.await;
     }
     let mut asked = futures::stream::iter(spaces)
         .map(|space| crate::endpoint_feeds::is_member(shared, space, device))
@@ -2409,11 +2415,11 @@ where
     };
     let member = tokio::time::timeout_at(deadline, member).await;
     if visibility.members_suffice && matches!(member, Ok(Some(true))) {
-        std::future::pending::<()>().await;
+        return hanging.await;
     }
     tokio::time::sleep_until(deadline).await;
     if visibility.known() {
-        std::future::pending::<()>().await;
+        return hanging.await;
     }
     matches!(member, Ok(Some(false)))
 }
@@ -3350,7 +3356,7 @@ where
         (caps::EVIDENCE_JOURNAL, wire::ops::APPROVAL_CONSUMPTION) => {
             let query: wire::ApprovalConsumptionQuery = frame.open()?;
             member_of(shared, &caller, query.space).await?;
-            held.visibility.established();
+            held.visibility.established().await;
             shared
                 .journals
                 .settle(rtk_proto::Scope::Space(query.space))
@@ -3548,7 +3554,7 @@ where
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
                 return Err(BrokerError::not_found());
             }
-            visibility.established();
+            visibility.established().await;
             let entries = crate::context::authority(shared)
                 .committed(rtk_proto::Scope::Space(input.space), input.after, 128)
                 .await?;
@@ -3575,6 +3581,7 @@ where
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
                 return Err(BrokerError::not_found());
             }
+            visibility.established().await;
             let value = crate::gateway::diagnostic(shared, input.space, input.link).await?;
             Ok(vec![Frame::wrap(0, &value)?])
         }
@@ -3647,7 +3654,7 @@ where
             {
                 return Err(BrokerError::not_found());
             }
-            visibility.established();
+            visibility.established().await;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::NotifyStatus {
@@ -3732,7 +3739,7 @@ where
             // Every member may read an attachment's state: the bridge endpoint itself must
             // learn of its removal without holding any administrative right.
             member_of(shared, &caller, input.space).await?;
-            visibility.established();
+            visibility.established().await;
             rtk_env::failpoints::rendezvous("broker.bridge_get").await;
             let authority = crate::context::authority(shared);
             let Some((registrant, rtk_proto::RegistrationKind::Bridge)) = authority
@@ -4833,7 +4840,7 @@ where
 {
     check_cursor(read.after)?;
     let recipient = reader(shared, caller, read.space, read.after, held.local_deadline).await?;
-    held.visibility.established();
+    held.visibility.established().await;
     let max = usize::try_from(read.max)
         .unwrap_or(usize::MAX)
         .clamp(1, shared.limits.catch_up_page);

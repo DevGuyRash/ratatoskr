@@ -6615,7 +6615,7 @@ where
         let now = self.now();
         let mut entitled = self.member(caller).is_ok();
         if entitled {
-            visibility.established();
+            visibility.established().await;
         }
         let mut handoffs = crate::wire::BridgeHandoffs::default();
         let index: BTreeMap<rtk_types::RegistrationId, Timestamp> = self
@@ -6650,7 +6650,7 @@ where
             // including while it waits for the registrant to answer.
             if state.bridge == caller.principal || state.registrant == caller.principal {
                 entitled = true;
-                visibility.established();
+                visibility.established().await;
             }
             // An answer for an attachment that was removed would be refused.
             if state.bridge == caller.principal

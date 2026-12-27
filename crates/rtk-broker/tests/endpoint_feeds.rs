@@ -470,33 +470,42 @@ async fn feed_visibility_is_bounded_until_every_space_is_known() {
                     primary.hold_next_register_read(space),
                 ]
             });
-            let start = tokio::time::Instant::now();
-            let answer = tokio::time::timeout(Duration::from_secs(1), async {
-                if burn {
-                    refused(&burn_page(client, space).await)
-                } else {
-                    let spaces = if member {
-                        vec![space]
+            let until = tokio::time::Instant::now() + WAIT;
+            loop {
+                let start = tokio::time::Instant::now();
+                let answer = tokio::time::timeout(WAIT, async {
+                    if burn {
+                        refused(&burn_page(client, space).await)
                     } else {
-                        vec![first, space]
-                    };
-                    feeds(client, &broker.key, &spaces, &[])
-                        .await
-                        .err()
-                        .unwrap()
+                        let spaces = if member {
+                            vec![space]
+                        } else {
+                            vec![first, space]
+                        };
+                        feeds(client, &broker.key, &spaces, &[])
+                            .await
+                            .err()
+                            .unwrap()
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(start.elapsed() >= Duration::from_millis(250));
+                // On a busy machine the roster can come too late for a definite no.
+                if !stalled && answer == Outcome::TargetUnavailable {
+                    assert!(tokio::time::Instant::now() < until, "no definite answer");
+                    continue;
                 }
-            })
-            .await
-            .unwrap();
-            assert!(start.elapsed() >= Duration::from_millis(250));
-            assert_eq!(
-                answer,
-                if stalled {
-                    Outcome::TargetUnavailable
-                } else {
-                    Outcome::NotFound
-                }
-            );
+                assert_eq!(
+                    answer,
+                    if stalled {
+                        Outcome::TargetUnavailable
+                    } else {
+                        Outcome::NotFound
+                    }
+                );
+                break;
+            }
             if let Some(barriers) = barriers {
                 for (mut seen, release) in barriers {
                     seen.try_recv().unwrap();

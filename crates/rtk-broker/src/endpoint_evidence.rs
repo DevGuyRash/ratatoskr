@@ -162,7 +162,7 @@ where
     let signed: Signed<SyncRequest> = crate::wire::decode(&frame.body)?;
     let query = signed.verify(&caller.key)?;
     sync_rights(shared, caller.clone(), query.space).await?;
-    visibility.established();
+    visibility.established().await;
     let head = shared
         .journals
         .evidence
