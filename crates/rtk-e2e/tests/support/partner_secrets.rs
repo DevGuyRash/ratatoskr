@@ -20,8 +20,27 @@ use rtkd_core::{
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_gift_survives_both_restarts_and_a_change_of_key_but_not_withdrawal() {
+#[test]
+fn a_gift_survives_both_restarts_and_a_change_of_key_but_not_withdrawal() {
+    // Construct and poll the nested daemon and broker fixtures on the same
+    // stack size as the system installation journeys in debug builds.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(journey())
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn journey() {
     let binary = tokio::task::spawn_blocking(|| {
         rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["adapter-ci"])
     })

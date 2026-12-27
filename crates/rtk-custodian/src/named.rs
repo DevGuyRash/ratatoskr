@@ -145,7 +145,7 @@ impl Custodian {
         if let Some(custodian) = &named.custodian
             && !entry.custodian_keys.contains(&custodian.statement)
         {
-            return Err(Error::policy("the log does not list the named custodian"));
+            return unlisted("the log does not list the named custodian");
         }
         // The name outlives a change of the controllers; the log's entry does not.
         let in_force = |key: &rtk_proto::KeyMaterial| {
