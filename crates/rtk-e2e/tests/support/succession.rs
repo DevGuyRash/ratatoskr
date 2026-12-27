@@ -402,7 +402,7 @@ pub async fn enter_three_days_later(who: &Daemon, enter: &Value) -> Value {
     );
     let api = timed_api::Api::start(state, runtime.clone()).await;
     let token = api.context().tokens.mint(&mut rand_core::OsRng).unwrap();
-    let output = tokio::process::Command::new(support::binary("rtk-cli", "rtk").await)
+    let output = tokio::process::Command::new(crate::support::binary("rtk-cli", "rtk").await)
         .env_clear()
         .current_dir(state)
         .env("RTK_API_SOCKET", state.join("api.sock"))
