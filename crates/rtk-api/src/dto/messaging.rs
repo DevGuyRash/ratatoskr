@@ -39,6 +39,13 @@ pub struct SpaceCreateRequest {
     pub required_proven: Vec<CapabilityId>,
     #[schemars(with = "Option<Via<RetentionClass>>")]
     pub retention: Option<RetentionClass>,
+    /// Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_little: bool,
+    /// Default trigger from the first message. After-ack requires a finite ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<BurnTrigger>>")]
+    pub default_burn: Option<BurnTrigger>,
     /// Full edited template policy; evaluated together with the explicit constraints above.
     #[serde(serialize_with = "super::messaging::visible_policy")]
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]

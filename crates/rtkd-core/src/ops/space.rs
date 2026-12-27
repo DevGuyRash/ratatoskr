@@ -1322,8 +1322,31 @@ pub(super) async fn creation_plan(
 
 async fn creation_options(
     endpoint: &EndpointRuntime,
-    input: rtk_api::dto::SpaceCreateRequest,
+    mut input: rtk_api::dto::SpaceCreateRequest,
 ) -> Result<rtk_sdk::space_management::CreationOptions> {
+    if input.keep_little {
+        let retention = rtk_types::RetentionClass::new(
+            rtk_types::DurationMs::ZERO, Some(rtk_types::DurationMs::from_secs(60)),
+        );
+        let trigger = rtk_types::BurnTrigger::AfterAck;
+        if input.template.as_str() != SpaceTemplate::Team.id()
+            || input.confidentiality != rtk_types::Confidentiality::Sealed
+            || input.discoverability != rtk_types::Discoverability::Private
+            || input.history_policy != rtk_api::dto::HistoryPolicy::None
+            || !input.archive_custodians.is_empty()
+            || input.policy.as_ref().is_some_and(|p| !p.history_none || p.incident_auditor
+                || p.incident_retention_floor_days.is_some() || p.community_reporting
+                || p.join_mode != rtk_proto::JoinMode::InviteOnly
+                || p.confidentiality != input.confidentiality || p.discoverability != input.discoverability)
+            || input.retention.is_some() && input.retention != retention
+            || input.default_burn.is_some_and(|burn| burn != trigger)
+        {
+            return Err(Error::refused(Outcome::PolicyDenied,
+                "Keep little needs a private, sealed, invite-only team with no history, archive, reporting or auditor, zero floor, a 60000 ms ceiling and after-ack. Use preflight and edit the expanded policy for other settings."));
+        }
+        input.retention = retention;
+        input.default_burn = Some(trigger);
+    }
     let (witness_k, witness_keys) = if let Some(witnesses) = input.witnesses {
         let keys = endpoint
             .endpoint()
@@ -1360,6 +1383,7 @@ async fn creation_options(
         policy: input.policy,
         confidentiality: input.confidentiality,
         discoverability: input.discoverability,
+        default_burn: input.default_burn,
         retention: input.retention,
         group,
         witness_k,

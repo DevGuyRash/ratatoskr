@@ -2373,6 +2373,8 @@ async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declar
                 discoverability: rtk_types::Discoverability::Private,
                 required_capabilities: Vec::new(),
                 required_proven: Vec::new(),
+                keep_little: false,
+                default_burn: None,
                 retention: None,
                 policy: None,
                 profile: Default::default(),

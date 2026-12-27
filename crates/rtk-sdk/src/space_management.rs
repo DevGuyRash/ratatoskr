@@ -80,6 +80,9 @@ pub struct CreationOptions {
     pub confidentiality: rtk_types::Confidentiality,
     pub discoverability: rtk_types::Discoverability,
     pub retention: Option<RetentionClass>,
+    /// The trigger for content from generation one (§8.2–§8.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_burn: Option<BurnTrigger>,
     pub group: GroupPolicy,
     pub witness_k: Option<u64>,
     pub kt_max_staleness: Option<DurationMs>,
@@ -300,6 +303,10 @@ fn plan_named(
         planned.policy.retention_floor = retention.floor();
         planned.policy.retention_ceiling = retention.ceiling();
     }
+    if let Some(trigger) = options.default_burn {
+        planned.policy.default_burn.triggers = BurnClass::new([trigger]);
+        planned.policy.envelope()?.validate_default(&planned.policy.default_burn, ctx.now)?;
+    }
     planned.group.profile = options.group.profile;
     planned.group.history = options.group.history;
     planned.group.required.extend(options.group.required);
@@ -375,6 +382,7 @@ impl Endpoint {
                     confidentiality: policy.policy.confidentiality,
                     discoverability: policy.policy.discoverability,
                     policy: Some(policy.policy),
+                    default_burn: policy.default_burn.triggers.triggers().first().copied(),
                     retention: Some(retention),
                     group: planned.group,
                     witness_k: Some(policy.witness_k),
@@ -972,6 +980,7 @@ impl Endpoint {
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
                 policy.webhooks = record.policy.policy.webhooks_allowed;
+    policy.default_burn = (!record.policy.default_burn.triggers.is_none()).then(|| record.policy.default_burn.clone());
                 let mut policy = crate::local_broker::project_rights(ctx, &record, &policy)?;
                 crate::join::apply_listing(ctx, &record, Some(&stored), &mut policy)?;
                 if snapshot.retention == Some(retention) && stored == policy {

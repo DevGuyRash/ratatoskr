@@ -423,6 +423,7 @@ pub(crate) fn initial_policy(
     }
     policy.confidentiality = record.policy.policy.confidentiality;
     policy.webhooks = record.policy.policy.webhooks_allowed;
+    policy.default_burn = (!record.policy.default_burn.triggers.is_none()).then(|| record.policy.default_burn.clone());
     policy.generation = record.policy.generation;
     Ok(policy)
 }

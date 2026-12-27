@@ -916,6 +916,12 @@ pub struct SpaceCreateArgs {
     /// Require proof of a capability from every member (repeatable). Unavailable without build evidence.
     #[arg(long, requires = "name", conflicts_with = "args")]
     pub require_proven: Vec<rtk_types::CapabilityId>,
+    /// Keep team messages until all recipients acknowledge or 60 seconds pass. No history or archive.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub keep_little: bool,
+    /// Show the full editable policy and expected label without creating the space.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub preview: bool,
     /// A private template: `team`, `swarm` or `announce`.
     #[arg(long, default_value = "team", conflicts_with = "args")]
     pub template: String,
@@ -2174,6 +2180,8 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
         discoverability,
         required_capabilities: Vec::new(),
         required_proven: args.require_proven.clone(),
+        keep_little: args.keep_little,
+        default_burn: None,
         retention: None,
         policy,
         profile: Default::default(),
@@ -2183,6 +2191,11 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
         kt_max_staleness: None,
         verified_within: None,
     };
+    if args.preview {
+        let preview = PreflightRequest { action: PreflightAction::Space(request), cached_only: true };
+        return Ok(Invocation::new(OperationId::Preflight,
+            serde_json::to_vec(&preview).map_err(|_| SurfaceError::Malformed)?));
+    }
     Ok(Invocation::new(
         operation,
         serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
@@ -3797,6 +3810,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Availability { command } => command.request().0,
         Command::Directory { command } => command.request().0,
         Command::Space { command } => match command {
+            SpaceCommand::Create(args) if args.preview => OperationId::Preflight,
             SpaceCommand::Create(_) => OperationId::SpaceCreate,
             SpaceCommand::Remove(_) => OperationId::SpaceRemove,
             SpaceCommand::Get(_) => OperationId::SpaceGet,

@@ -199,6 +199,7 @@ async fn a_shared_view_is_not_counted_for_a_refusal_known_beforehand() {
                 policy: Some(policy),
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: None,
                 group: rtk_mls::GroupPolicy::default(),
                 witness_k: None,

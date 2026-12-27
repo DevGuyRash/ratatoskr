@@ -123,7 +123,7 @@ async fn after_ack_then_expiry_and_disk_inventory() {
         space, target: PrincipalTarget::Id { principal:recipient.principal }, note:None,
     }).await);
     wait_for(async || match reader.call::<ops::SpaceGet>(&SpaceRequest{space}).await.reply {
-        Reply::Completed{result} => Some(assert!(result.label_text.contains("after-ack"))),
+        Reply::Completed{result} => {assert!(result.label_text.contains("after-ack"));Some(())},
         _ => None,
     }).await;
     let store = SqlitePrimaryStore::open(env.path("primary.db")).unwrap();
@@ -187,7 +187,9 @@ async fn after_ack_then_expiry_and_disk_inventory() {
     }
     drop(store);
     drop(broker);
-    let [mut a,mut b]: [Daemon;2] = agents.try_into().ok().unwrap();
+    let mut agents = agents.into_iter();
+    let mut a = agents.next().unwrap();
+    let mut b = agents.next().unwrap();
     drop(a.process.take());
     drop(b.process.take());
     // SQLite can retain old pages. Search those too, but distinguish remnants from

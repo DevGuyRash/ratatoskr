@@ -316,6 +316,7 @@ impl Running {
                         policy: None,
                         confidentiality: rtk_types::Confidentiality::Sealed,
                         discoverability: rtk_types::Discoverability::Private,
+                        default_burn: None,
                         retention: None,
                         group: Default::default(),
                         witness_k: None,

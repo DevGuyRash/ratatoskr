@@ -130,6 +130,7 @@ async fn fork_planning_does_not_report_a_lost_source_body_as_burned() {
                     policy: None,
                     confidentiality: rtk_types::Confidentiality::Sealed,
                     discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
                     retention: None,
                     group: rtk_mls::GroupPolicy::default(),
                     witness_k: None,

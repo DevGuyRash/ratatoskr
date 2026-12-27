@@ -20,6 +20,7 @@ fn options(required: &[&CapabilityId]) -> rtk_sdk::space_management::CreationOpt
         policy: None,
         confidentiality: rtk_types::Confidentiality::Sealed,
         discoverability: rtk_types::Discoverability::Private,
+        default_burn: None,
         retention: None,
         group: rtk_mls::GroupPolicy {
             required: required.iter().map(|id| (*id).clone()).collect(),

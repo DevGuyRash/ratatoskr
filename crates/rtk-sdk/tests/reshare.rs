@@ -536,6 +536,7 @@ async fn shared_space(pki: &common::Pki, creator: &Member) -> SpaceId {
                 policy: None,
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: None,
                 group: rtk_mls::GroupPolicy {
                     history: rtk_mls::HistoryPolicy::ReShare,

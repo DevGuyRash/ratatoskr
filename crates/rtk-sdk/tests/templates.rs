@@ -352,6 +352,7 @@ async fn a_community_newcomer_slot_opens_on_sequenced_role_assignment() {
                 policy: Some(policy),
                 discoverability: rtk_types::Discoverability::Listed,
                 confidentiality: rtk_types::Confidentiality::Sealed,
+                default_burn: None,
                 retention: None,
                 group: Default::default(),
                 witness_k: None,

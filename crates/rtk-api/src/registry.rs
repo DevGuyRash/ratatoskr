@@ -231,7 +231,7 @@ impl OperationSpec {
         let mut result = self.profile.outcomes();
         use OperationId::*;
         match self.id {
-            ThreadCreate => result.push(F::BurnConflictsRetentionFloor),
+            ThreadCreate | SpaceCreate | TemplateApply => result.push(F::BurnConflictsRetentionFloor),
             // It takes the checks of the action it previews, and refuses with that action's reason.
             Preflight => {
                 result.extend(Profile::Request.outcomes());

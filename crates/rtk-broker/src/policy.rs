@@ -133,11 +133,15 @@ const OWNER: &str = "owner";
 
 /// The broker-enforced policy of one space.
 ///
-/// Its last two fields came later. Each is left out while it says what a policy without it meant, so
+/// Later fields are left out while it says what a policy without it meant, so
 /// a policy stored before them is read, and written again as it was (§19).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct SpacePolicy {
+    /// The space default before thread overrides (§8.2). Each signed header fixes
+    /// the effective triggers which the sequencer evaluates for that message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_burn: Option<rtk_proto::HeaderBurnClass>,
     /// The policy generation; each change is the previous generation plus one.
     pub generation: Generation,
     /// Roles by name, with the rights each grants.
@@ -229,6 +233,7 @@ impl SpacePolicy {
         .collect();
         Self {
             generation: Generation(1),
+            default_burn: None,
             roles: BTreeMap::from([(OWNER.to_owned(), owner), ("member".to_owned(), member)]),
             assignments: BTreeMap::from([(creator, BTreeSet::from([OWNER.to_owned()]))]),
             default_roles: BTreeSet::from(["member".to_owned()]),

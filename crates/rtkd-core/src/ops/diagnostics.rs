@@ -1872,6 +1872,8 @@ async fn preflight_other(
             .map_err(domain)?;
         let mut editable = create.clone();
         editable.policy = preview.policy;
+        editable.keep_little = false;
+        editable.default_burn = preview.default_burn;
         editable.retention = preview.retention;
         editable.required_capabilities = preview.group.required.into_iter().collect();
         editable.kt_max_staleness = preview.kt_max_staleness;

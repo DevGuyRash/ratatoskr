@@ -55,6 +55,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                 policy: None,
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1))),
                 group: Default::default(),
                 witness_k: None,

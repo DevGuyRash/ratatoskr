@@ -2878,6 +2878,20 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         "{label_text}\n{}",
         crate::reporting::label_line(&record.policy)
     );
+    if !record.policy.default_burn.triggers.is_none() {
+        let policy = &record.policy;
+        let ceiling = policy.retention_ceiling.map_or_else(|| "none".to_owned(), |d| format!("{} ms", d.as_millis()));
+        let triggers = serde_json::to_string(&policy.default_burn.triggers)
+            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+        label_text.push_str(&format!(
+            "\nMessage defaults on the server and member devices: {triggers}. Floor {} ms, ceiling {ceiling} from sequencing. Threads can override the trigger. Messages with burn triggers are excluded from history backups and archives.",
+            policy.retention_floor.as_millis()
+        ));
+        if policy.default_burn.triggers.triggers().contains(&rtk_types::BurnTrigger::AfterAck) {
+            label_text.push_str(" After-ack waits for every recipient endpoint to acknowledge, even after a read, up to the ceiling.");
+        }
+        label_text.push_str(" Offline devices catch up on return. Metadata, old storage pages and outside copies may last indefinitely. Deletion receipts are claims. Key erasure also needs epoch changes and every key copy gone.");
+    }
     for line in crate::operator_labels::Route::current(ctx, space, Some(&roster))?.disclosure() {
         label_text.push('\n');
         label_text.push_str(&line);

@@ -111,6 +111,8 @@ async fn transport_pair(
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec!["call.sframe".parse().unwrap()],
         required_proven: Vec::new(),
+        keep_little: false,
+        default_burn: None,
         retention: None,
         policy: Some(policy),
         profile: CryptoProfile::Standard,

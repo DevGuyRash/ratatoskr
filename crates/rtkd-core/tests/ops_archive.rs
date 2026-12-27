@@ -100,6 +100,8 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
             discoverability: rtk_types::Discoverability::Private,
             required_capabilities: vec![],
             required_proven: Vec::new(),
+            keep_little: false,
+            default_burn: None,
             retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))),
             policy: None,
             profile: Default::default(),
