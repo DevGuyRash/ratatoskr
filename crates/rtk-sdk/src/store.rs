@@ -153,8 +153,6 @@ pub(crate) mod kind {
     /// Capability-token identifiers revoked in a space this endpoint is in, with the time from
     /// which no token they name can be live.
     pub const GRANT_REVOKED: &str = "grant-revoked-until";
-    /// Controller-approved derivative relaxations.
-    pub const DERIVATIVE_RELAX: &str = "derivative-relax";
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";
     pub const APPROVAL_CONSUMED: &str = "approval-consumed";
     pub const APPROVAL_REVOKED: &str = "approval-revoked";
@@ -380,6 +378,7 @@ impl Db {
             match apply(&Tx {
                 tx,
                 lookup: &lookup,
+                looking: preview,
             }) {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -405,6 +404,8 @@ impl Db {
 pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     lookup: &'a RecordLookup<'a>,
+    /// This one only looks (§21.5): nothing may be saved in it, a cache included.
+    pub(crate) looking: bool,
 }
 
 type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;

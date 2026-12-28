@@ -126,7 +126,7 @@ struct State {
     admissions: BTreeMap<DeviceId, Admission>,
     /// Last sequenced derivative decisions, including withdrawals (§12.9).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    derivatives: BTreeMap<PrincipalId, rtk_policy::ConsentProjection>,
+    derivatives: BTreeMap<PrincipalId, crate::derivation::Proof>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     bridge_admissions: BTreeMap<DeviceId, crate::let_in::Binding>,
     /// The bridges attached to the space, and those whose attachment ended before its expiry.
@@ -371,8 +371,9 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
             .tx
             .scan::<rtk_policy::ConsentProjection>(crate::derivation::CONSENT, &[])?
             .into_iter()
-            .filter_map(|(_, p)| (p.space == space).then_some((p.principal, p)))
-            .collect(),
+            .filter(|(_, p)| p.space == space)
+            .map(|(_, p)| Ok((p.principal, crate::derivation::snapshot(ctx, p)?)))
+            .collect::<Result<_>>()?,
         bridge_admissions: crate::let_in::bindings(ctx.tx, space)?,
         bridges: crate::bridge_approval::held(ctx.tx, space)?,
         statement: record.policy_statement,
@@ -512,7 +513,7 @@ pub(crate) fn epoch_started(
     crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;
     crate::bridge_approval::follow(ctx, space, &group.members, (seq, at))?;
-    crate::permission::follow_roster(ctx, space, own, &group.members, removes)?;
+    crate::permission::follow_roster(ctx, space, own, &group.members, removes, at)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members, removes)?;
     let digest = capture(ctx, space)?.digest()?;
@@ -593,9 +594,10 @@ pub(crate) fn projected_size(
     let mut state = capture(ctx, space)?;
     let candidate = &admission.certificate.statement;
     if let Some(id) = admission.bridge {
-        state
-            .bridge_admissions
-            .insert(candidate.device, crate::let_in::Binding::new(id));
+        state.bridge_admissions.insert(
+            candidate.device,
+            crate::let_in::Binding::at_add(ctx.tx, space, candidate.device, id)?,
+        );
     }
     let mut roster = space::roster(ctx, space)?;
     roster.retain(|member| member.device != candidate.device);
@@ -725,20 +727,21 @@ pub(crate) fn accept(
 
     // Never let readmission roll an author back, or refresh an old
     // decision with the time of the Welcome.
-    for (author, projection) in &state.derivatives {
+    for (author, proof) in &state.derivatives {
+        let projection = &proof.narrow;
         if (projection.space, projection.principal) != (space, *author)
             || projection.cg == 0
             || projection.published_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
         {
             return Err(Outcome::HeaderMismatch.into());
         }
-        let key = rtk_codec::to_vec(&(space, *author))?;
-        if let Some(old) = crate::derivation::projection(ctx.tx, space, *author)?
-            && (old.cg > projection.cg || (old.cg == projection.cg && old != *projection))
+        if let Some(old) = crate::derivation::recorded_projection(ctx.tx, space, *author)?
+            && (old.cg > projection.cg
+                || (old.cg == projection.cg && crate::derivation::snapshot(ctx, old)? != *proof))
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        ctx.tx.put(crate::derivation::CONSENT, &key, projection)?;
+        crate::derivation::inherit(ctx, proof)?;
     }
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     crate::andon::replace(ctx.tx, space, &state.andons)?;

@@ -33,6 +33,12 @@ pub trait HasOutcome {
     fn explanation(&self) -> Option<String> {
         None
     }
+
+    /// After how long the same request may succeed, where a program cannot tell from the outcome
+    /// that it may.
+    fn retry_after(&self) -> Option<crate::DurationMs> {
+        None
+    }
 }
 
 impl HasOutcome for Outcome {

@@ -9,11 +9,6 @@ source = "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/
 packages = ["cms@0.2.3", "io_tee@0.1.1", "objc2-core-foundation@0.3.2", "objc2-system-configuration@0.3.2", "russh-cryptovec@0.66.0"]
 
 [[text]]
-file = "BSD-3-Clause.txt"
-source = "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/BSD-3-Clause.txt"
-packages = ["cx448@0.1.1"]
-
-[[text]]
 file = "MIT.txt"
 source = "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/MIT.txt"
 packages = ["windows-permissions@0.2.4"]
@@ -49,11 +44,6 @@ source = "https://static.crates.io/crates/bech32/bech32-0.9.1.crate#src/lib.rs"
 packages = ["bech32@0.9.1"]
 
 [[text]]
-file = "bitfields-rs-LICENSE.txt"
-source = "https://raw.githubusercontent.com/gregorygaines/bitfields-rs/a3c3d994c87c4f9cab566b3bbb5eb9bd1b2a9a98/LICENSE"
-packages = ["bitfields-impl@1.0.3", "bitfields@1.0.3"]
-
-[[text]]
 file = "cookie-factory-LICENSE-MIT.txt"
 source = "https://raw.githubusercontent.com/rust-bakery/cookie-factory/d36b805dbd7dd65f2df947235c5bcc573afe2c76/LICENSES/MIT.txt"
 packages = ["cookie-factory@0.3.3"]
@@ -71,17 +61,7 @@ packages = ["crc-catalog@2.5.0"]
 [[text]]
 file = "crc24-rs-LICENSE-APACHE.txt"
 source = "https://raw.githubusercontent.com/sellibitze/crc24-rs/f565288a93806a0202a9c5d194db80dc1dc5a7fd/LICENSE-APACHE"
-packages = ["crc24@0.1.6", "delegate@0.13.5", "fluent-langneg@0.13.1", "winapi-i686-pc-windows-gnu@0.4.0", "winapi-x86_64-pc-windows-gnu@0.4.0"]
-
-[[text]]
-file = "crc24-rs-LICENSE-MIT.txt"
-source = "https://raw.githubusercontent.com/sellibitze/crc24-rs/f565288a93806a0202a9c5d194db80dc1dc5a7fd/LICENSE-MIT"
-packages = ["crc24@0.1.6"]
-
-[[text]]
-file = "cx448-headers.txt"
-source = "https://static.crates.io/crates/cx448/cx448-0.1.1.crate#src/curve/montgomery.rs,src/macros.rs"
-packages = ["cx448@0.1.1"]
+packages = ["delegate@0.13.5", "fluent-langneg@0.13.1", "winapi-i686-pc-windows-gnu@0.4.0", "winapi-x86_64-pc-windows-gnu@0.4.0"]
 
 [[text]]
 file = "fluent-langneg-rs-LICENSE-MIT.txt"
@@ -147,6 +127,11 @@ packages = ["intl_pluralrules@7.0.2", "openraft-macros@0.9.25", "openraft@0.9.25
 file = "precis-LICENSE.txt"
 source = "https://raw.githubusercontent.com/sancane/precis/3968d73ac6467ef3cadfc1cea721123a409b48ce/LICENSE"
 packages = ["precis-core@0.2.0", "precis-profiles@0.2.0", "precis-tools@0.1.10"]
+
+[[text]]
+file = "qrcodegen-header.txt"
+source = "https://static.crates.io/crates/qrcodegen/qrcodegen-1.8.0.crate#src/lib.rs"
+packages = ["qrcodegen@1.8.0"]
 
 [[text]]
 file = "r-efi-AUTHORS.txt"

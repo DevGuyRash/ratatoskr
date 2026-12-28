@@ -133,7 +133,8 @@ impl Endpoint {
                         (index as u32, crate::AttachmentInfo::of(attachment))
                     })
                     .collect(),
-                derivative_policy: body.derivative_policy.clone(),
+                derivative_policy: crate::derivation::relaxed(ctx, message, held.sender, None)?
+                    .unwrap_or(body.derivative_policy),
             })
         })
         .await
@@ -201,7 +202,7 @@ impl Endpoint {
             .await
     }
 
-    /// The consent projections the named authors published in `space`, as this endpoint holds
+    /// The consent projections the named authors published in `space`, as this endpoint may use
     /// them. Staleness is judged by the policy evaluator, never here.
     pub async fn consent_projections(
         &self,
@@ -211,10 +212,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let mut store = ProjectionStore::default();
             for author in authors {
-                if let Some(projection) = ctx.tx.get::<rtk_policy::ConsentProjection>(
-                    "derivative-consent",
-                    &rtk_codec::to_vec(&(space, author))?,
-                )? {
+                if let Some(projection) = crate::derivation::projection(ctx, space, author)? {
                     store.accept(projection)?;
                 }
             }
@@ -236,6 +234,10 @@ impl Endpoint {
         space: SpaceId,
         operations: Vec<rtk_policy::Right>,
     ) -> Result<()> {
+        // Concurrent registrations must see the preceding policy acknowledgement
+        // before deciding whether to extend the same carrier owner role.
+        let lock = crate::endpoint::shared_lock(&self.inner.outbound_policy_locks, space);
+        let _guard = lock.lock().await;
         let change = self
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;
@@ -765,9 +767,12 @@ fn opted_in(
     space: SpaceId,
     candidates: Vec<BridgeCandidate>,
 ) -> Result<Vec<BridgeCandidate>> {
-    let rules = ctx
-        .tx
-        .get::<rtk_proto::ConsentManifest>(crate::store::kind::SINGLETON, b"consent-manifest")?
+    let decision = crate::consent::for_decision(ctx)?;
+    if decision.withdrawn {
+        return Ok(Vec::new());
+    }
+    let rules = decision
+        .manifest
         .map_or_else(Vec::new, |manifest| manifest.rules);
     let accepted = pair_of(ctx, space)?
         .filter(|pair| pair.accepted)

@@ -289,7 +289,7 @@ async fn card_wait<J: JournalStore>(env: &Env, broker: TestBroker, journal: Coun
     let lookup = reader.send_frames(vec![card]).await[0];
     tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
     let post = reader.frame(&message(&id, quiet, 0, &Spec::text(), b"independent"));
-    let sent = reader.send_frames(vec![post]).await[0];
+    let sent = reader.send_frames(vec![post.clone()]).await[0];
     let early = tokio::time::timeout(Duration::from_secs(3), reader.response(sent)).await;
     release.send(()).unwrap();
     let answer = reader.response(lookup).await.unwrap();
@@ -297,6 +297,7 @@ async fn card_wait<J: JournalStore>(env: &Env, broker: TestBroker, journal: Coun
     assert_eq!(refused(&answer), Outcome::NotFound);
     let frame = early.expect("unrelated send stalled").unwrap();
     let accepted: SendAccepted = open_or_refusal(&frame).unwrap();
+    accepted_header(&post, &frame);
     assert_eq!(accepted.annotation.statement.space, quiet);
 
     // A signed live batch should admit its second request before the first

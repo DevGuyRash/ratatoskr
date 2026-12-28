@@ -111,7 +111,10 @@ impl Pair {
                     }
             ));
         } else {
-            assert_eq!(completed(reply).requested, message.wake);
+            let rtk_api::dto::MessageSendResult::Accepted(sent) = completed(reply) else {
+                panic!("a sequenced message is needed to report on its wake");
+            };
+            assert_eq!(sent.requested, message.wake);
         }
         let found = self.held(&self.alice, &message.text).await;
         assert_eq!(self.held(&self.bob, &message.text).await, found);
@@ -224,10 +227,12 @@ async fn a_send_does_not_wait_for_a_server_that_is_away() {
     })
     .await;
     let begun = std::time::Instant::now();
-    assert_eq!(
-        outcome(p.alice.call::<ops::MessageSend>(&message).await),
-        Outcome::DurablyQueued
-    );
+    let reply = p.alice.call::<ops::MessageSend>(&message).await.reply;
+    assert!(matches!(reply, Reply::Reported {
+        outcome: Outcome::DurablyQueued,
+        result: Some(MessageSendResult::Queued { idempotency_key }),
+        ..
+    } if idempotency_key == message.idempotency_key));
     assert!(begun.elapsed() < Duration::from_secs(2));
 }
 
@@ -258,6 +263,14 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
 
     let mut first = p.message(p.main, "ask @reviewers about it");
     first.role_mentions = vec![mention("reviewers", &first.text)];
+    let preview = PreflightRequest {
+        action: PreflightAction::Send(first.clone()),
+        cached_only: true,
+    };
+    assert_eq!(
+        outcome(p.alice.call::<ops::Preflight>(&preview).await),
+        Outcome::MentionUnresolved
+    );
     assert_eq!(
         outcome(p.alice.call::<ops::MessageSend>(&first).await),
         Outcome::MentionUnresolved,
@@ -488,6 +501,16 @@ async fn only_the_named_writers_write_a_restricted_register() {
             .await;
         }
     }
+    let mut query = page(p.space);
+    query.limit = 1;
+    for name in ["plan", "status"] {
+        let listed = completed(p.bob.call::<ops::StateList>(&query).await);
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].space, p.space);
+        assert_eq!(listed.items[0].register, name);
+        query.cursor = listed.next_cursor;
+    }
+    assert!(query.cursor.is_none());
     p.role(1, "planner", &[], vec![bob]).await;
     assert_eq!(
         outcome(
@@ -588,7 +611,11 @@ async fn quiet_hours_hold_back_a_wake_at_the_broker() {
     let mut wake = p.message(p.main, "still asleep?");
     wake.wake = WakeLevel::Normal;
     wake.wake_targets = vec![bob];
-    let sent = completed(p.alice.call::<ops::MessageSend>(&wake).await);
+    let MessageSendResult::Accepted(sent) =
+        completed(p.alice.call::<ops::MessageSend>(&wake).await)
+    else {
+        panic!("wake was not accepted")
+    };
     assert_eq!(
         (sent.granted, &sent.wake_outcome),
         (WakeLevel::None, &held.outcome)
@@ -614,6 +641,7 @@ async fn a_quorum_wake_fires_once_and_an_unmet_one_expires() {
     let first = p.send(&p.message(p.main, "please read")).await;
     let second = p.send(&p.message(p.main, "please read too")).await;
     let arrange = |quorum: u8, message, required, wait: DurationMs| QuorumArrangeRequest {
+        private: quorum == 1,
         space: p.space,
         quorum: RequestId::from_bytes([quorum; 16]),
         target: QuorumTarget::Message(message),
@@ -628,6 +656,7 @@ async fn a_quorum_wake_fires_once_and_an_unmet_one_expires() {
     let unmet = arrange(2, second, 2, DurationMs::from_secs(2));
     for quorum in [&met, &unmet] {
         let view = completed(p.alice.call::<ops::QuorumArrange>(quorum).await);
+        assert_eq!(view.private, quorum.private);
         assert_eq!((view.outcome, view.arrived), (None, Vec::new()));
     }
     let acknowledge = AckRequest {

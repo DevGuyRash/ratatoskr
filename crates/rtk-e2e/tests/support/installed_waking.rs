@@ -34,7 +34,7 @@ impl Minted {
     fn wake(&self, space: &Value, woken: &Self, text: &str) -> Value {
         let message = json!({
             "space": space, "thread": null, "text": text,
-            "idempotency_key": hex(&common::random16()),
+            "idempotency_key": rtk_types::RequestId::from_bytes(common::random16()),
             "reply_to": null, "quote": null, "wake": "normal",
             "wake_targets": [woken.principal()], "retention": null, "burn": null,
             "derivative_policy": null,

@@ -1229,6 +1229,8 @@ impl Session {
             .insert(cursor.space, Arc::downgrade(&subscriber));
         drop(outbox);
         let (reply, response) = oneshot::channel();
+        rtk_env::failpoint!("broker.before_subscribe")
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
         handle(shared, cursor.space).submit(
             Command::Subscribe {
                 caller: self.caller.clone(),
@@ -2236,7 +2238,12 @@ where
     };
     // No timer may abandon a write or a subscription. Cursor reads bound the
     // local membership lookup separately so a large authorized page can finish.
-    let lookup = only_asks(frame.cap.as_str(), &frame.op) && spaces_of(&frame).is_some();
+    let asked = match only_asks(frame.cap.as_str(), &frame.op) {
+        true => spaces_of(&frame),
+        false => None,
+    };
+    let lookup = asked.is_some();
+    let asked = asked.unwrap_or_default();
     let cursor = frame.is::<CursorRead>();
     // A cold actor may need to replay its journal before it can answer.
     // Give local reads a full lookup round and hold misses for that same window.
@@ -2246,6 +2253,13 @@ where
         NOT_FOUND_FLOOR
     };
     let budget = if partners { PEER_FLOOR } else { local_window };
+    // The home server of a proxied device holds the answer for its whole window, and waits one
+    // round for this one. A miss held here for a round would reach it too late to count as one.
+    let local_window = if session.origin.is_some() {
+        NOT_FOUND_FLOOR
+    } else {
+        local_window
+    };
     let result = if let Err(error) = current {
         Err(error)
     } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed && !read {
@@ -2260,8 +2274,15 @@ where
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
-            () = tokio::time::sleep_until(started + budget), if lookup && (partners || !cursor) => {
-                Err(BrokerError::refused(Outcome::TargetUnavailable))
+            stranger = overdue(shared, &session.caller, asked, started, started + budget),
+                if lookup && (partners || !cursor) =>
+            {
+                // A space that does not exist is found missing before its slow part is reached.
+                Err(if stranger && !partners {
+                    BrokerError::not_found()
+                } else {
+                    BrokerError::refused(Outcome::TargetUnavailable)
+                })
             }
             () = session.closer.closed() => {
                 Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
@@ -2315,6 +2336,46 @@ where
         response.corr = corr;
     }
     frames
+}
+
+/// Wait until a look-up about `spaces` has taken too long: until `deadline`, or for good if the caller
+/// turns out before it to be a member of them all. How long an answer takes tells a member nothing it
+/// may not know, and a long page, a cold space or a slow store must not keep it from its answer.
+/// Says whether the caller was found to be no member of one of them, which holds alike for a space
+/// that does not exist.
+async fn overdue<P, J>(
+    shared: &Shared<P, J>,
+    caller: &Caller,
+    spaces: Vec<SpaceId>,
+    started: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) -> bool
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // Most answers are there before this is worth asking.
+    tokio::time::sleep_until(started + NOT_FOUND_FLOOR).await;
+    let mut asked = futures::stream::iter(spaces)
+        .map(|space| crate::endpoint_feeds::is_member(shared, space, caller))
+        .buffer_unordered(RESUMES);
+    let member = async {
+        let mut unknown = false;
+        while let Some(member) = asked.next().await {
+            match member {
+                Ok(true) => {}
+                Ok(false) => return Some(false),
+                Err(_) => unknown = true,
+            }
+        }
+        (!unknown).then_some(true)
+    };
+    let member = tokio::time::timeout_at(deadline, member).await;
+    if matches!(member, Ok(Some(true))) {
+        std::future::pending::<()>().await;
+    }
+    tokio::time::sleep_until(deadline).await;
+    matches!(member, Ok(Some(false)))
 }
 
 /// Every answer that says no more than not-found is held until at least this long after the request
@@ -2626,6 +2687,8 @@ where
         Some((Reach::Here, space)) => Some((caller.clone(), space)),
         Some((Reach::Nowhere, _)) | None => None,
     };
+    // Asking the peers may have taken a whole round.
+    held.local_deadline = tokio::time::Instant::now() + LOOKUP_ROUND;
     // Keep the two large dispatch tables out of the per-connection future. Only the
     // selected table is allocated, and its poll frame excludes the other table.
     let result = if frame.cap.as_str() == AUTHORITY_CAP {
@@ -3258,6 +3321,10 @@ where
             let selected = rtk_types::capabilities::lookup(&cap)
                 .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
                 || session.selection.contains(&frame.cap);
+            // A client no longer offers a withdrawn level. The authenticated
+            // owner can still ask to end serving, including after reconnect.
+            #[cfg(feature = "gateway-links")]
+            let selected = selected || rtk_links::endpoint::ends_serving(&cap, &op);
             let service = router.route(&frame.cap, &op);
             match service {
                 Some(service) if selected => {
@@ -3348,6 +3415,12 @@ where
             }
             let status = crate::member_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
+        }
+        wire::ops::OWN_PINGS => {
+            let input: wire::OwnPings = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            let result = crate::ping_hook::own_pings(shared, &caller, input.space).await?;
+            Ok(vec![Frame::wrap(0, &result)?])
         }
         wire::ops::PING_HOOK => {
             let input: wire::PingHook = frame.open()?;
@@ -4126,7 +4199,7 @@ where
         return Ok(Reach::Here);
     }
     let _place = session.peer_slots.reserve(&shared.limits)?;
-    Ok(match locate(federation, space).await? {
+    Ok(match federation.locate(space, LOOKUP_ROUND).await? {
         Some(peer) => Reach::Peer(peer),
         None => Reach::Nowhere,
     })
@@ -4167,20 +4240,11 @@ where
     J: JournalStore + Clone + 'static,
 {
     if let Some(federation) = &shared.federation {
-        locate(federation, SpaceId::from_bytes(random())).await?;
+        federation
+            .locate(SpaceId::from_bytes(random()), LOOKUP_ROUND)
+            .await?;
     }
     Ok(())
-}
-
-/// A slow partner is unavailable for this lookup, including the independent
-/// check before a private miss. Dropping the question removes its reply slot.
-async fn locate(
-    federation: &crate::federation::Federation,
-    space: SpaceId,
-) -> BrokerResult<Option<rtk_proto::BrokerId>> {
-    tokio::time::timeout(LOOKUP_ROUND, federation.locate(space))
-        .await
-        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
 /// The one peer that reaches the sequencer of all of `spaces`, with the first of them. A question
@@ -4384,6 +4448,7 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             frame.open::<wire::ApprovalConsumptionQuery>().ok()?.space
         }
         (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => frame.open::<wire::MemberHook>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::OWN_PINGS) => frame.open::<wire::OwnPings>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::PING_HOOK) => frame.open::<wire::PingHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => frame.open::<wire::IngestHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::WEBHOOK_GET) => frame.open::<wire::WebhookGet>().ok()?.space,

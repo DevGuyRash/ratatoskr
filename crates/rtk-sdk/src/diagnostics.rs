@@ -289,27 +289,40 @@ impl Endpoint {
                     found.ok_or(SdkError::Outcome(Outcome::NotFound))?
                 }
                 Target::Bound(parameter) => {
-                    let mut observations = std::collections::BTreeMap::new();
-                    let mut failed = std::collections::BTreeSet::new();
+                    let mut report = BoundReport::evaluate(
+                        parameter,
+                        &rtk_labels::Bounds::ok(),
+                        &Default::default(),
+                    );
                     for record in crate::space::all(ctx.tx)? {
                         if !record.policy.holds_at(me, "read", ctx.now) {
                             continue;
                         }
-                        let local = crate::security_answers::observed_bounds(ctx, record.space)?;
-                        observations
-                            .insert(record.space, parameter.and_then(|p| local.get(&p).copied()));
-                        for (bound, holds) in local {
-                            if !holds && parameter.is_none_or(|wanted| wanted == bound) {
-                                failed.insert(bound);
+                        let local = crate::security_answers::checked_conditions(ctx, record.space)?;
+                        report.observations.insert(
+                            record.space,
+                            parameter.and_then(|p| local.parameters.get(&p).copied()),
+                        );
+                        let states = report.by_space.entry(record.space).or_default();
+                        for entry in rtk_labels::guarantees::catalog()
+                            .filter(|e| parameter.is_none_or(|p| e.bounds.contains(&p)))
+                        {
+                            let mut view = local
+                                .view_for_bound(entry.id, None, parameter)
+                                .map_err(|e| {
+                                    SdkError::Outcome(rtk_types::HasOutcome::outcome(&e))
+                                })?;
+                            states.insert(entry.id.into(), view.states());
+                            if view.failed_bound().is_some_and(|failed| {
+                                parameter.is_none_or(|requested| failed == requested)
+                            }) {
+                                if let Some(reason) = &mut view.unavailable {
+                                    reason.reason = format!("{}: {}", record.space, reason.reason);
+                                }
+                                report.guarantees.push(Ok(view));
                             }
                         }
                     }
-                    let mut report = BoundReport::evaluate(
-                        parameter,
-                        &rtk_labels::Bounds::violated(failed),
-                        &Default::default(),
-                    );
-                    report.observations = observations;
                     Item::Bound(report)
                 }
                 _ => return Err(Outcome::Malformed.into()),

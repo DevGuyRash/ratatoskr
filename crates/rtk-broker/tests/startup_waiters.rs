@@ -73,13 +73,7 @@ async fn exercise<P: PrimaryStore>(env: &Env, broker: TestBroker, primary: Count
     let pause = rtk_env::failpoints::pause("journal.append");
     let change = owner.frame(&PolicyChange { space, policy });
     let corr = owner.send_frames(vec![change]).await[0];
-    tokio::time::timeout(WAIT, async {
-        while !pause.entered() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    paused(&pause).await;
     let progress = tokio::time::timeout(Duration::from_secs(8), async {
         for (reader, id) in readers.iter_mut().zip(&members) {
             reader.send_frames(vec![query(id, space)]).await;

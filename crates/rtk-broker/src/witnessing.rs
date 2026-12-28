@@ -163,9 +163,14 @@ where
 {
     let hash =
         data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(checkpoint.head().origin.as_bytes()));
+    let checkpoint = checkpoint.log_only(log_key)?;
     let mut combined = checkpoint.clone();
+    let mut signed = std::collections::BTreeSet::new();
     for witness in &policy.witnesses {
         running()?;
+        if signed.contains(&witness.public_key.to_bytes()) {
+            continue;
+        }
         let endpoint = witness.cosigning_endpoint.trim_end_matches('/');
         let old = request(
             network,
@@ -228,12 +233,11 @@ where
         let Ok(observed) = CheckpointNote::from_note(bytes) else {
             continue;
         };
-        for signature in observed.signatures() {
-            if let Ok(cosignature) = rtk_kt::Cosignature::from_note_signature(signature)
-                && cosignature.verify(observed.text(), &witness.public_key)
-            {
-                combined = combined.with_signature(signature.clone())?;
-            }
+        if let Some(signature) =
+            witness.timely_signature(&observed, now(), rtk_types::defaults::KT_MAX_STALENESS)
+        {
+            combined = combined.with_signature(signature.clone())?;
+            signed.insert(witness.public_key.to_bytes());
         }
     }
     rtk_kt::evaluate_freshness(
@@ -566,6 +570,22 @@ impl Publisher {
         if changed && let Some(federation) = &shared.federation {
             federation.mirror_heads();
         }
+        if let Err(error) = self.witness_keys(shared).await {
+            tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable");
+        }
+        Ok(retained)
+    }
+
+    /// Have the witnesses sign the key log as it stands. A lookup counts for an admission only at a
+    /// head they signed (§4.3), and lookups are answered at the newest head.
+    async fn witness_keys<P, J>(
+        &self,
+        shared: &Arc<crate::context::Shared<P, J>>,
+    ) -> BrokerResult<()>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
         let kt = shared.kt.clone();
         let keys = shared.keys.clone();
         let note = crate::space::run_compute(shared, move || {
@@ -573,11 +593,9 @@ impl Publisher {
             kt.checkpoint(keys.kt_log())
         })
         .await?;
-        match self.cosign(shared, note, true).await {
-            Ok(note) => shared.kt.set_cosigned(note),
-            Err(error) => tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable"),
-        }
-        Ok(retained)
+        let note = self.cosign(shared, note, true).await?;
+        shared.kt.set_cosigned(note);
+        Ok(())
     }
 }
 
@@ -602,6 +620,10 @@ pub(crate) fn persist(path: &std::path::Path, bytes: &[u8]) -> BrokerResult<()> 
     rtk_crypto::private_fs::sync_directory(parent).map_err(|e| BrokerError::Config(e.to_string()))
 }
 
+/// How long entries of the key log are gathered before the witnesses sign them: one enrollment
+/// adds several.
+const GATHER: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub(crate) fn start<P, J>(shared: &Arc<crate::context::Shared<P, J>>)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -613,14 +635,44 @@ where
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! { biased; _ = owner.cancel.cancelled() => break, _ = interval.tick() => {} }
+            tokio::select! {
+                biased;
+                _ = owner.cancel.cancelled() => break,
+                _ = interval.tick() => {}
+                publisher = async {
+                    let Some(publisher) = &publisher else { return std::future::pending().await };
+                    owner.kt.grown().await;
+                    tokio::time::sleep(GATHER).await;
+                    publisher
+                } => {
+                    let _cycle = publisher.cycle.lock().await;
+                    if let Err(error) = publisher.witness_keys(&owner).await
+                        && !owner.cancel.is_cancelled()
+                    {
+                        tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable");
+                    }
+                    continue;
+                }
+            }
             if owner.kt.incomplete() {
                 crate::kt::recover(&owner).await;
             }
             // The collector checks shutdown between pages. Never detach an in-flight write.
-            let result = match &publisher { Some(publisher) => publisher.publish(&owner).await.map(|_| ()), None => crate::audit::collect(&owner).await };
-            if owner.cancel.is_cancelled() && matches!(result, Err(BrokerError::Refused(Outcome::TargetUnavailable))) { break; }
-            if let Err(error) = result { tracing::warn!(outcome = %error.outcome(), "journal witnessing unavailable"); }
+            let result = match &publisher {
+                Some(publisher) => publisher.publish(&owner).await.map(|_| ()),
+                None => crate::audit::collect(&owner).await,
+            };
+            if owner.cancel.is_cancelled()
+                && matches!(
+                    result,
+                    Err(BrokerError::Refused(Outcome::TargetUnavailable))
+                )
+            {
+                break;
+            }
+            if let Err(error) = result {
+                tracing::warn!(outcome = %error.outcome(), "journal witnessing unavailable");
+            }
         }
     });
 }
