@@ -354,7 +354,9 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     assert_eq!(position(98).await, before + 1, "only this question's own");
     cut("secret.sent.before");
     failpoints::remove("secret.replaced.before_publication");
-    tokio::time::sleep(Duration::from_secs(35)).await;
+    // The desk tries again once a round of 30 s is over. A wake just before that puts it off by
+    // another 30 s.
+    tokio::time::sleep(Duration::from_secs(65)).await;
     assert_eq!(
         position(99).await,
         before + 3,
