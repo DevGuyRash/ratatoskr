@@ -60,17 +60,22 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
                 rtk_policy::ConsentWorld,
                 rtk_proto::PrincipalKind,
                 Option<rtk_policy::AgentConsentPolicy>,
+                bool,
+                bool,
             );
-            let (manifest, action, world, kind, policy): Consent =
+            let (manifest, action, world, kind, policy, withdrawn, own): Consent =
                 rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
-            return Ok(rtk_codec::to_vec(&rtk_policy::evaluate_private_consent(
-                at,
-                manifest.as_ref(),
-                action,
-                &world,
-                kind,
-                policy.as_ref(),
-            ))?);
+            return Ok(rtk_codec::to_vec(
+                &rtk_policy::evaluate_private_consent(
+                    at,
+                    manifest.as_ref(),
+                    action,
+                    &world,
+                    kind,
+                    policy.as_ref(),
+                )
+                .after_withdrawal(withdrawn, own),
+            )?);
         }
         "runtime.bridge.live" => {
             let (removed, persisted, same, expires): (bool, bool, bool, rtk_types::Timestamp) =

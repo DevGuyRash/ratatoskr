@@ -49,7 +49,7 @@ where
     let request = HttpRequest::new(method, url.destination().clone(), Zeroizing::new(vec![]));
     let response = fetch(request, limits).await?;
     if response.status == http::StatusCode::NOT_FOUND {
-        return Err(Error::hidden());
+        return Err(Error::new(Outcome::NotFound, crate::LINK_MISSING));
     }
     if !response.status.is_success() {
         return Err(Error::new(Outcome::Failed, "box fetch refused"));
@@ -72,7 +72,7 @@ pub async fn redeem_ticket(
         .send(request, Limits::default(), SendProgress::default())
         .await?;
     if response.status == http::StatusCode::NOT_FOUND {
-        return Err(Error::hidden());
+        return Err(Error::new(Outcome::NotFound, crate::LINK_MISSING));
     }
     if !response.status.is_success() {
         return Err(Error::new(Outcome::Failed, "ticket redemption refused"));

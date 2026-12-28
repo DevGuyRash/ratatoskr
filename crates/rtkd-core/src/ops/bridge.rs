@@ -261,7 +261,7 @@ pub(crate) mod enabled {
             mode: attachment.mode,
             operator: attachment.operator,
             infrastructure: attachment.infrastructure,
-            state: Some(state),
+            state,
             withdrawn: None,
         })
     }
@@ -296,9 +296,10 @@ pub(crate) mod enabled {
                 .await
                 .map_err(domain)?
             {
-                // Another member's device knows no more than whether the bridge has spoken there.
-                let heard = endpoint.heard_from(space, attachment.bridge).await;
-                let state = if heard.map_err(domain)? > 0 {
+                let heard = endpoint
+                    .heard_bridge_this_stay(space, attachment.bridge)
+                    .await;
+                let state = if heard.map_err(domain)? {
                     BridgeState::Joined
                 } else {
                     BridgeState::Admitting

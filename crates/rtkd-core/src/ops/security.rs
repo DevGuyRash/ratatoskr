@@ -96,7 +96,8 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
         }
         SecurityQuestion::Guarantee { space, guarantee } => {
             let evidence = context.config.verified_evidence(&context.state_dir).await?;
-            guarantees(&runtime, space, guarantee, evidence.as_ref()).await?
+            let observed = super::diagnostics::diagnostic_endpoint(context, endpoint).await;
+            guarantees(&observed, space, guarantee, evidence.as_ref()).await?
         }
     })
 }
@@ -599,6 +600,10 @@ async fn controller(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
         });
     }
     let state = endpoint.identity_state().await.map_err(domain)?;
+    let unread = endpoint.unread_consent().await.map_err(domain)?;
+    if !unread.is_empty() {
+        unknown.push(crate::consent::unread_notice(&unread));
+    }
     let pending = state
         .pending()
         .filter_map(|record| match &record.state {
@@ -919,35 +924,23 @@ async fn recovery_loss(
 }
 
 async fn guarantees(
-    runtime: &EndpointRuntime,
+    endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
     selected: Option<String>,
     evidence: Option<&rtk_labels::VerifiedManifest>,
 ) -> Result<SecurityAnswer> {
-    use rtk_labels::guarantees::{Bounds, catalog, evaluate, lookup};
-    let rtk_sdk::CheckedConditions { conditions, bounds } = runtime
-        .endpoint()
-        .checked_conditions(space)
-        .await
-        .map_err(domain)?;
-    let bounds = Bounds::violated(bounds);
+    use rtk_labels::guarantees::{catalog, lookup};
+    let facts = endpoint.checked_conditions(space).await.map_err(domain)?;
+
     let entries = match &selected {
         Some(id) => vec![lookup(id).ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?],
         None => catalog().collect(),
     };
     let mut views = Vec::new();
-    let withdrawn = runtime.endpoint().withdrawals().await.map_err(domain)?;
+    let withdrawn = endpoint.withdrawals().await.map_err(domain)?;
     for entry in entries {
         let id = entry.id;
-        let view = evaluate(id, &bounds, &BTreeSet::new(), None).map_err(domain)?;
-        let unmet = view
-            .record
-            .conditions
-            .iter()
-            .filter(|condition| conditions.get(&condition.name) == Some(&false))
-            .map(|condition| condition.id.clone())
-            .collect();
-        let mut view = evaluate(id, &bounds, &unmet, evidence).map_err(domain)?;
+        let mut view = facts.view(id, evidence).map_err(domain)?;
         if let Some(statement) = withdrawn.iter().find(|w| {
             entry
                 .capabilities
@@ -967,6 +960,11 @@ async fn guarantees(
     }
     Ok(SecurityAnswer::guarantee(
         &views,
-        &conditions.into_keys().collect(),
+        &views
+            .iter()
+            .flat_map(|v| v.record.conditions.iter())
+            .filter(|c| c.holds.is_some())
+            .map(|c| c.name.clone())
+            .collect(),
     ))
 }

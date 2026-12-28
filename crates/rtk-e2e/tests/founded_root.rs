@@ -207,6 +207,23 @@ impl Member {
         }
         panic!("a direct space with {with}: {last}");
     }
+    /// Whether `other` can read `space`, as this member's daemon says.
+    async fn reads_with(&self, space: &str, other: &str) -> bool {
+        let readers = done(&self.daemon, &["security", "readers", space]).await;
+        let roster = &readers["answer"]["confidentiality"]["roster"];
+        let roster = roster.as_array().unwrap_or_else(|| panic!("{readers}"));
+        roster.iter().any(|member| member["principal"] == *other)
+    }
+    /// This member's daemon removes `other` from `space` by itself.
+    async fn takes_out(&self, space: &str, other: &str) {
+        tokio::time::timeout(Duration::from_secs(150), async {
+            while self.reads_with(space, other).await {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .expect("whoever has to leave is out");
+    }
     /// Stop, pin what the operator handed out, and start again.
     async fn repin(&mut self, rtkd: &Path, pin: &Value, told: &str) -> Result<(), String> {
         drop(self.daemon.process.take());
@@ -292,6 +309,7 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let get = json!({ "space": shared }).to_string();
     let get = ["space", "get", "--args", &get];
     assert_eq!(done(&prompt.daemon, &get).await["leaving"], json!([]));
+    assert!(prompt.reads_with(&shared, &leaver.principal).await);
 
     // The operator reads the list, does not know one of them, and stops there. A crash before the
     // new root is named changes nothing either.
@@ -349,17 +367,10 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let up = prompt.up().await;
     assert_eq!(up["status"], "completed", "{up}");
     assert_eq!(prompt.root().await["root"], second["root"]);
-    // Whoever was expelled before stays out under the new root, signed with its key.
-    let view = done(&prompt.daemon, &get).await;
-    let leaving = &view["leaving"];
-    assert_eq!(leaving[0]["principal"], *leaver.principal, "{leaving}");
-    assert_eq!(leaving[0]["reason"], "expelled", "{leaving}");
-    // So does whoever the operator left out by name: they have to leave as well.
-    let get = json!({ "space": with_intruder }).to_string();
-    let view = done(&prompt.daemon, &["space", "get", "--args", &get]).await;
-    let leaving = &view["leaving"];
-    assert_eq!(leaving[0]["principal"], *intruder.principal, "{leaving}");
-    assert_eq!(leaving[0]["reason"], "expelled", "{leaving}");
+    // Whoever was expelled before is out under the new root, signed with its key. So is whoever the
+    // operator left out by name. The member's daemon takes both out of their spaces (§4.7).
+    prompt.takes_out(&shared, &leaver.principal).await;
+    prompt.takes_out(&with_intruder, &intruder.principal).await;
     let _ = leaver.repin(&rtkd, pin, told).await;
     let up = leaver.up().await;
     assert_ne!(up["status"], "completed", "{up}");

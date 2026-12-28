@@ -76,6 +76,7 @@ on_both! {
     remote_receipts_need_one_matching_confirmation => receipt_confirmation;
     a_refused_space_keeps_no_receipt_from_another => receipts_beside_a_refusal;
     journals_a_peer_does_not_send_leave_room_to_look_for_a_space => room_beside_journals;
+    a_real_partner_tells_no_private_space_from_a_missing_one => real_partner;
     the_next_answer_tells_no_private_space_from_a_missing_one => next_answer;
     a_removed_device_goes_on_at_once => removed_goes_on;
     answers_that_wait_for_a_device_are_bounded => answers_bounded;
@@ -111,14 +112,14 @@ mod a_large_snapshot_is_backpressured_and_resumed {
     #[tokio::test]
     async fn sqlite() {
         if let Some(env) = super::Env::new(super::Backend::Sqlite).await {
-            rtk_testkit::with_paused_time(super::large_snapshot(env)).await;
+            rtk_testkit::with_paused_time(rtk_testkit::boxed(|| super::large_snapshot(env))).await;
         }
     }
 
     #[tokio::test]
     async fn postgres() {
         if let Some(env) = super::Env::new(super::Backend::Postgres).await {
-            rtk_testkit::with_paused_time(super::large_snapshot(env)).await;
+            rtk_testkit::with_paused_time(rtk_testkit::boxed(|| super::large_snapshot(env))).await;
         }
     }
 }
@@ -861,7 +862,11 @@ async fn mixed_resume(env: Env) {
 async fn resumes_distance(env: Env) {
     const AWAY: Duration = Duration::from_millis(120);
     let f_org = Org::new(false);
-    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    // The final batch crosses the 32-space boundary. Give the fixture
+    // room to create those spaces before measuring resume responses.
+    let mut options = Start::default();
+    options.rates.space_creation.count = 33;
+    let (_, a, mut fake) = with_fake_peer_options(&env, &f_org, None, options).await;
     let mut carol = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let mut bob = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let own = create_space(&mut bob).await;
@@ -1441,6 +1446,37 @@ async fn room_beside_journals(env: Env) {
     alice.close().await;
     drop(fake);
     a.stop().await;
+}
+
+/// A partner holds a miss of its own as well. The home server waits for that, so a private space there
+/// is answered like a missing one (§13.9).
+async fn real_partner(env: Env) {
+    let pair = Pair::new(&env).await;
+    let mut owner = Client::connect(pair.b.addr, &env.ca, &pair.b_org.identity()).await;
+    let mut outsider = Client::connect(pair.a.addr, &env.ca, &env.org.identity()).await;
+    let private = create_space(&mut owner).await;
+    for space in [private, SpaceId::from_bytes(random16())] {
+        let resume = SessionResume {
+            cursors: vec![Cursor {
+                space,
+                after: Seq(0),
+            }],
+        };
+        for request in [
+            Frame::wrap(0, &read(space)).unwrap(),
+            Frame::wrap(0, &JoinCardRead { space }).unwrap(),
+            Frame::wrap(0, &resume).unwrap(),
+        ] {
+            let what = (space == private, request.op.clone());
+            let request = outsider.corr_frame(request);
+            let answer = outsider.call_frame(request).await;
+            assert_eq!(refused(&answer), Outcome::NotFound, "{what:?}");
+        }
+    }
+    owner.close().await;
+    outsider.close().await;
+    pair.a.stop().await;
+    pair.b.stop().await;
 }
 
 /// How soon the server turns to the next request tells no more of a private space than of a missing one,
@@ -2653,9 +2689,14 @@ async fn order_at_a_peer(env: Env) {
     let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    // The whole pipeline is signed before any acceptance advances the helper's head.
+    let mut link = rtk_proto::ChainLink::GENESIS;
     let frames = (0..10u8)
         .map(|n| {
-            let sent = message(&bob_id, space, 1, &Spec::text(), &[n]);
+            let header =
+                altered_header(&bob_id, space, &Spec::text(), &[n], |h| h.prev_link = link);
+            link = link.next(u64::from(n) + 1, &header).unwrap();
+            let sent = message_with(header, space, 1, &[n]);
             bob.corr_frame(Frame::wrap(0, &sent).unwrap())
         })
         .collect();
@@ -2757,9 +2798,13 @@ async fn unanswered_send(env: Env) {
             Outcome::TargetUnavailable,
         ),
     ];
+    // A delayed handshake must not consume another request's peer lookup window.
+    let mut clients = Vec::new();
+    for id in &ids {
+        clients.push(Client::connect(a.addr, &env.ca, id).await);
+    }
     let mut waiting = Vec::new();
-    for (id, (request, expected)) in ids.iter().zip(requests) {
-        let mut client = Client::connect(a.addr, &env.ca, id).await;
+    for (mut client, (request, expected)) in clients.into_iter().zip(requests) {
         let frame = client.corr_frame(request);
         let corr = client.send_frames(vec![frame]).await[0];
         waiting.push(async move {
@@ -3011,6 +3056,7 @@ async fn peer_upgrade_deadline(env: Env) {
         &[&env.org.anchor, &foreign.anchor],
         "handshake_timeout_ms = 500",
     );
+    common::carry_tenure(&env.path(&site.stores.state), config.parent().unwrap());
     let process = Process::spawn(&config, None, false).await;
     stalled().await;
     let fake = FakePeer::connect(&site, &ca, &cert, key, None).await;

@@ -1068,21 +1068,11 @@ impl ConfigStore {
         )
     }
     fn running_hash() -> Result<[u8; 32]> {
-        use std::io::Read;
         #[cfg(target_os = "linux")]
         let executable = PathBuf::from("/proc/self/exe");
         #[cfg(not(target_os = "linux"))]
         let executable = std::env::current_exe()?;
-        let file = std::fs::File::open(executable)?;
-        if file.metadata()?.len() > 512 * 1024 * 1024 {
-            return Err(Error::malformed("running executable size"));
-        }
-        let mut bytes = Vec::new();
-        file.take(512 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > 512 * 1024 * 1024 {
-            return Err(Error::malformed("running executable size"));
-        }
-        Ok(rtk_crypto::sha256(&bytes))
+        crate::process::file_digest(std::fs::File::open(executable)?)
     }
 
     /// Without a published artifact return only the running identity and obligations.

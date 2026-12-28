@@ -39,6 +39,12 @@ pub struct BackupMetadata {
     /// This principal's external-key bindings (§4.11), as this endpoint installed them.
     pub bindings: Vec<crate::identity_bindings::StoredBinding>,
     pub consent: Option<rtk_proto::ConsentManifest>,
+    /// What this principal's sealed consent statements say. Its journal has the statements
+    /// themselves, so what is decided there counts again on a device that restores this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openings: Vec<rtk_proto::ConsentOpening>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) blocks: Vec<crate::blocks::Refusal>,
     pub consent_generation: u64,
     pub policy_generation: rtk_types::Generation,
     /// The last checkpoint each peer device was compared at, in every space.
@@ -468,7 +474,9 @@ impl Endpoint {
                     }
                 }
             }
-            let consent = restore_consent(ctx, metadata.consent)?;
+            // First, so that what the backup restricts is added to what the controllers decided.
+            crate::openings::take(ctx, &metadata.openings)?;
+            let consent = restore_consent(ctx, metadata.consent, metadata.blocks)?;
             let came = restore_history(ctx, history, expires)?;
             let messages = came.values().sum::<u64>() as usize;
             let mut spaces = metadata.contents;
@@ -637,6 +645,7 @@ fn restore_contacts(
 fn restore_consent(
     ctx: &mut crate::endpoint::Ctx<'_>,
     manifest: Option<rtk_proto::ConsentManifest>,
+    blocks: Vec<crate::blocks::Refusal>,
 ) -> Result<bool> {
     let Some(manifest) = manifest else {
         return Ok(false);
@@ -648,16 +657,19 @@ fn restore_consent(
     let seen = crate::governance::highest_narrowing(ctx, manifest.principal)?;
     let kind = ctx.identity()?.credential.statement.kind;
     let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, kind, seen, ctx.now)?;
-    if let Some(restored) = restored {
-        crate::governance::publish_narrowing(ctx, held.as_ref(), &restored)?;
-        // No device decided these now: what the controllers lifted since stays lifted
-        // ([`crate::blocks`]).
-        crate::consent_review::denied_here(ctx, held.as_ref(), &restored)?;
-        ctx.tx.put(
-            crate::store::kind::SINGLETON,
-            b"consent-manifest",
-            &restored,
-        )?;
+    if let Some(restored) = &restored {
+        crate::governance::publish_narrowing(ctx, held.as_ref(), restored)?;
+        crate::consent_review::denied_here(ctx, held.as_ref(), restored)?;
+        ctx.tx
+            .put(crate::store::kind::SINGLETON, b"consent-manifest", restored)?;
+    }
+    // Another device can have made the same refusal independently, even if the
+    // manifest itself did not change.
+    let changed = match restored.as_ref().or(held.as_ref()) {
+        Some(current) => crate::blocks::restore(ctx, blocks, &manifest, current)?,
+        None => false,
+    };
+    if changed || restored.is_some() {
         if let Err(outcome) = crate::receive::verdict(crate::identity_journal::settle(ctx))? {
             tracing::warn!(target: "rtk_sdk", %outcome, "whether a restored block was lifted is decided later");
         }
@@ -799,6 +811,8 @@ fn build(
         bindings: crate::identity_bindings::export(ctx)?,
         consent_generation: consent.as_ref().map_or(0, |m| m.version),
         consent,
+        openings: crate::openings::all(ctx)?,
+        blocks: crate::blocks::backup(ctx)?,
         policy_generation: record.policy.generation,
         verification,
         at: ctx.now,

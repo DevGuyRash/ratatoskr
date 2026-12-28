@@ -839,3 +839,34 @@ async fn time_passes_beside_the_brokers_own_feeds() {
         }
     }
 }
+
+/// The service can collect its Welcome and speak while the attacher is stopped.
+/// Retrying the handoff must not mistake that speech for a previous stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn activity_before_the_attacher_resumes_counts_as_joining() {
+    let _serial = SERIAL.lock().await;
+    let clock = world::OffsetClock::default();
+    let s = Scenario::invited(Arc::new(clock.clone())).await;
+    s.bridge.serve_handoffs(s.space).await.unwrap();
+    let stop = "bridge.attach.welcomed";
+    rtk_env::failpoints::set(stop, rtk_env::failpoints::Action::Error);
+    let stopped = drive(&s, &s.attacher).await;
+    rtk_env::failpoints::remove(stop);
+    assert!(stopped.is_err() && !s.attacher.admitted().await.unwrap());
+
+    assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
+    s.says(&s.member, &s.m, "here").await;
+    s.a.read_through(s.space, sdk::WAIT).await.unwrap();
+    let alice = &s.alice.endpoint;
+    assert!(
+        alice
+            .heard_bridge_this_stay(s.space, s.member.principal)
+            .await
+            .unwrap()
+    );
+    assert!(drive(&s, &s.attacher).await.unwrap());
+    s.settled().await;
+    assert!(attach::has_come(alice, &s.attacher).await.unwrap());
+    clock.advance(rtk_types::DurationMs::from_hours(25));
+    assert!(!attach::never_came(alice, &s.attacher).await.unwrap());
+}

@@ -133,16 +133,12 @@ mod implementation {
             if let Some(live) = &self.behalf {
                 live.require_active()?;
             }
-            // A withdrawn mechanism is refused at every use (§23.4).
-            self.endpoint
-                .require_mechanisms(crate::ops::withdrawal::use_mechanisms(&clause.form)?)
-                .await
-                .map_err(domain)?;
             crate::secret_state::require_not_ended(&self.state_dir, self.record.policy.handle)?;
             crate::bound_use::require_path(
                 &self.endpoint,
                 self.record.space,
                 clause,
+                self.record.policy.budget.mode,
                 self.enforcement,
             )
             .await?;

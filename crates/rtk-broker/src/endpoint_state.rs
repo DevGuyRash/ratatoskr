@@ -4,7 +4,7 @@ use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Frame, Scope, Signed, Statement};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
+use rtk_types::{Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -137,7 +137,7 @@ where
         drop(guard);
         let mut epochs = Vec::new();
         for (space, epoch) in &local.epochs {
-            epochs.push(observe_epoch(shared, *space, caller.device, *epoch).await?);
+            epochs.push(observe_epoch(shared, *space, caller, *epoch).await?);
         }
         let evidence = StartupEvidence {
             device: local.device,
@@ -219,7 +219,7 @@ where
 async fn observe_epoch<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
-    device: DeviceId,
+    caller: &crate::Caller,
     local: u64,
 ) -> BrokerResult<EpochObservation>
 where
@@ -238,9 +238,15 @@ where
         Err(BrokerError::Refused(Outcome::NotFound)) => return Ok(unknown),
         roster => roster?,
     };
+    // Startup precedes reading the commit that confirms a rotation. Match the
+    // space reader's keys for both the current stay and a stay that ended.
+    let device = caller.device;
+    let matches = |entry: &crate::wire::RosterEntry| {
+        entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
+    };
     let read = primary.read_cursor(space, device).await?.unwrap_or(Seq(0));
     // A stay it has not read to its end comes first, also when it was added again since.
-    let member = roster.members.get(&device);
+    let member = roster.members.get(&device).filter(|entry| matches(entry));
     let left = match roster.departed.get(&device) {
         Some(left) => Some(left.clone()),
         None if member.is_none_or(|entry| read < entry.joined_at) => primary
@@ -250,6 +256,7 @@ where
             .transpose()?,
         None => None,
     };
+    let left = left.filter(|left| matches(&left.entry));
     let (joined_at, until) = match (&left, member) {
         (Some(left), _) if read < left.until => (left.entry.joined_at, Some(left.until)),
         (_, Some(entry)) => (entry.joined_at, None),

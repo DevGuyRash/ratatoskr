@@ -662,7 +662,7 @@ pub(crate) fn dispatch_consent(
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
     let mut world = dispatch_world(ctx, record, sender, header.thread, op)?;
-    let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
+    let mut rules = crate::consent::for_decision(ctx)?;
     // Consent is what a principal accepts from others (§12.9), and the operator's allow-list says
     // what its endpoint executes for them. A request of its own, such as the use of a secret, a
     // notice or a link it creates, is its own act: authority, approvals and its executor's checks
@@ -674,23 +674,17 @@ pub(crate) fn dispatch_consent(
         Some(_) if header.sender_device != ctx.inner.device => true,
         Some(delegate) => !crate::local_delegate::may_use_secrets(ctx, delegate, op)?,
     };
-    if sender == ctx.principal()? && !delegated {
+    let own = sender == ctx.principal()? && !delegated;
+    if own {
         // The principal is its own org, whether or not an agent policy names one: an
         // external (E3) act of its own is not another org's.
         let own = identity.credential.statement.org;
-        let policy = policy.get_or_insert_with(Default::default);
+        let policy = rules.policy.get_or_insert_with(Default::default);
         policy.operation_allow_list.insert(op.to_owned());
         policy.own_org = Some(own);
         world.sender_org = Some(own);
     }
-    Ok(rtk_policy::evaluate_private_consent(
-        ctx.now,
-        manifest.as_ref(),
-        rtk_proto::ConsentAction::Dispatch,
-        &world,
-        identity.credential.statement.kind,
-        policy.as_ref(),
-    ))
+    rules.evaluate(ctx, rtk_proto::ConsentAction::Dispatch, &world, own)
 }
 
 /// Step 4 (§6.4): the capability token against effective authority for this operation and
@@ -2002,11 +1996,17 @@ fn process_delivery(
         expired_undelivered: false,
     };
     if header.statement.sender_device == ctx.inner.device {
-        own_delivery(ctx, &record, &annotation, &header)?;
+        own_delivery(ctx, &record, &annotation, &header, deliver.mls)?;
         return Ok(Processed::Done(quiet));
     }
+    // An Add before our removal needs its admission control even while leaving.
+    let possible_admission = record.state == SpaceState::Leaving
+        && header.statement.kind == rtk_types::Kind::Control
+        && header.statement.op_class == OpClass::Inform
+        && !deliver.mls.is_empty();
     if matches!(record.state, SpaceState::Leaving | SpaceState::Removed)
         && header.statement.op_class != OpClass::Membership
+        && !possible_admission
     {
         return Ok(Processed::Done(quiet));
     }
@@ -2156,6 +2156,7 @@ fn own_delivery(
     record: &SpaceRecord,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
+    mls: Vec<u8>,
 ) -> Result<()> {
     // Signed with this device's key then, which a rotation may have replaced since (§4.5).
     if !crate::device_rotation::own_keys(ctx)?
@@ -2167,6 +2168,7 @@ fn own_delivery(
     let id = outbox::OutboxId(header.statement.idempotency_key.0);
     match outbox::load(ctx.tx, id)? {
         Some(entry) if record.state != SpaceState::Rejoining => {
+            let entry = outbox::restore_sequenced(ctx, entry, header, mls)?;
             settle_own(ctx, entry, annotation.clone())?;
         }
         Some(_) => {}
@@ -2406,6 +2408,13 @@ pub(crate) fn accept_entry(
                 if let Some(outcome) = outcome {
                     let me = identity.certificate.statement.principal;
                     crate::derivation::generation_seen(ctx, entry.space, me, &body)?;
+                    // The same denied row as every other member keeps: no content.
+                    let key = seq_key(message.space, message.seq);
+                    if let Some(mut row) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)? {
+                        row.status = MessageStatus::Denied(outcome.clone());
+                        ctx.tx.put(kind::MESSAGE, &key, &row)?;
+                        ctx.tx.clear_secret(kind::MESSAGE, &key)?;
+                    }
                     return refuse_own(ctx, entry, statement.seq, &header, outcome);
                 }
             }
@@ -2415,10 +2424,7 @@ pub(crate) fn accept_entry(
     if let EntryKind::Commit(purpose) = &entry.kind
         && let space::CommitPurpose::Add { consent, .. } = &**purpose
     {
-        ctx.tx.delete(
-            "identity-join-permission",
-            &crate::native_broker::permission_key(consent)?,
-        )?;
+        space::release_admission(ctx.tx, consent)?;
     }
     entry.state = EntryState::Accepted {
         seq: statement.seq,
@@ -2467,6 +2473,7 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::delegate::CONTROL,
             crate::derivation::CONSENT_CONTROL,
             crate::derivation::WIDENING_CONTROL,
+            crate::derivation::RELAX_CONTROL,
             crate::effect::DISCLOSURE_CONTROL,
             crate::effect::RECONCILIATION_CONTROL,
             crate::egress::LINK_CREATED_CONTROL,
@@ -2741,6 +2748,38 @@ fn foreign_delivery(
             )?));
         }
     };
+    let waiting_control = matches!(&opened.body().payload,
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+            if name == space::ADMISSION_CONTROL);
+    if record.state == SpaceState::Leaving {
+        // Keep only the checked evidence for the following commit. Leave
+        // the control out of history, dispatch and receipts.
+        if waiting_control {
+            match at_time(ctx, at, |ctx| validate_opened(ctx, record, opened, &sender))? {
+                Ok(validated) => {
+                    if let Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) =
+                        &validated.body().payload
+                    {
+                        space::record_admission_data(
+                            ctx,
+                            space_id,
+                            sender.device,
+                            (seq, at),
+                            body,
+                        )?;
+                    }
+                }
+                Err(Outcome::PolicyInputStale) => return Ok(Processed::Wait),
+                Err(_) => {}
+            }
+        }
+        return Ok(Processed::Done(DeliveryReport {
+            message,
+            receipts: Vec::new(),
+            denial: None,
+            expired_undelivered: false,
+        }));
+    }
     let mut receipts = vec![device_receipt(
         ctx,
         ReceiptKind::DeliveredToEndpoint,
@@ -2811,9 +2850,6 @@ fn foreign_delivery(
             receipts,
         )?));
     }
-    let waiting_control = matches!(&opened.body().payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == space::ADMISSION_CONTROL);
     // A mismatched header cannot tell us whether the opening contains a timed key.
     let timed = opened.body().has_timed_attachments();
     let at = annotation.statement.delivered_at;
@@ -3011,6 +3047,8 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
         record.mls.clear();
         ctx.tx.put(kind::MESSAGE, &key, &record)?;
         ctx.tx.clear_secret(kind::MESSAGE, &key)?;
+        crate::ops::directed(ctx, record.reference())?;
+        crate::quorum::forget(ctx, record.reference())?;
         crate::burn::derived(ctx.tx, &original, body.as_ref())?;
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
         if original.has_content() && original.header.statement.sender_device != ctx.inner.device {

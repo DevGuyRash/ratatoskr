@@ -158,11 +158,15 @@ async fn a_session_that_runs_out_does_not_say_what_became_of_a_message() {
     tokio::time::sleep(std::time::Duration::from_millis(last_second)).await;
     let gap = Held::at(TAKEN, 2_500);
     let sent = client.corr_frame(request.clone());
-    let answer = client.call_frame(sent).await;
+    let corr = client.send_frames(vec![sent]).await[0];
+    let answer = client.response(corr).await;
     assert_eq!(held(&env, space).await, before + 1, "it was stored in time");
     assert!(client.expires <= now(), "and the session ran out");
     drop(gap);
-    assert_eq!(refused(&answer), UNKNOWN);
+    // The WebSocket expiry timer can close the connection before dispatch answers.
+    if let Some(answer) = answer {
+        assert_eq!(refused(&answer), UNKNOWN);
+    }
     first_answer(&env, &broker, &id, request, space).await;
     broker.stop().await;
 }
@@ -343,19 +347,67 @@ async fn a_lost_hook_declaration_is_unknown_and_the_registration_exists() {
     broker.stop().await;
 }
 
+/// A retryable failure in one local space must reach the client even when another subscription stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_resume_reports_a_lost_subscription() {
+    use rtk_proto::{Cursor, SessionResume};
+    use rtk_types::Seq;
+
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &id).await;
+    let (first, a) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (second, b) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &id).await;
+    resume(&mut bob, first, a).await;
+    let request = SessionResume {
+        cursors: vec![
+            Cursor {
+                space: first,
+                after: Seq(a),
+            },
+            Cursor {
+                space: second,
+                after: Seq(b),
+            },
+        ],
+    };
+    // Only the second space needs to submit a new subscription to its actor.
+    let point = "broker.before_subscribe";
+    failpoints::set(point, Action::Error);
+    let reply = bob.call(&request).await;
+    failpoints::remove(point);
+    assert_eq!(refused(&reply), Outcome::TargetUnavailable);
+
+    send_text(&mut alice, second, 1, b"catch up").await;
+    resume(&mut bob, second, b).await;
+    assert_seqs(
+        &items_through(&mut bob, b + 1, WAIT).await,
+        &broker.key,
+        &[b + 1],
+    );
+    send_text(&mut alice, second, 1, b"live").await;
+    assert_seqs(
+        &items_through(&mut bob, b + 2, WAIT).await,
+        &broker.key,
+        &[b + 2],
+    );
+    bob.close().await;
+    alice.close().await;
+    broker.stop().await;
+}
+
 /// Pause inside the store after durability and before its acknowledgement.
 async fn lose_log_answer(env: &Env, sender: &mut Client, space: SpaceId, frame: Frame) -> Frame {
     const POINT: &str = "sequenced.after_commit";
     let before = held(env, space).await;
     let pause = failpoints::pause(POINT);
     let corr = sender.send_frames(vec![frame]).await[0];
-    tokio::time::timeout(WAIT, async {
-        while !pause.entered() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    paused(&pause).await;
     assert_eq!(held(env, space).await, before + 1);
     pause.fail();
     sender.response(corr).await.unwrap()

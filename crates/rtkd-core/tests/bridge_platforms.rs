@@ -1416,17 +1416,31 @@ async fn github() {
     r.shows("still here").await;
     vouched(&r).await;
     // Someone who joins now never saw the attachment announced, and is handed it with the space.
-    let (late, _late_client) = r.base.late_member(r.base.space).await;
+    let (late, late_client) = r.base.late_member(r.base.space).await;
     let signed = serde_json::json!({"MemberVerified": {"principal": r.base.bob.principal}});
     let told = said_as(&r, &r.base.member, &r.base.m, "github", "43", &signed).await;
     assert!(told.starts_with("member-verified"), "{told}");
-    world::vouched_as(&late, r.base.space, "pay the invoice", &told).await;
+    checked_as(&late, &late_client, r.base.space, "pay the invoice", &told).await;
     r.detach().await;
     r.bridge_is_out().await;
     // Nothing is taken in either: there is nowhere for it to go.
     let late = r.fake.comment("created", known::ISSUE, 505, 42, "too late");
     assert_eq!(late.deliver(&r.ca, &r.url).await, 503);
     r.close().await;
+}
+
+/// What the external message that says `text` is told as once its `reader`, who has no daemon to do
+/// it, has checked who sent it. Until then it carries the word of the member that sealed it alone.
+async fn checked_as(
+    reader: &sdk::Member,
+    client: &rtk_sdk::BrokerClient,
+    space: SpaceId,
+    text: &str,
+    expected: &str,
+) {
+    world::vouched_as(reader, space, text, world::MEMBERS_WORD).await;
+    client.confirm_bridge_messages(space).await.unwrap();
+    world::vouched_as(reader, space, text, expected).await;
 }
 
 /// What a member's daemon lists as attached.
@@ -1488,9 +1502,9 @@ async fn later_member() {
     assert_eq!(listed(&daemon).await, [r.view.registration]);
     world::seals_as_bridge(&base.member, &base.m, space, base.platform, "from outside").await;
     let bridges = world::bridges_word(base.platform);
-    for reader in [&dora, &base.carol] {
-        world::vouched_as(reader, space, "from outside", &bridges).await;
-    }
+    // Dora's daemon checks the bridge's claim by itself.
+    world::vouched_as(&dora, space, "from outside", &bridges).await;
+    checked_as(&base.carol, &base.c, space, "from outside", &bridges).await;
     worker.shutdown().await;
     daemon.close().await;
     r.close().await;
