@@ -330,9 +330,11 @@ pub(crate) fn for_decision(ctx: &Ctx<'_>) -> Result<DecisionRules> {
     let (mut manifest, policy) = crate::ops::consent_config(ctx.tx)?;
     let withdrawn = !usable(ctx)?;
     if withdrawn && let Some(held) = &mut manifest {
-        // A lapsed allowance with a ceiling still asks (§12.9).
+        // Posture governs our own sends and destinations. A lapsed allowance
+        // with a ceiling still asks (§12.9).
         held.rules.retain(|rule| {
-            rule.decision() != rtk_proto::ConsentDecision::Allow
+            rule.action() == ConsentAction::SpacePosture
+                || rule.decision() != rtk_proto::ConsentDecision::Allow
                 || rule.ceiling().is_some() && !rtk_policy::consent_rule_live(rule, ctx.now)
         });
     }
