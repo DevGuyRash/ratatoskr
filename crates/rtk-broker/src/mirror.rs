@@ -693,12 +693,6 @@ pub(crate) fn boundary(step: &str) -> BrokerResult<()> {
         .map_err(|_| BrokerError::Failed("interrupted partner restore"))
 }
 
-/// Uncertain requests enter the journal before the broker serves (§19 step 4). A cluster grants no
-/// lease for that until its members serve.
-pub(crate) fn needs_single_lease() -> BrokerError {
-    BrokerError::Config("a Raft cluster cannot finish a partner return. Stop the other members, take [lease] out of this broker's configuration, finish the return and start it once. Then stop it and put [lease] back".into())
-}
-
 /// Recover the two journals into the configured stores without starting the broker or
 /// claiming its state. The normal restore path still decides whether it can serve (§19).
 /// A partial or incorrect peer response never modifies either destination.
@@ -715,9 +709,6 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
         return Err(BrokerError::Config(
             "recover only into a stopped backup copy".into(),
         ));
-    }
-    if matches!(config.lease, crate::config::LeaseConfig::Raft { .. }) {
-        return Err(needs_single_lease());
     }
     let file = config.journal.witnessing.as_ref().ok_or_else(|| {
         BrokerError::Config(
@@ -1062,61 +1053,113 @@ async fn restore<J: rtk_store::JournalStore>(
     source: Reader,
     journals: [J; 2],
 ) -> BrokerResult<()> {
+    use crate::partner_return::{self, Step};
     let holder = keys.broker_id();
-    for (kind, end) in streams(heads) {
+    let evidence = &journals[1];
+    let advanced = || {
+        BrokerError::Config("the store has advanced. If an earlier resume was interrupted after filling the journals, retry plain resume without --from-peer or --from-mirror".into())
+    };
+    // The records of returns come first: whoever starts these stores without the note finds there
+    // that they may be filled in part. Older records precede the new one, as in the partner's copy.
+    let own = (true, Scope::Deployment);
+    let returns = streams(heads)
+        .find(|(kind, end)| (*kind, end.scope) == own)
+        .unwrap_or((true, JournalHead::genesis(Scope::Deployment)));
+    // An unfinished return leaves records that no partner has.
+    let open = matches!(
+        partner_return::last(evidence).await?,
+        Some(Step::Begun(_) | Step::Filled)
+    );
+    let entries = || streams(heads).filter(move |(kind, end)| (*kind, end.scope) != own);
+    // Check every scope before the first write, so that a store of another history stays as it is.
+    for (kind, end) in std::iter::once(returns).chain(entries()) {
         let db = &journals[usize::from(kind)];
-        let mut current = db.head(end.scope).await?;
-        if current.position > end.position || current.generation > end.generation {
-            return Err(BrokerError::Config("the store has advanced. If an earlier resume was interrupted after filling the journals, retry plain resume without --from-peer or --from-mirror".into()));
+        let current = db.head(end.scope).await?;
+        let records = (kind, end.scope) == own;
+        if current.position > end.position && !(records && open)
+            || current.generation > end.generation && !records
+        {
+            return Err(advanced());
         }
-        if current.position > 0 {
-            let sealed: Signed<Sealed> =
-                decode(&source.read(kind, end.scope, current.position)?)?;
-            if sealed.verify(&keys.verifying_key())?.head.hash != current.hash {
-                return Err(invalid());
-            }
+        let shared = current.position.min(end.position);
+        if shared == 0 {
+            continue;
         }
-        while current.position < end.position {
-            let next = current.position + 1;
-            let entry = opened(
-                keys,
-                kind,
-                current,
-                end,
-                &source.read(kind, end.scope, next)?,
-            )?;
-            let lease = rtk_store::SequencerLease::new(entry.generation(), holder);
-            if current.generation != lease.generation || current.position == 0 {
-                db.advance_generation(end.scope, lease.generation, holder)
-                    .await?;
-                boundary("generation")?;
-            }
-            let result = db
-                .append_cas(
-                    end.scope,
-                    next,
-                    lease,
-                    current.hash,
-                    entry.dedup_key(),
-                    entry.body().to_vec(),
-                )
-                .await?;
-            current = match result {
-                rtk_store::AppendOutcome::Committed(head) => head,
-                rtk_store::AppendOutcome::Deduplicated(prior) => prior.head(),
-            };
-            boundary(if kind { "evidence" } else { "authority" })?;
-            if current != entry.head() {
-                return Err(invalid());
-            }
-        }
-        if current.generation < end.generation || end.position == 0 {
-            db.advance_generation(end.scope, end.generation, holder)
-                .await?;
-        }
-        if db.head(end.scope).await? != end {
+        let hash = if shared == current.position {
+            current.hash
+        } else {
+            db.read_from(end.scope, shared, 1)
+                .await?
+                .first()
+                .ok_or_else(invalid)?
+                .head()
+                .hash
+        };
+        let sealed: Signed<Sealed> = decode(&source.read(kind, end.scope, shared)?)?;
+        if sealed.verify(&keys.verifying_key())?.head.hash != hash {
             return Err(invalid());
         }
+    }
+    if evidence.head(Scope::Deployment).await?.position < returns.1.position {
+        fill(keys, &source, evidence, returns).await?;
+    }
+    partner_return::record(evidence, holder, partner_return::begun(heads)?).await?;
+    boundary("begun")?;
+    for (kind, end) in entries() {
+        fill(keys, &source, &journals[usize::from(kind)], (kind, end)).await?;
+    }
+    partner_return::record(evidence, holder, Step::Filled).await
+}
+
+/// Extend one scope of `db` with the verified entries of `source` through `end`.
+async fn fill<J: rtk_store::JournalStore>(
+    keys: &BrokerKeys,
+    source: &Reader,
+    db: &J,
+    (kind, end): (bool, JournalHead),
+) -> BrokerResult<()> {
+    let holder = keys.broker_id();
+    let mut current = db.head(end.scope).await?;
+    while current.position < end.position {
+        let next = current.position + 1;
+        let entry = opened(
+            keys,
+            kind,
+            current,
+            end,
+            &source.read(kind, end.scope, next)?,
+        )?;
+        let lease = rtk_store::SequencerLease::new(entry.generation(), holder);
+        if current.generation != lease.generation || current.position == 0 {
+            db.advance_generation(end.scope, lease.generation, holder)
+                .await?;
+            boundary("generation")?;
+        }
+        let result = db
+            .append_cas(
+                end.scope,
+                next,
+                lease,
+                current.hash,
+                entry.dedup_key(),
+                entry.body().to_vec(),
+            )
+            .await?;
+        current = match result {
+            rtk_store::AppendOutcome::Committed(head) => head,
+            rtk_store::AppendOutcome::Deduplicated(prior) => prior.head(),
+        };
+        boundary(if kind { "evidence" } else { "authority" })?;
+        if current != entry.head() {
+            return Err(invalid());
+        }
+    }
+    if current.generation < end.generation || end.position == 0 {
+        db.advance_generation(end.scope, end.generation, holder)
+            .await?;
+    }
+    if db.head(end.scope).await? != end {
+        return Err(invalid());
     }
     Ok(())
 }

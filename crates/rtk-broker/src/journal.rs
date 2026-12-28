@@ -1168,10 +1168,24 @@ where
         &self,
         restored: bool,
         embedded: bool,
-        partner_return: bool,
+        noted: bool,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
-    ) -> BrokerResult<(RestoreReport, BTreeMap<SpaceId, Vec<RequestId>>)> {
+    ) -> BrokerResult<(RestoreReport, Option<BTreeMap<SpaceId, Vec<RequestId>>>)> {
+        use crate::partner_return::{self, Step};
+        // The note names the positions that a partly filled journal has to reach. Without it only a
+        // return that filled both journals can go on (§19 step 4).
+        let step = partner_return::last(&self.evidence).await;
+        if let Ok(Some(begun @ Step::Begun(_))) = step {
+            let known = match witnessed {
+                Some(heads) if noted => partner_return::begun(heads)? == begun,
+                _ => false,
+            };
+            if !known {
+                return Err(partner_return::unfinished());
+            }
+        }
+        let partner_return = noted || matches!(step, Ok(Some(Step::Filled)));
         let registry = self.registry().await?;
         let mut failures = Vec::new();
         let mut healths = Vec::new();
@@ -1235,7 +1249,9 @@ where
                     }
                     Some(Some(head)) => self.repair_scope(kind, scope, Some(*head)).await,
                     None => {
-                        if anchors_required {
+                        // The records of returns are this server's own notes to itself.
+                        let records = (kind, scope) == (JournalKind::Evidence, Scope::Deployment);
+                        if anchors_required && !records {
                             unwitnessed.push((kind, scope));
                         }
                         self.repair_scope(kind, scope, None).await
@@ -1311,6 +1327,10 @@ where
         } else {
             ServingMode::FailClosed
         };
+        if mode == ServingMode::Serving {
+            // Nobody knows then whether marks are missing.
+            step?;
+        }
         *self.refusal.write().unwrap_or_else(|e| e.into_inner()) = decision.refusal();
         // Evidence gaps are marked exactly when the execution-evidence journal cannot be shown
         // complete (§19 step 4), not because the authority journal could not.
@@ -1366,7 +1386,7 @@ where
                 // `crate::kt::recover` decides, once the journals are repaired.
                 kt_complete: false,
             },
-            pending,
+            partner_return.then_some(pending),
         ))
     }
 
@@ -1446,7 +1466,27 @@ where
         Ok(spaces)
     }
 
-    /// The recovery note stays in place through every append and apply. On
+    /// Record how far a return from a partner came, and apply it.
+    pub(crate) async fn record_return(
+        &self,
+        holder: rtk_proto::BrokerId,
+        step: crate::partner_return::Step,
+    ) -> BrokerResult<()> {
+        self.ensure_registered(JournalKind::Evidence, Scope::Deployment)
+            .await?;
+        crate::partner_return::record(&self.evidence, holder, step).await?;
+        replay_journal(
+            &self.primary,
+            &self.evidence,
+            JournalKind::Evidence,
+            Scope::Deployment,
+            &apply_evidence::<P::ApplyTxn>,
+        )
+        .await
+        .map_err(journal_error)
+    }
+
+    /// The return stays open in the journal through every append and apply. On
     /// restart replay promotes committed batches before choosing what remains.
     pub(crate) async fn journal_gaps(
         &self,
@@ -2212,6 +2252,12 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
                     store_encode(&report)?,
                 )
                 .await;
+        }
+        if crate::partner_return::step_of(entry)
+            .map_err(store_invalid)?
+            .is_some()
+        {
+            return Ok(());
         }
         if let Some(requests) = gap_record(entry).map_err(store_invalid)? {
             return rtk_store::apply_evidence_gaps(tx, &requests).await;

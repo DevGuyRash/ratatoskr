@@ -388,10 +388,10 @@ where
             tracker.clone(),
         );
         let pending = self.state_dir.join(crate::mirror::PENDING);
-        let partner_return = pending
+        let noted = pending
             .try_exists()
             .map_err(|e| BrokerError::Config(e.to_string()))?;
-        if partner_return {
+        if noted {
             let recovered = crate::mirror::read_heads(&pending).map_err(|_| {
                 BrokerError::Config("cannot read partner-recovery.rce. Restore the intact recovery note or repeat the return on a fresh backup copy".into())
             })?;
@@ -410,18 +410,19 @@ where
             .restore(
                 self.restored,
                 self.embedded,
-                partner_return,
+                noted,
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )
             .await?;
         let gap_report = self.state_dir.join(crate::mirror::GAP_REPORT);
-        if partner_return
-            || !report.evidence_gaps.is_empty()
-                && (self.restored
-                    || gap_report
-                        .try_exists()
-                        .map_err(|e| BrokerError::Config(e.to_string()))?)
+        let listed = gap_report
+            .try_exists()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        // Only journals that are whole can show that a list has become empty.
+        if pending_gaps.is_some()
+            || listed && report.mode == ServingMode::Serving
+            || !report.evidence_gaps.is_empty() && (self.restored || listed)
         {
             let mut list = String::new();
             for (space, gap) in &report.evidence_gaps {
@@ -627,10 +628,18 @@ where
             return Err(error);
         }
         let begin = async {
+            use crate::partner_return::Step;
+            let holder = shared.broker_id();
+            let returned = pending_gaps.filter(|_| report.mode == ServingMode::Serving);
+            if returned.is_some() {
+                // From here on every directory with these stores can finish the return.
+                shared.journals.record_return(holder, Step::Filled).await?;
+            }
             let begun = crate::tenure::begin(&shared, self.restored).await?;
-            if partner_return && report.mode == ServingMode::Serving {
+            if let Some(pending_gaps) = returned {
                 if !begun && !pending_gaps.is_empty() {
-                    return Err(crate::mirror::needs_single_lease());
+                    let requests = pending_gaps.values().map(Vec::len).sum();
+                    return Err(crate::partner_return::needs_majority(requests));
                 }
                 crate::mirror::boundary("reported")?;
                 for (space, requests) in pending_gaps {
@@ -642,7 +651,13 @@ where
                 }
                 // No publisher or client runs until every mark is replayable.
                 crate::mirror::boundary("marked")?;
+                shared.journals.record_return(holder, Step::Closed).await?;
                 std::fs::remove_file(&pending)
+                    .or_else(|error| match error.kind() {
+                        // Another directory began this return.
+                        std::io::ErrorKind::NotFound => Ok(()),
+                        _ => Err(error),
+                    })
                     .and_then(|()| rtk_crypto::private_fs::sync_directory(&shared.state_directory))
                     .map_err(|e| BrokerError::Config(format!(
                         "cannot retire partner-recovery.rce: {e}. Repair the state directory and retry ordinary startup"
