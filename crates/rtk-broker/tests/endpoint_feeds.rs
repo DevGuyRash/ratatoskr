@@ -547,8 +547,6 @@ async fn feed_visibility_is_bounded_until_every_space_is_known() {
                     primary.hold_next_register_read(space),
                 ]
             });
-            let until = tokio::time::Instant::now() + WAIT;
-            loop {
                 let start = tokio::time::Instant::now();
                 let answer = tokio::time::timeout(WAIT, async {
                     if burn {
@@ -568,21 +566,7 @@ async fn feed_visibility_is_bounded_until_every_space_is_known() {
                 .await
                 .unwrap();
                 assert!(start.elapsed() >= Duration::from_millis(250));
-                // On a busy machine the roster can come too late for a definite no.
-                if !stalled && answer == Outcome::TargetUnavailable {
-                    assert!(tokio::time::Instant::now() < until, "no definite answer");
-                    continue;
-                }
-                assert_eq!(
-                    answer,
-                    if stalled {
-                        Outcome::TargetUnavailable
-                    } else {
-                        Outcome::NotFound
-                    }
-                );
-                break;
-            }
+                assert_eq!(answer, Outcome::NotFound);
             if let Some(barriers) = barriers {
                 for (mut seen, release) in barriers {
                     seen.try_recv().unwrap();

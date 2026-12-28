@@ -2223,13 +2223,21 @@ where
         false => unanswered(),
     };
     // Session validation is independent of the identifier.
-    let current = session.current(shared, read).await;
+    let query = only_asks(frame.cap.as_str(), &frame.op);
+    let hard_limit = tokio::time::Instant::now() + crate::federation::ANSWER_WAIT + PEER_FLOOR;
+    let current = session.current(shared, read);
+    let current = if query {
+        tokio::time::timeout_at(hard_limit, current).await
+            .unwrap_or_else(|_| Err(BrokerError::refused(Outcome::TargetUnavailable)))
+    } else {
+        current.await
+    };
     let started = tokio::time::Instant::now();
     let partners =
         session.origin.is_none() && shared.federation.as_ref().is_some_and(|f| f.has_partners());
     // No timer may abandon a write or a subscription. Cursor reads bound the
     // local membership lookup separately so a large authorized page can finish.
-    let asked = match only_asks(frame.cap.as_str(), &frame.op) {
+    let asked = match query {
         true => spaces_of(&frame),
         false => None,
     };
@@ -2250,7 +2258,8 @@ where
                 | wire::ops::APPROVAL_CONSUMPTION
         ),
     };
-    let cursor = frame.is::<CursorRead>();
+    let handoff = frame.is::<wire::BridgeHandoffRead>();
+    let private_lookup = matches!(frame.op.as_str(), "endpoint.feeds" | "burn.sync" | wire::ops::BRIDGE_GET);
     let mut held = Held {
         visibility: &visibility,
         abroad: partners
@@ -2294,11 +2303,15 @@ where
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
+            () = tokio::time::sleep_until(hard_limit), if query => {
+                Err(BrokerError::refused(Outcome::TargetUnavailable))
+            }
             stranger = overdue(shared, &session.caller, asked, &visibility, started, started + budget),
-                if lookup && (partners || !cursor) =>
+                if lookup =>
             {
-                // A space that does not exist is found missing before its slow part is reached.
-                Err(if stranger && !partners {
+                // A nonmember can still have an invitation. An incomplete scan cannot
+                // withdraw a question that the controller is deciding.
+                Err(if (stranger || private_lookup) && !partners && !handoff {
                     BrokerError::not_found()
                 } else {
                     BrokerError::refused(Outcome::TargetUnavailable)
@@ -2382,8 +2395,7 @@ impl Visibility {
 }
 
 /// Bound only unresolved visibility. Resolves to whether the roster shows a stranger. A positive
-/// decision leaves the read [`crate::federation::ANSWER_WAIT`] beyond the deadline, even if a later
-/// roster read stalls. A read that hangs for longer gives its places back.
+/// decision retires this privacy timer. The hard limit in dispatch remains in force.
 async fn overdue<P, J>(
     shared: &Shared<P, J>,
     caller: &Caller,
@@ -2396,19 +2408,17 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let hanging = async {
-        tokio::time::sleep_until(deadline + crate::federation::ANSWER_WAIT).await;
-        false
-    };
+    let hanging = std::future::pending();
     // Most answers are there before this is worth asking.
     tokio::time::sleep_until(started + NOT_FOUND_FLOOR).await;
-    if visibility.known() {
-        return hanging.await;
-    }
     let mut asked = futures::stream::iter(spaces)
         .map(|space| crate::endpoint_feeds::is_member(shared, space, caller))
         .buffer_unordered(RESUMES);
     let member = async {
+        rtk_env::failpoints::rendezvous("broker.visibility_roster").await;
+        if visibility.known() {
+            return Some(true);
+        }
         let mut unknown = false;
         while let Some(member) = asked.next().await {
             match member {

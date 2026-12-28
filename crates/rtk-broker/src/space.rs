@@ -1483,7 +1483,6 @@ where
             | Command::IdentityMembership { caller, .. }
             | Command::Commit { caller, .. }
             | Command::Subscribe { caller, .. }
-            | Command::Member { caller, .. }
             | Command::GrantFence { caller, .. }
             | Command::CurrentPolicy { caller, .. }
             | Command::Rights { caller, .. }
@@ -1497,7 +1496,6 @@ where
             | Command::Readmitters { caller, .. }
             | Command::Leave { caller, .. }
             | Command::BridgeHandoff { caller, .. }
-            | Command::BridgeHandoffs { caller, .. }
             | Command::Evidence { caller, .. } => Some(caller),
             _ => None,
         };
@@ -1748,7 +1746,14 @@ where
                 after,
                 reply,
             } => {
-                let _ = reply.send(self.reader(&caller, after).await);
+                let mut reply = reply;
+                tokio::select! {
+                    biased;
+                    () = reply.closed() => {}
+                    result = self.reader(&caller, after) => {
+                        let _ = reply.send(result);
+                    }
+                }
             }
             Command::GrantFence {
                 caller,
@@ -1869,7 +1874,16 @@ where
                 visibility,
                 reply,
             } => {
-                let _ = reply.send(self.bridge_handoffs(&caller, &visibility).await);
+                // This query never mutates the actor. The session owns its deadline.
+                // Even a queued query may already have lost its receiver.
+                let mut reply = reply;
+                tokio::select! {
+                    biased;
+                    () = reply.closed() => {}
+                    result = self.bridge_handoffs(&caller, &visibility) => {
+                        let _ = reply.send(result);
+                    }
+                }
             }
             Command::Readmitters { caller, reply } => {
                 let _ = reply.send(self.readmitters(&caller));
@@ -6686,6 +6700,7 @@ where
         if entitled {
             visibility.established().await;
         }
+        rtk_env::failpoints::rendezvous("broker.handoff_scan").await;
         let mut handoffs = crate::wire::BridgeHandoffs::default();
         let index: BTreeMap<rtk_types::RegistrationId, Timestamp> = self
             .shared

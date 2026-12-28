@@ -119,21 +119,10 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
                 registration: s.id,
                 device: s.alice.device,
             };
-            let until = tokio::time::Instant::now() + sdk::WAIT;
-            loop {
-                let start = tokio::time::Instant::now();
-                let answer = client
-                    .request::<_, rtk_broker::wire::BridgeStatus>(&query, sdk::WAIT)
-                    .await;
-                assert!(start.elapsed() >= std::time::Duration::from_millis(250));
-                let outcome = answer.unwrap_err().outcome();
-                // On a busy machine the roster can come too late for a definite no.
-                if outcome == Outcome::TargetUnavailable && tokio::time::Instant::now() < until {
-                    continue;
-                }
-                assert_eq!(outcome, Outcome::NotFound);
-                break;
-            }
+            let start = tokio::time::Instant::now();
+            let answer = client.request::<_, rtk_broker::wire::BridgeStatus>(&query, sdk::WAIT).await;
+            assert!(start.elapsed() >= std::time::Duration::from_millis(250));
+            assert_eq!(answer.unwrap_err().outcome(), Outcome::NotFound);
         }
     };
     let adoption = until(&s.member.endpoint, || async {
@@ -457,6 +446,43 @@ async fn a_space_without_an_invitation_is_no_fault_of_the_round() {
     let served = s.bridge.serve_handoffs(elsewhere).await.unwrap();
     assert_eq!(served, rtk_bridges::bridge::Handoffs::default());
     assert!(bridge.airlock().await.unwrap().is_empty());
+}
+
+/// A slow handoff lookup must leave a controller's live question alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_invitation_is_still_waiting() {
+    use rtk_broker::wire::{BridgeHandoffRead, BridgeHandoffs};
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    rules(&s, rtk_proto::ConsentDecision::Ask).await;
+    let endpoint = &s.member.endpoint;
+    s.bridge.serve_handoffs(s.space).await.unwrap();
+    let before = endpoint.airlock().await.unwrap();
+    assert_eq!(before.len(), 1);
+
+    // Alice's lookup occupies the actor while the bridge asks again on its own session.
+    let (entered, seen) = tokio::sync::oneshot::channel();
+    let (release, hold) = tokio::sync::oneshot::channel::<()>();
+    rtk_env::failpoints::pause_once("broker.handoff_scan", async move {
+        let _ = entered.send(());
+        let _ = hold.await;
+    });
+    let read = BridgeHandoffRead { space: s.space };
+    let (owner, during) = tokio::join!(s.a.request::<_, BridgeHandoffs>(&read, sdk::WAIT), async {
+        tokio::time::timeout(sdk::WAIT, seen).await.unwrap().unwrap();
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            assert_eq!(s.bridge.serve_handoffs(s.space).await.unwrap_err().0, Outcome::TargetUnavailable);
+            endpoint.airlock().await.unwrap()
+        }).await;
+        let _ = release.send(());
+        observed
+    });
+    owner.unwrap();
+    let still_there: BridgeHandoffs = s.m.request(&read, sdk::WAIT).await.unwrap();
+    assert_eq!(still_there.invitations.len(), 1);
+    let during = during.expect("the undecided lookup must be bounded");
+    assert_eq!(during.len(), 1, "a delay withdrew an outstanding question");
+    assert_eq!(during[0].proposal, before[0].proposal);
 }
 
 /// The invited bridge is no member. It gets what was left for it also when the server takes longer than a
