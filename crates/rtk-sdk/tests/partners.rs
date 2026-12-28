@@ -468,3 +468,57 @@ async fn a_signed_removal_survives_an_older_partner_list() {
     endpoint.trust_partners(Some(removal)).await.unwrap();
     assert!(endpoint.partners().await.unwrap().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_future_partner_list_cannot_prevent_a_signed_removal() {
+    let clock = common::OffClock::default();
+    let home = Pki::new(std::sync::Arc::new(clock.clone()));
+    let partner = home.separate_org(9);
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let endpoint = &alice.endpoint;
+    let list = |partners| {
+        Signed::sign(
+            rtk_sdk::PartnerList {
+                org: home.org,
+                partners,
+                issued_at: home.now(),
+            },
+            &home.root,
+        )
+        .unwrap()
+    };
+    let old = list(vec![file(&partner)]);
+    clock.set(86_400_000);
+    let ahead = list(vec![file(&partner)]);
+    clock.set(0);
+    let refused = endpoint
+        .trust_partners(Some(ahead.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
+    endpoint.trust_partners(Some(old.clone())).await.unwrap();
+    // An installation whose clock was also fast has already remembered the bad date.
+    clock.set(86_400_000);
+    endpoint.trust_partners(Some(ahead)).await.unwrap();
+    clock.set(0);
+    endpoint.trust_partners(None).await.unwrap();
+    assert_eq!(
+        endpoint
+            .trust_partners(Some(old.clone()))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    clock.set(1000);
+    endpoint.trust_partners(Some(list(vec![]))).await.unwrap();
+    assert!(endpoint.partners().await.unwrap().unwrap().is_empty());
+    assert_eq!(
+        endpoint
+            .trust_partners(Some(old))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+}

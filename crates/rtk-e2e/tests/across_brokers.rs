@@ -630,6 +630,13 @@ async fn two_partners(backend: Backend) {
     std::fs::write(&rejected, rtk_codec::to_vec(&old).unwrap()).unwrap();
     let stale = alice.installs(&rejected).await;
     assert_eq!(stale["outcome"], "policy-input-stale", "{stale}");
+    let mut future = list.statement.clone();
+    future.issued_at = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_days(1));
+    let future = rtk_proto::Signed::sign(future, &service.root).unwrap();
+    std::fs::write(&rejected, rtk_codec::to_vec(&future).unwrap()).unwrap();
+    let refused = alice.installs(&rejected).await;
+    assert_eq!(refused["outcome"], "policy-input-stale", "{refused}");
     let mut changed = list.clone();
     changed.statement.issued_at = rtk_types::Timestamp::from_millis(3);
     std::fs::write(&rejected, rtk_codec::to_vec(&changed).unwrap()).unwrap();

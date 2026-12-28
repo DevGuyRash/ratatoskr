@@ -2728,3 +2728,51 @@ mod parties;
 #[cfg(target_os = "linux")]
 #[path = "support/partner_secrets.rs"]
 mod partner_secrets;
+
+/// The partner's log signs two histories, after Bob compared views with somebody of it. His other
+/// spaces, which his daemon reads at every start, are his own server's and go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_forked_log_shuts_nobody_out_of_their_own_server() {
+    logged();
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    talk(&alice, &bob, space).await;
+    let home = own_space(&world, &bob).await;
+    let endpoint = &bob.member.endpoint;
+    let view = alice.member.endpoint.comparison(space).await.unwrap();
+    endpoint.compare_peer(view).await.unwrap();
+    assert_eq!(
+        endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    // The same organization, operator and keys, and another log.
+    let hidden = sdk::system_pki();
+    assert_eq!(hidden.org, world.a_pki.org);
+    for seed in 9201..9240 {
+        let person = sdk::Member::enroll(&hidden, seed, rtk_proto::PrincipalKind::Human).await;
+        let _ = endpoint.record_principal(person.facts.clone()).await;
+        if endpoint.partners().await.unwrap().unwrap()[0].contradicted {
+            break;
+        }
+    }
+    assert!(
+        endpoint.partners().await.unwrap().unwrap()[0].contradicted,
+        "control: the partner's log is known to contradict itself"
+    );
+    assert_eq!(
+        endpoint.space_info(home).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    assert_eq!(
+        endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Contradicted
+    );
+    endpoint.verification_answer(space).await.unwrap();
+    endpoint.contradictions(space).await.unwrap();
+    endpoint.trust_partners(None).await.unwrap();
+    assert_eq!(
+        endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Contradicted
+    );
+    world.close([alice, bob]).await;
+}

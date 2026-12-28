@@ -159,7 +159,25 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     // The newcomer redeems the URL and reads its code. Both daemons restart while it waits.
     let file = guest.state.path().join("captures/url");
     support::private(&file, url.as_bytes());
-    let joining = rtk(&guest, &["join", &format!("@{}", file.display())]).await;
+    let source = format!("@{}", file.display());
+    let (status, reply) = guest.cli(&["join", &source], Some(b"yes\n")).await;
+    assert!(!status.success());
+    assert_eq!(reply["reply"]["outcome"], "ceremony-required");
+    let reason = reply["reply"]["reason"].as_str().unwrap();
+    for detail in [
+        "network address",
+        "ticket in cleartext",
+        "--accept-disclosure",
+    ] {
+        assert!(reason.contains(detail), "{reason}");
+    }
+    let (declined, _) = guest
+        .run_cli(false, &["join", &source], Some(b"no\n"))
+        .await;
+    assert!(!declined.success());
+    let view = rtk(&host, &["link", "get", &link]).await;
+    assert_eq!(view["join"]["redeemers"], json!([]));
+    let joining = rtk(&guest, &["join", "--accept-disclosure", &source]).await;
     let code = joining["code"].as_str().unwrap().to_owned();
     assert_eq!(joining["space"], json!(space));
     // Whoever joins learns whose space it is before anything is decided.
