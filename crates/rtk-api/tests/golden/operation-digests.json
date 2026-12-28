@@ -1314,10 +1314,10 @@
     "schema": "cli.json.secret.backup/2"
   },
   "secret.forward": {
-    "outcomes": "00561db8a21baf59e608612f8d8395fc36b3012c8ad30dc65113107c8da6a8f2",
-    "request": "d5ff2084cfcfedb4efe0e6479fce7058361e860aef158a01fcae6cfad44ba1ad",
-    "response": "818ccb673da22a6c3562d786d5a182fd8a4267523ea1ea44061aa593a9c85330",
-    "schema": "cli.json.secret.forward/2"
+    "outcomes": "0ecc88c4dfa4651897aebcd18f48df0cc0b1a51577326d0e072dad4cedfc419a",
+    "request": "21e14fb6db947eec79590328146079d0c2b5035d9e65e8bf6af1f62dfd4dc04b",
+    "response": "c7e72c7885b601c9bc1d951c0e91ecabc1a3b39cd47cc7256370e533d1d83aa5",
+    "schema": "cli.json.secret.forward/3"
   },
   "secret.get": {
     "outcomes": "e9d6ea1e16acf2dab37831ef7949c5690864004c59df3eeb8b68b0e40bc43e3c",

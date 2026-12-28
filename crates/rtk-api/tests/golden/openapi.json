@@ -31407,10 +31407,15 @@
         "properties": {
           "message": {
             "$ref": "#/components/schemas/MessageRef"
+          },
+          "note": {
+            "description": "What still has to happen before the recipient can use it.",
+            "type": "string"
           }
         },
         "required": [
-          "message"
+          "message",
+          "note"
         ],
         "type": "object"
       },
@@ -69900,7 +69905,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.forward/2"
+                          "const": "cli.json.secret.forward/3"
                         }
                       }
                     }
@@ -69923,11 +69928,12 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing.",
+        "summary": "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing, and the recipient can use it once the giver's device has confirmed that it stands.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.forward/2",
+        "x-rtk-json-capability": "cli.json.secret.forward/3",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "burn-conflicts-retention-floor",
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
