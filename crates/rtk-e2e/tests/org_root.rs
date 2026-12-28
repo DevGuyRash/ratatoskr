@@ -1668,7 +1668,8 @@ async fn a_server_that_reaches_no_authority_does_not_confirm_the_code() {
     rtk_broker::place::declare_copy(&broker).unwrap();
     let running = host(&org).await;
     // `up` itself ends here: the restored server has yet to be told what it lost.
-    home.up(&provision);
+    let up = home.up(&provision);
+    assert_eq!(up["outcome"], "outcome-unknown: evidence-gap", "{up}");
     let note = home.enrollment_note();
     home.stop();
     running.stop().await;
