@@ -905,11 +905,22 @@ fn feed_resumes_after_its_cursor_and_preserves_the_confirmed_high_water_mark() {
         )
         .unwrap()
     };
-    assert_contradicted(resumed.finish_sync(&signed(Seq(9)), &f.broker_public, day(1)));
+    assert_eq!(
+        resumed.finish_sync(&signed(Seq(9)), &f.broker_public, day(1)),
+        Err(Error::Refused(Outcome::BrokerRecordRegressed))
+    );
+    assert_eq!(resumed.confirmed_head(), Some(&first_head.statement));
+    assert!(!resumed.catch_up_ready());
     resumed
         .finish_sync(&signed(Seq(11)), &f.broker_public, day(1))
         .unwrap();
     assert!(resumed.catch_up_ready());
+    assert_eq!(
+        resumed.finish_sync(&signed(Seq(10)), &f.broker_public, day(1)),
+        Err(Error::Refused(Outcome::BrokerRecordRegressed))
+    );
+    assert!(!resumed.catch_up_ready());
+    assert_contradicted(resumed.finish_sync(&signed(Seq(0)), &f.broker_public, day(1)));
 }
 
 #[test]

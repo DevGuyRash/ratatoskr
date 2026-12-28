@@ -351,7 +351,9 @@ Afterwards:
 - Somebody enrolled after the backup goes on, and you can remove them as soon as their daemon was connected once.
 - Make a new backup and a new copy of the heads.
 
-**What members notice.** Their daemons connect again by themselves, and each message from before the backup arrives once. A member who sent or received something after it is told that the server lost part of its record (`broker-record-regressed`). Nothing goes out from that device until its person has taken the loss:
+**What members notice.** Their daemons connect again by themselves, and each message from before the backup arrives once. A device can learn how far the conversation went from the server’s signed list of deletions, even before it receives the last message. If the server now reports a shorter conversation, the device reports `broker-record-regressed`. In `rtk space recovery SPACE`, the missing positions run from the number after `broker` through `held`. Ask the operator whether the server was restored and whether the missing record can come back.
+
+A space loss holds outgoing messages in that space. A device loss holds them in every space. Either stops new E2 and E3 work through this broker until the loss is resolved. If the operator confirms a permanent loss, acknowledge each affected scope separately.
 
 ```sh
 rtk space recovery SPACE                                                     # what was lost, and what to do
@@ -359,6 +361,10 @@ rtk space recover --args '{"step":"acknowledge-regression"}'                 # f
 rtk space recover --args '{"step":"acknowledge-regression","space":"SPACE"}'  # for a space
 rtk confirm PROPOSAL                                                         # shows it, and the code to repeat it with
 ```
+
+Acknowledging a space loss leaves its queued messages here. A longer log alone cannot establish that the missing messages came back. If the device saw only the signed length, it has no copy to compare. Start a new conversation.
+
+**If an earlier build already shows `contradicted`**, check `rtk space recovery SPACE`. Older builds could record `burn head regression` after a restore. Updating does not clear that verdict, and the same warning can also mean the server’s signed time went backwards. Preserve the evidence, check the restore with the operator and compare records with the other members over a separate channel. Follow the contradiction guidance in the report and continue in a new space with the members you trust. Acknowledging a broker loss cannot clear a contradiction.
 
 **A space in which anything was written after the backup cannot go on, also when no person wrote.** The devices of its members compare the log of keys in it by themselves, by default about every half hour while they are online. So only a backup that is minutes old keeps most conversations. The server would give the next message a position under which some members already hold another one, and to them it would look like a server that tells people different things. Nor can members give the server back what it lost: it takes a message only from its sender and at the end of the record. They keep what they hold and go on in a new space, with `rtk dm PRINCIPAL` or `rtk space create`, and say again what the others missed. A space that was made after the backup is lost in the same way.
 
