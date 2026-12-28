@@ -668,7 +668,12 @@ async fn later_heads_under_a_newer_log_name_and_relabelled_or_refenced_heads() {
 
     // A file missing its first entry gets through comparison unless another
     // partner has a genuinely later head or contradicts it.
-    let known = witnessed_pair(&[first], &[later], &key);
+    // Each fixture log declares its witnesses anew, so keep the configured policy.
+    let pair = |authority| rtk_broker::WitnessedHeads {
+        policy: pins.policy.clone(),
+        ..witnessed_pair(&[authority], &[later], &key)
+    };
+    let known = pair(first);
     let bytes = rtk_codec::to_vec(&known).unwrap();
     std::fs::write(&pins.retained_heads, &bytes).unwrap();
     let record = [&(bytes.len() as u32).to_be_bytes()[..], &bytes].concat();
@@ -677,7 +682,7 @@ async fn later_heads_under_a_newer_log_name_and_relabelled_or_refenced_heads() {
     std::mem::swap(&mut swapped.authority, &mut swapped.evidence);
     let mut fenced = first;
     fenced.generation = Generation(1);
-    let refenced = witnessed_pair(&[fenced], &[later], &key);
+    let refenced = pair(fenced);
     for heads in [&known, &swapped, &refenced] {
         std::fs::write(
             folder.join(format!("{name}.rce")),
