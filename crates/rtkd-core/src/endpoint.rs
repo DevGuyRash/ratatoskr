@@ -61,7 +61,7 @@ pub struct EndpointRuntime {
     /// What this endpoint pins, which the agents of its installation pin too.
     trust: Option<TrustAnchors>,
     /// The partner orgs the administrator installed, which its agents trust too (§18.1).
-    partners: Option<Signed<rtk_sdk::PartnerList>>,
+    partners: crate::partners::Listed,
     /// The org's root and authority key, where they replaced those it was founded with (§18.6).
     replaced: Option<Arc<crate::org_root::Reissue>>,
     broker: Arc<Mutex<Option<BrokerSession>>>,
@@ -221,7 +221,7 @@ impl BrokerSession {
         child: Option<std::process::Child>,
         local: Option<LocalBroker>,
         remote: Option<RemoteRoute>,
-        listed: Option<rtk_proto::Signed<rtk_sdk::PartnerList>>,
+        listed: crate::partners::Listed,
     ) -> Self {
         let mut changes = endpoint.changes();
         let worker = Arc::downgrade(&client);
@@ -306,17 +306,25 @@ impl BrokerSession {
 /// Follow the servers of the partner orgs whose spaces this endpoint is in, as soon as something of
 /// one is due, and read the logs of the orgs it shares spaces with, until `client` is gone.
 ///
-/// The `listed` partners count again as soon as a clock that was behind their list's date is right.
+/// Partners whose list was dated ahead of the clock at the start count as soon as that is over.
 async fn with_partners(
     endpoint: Endpoint,
     client: std::sync::Weak<rtk_sdk::BrokerClient>,
-    listed: Option<rtk_proto::Signed<rtk_sdk::PartnerList>>,
+    listed: crate::partners::Listed,
 ) {
     let refused = matches!(
         endpoint.partners().await,
         Ok(Err(Outcome::PolicyInputStale))
     );
-    let mut ahead = listed.filter(|_| refused);
+    let dated = async {
+        if refused && matches!(listed, crate::partners::Listed::Now(_)) {
+            let list = crate::partners::once_dated(|| listed.list(), || endpoint.now()).await;
+            if let Err(error) = crate::partners::trust(&endpoint, list).await {
+                tracing::warn!(outcome = %error.outcome(), "the list of partner organizations was not judged again");
+            }
+        }
+        std::future::pending::<()>().await;
+    };
     let servers = async {
         let mut changes = endpoint.changes();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -330,11 +338,6 @@ async fn with_partners(
             let Some(client) = client.upgrade() else {
                 break;
             };
-            if let Some(list) = ahead.take_if(|list| !list.statement.dated_ahead(endpoint.now()))
-                && let Err(error) = crate::partners::trust(&endpoint, Some(list)).await
-            {
-                tracing::warn!(outcome = %error.outcome(), "the list of partner organizations was not judged again");
-            }
             // The home server relays the questions.
             if asked.is_none_or(|asked| asked.elapsed() >= PARTNER_RETRY)
                 && client.connected(std::time::Duration::ZERO).await.is_ok()
@@ -360,6 +363,7 @@ async fn with_partners(
     tokio::select! {
         () = servers => {}
         () = logs => {}
+        () = dated => {}
     }
 }
 
@@ -677,8 +681,8 @@ impl EndpointRuntime {
                 Err(error) => return Err(error),
             }
         }
-        let partners = crate::partners::installed(state_dir);
-        crate::partners::trust(&endpoint, partners.clone()).await?;
+        let partners = crate::partners::Listed::at_start(state_dir, endpoint.now());
+        crate::partners::trust(&endpoint, partners.list()).await?;
         // A device brings controller keys to its first enrollment. Afterwards it makes none: those
         // its principal's set names may be on another device (§12.9).
         if endpoint.identity().await.is_err() {
@@ -837,8 +841,10 @@ impl EndpointRuntime {
             addresses: provision.addresses,
             identity: None,
         });
-        let session =
-            client.map(|client| BrokerSession::new(&endpoint, client, None, None, remote, None));
+        let session = client.map(|client| {
+            let listed = crate::partners::Listed::AtStart(None);
+            BrokerSession::new(&endpoint, client, None, None, remote, listed)
+        });
         Ok(Self {
             principal,
             enrollment: None,
@@ -849,7 +855,7 @@ impl EndpointRuntime {
             state_dir,
             root,
             trust: None,
-            partners: None,
+            partners: crate::partners::Listed::AtStart(None),
             replaced: None,
             broker: Arc::new(Mutex::new(session)),
             keystore: None,
@@ -1803,7 +1809,7 @@ impl EndpointRuntime {
     ) -> Result<Self> {
         let directory = state_dir.to_owned();
         let release = self.release.clone();
-        crate::partners::trust(&endpoint, self.partners.clone()).await?;
+        crate::partners::trust(&endpoint, self.partners.list()).await?;
         let mut runtime =
             Self::from_endpoint(endpoint, release, self.root, directory, None).await?;
         runtime.keystore = Some(keystore);

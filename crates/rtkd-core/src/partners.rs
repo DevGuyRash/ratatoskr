@@ -11,7 +11,7 @@ use rtk_crypto::SigningKey;
 use rtk_proto::Signed;
 pub use rtk_sdk::PARTNER_EXPOSURE;
 use rtk_sdk::{Endpoint, PartnerList, provision::Connection};
-use rtk_types::{HasOutcome, OrgId, Outcome};
+use rtk_types::{HasOutcome, OrgId, Outcome, Timestamp};
 use std::path::{Path, PathBuf};
 
 /// The installed list in a state directory.
@@ -249,11 +249,69 @@ fn check_install(
 /// The list installed in `state`. One that cannot be read trusts nobody and is told in the log: the
 /// daemon has the own organization's work to do without it.
 pub(crate) fn installed(state: &Path) -> Option<Signed<PartnerList>> {
-    let list = read(&state.join(FILE)).and_then(|bytes| bytes.map(|b| decode(&b)).transpose());
+    readable(read(&state.join(FILE)).and_then(|bytes| bytes.map(|b| decode(&b)).transpose()))
+}
+
+pub(crate) fn readable(list: Result<Option<Signed<PartnerList>>>) -> Option<Signed<PartnerList>> {
     list.unwrap_or_else(|error| {
         tracing::warn!(target: "rtk_service", %error, "the installed list of partner organizations cannot be read, so nobody of another organization is trusted: install it again with `rtk install --partner-orgs`");
         None
     })
+}
+
+/// What the administrator installed by now for the daemon whose state is `state`. A service has its
+/// own copy only from its start.
+fn installed_now(state: &Path) -> Option<Signed<PartnerList>> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    match crate::service::administered(state) {
+        Ok(None) => {}
+        Ok(Some(service)) => return readable(crate::service::partner_list(service)),
+        Err(error) => return readable(Err(error)),
+    }
+    installed(state)
+}
+
+/// The list an endpoint and the agents of its installation go by.
+#[derive(Clone)]
+pub(crate) enum Listed {
+    /// The one installed at the start, if any. Another one counts from the next start.
+    AtStart(Option<Signed<PartnerList>>),
+    /// That one was dated ahead of the clock, so whatever is installed in this state directory
+    /// when it is asked for. The administrator may have cleared the wrong date since.
+    Now(PathBuf),
+}
+
+impl Listed {
+    pub(crate) fn at_start(state: &Path, now: Timestamp) -> Self {
+        match installed(state) {
+            Some(list) if list.statement.dated_ahead(now) => Self::Now(state.to_owned()),
+            list => Self::AtStart(list),
+        }
+    }
+
+    pub(crate) fn list(&self) -> Option<Signed<PartnerList>> {
+        match self {
+            Self::AtStart(list) => list.clone(),
+            Self::Now(state) => installed_now(state),
+        }
+    }
+}
+
+/// What `installed` gives as soon as that is not, or no longer, a list dated ahead of `now`.
+pub(crate) async fn once_dated(
+    installed: impl Fn() -> Option<Signed<PartnerList>>,
+    now: impl Fn() -> Timestamp,
+) -> Option<Signed<PartnerList>> {
+    loop {
+        tokio::time::sleep(CLOCK_RETRY).await;
+        let list = installed();
+        if !list
+            .as_ref()
+            .is_some_and(|list| list.statement.dated_ahead(now()))
+        {
+            return list;
+        }
+    }
 }
 
 /// Have `endpoint` trust the partners of `list` and no others. A list that does not count leaves it
@@ -318,43 +376,48 @@ pub fn pin_custodian(
         .map_err(domain)
 }
 
-/// [`pin_custodian`] with the list installed when the custodian starts. One dated ahead of this
-/// machine's clock does not count until the clock got there: the own organization's secrets are
-/// served without it, and its partners come in then, unless `stop` ends the custodian before.
+/// Pin the host's broker, and the partners `installed` lists, when the custodian starts. A list that
+/// does not count leaves it without partners, and the own organization's secrets are served all the
+/// same. While the list is dated ahead of this machine's clock, what is installed is read again until
+/// it can count, unless `stop` ends the custodian before.
 pub fn pin_at_start(
     custodian: &rtk_custodian::Custodian,
     home: &crate::endpoint::RemoteBrokerProvision,
-    list: Signed<PartnerList>,
+    installed: impl Fn() -> Option<Signed<PartnerList>> + Send + 'static,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    let ahead = {
-        let list = list.clone();
-        move || {
-            list.statement
-                .dated_ahead(rtk_env::Clock::now(&rtk_env::SystemClock))
-        }
-    };
-    match pin_custodian(custodian, home, list.clone()) {
-        Err(error) if error.outcome() == Outcome::PolicyInputStale && ahead() => {}
-        pinned => return pinned,
-    }
+    // What is wrong with the custodian's own organization or broker still ends it.
+    home.anchor.org_root().map_err(domain)?;
     custodian.pin_feed(home.broker).map_err(domain)?;
+    let now = || rtk_env::Clock::now(&rtk_env::SystemClock);
+    let Some(list) = installed() else {
+        return Ok(());
+    };
+    let ahead = list.statement.dated_ahead(now());
+    let refused = |error: Error| {
+        tracing::warn!(target: "rtk_service", %error, "the installed list of partner organizations does not count: this custodian serves nobody of another organization. Have the operator sign it again with `rtkd org-root partners`, install it and restart");
+    };
+    match pin_custodian(custodian, home, list) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.outcome() == Outcome::PolicyInputStale && ahead => {}
+        Err(error) => {
+            refused(error);
+            return Ok(());
+        }
+    }
     tracing::warn!(target: "rtk_service", "the installed list of partner organizations is dated ahead of this machine's clock: until the clock is right, this custodian serves nobody of another organization. If the clock is right, sign and install the list again");
     let (custodian, home) = (custodian.clone(), home.clone());
     tokio::spawn(async move {
-        while ahead() {
-            tokio::select! {
-                () = stop.cancelled() => return,
-                () = tokio::time::sleep(CLOCK_RETRY) => {}
-            }
-        }
-        match pin_custodian(&custodian, &home, list) {
-            Ok(()) => {
+        let list = tokio::select! {
+            () = stop.cancelled() => return,
+            list = once_dated(installed, now) => list,
+        };
+        match list.map(|list| pin_custodian(&custodian, &home, list)) {
+            None => {}
+            Some(Ok(())) => {
                 tracing::info!(target: "rtk_service", "the installed list of partner organizations counts now");
             }
-            Err(error) => {
-                tracing::warn!(target: "rtk_service", %error, "the installed list of partner organizations does not count");
-            }
+            Some(Err(error)) => refused(error),
         }
     });
     Ok(())

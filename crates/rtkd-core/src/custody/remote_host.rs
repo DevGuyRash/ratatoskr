@@ -636,11 +636,14 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     let path = files.join("recipients.toml");
     if path.try_exists()? {
         let pins = crate::connection::read(&path)?;
-        custodian.pin_feed(pins.broker.broker).map_err(domain)?;
+        let state = files.clone();
+        crate::partners::pin_at_start(
+            &custodian,
+            &pins.broker,
+            move || crate::partners::installed(&state),
+            cancellation.clone(),
+        )?;
         custodian.pin_keys(crate::connection::recipient_pins(&pins.broker, pins.kt)?);
-        if let Some(list) = crate::partners::installed(&files) {
-            crate::partners::pin_at_start(&custodian, &pins.broker, list, cancellation.clone())?;
-        }
     }
     let key = files.join("backup-key.rce");
     if key.try_exists()? {

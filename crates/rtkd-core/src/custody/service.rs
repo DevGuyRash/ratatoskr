@@ -151,10 +151,12 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         custodian.serve_bridge();
     }
     if let Some(broker) = crate::service::feed_broker(service)? {
-        custodian.pin_feed(broker.broker).map_err(super::domain)?;
-        if let Some(list) = crate::service::partner_list(service)? {
-            crate::partners::pin_at_start(&custodian, &broker, list, cancellation.clone())?;
-        }
+        crate::partners::pin_at_start(
+            &custodian,
+            &broker,
+            move || crate::partners::readable(crate::service::partner_list(service)),
+            cancellation.clone(),
+        )?;
     }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),

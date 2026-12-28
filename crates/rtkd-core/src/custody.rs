@@ -2285,15 +2285,13 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     }
     match crate::endpoint::load_remote_provision(&state)? {
         Some(provision) => {
-            custodian.pin_feed(provision.broker).map_err(domain)?;
-            if let Some(list) = crate::partners::installed(&state) {
-                crate::partners::pin_at_start(
-                    &custodian,
-                    &provision,
-                    list,
-                    context.cancellation.clone(),
-                )?;
-            }
+            let state = state.clone();
+            crate::partners::pin_at_start(
+                &custodian,
+                &provision,
+                move || crate::partners::installed(&state),
+                context.cancellation.clone(),
+            )?;
         }
         None => custodian
             .pin_feed(rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?)
