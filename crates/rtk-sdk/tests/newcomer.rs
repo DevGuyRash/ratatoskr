@@ -7617,6 +7617,7 @@ async fn a_state_that_agrees_does_not_settle_what_an_author_closed() {
         let welcome = returning(&t, &carol, by).await;
         carol.endpoint.accept_welcome(welcome).await.unwrap();
         assert_eq!(t.state(&carol).await, SpaceState::Active);
+        common::confirm_growth(&carol, t.space).await;
         assert_eq!(quotes(&t, &carol, said).await, refused);
         assert!(!leaves(&t, &carol, said).await);
         t.close(vec![c, d, e, f]).await;
