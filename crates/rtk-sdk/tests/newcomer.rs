@@ -5453,6 +5453,31 @@ async fn a_request_from_a_bundle_has_to_be_asked_again_after_a_return() {
     w.t.close(vec![clients.0, clients.1]).await;
 }
 
+/// The agent holds the whole only as history, from a file older than what it knows. A part of it is as old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_of_a_request_from_a_stale_bundle_is_as_old_as_the_whole() {
+    let (t, agent, c, _) = asked(13_931).await;
+    c.close().await;
+    let (work, request) = request_of(&t, &t.bob, t.b.as_ref().unwrap()).await;
+    t.caught_up(&[&t.alice]).await;
+    let (after, most) = (Seq(work.seq.0 - 1), rtk_proto::MAX_BUNDLE_LEN);
+    let files = t
+        .alice
+        .endpoint
+        .export_bundle(t.space, after, most, 100_000);
+    let file = files.await.unwrap().remove(0);
+    agent.endpoint.apply_feeds(t.pki.feeds(5)).await.unwrap();
+    let imported = agent.endpoint.import_bundle(file).await.unwrap();
+    assert_eq!(imported.freshness, Some(Outcome::BundleStale));
+    let w = Forbidden::missed(t, agent, (work, request), true).await;
+    let clients = w.returns(13_934).await;
+    let bob = (&w.t.bob, w.t.b.as_ref().unwrap());
+    let (part, _) = child_of(&w.t, bob, Some(request)).await;
+    w.t.caught_up(&[&w.agent]).await;
+    assert_eq!(w.starts(part).await, Err(Outcome::EpochStale));
+    w.t.close(vec![clients.0, clients.1]).await;
+}
+
 /// The daemon restarts between the return and the agent's next look at its inbox. Nobody reads the old
 /// request by its name, and Bob hears of it all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

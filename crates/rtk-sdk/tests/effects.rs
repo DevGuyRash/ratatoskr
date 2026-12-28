@@ -479,6 +479,19 @@ async fn effect_request(
     op: &str,
     amount: u32,
 ) -> RequestId {
+    let audience = Audience::ThreadSubscribers;
+    effect_request_to(alice, holders, a, space, op, amount, audience).await
+}
+
+async fn effect_request_to(
+    alice: &Member,
+    holders: &[&Member],
+    a: &BrokerClient,
+    space: SpaceId,
+    op: &str,
+    amount: u32,
+    audience: Audience,
+) -> RequestId {
     let info = alice.endpoint.space_info(space).await.unwrap();
     let capability = alice
         .endpoint
@@ -503,7 +516,7 @@ async fn effect_request(
                 .now()
                 .saturating_add(DurationMs::from_hours(1)),
             parent: None,
-            audience: Audience::ThreadSubscribers,
+            audience,
             wake: WakeLevel::Normal,
             wake_targets: holders.iter().map(|m| m.principal).collect(),
         })
@@ -4066,6 +4079,162 @@ async fn an_inbox_names_the_unknown_effect_of_whoever_took_a_request_over() {
     assert_eq!(fake.counts().performed, 1);
     t.a.close().await;
     t.b.close().await;
+    t.c.close().await;
+}
+
+/// Bob declines, by the call for that or by a message he puts together himself.
+async fn decline(
+    t: &Team,
+    request: RequestId,
+    generation: Generation,
+    by_hand: bool,
+) -> rtk_sdk::Result<rtk_sdk::OutboxId> {
+    let bob = &t.bob.endpoint;
+    let thread = bob.space_info(t.space).await.unwrap().main_thread;
+    if !by_hand {
+        return bob
+            .release_claim(t.space, thread, request, generation)
+            .await;
+    }
+    let note = "no".into();
+    let payload = rtk_proto::Payload::Progress(rtk_proto::ProgressPayload { request, note });
+    let mut compose = rtk_sdk::Compose::new(t.space, thread, payload);
+    compose.state_change = Some((rtk_proto::StateChange::Decline, generation));
+    compose.request = Some(rtk_sdk::RequestHeader {
+        request_id: request,
+        parent: None,
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
+    bob.send(compose).await
+}
+
+/// Bob alone may do it, so his decline would tell Alice that nobody was willing (§12.9), and she would
+/// ask for the effect again under another key. After a call that may have acted he keeps the claim, and
+/// the ways that exist go on: he delivers the result he has, or a reconciler settles what is unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_may_have_acted_outside_does_not_give_the_request_back() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4181, PrincipalKind::Agent).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    let unknown = Outcome::OutcomeUnknown { reason: None };
+    let asks = async |tag| {
+        let only = Audience::Principals([t.bob.principal].into());
+        let to = [&t.bob];
+        let request = effect_request_to(&t.alice, &to, &t.a, t.space, NOTIFY_E3, tag, only).await;
+        let claimed = bob.claim(&t.b, t.space, request, Generation(1)).await;
+        claimed.unwrap();
+        request
+    };
+    // What Bob's device answers, and what Alice reads once she has seen a decline it let out.
+    let gives_back = async |request, by_hand| {
+        let id = decline(&t, request, Generation(1), by_hand).await;
+        if let Ok(id) = &id {
+            let seq = t.b.wait_accepted(*id, WAIT).await.unwrap();
+            eventually(&t.alice.endpoint, || async {
+                let info = t.alice.endpoint.space_info(t.space).await.unwrap();
+                info.cursor >= seq
+            })
+            .await;
+        }
+        let read = outcome_of(&t.alice, t.space, request).await;
+        (id.map(drop).map_err(|error| error.outcome()), read)
+    };
+    let interrupted = async |request, boundary| {
+        failpoints::set(boundary, Action::Error);
+        assert!(bob.run(&t.b, t.space, request, &system).await.is_err());
+        failpoints::remove(boundary);
+    };
+
+    // The answer was lost, then written down but not handed over.
+    let lost = asks(11).await;
+    interrupted(lost, "executor.pb3").await;
+    let kept = asks(12).await;
+    interrupted(kept, "executor.pb4").await;
+    assert_eq!(fake.counts().performed, 2);
+    for request in [lost, kept] {
+        for by_hand in [true, false] {
+            let (given, read) = gives_back(request, by_hand).await;
+            assert_ne!(read, Some(Outcome::NoWillingExecutor), "it was done");
+            assert_eq!(given, Err(unknown.clone()));
+        }
+    }
+
+    let done = bob.run(&t.b, t.space, kept, &system).await.unwrap();
+    assert!(matches!(done, EffectOutcome::Done { .. }), "{done:?}");
+    let after = bob.run(&t.b, t.space, lost, &system).await.unwrap();
+    assert_eq!(after, EffectOutcome::OutcomeUnknown { reason: None });
+    assert_eq!(gives_back(lost, false).await.0, Err(unknown));
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    eventually(&t.alice.endpoint, || async {
+        !alice
+            .known_attempts(t.space, lost)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    alice
+        .reconcile(
+            &t.a,
+            t.space,
+            lost,
+            Resolution::ConfirmedDone,
+            String::new(),
+        )
+        .await
+        .unwrap();
+    eventually(&t.bob.endpoint, || async {
+        let run = bob.run(&t.b, t.space, lost, &system).await;
+        matches!(run, Ok(EffectOutcome::Done { .. }))
+    })
+    .await;
+    assert_eq!(fake.counts().performed, 2);
+
+    // What definitely did not happen holds nobody.
+    let refused = asks(13).await;
+    fake.queue(Disposition::FailBefore(422));
+    interrupted(refused, "executor.pb4").await;
+    let nobody = (Ok(()), Some(Outcome::NoWillingExecutor));
+    assert_eq!(gives_back(refused, true).await, nobody);
+    assert_eq!(fake.counts().performed, 2);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// The decline is on its way and the server has not taken it. The claim still stands on Bob's device, and
+/// nothing begins under it any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_that_is_being_given_back_begins_no_effect() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4191, PrincipalKind::Agent).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let request = effect_request(&t.alice, &[&t.bob], &t.a, t.space, NOTIFY_E3, 14).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    let claimed = bob.claim(&t.b, t.space, request, Generation(1)).await;
+    claimed.unwrap();
+    t.b.stop().await.unwrap();
+    decline(&t, request, Generation(1), false).await.unwrap();
+    // Nor does a decline of a claim that Bob doesn't hold bring this one back.
+    for by_hand in [true, false] {
+        let other = decline(&t, request, Generation(2), by_hand).await;
+        assert_eq!(other.unwrap_err().outcome(), Outcome::Fenced);
+    }
+    let refused = bob.run(&t.b, t.space, request, &system).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::Fenced);
+    assert!(bob.attempts(t.space, request).await.unwrap().is_empty());
+    assert_eq!(fake.counts().requests, 0);
+    t.a.close().await;
     t.c.close().await;
 }
 
