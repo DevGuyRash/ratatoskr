@@ -118,7 +118,7 @@ async fn status(
             let behind = fork.kind == "missing-control";
             let (fault, mut guidance) = respond(fork.response);
             if behind && matches!(fault, ForkFault::Unattributed) {
-                guidance = BEHIND;
+                guidance = BEHIND.into();
             }
             ContradictionView {
                 evidence: fork.kind,

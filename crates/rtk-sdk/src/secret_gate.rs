@@ -558,7 +558,7 @@ impl crate::BrokerClient {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let at = route(ctx, space)?;
-                if !feed_spaces(ctx, at.as_ref())?.contains(&space) {
+                if !feed_spaces(ctx, at.as_ref(), None)?.contains(&space) {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let cap = rtk_proto::caps::SIGNATURE_BINDING
@@ -587,7 +587,9 @@ impl crate::BrokerClient {
         })?;
         self.endpoint
             .run(move |ctx| {
-                if route(ctx, space)? != at || !feed_spaces(ctx, at.as_ref())?.contains(&space) {
+                if route(ctx, space)? != at
+                    || !feed_spaces(ctx, at.as_ref(), None)?.contains(&space)
+                {
                     return Err(Outcome::NotAdmitted.into());
                 }
                 Ok(())
