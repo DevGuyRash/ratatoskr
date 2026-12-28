@@ -79,9 +79,14 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
         // Package index refreshes run both inline and through the machine setup scripts.
         for step in steps {
             let run = step["run"].as_str().unwrap_or_default();
-            if ["apt-get", "setup.sh", "setup.ps1", "rustup toolchain install"]
-                .iter()
-                .any(|command| run.contains(command))
+            if [
+                "apt-get",
+                "setup.sh",
+                "setup.ps1",
+                "rustup toolchain install",
+            ]
+            .iter()
+            .any(|command| run.contains(command))
             {
                 assert_eq!(step["timeout-minutes"], 10, "{name}: {run}");
             }
