@@ -313,6 +313,8 @@ fn withdraw(
 ) -> Result<()> {
     revoked(ctx, space, handle, ctx.principal()?, through)?;
     crate::secret_word::ended_here(ctx, space, handle)?;
+    // Outside the space it goes first, and by itself.
+    crate::secret_proof::end(ctx, Some(space))?;
     crate::secret_word::give(ctx, space).map(drop)
 }
 

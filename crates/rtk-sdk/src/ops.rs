@@ -556,7 +556,7 @@ pub(crate) fn apply_sequenced(
                 crate::secret_proof::receive(
                     ctx,
                     record.space,
-                    header.statement.sender_device,
+                    (sender, header.statement.sender_device),
                     at,
                     bytes,
                 )?;

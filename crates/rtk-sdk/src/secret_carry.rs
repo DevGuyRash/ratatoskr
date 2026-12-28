@@ -17,7 +17,7 @@ impl Endpoint {
         source: MessageRef,
     ) -> Result<rtk_secrets::policy::UsePolicy> {
         self.run(move |ctx| {
-            let (payload, _) = carried(ctx, source)?;
+            let (_, payload, _) = carried(ctx, source)?;
             let bundle = rtk_custodian::PolicyBundle::decode(&payload.policy)
                 .map_err(|_| Outcome::UnsupportedForRecipient)?;
             let [recipient] = bundle.policy.recipients.as_slice() else {
@@ -44,15 +44,18 @@ impl Endpoint {
     /// (`policy-denied` otherwise). The policy deadline follows the ciphertext.
     /// Any additional burn restriction precludes forwarding. The target space's secret constraints are its recipients' to enforce,
     /// at receipt and again at custody handoff, as for any `secret` message.
+    ///
+    /// Also returns whether a recent word of the maker went along. Without one the recipient waits
+    /// for it: the maker's device was asked in the same step.
     pub async fn forward_sealed_secret(
         &self,
         source: MessageRef,
         space: SpaceId,
         thread: ThreadId,
-    ) -> Result<OutboxId> {
+    ) -> Result<(OutboxId, bool)> {
         self.run_changed(move |ctx| {
             crate::withdrawal::require_named(ctx.tx, "secret.s1")?;
-            let (payload, burn) = carried(ctx, source)?;
+            let (gift, payload, burn) = carried(ctx, source)?;
             let target = crate::space::roster(ctx, space)?;
             if payload.envelopes.is_empty()
                 || payload
@@ -73,6 +76,7 @@ impl Endpoint {
             let mut compose = Compose::new(space, thread, Payload::Secret(payload.clone()));
             compose.burn = Some(burn);
             let sent = crate::outbox::queue(ctx, compose)?;
+            let mut vouched = true;
             if source.space != space {
                 crate::derivation::disclose_object_locally(
                     ctx,
@@ -88,9 +92,9 @@ impl Endpoint {
                     &source,
                     &(space, &recipients),
                 )?;
-                crate::secret_proof::carry(ctx, &payload, space, recipients)?;
+                vouched = crate::secret_proof::carry(ctx, gift, &payload, space, recipients)?;
             }
-            Ok(sent)
+            Ok((sent, vouched))
         })
         .await
     }
@@ -102,7 +106,7 @@ impl Endpoint {
 fn carried(
     ctx: &mut Ctx<'_>,
     source: MessageRef,
-) -> Result<(SecretPayload, rtk_proto::HeaderBurnClass)> {
+) -> Result<(crate::SecretGift, SecretPayload, rtk_proto::HeaderBurnClass)> {
     crate::secret_gate::gate_state(ctx, source.space, "secret:share")?.require()?;
     if let Err(outcome) = crate::dispatch::retention_gate(ctx, source)? {
         return Err(SdkError::Outcome(outcome));
@@ -149,6 +153,7 @@ fn carried(
     )?)?;
     crate::secret_standing::require(ctx, &root.gift)?;
     Ok((
+        root.gift,
         crate::secret_proof::project(payload)?,
         held.header.statement.burn_class,
     ))

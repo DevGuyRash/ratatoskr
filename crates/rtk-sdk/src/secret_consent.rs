@@ -219,6 +219,19 @@ pub(crate) fn hold(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
     Ok(())
 }
 
+/// Whether the carried copy `message` of `gift` is in custody, or may still come to it.
+pub(crate) fn taken_or_waits(
+    ctx: &Ctx<'_>,
+    gift: &crate::SecretGift,
+    message: MessageRef,
+) -> Result<bool> {
+    let slot = rtk_codec::to_vec(&(gift.handle, gift.generation))?;
+    Ok(ctx.tx.exists(TAKEN, &slot)?
+        || ctx
+            .tx
+            .exists(RECEIVED, &seq_key(message.space, message.seq))?)
+}
+
 /// Answer `sender`'s offer, where it names this principal and still waits.
 pub(crate) fn answer(
     ctx: &mut Ctx<'_>,
@@ -254,8 +267,10 @@ pub(crate) fn answer(
         return Ok(());
     }
     // A third party may ask only about a real gift in this space.
-    let authorized = if offer.secret.carried_from.is_some() {
-        sender == creator
+    let authorized = if let Some(alias) = offer.secret.carried_from {
+        // Never sign for a space that exists: a gift from outside has only this alias here.
+        alias == rtk_proto::secret_scope(offer.secret.handle, offer.secret.generation)?
+            && sender == creator
             && offer.secret.transfer.is_none()
             && matches!(record.policy.kind, crate::SpaceKind::Direct { .. })
     } else if sender == creator {
@@ -739,7 +754,13 @@ impl Endpoint {
                     };
                     let gift = given.gift;
                     let slot = rtk_codec::to_vec(&(gift.handle, gift.generation))?;
-                    if ctx.tx.get::<MessageRef>(TAKEN, &slot)? == Some(message) {
+                    let taken = ctx.tx.get::<MessageRef>(TAKEN, &slot)?;
+                    let carried = crate::secret_proof::is_carried(&gift)?;
+                    if carried && taken.is_some_and(|held| held != message) {
+                        // Another carrier brought the same gift. Its copy adds nothing to the one
+                        // in custody. Only the maker's word that it brings counts.
+                        ctx.tx.delete(RECEIVED, &key)?;
+                    } else if taken == Some(message) {
                         // Acceptance survived a crash or a failed enqueue. Never
                         // ask custody to accept this message a second time.
                         if gift.expires <= ctx.now {
@@ -747,7 +768,10 @@ impl Endpoint {
                         } else {
                             receipts.push(message);
                         }
-                    } else if !pending.contains(&message) {
+                    } else if !pending
+                        .iter()
+                        .any(|(asked, of)| *asked == message || carried && *of == gift)
+                    {
                         waiting.push(given);
                     }
                 }
