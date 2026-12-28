@@ -93,6 +93,7 @@ impl DispatchContext {
         let receiving = async {
             let mut changes = endpoint.endpoint().changes();
             let mut certified = false;
+            let mut tried = Tried::new();
             let mut refreshed: Option<tokio::time::Instant> = None;
             while !stop.is_cancelled() {
                 // The custodian's key and class can change while it runs.
@@ -105,7 +106,7 @@ impl DispatchContext {
                 }
                 let (repair, receipt) = tokio::join!(
                     repair_deliveries(&endpoint, &custodian, round),
-                    receive(&self, &endpoint, &custodian)
+                    receive(&self, &endpoint, &custodian, &mut tried)
                 );
                 if let Err(error) = repair {
                     tracing::warn!(target:"rtk_service",%error,"delivery repair waits");
@@ -232,6 +233,9 @@ async fn state_custodian(
 }
 
 use rtk_sdk::secret_driver::waits;
+
+/// When a carried gift was tried last, and whether its giver's word was there.
+type Tried = std::collections::BTreeMap<MessageRef, (tokio::time::Instant, bool)>;
 
 async fn withheld(context: &DispatchContext, custodian: &CustodianPeer) -> bool {
     !matches!(custodian, CustodianPeer::Local(_))
@@ -400,9 +404,28 @@ async fn receive(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
     custodian: &CustodianPeer,
+    tried: &mut Tried,
 ) -> Result<()> {
     let sdk = endpoint.endpoint();
-    let waiting = sdk.received_secrets().await.map_err(domain)?;
+    let mut waiting = Vec::new();
+    let mut seen = Tried::new();
+    for given in sdk.received_secrets().await.map_err(domain)? {
+        // Trying refreshes the feeds, and that wakes this loop. A carried gift can wait long for
+        // its giver, so it is tried again when the giver's word came, and else once a round.
+        if let Some(vouched) = sdk.carried_word(given.clone()).await.map_err(domain)? {
+            let last = tried.get(&given.message);
+            if let Some(&(at, before)) = last
+                && before == vouched
+                && at.elapsed() < ROUND
+            {
+                seen.insert(given.message, (at, before));
+                continue;
+            }
+            seen.insert(given.message, (tokio::time::Instant::now(), vouched));
+        }
+        waiting.push(given);
+    }
+    *tried = seen;
     // A custodian apart from this user withholds its class after a start until KT was seen to
     // carry its statement. Until then it refuses every S2 secret, which says nothing of the
     // secret: they wait.

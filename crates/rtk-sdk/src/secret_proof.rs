@@ -810,6 +810,11 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<Option<Secret
     Ok(Some(SecretStanding::Unknown))
 }
 
+/// Whether `gift` came here from a space this device is not in (§7.11 S1).
+pub fn is_carried_gift(gift: &SecretGift) -> bool {
+    is_carried(gift).unwrap_or(false)
+}
+
 impl crate::Endpoint {
     /// Whether a copy that was carried here can be handed to the custodian as far as its maker's word
     /// goes. `None` for a gift of a space this device is in.

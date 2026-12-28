@@ -786,6 +786,27 @@ impl Endpoint {
         Ok(waiting)
     }
 
+    /// The carried gift of `handle` that lies here and waits for its maker's word before the
+    /// custodian can take it in.
+    pub async fn secret_awaiting_maker(
+        &self,
+        handle: rtk_types::SecretHandleId,
+    ) -> Result<Option<crate::SecretGift>> {
+        self.run(move |ctx| {
+            for (_, message) in ctx.tx.scan::<MessageRef>(RECEIVED, &[])? {
+                if let Some(given) = crate::secret_standing::delivery_in(ctx, message)?
+                    && given.gift.handle == handle
+                    && crate::secret_proof::is_carried(&given.gift)?
+                    && !crate::secret_proof::vouched(ctx, &given)?
+                {
+                    return Ok(Some(given.gift));
+                }
+            }
+            Ok(None)
+        })
+        .await
+    }
+
     /// The whole sealed payload of `message`, which every member holds: what a member that keeps
     /// to no rule could post again.
     #[cfg(feature = "test-support")]

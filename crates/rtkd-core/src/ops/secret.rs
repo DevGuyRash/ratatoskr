@@ -268,7 +268,7 @@ async fn forward(
                 .main_thread
         }
     };
-    let outbox = endpoint
+    let (outbox, confirmed) = endpoint
         .endpoint()
         .forward_sealed_secret(input.message, input.space, thread)
         .await
@@ -282,7 +282,15 @@ async fn forward(
     let message = endpoint.endpoint().sent_ref(outbox).await.map_err(domain)?;
     crate::api::completed(
         OperationId::SecretForward,
-        rtk_api::dto::SecretForwardResult { message },
+        rtk_api::dto::SecretForwardResult {
+            message,
+            note: if confirmed {
+                "Handed over. The recipient can use it once their custodian has taken it in, and for as long as the giver's device keeps confirming that it stands and this device passes that on."
+            } else {
+                "Handed over, but it cannot be used yet. The giver's device was asked to confirm that the secret still stands. The recipient can use it once that confirmation has arrived, which takes seconds while the giver's device and this one are online."
+            }
+            .to_owned(),
+        },
     )
 }
 
@@ -1905,6 +1913,19 @@ async fn explain(
                         None,
                     )
                     .await?,
+                );
+            }
+            if let Some(gift) = endpoint
+                .endpoint()
+                .secret_awaiting_maker(handle)
+                .await
+                .map_err(domain)?
+            {
+                return crate::api::reported(
+                    operation,
+                    Outcome::PolicyInputStale,
+                    None,
+                    Some(&crate::secret_ends::awaits_maker(&gift)),
                 );
             }
             if let Some(outcome) = endpoint

@@ -356,7 +356,6 @@ impl Custodian {
             }
             let mut carried = crate::feed::Carried {
                 gift,
-                via: None,
                 binding: rtk_proto::SecretProof::binding(&payload.policy)?,
                 read: None,
                 ended: false,
@@ -590,7 +589,11 @@ impl Custodian {
                         _ => policy.lineage,
                     };
                     if let Some(old) = &existing {
-                        if (old.carried.is_some() || carried.is_some()) && old.space != facts.space
+                        // One generation stays in the space it was taken in. The next can come
+                        // through any other: the creator's signature decides below.
+                        if (old.carried.is_some() || carried.is_some())
+                            && old.space != facts.space
+                            && policy.generation == old.bundle.policy.generation
                         {
                             return Err(Outcome::PolicyDenied.into());
                         }
@@ -780,6 +783,12 @@ impl Custodian {
                             old.version = version;
                             old.lineage = lineage;
                             old.leak_slice = slice;
+                            let moves = old.space != facts.space
+                                && (old.carried.is_some() || carried.is_some());
+                            if moves {
+                                old.space = facts.space;
+                                old.sequencer = None;
+                            }
                             if old
                                 .sequencer
                                 .zip(facts.sequencer)

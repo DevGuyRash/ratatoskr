@@ -32,7 +32,6 @@ pub(crate) struct Progress {
 pub(crate) struct Carried {
     pub gift: rtk_proto::SecretGift,
     pub binding: [u8; 32],
-    pub via: Option<rtk_types::DeviceId>,
     pub read: Option<Timestamp>,
     pub ended: bool,
 }
@@ -49,13 +48,10 @@ impl Carried {
             .as_deref()
             .ok_or(Outcome::SignatureInvalid)?;
         let proof = signed.verify(key).map_err(|_| Outcome::SignatureInvalid)?;
-        if proof.gift != self.gift
-            || proof.binding != self.binding
-            || self.via.is_some_and(|v| v != proof.via)
-        {
+        // Whoever carries it, this is the maker's own word on this very gift, and as old as it says.
+        if proof.gift != self.gift || proof.binding != self.binding {
             return Err(Outcome::SignatureInvalid.into());
         }
-        self.via = Some(proof.via);
         if proof.end.is_some() {
             self.ended = true;
             return Ok(());

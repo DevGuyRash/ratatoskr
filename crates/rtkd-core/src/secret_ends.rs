@@ -71,6 +71,10 @@ async fn standing(endpoint: &EndpointRuntime, gift: SecretGift) -> Result<Secret
 pub(crate) async fn require_standing(endpoint: &EndpointRuntime, gift: SecretGift) -> Result<()> {
     match standing(endpoint, gift).await? {
         SecretStanding::Stands { .. } => Ok(()),
+        SecretStanding::Unknown if rtk_sdk::is_carried_gift(&gift) => Err(Error::Explained {
+            outcome: Outcome::PolicyInputStale,
+            reason: awaits_maker(&gift),
+        }),
         SecretStanding::Unknown => {
             let last = endpoint
                 .endpoint()
@@ -98,6 +102,14 @@ pub(crate) async fn require_standing(endpoint: &EndpointRuntime, gift: SecretGif
         }
         SecretStanding::Ended(_) => Err(secret_state::over()),
     }
+}
+
+/// Why a gift from a space this device is not in waits (§7.11 S1).
+pub(crate) fn awaits_maker(gift: &SecretGift) -> String {
+    format!(
+        "This secret comes from a space you are not in. Device {}, which gave it, confirms every few minutes that it still stands, and a member who forwarded it to you passes that on. No recent confirmation is here, so the secret waits. It can be used again as soon as one arrives. That device and the forwarding member have to be online, and all clocks right. If that member has left or may no longer share it, anybody else who may can forward the same message again.",
+        gift.device
+    )
 }
 
 /// What came of ending a secret: whether the custodian here was told, and the journal's answer.
