@@ -766,15 +766,32 @@ async fn open_space(org: &Org) -> SpaceId {
     completed(org.daemon.call::<ops::SpaceCreate>(&space).await).space
 }
 
-/// A link that lets a guest into a new space of `org`: its ID, and its URL in a file of `reader`'s.
-async fn guest_link(org: &Org, reader: &Org) -> (String, String) {
+/// A link that lets a guest into a new space of `org`: its ID, and the files of `reader`'s that hold
+/// its URL and its passphrase.
+async fn guest_link(org: &Org, reader: &Org) -> (String, String, String) {
     let space = org.done(&["space", "create", "--name", "Visiting"]).await;
-    let space = space["space"].as_str().unwrap();
-    let made = org.done(&["invite", space, "--link"]).await;
-    let file = reader.daemon.state.path().join("captures/link");
-    support::private(&file, made["share_url"].as_str().unwrap().as_bytes());
+    let expiry = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let args = json!({
+        "space": space["space"], "level": "L2", "verb": "join-guest", "mode": "once",
+        "messages": [], "rights": [], "gateway": null, "approval": null, "shortener": null,
+        "expiry": expiry.saturating_add(rtk_types::DurationMs::from_mins(30)),
+        "join": {"threads": [], "approve_on_redeem": true},
+    });
+    let args = args.to_string();
+    let create = ["link", "create", "--passphrase", "--args", &args];
+    let made = org.done(&create).await;
+    let kept = |name: &str, text: &Value| {
+        let file = reader.daemon.state.path().join("captures").join(name);
+        support::private(&file, text.as_str().unwrap().as_bytes());
+        file.display().to_string()
+    };
     let link = made["link"].as_str().unwrap().to_owned();
-    (link, format!("@{}", file.display()))
+    let url = kept("link", &made["share_url"]);
+    (
+        link,
+        format!("@{url}"),
+        kept("passphrase", &made["passphrase"]),
+    )
 }
 
 /// Ask at `org`'s daemon to join `space`, once the space's owner has published its card.
@@ -898,8 +915,9 @@ async fn an_organization_that_is_not_listed_stays_a_stranger() {
         assert_eq!(refused["outcome"], "not-found", "{refused}");
     }
     // A link of hers is refused as such. Nobody is asked to agree to it first.
-    let (_, url) = guest_link(&alice, &bob).await;
-    let refused = bob.reply(&["join", &url]).await;
+    let (_, url, passphrase) = guest_link(&alice, &bob).await;
+    let join = ["join", &url, "--passphrase-file", &passphrase];
+    let refused = bob.reply(&join).await;
     assert_eq!(refused["outcome"], "target-mismatch", "{refused}");
     // Nothing was asked of Alice.
     let page = PageRequest {
@@ -1061,18 +1079,19 @@ async fn somebody_of_another_server_asks_to_join() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partners_link_is_redeemed_only_after_the_person_agreed() {
     let (mut alice, bob) = partners().await;
-    let (link, url) = guest_link(&alice, &bob).await;
+    let (link, url, passphrase) = guest_link(&alice, &bob).await;
+    let join = ["join", &url, "--passphrase-file", &passphrase];
 
     // The refusals come while the server that issued the link is away: none of them needs it.
     drop(alice.broker.take());
-    let refused = bob.reply(&["join", &url]).await;
+    let refused = bob.reply(&join).await;
     assert_eq!(refused["outcome"], "ceremony-required", "{refused}");
     let reason = refused["reason"].as_str().unwrap();
     for told in ["network address", "cleartext", "--accept-disclosure"] {
         assert!(reason.contains(told), "{reason}");
     }
     for answer in [Some(&b"no\n"[..]), None] {
-        let (status, said) = bob.daemon.run_cli(false, &["join", &url], answer).await;
+        let (status, said) = bob.daemon.run_cli(false, &join, answer).await;
         let said = String::from_utf8(said).unwrap();
         assert!(!status.success(), "{said}");
         assert!(said.contains("--accept-disclosure"), "{said}");
@@ -1082,7 +1101,7 @@ async fn a_partners_link_is_redeemed_only_after_the_person_agreed() {
     assert_eq!(view["join"]["redeemers"], json!([]), "{view}");
 
     let yes = Some(&b"yes\n"[..]);
-    let (status, said) = bob.daemon.run_cli(false, &["join", &url], yes).await;
+    let (status, said) = bob.daemon.run_cli(false, &join, yes).await;
     let said = String::from_utf8(said).unwrap();
     assert!(status.success(), "{said}");
     let waiting = eventually("the redeemer reaches the creator", || async {
@@ -1094,7 +1113,9 @@ async fn a_partners_link_is_redeemed_only_after_the_person_agreed() {
     let code = waiting["code"].as_str().unwrap();
     assert!(said.contains(code), "{said}");
 
-    let agreed = bob.done(&["join", "--accept-disclosure", &url]).await;
+    let agreed = bob
+        .done(&[&join[..], &["--accept-disclosure"]].concat())
+        .await;
     assert_eq!(agreed["code"], code, "{agreed}");
     let step = agreed["next_step"].as_str().unwrap();
     assert!(step.contains("network address"), "{step}");
