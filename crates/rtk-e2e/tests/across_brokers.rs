@@ -734,11 +734,21 @@ async fn open_space(org: &Org) -> SpaceId {
 
 /// Ask at `org`'s daemon to join `space`, once the space's owner has published its card.
 async fn asks_to_join(org: &Org, space: SpaceId) -> Value {
+    eventually("the card is shown", || async {
+        let reply = join_answer(org, space).await;
+        (reply["outcome"] != "not-found").then_some(reply)
+    })
+    .await
+}
+
+/// What `org`'s daemon is told when it asks to join `space`, once its server heard from the other one.
+/// A server that did not answer in time may have the space, so nothing is decided until then.
+async fn join_answer(org: &Org, space: SpaceId) -> Value {
     let ask = json!({"space": space, "note": "from the other organization", "introduction": null});
     let ask = ask.to_string();
-    eventually("the card is shown", || async {
+    eventually("the other server answers", || async {
         let reply = org.reply(&["join", "--args", &ask]).await;
-        (reply["outcome"] != "not-found").then_some(reply)
+        (reply["outcome"] != "target-unavailable").then_some(reply)
     })
     .await
 }
@@ -753,8 +763,7 @@ async fn an_organization_that_is_not_listed_stays_a_stranger() {
     assert!(reason.contains("does not list as a partner"), "{reason}");
     // A space that shows nobody a card stays unknown, whichever broker it is at.
     for hidden in [alice.solo, SpaceId::from_bytes([0x5a; 16])] {
-        let ask = json!({"space": hidden, "note": "hello", "introduction": null}).to_string();
-        let refused = bob.reply(&["join", "--args", &ask]).await;
+        let refused = join_answer(&bob, hidden).await;
         assert_eq!(refused["outcome"], "not-found", "{refused}");
     }
     // Nothing was asked of Alice.
