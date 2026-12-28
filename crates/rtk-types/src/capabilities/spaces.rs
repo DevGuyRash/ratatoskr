@@ -28,7 +28,7 @@ pub(super) const ENTRIES: &[CapabilityDef] = &[
     CapabilityDef {
         id: SPACE_CONTROLS,
         kind: SpaceRequired,
-        semantics: "Shared space controls include device-key-bound secret offers, signed acceptance, transport key replacement, portable signed gift standing, creator-authorized relay, recipient refusal notices and the signed deployment declaration for replay of human reconciliation decisions, with call controls conditional on call.sframe (§23.4).",
+        semantics: "Shared space controls include admission-bound bridge departures, device-key-bound secret offers, signed acceptance, transport key replacement, portable signed gift standing, creator-authorized relay, recipient refusal notices and the signed deployment declaration for replay of human reconciliation decisions, with call controls conditional on call.sframe (§23.4).",
         bounds: &[],
         withdrawn: false,
     },

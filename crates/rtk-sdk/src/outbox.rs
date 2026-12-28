@@ -621,8 +621,62 @@ pub(crate) fn may_hear_of_change(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<b
 /// Take a sealed `entry` the broker does not have out of the chain, and every later one with it.
 fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
     unlink_refused(ctx, &entry)?;
-    entry.state = EntryState::Queued;
+    unseal(ctx, &mut entry)?;
     store(ctx.tx, &entry)
+}
+
+/// `entry` gives up its signature. If no copy of it could be taken any more, it is again one that
+/// nobody else has, and can be withdrawn.
+fn unseal(ctx: &Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
+    if crate::transmission::may_have_left(ctx, entry.id)?
+        && crate::transmission::can_recall(ctx, entry)?
+    {
+        crate::transmission::settled(ctx.tx, entry.id)?;
+    }
+    entry.state = EntryState::Queued;
+    Ok(())
+}
+
+/// `header` was sequenced although this device had given its place in the chain away: a copy that
+/// left in a bundle arrived after the entry was burned or signed again. What the sequencer took
+/// stands (§8.6), so whatever was signed for that place is sealed again behind it.
+pub(crate) fn restore_sequenced(
+    ctx: &mut Ctx<'_>,
+    entry: OutboxEntry,
+    header: &SignedHeader,
+    mls: Vec<u8>,
+) -> Result<OutboxEntry> {
+    let burned = matches!(entry.state, EntryState::Failed(Outcome::TargetBurned));
+    if !matches!(entry.kind, EntryKind::Message)
+        || !(burned || entry.waits())
+        || matches!(&entry.state, EntryState::Prepared { header: own, .. } if own == header)
+    {
+        return Ok(entry);
+    }
+    let rival = entries(ctx.tx, entry.space)?.into_iter().find(|other| {
+        matches!(&other.state, EntryState::Prepared { header: own, .. }
+            if own.statement.prev_link == header.statement.prev_link)
+    });
+    match rival {
+        Some(rival) if matches!(rival.kind, EntryKind::Commit(_)) => {
+            fail_refused(ctx, rival, Outcome::EpochStale)?;
+        }
+        Some(rival) => queue_again(ctx, rival)?,
+        None => {}
+    }
+    if burned {
+        ctx.tx.put("derived-burn-pending", &entry.id.0, &())?;
+    }
+    let restored = OutboxEntry {
+        state: EntryState::Prepared {
+            header: header.clone(),
+            mls,
+            generation: ctx.next_generation()?,
+        },
+        ..entry
+    };
+    store(ctx.tx, &restored)?;
+    Ok(restored)
 }
 
 /// Whether `payload` says something to the members, as opposed to maintaining the space: who is
@@ -1520,12 +1574,7 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// Returns whether the queue changed, and with it the space's record.
 fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
     let space = first.space;
-    if !held_by_pre_send(ctx, first)?
-        || !matches!(send_gate(ctx, space)?, SendGate::Paused(_))
-        // What was written before the space became public is known by its place in the queue, and
-        // must not lose it before its author decided.
-        || crate::transparent::went_public(ctx, space)?
-    {
+    if !held_by_pre_send(ctx, first)? || !matches!(send_gate(ctx, space)?, SendGate::Paused(_)) {
         return Ok(false);
     }
     let mut urgent = Vec::new();
@@ -1557,7 +1606,17 @@ fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
         .iter()
         .all(|entry| matches!(entry.state, EntryState::Queued))
     {
+        // Only sealed controls move ahead. Clear drafts keep their relative order, so the
+        // last unpublished draft still marks the boundary, at its new position.
+        let last = crate::transparent::unpublished(ctx, space)?
+            .last()
+            .map(|entry| entry.id);
         rearrange(ctx.tx, order)?;
+        if let Some(id) = last {
+            let draft =
+                load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("unpublished draft"))?;
+            crate::transparent::hold_through(ctx, space, draft.order)?;
+        }
     }
     Ok(true)
 }
@@ -1678,8 +1737,10 @@ fn prepare_in_order(
         }
         return Ok(true);
     }
-    // Even an offline export must wait for proof acceptance before sealing
-    // the answer into the sender chain (§6.9).
+    // The answer is sealed behind its proof (§6.9), so the sequencer does not take it without the
+    // proof: it refuses a link to a message it did not sequence. A proof that is refused after
+    // both were sealed puts the answer back in the queue, where it fails here. Somebody offline
+    // therefore sends both in one bundle (§5.1).
     if entry.meta.kind == Kind::Approval
         && let Some(proof) = ctx
             .tx
@@ -1689,8 +1750,8 @@ fn prepare_in_order(
             .ok_or_else(|| crate::store::missing("approval proof"))?
             .state
         {
-            EntryState::Accepted { .. } => {}
-            EntryState::Queued | EntryState::Prepared { .. } => return Ok(false),
+            EntryState::Accepted { .. } | EntryState::Prepared { .. } => {}
+            EntryState::Queued => return Ok(false),
             EntryState::Failed(reason) => {
                 entry.state = EntryState::Failed(reason);
                 store(ctx.tx, &entry)?;
@@ -1907,10 +1968,13 @@ pub(crate) fn for_release(
     if let Some(outcome) = refusal {
         // A local change of mind cannot invalidate a signed export. Keep
         // the link and withhold the bytes pending an authoritative answer.
-        if !crate::transmission::can_recall(ctx, &entry)? && !ctx.tx.exists(STALE, &entry.id.0)? {
-            if outcome == Outcome::TargetBurned {
-                ctx.tx.put("derived-burn-pending", &entry.id.0, &())?;
-            }
+        // A burned source (§8.8) is final: this entry is never sent again, so
+        // its link would hold up every later send of this device in the space.
+        // If an earlier copy arrives after all, `restore_sequenced` follows it.
+        if outcome != Outcome::TargetBurned
+            && !crate::transmission::can_recall(ctx, &entry)?
+            && !ctx.tx.exists(STALE, &entry.id.0)?
+        {
             return Ok(None);
         }
         unlink_refused(ctx, &entry)?;
@@ -2398,12 +2462,10 @@ pub(crate) fn unlink_refused(ctx: &mut Ctx<'_>, refused: &OutboxEntry) -> Result
     for mut entry in later {
         record.chain_position = record.chain_position.saturating_sub(1);
         match entry.kind {
-            EntryKind::Message => {
-                entry.state = match burn_refusal(ctx.tx, &entry)? {
-                    Some(outcome) => EntryState::Failed(outcome),
-                    None => EntryState::Queued,
-                };
-            }
+            EntryKind::Message => match burn_refusal(ctx.tx, &entry)? {
+                Some(outcome) => entry.state = EntryState::Failed(outcome),
+                None => unseal(ctx, &mut entry)?,
+            },
             EntryKind::Commit(_) => {
                 space::store(ctx.tx, &record)?;
                 space::commit_refused(ctx, &entry)?;
@@ -2611,7 +2673,7 @@ impl Endpoint {
     pub async fn outbox_status(&self, id: OutboxId) -> Result<OutboxStatus> {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if unresolved_removal(ctx, &entry)? {
+            if known_removal(ctx, &entry) {
                 return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
                     reason: None,
                 }));
@@ -2667,7 +2729,7 @@ impl Endpoint {
     pub async fn sent_ref(&self, id: OutboxId) -> Result<MessageRef> {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if unresolved_removal(ctx, &entry)? {
+            if known_removal(ctx, &entry) {
                 return Err(Outcome::OutcomeUnknown { reason: None }.into());
             }
             match entry.state {
@@ -2717,6 +2779,12 @@ pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
         ctx.tx.put("derived-burn-pending", &id.0, &())?;
     }
     Ok(())
+}
+
+/// Status queries can still report the outbox's own evidence when the
+/// space is unreadable. Redrive requires the strict check below.
+fn known_removal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> bool {
+    unresolved_removal(ctx, entry).unwrap_or(false)
 }
 
 fn unresolved_removal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
@@ -2801,15 +2869,17 @@ impl crate::Endpoint {
     /// Test support: give up this device's commit in `space` before it is sent, as a client that
     /// stops then does.
     pub async fn abandon_commit(&self, space: SpaceId) -> Result<()> {
+        self.refuse_commit(space, Outcome::EpochStale).await
+    }
+
+    /// Test support: the pending commit received a definite refusal before it was sent.
+    pub async fn refuse_commit(&self, space: SpaceId, outcome: Outcome) -> Result<()> {
         self.run_changed(move |ctx| {
             let id = space::load(ctx.tx, space)?
                 .pending_commit
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let mut entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            unlink_refused(ctx, &entry)?;
-            space::commit_refused(ctx, &entry)?;
-            entry.state = EntryState::Failed(Outcome::EpochStale);
-            store(ctx.tx, &entry)
+            let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            fail_refused(ctx, entry, outcome)
         })
         .await
     }

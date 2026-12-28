@@ -509,7 +509,8 @@ impl<T: PlatformTransport> Bridge<T> {
                 if !self.is_good(via, pair, &offer).await? {
                     return Err(Outcome::NotAdmitted.into());
                 }
-                crate::attach::begin_admission(endpoint, client, self.kt.as_ref(), offer).await?
+                crate::attach::begin_admission(endpoint, client, self.kt.as_ref(), offer, None)
+                    .await?
             }
         };
         let welcome = match crate::attach::finish_admission(endpoint, client, admission).await {
@@ -720,14 +721,13 @@ impl<T: PlatformTransport> Bridge<T> {
                  this, ignore it.",
                 code.as_str()
             ));
-            progress = Some(LinkProgress {
+            let begun = LinkProgress {
                 proposal,
                 delivered: false,
                 sent: false,
-            });
-            self.store
-                .put(progress_key.clone(), progress.clone())
-                .await?;
+            };
+            self.store.put(progress_key.clone(), begun.clone()).await?;
+            progress = Some(begun);
         }
         let Some(mut progress) = progress else {
             return Err(Outcome::Failed.into());

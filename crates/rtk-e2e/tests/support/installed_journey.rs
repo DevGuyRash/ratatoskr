@@ -605,17 +605,47 @@ pub async fn journey(report: &mut Report) {
         "durably-queued",
     );
     let mut said = 0;
-    eventually("the mirrored message at the platform", || {
-        said += 1;
-        friend.say(&space, &format!("hello from the other side {said}"));
-        std::thread::sleep(Duration::from_secs(5));
-        let posts = platform.mirrored();
-        posts
-            .iter()
-            .any(|text| text.starts_with("hello from the other side"))
-            .then_some(())
-            .ok_or_else(|| format!("{posts:?}"))
-    });
+    eventually_with_diagnostics(
+        "the mirrored message at the platform",
+        || {
+            said += 1;
+            friend.say(&space, &format!("hello from the other side {said}"));
+            std::thread::sleep(Duration::from_secs(5));
+            let posts = platform.mirrored();
+            posts
+                .iter()
+                .any(|text| text.starts_with("hello from the other side"))
+                .then_some(())
+                .ok_or_else(|| format!("{posts:?}"))
+        },
+        || {
+            let mut details = String::new();
+            for (name, device) in [
+                ("friend", &friend),
+                ("endpoint", &endpoint),
+                ("bridge", &bridge),
+            ] {
+                let status = device.ask(&["daemon", "status"]);
+                let inbox = device.ask(&["inbox"]);
+                let received = inbox["reply"]["result"]["messages"]
+                    .as_array()
+                    .map(|messages| {
+                        messages
+                            .iter()
+                            .filter(|message| {
+                                message["text"].as_str().is_some_and(|text| {
+                                    text.starts_with("hello from the other side")
+                                })
+                            })
+                            .count()
+                    });
+                details.push_str(&format!("\n{name} daemon status (including reported outbox or delivery holds) {status}, matching inbox messages {received:?}"));
+            }
+            let (_, journal, error) =
+                run(Command::new("/usr/bin/journalctl").args(["-o", "cat", "-u", &slack.unit()]));
+            format!("{details}\nSlack bridge journal\n{journal}{error}")
+        },
+    );
     report.step("`rtkd bridge slack`, installed, mirrors a friend's message after they opted in, with a credential the operator created and only the installed custodian holds");
 
     // ---- What is said at the platform reaches the space ----
@@ -642,16 +672,20 @@ pub async fn journey(report: &mut Report) {
             .ok_or_else(|| inbox.to_string())
     };
     let hears = |text: &str| eventually(text, || heard(text));
-    let message = hears("hello from the channel");
-    assert_eq!(message["author"], principal, "{message}");
-    assert_eq!(
-        message["provenance"],
-        format!(
-            "asserted by its bridge: \"U0ANN\" on \"slack/{}\"",
-            known::TEAM
-        ),
-        "{message}"
+    // Inbox delivery can precede the daemon's checks of the registration and
+    // attacher's identity journals (docs/notes/newcomer-state.md).
+    let expected = format!(
+        "asserted by its bridge: \"U0ANN\" on \"slack/{}\"",
+        known::TEAM
     );
+    let message = eventually("the checked bridge attribution", || {
+        let message = heard("hello from the channel")?;
+        if message["provenance"] != expected {
+            return Err(message.to_string());
+        }
+        Ok(message)
+    });
+    assert_eq!(message["author"], principal, "{message}");
     // Slack ends a connection after some hours, and the next one is at another host.
     platform.fake.disconnect(false);
     // What is said before that can still come over the old connection.

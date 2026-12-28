@@ -799,8 +799,15 @@ async fn round<G: Gate + 'static>(
             tracing::warn!(%space, outcome = %error.0, "bridge handoff failed");
         }
     }
-    if let Err(error) = &report.adopted {
-        tracing::warn!(outcome = %error.0, "bridge adoption failed");
+    match &report.adopted {
+        Err(error) => tracing::warn!(outcome = %error.0, "bridge adoption failed"),
+        Ok(adoptions) => {
+            for adoption in adoptions {
+                if let rtk_bridges::bridge::Adoption::Rejected(registration, outcome) = adoption {
+                    tracing::warn!(target: "rtk_service", %registration, %outcome, "bridge attachment rejected");
+                }
+            }
+        }
     }
     if let Err(error) = &report.media {
         tracing::warn!(outcome = %error.0, "files kept for the provider may have burned");

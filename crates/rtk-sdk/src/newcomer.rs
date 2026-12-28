@@ -127,6 +127,8 @@ struct State {
     /// Last sequenced derivative decisions, including withdrawals (§12.9).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     derivatives: BTreeMap<PrincipalId, rtk_policy::ConsentProjection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bridge_admissions: BTreeMap<DeviceId, crate::let_in::Binding>,
     /// The bridges attached to the space, and those whose attachment ended before its expiry.
     bridges: BTreeMap<rtk_types::RegistrationId, crate::bridge_approval::HeldAttachment>,
 }
@@ -371,6 +373,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
             .into_iter()
             .filter_map(|(_, p)| (p.space == space).then_some((p.principal, p)))
             .collect(),
+        bridge_admissions: crate::let_in::bindings(ctx.tx, space)?,
         bridges: crate::bridge_approval::held(ctx.tx, space)?,
         statement: record.policy_statement,
         policy: record.policy,
@@ -589,6 +592,11 @@ pub(crate) fn projected_size(
 ) -> Result<usize> {
     let mut state = capture(ctx, space)?;
     let candidate = &admission.certificate.statement;
+    if let Some(id) = admission.bridge {
+        state
+            .bridge_admissions
+            .insert(candidate.device, crate::let_in::Binding::new(id));
+    }
     let mut roster = space::roster(ctx, space)?;
     roster.retain(|member| member.device != candidate.device);
     roster.push(candidate.clone());
@@ -742,6 +750,12 @@ pub(crate) fn accept(
     }
     crate::space_management::replace_leaving(ctx.tx, space, &state.leaving)?;
     crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
+    for (&device, &binding) in &state.bridge_admissions {
+        if !group.members.iter().any(|member| member.device == device) {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        crate::let_in::bind(ctx.tx, space, device, binding)?;
+    }
     let revoked = state.policy.all_revoked();
     crate::governance::remember_revoked(ctx, revoked.map(|(id, until)| (id.clone(), *until)))?;
     let mut record = space::load(ctx.tx, space)?;
