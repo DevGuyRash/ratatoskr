@@ -3520,6 +3520,7 @@ async fn peer_upgrade_deadline(env: Env) {
         &[&env.org.anchor, &foreign.anchor],
         "handshake_timeout_ms = 500",
     );
+    common::carry_tenure(&env.path(&site.stores.state), config.parent().unwrap());
     let process = Process::spawn(&config, None, false).await;
     stalled().await;
     let fake = FakePeer::connect(&site, &ca, &cert, key, None).await;

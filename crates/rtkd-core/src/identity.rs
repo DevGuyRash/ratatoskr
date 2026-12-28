@@ -2089,9 +2089,17 @@ pub(crate) async fn enroll_link(
             };
             let (handover, note) = if own_device {
                 let (handover, note) = crate::recovery::admitted(runtime, &approval).await?;
-                (Some(handover), format!("{ANNOUNCED} {note}"))
+                (
+                    Some(handover),
+                    format!("{ANNOUNCED} {} {note}", crate::recovery::BLOCKS_GONE),
+                )
             } else {
-                (None, ANNOUNCED.to_owned())
+                (
+                    None,
+                    format!(
+                        "{ANNOUNCED} Tell the person recovering this account that if they have neither another device nor a backup, their blocks are gone. People they blocked can reach them again. They can restore a backup or block those people again with `rtk consent block`."
+                    ),
+                )
             };
             completed(
                 operation,

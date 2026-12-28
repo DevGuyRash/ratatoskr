@@ -2140,9 +2140,9 @@ async fn teams_files(
         registration: registration.config().id,
         signer: parent.signer.clone(),
     };
-    let key = rsa::RsaPrivateKey::new(&mut rtk_crypto::SeededRng::from_u64(52), 2048).unwrap();
+    let key = rsa::PrivateKey::new(&mut rtk_crypto::SeededRng::from_u64(52), 2048).unwrap();
     let b64 = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
-    let keys = serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"RSA","kid":"provider","endorsements":["msteams","skype"],"n":b64(&key.n().to_bytes_be()),"e":b64(&key.e().to_bytes_be())}]})).unwrap();
+    let keys = serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"RSA","kid":"provider","endorsements":["msteams","skype"],"n":b64(&key.n_bytes()),"e":b64(&key.e_bytes())}]})).unwrap();
     let verifier = rtk_bridges::ingest::Verifier::Teams(
         rtk_bridges::ingest::TeamsKeys::from_published_keys(
             "https://api.botframework.com".into(),

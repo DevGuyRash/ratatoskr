@@ -126,10 +126,12 @@ pub async fn send(
     space: rtk_types::SpaceId,
     dialogue: &Dialogue,
 ) -> Result<MessageRef> {
-    // These durable replies describe a single proposal or a single change
-    // of copy state. A stop after acceptance must reuse the same outbox row.
+    // Each durable reply describes one proposal, change of copy state or
+    // admission. A stop after acceptance must reuse the same outbox row.
     let once = match dialogue {
-        Dialogue::LinkChallenge { .. } | Dialogue::CopyBurned { .. } => {
+        Dialogue::LinkChallenge { .. }
+        | Dialogue::CopyBurned { .. }
+        | Dialogue::PairWelcome { .. } => {
             let bytes = rtk_codec::to_vec(&("rtk-bridges.reply", dialogue)).map_err(malformed)?;
             let mut key = [0; 16];
             key.copy_from_slice(&rtk_crypto::sha256(&bytes)[..16]);
@@ -536,6 +538,8 @@ impl<T: PlatformTransport> Bridge<T> {
             },
         )
         .await?;
+        rtk_env::failpoint!("bridge.pair.welcomed")
+            .map_err(|_| Error(Outcome::JournalUnavailable))?;
         self.store.put(key("pair-admitted", &pair)?, true).await?;
         done().await
     }
@@ -654,6 +658,8 @@ impl<T: PlatformTransport> Bridge<T> {
         if !info.members.contains(&record.sender) {
             return Err(Outcome::NotAdmitted.into());
         }
+        // Only the counterpart can say its device has consumed the Welcome.
+        self.store.put(key("pair-joined", &pair)?, true).await?;
         let config = held.config();
         let awaited = pair_awaited(config, &config.target, record.sender)?;
         let Some(asked) = self.store.get::<String>(awaited).await? else {
@@ -1109,10 +1115,10 @@ impl<T: PlatformTransport> Bridge<T> {
             } else {
                 Progress::Waits
             }
-        } else if self.is_inside(space).await {
+        } else if self.is("pair-joined", pair).await? && self.is_inside(space).await {
             Progress::In
         } else {
-            // That conversation is over, and a new one is made.
+            // The counterpart has yet to join, or the conversation is over.
             Progress::Waits
         })
     }

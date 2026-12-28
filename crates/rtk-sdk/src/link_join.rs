@@ -620,17 +620,40 @@ fn decide(ctx: &mut Ctx<'_>, mut waiting: Waiting, decision: Decision) -> Result
     Ok(progress)
 }
 
-/// Expiry or a new invitation may already have cleared the permission. The caller
-/// applies this control at its sequenced time, including after a restart.
+/// A local no still counts while a lapsed invitation's exchange is being closed.
+/// An undecided request and a completed admission are not invitations.
+pub(crate) fn withdraw_invitations(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+) -> Result<bool> {
+    let mut found = false;
+    for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        if held.redemption.statement.principal == person
+            && rtk_links::ticket::target_space(&held.declaration) == space
+            && held.invited_until.is_some()
+            && matches!(held.decision, Some(Decision::Admit | Decision::Lapsed))
+            && join_flow::running(ctx, held.redemption.statement.exchange().map_err(mapped)?)?
+        {
+            refuse(ctx, held)?;
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+/// Expiry or a new invitation may already have cleared the permission. Judge a
+/// withdrawal or removal at its sequenced time, including after a restart.
 pub(crate) fn withdraw_earlier(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     person: PrincipalId,
+    at: Timestamp,
 ) -> Result<()> {
     for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
         if held.redemption.statement.principal != person
             || rtk_links::ticket::target_space(&held.declaration) != space
-            || held.invited_until.is_none_or(|until| ctx.now >= until)
+            || held.invited_until.is_none_or(|until| at >= until)
         {
             continue;
         }
@@ -739,6 +762,7 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     // A link admits a principal once: whoever was removed does not come back by itself through one
     // that admits several, from this device or another of theirs (§13.8).
     let mut admitted = false;
+    let mut pending = false;
     // Nor does a device the creator said no to, which the broker may not have heard yet.
     let mut barred = false;
     let waiting = ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())?;
@@ -761,15 +785,12 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
             None if anew => drop(decide(ctx, earlier, Decision::Lapsed)?),
             Some(Decision::Refuse) if anew => barred = true,
             Some(Decision::Admitted) => admitted = true,
-            Some(Decision::Admit) if anew && join_flow::let_go(ctx, exchange)? => {}
-            Some(Decision::Admit) => {
-                admitted |= join_flow::progress(ctx, exchange)?.is_some_and(|progress| {
-                    matches!(
-                        progress.status,
-                        crate::JoinStatus::Pending | crate::JoinStatus::Admitted
-                    )
-                });
-            }
+            // Only a live exchange on another device takes precedence. After its
+            // deadline, release it or wait for its Add just as for the same device.
+            Some(Decision::Admit) if !anew && ctx.now < earlier.until => pending = true,
+            // The outbox still owns the Add. Leave this reservation at the broker
+            // for the next poll, with its original deadline.
+            Some(Decision::Admit) if !join_flow::let_go(ctx, exchange)? => return Ok(true),
             _ => {}
         }
     }
@@ -789,6 +810,12 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         || !record.policy.stands(&declaration, ctx.now)
     {
         decide(ctx, waiting, Decision::Refuse)?;
+        return Ok(true);
+    }
+    if pending {
+        // Another device has the first invitation. Free this place without barring
+        // the device in case that invitation never leads to an admission.
+        decide(ctx, waiting, Decision::Lapsed)?;
         return Ok(true);
     }
     let confidential = ConfidentialityLabel::HostConfidential;

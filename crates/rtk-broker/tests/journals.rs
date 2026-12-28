@@ -2299,6 +2299,7 @@ async fn kt_two_servers(env: Env) {
         .start_with(&old_stores, env.seed, Start::default(), None)
         .await;
     publish(&old, &alice, &[&alice.certificate]).await;
+    common::carry_tenure(&env.path(&old_stores.state), &env.path(&new_stores.state));
     let new = env
         .start_with(&new_stores, env.seed, Start::default(), None)
         .await;

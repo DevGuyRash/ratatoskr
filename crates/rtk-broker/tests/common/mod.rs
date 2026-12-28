@@ -460,6 +460,13 @@ pub fn broker_directory(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
 }
 
+/// Start a second fixture holder of the same journals with the generation its predecessor
+/// actually took. Leave their local logs and subsequent tenure records independent.
+pub fn carry_tenure(previous: &Path, next: &Path) {
+    broker_directory(next);
+    std::fs::copy(previous.join("generation"), next.join("generation")).unwrap();
+}
+
 /// Write an owner-only file in this fixture.
 pub fn private_file(path: &Path, bytes: &[u8]) {
     let mut file = match rtk_crypto::private_fs::create(path) {

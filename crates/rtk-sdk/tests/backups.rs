@@ -336,6 +336,11 @@ async fn backups<P, J>(
         let Some(rtk_explain::explain::Item::Bound(bound)) = explanation.detail() else {
             panic!("expected the burn bound");
         };
+        let burn = &bound.by_space[&space]["burn-and-expiry"];
+        assert_eq!(
+            burn["endpoints sync within the configured freshness bound"],
+            Some(false)
+        );
         assert_eq!(bound.observations.get(&space), Some(&Some(false)));
         assert!(bound.guarantees.iter().flatten().any(|view| {
             view.record.id == "burn-and-expiry"

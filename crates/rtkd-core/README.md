@@ -26,7 +26,7 @@ The launcher reports success over a separate setup channel only after all layers
 }
 ```
 
-The daemon then browses mDNS for up to ten seconds each time it attaches. It tries an announcement only if its port is the provisioned one and its address is inside a listed network, and uses it only once the peer has proved the provisioned name under the provisioned CA. The broker's key and the device's session proof are checked as usual. If nothing suitable answers, it uses the provisioned addresses. The certificate and key are for a broker that sets `server.client_ca`; without `networks` they apply to the provisioned addresses alone. A session keeps the address it found, so run `rtk up` again after the broker moves.
+The daemon then browses mDNS for up to ten seconds when it attaches and after a failed connection attempt. It tries an announcement only if its port is the provisioned one and its address is inside a listed network, and uses it only once the peer has proved the provisioned name under the provisioned CA. The broker's key and the device's session proof are checked as usual. If nothing suitable answers, it uses the provisioned addresses. The certificate and key are for a broker that sets `server.client_ca`; without `networks` they apply to the provisioned addresses alone. Keep the daemon running after a move. It retries queued messages when it reconnects.
 
 Discovery is the `lan` feature, which is on by default. An announcement carries a fresh random name, a port, addresses and the fixed record `protocol=rtk/1`, and nothing about spaces, principals or the host. It is withdrawn at shutdown.
 

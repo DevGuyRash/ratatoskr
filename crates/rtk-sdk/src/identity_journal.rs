@@ -34,7 +34,7 @@ use rtk_broker::wire::{
 };
 use rtk_identity::{
     DeviceControllerVeto, DeviceSetChange, IdentityContext, IdentityEvent, IdentityRecord,
-    IdentityState, JournaledIdentity, RecoveryState, StatementState,
+    IdentityState, JournaledIdentity, RecoveryState, StatementRecord, StatementState,
 };
 use rtk_proto::{
     AuthorityEvent, ControlPayload, ControllerStatementBody, Payload, Signed,
@@ -69,6 +69,55 @@ const MAX_LOG_PAGES: usize = 64;
 const MEMBER_READ_PAGES: usize = MAX_LOG_PAGES;
 /// The principal after which the next round's member reads start.
 const MEMBER_NEXT: &[u8] = b"member-identity-next";
+/// Signed sequencer times of complete reads. Older entries dated by
+/// the observing device cannot prove that an objection window ended.
+const READ_AT: &[u8] = b"identity-sequencer-read-at";
+const PEER_READ: &str = "member-journal-sequencer-read-at";
+
+fn completed_at(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<Timestamp>> {
+    if principal == ctx.principal()? {
+        ctx.tx.get(kind::SINGLETON, READ_AT)
+    } else {
+        ctx.tx.get(PEER_READ, principal.as_bytes())
+    }
+}
+
+/// A high-risk decision that relied on silence needs a completed read
+/// through the end of its window. Broadcast proposals alone cannot prove it.
+pub(crate) fn unopposed(
+    ctx: &Ctx<'_>,
+    decision: &SignedControllerStatement,
+    by: Timestamp,
+) -> Result<bool> {
+    Ok(unopposed_times(ctx, decision.statement.principal)?
+        .get(&decision.digest()?)
+        .is_some_and(|at| *at <= by))
+}
+
+/// One replay for all decisions by the same author in a transaction.
+pub(crate) fn unopposed_times(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+) -> Result<std::collections::BTreeMap<[u8; 32], Timestamp>> {
+    let Some(read) = completed_at(ctx, principal)? else {
+        return Ok(Default::default());
+    };
+    let through = read_through(ctx, principal)?;
+    let Ok(state) = crate::receive::verdict(state_of(ctx, principal))? else {
+        return Ok(Default::default());
+    };
+    Ok(state
+        .statements
+        .iter()
+        .filter_map(|record| match record.state {
+            StatementState::Applied { at } if record.position <= through && at <= read => {
+                Some((record.digest, at))
+            }
+            _ => None,
+        })
+        .collect())
+}
+
 /// The controller set each principal's journal put in force here.
 const IN_FORCE: &str = "controllers-in-force";
 
@@ -185,6 +234,16 @@ fn page_through(
     if progress.through < after {
         return Err(Outcome::PolicyInputStale.into());
     }
+    if page.entries.is_empty()
+        && progress.through == after
+        && let Some(at) = progress.read_at
+    {
+        if principal == ctx.principal()? {
+            ctx.tx.put(kind::SINGLETON, READ_AT, &at)?;
+        } else {
+            ctx.tx.put(PEER_READ, principal.as_bytes(), &at)?;
+        }
+    }
     Ok(progress.through)
 }
 
@@ -272,7 +331,8 @@ pub(crate) fn recovery_state(
     .map(|record| record.state))
 }
 
-/// The journal entries this endpoint holds for `principal`, in position order.
+/// The journal entries this endpoint holds for `principal`, in position order. Beside a sealed consent
+/// of its own principal stands what this device knows of it.
 pub(crate) fn entries(
     tx: &Tx<'_>,
     principal: PrincipalId,
@@ -288,7 +348,12 @@ pub(crate) fn entries(
         let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
             continue;
         };
-        let event = crate::org_reissue::carried(tx, &notice.receipt.statement, event)?;
+        let mut event = crate::org_reissue::carried(tx, &notice.receipt.statement, event)?;
+        if let IdentityEvent::Statement(statement) = &mut event
+            && own
+        {
+            crate::openings::attach(tx, statement)?;
+        }
         entries.push(JournaledIdentity {
             position: notice.receipt.statement.position,
             sequenced_at: notice.receipt.statement.sequenced_at,
@@ -501,8 +566,8 @@ pub(crate) fn require_not_ended(ctx: &Ctx<'_>, principal: PrincipalId) -> Result
 
 /// This principal's identity state, with the local effect of every statement that took effect
 /// applied exactly once (a matured consent loosening, a bridge opt-in, a role binding, …). An
-/// effect whose input has not reached this device yet (a binding's evidence, a fresh KT head) is
-/// tried again on a later call, never recorded as done.
+/// effect whose input has not reached this device yet (a binding's evidence, a fresh KT head, the
+/// opening of a sealed consent) is tried again on a later call, never recorded as done.
 pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
     let principal = ctx.principal()?;
     let mut state = state_of(ctx, principal)?;
@@ -511,30 +576,19 @@ pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
     for _ in 0..4 {
         let mut changed = false;
         for record in &state.statements {
+            let body = &record.statement.statement.body;
             if matches!(record.state, StatementState::Applied { .. })
-                && !matches!(
-                    record.statement.statement.body,
-                    ControllerStatementBody::ControllerChange { .. }
-                )
+                && !matches!(body, ControllerStatementBody::ControllerChange { .. })
+                && !body.is_consent_change()
                 && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
             {
-                let refused = crate::governance::apply_effect(ctx, &record.statement)
-                    .err()
-                    .map(|error| rtk_types::HasOutcome::outcome(&error));
-                match &refused {
-                    Some(Outcome::NotFound | Outcome::PolicyInputStale) => continue,
-                    Some(outcome) => {
-                        tracing::info!(target: "rtk_sdk", %outcome, "a matured controller statement could not take local effect");
-                    }
-                    None => {
-                        changed |= matches!(
-                            record.statement.statement.body,
-                            ControllerStatementBody::RoleBinding(_)
-                        );
-                    }
+                let refused = refused(crate::governance::apply_effect(ctx, &record.statement));
+                if !awaits_input(&refused) {
+                    changed |= refused.is_none()
+                        && matches!(body, ControllerStatementBody::RoleBinding(_));
+                    ctx.tx
+                        .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
                 }
-                ctx.tx
-                    .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
             }
         }
         changed |= crate::identity_bindings::apply_journaled_revocations(ctx, principal, &state)?;
@@ -543,9 +597,254 @@ pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
         }
         state = state_of(ctx, principal)?;
     }
+    settle_consent(ctx, principal, &state)?;
     crate::identity_bindings::revert_suspect(ctx, &state)?;
     crate::blocks::settle(ctx, Some(&state))?;
     Ok(state)
+}
+
+/// Why a statement that took effect changes nothing here, if it does not.
+fn refused(applied: Result<()>) -> Option<Outcome> {
+    let outcome = applied
+        .err()
+        .map(|error| rtk_types::HasOutcome::outcome(&error));
+    if let Some(outcome) = outcome.as_ref().filter(|_| !awaits_input(&outcome)) {
+        tracing::info!(target: "rtk_sdk", %outcome, "a matured controller statement could not take local effect");
+    }
+    outcome
+}
+
+fn awaits_input(refused: &Option<Outcome>) -> bool {
+    matches!(refused, Some(Outcome::NotFound | Outcome::PolicyInputStale))
+}
+
+/// The consent statements of `state` in effect, in the order they came into it. What was signed by
+/// one key alone waits, and is overtaken by what came into effect meanwhile, on every device alike.
+fn consent_in_effect(state: &IdentityState) -> Vec<(Timestamp, &StatementRecord)> {
+    let mut order: Vec<_> = state
+        .statements
+        .iter()
+        .filter(|record| record.statement.statement.body.is_consent_change())
+        .filter_map(|record| match record.state {
+            StatementState::Applied { at } => Some((at, record)),
+            _ => None,
+        })
+        .collect();
+    order.sort_by_key(|(at, record)| (*at, record.position));
+    order
+}
+
+/// The last signed manifest actually installed here, before adding device blocks.
+pub(crate) fn signed_manifest<'a>(
+    ctx: &Ctx<'_>,
+    state: &'a IdentityState,
+) -> Result<Option<&'a rtk_proto::ConsentManifest>> {
+    for (_, record) in consent_in_effect(state).into_iter().rev() {
+        if let Some(next) = record.statement.statement.body.next_manifest()
+            && applied_here(ctx, record)?
+        {
+            return Ok(Some(next));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn applied_here(ctx: &Ctx<'_>, record: &StatementRecord) -> Result<bool> {
+    Ok(ctx
+        .tx
+        .get::<Option<Outcome>>(kind::IDENTITY_EFFECT, &record.digest)?
+        == Some(None))
+}
+
+/// Last reset still in force, and last installed reset since undone.
+/// Overtaking is a property of today's replay, never a terminal effect.
+pub(crate) fn resets(ctx: &Ctx<'_>, state: &IdentityState) -> Result<(u64, u64)> {
+    let (mut standing, mut undone) = (0, 0);
+    for record in &state.statements {
+        if matches!(
+            record.statement.statement.body.opened(),
+            ControllerStatementBody::ConsentReset { .. }
+        ) && applied_here(ctx, record)?
+        {
+            match record.state {
+                StatementState::Applied { .. } => standing = standing.max(record.position),
+                StatementState::Suspect => undone = undone.max(record.position),
+                _ => {}
+            }
+        }
+    }
+    Ok((standing, undone))
+}
+
+/// Put in force here what the consent statements in effect say (§12.9), each once.
+///
+/// A sealed one whose opening is not here holds up every later one that changes the manifest: what
+/// those were made from is not known. A [`ControllerStatementBody::ConsentReset`] ends that. Whether
+/// one counts, and what it voids, follows from the journal alone, so that every device comes to the
+/// same answer whichever openings it holds.
+fn settle_consent(ctx: &Ctx<'_>, principal: PrincipalId, state: &IdentityState) -> Result<()> {
+    let order = consent_in_effect(state);
+    let (mut void_through, undone) = resets(ctx, state)?;
+    let mut waits = false;
+    for (index, (at, record)) in order.iter().enumerate() {
+        let body = record.statement.statement.body.opened();
+        let effect: Option<Option<Outcome>> = ctx.tx.get(kind::IDENTITY_EFFECT, &record.digest)?;
+        // What may be derived from one message is no part of the manifest, and waits for nothing.
+        let apart = matches!(
+            body,
+            ControllerStatementBody::DerivativeRelax { .. }
+                | ControllerStatementBody::DerivativeLoosen { .. }
+        );
+        if effect == Some(None) || effect.is_some() && !apart {
+            continue;
+        }
+        if !apart && record.position < void_through {
+            continue;
+        }
+        // Anybody who reads the journal can repeat a statement with its signatures in another order,
+        // or without one of them, and it has another digest then.
+        let earlier = &order[..index];
+        let same = |other: &StatementRecord| {
+            other.statement.statement.closed() == record.statement.statement.closed()
+        };
+        // A veto or loss of standing answers the signed content too. A
+        // malformed copy never got a decision and cannot preempt the real one.
+        let repeated = earlier.iter().any(|(_, other)| same(other))
+            || state.statements.iter().any(|other| {
+                other.position < record.position
+                    && matches!(
+                        other.state,
+                        StatementState::Vetoed
+                            | StatementState::Deadlocked
+                            | StatementState::Suspect
+                    )
+                    && same(other)
+            });
+        let refused = if repeated {
+            Some(Outcome::CasConflict)
+        } else {
+            match body {
+                ControllerStatementBody::ConsentSealed(_) => {
+                    waits = true;
+                    continue;
+                }
+                ControllerStatementBody::ConsentReset { follows, manifest } => {
+                    // Another statement may have come before it that this device has not read.
+                    if !journal_known(ctx, principal, record, *at)? {
+                        waits = true;
+                        continue;
+                    }
+                    let overtaken = earlier
+                        .iter()
+                        .any(|(_, earlier)| earlier.position > record.position);
+                    if overtaken || *follows != last_consent(ctx, principal, Some(record.position))?
+                    {
+                        Some(Outcome::CasConflict)
+                    } else {
+                        let statement = &record.statement;
+                        let started = refused(crate::governance::start_anew(
+                            ctx,
+                            statement,
+                            manifest,
+                            record.position,
+                            record.sequenced_at,
+                        ));
+                        if started.is_none() {
+                            void_through = record.position;
+                            waits = false;
+                        }
+                        started
+                    }
+                }
+                _ if waits && !apart => continue,
+                _ => {
+                    let result = refused(crate::governance::apply_effect(ctx, &record.statement));
+                    // Undo advances the version. Never restore stale permissions,
+                    // but a newly readable refusal still narrows the floor.
+                    if result == Some(Outcome::CasConflict)
+                        && record.position < undone
+                        && let Some(next) = body.next_manifest()
+                        && next.principal == principal
+                    {
+                        crate::governance::restore_refusals(ctx, next)?;
+                    }
+                    result
+                }
+            }
+        };
+        if awaits_input(&refused) {
+            waits |= !apart;
+            continue;
+        }
+        ctx.tx
+            .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
+    }
+    Ok(())
+}
+
+/// Whether this device has read all of its own journal that decides whether `record` counts, which
+/// came into effect `at`: everything before it, and, where it waited out a window, what was journaled
+/// meanwhile.
+fn journal_known(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    record: &StatementRecord,
+    at: Timestamp,
+) -> Result<bool> {
+    let read_at = completed_at(ctx, principal)?;
+    if at > record.sequenced_at && read_at.is_none_or(|read_at| read_at < at) {
+        return Ok(false);
+    }
+    let through = read_through(ctx, principal)?;
+    let held: std::collections::BTreeSet<_> = entries(ctx.tx, principal, true)?
+        .into_iter()
+        .map(|entry| entry.position)
+        .collect();
+    Ok((through.saturating_add(1)..record.position).all(|position| held.contains(&position)))
+}
+
+/// The digest of the last consent statement in this principal's own journal, whatever it says and
+/// whatever became of it, before position `before` where one is given. It is what a
+/// [`ControllerStatementBody::ConsentReset`] has to name.
+pub(crate) fn last_consent(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    before: Option<u64>,
+) -> Result<Option<[u8; 32]>> {
+    let last = entries(ctx.tx, principal, true)?
+        .into_iter()
+        .rev()
+        .filter(|entry| before.is_none_or(|before| entry.position < before))
+        .find_map(|entry| match entry.event {
+            IdentityEvent::Statement(statement) if statement.statement.body.is_consent_change() => {
+                Some(statement)
+            }
+            _ => None,
+        });
+    Ok(last.map(|statement| statement.digest()).transpose()?)
+}
+
+/// Whether a consent statement in effect cannot be read on this device yet, so that the version it
+/// holds is not the one in force.
+pub(crate) fn unread(ctx: &Ctx<'_>, state: &IdentityState) -> Result<bool> {
+    Ok(!unread_ids(ctx, state)?.is_empty())
+}
+
+fn unread_ids(ctx: &Ctx<'_>, state: &IdentityState) -> Result<Vec<ProposalId>> {
+    let (standing, _) = resets(ctx, state)?;
+    let mut ids = Vec::new();
+    for (_, record) in consent_in_effect(state) {
+        if record.position > standing
+            && matches!(
+                record.statement.statement.body.opened(),
+                ControllerStatementBody::ConsentSealed(_)
+            )
+            && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+        {
+            ids.push(proposal_id(&record.digest));
+        }
+    }
+    Ok(ids)
 }
 
 /// The last entry of this endpoint's own identity journal it holds.
@@ -1331,7 +1630,12 @@ fn replay(
             event: event.clone(),
         });
     }
+    // A signed end-of-log read can be newer than the last entry on a
+    // quiet journal. Give it the same bounded lead as a signed receipt.
     let now = present(&entries, ctx.now);
+    let now = completed_at(ctx, principal)?
+        .filter(|at| *at <= ctx.now.saturating_add(JOURNAL_LEAD))
+        .map_or(now, |read| now.max(read));
     let through = read_through(ctx, principal)?;
     let trust = &ctx.inner.trust;
     let shown =
@@ -1520,6 +1824,14 @@ fn standing(
     )?)
 }
 
+/// What a controller statement says, where `event` is one.
+fn statement_body(event: &IdentityEvent) -> Option<&ControllerStatementBody> {
+    match event {
+        IdentityEvent::Statement(statement) => Some(&statement.statement.body),
+        _ => None,
+    }
+}
+
 /// What an identity submission is.
 enum Submission {
     Statement([u8; 32]),
@@ -1557,6 +1869,21 @@ impl Endpoint {
                 match submission {
                     Submission::Statement(digest) => {
                         write_of(&state, digest)?;
+                        let body = statement_body(&check);
+                        if body.is_some_and(|body| {
+                            body.is_consent_change()
+                                && !matches!(
+                                    body.opened(),
+                                    ControllerStatementBody::ConsentReset { .. }
+                                        | ControllerStatementBody::DerivativeRelax { .. }
+                                        | ControllerStatementBody::DerivativeLoosen { .. }
+                                )
+                        }) && unread(ctx, &settle(ctx)?)?
+                        {
+                            return Err(SdkError::Consent(crate::ConsentRefused::Unread {
+                                follows: last_consent(ctx, ctx.principal()?, None)?,
+                            }));
+                        }
                         if let IdentityEvent::Statement(statement) = &check {
                             crate::governance::check_effect(ctx, statement)?;
                             // One that another device journaled was made from that device's
@@ -1565,6 +1892,7 @@ impl Endpoint {
                                 let body = &statement.statement.body;
                                 crate::consent_review::submitted_here(ctx, digest, body)?;
                             }
+                            crate::openings::learn(ctx, statement)?;
                         }
                     }
                     Submission::Veto(target) if !stopped(&state, target) => {
@@ -1636,15 +1964,10 @@ impl Endpoint {
             {
                 self.apply_controller_statement(statement).await
             }
-            body => {
-                if matches!(
-                    body,
-                    ControllerStatementBody::ConsentLoosen(_)
-                        | ControllerStatementBody::ConsentReplace(_)
-                ) {
-                    // Whether another device made it first is known only from the journal.
-                    self.sync_identity(client).await?;
-                }
+            body if body.is_consent_change() => {
+                self.submit_consent(client, statement, digest).await
+            }
+            _ => {
                 let state = self
                     .submit_identity(
                         client,
@@ -1656,6 +1979,92 @@ impl Endpoint {
                 write_of(&state, digest)
             }
         }
+    }
+
+    /// Submit a statement about this principal's consent. The journal gets it sealed, and this
+    /// principal's other devices hear in their note-to-self what it says.
+    async fn submit_consent(
+        &self,
+        client: &BrokerClient,
+        mut statement: SignedControllerStatement,
+        digest: [u8; 32],
+    ) -> Result<ControllerWrite> {
+        if statement.statement.body.is_readable_consent() {
+            return Err(SdkError::Consent(crate::ConsentRefused::Readable));
+        }
+        // Whether another device made it first is known only from the journal.
+        self.sync_identity(client).await?;
+        let (statement, known) = self
+            .run_changed(move |ctx| {
+                let state = state_of(ctx, ctx.principal()?)?;
+                let journaled = state
+                    .statements
+                    .iter()
+                    .any(|record| record.digest == digest);
+                crate::openings::attach(ctx.tx, &mut statement)?;
+                if statement == statement.closed() {
+                    return Err(SdkError::Consent(crate::ConsentRefused::Closed));
+                }
+                // The journal already decided this statement. Its opening
+                // may have arrived in a note just before this submission.
+                // In either case return its own effect, even when another
+                // unread statement would prevent a new submission.
+                if journaled {
+                    crate::openings::learn(ctx, &statement)?;
+                    return Ok((statement, Some(write_of(&settle(ctx)?, digest)?)));
+                }
+                Ok((statement, None))
+            })
+            .await?;
+        let write = if let Some(known) = known {
+            self.reconsider_airlock().await;
+            known
+        } else {
+            let event = IdentityEvent::Statement(statement);
+            let submission = Submission::Statement(digest);
+            let submitted = self
+                .submit_identity(client, event, submission, None)
+                .await?;
+            write_of(&submitted, digest)?
+        };
+        if write != ControllerWrite::Applied {
+            return Ok(write);
+        }
+        let effect = async || {
+            self.run(move |ctx| {
+                let effect = ctx
+                    .tx
+                    .get::<Option<Outcome>>(kind::IDENTITY_EFFECT, &digest)?;
+                if effect.is_none() {
+                    let state = state_of(ctx, ctx.principal()?)?;
+                    let (standing, _) = resets(ctx, &state)?;
+                    if state
+                        .statements
+                        .iter()
+                        .any(|r| r.digest == digest && r.position < standing)
+                    {
+                        return Ok(Some(Some(Outcome::CasConflict)));
+                    }
+                }
+                Ok(effect)
+            })
+            .await
+        };
+        // Another device's entry can have come between, and what it was decides whether this counts.
+        if effect().await?.is_none() {
+            self.sync_identity(client).await?;
+        }
+        match effect().await? {
+            Some(Some(refused)) => Err(refused.into()),
+            _ => Ok(write),
+        }
+    }
+
+    /// What a [`ControllerStatementBody::ConsentReset`] that is signed now names: the digest of the
+    /// last consent statement in this principal's journal, as far as this device has read it.
+    pub async fn last_consent_statement(&self) -> Result<Option<[u8; 32]>> {
+        self.run(|ctx| last_consent(ctx, ctx.principal()?, None))
+            .await
     }
 
     /// Veto, as this device of the principal, the pending statement or open recovery event shown
@@ -1889,6 +2298,7 @@ impl Endpoint {
     /// device's own spaces.
     pub async fn sync_identity(&self, client: &BrokerClient) -> Result<IdentityState> {
         let principal = self.run(|ctx| ctx.principal()).await?;
+        let mut ended = false;
         for _ in 0..MAX_LOG_PAGES {
             let after = self
                 .run(|ctx| Ok(ctx.tx.get::<u64>(kind::SINGLETON, CURSOR)?.unwrap_or(0)))
@@ -1923,16 +2333,21 @@ impl Endpoint {
                 })
                 .await?;
             if done {
+                ended = true;
                 break;
             }
         }
         self.run_changed(move |ctx| {
+            if ended {
+                crate::derivation::reconsider(ctx, principal)?;
+            }
             settle_device_set(ctx, principal)?;
             crate::credential_renewal::settle_due(ctx, principal)?;
             let state = settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
             crate::declaration::catch_up(ctx, principal)?;
             relay_open(ctx, &state)?;
+            crate::openings::ask(ctx, &state)?;
             Ok(state)
         })
         .await
@@ -2250,6 +2665,9 @@ impl Endpoint {
                 return Err(Outcome::PolicyInputStale.into());
             }
             record_read(ctx, principal, after, page)?;
+            if !more {
+                crate::derivation::reconsider(ctx, principal)?;
+            }
             crate::declaration::catch_up(ctx, principal)
         })
         .await?;
@@ -2315,6 +2733,12 @@ impl Endpoint {
     /// statement and recovery event and where its window stands.
     pub async fn identity_state(&self) -> Result<IdentityState> {
         self.run(|ctx| settle(ctx)).await
+    }
+
+    /// Changes already in force whose sealed text this device lacks.
+    /// Their objection window has closed, so these are not pending vetoes.
+    pub async fn unread_consent(&self) -> Result<Vec<ProposalId>> {
+        self.run(|ctx| unread_ids(ctx, &settle(ctx)?)).await
     }
 
     /// The identity events of `principal` this endpoint holds, as a member sees them: its own

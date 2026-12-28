@@ -23,6 +23,7 @@ impl Endpoint {
         thread: ThreadId,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
+            crate::withdrawal::require_named(ctx.tx, "secret.s1")?;
             let payload = carried(ctx, source)?;
             crate::outbox::queue(ctx, Compose::new(space, thread, Payload::Secret(payload)))
         })
