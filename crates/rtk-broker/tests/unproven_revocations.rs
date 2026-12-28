@@ -519,6 +519,45 @@ async fn has_lease(env: &Env, site: &Site, principal: PrincipalId) -> bool {
     row.get::<_, Vec<u8>>(0) == site.id().as_bytes()
 }
 
+/// PRD §18.6, §7.11: a peer that broadcasts the end of a secret ends nothing by it, because only the
+/// sequencer of the secret's space can say so. Its link stands, and a revocation right behind it on the
+/// same link takes effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_behind_a_broadcast_secret_end_takes_effect_on_the_same_link() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let broker = partner.start(&env, partner.org.anchor.clone()).await;
+    let mut fake = partner.replay(&broker, &[]).await;
+    let person = partner.org.identity();
+    let (space, handle) = (
+        rtk_types::SpaceId::from_bytes(random16()),
+        rtk_types::SecretHandleId::from_bytes(random16()),
+    );
+    let ends = [
+        RevocationTarget::Secret { space, handle },
+        RevocationTarget::SecretThrough {
+            space,
+            handle,
+            through: rtk_types::Generation(1),
+        },
+    ];
+    for (position, end) in (1..).zip(&ends) {
+        let end = partner.entry(position, end.clone(), &person.credential);
+        fake.send(&end.message).await;
+    }
+    let behind = partner.proven();
+    fake.send(&behind.message).await;
+    wait_revoked(&broker, &behind).await;
+    assert!(broker.running.peered(fake.id), "the link was not reset");
+    for end in ends {
+        assert!(!broker.running.authority().revoked(end).await.unwrap());
+    }
+    drop(fake);
+    broker.stop().await;
+}
+
 /// The key comes to the node with the lease while the other, which judged the revocation without it,
 /// has not written it down yet. Nothing changes after that, and it takes effect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
