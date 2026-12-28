@@ -246,18 +246,20 @@ async fn members(
 }
 
 /// The returned stores under three real members: the start of the first, a majority, new work and
-/// an ordinary restart of all.
+/// an ordinary restart of all. `alice_id` sent nothing that the backup lacks, so the space still
+/// takes her messages.
 async fn serve_as_cluster(
     env: &Env,
     paths: &[std::path::PathBuf],
-    bob_id: &Identity,
+    [alice_id, bob_id]: [&Identity; 2],
     space: rtk_types::SpaceId,
     marked: Option<rtk_types::RequestId>,
 ) {
     let gap = rtk_types::Outcome::OutcomeUnknown {
         reason: Some(rtk_types::UnknownReason::EvidenceGap),
     };
-    let effect = |request| attempt(bob_id, space, request, Generation(1), EffectClass::E3);
+    let effect = |id, request| attempt(id, space, request, Generation(1), EffectClass::E3);
+    let taken = paths[0].parent().unwrap().join("generation");
     let mut later = None;
     for returned in [true, false] {
         let mut running = Vec::new();
@@ -266,24 +268,35 @@ async fn serve_as_cluster(
             assert_eq!(broker.mode, "Serving", "member {index}");
             running.push(broker);
         }
-        let mut bob = Client::connect(running[0].addr, &env.ca, bob_id).await;
-        let text = message(bob_id, space, 1, &Spec::text(), b"with a majority");
-        when_led::<rtk_proto::SendAccepted>(&mut bob, &text)
+        let mut alice = Client::connect(running[0].addr, &env.ca, alice_id).await;
+        let text = message(alice_id, space, 1, &Spec::text(), b"with a majority");
+        when_led::<rtk_proto::SendAccepted>(&mut alice, &text)
             .await
             .unwrap();
         if let Some(request) = marked {
-            let again = when_led::<rtk_proto::AttemptAck>(&mut bob, &effect(request)).await;
+            let mut bob = Client::connect(running[0].addr, &env.ca, bob_id).await;
+            let again = when_led::<rtk_proto::AttemptAck>(&mut bob, &effect(bob_id, request)).await;
             assert_eq!(again.unwrap_err(), gap);
+            bob.close().await;
         }
         // A request claimed after the return is nobody's uncertain work, also not later.
         if returned {
-            later = Some(request_and_claim(&mut bob, space, EffectClass::E3).await);
+            later = Some(request_and_claim(&mut alice, space, EffectClass::E3).await);
+            // The returned member takes its own generation once there is a majority. Stopped before
+            // that it would still be a copy, and an ordinary start would refuse.
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !taken.exists() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("the member takes its generation");
         } else {
-            when_led::<rtk_proto::AttemptAck>(&mut bob, &effect(later.unwrap()))
+            when_led::<rtk_proto::AttemptAck>(&mut alice, &effect(alice_id, later.unwrap()))
                 .await
                 .unwrap();
         }
-        bob.close().await;
+        alice.close().await;
         for broker in running {
             broker.stop().await;
         }
@@ -588,7 +601,7 @@ async fn journey(case: Return) {
                 assert!(pending.exists());
             }
         } else {
-            serve_as_cluster(&env, &cluster, &bob_id, space, None).await;
+            serve_as_cluster(&env, &cluster, [&alice_id, &bob_id], space, None).await;
             assert!(!pending.exists());
         }
         holder.stop().await;
@@ -805,7 +818,7 @@ async fn journey(case: Return) {
             second.shutdown().await;
             assert_eq!(grown[1] - held[1], RECORDS, "no second batch of marks");
         } else {
-            serve_as_cluster(&env, &cluster, &bob_id, space, Some(open)).await;
+            serve_as_cluster(&env, &cluster, [&alice_id, &bob_id], space, Some(open)).await;
         }
         holder.stop().await;
         s1.shutdown().await.unwrap();
