@@ -12,7 +12,9 @@ use std::sync::Arc;
 use http::{Request, Response};
 use rtk_env::Clock;
 use rtk_net::sigv4;
-use rtk_store::{JournalStore, ObjectJournalDeployment, ObjectJournalStore, ObjectKey, StoreError};
+use rtk_store::{
+    JournalKind, JournalStore, ObjectJournalDeployment, ObjectJournalStore, ObjectKey, StoreError,
+};
 use zeroize::Zeroizing;
 
 use crate::config::{BrokerConfig, ObjectStoreConfig};
@@ -182,16 +184,33 @@ impl Client {
     }
 }
 
-/// Open the authority and the execution-evidence journal. Each start probes the store's
-/// conditional writes and its compliance lock, so a store that cannot be independent stops the
-/// broker here instead of at the next restore.
-pub(crate) async fn journals(
+/// A running server follows pending positions in the shared primary. Offline
+/// restore opens the same journals without needing the primary to exist yet.
+pub(crate) async fn serving_journals(
     config: &BrokerConfig,
     store: &ObjectStoreConfig,
     index: Arc<dyn rtk_store::ObjectJournalIndex>,
     restored: bool,
     clock: Arc<dyn Clock>,
 ) -> BrokerResult<[impl JournalStore + Clone + 'static; 2]> {
+    let [authority, evidence] = journals(config, store, restored, clock).await?;
+    Ok([
+        authority.with_index(JournalKind::Authority, index.clone()),
+        evidence.with_index(JournalKind::Evidence, index),
+    ])
+}
+
+/// Open the authority and the execution-evidence journal. Each start probes the store's
+/// conditional writes and its compliance lock, so a store that cannot be independent stops the
+/// broker here instead of at the next restore.
+pub(crate) async fn journals(
+    config: &BrokerConfig,
+    store: &ObjectStoreConfig,
+    restored: bool,
+    clock: Arc<dyn Clock>,
+) -> BrokerResult<
+    [ObjectJournalStore<impl Fn(Request<Vec<u8>>) -> Reply + Clone + Send + Sync + use<>>; 2],
+> {
     let ca = match &store.ca {
         Some(path) => crate::launch::certificates(
             &crate::launch::read(&config.state_path(path))?,
@@ -248,9 +267,7 @@ pub(crate) async fn journals(
     };
     let endpoint = store.endpoint.trim_end_matches('/');
     let master = master_key(config, store, restored)?;
-    let open = |kind: rtk_store::JournalKind| {
-        let name = kind.name();
-        let index = index.clone();
+    let open = |name: &str| {
         let key = ObjectKey::new(Zeroizing::new(rtk_crypto::hmac_sha256(
             master.as_slice(),
             name.as_bytes(),
@@ -263,7 +280,6 @@ pub(crate) async fn journals(
         async move {
             ObjectJournalStore::new_independent(&endpoint, transport, key, deployment, clock)
                 .await
-                .map(|journal| journal.with_index(kind, index))
                 .map_err(|error| match error {
                     StoreError::Invalid(reason) => {
                         BrokerError::Config(format!("object store: {reason}"))
@@ -276,7 +292,7 @@ pub(crate) async fn journals(
         }
     };
     Ok([
-        open(rtk_store::JournalKind::Authority).await?,
-        open(rtk_store::JournalKind::Evidence).await?,
+        open(JournalKind::Authority.name()).await?,
+        open(JournalKind::Evidence.name()).await?,
     ])
 }
