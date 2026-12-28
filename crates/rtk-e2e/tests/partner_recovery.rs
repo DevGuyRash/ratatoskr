@@ -54,11 +54,233 @@ fn restoring_the_same_backup_again_keeps_the_lost_attempt_blocked() {
     run_journey(Return::Again);
 }
 
+/// §19 step 4: the stores say themselves that a return is unfinished. With heads that are older than
+/// the partner's, a partly filled journal looks whole.
+#[test]
+fn a_fresh_directory_does_not_serve_journals_that_a_return_filled_in_part() {
+    run_journey(Return::Cut);
+}
+
+#[test]
+fn a_fresh_directory_finishes_a_return_that_stopped_before_its_marks() {
+    run_journey(Return::Early);
+}
+
+/// The partner copied the first return's own records, and its marks with them.
+#[test]
+fn a_second_return_from_the_same_partner_keeps_the_marks_of_the_first() {
+    run_journey(Return::Twice);
+}
+
+/// §18.3: nothing is marked, so the member needs no majority before it starts.
+#[test]
+fn a_cluster_member_without_open_requests_returns_and_restarts() {
+    run_journey(Return::Member(Marks::None));
+}
+
+#[test]
+fn a_cluster_member_with_a_request_to_mark_stops_and_serves_nothing() {
+    run_journey(Return::Member(Marks::Open));
+}
+
+#[test]
+fn a_cluster_member_returns_with_marks_that_are_journaled_already() {
+    run_journey(Return::Member(Marks::Journaled));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Marks {
+    None,
+    Open,
+    Journaled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Return {
     Crash,
     Incomplete,
     Publish,
     Again,
+    Cut,
+    Early,
+    Twice,
+    Member(Marks),
+}
+
+/// A return adds three records of its own to the evidence journal: begun, filled and closed.
+const RECORDS: u64 = 3;
+
+/// Start again from the same backup: a directory without the note of the return, and a primary
+/// without its marks. The journals stay as they are.
+fn put_back(backup: &std::path::Path, directory: &std::path::Path, primary: &std::path::Path) {
+    std::fs::remove_dir_all(directory).unwrap();
+    broker_directory(directory);
+    for entry in std::fs::read_dir(backup.join("state")).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), directory.join(entry.file_name())).unwrap();
+    }
+    for end in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", primary.display()));
+    }
+    std::fs::copy(backup.join("primary"), primary).unwrap();
+}
+
+/// Send until the cluster has a majority. Before that every space is refused as `fenced`.
+async fn when_led<T: rtk_proto::FrameBody>(
+    client: &mut Client,
+    request: &impl rtk_proto::FrameBody,
+) -> Result<T, rtk_types::Outcome> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        match open_or_refusal::<T>(&client.call(request).await) {
+            Err(rtk_types::Outcome::Fenced) => {
+                assert!(tokio::time::Instant::now() < deadline, "no majority");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// What the partner holds once it has more evidence than `known`.
+async fn copied(state: &std::path::Path, key: &rtk_crypto::VerifyingKey, known: u64) -> [u64; 2] {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            if let Ok(held) = inspect(state, key)
+                && held[1] > known
+            {
+                return held;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the partner copies the new entries")
+}
+
+/// Keep both journals of the broker configured at `path` in the object store.
+fn in_object_store(path: &std::path::Path, tables: &str) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let (before, rest) = text.split_once("[journal.authority]").unwrap();
+    let (_, after) = rest.split_once("[trust]").unwrap();
+    std::fs::write(path, format!("{before}{tables}\n[trust]{after}")).unwrap();
+}
+
+/// Three members over one primary and one pair of journals. The first is `home`, which has the
+/// backup, the witnesses and the partner.
+async fn members(
+    env: &Env,
+    ca: &PeerCa,
+    home: &Site,
+    partner: rtk_broker::federation::Peer,
+    anchors: &[&rtk_broker::TrustAnchor],
+    tables: &str,
+) -> Vec<std::path::PathBuf> {
+    let mut sites = Vec::new();
+    for name in ["second.peers.test", "third-member.peers.test"] {
+        let mut site = Site::other(env, ca, name, env.org.id, "owner.example").await;
+        site.stores.primary = home.stores.primary.clone();
+        sites.push(site);
+    }
+    let all: Vec<&Site> = std::iter::once(home).chain(&sites).collect();
+    let voters = all
+        .iter()
+        .map(|site| {
+            format!(
+                "\"{}\"",
+                data_encoding::HEXLOWER.encode(site.id().as_bytes())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let lease = format!(
+        "[lease]\ncoordinator = \"raft\"\npath = \"raft.db\"\nmembers = [{voters}]\nttl_ms = 9000\n"
+    );
+    let tables = tables.replace(
+        "credentials = \"object-store.credentials\"\n",
+        "credentials = \"object-store.credentials\"\nkey = \"journal.key\"\n",
+    );
+    let key = data_encoding::HEXLOWER.encode(&[random16(), random16()].concat());
+    let credentials = std::fs::read(
+        env.path(&format!("{}-process", home.name))
+            .join("object-store.credentials"),
+    )
+    .unwrap();
+    let mut paths = Vec::new();
+    for own in &all {
+        let mut peers: Vec<_> = all
+            .iter()
+            .filter(|site| site.name != own.name)
+            .map(|site| {
+                let mut peer = site.as_peer(ca);
+                peer.orgs.clear();
+                peer.handle_domains.clear();
+                peer.kt.clear();
+                peer
+            })
+            .collect();
+        let first = own.name == home.name;
+        if first {
+            peers.push(partner.clone());
+        }
+        let path = own.config(env, ca, &peers, anchors, &lease);
+        let tables = if first {
+            tables.clone()
+        } else {
+            tables.replace("witnessing = \"witnessing.rce\"\n", "")
+        };
+        in_object_store(&path, &tables);
+        let directory = path.parent().unwrap();
+        private_file(&directory.join("journal.key"), key.as_bytes());
+        private_file(&directory.join("object-store.credentials"), &credentials);
+        paths.push(path);
+    }
+    paths
+}
+
+/// The returned stores under three real members: the start of the first, a majority, new work and
+/// an ordinary restart of all.
+async fn serve_as_cluster(
+    env: &Env,
+    paths: &[std::path::PathBuf],
+    bob_id: &Identity,
+    space: rtk_types::SpaceId,
+    marked: Option<rtk_types::RequestId>,
+) {
+    let gap = rtk_types::Outcome::OutcomeUnknown {
+        reason: Some(rtk_types::UnknownReason::EvidenceGap),
+    };
+    let effect = |request| attempt(bob_id, space, request, Generation(1), EffectClass::E3);
+    let mut later = None;
+    for returned in [true, false] {
+        let mut running = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            let broker = Process::spawn(path, None, returned && index == 0).await;
+            assert_eq!(broker.mode, "Serving", "member {index}");
+            running.push(broker);
+        }
+        let mut bob = Client::connect(running[0].addr, &env.ca, bob_id).await;
+        let text = message(bob_id, space, 1, &Spec::text(), b"with a majority");
+        when_led::<rtk_proto::SendAccepted>(&mut bob, &text)
+            .await
+            .unwrap();
+        if let Some(request) = marked {
+            let again = when_led::<rtk_proto::AttemptAck>(&mut bob, &effect(request)).await;
+            assert_eq!(again.unwrap_err(), gap);
+        }
+        // A request claimed after the return is nobody's uncertain work, also not later.
+        if returned {
+            later = Some(request_and_claim(&mut bob, space, EffectClass::E3).await);
+        } else {
+            when_led::<rtk_proto::AttemptAck>(&mut bob, &effect(later.unwrap()))
+                .await
+                .unwrap();
+        }
+        bob.close().await;
+        for broker in running {
+            broker.stop().await;
+        }
+    }
 }
 
 // These journeys start the object-store broker in the test process. Give
@@ -81,7 +303,7 @@ fn run_journey(case: Return) {
 }
 
 async fn journey(case: Return) {
-    let publish = matches!(case, Return::Publish | Return::Again);
+    let publish = !matches!(case, Return::Crash | Return::Incomplete);
     let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
         .await
         .unwrap();
@@ -140,6 +362,19 @@ async fn journey(case: Return) {
     let mut alice = Client::connect(owner.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(owner.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let save = || {
+        rusqlite::Connection::open(env.path("primary.db"))
+            .unwrap()
+            .execute(
+                "VACUUM INTO ?1",
+                [env.path("restored-primary.db").to_str().unwrap()],
+            )
+            .unwrap();
+    };
+    // This backup knows the space and nothing that anybody claimed in it.
+    if case == Return::Member(Marks::None) {
+        save();
+    }
     let first = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let open = request_and_claim(&mut bob, space, EffectClass::E3).await;
     owner.running.checkpoint_journals().await.unwrap();
@@ -183,13 +418,9 @@ async fn journey(case: Return) {
     holder.stop().await;
     // The backup holds the claim of `open`. Then its effect is carried out, and the server is lost
     // before the next heads.
-    rusqlite::Connection::open(env.path(&home.stores.primary))
-        .unwrap()
-        .execute(
-            "VACUUM INTO ?1",
-            [env.path("restored-primary.db").to_str().unwrap()],
-        )
-        .unwrap();
+    if case != Return::Member(Marks::None) {
+        save();
+    }
     open_or_refusal::<rtk_proto::AttemptAck>(
         &bob.call(&attempt(
             &bob_id,
@@ -223,12 +454,8 @@ async fn journey(case: Return) {
         partners.push(third.as_peer(&ca));
     }
     let path = home.config(&env, &ca, &partners, &[&env.org.anchor, &other.anchor], "");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let (before, rest) = text.split_once("[journal.authority]").unwrap();
-    let (_, after) = rest.split_once("[trust]").unwrap();
     let tables = TABLES.replace("ENDPOINT", &format!("{endpoint}/bucket/journals"));
-    let text = format!("{before}{tables}\n[trust]{after}");
-    std::fs::write(&path, &text).unwrap();
+    in_object_store(&path, &tables);
     let directory = path.parent().unwrap().to_owned();
     std::fs::write(
         directory.join("witnessing.rce"),
@@ -252,10 +479,10 @@ async fn journey(case: Return) {
         .concat(),
     )
     .unwrap();
-    std::fs::write(&configuration.retained_heads, older).unwrap();
+    std::fs::write(&configuration.retained_heads, &older).unwrap();
     let backup = tempfile::tempdir().unwrap();
     let primary = env.path("restored-primary.db");
-    if matches!(case, Return::Again) {
+    if publish {
         let state = backup.path().join("state");
         std::fs::create_dir(&state).unwrap();
         for entry in std::fs::read_dir(&directory).unwrap() {
@@ -266,6 +493,13 @@ async fn journey(case: Return) {
         }
         std::fs::copy(&primary, backup.path().join("primary")).unwrap();
     }
+    let anchors = [&env.org.anchor, &other.anchor];
+    let cluster = match case {
+        Return::Member(Marks::None | Marks::Open) => {
+            members(&env, &ca, &home, remote.as_peer(&ca), &anchors, &tables).await
+        }
+        _ => Vec::new(),
+    };
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
     let holder = remote.start(&env, pins.clone(), options()).await;
     let third_holder = if !publish {
@@ -293,6 +527,35 @@ async fn journey(case: Return) {
         error.to_string().contains("ahead") && error.to_string().contains(&remote.name),
         "{error}"
     );
+    if case == Return::Cut {
+        let binary =
+            tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"))
+                .await
+                .unwrap();
+        let cut = tokio::process::Command::new(binary)
+            .env("RTK_FAILPOINTS", "mirror.evidence=error")
+            .args(["--recover-journals", &remote.name])
+            .arg(&path)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&cut.stderr).contains("interrupted partner restore"),
+            "{cut:?}"
+        );
+        put_back(backup.path(), &directory, &primary);
+        match rtk_broker::launch(&config, true).await {
+            Ok(served) => {
+                let mode = served.mode();
+                served.shutdown().await;
+                panic!("a partly filled store started as {mode:?}");
+            }
+            Err(error) => assert!(
+                error.to_string().contains("began to fill these journals"),
+                "{error}"
+            ),
+        }
+    }
     assert_eq!(
         recover(&config, Source::Partner(&remote.name))
             .await
@@ -309,6 +572,28 @@ async fn journey(case: Return) {
         third_holder.stop().await;
     }
     let pending = directory.join("partner-recovery.rce");
+    if let Return::Member(marks @ (Marks::None | Marks::Open)) = case {
+        if marks == Marks::Open {
+            // Neither this member nor another one over the same stores serves, however often.
+            for path in [&cluster[0], &cluster[0], &cluster[1]] {
+                let (status, said) = Process::refused(path).await;
+                assert!(!status.success() && said.contains("majority"), "{said}");
+                assert!(pending.exists());
+            }
+        } else {
+            serve_as_cluster(&env, &cluster, &bob_id, space, None).await;
+            assert!(!pending.exists());
+        }
+        holder.stop().await;
+        s1.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
+        return;
+    }
+    if case == Return::Early {
+        assert!(pending.exists());
+        put_back(backup.path(), &directory, &primary);
+        assert!(!pending.exists());
+    }
     let standalone =
         tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"))
             .await
@@ -416,18 +701,77 @@ async fn journey(case: Return) {
         reason: Some(rtk_types::UnknownReason::EvidenceGap),
     };
     assert_eq!(again.unwrap_err(), gap);
+    if matches!(case, Return::Cut | Return::Early) {
+        bob.close().await;
+        launched.shutdown().await;
+        holder.stop().await;
+        s1.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
+        return;
+    }
+    if case == Return::Crash {
+        // Three starts stopped around the marks, one of them between append and apply.
+        let held = copied(&state, &home.key, counts[1]).await;
+        assert_eq!(held[1] - counts[1], RECORDS + 1, "one batch of marks");
+    }
+    if matches!(case, Return::Twice | Return::Member(Marks::Journaled)) {
+        bob.close().await;
+        let held = copied(&state, &home.key, counts[1]).await;
+        launched.shutdown().await;
+        assert_eq!(held[1] - counts[1], RECORDS + 1);
+        // The server and its journals are lost again. The backup and the operator's heads are
+        // still the old ones.
+        put_back(backup.path(), &directory, &primary);
+        std::fs::write(&configuration.retained_heads, &older).unwrap();
+        let tables = TABLES.replace("ENDPOINT", &format!("{endpoint}/bucket/again"));
+        let cluster = if case == Return::Twice {
+            home.config(&env, &ca, &partners, &anchors, "");
+            in_object_store(&path, &tables);
+            Vec::new()
+        } else {
+            members(&env, &ca, &home, remote.as_peer(&ca), &anchors, &tables).await
+        };
+        let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+        assert_eq!(
+            recover(&config, Source::Partner(&remote.name))
+                .await
+                .unwrap(),
+            held
+        );
+        if case == Return::Twice {
+            let second = Box::pin(rtk_broker::launch(&config, true)).await.unwrap();
+            assert_eq!(second.report.mode, rtk_broker::ServingMode::Serving);
+            let mut bob = Client::connect(second.local_addr, &env.ca, &bob_id).await;
+            let repeated = open_or_refusal::<rtk_proto::AttemptAck>(
+                &bob.call(&attempt(
+                    &bob_id,
+                    space,
+                    open,
+                    Generation(1),
+                    EffectClass::E3,
+                ))
+                .await,
+            );
+            assert_eq!(repeated.unwrap_err(), gap);
+            bob.close().await;
+            let grown = copied(&state, &home.key, held[1]).await;
+            second.shutdown().await;
+            assert_eq!(grown[1] - held[1], RECORDS, "no second batch of marks");
+        } else {
+            serve_as_cluster(&env, &cluster, &bob_id, space, Some(open)).await;
+        }
+        holder.stop().await;
+        s1.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
+        return;
+    }
     if matches!(case, Return::Again) {
         bob.close().await;
         launched.shutdown().await;
         holder.stop().await;
         // Put the original backup back without the report, recovery note or
         // primary marks. Keep the independent store the first return filled.
-        std::fs::remove_dir_all(&directory).unwrap();
-        std::fs::rename(backup.path().join("state"), &directory).unwrap();
-        for end in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(env.path(&format!("restored-primary.db{end}")));
-        }
-        std::fs::copy(backup.path().join("primary"), primary).unwrap();
+        put_back(backup.path(), &directory, &primary);
         assert!(!pending.exists());
         let second = Box::pin(rtk_broker::launch(&config, true)).await.unwrap();
         assert_eq!(second.report.mode, rtk_broker::ServingMode::Serving);
@@ -635,14 +979,6 @@ async fn later_heads_under_a_newer_log_name_and_relabelled_or_refenced_heads() {
             },
         )
         .await;
-    let mut member = config.clone();
-    member.lease = rtk_broker::config::LeaseConfig::Raft {
-        members: vec![],
-        path: "raft.db".into(),
-        ttl_ms: 10_000,
-    };
-    let error = recover(&member, Source::File(&file)).await.unwrap_err();
-    assert!(error.to_string().contains("[lease]"), "{error}");
     let error = recover(&config, Source::File(&file))
         .await
         .unwrap_err()

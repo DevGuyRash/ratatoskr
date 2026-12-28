@@ -1760,7 +1760,14 @@ async fn journal_return(env: Env, large: bool) {
         .start(&env, vec![source_pin.clone()], options())
         .await;
     if !large {
-        for step in ["prepared", "generation", "authority", "evidence", "filled"] {
+        for step in [
+            "prepared",
+            "generation",
+            "authority",
+            "evidence",
+            "filled",
+            "begun",
+        ] {
             let result = tokio::process::Command::new(&standalone)
                 .env("RTK_FAILPOINTS", format!("mirror.{step}=error"))
                 .arg("--recover-journals")
@@ -1773,6 +1780,23 @@ async fn journal_return(env: Env, large: bool) {
             assert!(
                 String::from_utf8_lossy(&result.stderr).contains("interrupted partner restore"),
                 "{step}: {result:?}"
+            );
+            if matches!(step, "prepared" | "filled") {
+                continue;
+            }
+            // Without the note, as in a fresh directory: the stores themselves say it.
+            std::fs::remove_file(config.state.dir.join("partner-recovery.rce")).unwrap();
+            let started = tokio::process::Command::new(&standalone)
+                .args(["--restore", "--parent-stdin"])
+                .arg(&config_path)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                !started.status.success()
+                    && String::from_utf8_lossy(&started.stderr)
+                        .contains("began to fill these journals"),
+                "{step}: {started:?}"
             );
         }
     }

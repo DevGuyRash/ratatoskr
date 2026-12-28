@@ -23,6 +23,8 @@ on_both! {
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
     partner_marks_survive_a_narrower_inspection_and_replay_until_reconciled => partner_marks;
+    a_return_starts_when_the_primary_knows_later_leases_than_the_journals => later_leases;
+    a_gap_list_names_no_request_that_is_marked_no_more => settled_gaps;
     a_restore_over_local_journals_only_lets_members_read => local_restore;
     an_open_restore_stays_open_over_an_ordinary_restart => restore_stays_open;
     a_restored_broker_in_its_owners_daemon_lets_messages_flow => embedded_restore;
@@ -236,6 +238,111 @@ async fn partner_marks(env: Env) {
     }
     owner.close().await;
     replayed.stop().await;
+}
+
+/// The backup was made after two more starts than the partner's copy knows. Nothing but messages
+/// happened in between, so no journal entry is missing.
+async fn later_leases(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let request = request_and_claim(&mut owner, space, EffectClass::E3).await;
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+    let scope = Scope::Space(space);
+    let held = [
+        env.journal_head(Db::Authority, scope).await,
+        env.journal_head(Db::Evidence, scope).await,
+    ];
+    let send = async |addr, text: &[u8]| {
+        let mut owner = Client::connect(addr, &env.ca, &id).await;
+        let sent = open_or_refusal::<rtk_proto::SendAccepted>(
+            &owner
+                .call(&message(&id, space, 1, &Spec::text(), text))
+                .await,
+        );
+        owner.close().await;
+        sent.unwrap()
+    };
+    for text in [b"one", b"two"] {
+        let broker = env.start(Start::default()).await;
+        send(broker.addr, text).await;
+        broker.stop().await;
+    }
+    for (db, held) in [Db::Authority, Db::Evidence].into_iter().zip(held) {
+        let now = env.journal_head(db, scope).await;
+        assert_eq!((now.position, now.hash), (held.position, held.hash));
+        assert!(
+            now.generation.0 >= held.generation.0 + 2,
+            "{now:?} {held:?}"
+        );
+        let changed = env
+            .execute(
+                db,
+                "UPDATE journal_heads SET generation=$1 WHERE scope=$2",
+                &[SqlParam::Int(held.generation.0 as i64), scope_bytes(scope)],
+            )
+            .await;
+        assert_eq!(changed, 1);
+    }
+    let heads = witnessed_pair(&[held[0]], &[held[1]], &log_key(7));
+    let options = || Start {
+        witnessed: Some(heads.clone()),
+        ..Start::default()
+    };
+    std::fs::write(
+        env.path("state/partner-recovery.rce"),
+        rtk_codec::to_vec(&heads).unwrap(),
+    )
+    .unwrap();
+    let returned = env.start(options()).await;
+    assert_eq!(returned.mode, ServingMode::Serving);
+    assert_eq!(
+        returned.report.evidence_gaps,
+        vec![(space, rtk_store::EvidenceGap::new(request))]
+    );
+    send(returned.addr, b"returned").await;
+    returned.stop().await;
+
+    // Another holder took the very generation that comes next by the journals alone.
+    let next = env
+        .journal_head(Db::Authority, scope)
+        .await
+        .generation
+        .max(env.journal_head(Db::Evidence, scope).await.generation)
+        .0
+        + 1;
+    let changed = env
+        .execute(
+            Db::Primary,
+            "UPDATE sequencer SET generation=$1,holder_id=$2 WHERE space_id=$3",
+            &[
+                SqlParam::Int(next as i64),
+                SqlParam::Bytes(vec![9; 32]),
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+            ],
+        )
+        .await;
+    assert_eq!(changed, 1);
+    let broker = env.start(options()).await;
+    let sent = send(broker.addr, b"after another holder").await;
+    assert!(sent.annotation.statement.generation.0 > next);
+    broker.stop().await;
+}
+
+/// Every mark is reconciled, and the list from the return is still there.
+async fn settled_gaps(env: Env) {
+    env.start(Start::default()).await.stop().await;
+    let list = env.path("state/partner-gaps.txt");
+    std::fs::write(&list, "evidence-gap space=s request=r outcome=o\n").unwrap();
+    let broker = env.start(Start::default()).await;
+    assert_eq!(broker.mode, ServingMode::Serving);
+    assert!(broker.report.evidence_gaps.is_empty());
+    broker.stop().await;
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), "");
 }
 
 async fn older_layout(env: Env) {
