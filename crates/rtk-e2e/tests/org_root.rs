@@ -1590,6 +1590,44 @@ async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitatio
     running.stop().await;
 }
 
+/// A person's first device whose first code the journal has, while its organization's separate
+/// authority, reached through `running`, did not confirm the registration to it.
+async fn unconfirmed(
+    org: &mut Org,
+    provision: &RemoteBrokerProvision,
+    kt: &Watched,
+    running: &Daemon,
+) -> Member {
+    let home = Member::new(provision, kt);
+    let human = home.enroll(org, running, 2).await;
+    support::keep_controllers(home.state.path(), &human);
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(home.state.path())
+        .await
+        .unwrap();
+    let endpoint = runtime.endpoint();
+    let connection =
+        rtkd_core::connection::read(&home.state.path().join("connection.toml")).unwrap();
+    let client = rtk_sdk::BrokerClient::start(
+        endpoint.clone(),
+        connection
+            .connector(std::sync::Arc::new(SystemClock))
+            .unwrap(),
+    );
+    client
+        .connected(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(endpoint.journal_first_code(&client).await.unwrap());
+    assert_eq!(
+        endpoint.recovery_code_recorded().await.unwrap().unwrap().0,
+        rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
+            .unwrap()
+            .verifying_key()
+    );
+    client.stop().await.unwrap();
+    home
+}
+
 /// §4.6. The journal receipt alone is insufficient after the device lost
 /// the reply from the authority. It can check again after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1597,35 +1635,7 @@ async fn separate_registration_is_confirmed_before_recommending_the_code() {
     let mut org = Org::new();
     let (_, provision, kt, _) = certified(&mut org).await;
     let running = host(&org).await;
-    let home = Member::new(&provision, &kt);
-    let human = home.enroll(&mut org, &running, 2).await;
-    support::keep_controllers(home.state.path(), &human);
-    {
-        let runtime = rtkd_core::endpoint::EndpointRuntime::open(home.state.path())
-            .await
-            .unwrap();
-        let endpoint = runtime.endpoint();
-        let connection =
-            rtkd_core::connection::read(&home.state.path().join("connection.toml")).unwrap();
-        let client = rtk_sdk::BrokerClient::start(
-            endpoint.clone(),
-            connection
-                .connector(std::sync::Arc::new(SystemClock))
-                .unwrap(),
-        );
-        client
-            .connected(std::time::Duration::from_secs(30))
-            .await
-            .unwrap();
-        assert!(endpoint.journal_first_code(&client).await.unwrap());
-        assert_eq!(
-            endpoint.recovery_code_recorded().await.unwrap().unwrap().0,
-            rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
-                .unwrap()
-                .verifying_key()
-        );
-        client.stop().await.unwrap();
-    }
+    let home = unconfirmed(&mut org, &provision, &kt, &running).await;
     home.done(&["daemon", "status"]);
     running.stop().await;
     let note = home.enrollment_note();
@@ -1644,4 +1654,26 @@ async fn separate_registration_is_confirmed_before_recommending_the_code() {
     );
     home.stop();
     running.stop().await;
+}
+
+/// §4.6. A server put back from a copy answers no enrollment step, and says so as a server without
+/// a separate authority does. The person still hears that nobody confirmed the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_reaches_no_authority_does_not_confirm_the_code() {
+    let mut org = Org::new();
+    let (_, provision, kt, broker) = certified(&mut org).await;
+    let running = host(&org).await;
+    let home = unconfirmed(&mut org, &provision, &kt, &running).await;
+    running.stop().await;
+    rtk_broker::place::declare_copy(&broker).unwrap();
+    let running = host(&org).await;
+    // `up` itself ends here: the restored server has yet to be told what it lost.
+    home.up(&provision);
+    let note = home.enrollment_note();
+    home.stop();
+    running.stop().await;
+    assert!(
+        note.contains("cannot confirm") && !note.contains("check-code"),
+        "{note}"
+    );
 }
