@@ -497,6 +497,7 @@ async fn lowered_before_a_webhook_gets_it(while_queued: bool) {
     let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
     policy.generation = Generation(2);
     let change = rtk_broker::retention_policy::Change {
+        through: None,
         policy: rtk_broker::wire::PolicyChange { space, policy },
         retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_mins(1))).unwrap(),
     };

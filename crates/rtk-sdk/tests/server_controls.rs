@@ -131,6 +131,7 @@ impl Pair {
         let mut policy = held.policy;
         policy.generation = policy.generation.next().unwrap();
         let change = Change {
+            through: None,
             policy: rtk_broker::wire::PolicyChange {
                 space: self.space,
                 policy,
@@ -393,7 +394,7 @@ async fn what_waited_to_be_sent_ends_with_its_source() {
 async fn clocked(seed: u64) -> (common::OffClock, Pair) {
     let clock = common::OffClock::default();
     let pki = world::broker_pki_at(std::sync::Arc::new(clock.clone()));
-    let alice = Member::enroll(&pki, 311, rtk_types::PrincipalKind::Human).await;
+    let alice = Member::enroll(&pki, 311, rtk_proto::PrincipalKind::Human).await;
     let world = world::connect_world(pki, alice).await;
     (clock, Pair::of(world, seed).await)
 }

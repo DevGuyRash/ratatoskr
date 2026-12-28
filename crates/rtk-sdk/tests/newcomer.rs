@@ -5102,6 +5102,11 @@ async fn what_an_ordinary_member_took_back_holds_what_it_gave_before() {
     };
     let b = t.b.as_ref().unwrap();
     let bob = &t.bob.endpoint;
+    let decides = async |value| {
+        let decided = bob.publish_derivative_consent(t.space, value).await;
+        b.wait_accepted(decided.unwrap(), WAIT).await.unwrap()
+    };
+    decides(rtk_proto::DerivativeValue::Allow).await;
     let (narrowed, request) = ask().await;
     let said = bob.send_text(t.space, thread, "said by Bob".into()).await;
     let said = said.unwrap();
@@ -5113,28 +5118,17 @@ async fn what_an_ordinary_member_took_back_holds_what_it_gave_before() {
     let constraint = rtk_policy::Constraint::NoExternalEffects;
     let less = bob.add_request_constraints(t.space, request, [constraint].into());
     let less = b.wait_accepted(less.await.unwrap(), WAIT).await.unwrap();
-    let deny = bob.publish_derivative_consent(t.space, rtk_proto::DerivativeValue::Deny);
-    let deny = b.wait_accepted(deny.await.unwrap(), WAIT).await.unwrap();
+    let within = decides(rtk_proto::DerivativeValue::WithinSpace).await;
     let (later, _) = ask().await;
     t.caught_up(&[&t.bob]).await;
-    deliver_altered(&t, &agent, &[less, deny], withhold).await;
+    deliver_altered(&t, &agent, &[less, within], withhold).await;
 
     assert!(!t.held(&agent).await);
     agent.endpoint.dispatch(narrowed).await.unwrap_err();
     agent.endpoint.dispatch(later).await.unwrap();
     assert_eq!(quotes(said).await, Err(Outcome::PolicyInputStale));
 
-    let widening = bob.derivative_widening(t.space, rtk_proto::DerivativeValue::WithinSpace);
-    let statement = rtk_proto::ControllerStatement {
-        principal: t.bob.principal,
-        body: widening.await.unwrap(),
-        signed_at: bob.now(),
-    };
-    let keys = common::controller_keys(t.bob.principal);
-    let keys: Vec<_> = keys.iter().collect();
-    let decision = rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys);
-    let widened = bob.widen_derivative_consent(decision.unwrap()).await;
-    b.wait_accepted(widened.unwrap(), WAIT).await.unwrap();
+    decides(rtk_proto::DerivativeValue::WithinSpace).await;
     t.caught_up(&[&t.bob]).await;
     deliver_altered(&t, &agent, &[], withhold).await;
     assert_eq!(quotes(said).await, Ok(()));
@@ -6106,9 +6100,9 @@ async fn what_may_have_been_a_stop_is_asked_for_before_everything_else() {
     t.close(vec![m]).await;
 }
 
-/// Bob went without what Dave said about copies of their words, which is nothing of the state. After a
+/// Bob went without a restriction that Dave put on a request, which is nothing of the state. After a
 /// commit Mallory swears that it lacks nothing and holds another state. That may be a reason to be let
-/// in again. Dave's copy still tells Bob what they said.
+/// in again. Dave's copy still tells Bob what they restricted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_counts_whatever_somebody_swore_before_it_came() {
     let mut t = team(11_281).await;
@@ -6134,12 +6128,29 @@ async fn a_copy_counts_whatever_somebody_swore_before_it_came() {
         common::confirm_growth(member, t.space).await;
     }
     let thread = dave.endpoint.space_info(t.space).await.unwrap().main_thread;
-    let said = dave
+    let op = "send".to_owned();
+    let lifetime = DurationMs::from_mins(30);
+    let capability = dave
         .endpoint
-        .send_text(t.space, thread, "said by Dave".into());
-    let said = said.await.unwrap();
-    d.wait_accepted(said, WAIT).await.unwrap();
-    let said = dave.endpoint.sent_ref(said).await.unwrap();
+        .request_capability(t.space, op.clone(), lifetime);
+    let spec = rtk_sdk::RequestSpec {
+        space: t.space,
+        thread,
+        op,
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: dave
+            .endpoint
+            .now()
+            .saturating_add(DurationMs::from_hours(1)),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    let (asked, request) = dave.endpoint.request(spec).await.unwrap();
+    d.wait_accepted(asked, WAIT).await.unwrap();
+    let asked = dave.endpoint.sent_ref(asked).await.unwrap();
     t.caught_up(&all).await;
     e.close().await;
 
@@ -6153,10 +6164,12 @@ async fn a_copy_counts_whatever_somebody_swore_before_it_came() {
     }
     t.alice_back(spare).await;
     let d = t.connect(&dave).await;
-    let within = rtk_proto::DerivativeValue::WithinSpace;
-    let within = dave.endpoint.publish_derivative_consent(t.space, within);
-    let within = d.wait_accepted(within.await.unwrap(), WAIT).await;
-    deliver_altered(&t, &t.bob, &[within.unwrap()], withhold).await;
+    let limit = rtk_policy::Constraint::NoExternalEffects;
+    let less = dave
+        .endpoint
+        .add_request_constraints(t.space, request, [limit.clone()].into());
+    let less = d.wait_accepted(less.await.unwrap(), WAIT).await.unwrap();
+    deliver_altered(&t, &t.bob, &[less], withhold).await;
     t.back().await;
     let removal = t.alice.endpoint.remove_device(t.space, erin.device).await;
     t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
@@ -6167,23 +6180,14 @@ async fn a_copy_counts_whatever_somebody_swore_before_it_came() {
     t.caught_up(&[&t.alice, &t.bob, &dave]).await;
     t.may_return(&t.bob, &t.alice).await;
 
-    let quotes = async || {
-        let excerpt = rtk_proto::Excerpt::Text("said".into());
-        let words = rtk_proto::TextPayload {
-            text: "as you said".into(),
-            supersedes: None,
-        };
-        let mut compose = Compose::new(t.space, thread, Payload::Text(words));
-        compose.reply_to = Some(said);
-        compose.quote = Some(rtk_proto::Quote {
-            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
-            excerpt,
-        });
-        t.bob.endpoint.send(compose).await.map(drop)
-    };
-    quotes().await.expect_err("they may have forbidden it");
+    let refused = t.bob.endpoint.dispatch(asked).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
     t.ask(&[(&t.bob, t.b.as_ref().unwrap())]).await;
-    eventually(&t.bob.endpoint, || async { quotes().await.is_ok() }).await;
+    eventually(&t.bob.endpoint, || async {
+        let known = t.bob.endpoint.inherited_constraints(t.space, request).await;
+        known.unwrap().as_set().contains(&limit)
+    })
+    .await;
     t.close(vec![m, d]).await;
 }
 
