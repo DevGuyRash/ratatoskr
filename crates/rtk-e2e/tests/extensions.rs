@@ -3414,7 +3414,19 @@ async fn removing_an_interrupted_e2_extension_allows_lookup_only() {
         (k.fake.counts().requests, k.fake.counts().performed),
         (1, 0)
     );
-    assert_eq!(k.unknown().await.effects.len(), 1);
+    // While a look-up runs, the effect counts as in progress. It is never missing.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let inbox = k.unknown().await;
+            assert_eq!(inbox.effects.len() as u64 + inbox.in_progress, 1);
+            if inbox.in_progress == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the effect waits for a decision between two look-ups");
 }
 
 /// A missing key alone permits a same-key retry inside the invocation. A final

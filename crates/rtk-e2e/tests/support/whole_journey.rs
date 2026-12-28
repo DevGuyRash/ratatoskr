@@ -1158,17 +1158,21 @@ async fn continued_by_another_device(first: u32, replacement: u32, removed: bool
     claim(&a, &b, request, 1).await;
     // The claim is a progress message. Closing the request burns that
     // message normally. The saved call will have a later sequence number.
-    let progress = env
-        .query_count(
-            common::Db::Primary,
-            "SELECT MAX(seq) FROM space_log WHERE space_id = $1",
-            &[common::SqlParam::Bytes(space.as_bytes().to_vec())],
-        )
-        .await;
-    let progress = u64::try_from(progress).unwrap();
+    let newest = async || {
+        let seq = env
+            .query_count(
+                common::Db::Primary,
+                "SELECT MAX(seq) FROM space_log WHERE space_id = $1",
+                &[common::SqlParam::Bytes(space.as_bytes().to_vec())],
+            )
+            .await;
+        u64::try_from(seq).unwrap()
+    };
+    let progress = newest().await;
     keyed.queue(rtk_testkit::Disposition::FailBefore(503));
     keyed.set_lookup_outage(removed);
     crash(&mut a, request, grants, 3).await;
+    let saved = newest().await;
     if removed {
         a.daemon.restart().await;
         attach(&a.daemon, &remote).await;
@@ -1224,8 +1228,11 @@ async fn continued_by_another_device(first: u32, replacement: u32, removed: bool
         || async { journals.deleted_sequences(space).contains(&progress) },
     )
     .await;
+    // Where A is still there to acknowledge it, the claim of B burns too. It came after the saved call.
+    let mut deleted = journals.deleted_sequences(space);
+    deleted.retain(|seq| !removed || *seq <= saved);
     assert_eq!(
-        journals.deleted_sequences(space),
+        deleted,
         [progress],
         "only progress requires a deletion claim"
     );

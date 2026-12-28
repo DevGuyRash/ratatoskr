@@ -6314,7 +6314,10 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
                 .unwrap();
                 t.c.synchronize_evidence(space).await.unwrap();
                 assert_eq!((replay_rows(&t.bob), replay_rows(&t.carol)), (0, 0));
-                claims_expire(&t, 2).await;
+                t.clock.advance(DurationMs::from_mins(11));
+                for member in [&t.bob, &t.carol] {
+                    member.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+                }
                 bob.claim(&t.b, space, request, Generation(2))
                     .await
                     .unwrap();
