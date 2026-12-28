@@ -7626,6 +7626,47 @@ async fn a_grant_counts_only_from_the_device_whose_key_it_uses() {
     t.close(vec![p, d]).await;
 }
 
+/// Dave, who may only send, certified a key. Bob certified the same one, which counts for nobody who
+/// read that, and then another. The agent lacks Dave's, so it takes Bob's first for his and his second for
+/// void, and with it what he grants Dave. Nothing of Bob's is missing. All the same the agent waits,
+/// because somebody else's certificate decides which of his counts, and stops with the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_under_an_unknown_key_waits_for_what_anybody_sent_before() {
+    use rtk_policy::CapabilityIssuer;
+    let lead = write("lead", 0, &["grant:issue", "andon"], &[]);
+    let w = Working::start(13_821, Some(lead)).await;
+    let (t, agent, dave, d) = (&w.t, &w.agent, &w.dave, &w.d);
+    let taken = CapabilityIssuer::from_bytes(&[9; 32]);
+    let own = CapabilityIssuer::from_bytes(&[10; 32]);
+    const CERTIFICATE: &str = "rtk-sdk.capability-issuer/1";
+    let first = t.send_raw(dave, CERTIFICATE, certificate_of(t, dave, &taken));
+    let first = d.wait_accepted(first.await, WAIT).await.unwrap();
+    t.caught_up(&[&t.bob]).await;
+    let copied = certificate_of(t, &t.bob, &taken);
+    let void = t.bob_sends(CERTIFICATE, copied, |_| (), |_| ()).await;
+    assert_eq!(void, Err(Outcome::PolicyDenied));
+    let certificate = certificate_of(t, &t.bob, &own);
+    let sent = t.bob_sends(CERTIFICATE, certificate, |_| (), |_| ()).await;
+    sent.unwrap();
+    let grant = grants_andon(t, (&t.bob, t.bob.device, &own), dave).await;
+    let sent = t.bob_sends("rtk-sdk.grant/2", grant, |_| (), |_| ()).await;
+    sent.unwrap();
+    t.caught_up(&[dave]).await;
+    w.dave_stops_all().await;
+
+    deliver_altered(t, agent, &[first], withhold).await;
+    assert!(t.held(agent).await);
+    assert_eq!(w.next_tool().await, Err(Outcome::PolicyDenied));
+    let c = t.connect(agent).await;
+    t.works_it_out(&w.clock, &w.all(), async || !t.held(agent).await)
+        .await;
+    let stops = agent.endpoint.andons(t.space).await.unwrap();
+    assert!(stops[0].1.stop_execution, "it holds what the others hold");
+    assert_eq!(w.next_tool().await, Err(Outcome::PolicyDenied));
+    let Working { t, d, .. } = w;
+    t.close(vec![c, d]).await;
+}
+
 /// Bob certified two keys. The first one counts, so for everybody who read both the grant under the
 /// second is void, and so is what Dave does by it: he lifts Alice's stop. The agent never got the first
 /// key. It cannot tell that the second is void, but that an earlier one of Bob's may be missing, and

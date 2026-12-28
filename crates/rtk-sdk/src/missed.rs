@@ -268,24 +268,29 @@ pub(crate) fn any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
 pub(crate) fn lacks(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
     tx.exists(MISSED, &seq_key(space, seq))
 }
-/// Whether this device may lack a certificate of `issuer`'s key from before `seq`. Only that device sends
-/// one, so what others sent says nothing about it.
+/// Whether this device may lack a certificate from before `seq` that decides whether a grant of `issuer`
+/// counts.
 ///
-/// Where the issuer's key is `known` here, an earlier certificate may be missing, and the first one holds.
-/// There a gap that a handoff named does not count, because it does not say whose it is, nor one that a
-/// holder who lacks nothing has settled: a member who may only send could otherwise hold the agents of
-/// every newcomer. Under a key that nobody certified here both count.
+/// Where the issuer's key is `known` here, an earlier certificate of its own may be missing, and the first
+/// one holds. Only that device sends one, so what others sent says nothing about it. Nor does a gap that a
+/// handoff named, because it does not say whose it is, or one that a holder who lacks nothing has settled:
+/// a member who may only send could otherwise hold the agents of every newcomer.
+///
+/// Under a key that nobody certified here every gap counts. Whoever certified a key first is its issuer,
+/// so what is missing may be somebody else's certificate, by which this grant is void.
 pub(crate) fn lacks_key_of(
     tx: &Tx<'_>,
     space: SpaceId,
     (issuer, known): (DeviceId, bool),
     seq: Seq,
 ) -> Result<bool> {
-    if !known && tx.exists(MORE, space.as_bytes())? {
-        return Ok(true);
+    let gaps = gaps(tx, space)?;
+    let mut earlier = gaps.range(..seq);
+    if !known {
+        return Ok(earlier.next().is_some() || tx.exists(MORE, space.as_bytes())?);
     }
-    for (at, gap) in gaps(tx, space)?.range(..seq) {
-        if known && (gap.agreed || gap.epoch == 0) {
+    for (at, gap) in earlier {
+        if gap.agreed || gap.epoch == 0 {
             continue;
         }
         let sent =
