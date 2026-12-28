@@ -1073,6 +1073,10 @@ impl EffectRunner {
                 let request = crate::request::load(ctx.tx, message.space, request_id)?
                     .ok_or_else(|| crate::store::missing("request record"))?;
                 let claim = request.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
+                let key = log_key(message.space, request_id);
+                if ctx.tx.get::<Generation>(GIVEN_BACK, &key)? == Some(claim.generation) {
+                    return Err(Outcome::Fenced.into());
+                }
                 Ok((burn, authority, paused, resync, claim))
             })
             .await?;
@@ -1219,25 +1223,7 @@ impl EffectRunner {
                 let attempt = record.statement.attempt_id;
                 let outcome: Option<Signed<OutcomeRecord>> = self
                     .endpoint
-                    .run(move |ctx| {
-                        let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
-                            crate::evidence::OUTCOME,
-                            &crate::evidence::outcome_key(space, attempt),
-                        )?;
-                        if let Some(outcome) = &outcome {
-                            outcome
-                                .verify(
-                                    &crate::receive::verdict(crate::evidence::historical_signer(
-                                        ctx,
-                                        outcome.statement.executor,
-                                        outcome,
-                                    ))?
-                                    .map_err(|_| crate::store::corrupt("outcome signer"))?,
-                                )
-                                .map_err(|_| crate::store::corrupt("outcome record"))?;
-                        }
-                        Ok(outcome)
-                    })
+                    .run(move |ctx| verified_outcome(ctx, space, attempt))
                     .await?;
                 if let Some(outcome) = outcome {
                     if outcome.statement.effect_id != log.effect
@@ -4253,9 +4239,13 @@ pub(crate) fn acts_outside(ctx: &Ctx<'_>, held: &RequestRecord) -> bool {
     outside(held.header.statement.effect_class)
         || outside(Some(ctx.inner.registry.resolve(&held.op).effect_class))
 }
-/// Whether an attempt of `held` is known here that may have reached the outside, and that no reconciler
-/// found not to have.
-fn may_have_acted(ctx: &Ctx<'_>, held: &RequestRecord, log: Option<&AttemptLog>) -> Result<bool> {
+/// The attempts of `held` known here that may have reached the outside, and that no reconciler found not
+/// to have.
+fn may_have_acted(
+    ctx: &Ctx<'_>,
+    held: &RequestRecord,
+    log: Option<&AttemptLog>,
+) -> Result<BTreeSet<AttemptId>> {
     let (space, request) = (held.space, held.request_id());
     let mut attempts = attempts_of(ctx, space, request, log)?;
     if let Some(log) = log {
@@ -4280,7 +4270,49 @@ fn may_have_acted(ctx: &Ctx<'_>, held: &RequestRecord, log: Option<&AttemptLog>)
             Some((_, Resolution::ConfirmedNotDone))
         )
     });
-    Ok(!attempts.is_empty())
+    Ok(attempts)
+}
+/// The claim this device queued a decline of, by request.
+const GIVEN_BACK: &str = "claim-given-back";
+/// This device gives its claim of `generation` on `held` back, unless something of the request was begun
+/// outside that did not definitely fail. If everybody declines, whoever asked reads that nobody was
+/// willing (§12.9) and asks anew, by another effect with another key (§10.3). So whoever may have acted
+/// goes on: it delivers the result it knows, or a reconciler settles it, or the request ends by its
+/// deadline or by whoever asked. From here on this claim begins nothing.
+pub(crate) fn give_back(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    generation: Generation,
+) -> Result<()> {
+    let held = crate::request::require(ctx.tx, space, request)?;
+    if held
+        .claim
+        .is_none_or(|claim| claim.device != ctx.inner.device || claim.generation != generation)
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    let key = log_key(space, request);
+    let log = read_log(ctx, &key)?;
+    let failed =
+        |outcome: &Signed<OutcomeRecord>| outcome.statement.status == OutcomeStatus::FailedDefinite;
+    for attempt in may_have_acted(ctx, &held, log.as_ref())? {
+        let known = verified_outcome(ctx, space, attempt)?;
+        let own = log.as_ref().and_then(|log| log.outcome.as_ref());
+        let own = own.filter(|outcome| outcome.statement.attempt_id == attempt);
+        if !known.as_ref().or(own).is_some_and(failed) {
+            return Err(Outcome::OutcomeUnknown { reason: None }.into());
+        }
+    }
+    if let Some(log) = log
+        && log.evidence_gap
+        && log.resolutions.is_empty()
+        && !covered(ctx, &log)?
+    {
+        let reason = Some(UnknownReason::EvidenceGap);
+        return Err(Outcome::OutcomeUnknown { reason }.into());
+    }
+    ctx.tx.put(GIVEN_BACK, &key, &generation)
 }
 /// See [`Begun`].
 pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
@@ -4290,7 +4322,7 @@ pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
         return Ok(Begun::Perhaps);
     }
     let log = read_log(ctx, &log_key(space, request))?;
-    if may_have_acted(ctx, held, log.as_ref())? {
+    if !may_have_acted(ctx, held, log.as_ref())?.is_empty() {
         return Ok(Begun::Perhaps);
     }
     if log.is_none() && !acts_outside(ctx, held) {
@@ -4311,6 +4343,30 @@ pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
     // The journal itself is in doubt, and a reconciler decides.
     let gap = log.is_some_and(|log| log.evidence_gap && log.resolutions.is_empty());
     Ok(if gap { Begun::Perhaps } else { Begun::Never })
+}
+/// The outcome of `attempt` that the journal shows, if any.
+fn verified_outcome(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: AttemptId,
+) -> Result<Option<Signed<OutcomeRecord>>> {
+    let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
+        crate::evidence::OUTCOME,
+        &crate::evidence::outcome_key(space, attempt),
+    )?;
+    if let Some(outcome) = &outcome {
+        outcome
+            .verify(
+                &crate::receive::verdict(crate::evidence::historical_signer(
+                    ctx,
+                    outcome.statement.executor,
+                    outcome,
+                ))?
+                .map_err(|_| crate::store::corrupt("outcome signer"))?,
+            )
+            .map_err(|_| crate::store::corrupt("outcome record"))?;
+    }
+    Ok(outcome)
 }
 /// Conservatively retained unresolved attempts for an operator force-close (§14.4).
 pub(crate) fn unresolved_attempts(
@@ -4353,22 +4409,7 @@ pub(crate) fn unresolved_attempts(
         {
             continue;
         }
-        let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
-            crate::evidence::OUTCOME,
-            &crate::evidence::outcome_key(space, attempt),
-        )?;
-        if let Some(outcome) = &outcome {
-            outcome
-                .verify(
-                    &crate::receive::verdict(crate::evidence::historical_signer(
-                        ctx,
-                        outcome.statement.executor,
-                        outcome,
-                    ))?
-                    .map_err(|_| crate::store::corrupt("outcome signer"))?,
-                )
-                .map_err(|_| crate::store::corrupt("outcome record"))?;
-        }
+        let outcome = verified_outcome(ctx, space, attempt)?;
         if local.as_ref().is_some_and(|log| log.evidence_gap)
             || outcome.is_none_or(|outcome| outcome.statement.status == OutcomeStatus::Unknown)
         {

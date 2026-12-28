@@ -257,7 +257,7 @@ fn plainly(outcome: &Outcome) -> &'static str {
             "Saved locally. Broker acknowledgment is unconfirmed. Keep the daemon running and check history or request get with the original IDs."
         }
         Outcome::NoWillingExecutor => {
-            "Everyone eligible declined. If the audience changes, submit a new request with a new key."
+            "Everyone eligible declined. If the audience changes, submit a new request with a new key. Where the request asked for an effect outside, first make sure at the outside system itself that it did not happen. An empty `rtk reconcile` does not show that, and a new key would do it a second time."
         }
         Outcome::DeclinedByExecutor => {
             "This executor declined. Check request get for a replacement or no-willing-executor."

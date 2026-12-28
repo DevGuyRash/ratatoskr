@@ -2593,7 +2593,8 @@ impl Endpoint {
             .await
     }
 
-    /// Release a claim by an authenticated, fenced decline (§6.6, §14.2).
+    /// Release a claim by an authenticated, fenced decline (§6.6, §14.2). Whoever may have begun an effect
+    /// outside keeps it: `outcome-unknown`.
     pub async fn release_claim(
         &self,
         space: SpaceId,

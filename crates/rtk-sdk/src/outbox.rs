@@ -871,6 +871,11 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);
     }
+    if let (Some((StateChange::Decline, generation)), Some(request)) =
+        (compose.state_change, &compose.request)
+    {
+        crate::effect::give_back(ctx, compose.space, request.request_id, generation)?;
+    }
     let reply_depth = crate::ops::prepare_reply(ctx, &compose)?;
     crate::mention::prepare(ctx, &mut compose)?;
     let record = space::load(ctx.tx, compose.space)?;
