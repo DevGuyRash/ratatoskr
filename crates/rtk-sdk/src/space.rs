@@ -1980,6 +1980,22 @@ impl Endpoint {
         .await
     }
 
+    /// Solo spaces this device still belongs to (§4.6). Selecting candidates from
+    /// the records avoids evaluating other spaces' labels and verification.
+    pub async fn solo_spaces(&self) -> Result<Vec<SpaceId>> {
+        self.run(|ctx| {
+            Ok(all(ctx.tx)?
+                .into_iter()
+                .filter(|record| {
+                    record.policy.kind == SpaceKind::Solo
+                        && !matches!(record.state, SpaceState::Rejoining | SpaceState::Removed)
+                })
+                .map(|record| record.space)
+                .collect())
+        })
+        .await
+    }
+
     /// Every space this endpoint holds.
     pub async fn spaces(&self) -> Result<Vec<SpaceId>> {
         self.run(|ctx| Ok(all(ctx.tx)?.into_iter().map(|r| r.space).collect()))
