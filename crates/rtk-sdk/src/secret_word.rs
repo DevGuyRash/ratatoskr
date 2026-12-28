@@ -196,7 +196,15 @@ fn state(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         if !held_elsewhere || !made_here && !ctx.tx.exists(ENDED_HERE, &ended_key(space, handle))? {
             continue;
         }
-        match secret_standing::end(ctx, &newest, &given)? {
+        let end = match secret_standing::end(ctx, &newest, &given) {
+            Ok(end) => end,
+            // Nothing is said of it. The ends of the others go out all the same.
+            Err(error) => {
+                tracing::warn!(target: "rtk_sdk", %handle, %error, "whether a given secret stands cannot be told");
+                continue;
+            }
+        };
+        match end {
             Some(SecretEnd::Outside) => {}
             Some(SecretEnd::Revoked { .. }) => {
                 state.ended.insert(handle, None);
@@ -312,8 +320,9 @@ impl Endpoint {
     pub async fn vouch_for_secrets(&self) -> Result<Vec<OutboxId>> {
         let given = self
             .run(|ctx| {
-                let mut given = crate::secret_proof::keep(ctx)?
+                let mut given = crate::secret_proof::apart(ctx, crate::secret_proof::keep)?
                     .into_iter()
+                    .flatten()
                     .map(|id| (id, true))
                     .collect::<Vec<_>>();
                 for space in secret_standing::spaces_given_in(ctx, ctx.principal()?)? {

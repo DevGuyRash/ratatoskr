@@ -15,15 +15,19 @@ mod enrollment {
         Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
     }
 }
+#[path = "common/damage.rs"]
+mod damage;
 #[path = "common/gifts.rs"]
 mod gifts;
 #[path = "common/mod.rs"]
 mod sdk;
 use deployment::Deployment;
-use rtk_proto::{PrincipalKind, SecretEnvelope, SecretPayload};
+use rtk_proto::{
+    ControlPayload, Payload, PrincipalKind, SecretEnvelope, SecretPayload, SecretProof, Signed,
+};
 use rtk_sdk::{AuthorityRules, BrokerClient, SecretEnd, SecretGift, SecretStanding};
 use rtk_types::{DurationMs, KeyCustody, MessageRef, SpaceId, Timestamp};
-use sdk::{Member, WAIT, eventually, introduce};
+use sdk::{self as common, Member, WAIT, eventually, introduce};
 
 /// Give `to` the right, or take it, and wait until `to` knows.
 async fn right(by: (&Member, &BrokerClient), space: SpaceId, to: &Member, right: &str, give: bool) {
@@ -406,6 +410,100 @@ async fn a_giver_that_forgot_who_carries_goes_on_by_itself() {
     p.round(0).await;
     assert!(p.as_of(gift).await > before);
     assert!(stands(&p.user, gift).await);
+}
+
+/// The giver's word that it is sending as `word`.
+#[derive(serde::Deserialize)]
+enum Word {
+    Proofs(Vec<Signed<SecretProof>>),
+}
+async fn proofs(p: &Parties, word: rtk_sdk::OutboxId) -> Vec<(rtk_types::SecretHandleId, bool)> {
+    p.creators.wait_accepted(word, WAIT).await.unwrap();
+    let message = p.creator.endpoint.sent_ref(word).await.unwrap();
+    let body = p.creator.endpoint.body(message).await.unwrap().payload;
+    let Payload::Control(ControlPayload::Domain { body, .. }) = body else {
+        panic!("a control")
+    };
+    let Ok(Word::Proofs(proofs)) = rtk_codec::from_slice(&body) else {
+        return Vec::new();
+    };
+    proofs
+        .into_iter()
+        .map(|proof| (proof.statement.gift.handle, proof.statement.end.is_some()))
+        .collect()
+}
+
+/// Two gifts are carried, and the giver's next word on both is due.
+async fn two_due(nonce: u8) -> (Parties, [(MessageRef, SecretGift); 2]) {
+    let p = Parties::meet(1, 1, false).await;
+    let mut given = Vec::new();
+    for nonce in [nonce, nonce + 1] {
+        let root = p.give(nonce).await;
+        let (_, gift) = forward(p.carrier(0), root, p.delivery, &p.user).await;
+        p.confirmed(0, gift).await;
+        given.push((root, gift));
+    }
+    p.clock.advance(DurationMs::from_mins(3));
+    (p, given.try_into().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_goes_before_a_due_renewal_and_apart_from_it() {
+    let (p, [(burned, first), (_, second)]) = two_due(75).await;
+    gifts::burn(p.maker(), burned).await;
+    p.creators.refresh_authority().await.unwrap();
+    let words = p.creator.endpoint.vouch_for_secrets().await.unwrap();
+    assert_eq!(proofs(&p, words[0]).await, [(first.handle, true)]);
+    assert_eq!(proofs(&p, words[1]).await, [(second.handle, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_goes_out_while_a_renewal_waits_for_the_giver_to_read() {
+    let (p, [(_, first), (_, second)]) = two_due(77).await;
+    assert!(p.creator.endpoint.vouching_waits().await.unwrap());
+    let before = p.as_of(second).await;
+    p.creator
+        .endpoint
+        .withdraw_secret(p.source, first.handle, None)
+        .await
+        .unwrap();
+    // From here on the giver does nothing: the end is on its way already.
+    let carrier = p.carrier(0);
+    eventually(&p.user.endpoint, || async {
+        carrier.0.endpoint.vouch_for_secrets().await.unwrap();
+        gifts::standing(&p.user, first).await
+            == SecretStanding::Ended(SecretEnd::Revoked { burned: false })
+    })
+    .await;
+    assert_eq!(p.as_of(second).await, before);
+}
+
+/// What this device cannot read about one gift keeps back neither the end of another nor the word
+/// on the rest, and nothing about that gift is forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gift_that_cannot_be_judged_holds_back_no_end() {
+    let (p, [(root, first), (_, second)]) = two_due(79).await;
+    let damaged = damage::DamagedBody::record_changed(
+        &p.creator,
+        "copy",
+        damage::DamagedBody::message_key(root),
+        |bytes| *bytes = vec![0xff, 0xff],
+    );
+    p.creator
+        .endpoint
+        .withdraw_secret(p.source, second.handle, None)
+        .await
+        .unwrap();
+    p.creator.endpoint.vouch_for_secrets().await.unwrap();
+    let carrier = p.carrier(0);
+    eventually(&p.user.endpoint, || async {
+        carrier.0.endpoint.vouch_for_secrets().await.unwrap();
+        gifts::standing(&p.user, second).await
+            == SecretStanding::Ended(SecretEnd::Revoked { burned: false })
+    })
+    .await;
+    damaged.lift();
+    p.confirmed(0, first).await;
 }
 
 /// A round costs what is really carried: the giver's words go to the one device that carries, and

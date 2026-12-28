@@ -161,35 +161,78 @@ pub(crate) fn subject(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<(Subj
         .get(ROOT, &crate::store::seq_key(message.space, message.seq))
 }
 
-/// This device's own gifts out of `space` that can still be used somewhere, and whether each is over.
-fn outward(ctx: &Ctx<'_>, space: SpaceId) -> Result<BTreeMap<Subject, (Proof, bool)>> {
-    let mut all = BTreeMap::new();
+/// Run one step by itself. If it fails, what it wrote is undone and the log says why, also where a
+/// stored record cannot be read: one gift must never hold back the end of another.
+pub(crate) fn apart<T>(
+    ctx: &mut Ctx<'_>,
+    step: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
+) -> Result<Option<T>> {
+    ctx.tx.raw().execute_batch("SAVEPOINT secret_proof")?;
+    match step(ctx) {
+        Ok(done) => {
+            ctx.tx.raw().execute_batch("RELEASE secret_proof")?;
+            Ok(Some(done))
+        }
+        Err(error) => {
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO secret_proof; RELEASE secret_proof")?;
+            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), %error, "the word on a carried secret waits");
+            Ok(None)
+        }
+    }
+}
+
+/// This device's own gifts out of one space that can still be used somewhere.
+struct Outward {
+    /// What there is to say of each, dated now.
+    gifts: BTreeMap<Subject, Proof>,
+    /// Whether every one of them could be read.
+    whole: bool,
+}
+fn outward(ctx: &Ctx<'_>, space: SpaceId) -> Result<Outward> {
+    let mut all = Outward {
+        gifts: BTreeMap::new(),
+        whole: true,
+    };
     for gifts in secret_standing::given_by(ctx, space, ctx.principal()?)?.into_values() {
         for row in &gifts {
-            let gift = row.gift;
-            if !row.onward || gift.device != ctx.inner.device || gift.expires <= ctx.now {
-                continue;
+            match outward_proof(ctx, row, &gifts) {
+                Ok(proof) => all.gifts.extend(proof.map(|proof| (proof.subject, proof))),
+                Err(error) => {
+                    all.whole = false;
+                    tracing::warn!(target: "rtk_sdk", handle = %row.gift.handle, %error, "whether a given secret stands cannot be told");
+                }
             }
-            let Some((subject, binding)) = subject(ctx, row.message)? else {
-                continue;
-            };
-            // Derive the end from precisely the records that govern the maker's own copy.
-            let mut end = secret_standing::end(ctx, &gift, &gifts)?;
-            if end.is_none() && !secret_standing::stayed(ctx, space, gift.device, gift.after)? {
-                end = Some(SecretEnd::CreatorAway);
-            }
-            let proof = Proof {
-                via: ctx.inner.device,
-                gift: gift.for_delivery()?,
-                subject,
-                binding,
-                as_of: ctx.clock,
-                end,
-            };
-            all.insert(subject, (proof, end.is_some()));
         }
     }
     Ok(all)
+}
+fn outward_proof(
+    ctx: &Ctx<'_>,
+    row: &GivenSecret,
+    generations: &[GivenSecret],
+) -> Result<Option<Proof>> {
+    let gift = row.gift;
+    if !row.onward || gift.device != ctx.inner.device || gift.expires <= ctx.now {
+        return Ok(None);
+    }
+    let Some((subject, binding)) = subject(ctx, row.message)? else {
+        return Ok(None);
+    };
+    // Derive the end from precisely the records that govern the maker's own copy.
+    let mut end = secret_standing::end(ctx, &gift, generations)?;
+    if end.is_none() && !secret_standing::stayed(ctx, gift.space, gift.device, gift.after)? {
+        end = Some(SecretEnd::CreatorAway);
+    }
+    Ok(Some(Proof {
+        via: ctx.inner.device,
+        gift: gift.for_delivery()?,
+        subject,
+        binding,
+        as_of: ctx.clock,
+        end,
+    }))
 }
 
 /// What the maker may date a renewal by: its last complete read of the feed and the log.
@@ -215,9 +258,10 @@ fn read_for(ctx: &Ctx<'_>, space: SpaceId, carrier: &Carrier) -> Result<Read> {
 fn within(ctx: &Ctx<'_>, from: Timestamp, long: DurationMs) -> bool {
     from <= ctx.clock && ctx.clock.saturating_since(from) < long
 }
-fn renewal_due(ctx: &Ctx<'_>, carrier: &Carrier) -> Result<bool> {
+fn renewal_due(ctx: &Ctx<'_>, space: SpaceId, carrier: &Carrier) -> Result<bool> {
     let carries = |said: &Timestamp| within(ctx, *said, CARRYING_LASTS);
-    if !carrier.subjects.values().any(carries) {
+    let there = crate::space::find(ctx.tx, space)?.is_some_and(|record| record.is_operational());
+    if !there || !carrier.subjects.values().any(carries) {
         return Ok(false);
     }
     Ok(match carrier.renewed {
@@ -256,47 +300,53 @@ fn hand_over(
 /// Tell every known carrier of what is over, at once and before any renewal.
 pub(crate) fn end(ctx: &mut Ctx<'_>, only: Option<SpaceId>) -> Result<Vec<OutboxId>> {
     let mut sent = Vec::new();
-    for (space, via, mut carrier) in carriers(ctx, only)? {
-        let known = outward(ctx, space)?;
-        carrier
-            .subjects
-            .retain(|subject, _| known.contains_key(subject));
-        carrier
-            .ended
-            .retain(|subject, _| known.contains_key(subject));
-        let key = carrier_key(space, via);
+    for (space, via, carrier) in carriers(ctx, only)? {
+        let ends = apart(ctx, |ctx| end_for(ctx, (space, via), carrier))?;
+        sent.extend(ends.into_iter().flatten());
+    }
+    Ok(sent)
+}
+fn end_for(
+    ctx: &mut Ctx<'_>,
+    (space, via): (SpaceId, DeviceId),
+    mut carrier: Carrier,
+) -> Result<Vec<OutboxId>> {
+    let known = outward(ctx, space)?;
+    let key = carrier_key(space, via);
+    if known.whole {
+        carrier.subjects.retain(|one, _| known.gifts.contains_key(one));
+        carrier.ended.retain(|one, _| known.gifts.contains_key(one));
         if carrier.subjects.is_empty() {
             ctx.tx.delete(CARRIER, &key)?;
+            return Ok(Vec::new());
+        }
+    }
+    let mut proofs = Vec::new();
+    for subject in carrier.subjects.keys() {
+        let Some(proof) = known.gifts.get(subject).filter(|p| p.end.is_some()) else {
             continue;
+        };
+        match carrier.ended.get(subject) {
+            Some(None) => continue,
+            Some(Some(id)) if went(ctx, *id)? => continue,
+            _ => {}
         }
-        let mut proofs = Vec::new();
-        for subject in carrier.subjects.keys() {
-            let (proof, true) = &known[subject] else {
-                continue;
-            };
-            match carrier.ended.get(subject) {
-                Some(None) => continue,
-                Some(Some(id)) if went(ctx, *id)? => continue,
-                _ => {}
-            }
-            let proof = Proof {
-                via,
-                ..proof.clone()
-            };
-            proofs.push(Signed::sign(proof, ctx.inner.keys().signing())?);
-        }
-        let to = (carrier.principal, via);
-        for part in proofs.chunks(PROOFS_EACH) {
-            let Ok(id) = crate::receive::verdict(hand_over(ctx, space, to, part))? else {
-                break;
-            };
-            sent.extend(id);
-            let subjects = part.iter().map(|proof| (proof.statement.subject, id));
-            carrier.ended.extend(subjects);
-        }
-        if !proofs.is_empty() {
-            ctx.tx.put(CARRIER, &key, &(space, via, carrier))?;
-        }
+        let proof = Proof {
+            via,
+            ..proof.clone()
+        };
+        proofs.push(Signed::sign(proof, ctx.inner.keys().signing())?);
+    }
+    let to = (carrier.principal, via);
+    let mut sent = Vec::new();
+    for part in proofs.chunks(PROOFS_EACH) {
+        let id = hand_over(ctx, space, to, part)?;
+        sent.extend(id);
+        let subjects = part.iter().map(|proof| (proof.statement.subject, id));
+        carrier.ended.extend(subjects);
+    }
+    if !proofs.is_empty() {
+        ctx.tx.put(CARRIER, &key, &(space, via, carrier))?;
     }
     Ok(sent)
 }
@@ -304,52 +354,58 @@ pub(crate) fn end(ctx: &mut Ctx<'_>, only: Option<SpaceId>) -> Result<Vec<Outbox
 /// Say again to each device that carries, and may, that what it carries stands.
 fn renew(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
     let mut sent = Vec::new();
-    for (space, via, mut carrier) in carriers(ctx, None)? {
-        if !renewal_due(ctx, &carrier)? {
-            continue;
-        }
-        let Read::At(as_of) = read_for(ctx, space, &carrier)? else {
-            continue;
-        };
-        let gate = crate::secret_gate::gate_state(ctx, space, "secret:create");
-        if !gate.is_ok_and(|state| state.require().is_ok())
-            || !crate::space::load(ctx.tx, space)?.policy.holds_at(
-                carrier.principal,
-                "secret:share",
-                ctx.now,
-            )
+    for (space, via, carrier) in carriers(ctx, None)? {
+        let words = apart(ctx, |ctx| renew_for(ctx, (space, via), carrier))?;
+        sent.extend(words.into_iter().flatten());
+    }
+    Ok(sent)
+}
+fn renew_for(
+    ctx: &mut Ctx<'_>,
+    (space, via): (SpaceId, DeviceId),
+    mut carrier: Carrier,
+) -> Result<Vec<OutboxId>> {
+    if !renewal_due(ctx, space, &carrier)? {
+        return Ok(Vec::new());
+    }
+    let Read::At(as_of) = read_for(ctx, space, &carrier)? else {
+        return Ok(Vec::new());
+    };
+    let gate = crate::secret_gate::gate_state(ctx, space, "secret:create");
+    let shares = |policy: &crate::SpacePolicy| {
+        policy.holds_at(carrier.principal, "secret:share", ctx.now)
+    };
+    if !crate::receive::verdict(gate)?.is_ok_and(|state| state.require().is_ok())
+        || !shares(&crate::space::load(ctx.tx, space)?.policy)
+    {
+        return Ok(Vec::new());
+    }
+    let mut proofs = Vec::new();
+    for (subject, proof) in outward(ctx, space)?.gifts {
+        let said = carrier.subjects.get(&subject);
+        if proof.end.is_some()
+            || !said.is_some_and(|said| within(ctx, *said, CARRYING_LASTS))
+            || !secret_standing::stayed(ctx, space, via, source(ctx, proof.gift)?.after)?
         {
             continue;
         }
-        let mut proofs = Vec::new();
-        for (subject, (proof, over)) in outward(ctx, space)? {
-            let after = source(ctx, proof.gift)?.after;
-            let carried = carrier.subjects.get(&subject);
-            if over
-                || !carried.is_some_and(|said| within(ctx, *said, CARRYING_LASTS))
-                || !secret_standing::stayed(ctx, space, via, after)?
-            {
-                continue;
-            }
-            let proof = Proof {
-                via,
-                as_of,
-                ..proof
-            };
-            proofs.push(Signed::sign(proof, ctx.inner.keys().signing())?);
-        }
-        let to = (carrier.principal, via);
-        for part in proofs.chunks(PROOFS_EACH) {
-            let Ok(id) = crate::receive::verdict(hand_over(ctx, space, to, part))? else {
-                break;
-            };
-            sent.extend(id);
-            carrier.renewed = Some((as_of, id));
-        }
-        if !proofs.is_empty() {
-            ctx.tx
-                .put(CARRIER, &carrier_key(space, via), &(space, via, carrier))?;
-        }
+        let proof = Proof {
+            via,
+            as_of,
+            ..proof
+        };
+        proofs.push(Signed::sign(proof, ctx.inner.keys().signing())?);
+    }
+    let to = (carrier.principal, via);
+    let mut sent = Vec::new();
+    for part in proofs.chunks(PROOFS_EACH) {
+        let id = hand_over(ctx, space, to, part)?;
+        sent.extend(id);
+        carrier.renewed = Some((as_of, id));
+    }
+    if !proofs.is_empty() {
+        ctx.tx
+            .put(CARRIER, &carrier_key(space, via), &(space, via, carrier))?;
     }
     Ok(sent)
 }
@@ -357,7 +413,7 @@ fn renew(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
 /// Whether a carrier waits only because this maker has not read its space's feed and log lately.
 pub(crate) fn waits_for_read(ctx: &Ctx<'_>) -> Result<bool> {
     for (space, _, carrier) in carriers(ctx, None)? {
-        if renewal_due(ctx, &carrier)? && matches!(read_for(ctx, space, &carrier)?, Read::Old) {
+        if renewal_due(ctx, space, &carrier)? && matches!(read_for(ctx, space, &carrier)?, Read::Old) {
             return Ok(true);
         }
     }
@@ -371,7 +427,7 @@ fn carrying(
     (principal, via): (PrincipalId, DeviceId),
     subjects: BTreeSet<Subject>,
 ) -> Result<()> {
-    let known = outward(ctx, space)?;
+    let known = outward(ctx, space)?.gifts;
     let key = carrier_key(space, via);
     let old: Option<(SpaceId, DeviceId, Carrier)> = ctx.tx.get(CARRIER, &key)?;
     // What it names no longer may still lie with a recipient, who has to learn of the end.
@@ -575,7 +631,7 @@ fn tell_makers(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
 /// carrier. Whatever is over goes first.
 pub(crate) fn keep(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
     let mut sent = end(ctx, None)?;
-    sent.extend(tell_makers(ctx)?);
+    sent.extend(apart(ctx, tell_makers)?.into_iter().flatten());
     sent.extend(renew(ctx)?);
     let mut routes = Vec::new();
     for (key, route) in ctx.tx.scan::<Route>(ROUTE, &[])? {
@@ -585,9 +641,8 @@ pub(crate) fn keep(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
     }
     routes.sort_by_key(|(stands, _, _)| *stands);
     for (_, key, route) in routes {
-        if let Ok(id) = crate::receive::verdict(send(ctx, &key, route))? {
-            sent.extend(id);
-        }
+        let word = apart(ctx, |ctx| send(ctx, &key, route))?;
+        sent.extend(word.flatten());
     }
     Ok(sent)
 }

@@ -288,7 +288,9 @@ impl OperationSpec {
             // The tool's use of a secret is a request that this endpoint's own rules can decline.
             Run => result.push(F::DeclinedByExecutor),
             // The message it forwards can be gone, before it came too, or another than the one named.
+            // The one it sends ends with the secret, as with `secret.put`.
             SecretForward => result.extend([
+                F::BurnConflictsRetentionFloor,
                 F::TargetBurned,
                 F::BurnedBeforeDelivery,
                 F::NotVisible,

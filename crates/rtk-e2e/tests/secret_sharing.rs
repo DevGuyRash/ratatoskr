@@ -25,6 +25,9 @@ mod world {
 
 #[path = "support/secret_parties.rs"]
 mod parties;
+/// Gifts that a member of two spaces carries out of the one they were made in.
+#[path = "support/carried_secrets.rs"]
+mod carried;
 
 use parties::*;
 use rtk_api::{dto::*, ops};
