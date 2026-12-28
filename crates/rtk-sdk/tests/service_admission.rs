@@ -281,7 +281,7 @@ async fn an_authors_decision_about_derivatives_is_the_default_and_is_renewed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn withdrawal_stops_automatic_and_queued_derivative_grants() {
+async fn withdrawal_stops_automatic_derivative_renewal() {
     renewal(true).await;
 }
 
@@ -327,27 +327,27 @@ async fn renewal(withdraw: bool) {
     }
 
     if withdraw {
-        client.close().await;
-        let queued = endpoint
-            .publish_derivative_consent(space, DerivativeValue::Allow)
-            .await
-            .unwrap();
-        alice.withdraw_manifest(&pki).await;
-        let client = BrokerClient::start(endpoint.clone(), broker.connector());
-        client.connected(WAIT).await.unwrap();
-        assert_eq!(
-            client
-                .wait_accepted(queued, WAIT)
+        // The previous renewal must be applied: a pending decision would
+        // independently prevent renewal, even with a usable manifest.
+        let generation = async || {
+            endpoint
+                .consent_projections(space, [alice.principal].into())
                 .await
-                .unwrap_err()
-                .outcome(),
-            Outcome::CapabilityWithdrawn {
-                id: "consent.manifest".parse().unwrap()
-            }
-        );
-        assert_eq!(standing().await, DerivativePolicy::default());
+                .unwrap()
+                .fresh(
+                    alice.principal,
+                    space,
+                    endpoint.now(),
+                    DurationMs::from_days(1),
+                )
+                .map(|p| p.cg)
+        };
+        common::eventually(endpoint, || async { generation().await == Some(3) }).await;
+        alice.withdraw_manifest(&pki).await;
         clock.advance(DurationMs::from_mins(31));
-        assert!(!endpoint.renew_derivative_consent(&client).await.unwrap());
+        assert!(!renew().await);
+        assert_eq!(standing().await, DerivativePolicy::default());
+        assert_eq!(generation().await, Some(3));
         client.close().await;
         return;
     }
@@ -361,5 +361,38 @@ async fn renewal(withdraw: bool) {
     clock.advance(DurationMs::from_mins(31));
     assert_eq!(standing().await, DerivativePolicy::default());
     assert!(!renew().await);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawal_stops_a_queued_derivative_grant_on_reconnect() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 12_522, PrincipalKind::Human).await;
+    let endpoint = &alice.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group)
+        .await
+        .unwrap();
+    let broker = pki.sqlite_broker();
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.close().await;
+    let queued = endpoint
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    alice.withdraw_manifest(&pki).await;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    assert_eq!(
+        client
+            .wait_accepted(queued, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityWithdrawn {
+            id: "consent.manifest".parse().unwrap()
+        }
+    );
     client.close().await;
 }
