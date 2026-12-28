@@ -1410,14 +1410,14 @@ async fn receipts_beside_a_refusal(env: Env) {
 /// Journals that a partner's server does not send leave room to look for a space, too.
 async fn room_beside_journals(env: Env) {
     let f_org = Org::new(false);
-    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let (site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
     let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let readers: Vec<Identity> = (0..4).map(|_| env.org.identity()).collect();
     let read_about: Vec<Identity> = (0..64).map(|_| f_org.identity()).collect();
     let space = create_space(&mut alice).await;
     add_members(&mut alice, space, 0, &readers.iter().collect::<Vec<_>>()).await;
     for (epoch, some) in (1..).zip(read_about.chunks(16)) {
-        add_members(&mut alice, space, epoch, &some.iter().collect::<Vec<_>>()).await;
+        admit_at_peer(&mut alice, space, epoch, &some.iter().collect::<Vec<_>>(), site.id(), &mut fake).await;
     }
     let missing = SpaceId::from_bytes(random16());
     let seen = tokio::sync::watch::Sender::new(0);
@@ -6821,15 +6821,40 @@ async fn silent_https(env: Env) {
     a.stop().await;
 }
 
+async fn admit_at_peer(alice: &mut Client, space: SpaceId, epoch: u64, members: &[&Identity], sequencer: rtk_proto::BrokerId, fake: &mut FakePeer) {
+    let mut adding = commit(&alice.id, space, epoch, Generation(1), members, &[]);
+    permit(&mut adding, members, space, sequencer);
+    let frame = alice.corr_frame(Frame::wrap(0, &adding).unwrap());
+    let sent = alice.send_frames(vec![frame]).await;
+    for _ in members {
+        let question = tokio::time::timeout(WAIT, asked_about_an_addition(fake)).await.unwrap();
+        let validation = vouched(&fake.key, question);
+        fake.send(&validation).await;
+    }
+    open_or_refusal::<SendAccepted>(&alice.response(sent[0]).await.unwrap()).unwrap();
+}
+
 /// A member's read of another member's journal goes on while the partner that keeps it takes longer
 /// than a look-up may.
 async fn slow_partner_journal(env: Env) {
     let f_org = Org::new(false);
-    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let (site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
     let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let about = f_org.identity();
     let space = create_space(&mut alice).await;
-    add_members(&mut alice, space, 0, &[&about]).await;
+    let pending = f_org.identity();
+    add_members(&mut alice, space, 0, &[&pending]).await;
+    let incomplete = rtk_broker::wire::IdentityLogRead {
+        principal: pending.principal,
+        after: 0,
+        authority: None,
+        space: Some(space),
+        org: Some(f_org.id),
+    };
+    let reply = tokio::time::timeout(Duration::from_secs(3), alice.call(&incomplete)).await
+        .expect("a pending admission waited for the partner");
+    assert_eq!(refused(&reply), Outcome::NotFound);
+    admit_at_peer(&mut alice, space, 1, &[&about], site.id(), &mut fake).await;
     let read = rtk_broker::wire::IdentityLogRead {
         principal: about.principal,
         after: 0,
@@ -6843,11 +6868,21 @@ async fn slow_partner_journal(env: Env) {
         progress: None,
     };
     let answer = async {
-        let id = loop {
-            if let Some(PeerMessage::AdmittedJournalRead { id, .. }) = fake.recv(WAIT).await {
-                break id;
+        let id = tokio::time::timeout(WAIT, async {
+            loop {
+                let message = fake.recv(WAIT).await.expect("peer ended before journal read");
+                if let PeerMessage::AdmittedJournalRead {
+                    id, admissions, principal, space: asked, ..
+                } = message {
+                    assert_eq!((principal, asked), (about.principal, space));
+                    assert_eq!(admissions.len(), 1);
+                    let receipt = admissions[0].verify(&a.key).unwrap();
+                    let validated = receipt.validation.verify(&fake.key.verifying_key()).unwrap();
+                    assert_eq!(validated.certificate, about.certificate);
+                    break id;
+                }
             }
-        };
+        }).await.expect("sequencer never asked the partner");
         tokio::time::sleep(Duration::from_millis(1200)).await;
         let journal = PeerMessage::Journal {
             id,

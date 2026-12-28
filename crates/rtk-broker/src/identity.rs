@@ -1335,6 +1335,7 @@ async fn from_home<P, J>(
     read: &IdentityLogRead,
     space: rtk_types::SpaceId,
     reader: rtk_types::PrincipalId,
+    visibility: &crate::session::Visibility,
     evidence: Vec<Signed<crate::identity_admission::AdmissionReceipt>>,
 ) -> BrokerResult<IdentityLog>
 where
@@ -1347,6 +1348,18 @@ where
         .org
         .and_then(|org| federation.home_of(org))
         .ok_or_else(unavailable)?;
+    let home_key = federation.peer_key(home).ok_or_else(unavailable)?;
+    let sequencer = shared.keys.verifying_key();
+    let principal = read.principal;
+    let evidence = crate::space::run_compute(shared, move || {
+        if !evidence.iter().any(|receipt| crate::identity_admission::permits(
+            receipt, &home_key, &sequencer, principal, space,
+        ).is_ok()) {
+            return Err(BrokerError::not_found());
+        }
+        Ok(evidence.clone())
+    }).await?;
+    visibility.established().await;
     federation
         .journal_read(home, read.principal, read.after, space, reader, evidence)
         .await
@@ -1410,9 +1423,10 @@ where
                 let (evidence, proof_required) =
                     co_member(shared, caller, space, read.principal).await?;
                 if !journal_homed_here(shared, read.principal).await? {
-                    // The space decided. The peer that keeps the journal has its own time to answer.
-                    visibility.established().await;
-                    return from_home(shared, &read, space, caller.principal, evidence).await;
+                    if evidence.is_empty() {
+                        return Err(BrokerError::not_found());
+                    }
+                    return from_home(shared, &read, space, caller.principal, visibility, evidence).await;
                 }
                 if proof_required {
                     let key = shared.keys.verifying_key();
