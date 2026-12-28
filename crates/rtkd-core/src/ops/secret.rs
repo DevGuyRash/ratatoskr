@@ -185,7 +185,10 @@ pub(super) async fn use_secret(
 ) -> Result<Value> {
     #[cfg(feature = "notify")]
     {
-        match Box::pin(crate::secret_use::use_secret(input, context, behalf)).await {
+        // Its type goes deeper than a crate that builds on this one lets the compiler follow.
+        let using: futures::future::BoxFuture<'static, Result<Value>> =
+            Box::pin(crate::secret_use::use_secret(input, context, behalf));
+        match using.await {
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(
                 OperationId::SecretUse,
