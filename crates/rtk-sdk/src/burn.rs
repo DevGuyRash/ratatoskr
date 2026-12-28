@@ -181,9 +181,7 @@ pub(crate) fn discard_timed_evidence(tx: &Tx<'_>) -> Result<()> {
                     {
                         tx.delete(kind::QUOTE, &quote_key(target, held.reference()))?;
                     }
-                    if matches!(held.status, MessageStatus::Denied(_))
-                        && rtk_proto::ClearMessage::decode(&held.mls).is_ok()
-                    {
+                    if matches!(held.status, MessageStatus::Denied(_)) && in_the_clear(&held) {
                         held.mls.clear();
                         tx.put(kind::MESSAGE, &key, &held)?;
                     }
@@ -278,13 +276,32 @@ pub(crate) fn redact_quotes_of(tx: &Tx<'_>, target: MessageRef) -> Result<()> {
     Ok(())
 }
 
+/// Whether the message is held as its sender framed it for a host that may read it, which is its
+/// content once more.
+fn in_the_clear(held: &MessageRecord) -> bool {
+    rtk_proto::ClearMessage::decode(&held.mls).is_ok()
+}
+
+/// Whether the message as its sender framed it still says what was taken out of its body here. A
+/// frame that an earlier version left in place is not handed out either.
+pub(crate) fn frame_quotes(tx: &Tx<'_>, held: &MessageRecord) -> Result<bool> {
+    Ok(redacted(tx, held.reference())? && in_the_clear(held))
+}
+
 /// Drop a reply's excerpt from its stored body, padded back to its signed size bucket, and
-/// record the redaction marker.
+/// record the redaction marker. A clear frame cannot lose a part of what was signed, so it goes.
 fn redact(tx: &Tx<'_>, reply: MessageRef, target: MessageRef, digest: [u8; 32]) -> Result<()> {
     let key = seq_key(reply.space, reply.seq);
     // A redacted opening cannot be reported. Discard the entire quarantined copy.
     tx.delete(crate::reporting::EVIDENCE, &key)?;
-    if let Some(record) = tx.get::<MessageRecord>(kind::MESSAGE, &key)?
+    let mut record = tx.get::<MessageRecord>(kind::MESSAGE, &key)?;
+    if let Some(record) = &mut record
+        && in_the_clear(record)
+    {
+        record.mls.clear();
+        tx.put(kind::MESSAGE, &key, record)?;
+    }
+    if let Some(record) = record
         && let Some(plaintext) = tx.get_secret(kind::MESSAGE, &key)?
     {
         let mut body = crate::store::stored_body(&plaintext)?;
