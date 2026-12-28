@@ -7525,41 +7525,22 @@ async fn a_gap_after_a_hole_that_closed_holds_nobody() {
     }
 }
 
-/// Bob certified two keys. The first one counts, so for everybody who read both the grant under the
-/// second is void, and so is what Dave does by it: he lifts Alice's stop. The agent never got the first
-/// key. It cannot tell that the second is void, but that an earlier one of Bob's may be missing, and
-/// waits for it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_grant_under_the_second_key_of_an_issuer_waits_for_the_first() {
-    use rtk_policy::{CapabilityClaims, CapabilityIssuer, GrantTarget, OperationRegistry};
-    let w = Working::start(13_401, None).await;
-    let (t, agent, dave, d) = (&w.t, &w.agent, &w.dave, &w.d);
+/// `signer`, a device of Bob's, lets Dave stop agents by a capability that `key` signs in the name of
+/// Bob's device `named`.
+async fn grants_andon(
+    t: &Team,
+    (signer, named, key): (&Member, rtk_types::DeviceId, &rtk_policy::CapabilityIssuer),
+    dave: &Member,
+) -> Vec<u8> {
+    use rtk_policy::{CapabilityClaims, GrantTarget, OperationRegistry, ScopedGrant};
     let (bob, space) = (&t.bob, t.space);
-    let first = harmless(t, bob).await;
-    let lead = write("lead", 0, &["grant:issue", "andon"], &[bob.principal]);
-    let others = [&t.alice, bob, dave];
-    t.role(RoleMutation::Create, lead, &others).await;
-
-    let second = CapabilityIssuer::from_bytes(&[7; 32]);
-    let root = second.root().unwrap();
-    let key = rtk_sdk::IssuerKey {
-        space,
-        principal: bob.principal,
-        device: bob.device,
-        root,
-    };
-    let key = rtk_codec::to_vec(&Signed::sign(key, &device_key(bob)).unwrap()).unwrap();
-    let void = t
-        .bob_sends("rtk-sdk.capability-issuer/1", key, |_| (), |_| ())
-        .await;
-    assert_eq!(void, Err(Outcome::CasConflict));
     let registry = OperationRegistry::core();
     let now = bob.endpoint.now();
     let until = now.saturating_add(DurationMs::from_mins(30));
     let view = bob.endpoint.authority(space, bob.principal, None).await;
     let generation = view.unwrap().authority_generation;
     let mut claims = CapabilityClaims::new(
-        format!("device:{}", bob.device.to_bare_string()),
+        format!("device:{}", named.to_bare_string()),
         format!("space:{}", space.to_bare_string()),
         dave.endpoint.device_key().to_bytes(),
         rights(&["andon"]),
@@ -7569,33 +7550,109 @@ async fn a_grant_under_the_second_key_of_an_issuer_waits_for_the_first() {
     claims.scopes = [format!("space:{space}")].into();
     claims.authority_generation = generation;
     let mut rng = rtk_crypto::SeededRng::from_u64(9);
-    let token = second.mint(&registry, now, &claims, &mut rng).unwrap();
+    let token = key.mint(&registry, now, &claims, &mut rng).unwrap();
+    let right = Right::new("andon").unwrap();
+    let target = GrantTarget::Space(space);
+    let grant = ScopedGrant::new(
+        &registry,
+        dave.principal,
+        right,
+        target,
+        now,
+        until,
+        generation,
+    );
     let grant = rtk_sdk::GrantIssuance {
         space,
         issuer: bob.principal,
-        device: bob.device,
-        grants: vec![
-            rtk_policy::ScopedGrant::new(
-                &registry,
-                dave.principal,
-                Right::new("andon").unwrap(),
-                GrantTarget::Space(space),
-                now,
-                until,
-                generation,
-            )
-            .unwrap(),
-        ],
-        revocation: token.revocation_ids(root).unwrap(),
+        device: signer.device,
+        grants: vec![grant.unwrap()],
+        revocation: token.revocation_ids(key.root().unwrap()).unwrap(),
         capability: rtk_proto::CapabilityRef(token.to_bytes()),
         constraints: BTreeSet::new(),
     };
-    let grant = conferral(Signed::sign(grant, &device_key(bob)).unwrap());
+    conferral(Signed::sign(grant, &device_key(signer)).unwrap())
+}
+/// `member` certifies `key` as the one it issues capabilities under.
+fn certificate_of(t: &Team, member: &Member, key: &rtk_policy::CapabilityIssuer) -> Vec<u8> {
+    let certificate = rtk_sdk::IssuerKey {
+        space: t.space,
+        principal: member.principal,
+        device: member.device,
+        root: key.root().unwrap(),
+    };
+    rtk_codec::to_vec(&Signed::sign(certificate, &device_key(member)).unwrap()).unwrap()
+}
+
+/// Bob's phone sends a grant of his under the key that his first device certified. A member that lacks
+/// that certificate would look for it among what the phone sent, and find nothing missing. So a grant
+/// counts for nobody unless it comes from the device whose key it uses, whatever one has read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_counts_only_from_the_device_whose_key_it_uses() {
+    use rtk_policy::CapabilityIssuer;
+    let mut t = team(13_801).await;
+    let phone = t.bob.link_device(&t.pki, 13_803).await;
+    introduce(&t.alice, &phone).await;
+    let (dave, d) = person(&t, 13_804, &[&t.alice, &t.bob, &phone]).await;
+    let p = t.connect(&phone).await;
+    for guest in [&phone, &dave] {
+        t.admit(guest).await;
+        t.confirmed(guest).await;
+    }
+    let all = [&t.alice, &t.bob, &phone, &dave];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let lead = write("lead", 0, &["grant:issue", "andon"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, lead, &all).await;
+    let key = CapabilityIssuer::from_bytes(&[8; 32]);
+    let certificate = certificate_of(&t, &t.bob, &key);
+    let sent = t.bob_sends("rtk-sdk.capability-issuer/1", certificate, |_| (), |_| ());
+    sent.await.unwrap();
+    t.caught_up(&all).await;
+
+    for (signer, client, counts) in [(&phone, &p, 0), (&t.bob, t.b.as_ref().unwrap(), 1)] {
+        let grant = grants_andon(&t, (signer, t.bob.device, &key), &dave).await;
+        let sent = t.send_raw(signer, "rtk-sdk.grant/2", grant).await;
+        // What is void for everybody is refused at its sender as well.
+        let _ = client.wait_accepted(sent, WAIT).await;
+        t.caught_up(&all).await;
+        for member in all {
+            let policy = member.endpoint.managed_policy(t.space).await.unwrap();
+            assert_eq!(policy.grants.len(), counts);
+        }
+    }
+    t.close(vec![p, d]).await;
+}
+
+/// Bob certified two keys. The first one counts, so for everybody who read both the grant under the
+/// second is void, and so is what Dave does by it: he lifts Alice's stop. The agent never got the first
+/// key. It cannot tell that the second is void, but that an earlier one of Bob's may be missing, and
+/// waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_under_the_second_key_of_an_issuer_waits_for_the_first() {
+    use rtk_policy::CapabilityIssuer;
+    let w = Working::start(13_401, None).await;
+    let (t, agent, dave, d) = (&w.t, &w.agent, &w.dave, &w.d);
+    let (bob, space) = (&t.bob, t.space);
+    let first = harmless(t, bob).await;
+    let lead = write("lead", 0, &["grant:issue", "andon"], &[bob.principal]);
+    let others = [&t.alice, bob, dave];
+    t.role(RoleMutation::Create, lead, &others).await;
+
+    let second = CapabilityIssuer::from_bytes(&[7; 32]);
+    let key = certificate_of(t, bob, &second);
+    let void = t
+        .bob_sends("rtk-sdk.capability-issuer/1", key, |_| (), |_| ())
+        .await;
+    assert_eq!(void, Err(Outcome::CasConflict));
+    let grant = grants_andon(t, (bob, bob.device, &second), dave).await;
     let void = t.bob_sends("rtk-sdk.grant/2", grant, |_| (), |_| ()).await;
     void.unwrap_err();
     stop(t, &t.alice, &t.a).await;
     let lift = t.send_raw(dave, STOP, stop_body(false)).await;
-    let _ = d.wait_accepted(lift, WAIT).await;
+    d.wait_accepted(lift, WAIT).await.unwrap();
     let stopped = async |member: &Member| {
         let stops = member.endpoint.andons(space).await.unwrap();
         stops.first().is_some_and(|(_, held)| held.stop_execution)

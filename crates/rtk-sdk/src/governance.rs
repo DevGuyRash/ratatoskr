@@ -1305,19 +1305,18 @@ fn capability_of(issuance: &GrantIssuance) -> Result<rtk_policy::CapabilityToken
 }
 
 /// The claims of the capability a grant carries, signed by `issuer`, which must be the grant's: the
-/// space's root for the creator, or the issuer's own certified key.
+/// space's root for the creator, or the key that the issuer's own device certified.
 fn grant_claims(
     record: &SpaceRecord,
     issuance: &GrantIssuance,
     issuer: crate::capability::Issuer,
 ) -> Result<rtk_policy::CapabilityClaims> {
     let token = capability_of(issuance)?;
-    if issuer
-        .member
-        .map_or(record.policy.creator, |(member, _)| member)
-        != issuance.issuer
-        || token.revocation_ids(issuer.root)? != issuance.revocation
-    {
+    let its_own = match issuer.member {
+        Some(member) => member == (issuance.issuer, issuance.device),
+        None => record.policy.creator == issuance.issuer,
+    };
+    if !its_own || token.revocation_ids(issuer.root)? != issuance.revocation {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(token.claims(issuer.root)?)
