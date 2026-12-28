@@ -595,25 +595,15 @@ pub(crate) fn apply_sequenced(
                 // linked just now held nothing, and took it for the first. A loosening fails with
                 // `cas-conflict`, as a lost conditional register write does, also where what it took
                 // back is carried.
-                if let Err(SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)) = applied
+                if let Err(error @ SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)) =
+                    &applied
                 {
-                    if sender == ctx.principal()?
-                        && !history_only
-                        && crate::derivation::outrun(ctx, name, bytes)?
-                    {
-                        let thread = header.statement.thread;
-                        let carried =
-                            crate::derivation::carry_lost_tightening(ctx, thread, name, bytes);
-                        match receive::verdict(carried)? {
-                            // Elsewhere the refusal would undo what was carried.
-                            Ok(true) if !own || name == crate::derivation::CONSENT_CONTROL => {
-                                return Ok(None);
-                            }
-                            Ok(_) => {}
-                            Err(outcome) => {
-                                tracing::warn!(target: "rtk_sdk", %outcome, "a lost withdrawal of consent was not published again");
-                            }
-                        }
+                    let from = (sender, header.statement.thread);
+                    let carried = !history_only
+                        && crate::derivation::refused(ctx, from, (name, bytes), error)?;
+                    // Elsewhere the refusal would undo what was carried.
+                    if carried && (!own || name == crate::derivation::CONSENT_CONTROL) {
+                        return Ok(None);
                     }
                     return Ok(Some(Outcome::CasConflict));
                 }

@@ -240,6 +240,9 @@ pub(crate) struct Ctx<'a> {
     /// its own: it could not read it, or does not know the key it was signed with. Other members may
     /// have applied it.
     pub unjudged: std::cell::Cell<bool>,
+    /// What this principal published in vain, as far as the repair of a gap that runs now has shown
+    /// ([`crate::derivation::repairing`]).
+    pub lost: std::cell::RefCell<Option<Vec<crate::derivation::Lost>>>,
     /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
     pub waiting: std::cell::Cell<crate::receive::Waiting>,
     pub opening: Option<crate::opening::Opening>,
@@ -1229,6 +1232,7 @@ impl Inner {
                 delegate: None,
                 v_quorum: None,
                 unjudged: std::cell::Cell::new(false),
+                lost: std::cell::RefCell::default(),
                 waiting: std::cell::Cell::default(),
                 opening: None,
             };

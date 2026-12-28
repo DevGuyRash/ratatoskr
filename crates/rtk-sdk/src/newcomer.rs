@@ -772,30 +772,14 @@ pub(crate) fn accept(
         crate::approval::returned(ctx.tx, space, commit)?;
     }
 
-    // Never let readmission roll an author back, or refresh an old
-    // decision with the time of the Welcome. A device that missed a control can have refused a
-    // decision for want of it, and then holds an older value under that decision's generation.
-    let missed = missed::any(ctx.tx, space)?;
-    for (author, proof) in &state.derivatives {
-        let projection = &proof.narrow;
-        if (projection.space, projection.principal) != (space, *author)
-            || projection.cg == 0
-            || projection.published_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
-        {
-            return Err(Outcome::HeaderMismatch.into());
-        }
-        if let Some(old) = crate::derivation::recorded_projection(ctx.tx, space, *author)?
-            && (old.cg > projection.cg
-                || (old.cg == projection.cg
-                    && crate::derivation::snapshot(ctx, old)? != *proof
-                    && !(missed && *author != ctx.principal()?)))
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        crate::derivation::inherit(ctx, proof)?;
-    }
-    let floors = &state.derivative_floors;
-    crate::derivation::inherit_floors(ctx, space, floors, &state.derivatives, missed)?;
+    // A readmission rolls no author back, and does not refresh an old decision with its own time.
+    let lost = crate::derivation::take_over(
+        ctx,
+        space,
+        &state.derivatives,
+        &state.derivative_floors,
+        &handoff.missed,
+    )?;
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     install(ctx, space, &state)?;
     crate::capability::handed(ctx.tx, &space::load(ctx.tx, space)?, commit)?;
@@ -848,6 +832,12 @@ pub(crate) fn accept(
         },
     )?;
     crate::verification::epoch_started(ctx, space, group.epoch, &group.members)?;
+    if let Some(lost) = lost {
+        let thread = space::load(ctx.tx, space)?.main_thread;
+        let body = rtk_codec::to_vec(&lost)?;
+        crate::derivation::Lost::new(thread, crate::derivation::CONSENT_CONTROL, &body)
+            .carry(ctx)?;
+    }
     Ok(labels)
 }
 
@@ -1254,6 +1244,10 @@ pub struct FalseState {
     /// Grants put beside the held ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<Signed<crate::GrantIssuance>>,
+    /// What it says of these authors' decisions on derivatives: a projection in place of what it holds of
+    /// them, or nothing at all.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub decisions: BTreeMap<PrincipalId, Option<rtk_policy::ConsentProjection>>,
     /// What it says that it went on without, in place of the truth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gaps: Option<BTreeSet<Seq>>,
@@ -1273,6 +1267,14 @@ fn falsified(ctx: &Ctx<'_>, space: SpaceId, mut state: State) -> Result<State> {
         state.andons.clear();
     }
     state.policy.grants.extend(lie.grants);
+    for (author, decision) in lie.decisions {
+        state.derivative_floors.remove(&author);
+        state.derivatives.remove(&author);
+        if let Some(decision) = decision {
+            let proof = crate::derivation::Proof::unsigned(decision);
+            state.derivatives.insert(author, proof);
+        }
+    }
     for (name, role) in lie.roles {
         // It hands over the record of that very version, if it holds one.
         match crate::governance::audit(ctx.tx, &role.statement)? {

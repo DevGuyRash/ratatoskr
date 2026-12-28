@@ -101,7 +101,15 @@ fn latest_after(
     let key = rtk_codec::to_vec(&(space, me))?;
     let queued: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT_QUEUED, &key)?;
     let floor = floor(ctx, space, me)?;
-    let queued = queued.filter(|queued| queued.cg > floor);
+    // Under a refused generation it opens nothing any more. A no in it stands for its author until it is
+    // published again above that one.
+    let queued = queued.and_then(|mut queued| {
+        if queued.cg > floor {
+            return Some(queued);
+        }
+        withdraw_grants(&mut queued);
+        (breadth(queued.value) < breadth(DerivativeValue::default())).then_some(queued)
+    });
     let widening: Option<u64> = ctx.tx.get(WIDENING_QUEUED, &key)?;
     let latest = match (applied, queued) {
         (Some(applied), Some(queued))
@@ -164,30 +172,70 @@ pub(crate) fn restore_floors(
     Ok(())
 }
 
-/// Take over the refused generations `handed` with the decisions `published`. Nobody's go back behind what
-/// this device knew of them, unless it `missed` a control and refused more than the others for that.
-pub(crate) fn inherit_floors(
+/// Take over everybody's decisions `published` and the refused generations `floors` from a member that says
+/// what it `lacks`, in place of what this device holds.
+///
+/// Whatever an author publishes takes its generation for everybody who reads it, whether or not it counts.
+/// So nothing goes back behind what this device knew: whoever hands over less has read less. Under one
+/// generation, or where a decision held here was never one for the others, somebody lacks something of
+/// that author. That is this device if it knows of such a gap, and unless the other one names something
+/// of that author that this device has read. What other people sent explains nothing.
+///
+/// Whoever is refused with `policy-input-stale` cannot tell whether the other one lies or is behind. It
+/// asks again: another member, or the same one once that caught up. Where everybody left is behind, what
+/// the author publishes next settles it.
+///
+/// Returns the decision of this principal that this device held in place of what is handed over now. What
+/// it takes back is to be said again ([`carry_lost_tightening`]). The others may have refused it, or its
+/// author opened that since: this device cannot tell, and only a lost no would go unnoticed.
+pub(crate) fn take_over(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    handed: &BTreeMap<PrincipalId, u64>,
     published: &BTreeMap<PrincipalId, Proof>,
-    missed: bool,
-) -> Result<()> {
-    if handed
-        .iter()
-        .any(|(author, floor)| *floor == 0 || published.contains_key(author))
-    {
+    floors: &BTreeMap<PrincipalId, u64>,
+    lacks: &crate::missed::Missed,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    let malformed = |(author, proof): (&PrincipalId, &Proof)| {
+        let decision = &proof.narrow;
+        (decision.space, decision.principal) != (space, *author)
+            || decision.cg == 0
+            || !dated(ctx, decision)
+            || floors.contains_key(author)
+    };
+    if published.iter().any(malformed) || floors.values().any(|floor| *floor == 0) {
         return Err(Outcome::HeaderMismatch.into());
     }
-    let me = ctx.principal()?;
-    for (author, known) in floors(ctx, space)? {
-        let decided = published.get(&author).map(|proof| proof.narrow.cg);
-        let now = decided.or(handed.get(&author).copied());
-        if now.is_none_or(|now| now < known) && !(missed && author != me) {
-            return Err(Outcome::PolicyDenied.into());
+    let generation = |author: &PrincipalId| {
+        let decided = published.get(author).map(|proof| proof.narrow.cg);
+        decided.or(floors.get(author).copied()).unwrap_or(0)
+    };
+    let explained = |author: PrincipalId| -> Result<bool> {
+        Ok(crate::missed::lacks_some_of(ctx.tx, space, author)?
+            && !lacks.names_read(ctx.tx, space, author)?)
+    };
+    let mut lost = None;
+    for (author, known) in projections(ctx, space)? {
+        let now = published.get(&author);
+        if now == Some(&known) || now.is_some_and(|now| now.narrow.cg > known.narrow.cg) {
+            continue;
+        }
+        if generation(&author) < known.narrow.cg || !explained(author)? {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        if author == ctx.principal()? {
+            lost = Some(known.widest().clone());
         }
     }
-    restore_floors(ctx, space, handed)
+    for (author, known) in self::floors(ctx, space)? {
+        let now = generation(&author);
+        let same = now == known && (!published.contains_key(&author) || explained(author)?);
+        if now <= known && !same {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+    }
+    restore(ctx, space, published)?;
+    restore_floors(ctx, space, floors)?;
+    Ok(lost)
 }
 
 /// The projection of `me` that may be published again because it grows old: the last published one, and
@@ -343,6 +391,28 @@ pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<b
     Ok(attached && breadth(next.value) <= breadth(held.value) && takes_back(&next, &held))
 }
 
+/// The projection in the publication `lost` of this principal, and what they published last, if that one
+/// still allows what the lost one takes back.
+fn still_open(
+    ctx: &Ctx<'_>,
+    name: &str,
+    lost: &[u8],
+) -> Result<Option<(rtk_policy::ConsentProjection, rtk_policy::ConsentProjection)>> {
+    let (lost, widening) = publication(name, lost)?;
+    if undecided(&lost) || widening.is_some_and(|widening| !widening.takes_back) {
+        return Ok(None);
+    }
+    // Below a refused generation it lost to nothing that counts. Then it narrows the default.
+    let held = last_published(ctx, lost.space, lost.principal)?.unwrap_or_else(|| {
+        rtk_policy::ConsentProjection {
+            value: DerivativeValue::default(),
+            bridge_attachments: BTreeSet::new(),
+            ..lost.clone()
+        }
+    });
+    Ok(takes_back(&lost, &held).then_some((lost, held)))
+}
+
 /// The projection `lost` of this principal, from this device or another of theirs, was sequenced
 /// after another took its generation, and was refused at every member that held that one (§12.9).
 /// A tightening must reach the export boundary within `consent-freshness` plus synchronization time,
@@ -358,21 +428,9 @@ pub(crate) fn carry_lost_tightening(
     name: &str,
     lost: &[u8],
 ) -> Result<bool> {
-    let (lost, widening) = publication(name, lost)?;
-    if undecided(&lost) || widening.is_some_and(|widening| !widening.takes_back) {
+    let Some((lost, held)) = still_open(ctx, name, lost)? else {
         return Ok(false);
-    }
-    // Below a refused generation it lost to nothing that counts. Then it narrows the default.
-    let held = last_published(ctx, lost.space, lost.principal)?.unwrap_or_else(|| {
-        rtk_policy::ConsentProjection {
-            value: DerivativeValue::default(),
-            bridge_attachments: BTreeSet::new(),
-            ..lost.clone()
-        }
-    });
-    if !takes_back(&lost, &held) {
-        return Ok(false);
-    }
+    };
     let latest = latest_to_follow(ctx, lost.space, lost.principal)?;
     // What cannot leave the queue yet is checked again and again, and carried once.
     if (latest.as_ref()).is_some_and(|latest| latest.cg > lost.cg && !takes_back(&lost, latest)) {
@@ -569,13 +627,101 @@ pub(crate) fn generation_seen(
     Ok(())
 }
 
-/// Whether the generation of the publication in `bytes` was taken when it was sequenced. If not, it took
-/// back for everybody what it no longer allows, although it was refused ([`generation_seen`]).
-pub(crate) fn outrun(ctx: &Ctx<'_>, name: &str, bytes: &[u8]) -> Result<bool> {
-    let (lost, _) = publication(name, bytes)?;
-    let (space, author) = (lost.space, lost.principal);
-    let held = recorded_projection(ctx.tx, space, author)?;
-    Ok(lost.cg <= held.map_or(floor(ctx, space, author)?, |held| held.cg))
+/// A publication of this principal that lost its generation to another one of theirs.
+pub(crate) struct Lost {
+    thread: ThreadId,
+    name: String,
+    body: Vec<u8>,
+}
+impl Lost {
+    pub(crate) fn new(thread: ThreadId, name: &str, body: &[u8]) -> Self {
+        Self {
+            thread,
+            name: name.into(),
+            body: body.to_vec(),
+        }
+    }
+    /// Publish again what it takes back. Returns whether that was needed. Where this device may not
+    /// publish it now, it says so in its log, and what it was reading stands.
+    pub(crate) fn carry(&self, ctx: &mut Ctx<'_>) -> Result<bool> {
+        let carried = carry_lost_tightening(ctx, self.thread, &self.name, &self.body);
+        Ok(match crate::receive::verdict(carried)? {
+            Ok(carried) => carried,
+            Err(outcome) => {
+                tracing::warn!(target: "rtk_sdk", %outcome, "a lost withdrawal of consent was not published again");
+                false
+            }
+        })
+    }
+}
+
+/// The publication `name` with `bytes` of `sender` was just refused with `error`. Where another projection
+/// of this principal's took its generation first, what it takes back is published again by every device of
+/// theirs (§12.9). Refused under a generation of its own, it took away as it is ([`generation_seen`]).
+/// Returns whether it is published again.
+///
+/// While a gap is repaired the state is not the last one yet. Then this only remembers it, and
+/// [`repairing`] looks at the end what is still to be taken back.
+pub(crate) fn refused(
+    ctx: &mut Ctx<'_>,
+    (sender, thread): (PrincipalId, ThreadId),
+    (name, bytes): (&str, &[u8]),
+    error: &SdkError,
+) -> Result<bool> {
+    if !matches!(
+        error,
+        SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)
+    ) || sender != ctx.principal()?
+    {
+        return Ok(false);
+    }
+    let (publication, _) = publication(name, bytes)?;
+    let space = publication.space;
+    let held = recorded_projection(ctx.tx, space, sender)?;
+    if publication.cg > held.map_or(floor(ctx, space, sender)?, |held| held.cg) {
+        return Ok(false);
+    }
+    let lost = Lost::new(thread, name, bytes);
+    if ctx.lost.borrow().is_none() {
+        return lost.carry(ctx);
+    }
+    let open = still_open(ctx, name, bytes)?.is_some();
+    if open && let Some(waiting) = ctx.lost.borrow_mut().as_mut() {
+        waiting.push(lost);
+    }
+    Ok(open)
+}
+
+/// Run `repair`, which judges a part of the log again, and then publish what this principal lost in it and
+/// nothing after it took back either.
+pub(crate) fn repairing(
+    ctx: &mut Ctx<'_>,
+    repair: impl FnOnce(&mut Ctx<'_>) -> Result<()>,
+) -> Result<()> {
+    ctx.lost.replace(Some(Vec::new()));
+    let repaired = repair(ctx);
+    let lost = ctx.lost.take();
+    repaired?;
+    for lost in lost.into_iter().flatten() {
+        lost.carry(ctx)?;
+    }
+    Ok(())
+}
+
+/// While a gap is repaired, one more item was judged. What was lost before it and is taken back by now is
+/// done with: what opens it again later was said by somebody who knew.
+pub(crate) fn judged_one_more(ctx: &Ctx<'_>) -> Result<()> {
+    let Some(waiting) = ctx.lost.take() else {
+        return Ok(());
+    };
+    let mut open = Vec::new();
+    for lost in waiting {
+        if still_open(ctx, &lost.name, &lost.body)?.is_some() {
+            open.push(lost);
+        }
+    }
+    ctx.lost.replace(Some(open));
+    Ok(())
 }
 
 /// Take the publication in `bytes`, sequenced after what this endpoint holds of its author, and hold what
@@ -725,6 +871,15 @@ impl Proof {
     fn cases(&mut self) -> impl Iterator<Item = &mut rtk_policy::ConsentProjection> {
         let wider = self.wider.iter_mut().map(|wider| &mut wider.held);
         wider.chain([&mut self.narrow])
+    }
+
+    /// What a test makes a device say that somebody decided.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn unsigned(narrow: rtk_policy::ConsentProjection) -> Self {
+        Self {
+            narrow,
+            wider: Vec::new(),
+        }
     }
 
     /// Follow `next`, a later publication, in each case by one rule: where it widens nothing it takes the

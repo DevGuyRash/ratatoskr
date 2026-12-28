@@ -8900,6 +8900,293 @@ async fn a_return_after_a_missed_withdrawal_takes_the_last_consent() {
     t.close(vec![c]).await;
 }
 
+/// What a device of `author` publishes under the number `cg`, dated `ahead` of its clock.
+fn decision_on_copies(
+    t: &Team,
+    author: &Member,
+    (cg, value): (u64, rtk_proto::DerivativeValue),
+    ahead: DurationMs,
+) -> rtk_policy::ConsentProjection {
+    rtk_policy::ConsentProjection {
+        principal: author.principal,
+        space: t.space,
+        cg,
+        value,
+        bridge_attachments: Default::default(),
+        published_at: author.endpoint.now().saturating_add(ahead),
+    }
+}
+/// `author` publishes `decision` as it is; where that was sequenced.
+async fn publishes_as_it_is(
+    t: &Team,
+    (author, client): (&Member, &BrokerClient),
+    decision: &rtk_policy::ConsentProjection,
+) -> Seq {
+    let body = rtk_codec::to_vec(decision).unwrap();
+    let sent = t.send_raw(author, "rtk-sdk.derivative-consent", body).await;
+    let _ = client.wait_accepted(sent, WAIT).await;
+    let log = t.broker.log(t.space).await;
+    let last = log
+        .iter()
+        .rfind(|item| item.header.statement.sender_device == author.device);
+    last.unwrap().annotation.statement.seq
+}
+/// What `member` holds of `author`.
+async fn decision_of(
+    t: &Team,
+    member: &Member,
+    author: &Member,
+) -> Option<(u64, rtk_proto::DerivativeValue)> {
+    let of = [author.principal].into();
+    let held = member.endpoint.consent_projections(t.space, of);
+    // Where something of the author's may be missing, it is held and shown as old.
+    let (now, ever) = (member.endpoint.now(), DurationMs::from_days(1_000_000));
+    let held = held.await.unwrap();
+    let held = held.fresh(author.principal, t.space, now, ever);
+    held.map(|held| (held.cg, held.value))
+}
+/// A second device of Alice's, a member as well.
+async fn phone_of_alice(t: &mut Team, seed: u64) -> (Member, BrokerClient) {
+    let phone = t.alice.link_device(&t.pki, seed).await;
+    introduce(&t.alice, &phone).await;
+    introduce(&t.bob, &phone).await;
+    let p = t.connect(&phone).await;
+    t.admit(&phone).await;
+    t.confirmed(&phone).await;
+    t.caught_up(&[&t.alice, &t.bob, &phone]).await;
+    for member in [&t.alice, &t.bob, &phone] {
+        common::confirm_growth(member, t.space).await;
+    }
+    (phone, p)
+}
+
+/// The first that Alice says about copies is dated ahead, so everybody refuses it and remembers its
+/// number. A device that misses it takes what she had said before that for her first word. When it is let
+/// in again it holds what the others do, and her delayed word counts for nothing, now and later.
+async fn returns_to_a_refused_first_decision(seed: u64, own: bool) {
+    use rtk_proto::DerivativeValue::Allow;
+    let clock = clock_at(-3 * 60 * 60 * 1000);
+    let mut t = team_on(Pki::new(clock.clone()), seed).await;
+    let (phone, p) = phone_of_alice(&mut t, seed + 5).await;
+    p.close().await;
+    t.away().await;
+    let late = decision_on_copies(&t, &t.alice, (3, Allow), DurationMs::ZERO);
+    let ahead = decision_on_copies(&t, &t.alice, (4, Allow), DurationMs::from_days(1));
+    let missing = publishes_as_it_is(&t, (&t.alice, &t.a), &ahead).await;
+    publishes_as_it_is(&t, (&t.alice, &t.a), &late).await;
+    assert_eq!(decision_of(&t, &t.alice, &t.alice).await, None);
+    let (behind, other) = if own {
+        (&phone, &t.bob)
+    } else {
+        (&t.bob, &phone)
+    };
+    deliver_altered(&t, behind, &[missing], withhold).await;
+    assert_eq!(
+        decision_of(&t, behind, &t.alice).await,
+        Some((3, Allow)),
+        "what the others refused"
+    );
+    let (b, o) = (t.connect(behind).await, t.connect(other).await);
+    let (carol, c) = person(&t, seed + 3, &[&t.alice, &t.bob, &phone]).await;
+    t.admit(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &phone]).await;
+    t.may_return(behind, &t.alice).await;
+    let welcome = returning(&t, behind, (&t.alice, &t.a)).await;
+    behind.endpoint.accept_welcome(welcome).await.unwrap();
+    assert_eq!(t.state(behind).await, SpaceState::Active);
+    publishes_as_it_is(&t, (&t.alice, &t.a), &late).await;
+    t.caught_up(&[&t.alice, &t.bob, &phone, &carol]).await;
+    for member in [&t.alice, &t.bob, &phone, &carol] {
+        assert_eq!(decision_of(&t, member, &t.alice).await, None);
+    }
+    t.close(vec![b, o, c]).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_gives_up_a_first_decision_that_the_others_refused() {
+    returns_to_a_refused_first_decision(14_101, false).await;
+}
+/// The same for another device of hers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_gives_up_an_own_first_decision_that_the_others_refused() {
+    returns_to_a_refused_first_decision(14_111, true).await;
+}
+
+/// Bob knows the number of Carol's first decision, which was refused. He comes back for a stop that he
+/// missed, and what Alice hands him says something else of Carol. Only a later decision of hers takes the
+/// place of what he knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_does_not_undo_the_number_of_a_refused_first_decision() {
+    use rtk_proto::DerivativeValue::Allow;
+    for (seed, handed) in [
+        (14_121, Some(4)),
+        (14_131, Some(3)),
+        (14_141, None),
+        (14_151, Some(5)),
+    ] {
+        let mut t = team(seed).await;
+        let (carol, c) = carol_of(&t, seed + 3).await;
+        t.admit(&carol).await;
+        t.confirmed(&carol).await;
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        for member in [&t.alice, &t.bob, &carol] {
+            common::confirm_growth(member, t.space).await;
+        }
+        let ahead = decision_on_copies(&t, &carol, (4, Allow), DurationMs::from_days(1));
+        publishes_as_it_is(&t, (&carol, &c), &ahead).await;
+        t.caught_up(&[&t.alice, &t.bob]).await;
+        t.away().await;
+        let missing = stop(&t, &t.alice, &t.a).await;
+        deliver_altered(&t, &t.bob, &[missing], withhold).await;
+        t.back().await;
+        let others = [&t.alice, &t.bob, &carol];
+        let (dave, d) = person(&t, seed + 5, &others).await;
+        t.admit(&dave).await;
+        t.caught_up(&[&t.alice, &t.bob]).await;
+        t.asks_to_return(&t.bob, &t.alice).await;
+        let says = handed.map(|cg| decision_on_copies(&t, &carol, (cg, Allow), DurationMs::ZERO));
+        let lie = FalseState {
+            decisions: [(carol.principal, says)].into(),
+            ..Default::default()
+        };
+        t.alice.endpoint.falsify_state(t.space, lie).await.unwrap();
+        let welcome = returning(&t, &t.bob, (&t.alice, &t.a)).await;
+        let accepted = t.bob.endpoint.accept_welcome(welcome).await;
+        let accepted = accepted.map(drop).map_err(|error| error.outcome());
+        let expected = if handed == Some(5) {
+            Ok(())
+        } else {
+            Err(Outcome::PolicyInputStale)
+        };
+        assert_eq!(accepted, expected, "{handed:?}");
+        t.close(vec![c, d]).await;
+    }
+}
+
+/// Both lack something: Bob a stop, and Alice the first decision of Carol's, which was refused. So Alice
+/// takes what Carol had said before that for her word, and Bob cannot come back through her. He hears that
+/// asking again can help. It does, also after a restart: Carol lacks nothing and lets him in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_is_refused_by_one_that_is_behind_comes_back_through_another() {
+    use rtk_proto::DerivativeValue::Allow;
+    let mut t = team(14_181).await;
+    let (carol, c) = carol_of(&t, 14_184).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    let members = [&t.alice, &t.bob, &carol];
+    t.caught_up(&members).await;
+    for member in members {
+        common::confirm_growth(member, t.space).await;
+    }
+    let inviters = write("inviters", 0, &["invite"], &[carol.principal]);
+    t.role(RoleMutation::Create, inviters, &members).await;
+    t.caught_up(&members).await;
+    t.away().await;
+    let stopped = stop(&t, &t.alice, &t.a).await;
+    let spare = t.alice_away(14_189).await;
+    let late = decision_on_copies(&t, &carol, (3, Allow), DurationMs::ZERO);
+    let ahead = decision_on_copies(&t, &carol, (4, Allow), DurationMs::from_days(1));
+    let missing = publishes_as_it_is(&t, (&carol, &c), &ahead).await;
+    publishes_as_it_is(&t, (&carol, &c), &late).await;
+    deliver_altered(&t, &t.alice, &[missing], withhold).await;
+    deliver_altered(&t, &t.bob, &[stopped], withhold).await;
+    assert_eq!(decision_of(&t, &t.alice, &carol).await, Some((3, Allow)));
+    assert_eq!(decision_of(&t, &t.bob, &carol).await, None);
+    t.alice_back(spare).await;
+    t.back().await;
+    let others = [&t.alice, &t.bob, &carol];
+    let (dave, d) = person(&t, 14_186, &others).await;
+    t.admit(&dave).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.asks_to_return(&t.bob, &t.alice).await;
+    let welcome = returning(&t, &t.bob, (&t.alice, &t.a)).await;
+    let refused = t.bob.endpoint.accept_welcome(welcome).await;
+    let refused = refused.map(drop).map_err(|error| error.outcome());
+    assert_eq!(refused, Err(Outcome::PolicyInputStale));
+
+    t.away().await;
+    t.bob.reopen(&t.pki).await;
+    t.back().await;
+    t.caught_up(&[&carol]).await;
+    let welcome = returning(&t, &t.bob, (&carol, &c)).await;
+    t.bob.endpoint.accept_welcome(welcome).await.unwrap();
+    assert_eq!(t.state(&t.bob).await, SpaceState::Active);
+    publishes_as_it_is(&t, (&carol, &c), &late).await;
+    t.caught_up(&[&t.bob, &carol]).await;
+    for member in [&t.bob, &carol] {
+        assert_eq!(decision_of(&t, member, &carol).await, None);
+    }
+    t.close(vec![c, d]).await;
+}
+
+/// Alice's laptop renews her permission, and is gone. Her phone lacks that, so it takes the no she says
+/// there for the word that counts, while the others refuse it for its number. When the phone gets a copy
+/// of the renewal, it says no once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_no_that_a_copy_shows_to_be_lost_is_said_again() {
+    use rtk_proto::DerivativeValue::{Allow, Deny};
+    let mut t = team(14_161).await;
+    let (phone, p) = phone_of_alice(&mut t, 14_166).await;
+    decides_on_copies(&t, Allow).await;
+    t.caught_up(&[&t.bob, &phone]).await;
+    p.close().await;
+    let renewed = decision_on_copies(&t, &t.alice, (2, Allow), DurationMs::ZERO);
+    let missing = publishes_as_it_is(&t, (&t.alice, &t.a), &renewed).await;
+    let _spare = t.alice_away(14_169).await;
+    let no = phone.endpoint.publish_derivative_consent(t.space, Deny);
+    no.await.unwrap();
+    deliver_altered(&t, &phone, &[missing], withhold).await;
+    let before = t.broker.log(t.space).await.len();
+    let p = t.connect(&phone).await;
+    eventually(&phone.endpoint, || async {
+        t.broker.log(t.space).await.len() > before
+    })
+    .await;
+    t.caught_up(&[&t.bob, &phone]).await;
+    assert_eq!(decision_of(&t, &t.bob, &t.alice).await, Some((2, Allow)));
+    assert_eq!(decision_of(&t, &phone, &t.alice).await, Some((2, Deny)));
+    t.ask(&[(&phone, &p)]).await;
+    eventually(&t.bob.endpoint, || async {
+        decision_of(&t, &t.bob, &t.alice).await == Some((3, Deny))
+    })
+    .await;
+    t.caught_up(&[&phone]).await;
+    assert_eq!(decision_of(&t, &phone, &t.alice).await, Some((3, Deny)));
+    t.close(vec![p]).await;
+}
+
+/// Alice says no on her laptop, which is offline. Before that is sent, the laptop reads that a first word
+/// of her phone was refused, under a higher number. She has said no all the same: opening takes her
+/// controllers, no bridge is let in beside it, and the no ends in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_no_that_waits_counts_for_its_author_whatever_number_was_refused() {
+    use rtk_proto::DerivativeValue::{Allow, Deny};
+    let mut t = team(14_171).await;
+    let (phone, p) = phone_of_alice(&mut t, 14_176).await;
+    let spare = t.alice_away(14_179).await;
+    let laptop = &t.alice.endpoint;
+    laptop
+        .publish_derivative_consent(t.space, Deny)
+        .await
+        .unwrap();
+    let ahead = decision_on_copies(&t, &phone, (4, Allow), DurationMs::from_days(1));
+    publishes_as_it_is(&t, (&phone, &p), &ahead).await;
+    deliver_altered(&t, &t.alice, &[], withhold).await;
+    let opened = laptop.publish_derivative_consent(t.space, Allow).await;
+    let refused = opened.map(drop).map_err(|error| error.outcome());
+    assert_eq!(refused, Err(Outcome::CeremonyRequired));
+    t.alice_back(spare).await;
+    let last = Some((5, Deny));
+    eventually(&t.bob.endpoint, || async {
+        decision_of(&t, &t.bob, &t.alice).await == last
+    })
+    .await;
+    t.caught_up(&[&t.alice, &phone]).await;
+    for member in [&t.alice, &phone] {
+        assert_eq!(decision_of(&t, member, &t.alice).await, last);
+    }
+    t.close(vec![p]).await;
+}
+
 /// Nobody may copy from `thread` any more, says Alice; where that was sequenced. Something else may be
 /// sequenced meanwhile, so it is her record itself that is looked for.
 async fn closes(t: &Team, thread: rtk_types::ThreadId) -> Seq {
