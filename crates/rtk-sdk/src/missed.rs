@@ -234,7 +234,8 @@ pub(crate) fn hole(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Seq>> {
     tx.get(HOLE, space.as_bytes())
 }
 /// Whether this device went on without a control of `space` that may have changed its state: what
-/// others do may rest on it, so nobody is accused.
+/// others do may rest on it, so nobody is accused. What somebody took back is no part of that state:
+/// [`may_have_taken_back`] tells whether that may be missing.
 pub(crate) fn any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(gaps(tx, space)?.values().any(|gap| !gap.agreed))
 }

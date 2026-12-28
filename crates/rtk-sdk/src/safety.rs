@@ -319,9 +319,6 @@ pub(crate) fn constraints(
 /// Whether somebody who asked for the request in `message`, or for one it comes from, may have narrowed
 /// it without this device having read that.
 pub(crate) fn may_be_constrained(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
-    if !crate::missed::any(ctx.tx, message.space)? {
-        return Ok(false);
-    }
     let mut current = crate::receive::message(ctx.tx, message.space, message.seq)?;
     for _ in 0..=crate::receive::MAX_HOPS {
         let Some(held) = current else {
