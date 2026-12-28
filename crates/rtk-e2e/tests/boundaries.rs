@@ -4816,6 +4816,16 @@ async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_t
     fixture
         .grant_own_rights(space, &["secret:create", "secret:use"])
         .await;
+    let (_, reviewer) = fixture
+        .daemon
+        .cli(&["--agent", "reviewer", "up"], None)
+        .await;
+    let principal = reviewer["reply"]["result"]["principal"].as_str().unwrap();
+    let (_, invited) = fixture
+        .daemon
+        .cli(&["invite", &space.to_string(), principal], None)
+        .await;
+    assert_eq!(invited["reply"]["result"]["accepted"], true, "{invited}");
     let (handle, proposal) = fixture
         .import_with(&canary, |metadata| {
             metadata["space"] = serde_json::json!(space);
@@ -4874,7 +4884,43 @@ async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_t
     .await
     .unwrap_or_else(|_| panic!("the use is named: {answer:?}"));
 
-    let (_, response) = fixture.daemon.cli(&arguments, None).await;
+    // Naming the use does not waive the swarm's E3 approval.
+    let approve = async {
+        let question = loop {
+            let (_, inbox) = fixture
+                .daemon
+                .cli(&["--agent", "reviewer", "inbox"], None)
+                .await;
+            if let Some(row) = inbox["reply"]["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| {
+                    row["kind"] == "approval-request" && row["content"]["operation"] == "secret.use"
+                })
+            {
+                break row["message"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        };
+        assert_eq!(fixture.api.authorized(), 0);
+        let decision = serde_json::json!({"message": question, "decision": "approve"}).to_string();
+        let (_, answer) = fixture
+            .daemon
+            .cli(
+                &[
+                    "--agent", "reviewer", "approval", "decide", "--args", &decision,
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(answer["reply"]["outcome"], "durably-queued", "{answer}");
+    };
+    let ((_, response), approved) = tokio::join!(
+        fixture.daemon.cli(&arguments, None),
+        tokio::time::timeout(support::WAIT, approve)
+    );
+    approved.unwrap();
     let run: RunResult = serde_json::from_value(response["reply"]["result"].clone())
         .unwrap_or_else(|_| panic!("a confined tool: {response}"));
     assert_eq!(run.enforcement, rtk_types::EnforcementClass::X2);
