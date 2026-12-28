@@ -5484,7 +5484,6 @@ async fn restored(t: &Team, agent: &mut Member, backup: &[u8]) -> BrokerClient {
     recorded.await.unwrap();
     agent.restore(&t.pki, backup).await;
     assert_eq!(t.state(agent).await, SpaceState::Rejoining);
-    deliver_altered(t, agent, &[], withhold).await;
     let c = t.connect(agent).await;
     let request = agent.endpoint.rejoin_request(t.space, t.alice.principal);
     let pending = t.alice.endpoint.readmit(request.await.unwrap()).await;
@@ -5518,21 +5517,38 @@ async fn a_restore_does_not_give_back_what_was_forbidden_since_the_backup() {
     t.close(vec![c]).await;
 }
 
-/// Nothing was sequenced since the backup, so the agent knows that it lacks nothing, and nobody has to ask
-/// again.
+/// The agent lacks a control that took nothing from anybody, by its signed header. It is let in again for
+/// that and skips nothing, so nobody has to ask again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_return_that_skipped_nothing_goes_on_with_what_was_asked() {
-    let (t, mut agent, c, (work, _)) = asked(10_921).await;
-    let backup = agent.snapshot();
+    let (t, agent, c, (work, _)) = asked(10_921).await;
+    let (carol, carols) = person(&t, 10_924, &[&t.alice, &t.bob, &agent]).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &agent, &carol]).await;
     c.close().await;
-    let c = restored(&t, &mut agent, &backup).await;
+    let missing = harmless(&t, &carol).await;
+    // Somebody joins, so no copy closes the gap any more.
+    let known = [&t.alice, &t.bob, &agent, &carol];
+    let (dave, daves) = person(&t, 10_926, &known).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    deliver_altered(&t, &agent, &[missing], withhold).await;
+    common::confirm_growth(&agent, t.space).await;
+    let c = t.connect(&agent).await;
+    t.ask(&[(&agent, &c)]).await;
+    t.may_return(&agent, &t.alice).await;
+    let welcome = returning(&t, &agent, (&t.alice, &t.a)).await;
+    agent.endpoint.accept_welcome(welcome).await.unwrap();
+    t.released(&agent).await;
+    common::confirm_growth(&agent, t.space).await;
     agent.endpoint.dispatch(work).await.unwrap();
     let tool = agent
         .endpoint
         .authorize_tool(work, "send".into(), Vec::new());
     tool.await.unwrap();
     assert_eq!(t.bob.endpoint.denial(work).await.unwrap(), None);
-    t.close(vec![c]).await;
+    t.close(vec![c, carols, daves]).await;
 }
 
 /// A device of an agent missed a stop for good, and Alice lets it in again without a word of the one

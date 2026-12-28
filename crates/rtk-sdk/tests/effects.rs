@@ -967,8 +967,9 @@ async fn takeover_at<P, J>(
         .claim(&b, space, request, Generation(1))
         .await
         .unwrap();
+    let mut b = Some(b);
     if transient_lookup {
-        b.close().await;
+        b.take().unwrap().close().await;
         crash_executor(
             (&bob, pki.now()),
             (space, request),
@@ -986,9 +987,9 @@ async fn takeover_at<P, J>(
             _ => "executor.pb3",
         };
         failpoints::set(end, Action::Error);
-        assert!(runner.run(&b, space, request, &system).await.is_err());
+        let sent = b.as_ref().unwrap();
+        assert!(runner.run(sent, space, request, &system).await.is_err());
         failpoints::remove(end);
-        b.close().await;
     }
     let performed = u64::from(between != Between::ReturnUncalled);
     assert_eq!(fake.counts().performed, performed);
@@ -1003,6 +1004,9 @@ async fn takeover_at<P, J>(
             == 1
     })
     .await;
+    if let Some(b) = b {
+        b.close().await;
+    }
 
     if between.returns() {
         c.close().await;
@@ -1125,8 +1129,7 @@ async fn takeover_at<P, J>(
             // E3 `at-most-once`: Bob's journaled attempt has no outcome, and his sealed copy is
             // not the journal, so the step is `outcome-unknown: evidence-gap` for the
             // reconciler; Carol never calls again.
-            // Where the server hands the journal out, it is the journal that says so.
-            let reason = (between == Between::Nothing).then_some(UnknownReason::EvidenceGap);
+            let reason = Some(UnknownReason::EvidenceGap);
             assert_eq!(outcome, EffectOutcome::OutcomeUnknown { reason });
             assert_eq!(fake.counts().requests, 1);
         }
