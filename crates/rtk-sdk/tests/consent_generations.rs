@@ -1542,7 +1542,10 @@ impl Unconfirmed {
 
     /// The same before Bob published anything about derivatives.
     async fn undecided(seed: u64) -> Self {
-        let pki = common::system_pki();
+        Self::undecided_by(common::system_pki(), seed).await
+    }
+
+    async fn undecided_by(pki: common::Pki, seed: u64) -> Self {
         let broker = pki.sqlite_broker();
         broker.serve_journal_pages(common::broker::JournalPage::Kept);
         let opts_in = rtk_proto::ConsentRule::new(
@@ -1713,7 +1716,8 @@ impl Unconfirmed {
             Some(BRIDGE),
             rtk_types::defaults::CONSENT_FRESHNESS,
         );
-        let crosses = crosses.unwrap() == rtk_policy::DerivativeExportDecision::Allowed;
+        // One that ran out is an error, and lets nothing across either.
+        let crosses = crosses.is_ok_and(|may| may == rtk_policy::DerivativeExportDecision::Allowed);
         (held.cg, held.value, crosses)
     }
 
@@ -2122,4 +2126,53 @@ async fn a_phone_that_cannot_check_a_widening_carries_only_the_lost_withdrawal()
     }
     p.close().await;
     t.close().await;
+}
+
+/// All that Bob ever published is that a bridge may carry what he writes, which leaves the rest at the
+/// default. Then his controllers allow everything, and that counts only for whoever can check it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_general_decision_that_is_signed_waits_for_its_confirmation() {
+    let t = Unconfirmed::undecided(5231).await;
+    t.opts_in(true).await;
+    t.widens(DerivativeValue::Allow).await;
+    let expected = (2, DerivativeValue::WithinSpace, true);
+    assert_eq!(t.holds(&t.reader).await, expected);
+    let (_, n) = t.admits(5234).await;
+    assert_eq!(t.holds(&t.reader).await, expected);
+    t.agrees_once_read((2, DerivativeValue::Allow, true)).await;
+    n.close().await;
+    t.close().await;
+}
+
+/// The bridge's permission ran out. A decision that widens nothing for anybody, whether its controllers
+/// signed something else or just that, does not renew it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_publication_that_widens_nothing_renews_nothing() {
+    for (seed, signed) in [
+        (5241, DerivativeValue::WithinSpace),
+        (5251, DerivativeValue::Deny),
+    ] {
+        let clock = common::OffClock::default();
+        let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+        let t = Unconfirmed::undecided_by(pki, seed).await;
+        t.publishes(DerivativeValue::Deny).await;
+        t.opts_in(true).await;
+        let body = rtk_proto::ControllerStatementBody::DerivativeLoosen {
+            space: t.space,
+            base: 2,
+            value: signed,
+        };
+        let decision = with_external(&t.bob, &t.external, body);
+        let said = t.decision(&t.reader).await.published_at;
+        clock.advance(rtk_types::DurationMs::from_hours(2));
+        let outcome = t.is_refused(3, DerivativeValue::Deny, true, decision).await;
+        assert_eq!(outcome, rtk_types::Outcome::CasConflict);
+        for member in [&t.bob, &t.alice, &t.reader] {
+            let held = t.decision(member).await;
+            assert_eq!((held.cg, held.value), (3, DerivativeValue::Deny));
+            assert_eq!(held.published_at, said, "no younger than Bob said it");
+            assert!(!t.holds(member).await.2);
+        }
+        t.close().await;
+    }
 }

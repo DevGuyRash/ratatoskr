@@ -409,26 +409,31 @@ fn publication(
     Ok((rtk_codec::from_slice(bytes)?, None))
 }
 
-/// Whether `decision` is the author's own to publish exactly `next` (§12.9 `consent:loosen`): their
-/// controllers signed this value for this space, in place of the generation right before it. So it
-/// counts once. Whatever was published after that generation, a withdrawal first of all, has taken
-/// its place, however late or often the same decision arrives.
+/// Whether `decision` is the author's own to publish exactly `next` (§12.9 `consent:loosen`): it names
+/// this value for this space, in place of the generation right before it. So it counts once. Whatever was
+/// published after that generation, a withdrawal first of all, has taken its place, however late or often
+/// the same decision arrives. Everybody reads that alike; whether it counts is for [`decided`].
+fn names(decision: &SignedControllerStatement, next: &rtk_policy::ConsentProjection) -> bool {
+    let ControllerStatementBody::DerivativeLoosen { space, base, value } =
+        *decision.statement.body.opened()
+    else {
+        return false;
+    };
+    decision.statement.principal == next.principal
+        && space == next.space
+        && value == next.value
+        && base.checked_add(1) == Some(next.cg)
+}
+
+/// Whether the author's controllers signed `decision` so that it counts for `next`, which it [`names`],
+/// as far as this endpoint can tell.
 fn decided(
     ctx: &Ctx<'_>,
     next: &rtk_policy::ConsentProjection,
     decision: &SignedControllerStatement,
 ) -> Result<bool> {
-    let ControllerStatementBody::DerivativeLoosen { space, base, value } =
-        *decision.statement.body.opened()
-    else {
-        return Ok(false);
-    };
-    Ok(decision.statement.principal == next.principal
-        && space == next.space
-        && value == next.value
-        && base.checked_add(1) == Some(next.cg)
-        && (crate::governance::counts_at_once(ctx, decision)?
-            || crate::identity_journal::unopposed(ctx, decision, next.published_at)?))
+    Ok(crate::governance::counts_at_once(ctx, decision)?
+        || crate::identity_journal::unopposed(ctx, decision, next.published_at)?)
 }
 
 /// A projection of `sender` that was refused still took its generation (§12.9 "Rollback"), and what it
@@ -564,7 +569,7 @@ fn follows(
     old.cg.checked_add(1) == Some(next.cg)
         // A signed change of the general decision may drop opt-ins, never add them.
         && next.bridge_attachments.is_subset(&old.bridge_attachments)
-        && next.principal == decision.statement.principal
+        && names(decision, next)
 }
 
 /// What an author published last, as it holds whatever this endpoint can confirm. Members read the same
@@ -601,7 +606,8 @@ impl Proof {
     }
 
     /// Follow `next`, a later publication, in each case by one rule: where it widens nothing it takes the
-    /// place of what is held, and where it does it only takes back ([`take_back`]). Returns whether it
+    /// place of what is held, and where it does it only takes back ([`take_back`]). One that is signed only
+    /// takes back in every case, because what it permits stands on its own confirmation alone. Returns whether it
     /// counts anywhere; if not, or if it was signed for something else than what it follows, nothing changes.
     fn advance(
         &mut self,
@@ -616,7 +622,7 @@ impl Proof {
             return false;
         }
         for held in self.cases() {
-            if widens(next, held) {
+            if decision.is_some() || widens(next, held) {
                 take_back(held, next);
             } else {
                 *held = next.clone();
@@ -732,6 +738,7 @@ pub(crate) fn inherit(ctx: &Ctx<'_>, proof: &Proof) -> Result<()> {
         let signed = &by.projection;
         if (held.space, held.principal, held.cg) != (narrow.space, narrow.principal, narrow.cg)
             || (signed.space, signed.principal) != (narrow.space, narrow.principal)
+            || !names(&by.decision, signed)
             || signed.cg > held.cg
             || breadth(held.value) > breadth(signed.value)
             || breadth(held.value) <= breadth(below.value)
@@ -940,7 +947,7 @@ fn queue_widening(ctx: &mut Ctx<'_>, decision: SignedControllerStatement) -> Res
         published_at: ctx.now,
         ..held
     };
-    if !decided(ctx, &projection, &decision)? {
+    if !names(&decision, &projection) || !decided(ctx, &projection, &decision)? {
         return Err(Outcome::PolicyDenied.into());
     }
     let thread = crate::space::load(ctx.tx, space)?.main_thread;
