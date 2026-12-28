@@ -1109,9 +1109,12 @@ impl JournalStore for PostgresJournalStore {
 
 pub struct PgApplyTxn {
     client: Option<TransactionClient>,
+    next_ping: tokio::time::Instant,
     kind: JournalKind,
     head: JournalHead,
 }
+// Leave room for scheduling and the round trip within the ten-second server limit.
+const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 async fn journal_values(
     client: &Pooled,
     kind: JournalKind,
@@ -1177,6 +1180,7 @@ impl JournalApplier for PostgresPrimaryStore {
         }
         Ok(PgApplyTxn {
             client: Some(client),
+            next_ping: tokio::time::Instant::now() + PING_INTERVAL,
             kind,
             head,
         })
@@ -1270,6 +1274,24 @@ impl JournalApplier for PostgresPrimaryStore {
     }
 }
 impl ApplyTxn for PgApplyTxn {
+    async fn journal_io<R: Send>(&mut self, io: impl Future<Output = R> + Send) -> StoreResult<R> {
+        // Share one deadline across the head, dedup, append and page reads.
+        // Only the caller polls this timer. A frozen runtime still loses its locks.
+        tokio::pin!(io);
+        loop {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(self.next_ping) => {
+                    let client = self.client.take().ok_or(StoreError::Fenced)?;
+                    client.batch_execute("SELECT 1").await.map_err(pg_error)?;
+                    self.client = Some(client);
+                    self.next_ping = tokio::time::Instant::now() + PING_INTERVAL;
+                }
+                result = &mut io => return Ok(result),
+            }
+        }
+    }
+
     async fn require_e1(&mut self) -> StoreResult<()> {
         TransactionClient::require_e1(&mut self.client).await
     }

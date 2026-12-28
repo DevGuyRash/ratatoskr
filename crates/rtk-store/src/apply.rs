@@ -29,6 +29,16 @@ pub type ApplyFuture<'a> = Pin<Box<dyn Future<Output = StoreResult<()>> + Send +
 
 /// Cancelling an in-flight operation invalidates this transaction.
 pub trait ApplyTxn: Send {
+    /// Keep the primary transaction alive while this task drives journal I/O.
+    /// The outer error means we lost the transaction and cancelled the I/O.
+    /// In particular an append may already have reached the journal.
+    fn journal_io<R: Send>(
+        &mut self,
+        io: impl Future<Output = R> + Send,
+    ) -> impl Future<Output = StoreResult<R>> + Send {
+        async move { Ok(io.await) }
+    }
+
     /// Before journal I/O, release a shard-wide writer while retaining the scope
     /// fence. Called only before any domain writes. A row lock stays in place.
     fn release_writer(&mut self) -> impl Future<Output = StoreResult<()>> + Send {
@@ -236,9 +246,8 @@ where
         let entries = match &mut staged {
             Some(suffix) => suffix.next().await?,
             None => {
-                journal
-                    .read_from(head.scope, start.position + 1, 128)
-                    .await?
+                tx.journal_io(journal.read_from(head.scope, start.position + 1, 128))
+                    .await??
             }
         };
         if entries.is_empty() {
@@ -283,7 +292,7 @@ where
 {
     let mut tx = primary.begin_apply(kind, scope, None).await?;
     tx.release_writer().await?;
-    let head = journal.head(scope).await?;
+    let head = tx.journal_io(journal.head(scope)).await??;
     apply_to_head(&mut tx, journal, head, apply).await?;
     tx.commit().await
 }
@@ -311,8 +320,8 @@ where
     let (mut tx, head, prior) = loop {
         let mut tx = primary.begin_apply(kind, scope, Some(lease)).await?;
         tx.release_writer().await?;
-        let head = journal.head(scope).await?;
-        let prior = journal.find_dedup(scope, key).await?;
+        let head = tx.journal_io(journal.head(scope)).await??;
+        let prior = tx.journal_io(journal.find_dedup(scope, key)).await??;
         let behind = tx.head().position < head.position;
         let catchup_failure = |error| match (prior.is_some(), error) {
             (true, _) => StoreError::CommitUnknown,
@@ -349,9 +358,10 @@ where
         .position
         .checked_add(1)
         .ok_or_else(|| StoreError::Invalid("journal position overflow".into()))?;
-    let outcome = journal
-        .append_cas(scope, position, lease, head.hash, key, body)
-        .await?;
+    let outcome = tx
+        .journal_io(journal.append_cas(scope, position, lease, head.hash, key, body))
+        .await
+        .map_err(|_| StoreError::CommitUnknown)??;
     rtk_env::failpoint!("journal.after_append").map_err(|_| StoreError::CommitUnknown)?;
     let committed_head = match &outcome {
         AppendOutcome::Committed(head) => *head,
