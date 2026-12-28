@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 
 mod creation;
 pub(crate) mod recipients;
-mod relay;
+pub(crate) mod relay;
 pub(crate) use creation::finish_exchange;
 pub(crate) use creation::origin as creation_origin;
 pub use creation::{CreationDecision, activation_decision};
@@ -57,6 +57,9 @@ pub(super) async fn dispatch(
             explain(operation, request.handle, context).await
         }
         Request::SecretPut(input) => {
+            if input.rotates.is_some() {
+                context.require_secret_owner().await?;
+            }
             let endpoint = context.endpoint()?;
             match prepare_put(input, endpoint, context).await {
                 Ok(value) => Ok(value),
@@ -97,10 +100,15 @@ pub(super) async fn dispatch(
         }
         Request::Run(input) => crate::secret_run::run(input, context, None).await,
         Request::SecretUse(input) => use_secret(input, context, None).await,
-        Request::SecretRevoke(input) => match revoke(input.handle, context).await {
-            Ok(value) => Ok(value),
-            Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
-        },
+        Request::SecretRevoke(input) => {
+            context.require_secret_owner().await?;
+            match revoke(input.handle, context).await {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    crate::api::reported(operation, error.outcome(), None, error.reason())
+                }
+            }
+        }
         Request::SecretReveal(input) => match reveal(input, context).await {
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
@@ -117,10 +125,29 @@ pub(super) async fn dispatch(
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
         },
-        Request::SecretForward(input) => match forward(input, context).await {
-            Ok(value) => Ok(value),
-            Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
-        },
+        Request::SecretForward(input) => {
+            let endpoint = context.endpoint()?;
+            if let Err(error) = endpoint
+                .endpoint()
+                .check_secret_forward(input.message)
+                .await
+            {
+                return crate::api::reported(
+                    operation,
+                    error.outcome(),
+                    None,
+                    error.explanation().as_deref(),
+                );
+            }
+            crate::api::reported(
+                operation,
+                Outcome::UnsupportedForRecipient,
+                None,
+                Some(
+                    "forwarding is unavailable because a recipient outside the creating space cannot independently verify revocation",
+                ),
+            )
+        }
         // A spend register is written only by the secret's recipient custodians, each reserving
         // the next slot before its own use (§6.13, §7.11 `sequenced`): the custodian signs its
         // reservation for a use that passed every check, and `rtk run` publishes it. A
@@ -158,7 +185,10 @@ pub(super) async fn use_secret(
 ) -> Result<Value> {
     #[cfg(feature = "notify")]
     {
-        match Box::pin(crate::secret_use::use_secret(input, context, behalf)).await {
+        // Its type goes deeper than a crate that builds on this one lets the compiler follow.
+        let using: futures::future::BoxFuture<'static, Result<Value>> =
+            Box::pin(crate::secret_use::use_secret(input, context, behalf));
+        match using.await {
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(
                 OperationId::SecretUse,
@@ -178,51 +208,6 @@ pub(super) async fn use_secret(
             Some("bound uses through the local API are not built into this daemon"),
         )
     }
-}
-
-/// `secret.forward` (§7.11 S1 carry): the carrier, holding `secret:share` under fresh authority
-/// where the message is (the library's forwarding enforces it, for every surface), forwards its
-/// envelopes and the creator-signed policy unchanged into a space with the final recipient.
-/// Neither the endpoint nor any custodian opens anything: the final custodian verifies the
-/// creator's policy signature and its own key on acceptance.
-async fn forward(
-    input: rtk_api::dto::SecretForwardRequest,
-    context: Arc<DispatchContext>,
-) -> Result<Value> {
-    let endpoint = context.endpoint()?;
-    endpoint
-        .sequencer()
-        .await?
-        .refresh_secret_authority(input.space)
-        .await
-        .map_err(crate::secret_reception::feed_error)?;
-    let thread = match input.thread {
-        Some(thread) => thread,
-        None => {
-            endpoint
-                .endpoint()
-                .space_info(input.space)
-                .await
-                .map_err(domain)?
-                .main_thread
-        }
-    };
-    let outbox = endpoint
-        .endpoint()
-        .forward_sealed_secret(input.message, input.space, thread)
-        .await
-        .map_err(domain)?;
-    endpoint
-        .sequencer()
-        .await?
-        .wait_accepted(outbox, std::time::Duration::from_secs(30))
-        .await
-        .map_err(domain)?;
-    let message = endpoint.endpoint().sent_ref(outbox).await.map_err(domain)?;
-    crate::api::completed(
-        OperationId::SecretForward,
-        rtk_api::dto::SecretForwardResult { message },
-    )
 }
 
 /// `secret.backup` (§7.9 "Endpoint backups", §7.11 "Backups"): on the user's opt-in, the
@@ -247,12 +232,21 @@ async fn backup(
     let custodian = peer(&context)?;
     let mut endpoints = std::collections::BTreeMap::new();
     let mut standing = rtk_custodian::backup::Standing::new();
+    let mut omitted = std::collections::BTreeSet::new();
+    let mut omitted_secrets = std::collections::BTreeSet::new();
     let mut bindings = context.agents.bindings().await;
     bindings.push((endpoint, context.state_dir.clone()));
     for (agent, state) in bindings {
         let scoped = context.acting_as(agent.clone(), state);
         let who = agent.principal();
-        let current = crate::secret_ends::standing_here(&scoped, &agent, custodian).await?;
+        let mut unreadable = std::collections::BTreeSet::new();
+        let current =
+            crate::secret_ends::standing_here(&scoped, &agent, custodian, &mut unreadable).await;
+        if !unreadable.is_empty() || current.is_err() {
+            omitted.insert(who);
+            omitted_secrets.extend(unreadable);
+        }
+        let Ok(current) = current else { continue };
         standing.extend(
             current
                 .into_iter()
@@ -263,6 +257,8 @@ async fn backup(
     let (backup, coverage) = custodian
         .backup(recovery, input.declaration, standing)
         .await?;
+    omitted.extend(coverage.omitted);
+    omitted_secrets.extend(coverage.omitted_secrets);
     // Each endpoint journals and declares its own backup before the ciphertext leaves.
     // Two agents in the same space have distinct disclosure ledgers.
     let spaces: std::collections::BTreeSet<_> = coverage
@@ -291,7 +287,8 @@ async fn backup(
                 .map(|(_, handle, _)| handle)
                 .collect(),
             included_principals: included.into_iter().collect(),
-            omitted_principals: coverage.omitted.into_iter().collect(),
+            omitted_principals: omitted.into_iter().collect(),
+            omitted_secrets: omitted_secrets.into_iter().collect(),
         },
     )
 }
@@ -605,7 +602,7 @@ async fn prepare_put(
             if let Some(pending) = &pending
                 && pending.policy.generation > current.policy.generation
                 && pending.exchanging.is_none()
-                && pending.proposal.expiry > endpoint.endpoint().now()
+                && !pending.rotation_lapsed(endpoint.endpoint().now())
             {
                 return crate::api::reported(
                     OperationId::SecretPut,
@@ -941,6 +938,25 @@ async fn plan_record(
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
     )?;
+    if let Some(read) = policy.uses.iter().find(|c| c.twin.is_some()) {
+        let absent = || {
+            Error::refused(
+                Outcome::CapabilityAbsent,
+                "a twin needs a reviewed pair exchange with issuer settlement",
+            )
+        };
+        let Some(creation::Creation::Exchange(target)) = created else {
+            return Err(absent());
+        };
+        if target.settlement_url.is_none()
+            || policy.require_charged
+            || policy.relay.is_some()
+            || policy.uses.iter().filter(|c| c.twin.is_some()).count() != 1
+            || !rtk_custodian::adapter::twin_review::listed_issuer(read, &target.token_url)
+        {
+            return Err(absent());
+        }
+    }
     if let Some(limit) = ceiling {
         policy.expires = policy.expires.min(created_at.saturating_add(limit));
         policy.validate(created_at).map_err(domain)?;
@@ -1048,7 +1064,31 @@ async fn plan_record(
     let decision = match created {
         None => rtk_codec::to_vec(&policy).map_err(domain)?,
         Some(creation) => rtk_codec::to_vec(&creation::CreationDecision {
-            creation: creation.clone(),
+            creation: {
+                let mut path = creation.clone();
+                if let Some(handle) = metadata.policy.bound_uses.iter().find_map(|b| b.twin) {
+                    let creation::Creation::Exchange(target) = &mut path else {
+                        return Err(Error::refused(
+                            Outcome::CapabilityAbsent,
+                            "paired exchange required",
+                        ));
+                    };
+                    let mut other = policy.clone();
+                    other.handle = handle;
+                    other.lineage = LineageId::from_bytes(random());
+                    other.uses.retain(|u| u.twin.is_some());
+                    for clause in &mut other.uses {
+                        clause.twin = Some(rtk_custodian::ingest::version_id(
+                            policy.handle,
+                            policy.generation,
+                        ));
+                    }
+                    other.reveal = rtk_secrets::policy::Reveal::Never;
+                    other.validate(created_at).map_err(domain)?;
+                    target.companion = Some(Box::new(other));
+                }
+                path
+            },
             display_name: request.display_name.clone(),
             declared_entropy_bits: request.declared_entropy_bits,
             policy: policy.clone(),
@@ -1096,6 +1136,7 @@ async fn plan_record(
         outbox: None,
         held: false,
         exchanging: None,
+        spent_rotation: false,
         retire_exchanges: Vec::new(),
     };
     Ok((record, request))
@@ -1253,7 +1294,10 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 /// Creation and narrowing use the same adapter grammar and exact destinations.
-fn use_clauses(input: &rtk_api::dto::SecretPolicyInput) -> Result<Vec<UseClause>> {
+fn use_clauses(
+    input: &rtk_api::dto::SecretPolicyInput,
+    generation: Option<Generation>,
+) -> Result<Vec<UseClause>> {
     let mut uses = Vec::new();
     for (index, contained) in input.contained_uses.iter().enumerate() {
         let (form, position) = match &contained.form {
@@ -1327,7 +1371,7 @@ fn use_clauses(input: &rtk_api::dto::SecretPolicyInput) -> Result<Vec<UseClause>
         uses.push(veiled_clause(index, veiled)?);
     }
     for bound in &input.bound_uses {
-        let clause = bound_clause(bound)?;
+        let clause = bound_clause(bound, generation)?;
         if input.adapter_domain.as_ref().is_some_and(
             |domain| !matches!(&clause.form, UseForm::Bound { domain: own, .. } if own == domain),
         ) {
@@ -1358,7 +1402,7 @@ fn policy_from_input(
         ));
     }
     let handle = slot.handle;
-    let uses = use_clauses(&input.policy)?;
+    let uses = use_clauses(&input.policy, Some(slot.generation))?;
     let budget = match &input.policy.budget {
         rtk_api::dto::SecretBudgetInput::None {} => BudgetPolicy {
             mode: BudgetMode::None,
@@ -1494,10 +1538,12 @@ fn veiled_clause(index: usize, input: &rtk_api::dto::VeiledUseInput) -> Result<U
 
 /// A bound use of an adapter built into this binary (§7.11 "Bound uses"): its operation, effect
 /// and typed grammar come from the adapter's schema, and the creator only narrows parameters.
-/// This daemon records no independent adapter review, so every adapter use stays labeled
-/// reveal-equivalent (MRA-4), needs the creator's acknowledgment and controller grant, and
-/// carries a rate, as a contained use does (§25 E1).
-fn bound_clause(input: &rtk_api::dto::BoundUseInput) -> Result<UseClause> {
+/// Only a threshold-accepted paired read can leave the daemon's ordinary
+/// reveal-equivalent classification (§25 E1). No such review ships yet.
+fn bound_clause(
+    input: &rtk_api::dto::BoundUseInput,
+    generation: Option<Generation>,
+) -> Result<UseClause> {
     use rtk_custodian::adapter::{AdapterKind, ParamType};
     let outside = || {
         Error::refused(
@@ -1516,12 +1562,29 @@ fn bound_clause(input: &rtk_api::dto::BoundUseInput) -> Result<UseClause> {
     let operation = manifest
         .operation(&input.operation)
         .map_err(|_| outside())?;
-    if input.twin.is_some() {
-        return Err(Error::refused(
-            Outcome::CapabilityAbsent,
-            "twin gating needs the twin's registered version",
-        ));
-    }
+    let twin = if let Some(handle) = input.twin {
+        let absent = || {
+            Error::refused(
+                Outcome::CapabilityAbsent,
+                "twin gating requires independent review and threshold release acceptance for this build",
+            )
+        };
+        let Some(rtk_api::dto::SecretDestination::Origin { origin, .. }) = &input.destination
+        else {
+            return Err(absent());
+        };
+        if !rtk_custodian::adapter::twin_review::available(manifest.id, operation.name, origin)
+            || input.charged
+        {
+            return Err(absent());
+        }
+        Some(rtk_custodian::ingest::version_id(
+            handle,
+            generation.ok_or_else(absent)?,
+        ))
+    } else {
+        None
+    };
     if input
         .parameters
         .keys()
@@ -1644,7 +1707,11 @@ fn bound_clause(input: &rtk_api::dto::BoundUseInput) -> Result<UseClause> {
             domain: manifest.domain.to_owned(),
         },
         destination,
-        class: UseClass::Mediated(MraClass::Mra4),
+        class: UseClass::Mediated(if twin.is_some() {
+            MraClass::Mra2
+        } else {
+            MraClass::Mra4
+        }),
         parameters,
         effect: operation.effect,
         charged: input.charged,
@@ -1654,7 +1721,7 @@ fn bound_clause(input: &rtk_api::dto::BoundUseInput) -> Result<UseClause> {
             Charge::bits(1).map_err(domain)?
         },
         rate: Some(rate),
-        twin: None,
+        twin,
     })
 }
 
@@ -1728,6 +1795,34 @@ async fn explain(
                     )
                     .await?,
                 );
+            }
+            if let Some(outcome) = endpoint
+                .endpoint()
+                .secret_delivery_notice(handle)
+                .await
+                .map_err(domain)?
+            {
+                let text = match &outcome {
+                    Outcome::NotFound => {
+                        "This gift arrived after your custodian changed keys. The giver can no longer deliver it. Ask the giver for a new gift."
+                    }
+                    Outcome::PolicyInputStale => {
+                        "This gift arrived after your custodian changed keys. The giver has been asked to seal the same gift to the new key."
+                    }
+                    Outcome::SecretBudgetUnreachable => {
+                        "The original space must sequence this budget. Ask the giver for a partitioned slice or delivery in the original space."
+                    }
+                    Outcome::DeclinedByRecipientPolicy => {
+                        "Your consent policy declined this gift. Review who may send you secrets before asking the giver to try again."
+                    }
+                    Outcome::UnsupportedForRecipient => {
+                        "This device cannot hold this gift. Choose a native device with a custodian separated from your agents."
+                    }
+                    _ => {
+                        "This delivery ended. Ask the giver to check its policy and deadline before sharing again."
+                    }
+                };
+                return crate::api::reported(operation, outcome, None, Some(text));
             }
             return crate::api::reported(operation, Outcome::NotFound, None, None);
         }
@@ -1916,11 +2011,33 @@ pub fn render_activation(
     text.push_str("This deadline includes the space's retention ceiling measured from proposal creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
     if let Some(relay) = &policy.relay {
+        text.push_str("A carried copy shows the original space ID and log position, your identity and device, the recipient devices, this policy and deadline. Its recipient gets signed updates about this gift, including the last check time and whether it ended or was deleted. The updates contain no roster or records of other gifts.\n");
+        let unit = if relay.maximum_depth == 1 {
+            "hop"
+        } else {
+            "hops"
+        };
         let _ = writeln!(
             text,
-            "This secret may be passed on for up to {} hops to {:?}. Each transfer moves uses from the sender.",
-            relay.maximum_depth, relay.targets
+            "This secret may be passed on for up to {} {unit}. Allowed recipients follow.",
+            relay.maximum_depth
         );
+        for target in &relay.targets {
+            match target {
+                rtk_proto::RelayTarget::Principal(id) => {
+                    let _ = writeln!(text, "Principal {id}");
+                }
+                rtk_proto::RelayTarget::Role { space, role } => {
+                    let _ = writeln!(text, "Role {} in space {space}", role.escape_default());
+                }
+            }
+        }
+        if let Some(count) = policy.budget.count {
+            let _ = writeln!(
+                text,
+                "The total allowance is {count}. Each transfer reduces the sender’s remaining allowance by the amount sent."
+            );
+        }
     }
     if shared(&policy) || policy.relay.is_some() {
         let _ = writeln!(
@@ -1996,7 +2113,7 @@ pub(super) fn find_proposal(
         {
             return Ok(Some(SecretProposal {
                 principal: r.principal,
-                space: record.gift.space,
+                space: record.facts.space,
                 handle: record.policy.handle,
                 reveal: true,
             }));
@@ -2101,6 +2218,9 @@ async fn ceremony_inner(
     if record.proposal.id != proposal || record.creator.principal != endpoint.principal() {
         return Ok(None);
     }
+    if record.spent_rotation {
+        return Err(Error::refused(Outcome::NotFound, "settled rotation"));
+    }
     if matches!(request, Request::ProposalGet(_)) {
         return crate::api::completed(
             operation,
@@ -2114,6 +2234,9 @@ async fn ceremony_inner(
     let Request::Confirm(input) = request else {
         return Ok(None);
     };
+    if record.policy.generation > Generation(1) {
+        context.require_secret_owner().await?;
+    }
     let Some(confirmation) = &input.confirmation else {
         return crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
             .map(Some);

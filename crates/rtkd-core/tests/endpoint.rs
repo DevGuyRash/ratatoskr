@@ -513,6 +513,7 @@ async fn a_space_the_server_refuses_for_good_waits_alone_and_is_shown() {
             space: refused,
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(other.principal()),
+            retention: None,
         };
         let _: rtk_broker::wire::SpaceCreated = other
             .sequencer()

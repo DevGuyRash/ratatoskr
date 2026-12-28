@@ -160,12 +160,48 @@ async fn installed_quorum_controls_a_real_use() {
     let (handle, proposal) = fixture.import(&canary).await;
     let confirmation = fixture.confirm(&proposal).await;
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    parties[2].process.take();
+    parties[2].start(bin, "verifier");
     parties[1].process.take();
     assert!(!ran(&use_once(&fixture, handle).await));
     assert_eq!(fixture.api.authorized(), 0);
     parties[0].start(bin, "verifier");
     assert!(ran(&use_once(&fixture, handle).await));
     assert_eq!(fixture.api.authorized(), 1);
+    fixture.stop().await;
+}
+
+/// PRD §7.11, A3. The installed set authorizes a commit that never reaches the custodian's store,
+/// as in a crash, a full disk or a refused database write. The custodian still stands on the head
+/// before it, and has to be able to go on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authorized_commit_that_was_never_written_does_not_lock_the_custodian() {
+    let deployment = Deployment::new().await;
+    let bin = &deployment.bin;
+    let state = tempfile::tempdir().unwrap();
+    let (mut parties, plan) = deployment.plan("first", 0);
+    let init = run(bin, state.path(), "verifier-init", &plan, "").unwrap();
+    deployment.install(&mut parties, &plan, &Value::Null, &init["custodian"]);
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_verifiers(state, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    assert!(ran(&use_once(&fixture, handle).await));
+    fixture
+        .restart(Some("custodian.commit.after_v_authorization=error"))
+        .await;
+    assert!(!ran(&use_once(&fixture, handle).await));
+    assert_eq!(fixture.api.authorized(), 1);
+    // Every verifier is up and nothing is wrong with the store any more.
+    fixture.restart(None).await;
+    let used = use_once(&fixture, handle).await;
+    assert!(ran(&used), "{used}");
+    assert!(
+        !ran(&use_once(&fixture, handle).await),
+        "a third use exceeded the two-count policy"
+    );
+    assert_eq!(fixture.api.authorized(), 2);
     fixture.stop().await;
 }
 
@@ -230,11 +266,16 @@ async fn witnessed_change_recovers_without_a_second_live_set() {
     d.install(&mut new, &next, &first, &initial["custodian"]);
     let change = |plan: &Value, cut: &str| run(bin, dir, "verifier-change", plan, cut);
     old[2].process.take();
-    assert!(
-        change(&next, "verifier.before_archive=crash")
-            .unwrap_err()
-            .contains("rtk failpoint verifier.before_archive: crash")
-    );
+    let interrupt = |phase: &str| {
+        let error = change(&next, &format!("verifier.{phase}=crash")).unwrap_err();
+        assert!(
+            error.contains(&format!("rtk failpoint verifier.{phase}: crash")),
+            "{phase}: {error}"
+        );
+    };
+    interrupt("reserved");
+    interrupt("before_archive");
+    interrupt("archived");
     old[0].process.take();
     old[0].start(bin, "verifier");
     witnesses[1].process.take();
@@ -249,18 +290,13 @@ async fn witnessed_change_recovers_without_a_second_live_set() {
     assert!(change(&different, "").is_err());
     witnesses[1].start(bin, "witness");
     new[2].process.take();
-    assert!(
-        change(&next, "verifier.witnessed=crash")
-            .unwrap_err()
-            .contains("rtk failpoint verifier.witnessed: crash")
-    );
+    interrupt("witnessed");
     old[0].process.take();
     old[1].process.take();
-    assert!(
-        change(&next, "verifier.adopted=crash")
-            .unwrap_err()
-            .contains("rtk failpoint verifier.adopted: crash")
-    );
+    interrupt("accepted");
+    interrupt("activated");
+    interrupt("adopted");
+    interrupt("published");
     let changed = change(&next, "").unwrap();
     assert_ne!(initial["config"], changed["config"]);
     assert_eq!(changed["generation"], 1);
@@ -287,6 +323,86 @@ async fn witnessed_change_recovers_without_a_second_live_set() {
     let result = use_once(&fixture, handle).await;
     assert!(ran(&result), "{result}");
     assert_eq!(fixture.api.authorized(), 1);
+    fixture.stop().await;
+}
+
+/// The host comes back between the freeze and the repeated command, and its daemon runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verifier_sets_change_survives_a_daemon_started_in_between() {
+    let d = Deployment::new().await;
+    let bin = &d.bin;
+    let state = tempfile::tempdir().unwrap();
+    let (mut old, mut first) = d.plan("old", 0);
+    let _witnesses = witnesses(&d, state.path(), &mut first);
+    let initial = run(bin, state.path(), "verifier-init", &first, "").unwrap();
+    d.install(&mut old, &first, &Value::Null, &initial["custodian"]);
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_verifiers(state, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    drop(fixture.daemon.process.take());
+    let (mut new, next) = d.plan("new", 1);
+    d.install(&mut new, &next, &first, &initial["custodian"]);
+    for phase in [
+        "reserved",
+        "before_archive",
+        "archived",
+        "witnessed",
+        "accepted",
+        "activated",
+        "adopted",
+        "published",
+    ] {
+        let interrupted = run(
+            bin,
+            fixture.daemon.state.path(),
+            "verifier-change",
+            &next,
+            &format!("verifier.{phase}=crash"),
+        )
+        .unwrap_err();
+        assert!(
+            interrupted.contains(&format!("rtk failpoint verifier.{phase}: crash")),
+            "{phase}: {interrupted}"
+        );
+        eprintln!("checking daemon after verifier.{phase}");
+        if phase == "adopted" {
+            // The head is new but the pins are still old. Custody must
+            // refuse to open, while the endpoint remains available.
+            fixture.daemon.relaunch(None, false).await;
+            let up = completed(
+                fixture
+                    .daemon
+                    .call::<ops::Up>(&rtk_api::dto::UpRequest {
+                        broker: Some(fixture.remote.clone()),
+                        display_name: None,
+                    })
+                    .await,
+            );
+            assert_eq!(up.principal, fixture.up.principal);
+        } else {
+            fixture.restart(None).await;
+        }
+        let result = use_once(&fixture, handle).await;
+        assert_eq!(ran(&result), phase == "published", "{phase}: {result}");
+        drop(fixture.daemon.process.take());
+    }
+    let repeated = run(
+        bin,
+        fixture.daemon.state.path(),
+        "verifier-change",
+        &next,
+        "",
+    );
+    assert!(
+        repeated.is_ok(),
+        "the repeated change after a refused use: {repeated:?}"
+    );
+    fixture.restart(None).await;
+    let used = use_once(&fixture, handle).await;
+    assert!(ran(&used), "{used}");
+    assert_eq!(fixture.api.authorized(), 2);
     fixture.stop().await;
 }
 
@@ -327,4 +443,138 @@ async fn gateway_child_reopens_the_pinned_custodian_and_refuses_missing_pins() {
     )
     .unwrap();
     assert!(spawn().await.is_err());
+}
+
+/// §7.11. The installed verifiers authorize a write and PostgreSQL refuses
+/// its publication. A different member can relay the original signature but
+/// does not have the first member's private statement key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_finishes_an_authorized_write_on_postgres() {
+    recover_provision(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installed_verifier_outage_leaves_one_uncertain_provision() {
+    recover_provision(true).await;
+}
+
+async fn recover_provision(outage: bool) {
+    use deadpool_postgres::{Manager, Pool, Runtime};
+    use rtk_crypto::{ComputePool, MemoryKeyStore, OsRng};
+    use rtk_custodian::{Custodian, CustodianConfig, StoreConfig, verifier::Installation};
+    use rtk_env::{Clock, SystemClock};
+    use std::{num::NonZeroUsize, sync::Arc};
+
+    let cluster = match rtk_testkit::PgCluster::start().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    let db = cluster.create_database().await;
+    let pool = Pool::builder(Manager::new(cluster.config(&db), tokio_postgres::NoTls))
+        .max_size(4)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .unwrap();
+    let deployment = Deployment::new().await;
+    let state = tempfile::tempdir().unwrap();
+    let (mut parties, plan) = deployment.plan("shared", 0);
+    run(&deployment.bin, state.path(), "verifier-init", &plan, "").unwrap();
+    let pins = Installation::read(&state.path().join("custodian"))
+        .unwrap()
+        .unwrap();
+    let shared = Arc::new(MemoryKeyStore::new());
+    let compute =
+        Arc::new(ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::new(16).unwrap()).unwrap());
+    let config = |key_store| CustodianConfig {
+        deployment_keys: Some(shared.clone()),
+        key_store,
+        verifier: Some(pins.client(compute.clone(), Arc::new(SystemClock)).unwrap()),
+        store: StoreConfig::Postgres(pool.clone()),
+        clock: Arc::new(SystemClock),
+        network: None,
+        compute: compute.clone(),
+        conformance: rtk_custodian::ConformanceInput {
+            issued_at: SystemClock.now(),
+            facts: rtk_secrets::custody::Conformance {
+                claimed: rtk_types::CustodianClass::Sc3,
+                signed_build_statement: false,
+                kt_digest_bound: false,
+                every_construction_listed: false,
+                reproducible_harness_pass: false,
+                pinned_vendor_attestation: false,
+                key_build_binding: false,
+                attested_until: None,
+            },
+            build_digest: [7; 32],
+            constructions: vec!["shared store".into()],
+        },
+        cells: rtk_custodian::CellBackend::Unavailable,
+        rng: Box::new(OsRng),
+        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        reviewed_adapters: Default::default(),
+    };
+    let owner = Arc::new(MemoryKeyStore::new());
+    let first = Custodian::open(config(owner.clone())).await.unwrap();
+    let key = first.identity().statement_key;
+    deployment.install(&mut parties, &plan, &Value::Null, &json!(key));
+    let db = pool.get().await.unwrap();
+    if outage {
+        for party in &mut parties[..2] {
+            party.process.take();
+        }
+    } else {
+        db.batch_execute(
+            "
+        CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'publication interrupted'; END $$;
+        CREATE TRIGGER interrupt BEFORE UPDATE ON custodian_verifier
+        FOR EACH ROW EXECUTE FUNCTION reject_write();
+    ",
+        )
+        .await
+        .unwrap();
+    }
+    let device = rtk_types::DeviceId::from_bytes([1; 16]);
+    let error = first.provision_device(device, key, &[]).await.unwrap_err();
+    if !outage {
+        assert_eq!(error.reason, "write verifier state");
+    }
+    assert!(matches!(
+        error.outcome,
+        rtk_types::Outcome::OutcomeUnknown { .. }
+    ));
+    drop(first);
+    let sequence = async || {
+        db.query_one("SELECT sequence FROM custodian_head WHERE id=1", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    assert_eq!(sequence().await, 0);
+    if outage {
+        for party in &mut parties[..2] {
+            party.start(&deployment.bin, "verifier");
+        }
+    } else {
+        db.batch_execute("DROP TRIGGER interrupt ON custodian_verifier")
+            .await
+            .unwrap();
+    }
+    let peer = Custodian::open(config(Arc::new(MemoryKeyStore::new())))
+        .await
+        .unwrap();
+    assert_ne!(key, peer.identity().statement_key);
+    assert_eq!(sequence().await, 1);
+    let first = Custodian::open(config(owner)).await.unwrap();
+    let other = rtk_types::DeviceId::from_bytes([2; 16]);
+    assert_eq!(
+        first
+            .provision_device(other, key, &[])
+            .await
+            .unwrap_err()
+            .outcome,
+        rtk_types::Outcome::PolicyDenied
+    );
+    first.provision_device(device, key, &[]).await.unwrap();
+    assert_eq!(sequence().await, 1);
 }

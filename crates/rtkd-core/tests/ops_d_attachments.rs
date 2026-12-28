@@ -264,12 +264,19 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
     let first = api.call::<ops::MessageSend>(&staged).await;
     let original = delivered(&api, space, "staged upload").await;
     completed(api.call::<ops::BlobRemove>(&BlobRequest { upload }).await);
-    let replay = completed(api.call::<ops::MessageSend>(&staged).await);
+    let MessageSendResult::Accepted(replay) =
+        completed(api.call::<ops::MessageSend>(&staged).await)
+    else {
+        panic!("replay was not accepted")
+    };
     assert_eq!(replay.message, original.message);
     assert_eq!(replay.idempotency_key, Some(staged.idempotency_key));
     assert_eq!(replay.requested, rtk_types::WakeLevel::None);
     assert_eq!(replay.granted, rtk_types::WakeLevel::None);
-    if let Reply::Completed { result } = &first.reply {
+    if let Reply::Completed {
+        result: MessageSendResult::Accepted(result),
+    } = &first.reply
+    {
         assert_eq!(&replay, result);
     }
     queued(first);

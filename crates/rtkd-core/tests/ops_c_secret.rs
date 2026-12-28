@@ -426,6 +426,7 @@ async fn seed(
     )
     .unwrap();
     let policy = PolicyBundle {
+        pair: None,
         policy,
         root: None,
         relays: Vec::new(),
@@ -1110,14 +1111,13 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
         action: PreflightAction::SecretUse(call.clone()),
         cached_only: true,
     };
-    let Reply::Completed { result } = bridge
+    let response = bridge
         .client
         .call::<ops::Preflight>(&preview, DEADLINE)
         .await
-        .unwrap()
-        .reply
-    else {
-        panic!("bridge secret use preview");
+        .unwrap();
+    let Reply::Completed { result } = response.reply else {
+        panic!("bridge secret use preview: {:?}", response.reply);
     };
     assert_eq!(result.secrets.len(), 1);
     assert_eq!(result.secrets[0].mode, SecretMode::Contained);
@@ -2248,6 +2248,7 @@ async fn remote_secret(
     )
     .unwrap();
     let bundle = PolicyBundle {
+        pair: None,
         policy,
         root: None,
         relays: Vec::new(),
@@ -2305,4 +2306,41 @@ async fn remote_secret(
         .await
         .unwrap();
     (handle, expires)
+}
+
+/// §7.11 MRA-2. Naming a twin is never an opt-in to an unreviewed read.
+#[tokio::test]
+async fn a_twin_without_signed_release_acceptance_is_absent() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let mut metadata = import_metadata(&up(&daemon).await);
+    metadata.policy.contained_uses.clear();
+    metadata.policy.bound_uses = vec![
+        serde_json::from_value(serde_json::json!({
+            "adapter":"shlink","operation":"health","parameters":{},"charged":false,
+            "twin":SecretHandleId::from_bytes([9;16]),
+            "destination":{"kind":"origin","origin":"https://short.example"},
+            "rate":{"uses":10,"per":60000}
+        }))
+        .unwrap(),
+    ];
+    assert_eq!(
+        reported(
+            daemon
+                .client
+                .call::<ops::SecretPut>(
+                    &SecretPutRequest {
+                        source: Default::default(),
+                        metadata,
+                        generate: None,
+                        exchange: None,
+                        rotates: None,
+                    },
+                    DEADLINE
+                )
+                .await
+        ),
+        Outcome::CapabilityAbsent
+    );
+    daemon.stop().await;
 }

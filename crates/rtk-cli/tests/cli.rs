@@ -138,6 +138,9 @@ fn rehearsal_reports_all_102_passes_for_every_requested_seed() {
         "native platform",
         "R0/R1/R2",
         "pseudo-terminal",
+        "controller objection windows",
+        "secret spend registers",
+        "reconciliation",
     ] {
         assert!(scope.contains(limit), "{scope}");
     }
@@ -222,4 +225,46 @@ fn open_guest_link_warns_about_the_redeemers_server() {
         text.contains("redeemer's server sees the ticket in cleartext"),
         "{text}"
     );
+}
+
+#[test]
+fn invitation_lifetime_uses_the_ticket_default_and_ceiling() {
+    use clap::Parser;
+    use rtk_cli::command::{Cli, invocation};
+    let space = rtk_types::SpaceId::from_bytes([9; 16]).to_string();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    for (expiry, days) in [
+        (None, 1u128),
+        (Some("2d"), 2),
+        (Some("7d"), 7),
+        (Some("604801s"), 0),
+    ] {
+        let mut args = vec!["rtk", "invite", space.as_str(), "--link"];
+        if let Some(value) = expiry {
+            args.extend(["--expires", value]);
+        }
+        let before = now();
+        let result = invocation(Cli::try_parse_from(args).unwrap().command);
+        if days == 0 {
+            assert!(matches!(
+                result,
+                Err((
+                    _,
+                    rtk_cli::SurfaceError::BoundViolated(rtk_types::Param::TicketLifetime)
+                ))
+            ));
+        } else {
+            let request: rtk_api::dto::LinkCreateRequest =
+                serde_json::from_slice(&result.unwrap().unwrap().arguments).unwrap();
+            let delta = days * 86_400_000;
+            assert!(
+                (before + delta..=now() + delta).contains(&u128::from(request.expiry.as_millis()))
+            );
+        }
+    }
 }

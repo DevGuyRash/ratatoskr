@@ -1,8 +1,10 @@
 //! Completed membership and sequencer evidence shared by journal readers and
 //! custodians (PRD §4.3, §7.11, §18.1–2). Expiry is checked at admission.
-use crate::{BrokerId, DeviceCertificate, JoinConsent, Signed, Statement};
+use crate::{
+    BrokerId, DeviceCertificate, JoinConsent, PrincipalCredential, ProtoError, Signed, Statement,
+};
 use rtk_crypto::{KeyClass, StatementClass};
-use rtk_types::{DeviceId, Generation, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Generation, OrgId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// The invitee's permission to serve its identity journal through one space's sequencer.
@@ -11,7 +13,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalPermission {
     pub principal: PrincipalId,
-    pub org: rtk_types::OrgId,
+    pub org: OrgId,
     pub device: DeviceId,
     pub space: SpaceId,
     pub sequencer: BrokerId,
@@ -36,6 +38,21 @@ pub struct ValidatedAdmission {
     pub permission: Signed<JournalPermission>,
 }
 
+impl ValidatedAdmission {
+    /// Check that `org`, whose broker signed this, is the home the principal's ID names (§18.1).
+    pub fn check_home(&self, org: OrgId) -> Result<(), ProtoError> {
+        let claim = &self.permission.statement;
+        if claim.org != org
+            || claim.principal != self.certificate.statement.principal
+            || claim.device != self.certificate.statement.device
+        {
+            return Err(ProtoError::Refused(Outcome::SignatureInvalid));
+        }
+        PrincipalCredential::check_home(claim.principal, org, self.home_nonce)
+            .map_err(ProtoError::Refused)
+    }
+}
+
 impl Statement for ValidatedAdmission {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.identity.validated-admission", KeyClass::Broker)
@@ -58,7 +75,8 @@ impl Statement for AdmissionReceipt {
     }
 }
 
-/// Check the home validation, device permission and completed admission together.
+/// Check the home validation, device permission and completed admission together, and between two
+/// brokers that the principal belongs to the home that validated it.
 /// The caller supplies both pinned keys and checks the intended reader.
 pub fn verified<'a>(
     receipt: &'a Signed<AdmissionReceipt>,
@@ -66,9 +84,12 @@ pub fn verified<'a>(
     peer: &rtk_crypto::VerifyingKey,
     principal: PrincipalId,
     space: SpaceId,
-) -> Result<Option<&'a JournalPermission>, crate::ProtoError> {
+) -> Result<Option<&'a JournalPermission>, ProtoError> {
     let admission = receipt.verify(peer)?;
     let validation = admission.validation.verify(home)?;
+    if home != peer {
+        validation.check_home(validation.permission.statement.org)?;
+    }
     let permission = validation
         .permission
         .verify(&validation.certificate.statement.device_key)?;

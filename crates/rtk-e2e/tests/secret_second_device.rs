@@ -404,3 +404,65 @@ async fn a_laptop_removed_from_a_shared_solo_attaches_and_uses_its_own() {
     drop(laptop);
     desk.stop().await;
 }
+
+/// A tool is at work when the laptop's clock goes wrong (§3.9), after it used the credential. If it
+/// asks for another use, the person learns that this one was refused, also when the tool prints
+/// nothing. If it only prints, its output is withheld, and nobody reads that the use was refused: a
+/// second run would be a second use (§10.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_whose_clock_goes_wrong_after_a_use_ends_as_what_it_did_last() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+    let origin = desk.api.origin();
+    let state = laptop_state(&desk);
+    let clock = moved_clock::MovedClock::new();
+    let binary = under(&clock, state.path(), &desk.binary);
+    let mut laptop = Daemon::resume_binary_with_failpoints(state, binary, None).await;
+    joins(&desk, &mut laptop).await;
+    let slices = json!([{ "recipient": desk.up.principal, "size": 3 }]);
+    let budget = json!({ "mode": "partitioned", "uses": 3, "slices": slices });
+    let (handle, _) = puts_on_the_laptop(&desk, &laptop, canary.value(), |metadata| {
+        metadata["policy"]["budget"] = budget.clone();
+    })
+    .await;
+
+    let silent = format!("exec >/dev/null 2>&1; {USE}; sleep 12; {USE}");
+    let prints = format!("{USE}; sleep 12; echo printed");
+    // The last jump passes the end of the run's session, whose own timer goes on.
+    let ends = [
+        (
+            silent.clone(),
+            -120_000,
+            "policy-input-stale",
+            "earlier use",
+        ),
+        (prints, -120_000, "outcome-unknown", "was used"),
+        (silent, 1_200_000, "policy-input-stale", "earlier use"),
+    ];
+    for (used, (script, off, outcome, said)) in ends.into_iter().enumerate() {
+        clock.set_off(0);
+        let goes_wrong = async {
+            while desk.api.authorized() <= used {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // The use that is under way is recorded first.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            clock.set_off(off);
+        };
+        let ran = tokio::time::timeout(WAIT, async {
+            tokio::join!(runs(&laptop, handle, &origin, &script), goes_wrong).0
+        });
+        let ran = ran
+            .await
+            .unwrap_or_else(|_| panic!("run {used}: {} uses", desk.api.authorized()));
+        assert_eq!(desk.api.authorized(), used + 1, "{ran}");
+        assert_eq!(ran["outcome"], outcome, "{ran}");
+        let why = ran["reason"].as_str().unwrap();
+        for part in [said, "again", "clocks"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        assert!(!ran.to_string().contains("printed"), "{ran}");
+    }
+    drop(laptop);
+    desk.stop().await;
+}

@@ -14,18 +14,6 @@ use crate::error::{BrokerError, BrokerResult};
 
 pub use rtk_proto::admission::{AdmissionReceipt, JournalPermission, ValidatedAdmission};
 
-pub(crate) fn check_home(validation: &ValidatedAdmission, org: OrgId) -> BrokerResult<()> {
-    let claim = &validation.permission.statement;
-    if claim.org != org
-        || claim.principal != validation.certificate.statement.principal
-        || claim.device != validation.certificate.statement.device
-    {
-        return Err(BrokerError::refused(Outcome::SignatureInvalid));
-    }
-    rtk_proto::PrincipalCredential::check_home(claim.principal, org, validation.home_nonce)
-        .map_err(BrokerError::refused)
-}
-
 /// How long a join-consent is valid (§4.3).
 const CONSENT: DurationMs = DurationMs::from_hours(1);
 /// How far the clock of whoever made a KeyPackage may be ahead: members, who judge the Add at the

@@ -473,7 +473,7 @@ async fn ending_a_secret_whose_message_may_be_out_does_not_break_the_space() {
 }
 
 /// A bridge records its platform credential in a team space of its own (§17.5).
-/// Once another principal joins it may no longer send a gift there to itself.
+/// Once another principal joined, that one gives the bridge no secret there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bridges_local_credential_is_not_a_shared_gift() {
     use rtk_policy::SpaceTemplate;
@@ -523,7 +523,6 @@ async fn a_bridges_local_credential_is_not_a_shared_gift() {
     let other = member(&world, 8022, PrincipalKind::Human).await;
     introduce(&bridge, &other).await;
     let other_client = world.client(&other).await;
-    // The exception ends at the membership commit, even before locator delivery.
     world.admit_member(&bridge, &client, &other, team).await;
     assert!(
         endpoint
@@ -542,13 +541,118 @@ async fn a_bridges_local_credential_is_not_a_shared_gift() {
             .members
             .contains(&bridge.principal)
     );
-    let (payload, _) = sealed(&bridge, team, 72, 1, &[&bridge]).await;
+    let (payload, _) = sealed(&other, team, 72, 1, &[&bridge]).await;
     let thread = endpoint.space_info(team).await.unwrap().main_thread;
     let compose = rtk_sdk::Compose::new(team, thread, rtk_proto::Payload::Secret(payload));
     assert_eq!(
-        endpoint.send(compose).await.unwrap_err().outcome(),
+        other.endpoint.send(compose).await.unwrap_err().outcome(),
         Outcome::UnsupportedForRecipient
     );
     close_broker_client(other_client).await;
     close_broker_client(client).await;
+}
+
+/// A repair is an answer about one envelope, never a second secret message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_envelope_changes_only_its_seal_and_missing_custody_is_final() {
+    let world = Deployment::start().await;
+    let maker = member(&world, 7361, PrincipalKind::Human).await;
+    let user = member(&world, 7362, PrincipalKind::Human).await;
+    introduce(&maker, &user).await;
+    let (makers, users) = (world.client(&maker).await, world.client(&user).await);
+    let from: (&Member, &BrokerClient) = (&maker, &makers);
+    let space = world.team(from, &[(&user, &users)]).await;
+    for n in [1, 2] {
+        let (mut payload, gift) = sealed(&maker, space, n, 1, &[&user]).await;
+        let message = post(from, space, payload.clone()).await;
+        read((&user, &users), &maker, space).await;
+        let next = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(999))
+            .public_key();
+        for _ in 0..2 {
+            user.endpoint
+                .request_secret_delivery(message, next)
+                .await
+                .unwrap();
+        }
+        eventually(&maker.endpoint, || async {
+            !maker
+                .endpoint
+                .secret_delivery_requests()
+                .await
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+        let requests = maker.endpoint.secret_delivery_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].recipient, user.principal);
+        let mut replacement = payload.envelopes[0].clone();
+        replacement.custodian_key = next;
+        replacement.envelope = rtk_crypto::hpke_seal(&next, b"custody", b"", b"sealed").unwrap();
+        let sent = maker
+            .endpoint
+            .answer_secret_delivery(requests[0].clone(), (n == 1).then_some(replacement.clone()))
+            .await
+            .unwrap();
+        makers.wait_accepted(sent, WAIT).await.unwrap();
+        read((&user, &users), &maker, space).await;
+        assert_eq!(
+            user.endpoint
+                .secret_given(gift.handle)
+                .await
+                .unwrap()
+                .unwrap()
+                .message,
+            message
+        );
+        if n == 1 {
+            payload.envelopes[0] = replacement;
+            assert_eq!(
+                user.endpoint
+                    .secret_for_custodian(message, next)
+                    .await
+                    .unwrap()
+                    .payload(),
+                &payload
+            );
+            #[cfg(feature = "test-support")]
+            {
+                let given = user
+                    .endpoint
+                    .secret_given(gift.handle)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let fault = "secret.receipt.before_queue";
+                rtk_env::failpoints::set(fault, rtk_env::failpoints::Action::Error);
+                let result = user.endpoint.secret_accepted(given).await;
+                rtk_env::failpoints::remove(fault);
+                assert_eq!(result.unwrap_err().outcome(), Outcome::Failed);
+                assert!(user.endpoint.received_secrets().await.unwrap().is_empty());
+                eventually(&maker.endpoint, || async {
+                    maker
+                        .endpoint
+                        .secret_delivery_requests()
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|r| r.gift == gift && r.receipt.is_some())
+                })
+                .await;
+                maker
+                    .endpoint
+                    .forget_secret_delivery(requests[0].id)
+                    .await
+                    .unwrap();
+            }
+        } else {
+            assert_eq!(
+                user.endpoint
+                    .secret_delivery_notice(gift.handle)
+                    .await
+                    .unwrap(),
+                Some(Outcome::NotFound)
+            );
+        }
+    }
 }

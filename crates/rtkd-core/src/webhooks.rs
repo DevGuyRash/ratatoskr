@@ -586,13 +586,50 @@ impl WebhookWorker {
         gate: G,
     ) -> Self {
         let stop = CancellationToken::new();
-        let task = tokio::spawn(run(context, Arc::new(gate), stop.clone()));
+        let stopping = stop.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                () = run(context.clone(), Arc::new(gate), stopping.clone()) => {}
+                () = retire_pings(&context) => {}
+            }
+        });
         Self { stop, task }
     }
     /// Stop admitting rounds. A delivery in progress finishes.
     pub async fn shutdown(self) {
         self.stop.cancel();
         let _ = self.task.await;
+    }
+}
+
+// Run independently of delivery. Shutdown cancels pending journal reads.
+// The SDK remembers only completed spaces, so an interrupted pass can retry.
+async fn retire_pings(context: &DispatchContext) {
+    loop {
+        let pass = async {
+            let runtime = context.endpoint()?;
+            if !runtime
+                .endpoint()
+                .withdrawals()
+                .await
+                .map_err(crate::ops::domain)?
+                .iter()
+                .any(|w| w.statement.capability.as_str() == "webhook.ping")
+            {
+                return Ok::<_, Error>(false);
+            }
+            runtime
+                .sequencer()
+                .await?
+                .retire_withdrawn_pings()
+                .await
+                .map_err(crate::ops::domain)?;
+            Ok(true)
+        };
+        if matches!(pass.await, Ok(true)) {
+            return std::future::pending().await;
+        }
+        tokio::time::sleep(TICK).await;
     }
 }
 

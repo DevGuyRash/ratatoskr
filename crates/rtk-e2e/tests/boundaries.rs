@@ -2466,6 +2466,59 @@ async fn a_rotated_custodian_key_keeps_its_secrets_in_use_postgres() {
     rotated_custodian(common::Backend::Postgres).await;
 }
 
+/// §4.5, §7.11: a rotation of the custodian's key keeps every secret its creator holds, also one
+/// that was activated and not used yet, whose envelope only the endpoint has.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_custodian_key_keeps_a_secret_that_was_never_used() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let state = fixture.daemon.state.path();
+    let token =
+        rtk_ipc::BearerToken::from_authorization(fixture.daemon.authorization.clone()).unwrap();
+    let mut agents = Vec::new();
+    for name in ["first", "second"] {
+        let agent = rtkd_core::api::named_local_agent(
+            &state.join("api/rtkd.sock"),
+            rtk_ipc::current_user_id(),
+            &token,
+            name,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        agents.push((
+            agent.principal,
+            rtkd_core::api::agent_directory(state, name).unwrap(),
+        ));
+    }
+    // Place the only sealed copy in the first agent's directory. The second
+    // agent must block rotation while its records cannot be enumerated.
+    let records = state.join("secret-policies");
+    let other = agents[0].1.join("secret-policies");
+    let broken = agents[1].1.join("secret-policies");
+    std::fs::rename(&records, &other).unwrap();
+    std::fs::write(&broken, []).unwrap();
+    let (_, refused) = fixture.daemon.cli(&["custodian", "rotate"], None).await;
+    assert_ne!(refused["reply"]["status"], "completed", "{refused}");
+    assert!(
+        refused.to_string().contains(&agents[1].0.to_string()),
+        "{refused}"
+    );
+    std::fs::remove_file(broken).unwrap();
+    let (_, rotated) = fixture.daemon.cli(&["custodian", "rotate"], None).await;
+    assert_eq!(rotated["reply"]["status"], "completed", "{rotated}");
+    std::fs::rename(other, records).unwrap();
+    fixture.restart(None).await;
+    let used = use_once(&fixture, handle).await;
+    assert!(ran(&used), "{used}");
+    fixture.stop().await;
+}
+
 /// §7.11 "exchange", §10.6: the authorization code goes from the CLI straight to the custodian,
 /// and nothing is redeemed until the creator's confirming device activates the secret. Then the
 /// endpoint journals the E3 creation and the custodian redeems the code once; the credential the
@@ -2575,6 +2628,9 @@ async fn an_exchange_whose_answer_was_lost_is_finished_from_custody_after_a_rest
     let open = unknown_effects(&fixture.daemon).await;
     assert_eq!(open.len(), 1);
     let (space, request) = (open[0].space, open[0].request);
+    // The only copy left is the exchange answer under its external key.
+    let (_, rotated) = fixture.daemon.cli(&["custodian", "rotate"], None).await;
+    assert_eq!(rotated["reply"]["status"], "completed", "{rotated}");
     fixture.restart(None).await;
     settled(&fixture.daemon).await;
     // Installing follows the settlement in the same pass.
@@ -2868,9 +2924,35 @@ async fn an_unknown_exchange_holds_its_rotation_until_it_is_abandoned() {
         "{:?}",
         confirmed.reply
     );
-    let next = rotate().await;
-    assert_eq!(next["outcome"], "ceremony-required", "{next}");
-    assert_ne!(next["proposal_id"], serde_json::json!(rotation.id));
+    // Give the background reconciler the first turn. Once it has closed
+    // the exchange, a restart must not revive the old proposal or reuse
+    // generation two. No second redemption is needed.
+    let old = ProposalRequest {
+        proposal: rotation.id,
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        loop {
+            match fixture.daemon.call::<ops::ProposalGet>(&old).await.reply {
+                Reply::Reported {
+                    outcome: rtk_types::Outcome::NotFound,
+                    ..
+                } => break,
+                Reply::Completed { .. } => {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await
+                }
+                _ => panic!("unexpected reply while waiting for the abandoned rotation"),
+            }
+        }
+    })
+    .await
+    .expect("the reconciler retires the spent proposal");
+    fixture.restart(None).await;
+    let (same, next) = fixture.generate(token, Some(handle), |_| {}).await;
+    assert_eq!(same, handle);
+    let next = next.expect_err("the replacement still needs a grant");
+    assert_ne!(next.id, rotation.id);
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&next.decision).unwrap();
+    assert_eq!(policy.generation, rtk_types::Generation(3));
     assert_eq!(fixture.api.redeemed(), 1);
     fixture.stop().await;
 }
@@ -3861,13 +3943,15 @@ async fn relay_stays_in_the_secrets_space(backend: common::Backend) {
         .grant_own_rights(space, &["secret:create", "secret:share"])
         .await;
     let target = rtk_proto::RelayTarget::Principal(rtk_types::PrincipalId::from_bytes([64; 16]));
-    let (handle, _) = fixture
+    let (handle, proposal) = fixture
         .import_with(&canary, |metadata| {
             metadata["space"] = serde_json::json!(space);
             metadata["policy"]["relay_to"] = serde_json::json!([target.clone()]);
             metadata["policy"]["max_relay_depth"] = 1.into();
         })
         .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
     let response = fixture
         .daemon
         .call::<ops::SecretRelay>(&SecretRelayRequest {
@@ -4154,10 +4238,8 @@ async fn daemon_bootstrap_restarts_after_key_persistence() {
     bootstrap_boundary("endpoint.created_keys").await;
 }
 
-/// §7.11 "Three ways to carry a secret", S1: this version hands no secret onward, and says so
-/// through the CLI, the API and the daemon, also to somebody who may share secrets where the
-/// message is. (rtk-sdk's `secret_carry` test follows a carried envelope to the final user's
-/// custodian.) The secret is a generated veiled one, whose put names its message; it needs T-CELL.
+/// §7.11 S1 carry requires both the right to share and the creator's
+/// permission to forward. This generated secret carries no onward grant.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sealed_secret_is_forwarded_to_no_other_space_sqlite() {
@@ -4226,10 +4308,7 @@ async fn a_sealed_secret_is_forwarded_to_no_other_space_sqlite() {
             .daemon
             .cli(&["secret", "forward", "--args", &forward], None)
             .await;
-        assert_eq!(
-            refused["reply"]["outcome"], "capability-absent",
-            "{refused}"
-        );
+        assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     }
     fixture.stop().await;
 }
@@ -4737,6 +4816,16 @@ async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_t
     fixture
         .grant_own_rights(space, &["secret:create", "secret:use"])
         .await;
+    let (_, reviewer) = fixture
+        .daemon
+        .cli(&["--agent", "reviewer", "up"], None)
+        .await;
+    let principal = reviewer["reply"]["result"]["principal"].as_str().unwrap();
+    let (_, invited) = fixture
+        .daemon
+        .cli(&["invite", &space.to_string(), principal], None)
+        .await;
+    assert_eq!(invited["reply"]["result"]["accepted"], true, "{invited}");
     let (handle, proposal) = fixture
         .import_with(&canary, |metadata| {
             metadata["space"] = serde_json::json!(space);
@@ -4795,7 +4884,43 @@ async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_t
     .await
     .unwrap_or_else(|_| panic!("the use is named: {answer:?}"));
 
-    let (_, response) = fixture.daemon.cli(&arguments, None).await;
+    // Naming the use does not waive the swarm's E3 approval.
+    let approve = async {
+        let question = loop {
+            let (_, inbox) = fixture
+                .daemon
+                .cli(&["--agent", "reviewer", "inbox"], None)
+                .await;
+            if let Some(row) = inbox["reply"]["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| {
+                    row["kind"] == "approval-request" && row["content"]["operation"] == "secret.use"
+                })
+            {
+                break row["message"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        };
+        assert_eq!(fixture.api.authorized(), 0);
+        let decision = serde_json::json!({"message": question, "decision": "approve"}).to_string();
+        let (_, answer) = fixture
+            .daemon
+            .cli(
+                &[
+                    "--agent", "reviewer", "approval", "decide", "--args", &decision,
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(answer["reply"]["outcome"], "durably-queued", "{answer}");
+    };
+    let ((_, response), approved) = tokio::join!(
+        fixture.daemon.cli(&arguments, None),
+        tokio::time::timeout(support::WAIT, approve)
+    );
+    approved.unwrap();
     let run: RunResult = serde_json::from_value(response["reply"]["result"].clone())
         .unwrap_or_else(|_| panic!("a confined tool: {response}"));
     assert_eq!(run.enforcement, rtk_types::EnforcementClass::X2);
@@ -4867,5 +4992,175 @@ async fn secret_put_and_confirmation_show_the_spaces_earlier_deadline() {
             .await,
     );
     assert_eq!(view.handle.decode().unwrap().expiry(), deadline);
+    fixture.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_outage_does_not_stop_messages_and_recovers() {
+    let state = tempfile::tempdir().unwrap();
+    let broken = state.path().join("custodian-network.rce");
+    std::fs::create_dir(&broken).unwrap();
+    let binary = support::binary("rtkd", "rtkd").await;
+    let daemon = Daemon::launch_local(state, binary, None, false).await;
+    let up = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    let (_, report) = daemon.cli(&["doctor"], None).await;
+    let why = report["reply"]["result"]["secrets_unavailable"]
+        .as_str()
+        .unwrap();
+    assert!(why.contains("custodian"), "{why}");
+    assert!(
+        String::from_utf8_lossy(&daemon.process.as_ref().unwrap().stderr())
+            .contains("secrets unavailable")
+    );
+    let space = up.solo.space.to_string();
+    let (_, sent) = daemon
+        .cli(
+            &["send", "--space", &space, "--text", "still sending"],
+            None,
+        )
+        .await;
+    assert!(
+        sent["reply"]["status"] == "completed" || sent["reply"]["outcome"] == "durably-queued",
+        "{sent}"
+    );
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            let found = completed(
+                daemon
+                    .call::<ops::MessageSearch>(&SearchRequest {
+                        space: Some(up.solo.space),
+                        query: "still sending".into(),
+                        page: PageRequest {
+                            space: Some(up.solo.space),
+                            limit: 10,
+                            cursor: None,
+                        },
+                    })
+                    .await,
+            );
+            if found
+                .items
+                .iter()
+                .any(|item| item.text.as_deref() == Some("still sending"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("message sequenced while the custodian was down");
+    std::fs::remove_dir(broken).unwrap();
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            let (_, status) = daemon.cli(&["doctor"], None).await;
+            if status["reply"]["status"] == "completed"
+                && status["reply"]["result"]["secrets_unavailable"].is_null()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    completed(
+        daemon
+            .call::<ops::CustodianGet>(&CustodianKeyRequest::default())
+            .await,
+    );
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_leftovers_are_removed_at_restart_and_end() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let directory = fixture.daemon.state.path().join("secret-policies");
+    let record = directory.join(format!("{}.rce", handle.to_bare_string()));
+    let leftover = || {
+        let (_, path) = tempfile::NamedTempFile::new_in(&directory)
+            .unwrap()
+            .keep()
+            .unwrap();
+        std::fs::copy(&record, &path).unwrap();
+        path
+    };
+    let unrelated = directory.join(".tmp-not-a-record");
+    std::fs::write(&unrelated, []).unwrap();
+    let first = leftover();
+    fixture.restart(None).await;
+    assert!(!first.exists());
+    let second = leftover();
+    completed(
+        fixture
+            .daemon
+            .call::<ops::SecretRevoke>(&SecretRequest { handle })
+            .await,
+    );
+    assert!(!second.exists());
+    assert!(record.exists() && unrelated.exists());
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_backup_names_unreadable_records_and_keeps_the_rest() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "none"});
+        })
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    assert!(ran(&use_once(&fixture, handle).await));
+    let damaged = rtk_types::SecretHandleId::from_bytes([19; 16]);
+    let path = fixture
+        .daemon
+        .state
+        .path()
+        .join("secret-policies")
+        .join(format!("{}.rce", damaged.to_bare_string()));
+    std::fs::write(path, b"truncated").unwrap();
+    let arguments = custody_backup(
+        fixture.up.principal,
+        fixture.phone.code(),
+        rtk_custodian::keys::BACKUP_DECLARATION,
+    );
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["secret", "backup", "--args", &arguments], None)
+        .await;
+    assert!(
+        status.success(),
+        "backup failed: {}",
+        answer["reply"]["outcome"]
+    );
+    let result = &answer["reply"]["result"];
+    assert_eq!(result["secrets"], serde_json::json!([handle]));
+    assert_eq!(
+        result["omitted_principals"],
+        serde_json::json!([fixture.up.principal])
+    );
+    assert_eq!(result["omitted_secrets"], serde_json::json!([damaged]));
     fixture.stop().await;
 }

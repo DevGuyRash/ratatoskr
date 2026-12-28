@@ -168,14 +168,15 @@ pub use ceremony::{
 pub use clear::{ClearFrame, ClearMessage, travels_clear};
 pub use consent::{
     AskAnswer, BindingRole, BridgeTarget, BrokerConsentFilter, ConsentAction, ConsentDecision,
-    ConsentManifest, ConsentRule, ConsentScope, ConsentSubject, ControllerSetChange,
-    ControllerSignature, ControllerStatement, ControllerStatementBody, DerivativePolicy,
-    DerivativeValue, DeviceNarrowing, RoleBinding, SignedControllerStatement,
+    ConsentManifest, ConsentOpening, ConsentRule, ConsentScope, ConsentSubject,
+    ControllerSetChange, ControllerSignature, ControllerStatement, ControllerStatementBody,
+    DerivativePolicy, DerivativeValue, DeviceNarrowing, RoleBinding, SealedConsent,
+    SignedControllerStatement,
 };
 pub use custodian::{
     CustodianRecipient, CustodyBackup, ExternalClass, IngestOrigin, IngestRequest, IngestResult,
     RelayRequest, RelayResult, RelayTarget, ReserveRequest, ReserveResult, SecretAcceptance,
-    SecretAuthority, UseEffect, UseRequest, UseResult, secret_handle_id,
+    SecretAuthority, SecretReceipt, UseEffect, UseRequest, UseResult, secret_handle_id,
 };
 pub use effect::{
     ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,

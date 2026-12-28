@@ -1070,7 +1070,8 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
                 .build()
                 .unwrap(),
         ]);
-    let secret_key = params.build().unwrap().generate(OsRng).unwrap();
+    let mut rng = rtk_crypto::SeededRng::from_u64(120);
+    let secret_key = params.build().unwrap().generate(&mut rng).unwrap();
     let armored = secret_key
         .to_armored_string(ArmorOptions::default())
         .unwrap();
@@ -1085,11 +1086,11 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
     )
     .await;
     let mut builder = MessageBuilder::from_bytes("", message.to_vec())
-        .seipd_v1(&mut OsRng, SymmetricKeyAlgorithm::AES128);
+        .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES128);
     builder
-        .encrypt_to_key(&mut OsRng, &public_key.public_subkeys[0])
+        .encrypt_to_key(&mut rng, &public_key.public_subkeys[0])
         .unwrap();
-    let ciphertext = builder.to_vec(OsRng).unwrap();
+    let ciphertext = builder.to_vec(&mut rng).unwrap();
     let result = decrypt(
         &custodian,
         &cell,
@@ -1124,12 +1125,12 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
     // alone do not bound the plaintext. The generated field permits 1,200,000
     // encoded bytes, so two million plaintext bytes must fail without release.
     let mut builder = MessageBuilder::from_bytes("", vec![b'x'; 2_000_000])
-        .seipd_v1(&mut OsRng, SymmetricKeyAlgorithm::AES128);
+        .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES128);
     builder.compression(pgp::types::CompressionAlgorithm::ZLIB);
     builder
-        .encrypt_to_key(&mut OsRng, &public_key.public_subkeys[0])
+        .encrypt_to_key(&mut rng, &public_key.public_subkeys[0])
         .unwrap();
-    let compressed = builder.to_vec(OsRng).unwrap();
+    let compressed = builder.to_vec(&mut rng).unwrap();
     assert!(compressed.len() < 900_000);
     assert_eq!(
         decrypt(
@@ -1150,13 +1151,10 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
     assert_eq!(explanation.custody, CustodianClass::Sc1);
 }
 
-/// SEC-7.11-ADAPTER-DECRYPT: the custodian computes with an OpenPGP secret only on Curve25519.
-/// Whoever holds the use can submit ciphertexts of their choice and time the answers, and the
-/// implementations of RSA (RUSTSEC-2023-0071) and of the NIST and 448-bit curves
-/// (RUSTSEC-2026-0387) can leak the key that way, so a message properly encrypted to such a key,
-/// or to an X25519 subkey stored beside one, is the same `decrypt-failed` as any other failure.
+/// SEC-7.11-ADAPTER-DECRYPT: refuse any secret key block containing a non-Curve25519 key.
 #[tokio::test]
 async fn openpgp_decryption_uses_only_curve25519_secrets() {
+    let mut rng = rtk_crypto::SeededRng::from_u64(121);
     use pgp::composed::{
         ArmorOptions, EncryptionCaps, KeyType, MessageBuilder, SecretKeyParamsBuilder,
         SubkeyParamsBuilder,
@@ -1196,14 +1194,14 @@ async fn openpgp_decryption_uses_only_curve25519_secrets() {
             ])
             .build()
             .unwrap()
-            .generate(OsRng)
+            .generate(&mut rng)
             .unwrap();
         let mut builder = MessageBuilder::from_bytes("", message.to_vec())
-            .seipd_v1(&mut OsRng, SymmetricKeyAlgorithm::AES128);
+            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES128);
         builder
-            .encrypt_to_key(&mut OsRng, &secret.to_public_key().public_subkeys[0])
+            .encrypt_to_key(&mut rng, &secret.to_public_key().public_subkeys[0])
             .unwrap();
-        let ciphertext = builder.to_vec(OsRng).unwrap();
+        let ciphertext = builder.to_vec(&mut rng).unwrap();
         let policy = policy(
             &creator,
             custodian_key,
@@ -1474,6 +1472,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     let b_cell_key = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relayer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relay = |child: &UsePolicy| RelayCall {
+        intent: [0; 32],
         after: rtk_types::Seq(1),
         evidence: None,
         request: RelayRequest {
@@ -1910,6 +1909,7 @@ fn rotation(
         .unwrap()
     };
     rtk_custodian::KeyRotation {
+        unopened: Vec::new(),
         old: certify(old),
         new: certify(new),
         device_key: device.verifying_key(),

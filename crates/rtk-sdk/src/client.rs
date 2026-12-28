@@ -208,6 +208,25 @@ pub enum ClientStatus {
     Closed,
 }
 
+/// Authority frames name the journal, not the optional mechanism. Check
+/// after dequeue so a waiting registration cannot outlive its permission.
+async fn control_allowed(endpoint: &Endpoint, frame: &Frame) -> Result<()> {
+    if frame.is::<rtk_broker::wire::NotifyDeclare>() {
+        endpoint.require_mechanism("bridge.notify.fixed").await?;
+    }
+    // Ping uses the authority envelope. Owners can still inspect, list and remove
+    // their registrations after withdrawal.
+    if frame.is::<rtk_broker::wire::PingHook>()
+        && !matches!(
+            frame.open::<rtk_broker::wire::PingHook>()?.action,
+            rtk_broker::wire::PingHookAction::Inspect(_)
+        )
+    {
+        endpoint.require_mechanism("webhook.ping").await?;
+    }
+    Ok(())
+}
+
 /// The space in which the broker would sequence what `frame` asks for. The outbox holds messages in
 /// a space whose record is short (§19); these take a position there without passing through it.
 fn sequenced_in(frame: &Frame) -> Result<Option<SpaceId>> {
@@ -672,10 +691,11 @@ impl BrokerClient {
         self.flush();
         let accepted = tokio::time::timeout(timeout, async {
             loop {
-                match self.endpoint.outbox_status(id).await? {
-                    OutboxStatus::Accepted { seq } => return Ok(seq),
-                    OutboxStatus::Failed(outcome) => return Err(SdkError::Outcome(outcome)),
-                    OutboxStatus::Queued | OutboxStatus::Held(_) => {}
+                match self.endpoint.known_status(id).await? {
+                    Some(OutboxStatus::Accepted { seq }) => return Ok(seq),
+                    Some(OutboxStatus::Failed(outcome)) => return Err(SdkError::Outcome(outcome)),
+                    // This session reads the log, which settles what is not known yet.
+                    Some(OutboxStatus::Queued | OutboxStatus::Held(_)) | None => {}
                 }
                 // A change wakes the driver as well, so only a wait without one asks again.
                 if tokio::time::timeout(Duration::from_millis(200), changes.changed())
@@ -690,7 +710,9 @@ impl BrokerClient {
         .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)));
         match (accepted, self.endpoint.outbox_status(id).await?) {
             // Say what it waits for: a broker that answers does not help it.
-            (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
+            (Err(_), OutboxStatus::Held(outcome) | OutboxStatus::Failed(outcome)) => {
+                Err(SdkError::Outcome(outcome))
+            }
             (accepted, _) => accepted,
         }
     }
@@ -1417,7 +1439,9 @@ where
     if op.is_empty() || op.len() > 128 || op.starts_with("session.") {
         return Err(Outcome::Malformed.into());
     }
-    crate::withdrawal::require_usable(ctx.tx, [&cap])?;
+    if !rtk_links::endpoint::ends_serving(cap.as_str(), &op) {
+        crate::withdrawal::require_usable(ctx.tx, [&cap])?;
+    }
     let signed = Signed::sign(request, ctx.inner.keys().signing())?;
     let body = rtk_codec::to_vec(&signed)?;
     if body.len() > 1024 * 1024 {
@@ -2123,6 +2147,10 @@ async fn run_session<T: FrameTransport>(
                 Some(Command::Control { mut frame, reply }) => {
                     inflight.control.retain(|_, waiting| !waiting.reply.is_closed());
                     if reply.is_closed() { continue; }
+                    if let Err(error) = control_allowed(endpoint, &frame).await {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
                     if inflight.control.len() >= COMMAND_CAPACITY {
                         let _ = reply.send(Err(Outcome::Overloaded.into()));
                     } else {
@@ -2487,7 +2515,7 @@ async fn read_quorums<T: FrameTransport>(
     let mut frames = Vec::new();
     // Each is asked about anew, so an answer that never came is not waited for.
     inflight.quorums.clear();
-    for watch in endpoint.run(crate::quorum::due).await? {
+    for watch in endpoint.run_changed(crate::quorum::due).await? {
         let corr = session.corr();
         inflight.quorums.insert(corr, watch.id);
         frames.push(Frame::wrap(corr, &watch)?);
@@ -3013,9 +3041,7 @@ async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Deni
                     continue;
                 }
                 // A late individual refusal cannot undo the broker's final pool decision.
-                if crate::client::denial(ctx.tx, denial.message)?
-                    == Some(Outcome::NoWillingExecutor)
-                {
+                if crate::client::denial(ctx, denial.message)? == Some(Outcome::NoWillingExecutor) {
                     continue;
                 }
                 ctx.tx.put(
@@ -3113,19 +3139,39 @@ impl Endpoint {
     /// The typed denial a recipient returned for one of this endpoint's messages.
     /// It carries no signature: that a recipient returned it is the broker's word.
     pub async fn denial(&self, message: rtk_types::MessageRef) -> Result<Option<Outcome>> {
-        self.run(move |ctx| denial(ctx.tx, message)).await
+        self.run(move |ctx| denial(ctx, message)).await
+    }
+
+    /// Test support: refuse `message` with `outcome`, whatever this device knows of it, as a careless
+    /// recipient would.
+    #[cfg(feature = "test-support")]
+    pub async fn refuse(&self, message: rtk_types::MessageRef, outcome: Outcome) -> Result<()> {
+        self.run_changed(move |ctx| crate::receive::queue_denial(ctx.tx, message, outcome))
+            .await
     }
 }
 
-/// The typed denial a recipient returned for this endpoint's `message`.
+/// The typed denial a recipient returned for this endpoint's `message`, as [`crate::request::became`]
+/// reads it where that is a request.
 pub(crate) fn denial(
-    tx: &crate::store::Tx<'_>,
+    ctx: &crate::endpoint::Ctx<'_>,
     message: rtk_types::MessageRef,
 ) -> Result<Option<Outcome>> {
-    tx.get(
-        kind::DENIAL,
-        &crate::store::seq_key(message.space, message.seq),
-    )
+    let key = crate::store::seq_key(message.space, message.seq);
+    let Some(outcome) = ctx.tx.get(kind::DENIAL, &key)? else {
+        return Ok(None);
+    };
+    let asked = match crate::receive::message(ctx.tx, message.space, message.seq)? {
+        Some(sent) => {
+            let request = sent.header.statement.request_id;
+            crate::request::load(ctx.tx, message.space, request)?
+        }
+        None => None,
+    };
+    Ok(Some(match asked.filter(|held| held.message() == message) {
+        Some(held) => crate::request::became(ctx, &held, outcome),
+        None => outcome,
+    }))
 }
 
 #[cfg(test)]

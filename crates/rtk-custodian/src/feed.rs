@@ -111,12 +111,24 @@ impl Custodian {
         Ok(())
     }
 
-    pub(crate) async fn feed_query(&self, handle: SecretHandleId) -> Result<GateAnswer> {
+    pub(crate) async fn feed_query(
+        &self,
+        handle: SecretHandleId,
+        scheduled: bool,
+    ) -> Result<GateAnswer> {
         let Some(key) = self.feed_key()? else {
             return Ok(GateAnswer::Done);
         };
         self.transact(|txn, _| {
             let record = txn.handle(&handle).ok_or(Outcome::NotFound)?;
+            if record
+                .bundle
+                .pair
+                .as_ref()
+                .is_some_and(|p| p.proof.statement.second == handle)
+            {
+                return Ok(GateAnswer::Done);
+            }
             let Some(envelope) = record.envelope.as_ref().filter(|_| !record.revoked) else {
                 return Ok(GateAnswer::Done);
             };
@@ -124,6 +136,18 @@ impl Custodian {
             if let Some(progress) = &record.feed {
                 if progress.key != key {
                     return Err(Outcome::PolicyInputStale.into());
+                }
+                // Only a complete, verified pair of heads starts the clock.
+                // Foreground callers and partial pages never wait for a round.
+                let now = self.now();
+                if scheduled
+                    && progress.complete
+                    && let Some(at) = progress.read
+                    && !at.is_ahead_of(now)
+                    && now.saturating_since(at).as_millis()
+                        < record.bundle.policy.revocation_freshness.as_millis() / 2
+                {
+                    return Ok(GateAnswer::Done);
                 }
                 return Ok(GateAnswer::Feed(progress.next.clone()));
             }
@@ -191,6 +215,17 @@ impl Custodian {
                     return Err(Outcome::NotAdmitted.into());
                 }
                 let signed: Signed<FeedSnapshot> = rtk_codec::from_slice(&bytes)?;
+                // A competing reader may have advanced the challenge before
+                // we read it above. As in the commit check below, refuse the
+                // old page as stale so the carrier can ask once more. Only
+                // the pinned sequencer can give that answer for this reader.
+                if signed.statement.nonce != query.nonce
+                    && signed.statement.device == query.device
+                    && signed.statement.spaces == query.spaces
+                {
+                    signed.verify(&key).map_err(|_| Outcome::SignatureInvalid)?;
+                    return Err(Outcome::PolicyInputStale.into());
+                }
                 let page = verified(&signed, &query, &key)?;
                 // This reader needs both heads over the entire requested
                 // prefix. The SDK can also ingest a single head separately.
@@ -242,7 +277,10 @@ impl Custodian {
                 progress.next.cursors.clone_from(&page.cursors);
                 let mut end = None;
                 for r in &page.revoked_secrets {
-                    if r.handle == handle && r.issuer == policy.creator && r.space == record.space {
+                    if (r.handle == handle || record.twin == Some(r.handle))
+                        && r.issuer == policy.creator
+                        && r.space == record.space
+                    {
                         match r.through {
                             None => {
                                 end = Some(LedgerEvent::Revocation);
@@ -267,6 +305,17 @@ impl Custodian {
                     }
                     self.end_held(txn, &durable.state, handle, event, now)?;
                     return Ok((GateAnswer::Done, Some(through)));
+                }
+                // Both envelopes have the same recipients, device, creator and space.
+                // This very journal prefix was checked for both handles above.
+                let progress = progress.clone();
+                if let Some(other) = record.twin {
+                    let pair = record.bundle.pair.clone();
+                    let companion = txn.handle_mut(&other).ok_or(Outcome::PolicyInputStale)?;
+                    if pair.is_none() || companion.bundle.pair != pair {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
+                    companion.feed = Some(progress.clone());
                 }
                 Ok((
                     if progress.complete {

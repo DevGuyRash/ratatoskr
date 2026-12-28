@@ -746,6 +746,82 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
     assert_eq!(payload.envelopes.len(), 1);
     assert_eq!(payload.envelopes[0].custodian_key, successor);
     assert_eq!(payload.envelopes[0].device, desktop.id);
+    // Now the desk rotates again while the sealed copy is in flight. No new
+    // confirmation, generation, grant, or transfer can be issued by this call.
+    let id = payload.envelopes[0].delivery_id().unwrap();
+    custodian
+        .finish_import(policy.handle, policy.generation)
+        .await
+        .unwrap();
+    let next = X25519Secret::generate(&mut OsRng).public_key();
+    desktop.custodian = Some(next);
+    org.publish(me, &[&laptop, &desktop, &phone], &controller, now);
+    let proof = org.names(me, &desktop, &[], now);
+    assert_eq!(
+        custodian
+            .redeliver(id, next, Some(&proof))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyInputStale
+    );
+    let mut entry = proof.lookup.entry;
+    entry
+        .attributes
+        .push(rtk_kt::KtAttribute::CustodianConformance {
+            custodian_key: next,
+            statement_key: desktop.key.verifying_key(),
+            earlier: vec![target, successor],
+            digest: [8; 32],
+        });
+    org.log
+        .append(LookupIdentifier::Principal(me), entry, now)
+        .unwrap();
+    let proof = org.names(me, &desktop, &[], now);
+    for _ in 0..2 {
+        let copy = custodian.redeliver(id, next, Some(&proof)).await.unwrap();
+        assert_eq!(copy.device, desktop.id);
+        assert_eq!(copy.custodian_key, next);
+    }
+    let receipt = rtk_proto::SecretReceipt {
+        delivery: id,
+        principal: me,
+        device: desktop.id,
+    };
+    assert!(
+        custodian
+            .delivered(
+                &Signed::sign(receipt.clone(), &phone.key).unwrap(),
+                Some(&proof)
+            )
+            .await
+            .is_err()
+    );
+    custodian.redeliver(id, next, Some(&proof)).await.unwrap();
+    custodian
+        .delivered(&Signed::sign(receipt, &desktop.key).unwrap(), Some(&proof))
+        .await
+        .unwrap();
+    assert_eq!(
+        custodian
+            .redeliver(id, next, Some(&proof))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::NotFound
+    );
+    custodian
+        .retire(policy.handle, policy.generation)
+        .await
+        .unwrap();
+    assert_eq!(
+        custodian
+            .redeliver(id, next, Some(&proof))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::NotFound
+    );
 }
 
 /// The policy the person confirms says the value is theirs, and the request beside it names another
@@ -1069,6 +1145,7 @@ async fn only_the_logged_certifier_rotates_and_the_old_publication_stops_working
             .unwrap()
         };
         ask(Some(Box::new(rtk_custodian::KeyRotation {
+            unopened: Vec::new(),
             old: certificate(old),
             new: certificate(next),
             device_key: key.verifying_key(),
@@ -1243,13 +1320,16 @@ async fn only_the_admitted_sequencer_can_refresh_a_partner_gift() {
     let env = Env::new();
     let c = env.open().await;
     let creator = Creator::new(1);
+    // The receipt counts between two servers only for a person whose ID names the home (§18.1).
+    let org = OrgId::from_bytes([2; 16]);
+    let nonce = [7; 16];
+    let recipient = rtk_proto::PrincipalCredential::id_for_home(org, nonce);
     let mut policy = own_policy(&creator, c.identity().custodian_key, env.now());
-    policy.recipients[0].principal = principal(AGENT);
+    policy.recipients[0].principal = recipient;
     let handle = policy.handle;
     let payload = import_payload(&c, &creator, &policy, &token(), env.now()).await;
     let home = key(KeyClass::Broker);
     let peer = key(KeyClass::Broker);
-    let org = OrgId::from_bytes([2; 16]);
     c.pin_feed(home.verifying_key()).unwrap();
     c.pin_partners(org, vec![(peer.verifying_key(), Org::new().pins())])
         .unwrap();
@@ -1261,7 +1341,7 @@ async fn only_the_admitted_sequencer_can_refresh_a_partner_gift() {
     };
     let proof = |space, device, validator: &SigningKey, sequencer: &SigningKey| {
         let signer = device_key();
-        let principal = principal(AGENT);
+        let principal = recipient;
         let certificate = Signed::sign(
             DeviceCertificate {
                 device,
@@ -1290,7 +1370,7 @@ async fn only_the_admitted_sequencer_can_refresh_a_partner_gift() {
         .unwrap();
         let validation = Signed::sign(
             ValidatedAdmission {
-                home_nonce: None,
+                home_nonce: Some(nonce),
                 certificate,
                 permission,
             },

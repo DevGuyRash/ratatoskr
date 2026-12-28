@@ -160,6 +160,21 @@ impl DeviceKeys {
             && named.controllers == self.controllers
     }
 }
+impl IssuedPosture {
+    /// A missing device statement leaves the member display unknown, even where policy uses a conservative default.
+    pub(crate) fn device_classes(
+        &self,
+        device: DeviceId,
+        key: &rtk_crypto::VerifyingKey,
+    ) -> Option<&DeviceClasses> {
+        self.stated
+            .as_ref()?
+            .verify(key)
+            .ok()
+            .filter(|classes| classes.device == device)
+    }
+}
+
 /// `declaration` with the classes its device published, where they verify with `key`, the
 /// device's key now. Without them it keeps the weakest.
 pub(crate) fn with_stated(
@@ -168,10 +183,7 @@ pub(crate) fn with_stated(
     device: DeviceId,
     key: &rtk_crypto::VerifyingKey,
 ) -> MemberDeclaration {
-    if let Some(stated) = &issued.stated
-        && let Ok(classes) = stated.verify(key)
-        && classes.device == device
-    {
+    if let Some(classes) = issued.device_classes(device, key) {
         declaration.enforcement = classes.enforcement;
         declaration.unmediated_paths = classes.unmediated_paths.clone();
         declaration.wake_tier = classes.wake_tier;
@@ -555,7 +567,7 @@ impl Endpoint {
         self.run(|ctx| has_separate_device(ctx, ctx.principal()?))
             .await
     }
-    /// What this device tells the device-code authority, or
+    /// What this device tells the separate identity authority, or
     /// nothing while the authority's last declaration is young and KT carries the custodian: its
     /// latest standing and its custodian, both as journaled.
     pub async fn standing_owed(

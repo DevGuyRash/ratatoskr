@@ -34,6 +34,8 @@ pub struct Explanation {
     pub importer: rtk_types::PrincipalId,
     /// The handle with its labels.
     pub handle: SecretHandle,
+    /// Whether the rollback anchor meets §3.9 against the operator.
+    pub v_quorum: bool,
     /// This custodian's class.
     pub custody: CustodianClass,
     /// Whether that class is attested or declared.
@@ -91,7 +93,16 @@ pub(crate) fn ledger_page<'a>(
     Ok(page)
 }
 
+fn rollback_protection(durable: &crate::commit::Durable) -> OperatorGuarantee {
+    operator_guarantee(&durable.verifier, None, None)
+}
+
 impl Custodian {
+    pub(crate) async fn v_quorum(&self) -> Result<bool> {
+        self.read(|_, durable| Ok(rollback_protection(durable) == OperatorGuarantee::Available))
+            .await
+    }
+
     /// Inventory only handles this principal is named to receive; pending imports remain
     /// explicitly pending and cannot be used before the independent activation ceremony.
     pub async fn inventory(
@@ -105,7 +116,9 @@ impl Custodian {
                     .handles
                     .values()
                     .filter(|record| {
-                        space.is_none_or(|space| record.space == space)
+                        !record.bundle.pair.as_ref().is_some_and(|pair| {
+                            pair.proof.statement.second == record.bundle.policy.handle
+                        }) && space.is_none_or(|space| record.space == space)
                             && self
                                 .inner
                                 .keys
@@ -159,6 +172,13 @@ impl Custodian {
         let now = self.now();
         self.transact(|txn, durable| {
             if txn
+                .deferred(&handle)
+                .is_some_and(|d| d.policy.generation <= generation)
+            {
+                txn.remove_deferred(handle);
+            }
+            clear_staging(txn, handle, generation);
+            if txn
                 .pending(&handle)
                 .is_some_and(|pending| pending.bundle.policy.generation <= generation)
             {
@@ -185,9 +205,13 @@ impl Custodian {
         let now = self.now();
         let keys = &self.inner.keys;
         self.transact(|txn, durable| {
+            if txn.deferred(&handle).is_some() {
+                txn.remove_deferred(handle);
+            }
             // Staging is independent of custody: a replacement can be waiting alongside a
             // held generation, even on a retry of an end already recorded for that generation.
-            let staged = txn.pending(&handle).is_some();
+            let staged =
+                clear_staging(txn, handle, Generation(u64::MAX)) || txn.pending(&handle).is_some();
             if staged {
                 txn.remove_pending(handle);
             }
@@ -199,7 +223,7 @@ impl Custodian {
                     // A device-to-device import need not have a local registration.
                     txn.registry_mut().retire_slot(handle);
                 } else {
-                    txn.registry_mut().terminate_slot(handle)?;
+                    txn.terminate_slot(handle)?;
                 }
                 txn.record(
                     keys,
@@ -243,25 +267,40 @@ impl Custodian {
         event: LedgerEvent,
         now: rtk_types::Timestamp,
     ) -> Result<()> {
+        if let Some(primary) = txn.handle(&handle)
+            && let Some(other) = primary.twin
+            && primary.bundle.pair.is_some()
+            && txn
+                .handle(&other)
+                .is_some_and(|t| t.bundle.pair == primary.bundle.pair && t.twin.is_none())
+        {
+            self.end_held(txn, state, other, event.clone(), now)?;
+        }
         if !matches!(event, LedgerEvent::Rotation) && txn.pending(&handle).is_some() {
             txn.remove_pending(handle);
+        }
+        let Some(held) = txn.handle(&handle) else {
+            return Ok(());
+        };
+        let ended = match event {
+            LedgerEvent::Rotation => held.envelope.is_none(),
+            LedgerEvent::Burn => held.state.burned() && held.envelope.is_none(),
+            _ => held.revoked,
+        };
+        if ended {
+            return Ok(());
         }
         let Some(record) = txn.handle_mut(&handle) else {
             return Ok(());
         };
         match event {
-            LedgerEvent::Rotation => {
-                if record.envelope.take().is_none() {
-                    return Ok(());
-                }
-            }
+            LedgerEvent::Rotation => record.envelope = None,
             LedgerEvent::Burn => {
                 record.state.burn();
                 if record.envelope.take().is_none() {
                     return Ok(());
                 }
             }
-            _ if record.revoked => return Ok(()),
             _ => {
                 record.state.revoke();
                 record.revoked = true;
@@ -293,10 +332,13 @@ impl Custodian {
 
     /// The handle as this custodian shows it now.
     pub(crate) async fn render(&self, record: &HandleRecord) -> Result<SecretHandle> {
-        Ok(self.panel(record).await?.handle)
+        Ok(self.panel(record).await?.0.handle)
     }
 
-    async fn panel(&self, record: &HandleRecord) -> Result<rtk_secrets::labels::HandlePanel> {
+    async fn panel(
+        &self,
+        record: &HandleRecord,
+    ) -> Result<(rtk_secrets::labels::HandlePanel, bool)> {
         let custody = self.custody();
         let restored = self
             .read(|state, _| Ok(state.meta.restored_at.is_some()))
@@ -307,12 +349,12 @@ impl Custodian {
                 .ledgers()
                 .get(&record.lineage)
                 .ok_or_else(|| Error::failed("lineage ledger"))?;
-            let operator = operator_guarantee(&durable.verifier, None, None);
+            let operator = rollback_protection(durable);
             let adapters = record.bundle.policy.uses.iter().filter_map(|clause| {
                 let UseForm::Bound { adapter, .. } = &clause.form else { return None; };
                 let adapter = self.inner.adapters.get(adapter)?;
                 Some((clause.name.clone(), crate::adapter::admission_metadata(
-                    adapter.manifest(), clause, self.inner.adapters.reviewed(adapter.manifest()),
+                    adapter.manifest(), clause, if clause.twin.is_some() { self.twin_reviewed(clause,record.bundle.pair.as_ref().map(|p|p.proof.statement.issuer.as_str())) } else { self.inner.adapters.reviewed(adapter.manifest()) },
                     &state.reflection, state.twins.get(&record.bundle.policy.handle),
                 )))
             }).collect();
@@ -354,7 +396,9 @@ impl Custodian {
                     labels.push(format!(
                         "{}: adapter {}",
                         u.name,
-                        review_label(self.inner.adapters.review_state(a.manifest()))
+                        review_label(if u.twin.is_some() && self.twin_reviewed(u,record.bundle.pair.as_ref().map(|p|p.proof.statement.issuer.as_str())) {
+                            crate::adapter::ReviewState::Reviewed
+                        } else {self.inner.adapters.review_state(a.manifest())})
                     ));
                 }
             }
@@ -390,7 +434,7 @@ impl Custodian {
                 panel.handle = panel.handle.without_budget_evidence();
             }
             panel.handle = record.bundle.with_grant_labels(panel.handle);
-            Ok(panel)
+            Ok((panel, operator == OperatorGuarantee::Available))
         })
         .await
     }
@@ -414,7 +458,7 @@ impl Custodian {
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))
             })
             .await?;
-        let panel = self.panel(&record).await?;
+        let (panel, v_quorum) = self.panel(&record).await?;
         let custody = self.custody();
         let (ledger, ledger_next, performed, echoed, spent) = self
             .read(|state, _| {
@@ -501,6 +545,7 @@ impl Custodian {
             creation: record.origin,
             importer: record.importer,
             handle: panel.handle,
+            v_quorum,
             custody: custody.class,
             attested: custody.basis == rtk_secrets::custody::ClassBasis::Attested,
             evidence: EvidenceStatus::Unreviewed,
@@ -537,4 +582,37 @@ impl Custodian {
         })
         .await
     }
+}
+
+/// Return whether a delivery was removed. Taking a mutable view of issuance
+/// stages the entire register, even when no entries end.
+fn clear_staging(
+    txn: &mut crate::commit::Txn<'_>,
+    handle: SecretHandleId,
+    through: Generation,
+) -> bool {
+    let issuance = txn.issuance();
+    let staged = issuance
+        .deliveries
+        .values()
+        .any(|row| row.policy.handle == handle && row.policy.generation <= through);
+    if staged
+        || issuance
+            .relays
+            .values()
+            .any(|r| r.handle.id() == handle && r.generation <= through && r.payload.is_some())
+    {
+        let issuance = txn.issuance_mut();
+        for copy in issuance
+            .relays
+            .values_mut()
+            .filter(|r| r.handle.id() == handle && r.generation <= through)
+        {
+            copy.payload = None;
+        }
+        issuance
+            .deliveries
+            .retain(|_, row| row.policy.handle != handle || row.policy.generation > through);
+    }
+    staged
 }

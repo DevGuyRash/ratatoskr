@@ -597,14 +597,15 @@ where
     let AuthorityEvent::Revocation { target, .. } = event else {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     };
-    // An unscoped peer broadcast cannot speak for a space sequencer.
-    // Secret ends travel as signed deliveries to that space's members.
     let principal = match target {
         RevocationTarget::Device { principal, .. }
         | RevocationTarget::ExternalBinding { principal, .. }
         | RevocationTarget::Principal(principal) => *principal,
+        // An unscoped peer broadcast cannot speak for a space sequencer. Secret ends travel as
+        // signed deliveries to that space's members. What follows it on the link still counts.
         RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. } => {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
+            tracing::warn!("a peer broadcast the end of a secret; ignored");
+            return Ok(Foreign::Ignored);
         }
     };
     // The credential shows whose principal it is, as of its issuance: a revocation only takes

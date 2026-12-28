@@ -160,6 +160,30 @@ impl Serving {
     }
 }
 
+/// Have the custodian with its state in `home` verify the feed of this deployment's broker.
+pub fn follow_broker(world: &deployment::Deployment, home: &std::path::Path) {
+    let broker = rtkd_core::endpoint::RemoteBrokerProvision {
+        endpoint: format!("wss://127.0.0.1:{}/v1/ws", world.port),
+        ca: world.ca.cert_der().to_vec(),
+        broker: world.pki.broker.verifying_key(),
+        addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        anchor: rtk_sdk::local_broker::TrustAnchor {
+            org: world.pki.org,
+            root: world.pki.root.verifying_key(),
+            authorities: vec![world.pki.authority_cert.clone()],
+            namespace: None,
+            probationary: false,
+            generation: 0,
+            signers: None,
+        },
+    };
+    std::fs::write(
+        home.join("remote-broker.rce"),
+        rtk_codec::to_vec(&broker).unwrap(),
+    )
+    .unwrap();
+}
+
 /// A custodian behind mutually authenticated TLS whose statement earned SC-1, and how a daemon
 /// reaches it: `elsewhere`, or on the daemon's own machine.
 pub async fn separate_custodian(
@@ -668,6 +692,15 @@ pub async fn confirm(
         })
         .collect();
     let (shown, digest) = rtkd_core::ops::secret::render_activation(&proposal, &grants).unwrap();
+    if let Some(relay) = &policy.relay {
+        assert!(!shown.contains("1 hops"));
+        assert!(!shown.contains("Principal("));
+        for target in &relay.targets {
+            if let RelayTarget::Principal(id) = target {
+                assert!(shown.contains(&id.to_string()));
+            }
+        }
+    }
     for recipient in &policy.recipients {
         let device = recipient.device.expect("the signed device ID");
         assert!(shown.contains(&format!("device {device}")));

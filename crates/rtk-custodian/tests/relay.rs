@@ -162,6 +162,7 @@ impl Party {
             .verifying_key()
             .to_bytes();
         RelayCall {
+            intent: [0; 32],
             after: rtk_types::Seq(1),
             evidence: None,
             request: RelayRequest {
@@ -679,8 +680,8 @@ async fn a_sequenced_relay_transfers_only_what_the_register_granted() {
     assert!(b.custodian.reserve_relay(&call).await.unwrap().is_none());
     let (to_c, moved, _) = b.custodian.relay(call.clone()).await.unwrap();
     assert_eq!(moved, 3);
-    // One reservation carries one relay.
-    assert!(b.custodian.relay(call).await.is_err());
+    // One reservation carries one relay. A retry returns the very same seal.
+    assert_eq!(b.custodian.relay(call).await.unwrap().0, to_c);
     c.custodian
         .accept(to_c, c.facts(&creator, &[&b]))
         .await
@@ -696,6 +697,32 @@ async fn a_sequenced_relay_transfers_only_what_the_register_granted() {
             .outcome(),
         Outcome::SecretBudgetExhausted
     );
+}
+
+/// SEC-7.11-RELAY, §3.9: two clocks never agree exactly. A transfer that a relayer dated one second
+/// ahead of the recipient's clock still arrives, since its uses are already gone from the relayer.
+#[tokio::test]
+async fn a_relayed_share_reaches_a_recipient_whose_clock_is_a_second_behind() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let policy = policy_for(&creator, &[(&b, 10)], &[&c], 1);
+    let payload = seal(&creator, &policy, &[&b]).await;
+    b.custodian
+        .accept(payload, b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    b.env.clock.advance(DurationMs::from_secs(1));
+    let (to_c, moved, _) = b
+        .custodian
+        .relay(b.relay(&policy, &child_of(&policy, &c, 4), &c))
+        .await
+        .unwrap();
+    assert_eq!((moved, remaining(&b, &policy).await), (4, Some(6)));
+    c.custodian
+        .accept(to_c, c.facts(&creator, &[&b]))
+        .await
+        .unwrap();
+    assert_eq!(remaining(&c, &policy).await, Some(4));
 }
 
 /// SEC-7.11-RELAY: a custodian that dies after the transfer and before the child leaves it has
@@ -733,10 +760,19 @@ async fn a_crash_after_the_transfer_never_returns_the_uses() {
     .await;
     b.custodian = open().await;
     assert_eq!(remaining(&b, &policy).await, Some(6));
-    assert!(
-        b.custodian.relay(call).await.is_err(),
-        "the same transfer again"
-    );
+    // As in run_child, this fixture supplies the test endpoint's verified recipients.
+    b.custodian.vouch_for_recipients();
+    let saved = b.custodian.relay(call.clone()).await.unwrap();
+    assert_eq!(saved, b.custodian.relay(call.clone()).await.unwrap());
+    assert_eq!(saved.1, 4);
+    c.custodian
+        .accept(saved.0, c.facts(&creator, &[&b]))
+        .await
+        .unwrap();
+    assert_eq!(remaining(&c, &policy).await, Some(4));
+    let mut different = call;
+    different.request.uses = Some(3);
+    assert!(b.custodian.relay(different).await.is_err());
     assert_eq!(remaining(&b, &policy).await, Some(6));
 }
 
@@ -1028,4 +1064,123 @@ async fn a_known_value_called_generated_starts_no_lineage_of_its_own() {
         .await
         .unwrap_err();
     assert!(refused.reason.contains("fingerprint"), "{refused:?}");
+}
+
+/// PRD §4.5, §7.11. The last custodian changes key before it has
+/// registered anything. The relayer never makes a second transfer.
+#[tokio::test]
+async fn an_in_flight_relay_keeps_one_slice_across_rotation_and_late_copies() {
+    let creator = Creator::new(1);
+    let (carrier, user) = (Party::new(3).await, Party::new(4).await);
+    let parent = policy_for(&creator, &[(&carrier, 5)], &[&user], 1);
+    carrier
+        .custodian
+        .accept(
+            seal(&creator, &parent, &[&carrier]).await,
+            carrier.facts(&creator, &[]),
+        )
+        .await
+        .unwrap();
+    let mut child = child_of(&parent, &user, 2);
+    let target = user.target();
+    child.recipients[0].device = Some(target.device);
+    use rtk_custodian::protocol::{GateAnswer, GateCall, RelayLookup};
+    use rtk_custodian::serve::answer_gate;
+    let call = carrier.relay(&parent, &child, &user);
+    let principal = call.caller;
+    let request = call.request.request_id;
+    let (original, _, entry) = carrier.custodian.relay(call.clone()).await.unwrap();
+    let lookup = || GateCall::RelayCopy {
+        principal,
+        lookup: RelayLookup::Request(request),
+    };
+    assert!(matches!(
+        answer_gate(
+            &carrier.custodian,
+            GateCall::Queued {
+                principal,
+                sequences: vec![entry.statement.seq],
+            }
+        )
+        .await,
+        GateAnswer::Done
+    ));
+    assert!(matches!(
+        answer_gate(&carrier.custodian, lookup()).await,
+        GateAnswer::RelayCopy(Some(copy)) if copy.payload.as_ref() == Some(&original)
+    ));
+    let id = original.envelopes[0].delivery_id().unwrap();
+    let key = device_key();
+    user.custodian
+        .provision_device(target.device, key.verifying_key(), &[])
+        .await
+        .unwrap();
+    let certify = |custodian_key| {
+        Signed::sign(
+            rtk_proto::CustodianKeyCertificate {
+                device: target.device,
+                custodian_key,
+                custodian_class: CustodianClass::Sc1,
+                issued_at: user.env.now(),
+            },
+            &key,
+        )
+        .unwrap()
+    };
+    let next = user.custodian.next_key().await.unwrap();
+    user.custodian
+        .rotate_key(&rtk_custodian::KeyRotation {
+            unopened: Vec::new(),
+            old: certify(target.custodian_key),
+            new: certify(next),
+            device_key: key.verifying_key(),
+        })
+        .await
+        .unwrap();
+    let accept = async |payload| {
+        user.custodian
+            .accept(payload, user.facts(&creator, &[&carrier]))
+            .await
+    };
+    assert_eq!(
+        accept(original.clone()).await.unwrap_err().outcome(),
+        Outcome::DecryptFailed
+    );
+    let cell = user.cell().await;
+    for left in [1, 0] {
+        let mut copy = original.clone();
+        copy.envelopes[0] = carrier.custodian.redeliver(id, next, None).await.unwrap();
+        let held = accept(copy).await.unwrap();
+        assert_eq!(held.expiry(), child.expires);
+        done(&user.custodian.use_secret(user.call(&cell, &child)).await);
+        accept(original.clone()).await.unwrap();
+        assert_eq!(remaining(&user, &child).await, Some(left));
+        assert_eq!(remaining(&carrier, &parent).await, Some(3));
+    }
+    carrier.custodian.burn(parent.handle).await.unwrap();
+    assert!(matches!(
+        answer_gate(
+            &carrier.custodian,
+            GateCall::Unposted {
+                principal,
+                after: 0
+            }
+        )
+        .await,
+        GateAnswer::Ledger(_)
+    ));
+    assert!(matches!(
+        answer_gate(&carrier.custodian, lookup()).await,
+        GateAnswer::RelayCopy(None)
+    ));
+    assert!(carrier.custodian.relay(call).await.is_err());
+    assert_eq!(
+        carrier
+            .custodian
+            .redeliver(id, next, None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
 }

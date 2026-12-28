@@ -46,6 +46,9 @@ const CODE_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// The OAuth 2.0 authorization-code redemption an `exchange` creation performs (§7.11).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExchangeTarget {
+    /// The second independently signed policy in the activation decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<Box<rtk_secrets::policy::UsePolicy>>,
     /// The issuer's token endpoint.
     pub token_url: String,
     /// The OAuth client identifier.
@@ -63,6 +66,7 @@ pub struct ExchangeTarget {
 #[derive(Clone, Default)]
 pub(crate) struct StagedCodes(Arc<tokio::sync::Mutex<BTreeMap<SecretHandleId, StagedCode>>>);
 struct StagedCode {
+    second: Option<Box<StagedCode>>,
     code: Zeroizing<String>,
     verifier: Option<Zeroizing<String>>,
     staged: tokio::time::Instant,
@@ -81,37 +85,58 @@ impl StagedCodes {
         let Ok(text) = std::str::from_utf8(&value) else {
             return IngestAnswer::Refused(Outcome::Malformed);
         };
-        let (code, verifier) = match text.split_once('\n') {
-            Some((code, verifier)) => (code, Some(verifier)),
-            None => (text, None),
-        };
-        // RFC 6749 §4.1.2: a code is visible ASCII; RFC 7636 §4.1: a verifier is 43 to 128
-        // unreserved characters.
-        if code.is_empty()
-            || !code.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
-            || verifier.is_some_and(|verifier| {
-                !(43..=128).contains(&verifier.len())
-                    || !verifier.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
-                    })
+        fn parse(text: &str) -> Option<StagedCode> {
+            let (code, verifier) = match text.split_once('\n') {
+                Some((code, verifier)) => (code, Some(verifier)),
+                None => (text, None),
+            };
+            // RFC 6749 §4.1.2: a code is visible ASCII; RFC 7636 §4.1: a verifier is 43 to 128
+            // unreserved characters.
+            if code.is_empty()
+                || !code.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+                || verifier.is_some_and(|verifier| {
+                    !(43..=128).contains(&verifier.len())
+                        || !verifier.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+                        })
+                })
+            {
+                return None;
+            }
+
+            Some(StagedCode {
+                second: None,
+                code: Zeroizing::new(code.to_owned()),
+                verifier: verifier.map(|v| Zeroizing::new(v.to_owned())),
+                staged: tokio::time::Instant::now(),
             })
-        {
+        }
+        let wants_pair = bundle.policy.uses.iter().any(|c| c.twin.is_some());
+        let (first, second) = if wants_pair {
+            let Some((first, other)) = text.split_once("\n\n") else {
+                return IngestAnswer::Refused(Outcome::Malformed);
+            };
+            let Some(other) = parse(other) else {
+                return IngestAnswer::Refused(Outcome::Malformed);
+            };
+            (first, Some(Box::new(other)))
+        } else {
+            (text, None)
+        };
+        let Some(mut staged) = parse(first) else {
+            return IngestAnswer::Refused(Outcome::Malformed);
+        };
+        if second.as_ref().is_some_and(|s| s.code == staged.code) {
             return IngestAnswer::Refused(Outcome::Malformed);
         }
+        staged.second = second;
         let mut codes = self.0.lock().await;
         codes.retain(|_, staged| staged.staged.elapsed() < CODE_LIFETIME);
         let handle = bundle.policy.handle;
         if codes.len() >= MAX_STAGED_CODES && !codes.contains_key(&handle) {
             return IngestAnswer::Refused(Outcome::Overloaded);
         }
-        codes.insert(
-            handle,
-            StagedCode {
-                code: Zeroizing::new(code.to_owned()),
-                verifier: verifier.map(|verifier| Zeroizing::new(verifier.to_owned())),
-                staged: tokio::time::Instant::now(),
-            },
-        );
+        codes.insert(handle, staged);
         IngestAnswer::PendingActivation {
             exposure: vec![
                 "the authorization code reached only the custodian; once activated, the issuer and the custodian alone see the value".to_owned(),
@@ -623,6 +648,7 @@ enum Command {
         approval: Option<rtk_custodian::ingest::CreationApproval>,
         creator: rtk_custodian::protocol::CreatorContext,
         request: rtk_proto::IngestRequest,
+        companion: Option<Box<rtk_proto::IngestRequest>>,
         target: ExchangeTarget,
         attempt: rtk_types::AttemptId,
         ext_key: rtk_proto::ExtKey,
@@ -752,6 +778,16 @@ pub enum CustodianPeer {
     #[cfg(feature = "remote-custodian")]
     Remote(Arc<RemoteCustodian>),
 }
+fn lifecycle_call(call: &GateCall) -> bool {
+    matches!(
+        call,
+        GateCall::Burn { .. }
+            | GateCall::Revoke { .. }
+            | GateCall::Retire { .. }
+            | GateCall::FinishImport { .. }
+    )
+}
+
 impl CustodianPeer {
     /// Whether this custodian ingests from a local creator: only one on this host does
     /// (§17.5: a remote custodian's ingest stays on its own host).
@@ -900,7 +936,10 @@ impl CustodianPeer {
     pub async fn exchange(
         &self,
         creator: rtk_custodian::protocol::CreatorContext,
-        request: rtk_proto::IngestRequest,
+        requests: (
+            rtk_proto::IngestRequest,
+            Option<Box<rtk_proto::IngestRequest>>,
+        ),
         approval: Option<rtk_custodian::ingest::CreationApproval>,
         target: ExchangeTarget,
         attempt: rtk_types::AttemptId,
@@ -911,7 +950,8 @@ impl CustodianPeer {
                 .command(encode(&Command::Exchange {
                     approval,
                     creator,
-                    request,
+                    request: requests.0,
+                    companion: requests.1,
                     target,
                     attempt,
                     ext_key,
@@ -1221,9 +1261,19 @@ impl CustodianPeer {
     pub async fn rotate(
         &self,
         runtime: &crate::endpoint::EndpointRuntime,
+        unopened: Vec<(rtk_secrets::policy::UsePolicy, rtk_proto::SecretEnvelope)>,
     ) -> Result<CustodianInfo> {
         let endpoint = runtime.endpoint();
-        let refused = |outcome| Error::refused(outcome, "custodian key rotation");
+        let refused = |outcome| {
+            let reason = match outcome {
+                Outcome::Overloaded => "a secret is in use or the rotation is too large",
+                Outcome::DecryptFailed | Outcome::PolicyDenied => {
+                    "cannot carry every envelope through rotation; check the certifying device and reissue or retire affected secrets"
+                }
+                _ => "custodian key rotation",
+            };
+            Error::refused(outcome, reason)
+        };
         let present = self.describe().await?;
         #[cfg(feature = "remote-custodian")]
         let remote = if let Self::Remote(_) = self {
@@ -1273,6 +1323,7 @@ impl CustodianPeer {
             .await
             .map_err(domain)?;
         let rotation = rtk_custodian::KeyRotation {
+            unopened,
             old,
             new,
             device_key: endpoint.device_key(),
@@ -1315,6 +1366,17 @@ impl CustodianPeer {
                 return Err(Error::refused(Outcome::UnsupportedForRecipient, reason));
             }
             return remote.call(request).await;
+        }
+        // Ends and uses never occupy the application stream. Platform
+        // posts already use their destination key.
+        if let Self::Local(role) = self
+            && lifecycle_call(&request)
+        {
+            return decode(&role.end_call(encode(&request)?).await?);
+        }
+        if let (Self::Local(role), GateCall::Use(call)) = (self, &request) {
+            let key = rtk_crypto::sha256(call.passport.statement.handle.as_bytes());
+            return decode(&role.platform_call(key, encode(&request)?).await?);
         }
         match decode(
             &self
@@ -1429,7 +1491,8 @@ impl Separated {
 /// and both sides refuse S2. Ingest and cells stay on the custodian's own host.
 #[cfg(feature = "remote-custodian")]
 pub struct RemoteCustodian {
-    client: rtk_custodian::remote::RemoteClient,
+    config: crate::config::RemoteCustodian,
+    client: tokio::sync::OnceCell<rtk_custodian::remote::RemoteClient>,
     /// Whether a test's custodian vouches for the keys this daemon names.
     vouched: bool,
     standing: std::sync::Mutex<Standing>,
@@ -1453,16 +1516,20 @@ impl RemoteCustodian {
     /// without its keys took, leaves the daemon without S2 until it answers: no call is sent to
     /// anybody else. Only a configuration that cannot be used is an error.
     pub async fn connect(config: &crate::config::RemoteCustodian) -> Result<Self> {
-        let remote = Self::open(config)?;
+        let remote = Self::configured(config.clone());
+        remote.client().await?;
         if let Err(error) = remote.describe().await {
             tracing::warn!(target: "rtk_service", %error, "the remote custodian does not answer");
         }
         Ok(remote)
     }
-    fn open(config: &crate::config::RemoteCustodian) -> Result<Self> {
-        let (client, _) = config.open().map_err(domain)?;
-        Ok(Self {
-            client,
+    /// Select this remote before opening its files. A missing file can
+    /// then be restored while the daemon is serving messages. There is
+    /// never a local fallback.
+    pub fn configured(config: crate::config::RemoteCustodian) -> Self {
+        Self {
+            config,
+            client: Default::default(),
             standing: std::sync::Mutex::new(Standing {
                 checks_keys: false,
                 accepted: Err("the remote custodian has not answered with its own keys yet"),
@@ -1471,8 +1538,24 @@ impl RemoteCustodian {
                 clocks_apart: false,
             }),
             vouched: false,
-        })
+        }
     }
+
+    async fn client(&self) -> Result<&rtk_custodian::remote::RemoteClient> {
+        self.client
+            .get_or_try_init(|| async {
+                let config = self.config.clone();
+                let (client, _) = tokio::task::spawn_blocking(move || config.open())
+                    .await
+                    .map_err(|_| {
+                        Error::refused(Outcome::Failed, "opening the remote custodian connection")
+                    })?
+                    .map_err(|error| Error::refused(error.outcome(), error.reason))?;
+                Ok(client)
+            })
+            .await
+    }
+
     /// Let it seal to the keys this daemon names, as a fixture whose custodian vouches for them.
     #[cfg(feature = "test-support")]
     pub fn assume_vouched(mut self) -> Self {
@@ -1491,7 +1574,8 @@ impl RemoteCustodian {
     async fn exchange(&self, call: GateCall) -> Result<(GateAnswer, rtk_custodian::remote::Seen)> {
         let published = self.established();
         let (answer, seen) = self
-            .client
+            .client()
+            .await?
             .call(call, published)
             .await
             .map_err(|error| Error::refused(error.outcome(), "the remote custodian"))?;
@@ -1938,6 +2022,7 @@ impl Calls {
                 approval,
                 creator,
                 request,
+                companion,
                 target,
                 attempt,
                 ext_key,
@@ -1946,6 +2031,18 @@ impl Calls {
                     Ok(bundle) => self.codes.take(bundle.policy.handle).await,
                     Err(_) => None,
                 };
+                let mut staged = staged;
+                let second = staged.as_mut().and_then(|s| s.second.take());
+                let twin = companion.map(|request| {
+                    Box::new(rtk_custodian::protocol::TwinExchange {
+                        request: *request,
+                        code: second.as_ref().map_or("", |s| s.code.as_str()).into(),
+                        code_verifier: second
+                            .as_ref()
+                            .and_then(|s| s.verifier.as_ref())
+                            .map(|s| s.as_str().into()),
+                    })
+                });
                 let (code, code_verifier) = staged.map_or_else(
                     || (String::new().into(), None),
                     |staged| {
@@ -1966,7 +2063,7 @@ impl Calls {
                                 code,
                                 redirect_uri: target.redirect_uri,
                                 code_verifier,
-                                twin: None,
+                                twin,
                                 attempt_id: attempt,
                                 ext_key,
                                 settlement_url: target.settlement_url,
@@ -2314,22 +2411,35 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         sessions: TaskTracker::new(),
         failed,
     };
-    context.ready()?;
+    context.ready_with(Some(custodian.clone()))?;
     let result = {
         let platforms =
-            futures::future::try_join_all(context.platforms.into_iter().map(|mut stream| {
-                let custodian = custodian.clone();
-                async move {
-                    loop {
-                        let frame = stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await?;
-                        let GateCall::Use(call) = decode(&frame)? else {
-                            return Err::<(), _>(Error::malformed("platform use"));
-                        };
-                        let answer = GateAnswer::Use(custodian.use_secret(*call).await);
-                        stream.send(&encode(&answer)?).await?;
+            futures::future::try_join_all(context.platforms.into_iter().enumerate().map(
+                |(index, mut stream)| {
+                    let custodian = custodian.clone();
+                    async move {
+                        loop {
+                            let frame = stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await?;
+                            let request: GateCall = decode(&frame)?;
+                            let answer = match request {
+                                GateCall::Use(call)
+                                    if index < crate::supervisor::PLATFORM_LIMIT =>
+                                {
+                                    GateAnswer::Use(custodian.use_secret(*call).await)
+                                }
+                                end if index == crate::supervisor::PLATFORM_LIMIT
+                                    && lifecycle_call(&end) =>
+                                {
+                                    Box::pin(rtk_custodian::serve::answer_gate(&custodian, end))
+                                        .await
+                                }
+                                _ => return Err::<(), _>(Error::malformed("custody stream")),
+                            };
+                            stream.send(&encode(&answer)?).await?;
+                        }
                     }
-                }
-            }));
+                },
+            ));
         let work = async {
             loop {
                 let bytes = tokio::select! {

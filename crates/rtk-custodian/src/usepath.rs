@@ -78,6 +78,7 @@ pub(crate) struct Prepared {
 enum Admitted {
     /// A reserve-only preflight found this use's winner or its bound attempt already held here.
     Ready,
+    Reserved,
     /// Proceed with the use.
     Use(Box<AdmittedUse>, Option<Bound>),
     /// Resume a bound E2/E3 use without a new spend.
@@ -111,15 +112,19 @@ fn bound(request: &UseRequest) -> Option<Bound> {
     }
 }
 
-// The binding survives a fresh passport. An internal use has no such retry.
+// External bindings survive a fresh passport. An internal reservation belongs to its nonce.
 fn debit_key(request: &UseRequest) -> Result<[u8; 32]> {
     match bound(request) {
         Some(effect) => Ok(rtk_crypto::sha256(&effect.key)),
-        None => Ok(rtk_proto::tagged_digest(
-            "ratatoskr.secret.internal-debit/1",
-            &(&request.cell_key, &request.nonce),
-        )?),
+        None => passport_id(request),
     }
+}
+
+fn passport_id(request: &UseRequest) -> Result<[u8; 32]> {
+    Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        &request.cell_key,
+        &request.nonce,
+    ))?))
 }
 
 impl Txn<'_> {
@@ -131,7 +136,7 @@ impl Txn<'_> {
         state: &crate::state::State,
     ) -> Result<()> {
         for (key, entry) in &state.open_uses {
-            if entry.attempt.is_none() || self.open_use(key).is_none() {
+            if self.open_use(key).is_none() {
                 continue;
             }
             if self.handle(&entry.handle).is_some_and(|record| {
@@ -141,6 +146,20 @@ impl Txn<'_> {
                         .scope
                         .is_some_and(|scope| scope.generation == record.state.held_generation())
             }) {
+                continue;
+            }
+            if entry.attempt.is_none() {
+                // An internal reservation has no executing owner yet. An
+                // admitted internal call still owns its own completion.
+                if self.preflight(key).is_some_and(|p| p.internal.is_some()) {
+                    self.remove_preflight(*key);
+                    self.finalize_debit(
+                        custodian,
+                        *key,
+                        Some(Outcome::SecretUseDenied { reason: None }),
+                        false,
+                    )?;
+                }
                 continue;
             }
             let Some((external, binding)) = state.attempts.iter().find(|(external, binding)| {
@@ -263,6 +282,9 @@ impl Custodian {
                 }
             }
             for key in unfinished {
+                if txn.preflight(&key).is_some_and(|p| p.internal.is_some()) {
+                    continue;
+                }
                 txn.finalize_debit(
                     self,
                     key,
@@ -303,6 +325,9 @@ impl Custodian {
         match Box::pin(self.use_inner(&call, false)).await {
             Ok(Some(answer)) => answer,
             Ok(None) => refused(Outcome::Malformed, None),
+            Err(e) if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) => {
+                refused(e.outcome, None)
+            }
             Err(e) => {
                 tracing::debug!(outcome = %e.outcome, reason = e.reason, "secret use refused");
                 let ledger = self
@@ -369,6 +394,9 @@ impl Custodian {
     pub async fn preflight_reserve(&self, call: UseCall) -> Result<Option<UseAnswer>> {
         match Box::pin(self.use_inner(&call, true)).await {
             Ok(answer) => Ok(answer),
+            Err(e) if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) => {
+                Ok(Some(refused(e.outcome, None)))
+            }
             Err(e) => {
                 let ledger = self
                     .record_refusal(&call, e.outcome.clone())
@@ -453,8 +481,8 @@ impl Custodian {
             None => None,
         };
         let now = self.now();
-        let admitted = self
-            .admit_use(
+        let admit = async || {
+            self.admit_use(
                 call,
                 &request,
                 content,
@@ -463,8 +491,14 @@ impl Custodian {
                 now,
                 reserve_only,
             )
-            .await?;
+            .await
+        };
+        let admitted = match admit().await? {
+            Admitted::Reserved => admit().await?,
+            decision => decision,
+        };
         match admitted {
+            Admitted::Reserved => Err(Error::unknown("internal admission changed")),
             Admitted::Ready => Ok(None),
             Admitted::Answer(answer, charged) => {
                 if matches!(answer.result, UseResult::Done { .. }) {
@@ -746,7 +780,14 @@ impl Custodian {
         {
             return Ok(envelope);
         }
+        let original = rtk_crypto::sha256(&rtk_codec::to_vec(&envelope)?);
         self.read(|state, _| {
+            if let Some(held) = state.deferred.get(&policy.handle)
+                && held.policy == *policy
+                && held.original == original
+            {
+                return Ok(Some(held.envelope.clone()));
+            }
             Ok(state
                 .handles
                 .get(&policy.handle)
@@ -778,8 +819,7 @@ impl Custodian {
         let veiled_available = self.inner.cells.veiled_available();
         let gate_minted = self.inner.gate_minted_lifetime;
         let keys = &self.inner.keys;
-        let passport_key =
-            rtk_crypto::sha256(&rtk_codec::to_vec(&(&request.cell_key, &request.nonce))?);
+        let passport_key = passport_id(request)?;
         let passport_digest = reserve_passport_digest(&call.passport)?;
         self.transact(|txn, _| {
             let record = txn
@@ -832,6 +872,14 @@ impl Custodian {
                 default_custody
             };
             let preflighted = txn.preflight(&passport_key).cloned();
+            let internal = if self.installed() && matches!(request.effect, UseEffect::Internal) {
+                Some(rtk_proto::tagged_digest(
+                    "ratatoskr.secret.internal-call/1",
+                    call,
+                )?)
+            } else {
+                None
+            };
             let mut scratch = PassportBook::default();
             let mut real = txn.passports().clone();
             let passport = match &preflighted {
@@ -839,7 +887,8 @@ impl Custodian {
                 Some(p)
                     if p.handle == request.handle
                         && p.command == command
-                        && p.passport == passport_digest =>
+                        && p.passport == passport_digest
+                        && p.internal.is_none_or(|digest| Some(digest) == internal) =>
                 {
                     scratch.redeem(
                         &call.passport,
@@ -880,15 +929,47 @@ impl Custodian {
             let digest = request_digest(request, content, policy.digest()?)?;
             let reflection = txn.reflection().clone();
             let twin = record.twin.and_then(|_| txn.twin(&request.handle).cloned());
+            if let Some(pair) = &record.bundle.pair
+                && pair.proof.statement.second == request.handle
+            {
+                return Err(Error::denied("a companion cannot be used alone"));
+            }
+            let paired = prepared.clause.class == UseClass::Mediated(MraClass::Mra2);
+            if paired {
+                let issuer = record
+                    .bundle
+                    .pair
+                    .as_ref()
+                    .map(|p| p.proof.statement.issuer.as_str());
+                if !self.twin_reviewed(&prepared.clause, issuer) {
+                    return Err(Outcome::CapabilityAbsent.into());
+                }
+                if policy.require_charged
+                    || prepared.clause.charged
+                    || (policy.high_value && twin.as_ref().is_some_and(|g| g.fallback()))
+                {
+                    return Err(Error::denied("no reviewed charged twin projection"));
+                }
+                if issuer.is_none()
+                    || !twin.as_ref().is_some_and(|gate| {
+                        gate.matches(&prepared.clause, record.lineage, policy.creator)
+                    })
+                {
+                    return Err(Outcome::TwinNotIndependent.into());
+                }
+            }
             let adapter_admission = prepared.adapter.as_ref().map(|adapter| {
-                let reviewed = self.inner.adapters.reviewed(adapter.manifest());
-                admission(
+                let reviewed = paired || self.inner.adapters.reviewed(adapter.manifest());
+                let mut admitted = admission(
                     adapter.as_ref(),
                     reviewed,
                     prepared,
                     &reflection,
                     twin.as_ref(),
-                )
+                );
+                admitted.issuer_can_mint_twin =
+                    paired || self.twin_reviewed(&prepared.clause, None);
+                admitted
             });
             let grant = match &call.facts.grant {
                 Some(g) => Some(VerifiedControllerGrant::verify(
@@ -1111,17 +1192,23 @@ impl Custodian {
                 });
             }
 
-            let decision = state
-                .admit(&verified, &passport, &context, &mut ledger, now)
-                .map_err(|error| {
-                    if (error.outcome == outside().outcome
-                        || error.reason == "contained request evidence missing")
-                        && let Some(planning) = &prepared.plan_error
-                    {
-                        return rtk_secrets::Error::new(planning.outcome.clone(), planning.reason);
-                    }
-                    error
-                });
+            let reserve = internal.filter(|_| {
+                !reserve_only && preflighted.as_ref().and_then(|p| p.internal).is_none()
+            });
+            let decision = if reserve.is_some() {
+                state.reserve_internal(&verified, &passport, &context, &mut ledger, now)
+            } else {
+                state.admit(&verified, &passport, &context, &mut ledger, now)
+            }
+            .map_err(|error| {
+                if (error.outcome == outside().outcome
+                    || error.reason == "contained request evidence missing")
+                    && let Some(planning) = &prepared.plan_error
+                {
+                    return rtk_secrets::Error::new(planning.outcome.clone(), planning.reason);
+                }
+                error
+            });
             let decision = decision.and_then(|admitted| {
                 use rtk_secrets::custody::{CryptoOutput, OutputDisposition};
                 if prepared.operation.is_some_and(|op| {
@@ -1211,6 +1298,7 @@ impl Custodian {
                                 stage: AttemptStage::Journaled,
                                 settlement_url: None,
                                 settlement_client: None,
+                                pair: None,
                             },
                         );
                     }
@@ -1234,6 +1322,20 @@ impl Custodian {
                             on_behalf_of: request.on_behalf_of,
                         },
                     );
+                    if let Some(digest) = reserve {
+                        txn.put_preflight(
+                            passport_key,
+                            Preflight {
+                                internal: Some(digest),
+                                cell: Some(cell_id),
+                                passport: passport_digest,
+                                handle: request.handle,
+                                command,
+                                at: now,
+                            },
+                        );
+                        return Ok(Admitted::Reserved);
+                    }
                     Ok(Admitted::Use(Box::new(admitted), bound))
                 }
                 Err(e)
@@ -1246,6 +1348,7 @@ impl Custodian {
                     txn.put_preflight(
                         passport_key,
                         Preflight {
+                            internal: None,
                             cell: Some(cell_id),
                             passport: passport_digest,
                             handle: request.handle,
@@ -1543,8 +1646,19 @@ impl Custodian {
         }
         let twin_gated = class == UseClass::Mediated(MraClass::Mra2) && record.twin.is_some();
         let result = if twin_gated {
-            self.twin_read(record, request, &prepared, &admitted, value, now)
+            match self
+                .twin_read(record, request, &prepared, &admitted, value)
                 .await
+            {
+                Ok(release @ Release::Ready(..)) => match self
+                    .deliver_into_cell(cell_id, record, output_provenance(class, false))
+                    .await
+                {
+                    Ok(()) => Ok(release),
+                    Err(error) => Ok(release.refused(error)),
+                },
+                other => other,
+            }
         } else {
             let check = self.release_check(record, &prepared).await?;
             let scrubber = release_scrubber(
@@ -1850,7 +1964,13 @@ impl Custodian {
         let stamp = admitted.count();
         let (signed, output, echo) = self
             .transact(|txn, _| {
-                let (output, echo) = release.decide(txn, record.lineage);
+                let (mut output, echo) = release.decide(txn, record.lineage);
+                if output.is_ok()
+                    && admitted.class() == UseClass::Mediated(MraClass::Mra2)
+                    && let Err(error) = self.check_pair_release(txn, record)
+                {
+                    output = Err(error);
+                }
                 if let Some(attempt) = attempt
                     && let Some(binding) = txn.attempt_mut(&attempt.key)
                 {
@@ -2520,10 +2640,7 @@ fn reserve_preflight_key(passport: &Signed<UseRequest>) -> Result<[u8; 32]> {
     passport
         .verify(&passport.statement.cell_key)
         .map_err(|_| Error::new(Outcome::SignatureInvalid, "reserve passport"))?;
-    Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
-        &passport.statement.cell_key,
-        &passport.statement.nonce,
-    ))?))
+    passport_id(&passport.statement)
 }
 
 /// A reservation step proceeds only for the exact passport, in its live cell, whose sequenced

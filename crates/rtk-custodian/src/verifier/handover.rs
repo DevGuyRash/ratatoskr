@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 pub struct Barrier {
     pub head: AnchoredHead,
     pub digest: TransitionDigest,
+    pub step: Option<Signed<super::AuthorizeRequest>>,
 }
 impl Statement for Barrier {
     fn statement_class(&self) -> StatementClass {
@@ -94,7 +95,10 @@ impl Custodian {
         &self,
         successor: VerifierSet,
     ) -> Result<(Signed<Barrier>, Certificate)> {
-        let durable = self.inner.durable.lock().await;
+        let mut durable = self.inner.durable.lock().await;
+        if durable.handover.is_none() {
+            self.refresh_deployment(&mut durable).await?;
+        }
         if let Some(reason) = &durable.halted {
             return Err(reason.clone().into());
         }
@@ -113,10 +117,44 @@ impl Custodian {
             },
         )?;
         let keys = self.inner.keys.clone();
+        let step = durable.step.clone();
         let signed = self
-            .compute(move || Signed::sign(Barrier { head, digest }, keys.device()))
+            .compute(move || Signed::sign(Barrier { head, digest, step }, keys.device()))
             .await??;
         Ok((signed, durable.certificate.clone()))
+    }
+
+    /// Fence ordinary transactions with the same compare-and-swap they use
+    /// to reserve a write. A crash from here on can resume only this barrier.
+    pub async fn reserve_handover(&self, begin: &Signed<Barrier>) -> Result<()> {
+        let mut durable = self.inner.durable.lock().await;
+        let b = begin.verify(&self.identity().statement_key)?;
+        let barrier = b.hash()?;
+        if !self.installed()
+            || durable.halted.is_some()
+            || b.head != *durable.anchor.head()
+            || durable.handover.is_some_and(|held| held != barrier)
+        {
+            return Err(Outcome::EpochStale.into());
+        }
+        if durable.handover.is_none() {
+            let expected = durable.head_record();
+            let mut head = expected.clone();
+            head.handover = Some(barrier);
+            self.inner
+                .store
+                .commit(Write {
+                    expected: Some(expected),
+                    head,
+                    puts: Vec::new(),
+                    deletes: Vec::new(),
+                    seeds: None,
+                    verifier: rtk_codec::to_vec(&durable.verifier)?,
+                })
+                .await?;
+            durable.handover = Some(barrier);
+        }
+        Ok(())
     }
 
     /// The role driver verifies the independent witness checkpoint before this call.
@@ -134,6 +172,7 @@ impl Custodian {
         let barrier = b.hash()?;
         let current = self.inner.verifier.as_ref().ok_or(Outcome::EpochStale)?;
         if durable.halted.is_some()
+            || durable.handover != Some(barrier)
             || !current.installed
             || old.set()? != current.set
             || b.head != *durable.anchor.head()
@@ -170,9 +209,12 @@ impl Custodian {
         verifier.adopt(&digest, &signers, true)?;
         let counter = self.next_counter(&durable);
         let write = Write {
-            expected: Some((b.head.sequence.0, b.head.fencing)),
+            expected: Some(durable.head_record()),
             head: HeadRecord {
                 anchored: b.genesis()?,
+                handover: None,
+                pending: None,
+                step: None,
                 counter,
                 certificate: Vec::new(),
             },

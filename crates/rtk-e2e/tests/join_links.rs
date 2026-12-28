@@ -300,7 +300,7 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
 async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (mut daemons, _broker, remote) = strangers(&env, &["", "", ""]).await;
-    let late = daemons.remove(2);
+    let mut late = daemons.remove(2);
     let guest = daemons.remove(1);
     let mut host = daemons.remove(0);
     let key = device_key(&mut host).await;
@@ -335,11 +335,12 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
         assert!(told.contains(said), "{said}: {told}");
     }
 
-    let redeem = |daemon: &Daemon| {
-        let file = daemon.state.path().join("captures/url");
+    let redeem_at = |daemon: &Daemon, name: &str, url: &str| {
+        let file = daemon.state.path().join("captures").join(name);
         support::private(&file, url.as_bytes());
         format!("@{}", file.display())
     };
+    let redeem = |daemon: &Daemon| redeem_at(daemon, "url", &url);
     let (status, output) = guest
         .run_cli(false, &["join", &redeem(&guest)], Some(b"yes\n"))
         .await;
@@ -382,6 +383,40 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
         .cli(&["join", "--accept-disclosure", &redeem(&late)], None)
         .await;
     assert!(!status.success(), "{refused}");
+
+    // Somebody thinks better of it while the creator decides, and stays out whatever that says.
+    let (status, told) = host.cli_human(&["invite", &id, "--link"]).await;
+    assert!(status.success(), "{told}");
+    let other = told
+        .split_once("rtk link get ")
+        .and_then(|(_, rest)| rest.split('`').next())
+        .unwrap();
+    let joining = redeem_at(&late, "second-url", told.lines().next().unwrap());
+    let joining = rtk(&late, &["join", "--accept-disclosure", &joining]).await;
+    let waiting = until("the second redeemer reaches the creator", async || {
+        let view = rtk(&host, &["link", "get", other]).await;
+        view["join"]["redeemers"].get(0).cloned()
+    })
+    .await;
+    let mut asked = json!({"space": space, "request": joining["request"]});
+    let seen = rtk(&late, &["request", "get", "--args", &asked.to_string()]).await;
+    assert_eq!(seen["status"]["state"], "submitted");
+    asked["reason"] = json!("changed my mind");
+    let ended = rtk(&late, &["request", "cancel", "--args", &asked.to_string()]).await;
+    assert_eq!(ended["outcome"], "not-admitted");
+    confirm(&host, &key, people[0], &waiting).await;
+    until("the creator said yes", async || {
+        let view = rtk(&host, &["link", "get", other]).await;
+        (view["join"]["redeemers"] == json!([])).then_some(())
+    })
+    .await;
+    late.restart().await;
+    rtk(&late, &["up", "--broker", &remote]).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let found = late.call::<ops::SpaceGet>(&SpaceRequest { space }).await;
+    assert!(!matches!(found.reply, Reply::Completed { .. }), "{found:?}");
+    let view = rtk(&host, &["link", "get", other]).await;
+    assert_eq!(view["join"]["guests"], json!([]));
 
     rtk(&host, &["link", "revoke", &link, "--remove-guests"]).await;
     until("the guest is out", async || {

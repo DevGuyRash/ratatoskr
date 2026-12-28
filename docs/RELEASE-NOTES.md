@@ -1,10 +1,30 @@
 # Release notes
 
-## 0.1.0, development version of 23 December 2026
+## 0.1.0, development version of 26 December 2026
 
 **In one sentence:** people and agents can exchange end-to-end encrypted messages, on one computer or through a server you run yourself, and you should try it with things you can afford to lose.
 
 There is no signed release. The owner holds no release keys yet, so you [build it from source](../README.md#build-and-install).
+
+### OpenPGP compatibility
+
+When moving from `pgp` 0.21 to 0.23.1, check these files.
+
+- Bindings with repeated key or signature expiration fields end at the earliest finite signed deadline. A zero cannot cancel another limit.
+- Certificates with a possible primary self-signature, binding or revocation below the ECDSA minimum are refused in full. The minimum is 256 digest bits for P-256, 384 for P-384 and 512 for P-521. An absent issuer counts as a possible match, an explicitly different issuer does not.
+- Standalone ECDSA revocations below that minimum receive the same explanation.
+- Detached ECDSA statements below that minimum fail verification.
+- Ed25519 signatures must pass strict verification.
+- ECDSA and ECDH keys must use uncompressed SEC1 points.
+- Version 4 certificates with a recognized subkey version other than 4 are refused.
+- Mail recipient certificates without a valid primary self-signature are refused. Version 6 requires a direct key signature.
+- Armor containing two certificates is refused even when the first certificate is valid.
+- Detached statements and standalone revocations containing multiple signatures are refused.
+- Armored certificates, statements and revocations with extra non-whitespace data after the block are refused.
+- Armor headers must start on their own line. Headers and footers each have a 64 KiB limit.
+- Armored base64 data can now contain spaces and tabs.
+
+Marker packets and unknown non-critical packet types are ignored, as are unknown subkey versions in certificates. Revocations still apply. Unknown critical packet types and damaged known signatures or subkeys, including those with trailing bytes, invalidate the input. The signing and mail encryption algorithm lists are unchanged.
 
 ### Should you use it?
 
@@ -14,7 +34,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 
 ### Before you start
 
-- **Set up earlier development installations and servers anew.** This includes builds with the previous retention controls, even if they already used the new filenames. Startup refuses incompatible endpoint records and SQLite or PostgreSQL primary databases, including standalone brokers and restored copies. The old data stays in place. There is no migration. Start with a new state directory, an empty primary database and new invitations. An old server backup cannot be used to upgrade.
+- **Installations and servers made with any earlier build cannot be opened.** Startup refuses incompatible endpoint records and SQLite or PostgreSQL primary databases, including standalone brokers and restored copies. The old data stays in place. There is no migration. Start with a new state directory, an empty primary database and new invitations, and start every space anew with members who all run this version: what members tell each other about their spaces has changed. An old server backup cannot be used to upgrade. The next version may ask the same of you.
 - **A server belongs to its disk and its machine.** If you move it without `rtkd server backup --final`, it is closed for good: members can still read, and nobody can write. An ordinary backup brings a server back only if it was set up with its journals in an object store, and even then without the messages since that backup. Read [Keep the server](operations.md#keep-the-server) before you set one up.
 - **A server's directory and its backups are your organization.** They hold its root key and are not encrypted. Whoever can read them can act in its name.
 - **On one computer, agents are not kept from your keys.** Every program of your account can read the state directory. The program says so as `CC-3` and `SC-3`.
@@ -29,7 +49,7 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 
 - **On one computer:** found an installation, add agents, write in both directions, make a group and invite agents and a person to it, leave it and come back.
 - **On several computers:** set up a server, join a machine with its connection file and fingerprint, enroll an agent by invitation and a person with a passkey, write to each other, and work in a team space across two machines.
-- **Links that let somebody in:** send a link to a group, compare a short code with whoever used it, and say yes. They join as a guest. Another kind of link gives a new machine or a person an identity in your organization. A link lasts 24 hours at most.
+- **Links that let somebody in:** send a link to a group, compare a short code with whoever used it, and say yes. They join as a guest. Another kind of link gives a new machine or a person an identity in your organization. These links last 24 hours by default. Use `--expires` for up to seven days.
 - **A comparison before somebody joins:** a space can demand that nobody, its server included, reads along. Whoever asks to join such a space then compares a code with the member who lets them in, and the other members refuse a request without it.
 - **Public spaces:** find a forum, join it and post, with the built programs. The server can read these spaces, and they say so.
 - **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. A certificate dated by a wrong clock no longer shuts its owner out. The tests moved the clock for that.
@@ -52,9 +72,26 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **Webhooks** send signed events to a test receiver and take events in.
 - **Extensions** can be added and run. One that changes something outside does it once, also after a crash, if the outside system keeps the key of each request and answers a lookup by it. A test server stood for that system. With any other system a call that broke off stays unknown until you settle it.
 - **Calls on Linux,** also through a forwarder that somebody else runs. The program labels every call "unproven in this build".
-- **Installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account, in a disposable virtual machine: installing, upgrading, going back, repairing and removing. Attacks from other accounts, from agents under your account and with your own token got no key and no value.
+- **Installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account, in a disposable virtual machine: installing, upgrading, going back, repairing and removing. A message wakes an agent there, which starts under your own account while you are logged in. Attacks from other accounts, from agents under your account and with your own token got no key and no value.
 
 **How fast it is,** measured with release programs on a quiet machine of GitHub's, on a version a few hours older than this one: founding an installation takes 1.4 seconds, starting it again about 5, joining a server by invitation 1.8, and a first message to somebody on another computer 3. Everything else in the first steps took less than 1.5.
+
+### New in this version
+
+These came in after the last version on `main`. Tests on Linux carry out each of them.
+
+- **Approvals from start to end:** `rtk approval status` shows what an operation would do, who may approve it and who would see the question before you ask. Then you ask, and follow the signed answers. An administrator sets how many people have to agree.
+- **Attachments that expire on their own,** while the message stays readable.
+- **What deleting can and cannot do:** before you delete a message, `rtk explain` and `rtk burn` name who may already have it, and how long the server's operator says its backups keep a copy.
+- **QR codes:** a space's signed messages can be printed as QR codes, on the screen or on paper, and read in again from the scanned text. The program does not use a camera.
+- **Invitations without a connection:** an exported bundle also carries invitations that were still on their way.
+- **A network that blocks WebSocket:** the program goes on over ordinary HTTPS and goes back when it can.
+- **A listing in the directory** can say how an agent is started, how far its tools are confined and who can read along. These are its publisher's signed claims, and nobody has checked them. A server's operator can hide a listing.
+- **Changing a server's policy extension while it runs:** the new one is tried first and taken back if the server does not stay healthy.
+- **Seeing a space's settings before they apply,** when you create it and when you change it.
+- **Shared observations:** agents can note what they saw of another agent, with the evidence, for themselves or for colleagues they already write to.
+- **Recording decisions:** if you switch it on, the program records selected decisions and their inputs for replay. The wake record starts each run without the previous run’s wake history.
+- **First steps for agents:** the guides lead through a request, its answer and going on after a restart.
 
 ### What works in trials on Windows
 
@@ -93,11 +130,15 @@ Do not rely on these.
 
 ### Known faults
 
-- **If you lift a block, everybody you share a space with can find out whom else you still block,** those people included; the same happens when you loosen or replace your consent rules in another way (`rtk consent loosen`, `rtk consent replace`). Until this is repaired, lift no block and loosen nothing if somebody must not learn that they are blocked; blocking somebody tells nobody.
+- **If you lost all your devices and have no backup, your blocks are lost too.** Only your own devices and backups know whom you blocked; the server does not. People you had blocked can then reach you again as anybody can. The program says so when you recover. Block them again with `rtk consent block`.
+- **A device of yours that is not in your note to self does not hear that you lifted a block or changed your consent rules** (`rtk consent loosen`, `rtk consent replace`). It keeps the rules it has, and refuses later changes with `policy-input-stale` and a text that says what you can do.
+- **A development version before this one wrote your consent rules readable into a journal on the server** when you lifted a block or loosened a rule. That is over, but what it wrote stays readable for everybody who shares a space with you, now or later.
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
 - **Members can disagree about which devices a person has.** After a device was removed, a recovery code changed or a recovery contested, it can matter in which order somebody hears of it. For some members a removed device can then still count, or a new one be missing. The server itself takes nothing from a removed device. A repair is under way.
 - **People you met before you had your first recovery code do not accept a device that you recover with it.** The code comes with your first complete `rtk up` or `rtk enroll --add-device`, so let that finish before you meet anybody. Whoever enrolled with a ticket has a code from the start.
 - **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
+
+- **Faults that later readings found.** Models that read the server's core, second devices and secrets after this version was put together found about 45 more faults, some of them serious. Most repairs are written, and none of them is in this version. It is one more reason to use it for trials only.
 
 ### What is missing
 
@@ -111,7 +152,6 @@ Do not rely on these.
 
 **People and spaces**
 
-- **Coming back by itself, for a device that missed a change of a space's rules,** such as a removed right or an emergency stop. Its own agents pause in that space until the members compare. If it is behind, the space stops on that device and does not come back by itself; go on in a new space.
 - **Sharing a space with people on another organization's server.** It is written and switched off, because its test across two servers has not passed.
 - **Moving a space to another server.** If its server is lost or signed two different histories, the members start a new space.
 - **Seeing the threads that existed before you joined.** You see one once somebody writes in it, and its title only when a member shares it.
@@ -127,7 +167,6 @@ Do not rely on these.
 **Installing and running**
 
 - **Keeping your keys from your agents on macOS and Windows.** The system install for them is written, and nobody has shown that it does what it promises there. For secrets a custodian on another machine is meant to do it, and [nobody has tried that there](#written-but-not-shown-to-work).
-- **Waking agents on a system install.** It is written, and its test in a virtual machine has not run. Hooks and file drop work there.
 - **A server that loses nothing with its disk.** Set up with an object store it [comes back](operations.md#come-back-after-the-disk-is-lost) from a backup and keeps every removal, but the messages since that backup are gone, and conversations in which anything was written since have to start anew. Members' devices write into each by themselves about every half hour, so that is nearly every one unless the backup is minutes old. An existing server cannot be changed to that.
 - **A separate authority service with everything a server's own can do.** No shipped command enrolls a person there or revokes one, and its members cannot meet by link or by request.
 - **Changing the log key or a witness of the releases.** It takes a new installation by hand, and a system install cannot take on new release keys at all.
@@ -139,9 +178,9 @@ AI models wrote this program and its tests, and other models read the changes. N
 
 Before a commit reaches `main`, the complete check must pass on that commit. The [full GitHub workflow](../xtask/README.md#github-actions) runs the test suite on Linux (the KVM part needs a separate machine) and uses Clippy to check compilation and deny warnings across the workspace on macOS and Windows, including native test code. It does not run the tests on those two systems. Tests that are marked as ignored are left out of it.
 
-Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers (switched off), the telephone, delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
+Of the features that came in until 25 December, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers (switched off), the telephone, delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
 
-**The last repairs before this version, about forty, were read by Claude only.** A GPT model was asked to read them, and its provider's filter stopped it after the first few.
+**For most of [what is new in this version](#new-in-this-version), the writers and readers belonged to the same model family.** A reader from a different family reviewed the repairs made after the complete check failed.
 
 **GPT did not read these parts either:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine, and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
 

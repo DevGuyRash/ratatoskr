@@ -297,6 +297,7 @@ async fn give(
         origin: IngestOrigin::Generate,
         declared_entropy_bits: Some(256),
         policy: custodian::PolicyBundle {
+            pair: None,
             policy,
             root: None,
             relays: vec![],

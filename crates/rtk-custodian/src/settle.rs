@@ -63,6 +63,14 @@ pub(crate) fn external(key: &ExtKey) -> String {
     data_encoding::HEXLOWER.encode(&key.0)
 }
 
+/// A pair has one journal permit but two independently closable issuer requests.
+pub(crate) fn companion_key(key: ExtKey) -> Result<ExtKey> {
+    Ok(ExtKey(rtk_proto::tagged_digest(
+        "ratatoskr.secret.twin-redemption/1",
+        &key,
+    )?))
+}
+
 /// Whether `url` is an HTTPS endpoint of the issuer at `token_url`: the key goes to nobody else.
 pub fn closes_at_issuer(url: &str, token_url: &str) -> bool {
     let (Ok(close), Ok(token)) = (
@@ -228,6 +236,77 @@ impl Custodian {
             Some(Closure::Unknown) => false,
             Some(Closure::Issued) => true,
         };
+        let pair = self
+            .read(|state, _| Ok(state.attempts.get(&ext_key.0).and_then(|b| b.pair.clone())))
+            .await?;
+        let end = if let Some(pair) = &pair {
+            let mut results = [pair.first_closed, pair.second_closed];
+            for (index, key) in [ext_key, companion_key(ext_key)?].into_iter().enumerate() {
+                if results[index].is_some() {
+                    continue;
+                }
+                let end = self
+                    .close_one(
+                        key,
+                        settlement_url,
+                        client_id,
+                        issued
+                            || if index == 0 {
+                                pair.first_issued
+                            } else {
+                                pair.second_issued
+                            },
+                    )
+                    .await?;
+                if end == ExchangeEnd::Unknown {
+                    continue;
+                }
+                self.transact(|txn, _| {
+                    let pair = txn
+                        .attempt_mut(&ext_key.0)
+                        .and_then(|b| b.pair.as_mut())
+                        .ok_or_else(|| Error::policy("missing pair attempt"))?;
+                    if index == 0 {
+                        pair.first_closed = Some(end)
+                    } else {
+                        pair.second_closed = Some(end)
+                    }
+                    Ok(())
+                })
+                .await?;
+                results[index] = Some(end);
+            }
+            if results.contains(&None) {
+                return Ok(ExchangeEnd::Unknown);
+            }
+            if results.contains(&Some(ExchangeEnd::Revoked)) {
+                ExchangeEnd::Revoked
+            } else {
+                ExchangeEnd::NeverIssued
+            }
+        } else {
+            self.close_one(ext_key, settlement_url, client_id, issued)
+                .await?
+        };
+        if (issued || pair.is_some()) && end == ExchangeEnd::Revoked {
+            self.transact(|txn, _| {
+                if let Some(binding) = txn.attempt_mut(&ext_key.0) {
+                    binding.stage = AttemptStage::ExchangeRevoked;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(end)
+    }
+
+    async fn close_one(
+        &self,
+        ext_key: ExtKey,
+        settlement_url: &str,
+        client_id: &str,
+        issued: bool,
+    ) -> Result<ExchangeEnd> {
         let network = self
             .network(None)
             .ok_or_else(|| Error::new(Outcome::CapabilityAbsent, "no network configured"))?;
@@ -270,15 +349,6 @@ impl Custodian {
             },
             _ => ExchangeEnd::Unknown,
         };
-        if issued && end == ExchangeEnd::Revoked {
-            self.transact(|txn, _| {
-                if let Some(binding) = txn.attempt_mut(&ext_key.0) {
-                    binding.stage = AttemptStage::ExchangeRevoked;
-                }
-                Ok(())
-            })
-            .await?;
-        }
         Ok(end)
     }
 }

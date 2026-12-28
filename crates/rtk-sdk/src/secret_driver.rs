@@ -28,6 +28,18 @@ pub async fn verify(
     message: MessageRef,
     source: Option<&crate::KtSource>,
 ) -> Result<Delivery> {
+    // The endpoint can check a carried gift's signed standing, but the
+    // custodian needs its own reader in the space bound into the seal.
+    if message.space != given.space
+        && !sdk
+            .run(move |ctx| {
+                Ok(crate::space::find(ctx.tx, given.space)?
+                    .is_some_and(|record| record.is_followed()))
+            })
+            .await?
+    {
+        return Err(Outcome::UnsupportedForRecipient.into());
+    }
     // One sealed before this custodian rotated its key is still its own (§4.5).
 
     let mut own = vec![identity.custodian_key];
@@ -103,6 +115,17 @@ pub async fn verify(
     sdk.secret_consented(message, uses).await?;
     // Fellow recipients sign the reservations of a sequenced budget.
     let mut relay_signers = Vec::new();
+    if let Some(delivery) = &bundle.pair {
+        let key = delivery.proof.statement.source;
+        let signer = sdk
+            .custodian_statement_key(gift.creator, key, source)
+            .await?;
+        delivery
+            .proof
+            .verify(&signer)
+            .map_err(|_| SdkError::Outcome(Outcome::SignatureInvalid))?;
+        relay_signers.push((key, signer));
+    }
     let mut sources = vec![(gift.creator, Some(gift.device))];
     if let Some(root) = &bundle.root {
         let mut parent = root;
@@ -142,6 +165,9 @@ pub async fn verify(
         }
     }
     if policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
+        if message.space != gift.space {
+            return Err(Outcome::SecretBudgetUnreachable.into());
+        }
         for named in &policy.recipients {
             let named_key = rtk_crypto::X25519Public::from_bytes(named.custodian.0);
             if own.contains(&named_key) {
@@ -346,6 +372,36 @@ where
     Err(Outcome::PolicyInputStale.into())
 }
 
+/// Recovery and the original caller race safely on the same outbox binding.
+pub async fn queue_copy(
+    sdk: &crate::Endpoint,
+    space: rtk_types::SpaceId,
+    copy: &rtk_custodian::protocol::RelayCopy,
+) -> Result<Option<crate::OutboxId>> {
+    let (request, intent) = (copy.request, copy.intent);
+    if let Some(id) = sdk
+        .inspect(move |ctx| crate::outbox::submission(ctx, space, request, intent, true))
+        .await?
+    {
+        return Ok(Some(id));
+    }
+    let Some(payload) = copy
+        .payload
+        .as_ref()
+        .filter(|p| p.handle.expiry() > sdk.now())
+    else {
+        return Ok(None);
+    };
+    let info = sdk.space_info(space).await?;
+    let mut compose = crate::Compose::new(
+        space,
+        info.main_thread,
+        rtk_proto::Payload::Secret(payload.clone()),
+    );
+    compose.burn = Some(sdk.secret_burn(space, payload.handle.expiry()).await?);
+    sdk.requeue_relay(compose, request, intent).await.map(Some)
+}
+
 /// Retry signed posts left by a lost use reply. Acknowledge only durable outbox entries.
 pub async fn drain_uses(
     endpoint: &Endpoint,
@@ -380,6 +436,28 @@ pub async fn drain_uses(
                 .seq
                 .checked_add(1)
                 .ok_or(Outcome::Malformed)?;
+            if matches!(
+                entry.statement.event,
+                rtk_custodian::LedgerEvent::Relay { .. }
+            ) {
+                match gate
+                    .ask(GateCall::RelayCopy {
+                        principal,
+                        lookup: rtk_custodian::protocol::RelayLookup::Entry(entry.statement.seq),
+                    })
+                    .await?
+                {
+                    GateAnswer::RelayCopy(Some(copy)) => {
+                        if let Err(error) = queue_copy(endpoint, scope.space, &copy).await {
+                            failed = Err(error);
+                            continue;
+                        }
+                    }
+                    GateAnswer::RelayCopy(None) => {}
+                    GateAnswer::Refused(outcome) => return Err(outcome.into()),
+                    _ => return Err(Outcome::Malformed.into()),
+                }
+            }
             match queue_ledger(endpoint, scope.space, &entry).await {
                 Ok(_) => sequences.push(entry.statement.seq),
                 Err(error) => failed = Err(error),

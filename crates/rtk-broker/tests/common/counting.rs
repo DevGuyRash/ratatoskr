@@ -43,6 +43,22 @@ fn hold_scope(
     (entered, release)
 }
 
+/// A call that waits to begin a transaction, until it has it or is given up.
+struct Waiter<'a>(&'a Mutex<Vec<Scope>>, Scope);
+impl<'a> Waiter<'a> {
+    fn new(waiters: &'a Mutex<Vec<Scope>>, scope: Scope) -> Self {
+        waiters.lock().unwrap().push(scope);
+        Self(waiters, scope)
+    }
+}
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let mut waiters = self.0.lock().unwrap();
+        let own = waiters.iter().position(|scope| *scope == self.1);
+        waiters.swap_remove(own.unwrap());
+    }
+}
+
 struct PageStall {
     before: bool,
     space: SpaceId,
@@ -57,6 +73,12 @@ struct RegisterStall {
     released: tokio::sync::oneshot::Receiver<()>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct StandingReads {
+    pub count: usize,
+    pub task: Option<tokio::task::Id>,
+}
+
 #[derive(Clone)]
 pub struct Counting<S> {
     inner: S,
@@ -68,7 +90,7 @@ pub struct Counting<S> {
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
     index_reads: Arc<Mutex<usize>>,
-    standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
+    standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, StandingReads>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
     appended_stall: Arc<Mutex<Option<ScopeStall>>>,
@@ -80,6 +102,8 @@ pub struct Counting<S> {
     begin_stall: Arc<Mutex<Option<ScopeStall>>>,
     state_stall: Arc<Mutex<Option<(DedupKey, ScopeStall)>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
+    begin_waiters: Arc<Mutex<Vec<Scope>>>,
+    begun_stall: Arc<Mutex<Option<(tokio::task::Id, ScopeStall)>>>,
     refused_fences: Arc<Mutex<Vec<SpaceId>>>,
 }
 
@@ -107,7 +131,9 @@ impl<S> Counting<S> {
             begin_stall: Arc::default(),
             state_stall: Arc::default(),
             register_failure: Arc::default(),
+            begin_waiters: Arc::default(),
             refused_fences: Arc::default(),
+            begun_stall: Arc::default(),
         }
     }
 
@@ -131,11 +157,24 @@ impl<S> Counting<S> {
     pub fn revocation_reads(&self) -> (usize, usize) {
         (
             *self.index_reads.lock().unwrap(),
-            self.standing_reads.lock().unwrap().values().sum(),
+            self.standing_reads
+                .lock()
+                .unwrap()
+                .values()
+                .map(|reads| reads.count)
+                .sum(),
         )
     }
 
+    pub fn allow_standing(&self) {
+        *self.unavailable.lock().unwrap() = None;
+    }
+
     pub fn standing_reads(&self, scope: Scope) -> usize {
+        self.standing(scope).count
+    }
+
+    pub fn standing(&self, scope: Scope) -> StandingReads {
         self.standing_reads
             .lock()
             .unwrap()
@@ -293,6 +332,28 @@ impl<S> Counting<S> {
         let pair = hold_scope(&next, scope);
         *self.state_stall.lock().unwrap() = next.into_inner().unwrap().map(|stall| (key, stall));
         pair
+    }
+
+    /// Hold the transaction of this task after it starts.
+    pub fn hold_begun(
+        &self,
+        scope: Scope,
+        task: tokio::task::Id,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let stall = Mutex::default();
+        let held = hold_scope(&stall, scope);
+        let stall = stall.into_inner().unwrap();
+        *self.begun_stall.lock().unwrap() = stall.map(|stall| (task, stall));
+        held
+    }
+
+    /// How many calls wait to begin a transaction about `scope`.
+    pub fn begin_waiters(&self, scope: Scope) -> usize {
+        let waiters = self.begin_waiters.lock().unwrap();
+        waiters.iter().filter(|waiting| **waiting == scope).count()
     }
 
     pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
@@ -652,7 +713,17 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
             }
             return Err(StoreError::Refused(outcome));
         }
-        self.inner.begin_apply(kind, scope, lease).await
+        let waiter = Waiter::new(&self.begin_waiters, scope);
+        let begun = self.inner.begin_apply(kind, scope, lease).await?;
+        drop(waiter);
+        let stall = self.begun_stall.lock().unwrap().take_if(|(task, pending)| {
+            pending.scope == scope && tokio::task::try_id() == Some(*task)
+        });
+        if let Some((_, stall)) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        Ok(begun)
     }
 
     async fn revocations(
@@ -677,12 +748,12 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         scope: Scope,
         keys: [DedupKey; 2],
     ) -> StoreResult<bool> {
-        *self
-            .standing_reads
-            .lock()
-            .unwrap()
-            .entry(scope)
-            .or_default() += 1;
+        {
+            let mut reads = self.standing_reads.lock().unwrap();
+            let last = reads.entry(scope).or_default();
+            last.count += 1;
+            last.task = tokio::task::try_id();
+        }
         if *self.unavailable.lock().unwrap() == Some(scope) {
             return Err(StoreError::Refused(Outcome::JournalUnavailable));
         }

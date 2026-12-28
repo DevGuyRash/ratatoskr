@@ -1409,6 +1409,7 @@ async fn receipts_beside_a_refusal(env: Env) {
             space,
             epoch: 0,
             policy: rtk_broker::policy::SpacePolicy::new_private(alice.id.principal),
+            retention: None,
         };
         open_or_refusal::<rtk_broker::wire::SpaceCreated>(&alice.call(&create).await).unwrap();
         refusing.push(create.space);
@@ -1718,6 +1719,7 @@ async fn doubt_about_listed(env: Env) {
             space,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
@@ -3598,6 +3600,7 @@ async fn peer_upgrade_deadline(env: Env) {
         &[&env.org.anchor, &foreign.anchor],
         "handshake_timeout_ms = 500",
     );
+    common::carry_tenure(&env.path(&site.stores.state), config.parent().unwrap());
     let process = Process::spawn(&config, None, false).await;
     stalled().await;
     let fake = FakePeer::connect(&site, &ca, &cert, key, None).await;

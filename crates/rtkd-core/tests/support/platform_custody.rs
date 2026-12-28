@@ -393,6 +393,7 @@ impl Custody {
                     origin: IngestOrigin::Import,
                     declared_entropy_bits: Some(128),
                     policy: PolicyBundle {
+                        pair: None,
                         policy: policy.clone(),
                         root: None,
                         relays: vec![],

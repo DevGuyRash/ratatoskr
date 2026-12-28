@@ -17,11 +17,39 @@ pub(super) async fn dispatch(
     match request {
         Request::CustodianGet(_) => {}
         Request::CustodianRotate(input) => {
+            context.require_secret_owner().await?;
             let present = hex(&info.identity.custodian_key);
             let replace = input.replace.unwrap_or_else(|| present.clone());
             if replace == present {
+                let _exclusive = crate::secret_state::ROTATION.write().await;
+                let current = custodian.describe().await?;
+                if current.identity.custodian_key != info.identity.custodian_key {
+                    return Err(Error::refused(
+                        Outcome::CasConflict,
+                        "custodian key changed during rotation",
+                    ));
+                }
+                let mut directories = context.agents.rotation_directories().await?;
+                directories.push((runtime.principal(), context.state_dir.clone()));
+                let mut unopened = Vec::new();
+                let mut bytes = 0;
+                for (principal, state) in directories {
+                    crate::secret_state::unopened(
+                        &state,
+                        info.identity.custodian_key,
+                        &mut unopened,
+                        &mut bytes,
+                    )
+                    .map_err(|error| Error::Explained {
+                        outcome: error.outcome(),
+                        reason: format!(
+                            "Cannot collect sealed secrets for {principal}: {}",
+                            error.reason().unwrap_or("unreadable agent state")
+                        ),
+                    })?;
+                }
                 custodian.provision(&runtime).await?;
-                info = custodian.rotate(&runtime).await?;
+                info = custodian.rotate(&runtime, unopened).await?;
             } else if !info.identity.earlier.iter().any(|key| hex(key) == replace) {
                 return Err(Error::refused(
                     Outcome::NotFound,

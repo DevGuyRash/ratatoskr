@@ -9,6 +9,12 @@ use rtk_proto::{Payload, SealedBody, SecretPayload};
 use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId};
 
 impl Endpoint {
+    /// Check S1 authority without disclosing the message or queueing a transfer.
+    pub async fn check_secret_forward(&self, source: MessageRef) -> Result<()> {
+        self.inspect(move |ctx| carried(ctx, source).map(|_| ()))
+            .await
+    }
+
     /// Forward the `secret` message `source` unchanged into `thread` of `space`: its handle, every
     /// envelope (each sealed to a recipient's custodian key, which this endpoint cannot open) and
     /// the creator-signed policy. Handing a secret onward needs `secret:share` where it is
@@ -23,6 +29,7 @@ impl Endpoint {
         thread: ThreadId,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
+            crate::withdrawal::require_named(ctx.tx, "secret.s1")?;
             let (payload, burn) = carried(ctx, source)?;
             let target = crate::space::roster(ctx, space)?;
             if payload.envelopes.is_empty()
@@ -33,9 +40,35 @@ impl Endpoint {
             {
                 return Err(Outcome::NotAdmitted.into());
             }
-            let mut compose = Compose::new(space, thread, Payload::Secret(payload));
+            let mut recipients = std::collections::BTreeSet::new();
+            for member in target
+                .iter()
+                .filter(|m| payload.envelopes.iter().any(|e| e.device == m.device))
+            {
+                crate::secret_consent::require_recipient(ctx, member.principal)?;
+                recipients.insert(member.principal);
+            }
+            let mut compose = Compose::new(space, thread, Payload::Secret(payload.clone()));
             compose.burn = Some(burn);
-            crate::outbox::queue(ctx, compose)
+            let sent = crate::outbox::queue(ctx, compose)?;
+            if source.space != space {
+                crate::derivation::disclose_object_locally(
+                    ctx,
+                    crate::derivation::LocalDisclosure {
+                        space: source.space,
+                        path: rtk_proto::DisclosurePath::SecretCarry,
+                        recipient_class: rtk_proto::RecipientClass::Custodian,
+                        host_operated: false,
+                        expiry: Some(payload.handle.expiry()),
+                        operation: "secret.forward",
+                    },
+                    rtk_proto::DisclosedObject::Message(source),
+                    &source,
+                    &(space, &recipients),
+                )?;
+                crate::secret_proof::carry(ctx, &payload, space, recipients)?;
+            }
+            Ok(sent)
         })
         .await
     }

@@ -78,6 +78,7 @@ impl DelegatedEndpoint {
         }
         self.endpoint
             .run(move |ctx| {
+                crate::withdrawal::require_named(ctx.tx, "reach.r1")?;
                 for thread in &threads {
                     crate::delegate::require(
                         ctx,
@@ -115,6 +116,7 @@ impl DelegatedEndpoint {
     ) -> Result<PreparedGatewayRead> {
         self.endpoint
             .run_changed(move |ctx| {
+                crate::withdrawal::require_named(ctx.tx, "reach.r1")?;
                 recipients.validate()?;
                 let body =
                     match content(ctx, message, &recipients.gateway, crate::delegate::require)? {
@@ -191,14 +193,15 @@ impl crate::Endpoint {
             }
             let body = crate::receive::held_body(ctx.tx, &held)?;
             let author = crate::reshare::decides(&body, held.sender)?;
-            let decided: Option<rtk_policy::ConsentProjection> = ctx.tx.get(
-                crate::derivation::CONSENT,
-                &rtk_codec::to_vec(&(message.space, author))?,
-            )?;
+            let decided = crate::derivation::projection(ctx, message.space, author)?;
             let Some(decided) = decided else {
                 return Ok(None);
             };
-            Ok((body.derivative_policy.snapshot == DerivativeValue::Allow
+            Ok((crate::derivation::relaxed(ctx, message, author, None)?
+                .as_ref()
+                .unwrap_or(&body.derivative_policy)
+                .snapshot
+                == DerivativeValue::Allow
                 && decided.value == DerivativeValue::Allow
                 && crate::space::roster(ctx, message.space)?
                     .iter()
@@ -214,6 +217,7 @@ impl crate::Endpoint {
         declaration: Declaration,
     ) -> Result<rtk_links::machine::ActionFacts> {
         self.run(move |ctx| {
+            crate::links::require_level(ctx.tx, rtk_types::LinkLevel::L3)?;
             crate::facts::require_fresh_in(ctx, declaration.space)?;
             let marks = crate::facts::marks_in(ctx, declaration.space)?;
             let active = crate::receive::verdict(crate::facts::device_key(
@@ -249,6 +253,7 @@ impl crate::Endpoint {
         self.run_changed(move |ctx| {
             recipients.validate()?;
             let principal = ctx.principal()?;
+            crate::links::require_level(ctx.tx, rtk_types::LinkLevel::L3)?;
             crate::facts::require_fresh_in(ctx, declaration.space)?;
             let marks = crate::facts::marks_in(ctx, declaration.space)?;
             if declaration

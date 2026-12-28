@@ -460,6 +460,13 @@ pub fn broker_directory(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
 }
 
+/// Start a second fixture holder of the same journals with the generation its predecessor
+/// actually took. Leave their local logs and subsequent tenure records independent.
+pub fn carry_tenure(previous: &Path, next: &Path) {
+    broker_directory(next);
+    std::fs::copy(previous.join("generation"), next.join("generation")).unwrap();
+}
+
 /// Write an owner-only file in this fixture.
 pub fn private_file(path: &Path, bytes: &[u8]) {
     let mut file = match rtk_crypto::private_fs::create(path) {
@@ -516,6 +523,8 @@ pub struct Start {
     pub embedded: bool,
     /// One node of several over the same PostgreSQL stores, with the leases they share.
     pub node: bool,
+    /// The operator dates checkpoints for a log without independent witnesses.
+    pub member_operated_log: bool,
     pub push: Option<Arc<dyn PushDispatcher>>,
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
@@ -555,6 +564,7 @@ impl Default for Start {
             restored: false,
             embedded: false,
             node: false,
+            member_operated_log: false,
             push: None,
             trust: None,
             clock: None,
@@ -950,7 +960,7 @@ impl Env {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let keys = BrokerKeys::from_seed(&seed, "rtk.broker.kt").unwrap();
+        let keys = BrokerKeys::from_seed(&seed, rtk_broker::KT_KEY_NAME).unwrap();
         let clock = match &options.clock {
             Some(clock) => clock.clone() as Arc<dyn rtk_env::Clock>,
             None => Arc::new(rtk_env::SystemClock),
@@ -996,6 +1006,13 @@ impl Env {
         .restored(options.restored)
         .embedded(options.embedded)
         .postgres(postgres);
+        let broker = if options.member_operated_log {
+            broker
+                .member_operated_log(true)
+                .kt_origin(rtk_broker::KT_ORIGIN)
+        } else {
+            broker
+        };
         let broker = match options.metadata {
             Some(policy) => broker.metadata_extension(policy),
             None => broker,
@@ -2236,8 +2253,8 @@ impl Spec {
 type Heads = BTreeMap<(SpaceId, DeviceId), (u64, ChainLink)>;
 static HEADS: std::sync::Mutex<Heads> = std::sync::Mutex::new(BTreeMap::new());
 
-/// Continue the sender's chain when `reply` accepts `frame`. [`Client::call`] does so by itself;
-/// a test that sends frames and awaits their responses apart has to.
+/// Remember the message or commit in `frame` as the last of its sender if `reply` accepted it. The
+/// next [`header`] of that sender follows it.
 pub fn accepted_header(frame: &Frame, reply: &Frame) {
     if reply.open::<SendAccepted>().is_err() {
         return;
@@ -2601,6 +2618,7 @@ pub async fn create_space(client: &mut Client) -> SpaceId {
             space,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<SpaceCreated>(&reply).unwrap();
@@ -2695,6 +2713,18 @@ pub async fn space_with(owner: &mut Client, members: &mut [&mut Client]) -> (Spa
         );
     }
     (space, added)
+}
+
+/// Wait until somebody reached `pause`, which blocks a thread of the runtime there. That may be the
+/// thread that would have watched the timers and sockets next. So this waits without either, on the
+/// test's own thread, and then wakes another one to watch them.
+pub async fn paused(pause: &rtk_env::failpoints::Pause) {
+    let deadline = std::time::Instant::now() + WAIT;
+    while !pause.entered() {
+        assert!(std::time::Instant::now() < deadline, "nobody paused");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    tokio::spawn(async {}).await.unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------

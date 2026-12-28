@@ -20,9 +20,18 @@ const INFO: &[u8] = b"ratatoskr.daemon.secret-policy-issuer";
 static WRITERS: std::sync::Mutex<BTreeMap<SecretHandleId, Weak<tokio::sync::Mutex<()>>>> =
     std::sync::Mutex::new(BTreeMap::new());
 
+/// Rotation takes the exclusive side from inventory through the key change.
+/// All ordinary writers can still proceed independently.
+pub(crate) static ROTATION: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Hold the writer lock of one secret's record across the custodian and broker calls of its
 /// ceremony or reveal. Writers of other secrets, and every other proposal, never wait on it.
-pub(crate) async fn lock(handle: SecretHandleId) -> tokio::sync::OwnedMutexGuard<()> {
+pub(crate) async fn lock(
+    handle: SecretHandleId,
+) -> (
+    tokio::sync::RwLockReadGuard<'static, ()>,
+    tokio::sync::OwnedMutexGuard<()>,
+) {
     let writer = {
         let mut writers = WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
         writers.retain(|_, writer| writer.strong_count() > 0);
@@ -35,7 +44,8 @@ pub(crate) async fn lock(handle: SecretHandleId) -> tokio::sync::OwnedMutexGuard
             }
         }
     };
-    writer.lock_owned().await
+    let guard = writer.lock_owned().await;
+    (ROTATION.read().await, guard)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -80,6 +90,10 @@ pub(crate) struct Record {
     /// to have created none (§10.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchanging: Option<Exchanging>,
+    /// A rotation settled without a credential. Its generation is still
+    /// reserved, but the proposal can no longer be activated (§7.11, §10.6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spent_rotation: bool,
     /// Installed exchanges whose sealed recovery copies still need acknowledgement.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retire_exchanges: Vec<rtk_types::RequestId>,
@@ -106,6 +120,11 @@ pub(crate) struct Activation {
 }
 
 impl Record {
+    /// Whether a proposal has expired or its code has already been spent.
+    pub(crate) fn rotation_lapsed(&self, now: rtk_types::Timestamp) -> bool {
+        self.spent_rotation || self.proposal.expiry <= now
+    }
+
     /// What its standing is asked with.
     pub(crate) fn gift(&self) -> Result<rtk_sdk::SecretGift> {
         let authority = self
@@ -343,6 +362,56 @@ fn proposals(state: &Path) -> impl Iterator<Item = Result<Record>> {
     })
 }
 
+/// Keep the sealed copy until first use. In particular a local custodian
+/// may only accept it later, for a confined execution cell.
+pub(crate) fn unopened(
+    state: &Path,
+    key: rtk_crypto::X25519Public,
+    copies: &mut Vec<(UsePolicy, SecretEnvelope)>,
+    bytes: &mut usize,
+) -> Result<()> {
+    // A missing agent directory is not a directory with no records.
+    std::fs::read_dir(state)?;
+    let mut add = |policy: UsePolicy, payload: Option<SecretPayload>| -> Result<()> {
+        let Some(envelope) =
+            payload.and_then(|p| p.envelopes.into_iter().find(|e| e.custodian_key == key))
+        else {
+            return Ok(());
+        };
+        if load_end(state, policy.handle)?.is_some() {
+            return Ok(());
+        }
+        let copy = (policy, envelope);
+        *bytes = bytes.saturating_add(
+            rtk_codec::to_vec(&copy)
+                .map_err(crate::custody::domain)?
+                .len(),
+        );
+        if *bytes > rtk_custodian::protocol::MAX_CALL_BYTES {
+            return Err(Error::refused(
+                Outcome::Overloaded,
+                "too many unopened envelopes for one rotation; use or retire secrets first",
+            ));
+        }
+        copies.push(copy);
+        Ok(())
+    };
+    for entry in proposals(state) {
+        let record = entry?;
+        if !record.held {
+            add(record.policy, record.payload)?;
+        }
+    }
+    for handle in received(state) {
+        if let Some(record) = load_received(state, handle?)?
+            && !record.facts.held_before
+        {
+            add(record.policy, record.payload)?;
+        }
+    }
+    Ok(())
+}
+
 /// The secrets with an exchange nobody has finished, and its request.
 pub(crate) fn all_exchanging(
     state: &Path,
@@ -400,6 +469,52 @@ pub(crate) fn find(state: &Path, matches: impl Fn(&Record) -> bool) -> Result<Op
     }
     Ok(None)
 }
+// Different handles can be written concurrently. A sweep of the old
+// anonymous files must never unlink a live writer's file before persist.
+const STAGE_PREFIX: &str = ".tmp";
+const STAGE_RANDOM: usize = 6;
+static STAGING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Only these private record directories use the reserved tempfile names.
+/// An end or a restart must not wait for a damaged directory to be repaired
+/// before erasing the other copies.
+pub(crate) fn clear_staging(state: &Path) {
+    let _sweep = STAGING.write().unwrap_or_else(PoisonError::into_inner);
+    for directory in [RECORDS, RECEIVED, ROTATIONS, ENDS] {
+        if let Err(error) = sweep(&state.join(directory)) {
+            tracing::warn!(target: "rtk_service", %directory, %error, "temporary secret records could not all be removed");
+        }
+    }
+}
+
+fn sweep(directory: &Path) -> Result<()> {
+    match directory.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(meta) if !meta.is_dir() => return Err(Error::denied("secret record directory")),
+        Ok(_) => {}
+    }
+    let mut changed = false;
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if let Some(tail) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(STAGE_PREFIX))
+            && tail.len() == STAGE_RANDOM
+            && tail.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && entry.file_type()?.is_file()
+        {
+            std::fs::remove_file(entry.path())?;
+            changed = true;
+        }
+    }
+    if changed {
+        rtk_crypto::private_fs::sync_directory(directory)?;
+    }
+    Ok(())
+}
+
 fn save_in<T: Serialize>(
     state: &Path,
     directory: &str,
@@ -410,11 +525,15 @@ fn save_in<T: Serialize>(
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let bytes = rtk_codec::to_vec(record).map_err(super::custody::domain)?;
     let path = directory.join(format!("{}.rce", handle.to_bare_string()));
+    let _stage = STAGING.read().unwrap_or_else(PoisonError::into_inner);
     write_durably(&directory, &path, &bytes)
 }
 /// Replace the file `path` of `directory` as a whole; it survives a crash once this returns.
 pub(crate) fn write_durably(directory: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .rand_bytes(STAGE_RANDOM)
+        .tempfile_in(directory)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| Error::Io(error.error))?;
@@ -617,7 +736,7 @@ impl Usable {
         if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
             let payload = received.payload.ok_or_else(over)?;
             return Ok(Self {
-                space: received.gift.space,
+                space: received.facts.space,
                 gift: received.gift,
                 disclosure: received.disclosure,
                 sources: if received.sources.is_empty() {
@@ -758,6 +877,7 @@ pub(crate) fn policy_bundle(
     let mut holder = [0u8; 32];
     rand_core::RngCore::fill_bytes(&mut OsRng, &mut holder);
     rtk_custodian::PolicyBundle {
+        pair: None,
         policy: policy.clone(),
         root: None,
         relays: Vec::new(),

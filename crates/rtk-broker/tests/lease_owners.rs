@@ -52,13 +52,7 @@ async fn a_full_mailbox_cannot_delay_the_next_renewal() {
             policy,
         });
         owner.send_frames(vec![change]).await;
-        tokio::time::timeout(WAIT, async {
-            while !pause.entered() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        paused(&pause).await;
         // One request occupies the only slot, the other proves it is full.
         let one = message(&a.id, busy, 1, &Spec::text(), b"one");
         let two = message(&b.id, busy, 1, &Spec::text(), b"two");
@@ -153,15 +147,10 @@ async fn failed_journal_fence_leaves_no_renewing_owner() {
             space,
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(owner.id.principal),
+            retention: None,
         });
         let corr = owner.send_frames(vec![frame]).await[0];
-        tokio::time::timeout(WAIT, async {
-            while !pause.entered() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        paused(&pause).await;
         // The first lease is already installed, and the journal has not advanced.
         assert!(next.acquire(scope, Generation(0)).await.is_err());
         failpoints::set(POINT, Action::Error);

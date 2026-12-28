@@ -141,21 +141,8 @@ struct Step {
     accepted: Vec<Signed<Ballot>>,
 }
 impl Member {
-    fn step(&mut self, body: &[u8]) -> Result<Vec<u8>> {
-        let step: Step = rtk_codec::from_slice_with_limits(
-            body,
-            rtk_codec::Limits {
-                max_size: LIMIT,
-                max_depth: 32,
-                max_seq_len: 1 << 20,
-            },
-        )
-        .map_err(domain)?;
-        let b = step
-            .record
-            .begin
-            .verify(&self.service.custodian)
-            .map_err(domain)?;
+    fn step(&mut self, step: Step, body: &[u8]) -> Result<Vec<u8>> {
+        let b = &step.record.begin.statement;
         let ballot = step.record.ballot(step.phase)?;
         let hash = ballot.barrier;
         let digest = &b.digest;
@@ -186,12 +173,13 @@ impl Member {
         let mut changed = false;
         match step.phase {
             Phase::Freeze => {
-                if b.head.epoch != self.epoch
+                if b.head.epoch.config != self.config
                     || progress.frozen.is_some_and(|f| f != hash)
                     || (self.service.previous.is_some() && !progress.activated)
                 {
                     return Err(stale());
                 }
+                progress.enter(self.config, b.head.epoch, b.step.as_ref(), &self.signer)?;
                 follow(
                     &self.pins,
                     progress.head.as_ref(),
@@ -271,7 +259,26 @@ pub(super) async fn post_change(
 ) -> std::result::Result<Vec<u8>, StatusCode> {
     server
         .compute
-        .submit(move || server.member.lock().map_err(|_| stale())?.step(&body))
+        .submit(move || {
+            let step: Step = rtk_codec::from_slice_with_limits(
+                &body,
+                rtk_codec::Limits {
+                    max_size: LIMIT,
+                    max_depth: 32,
+                    max_seq_len: 1 << 20,
+                },
+            )
+            .map_err(domain)?;
+            let barrier = step
+                .record
+                .begin
+                .verify(&server.custodian)
+                .map_err(domain)?;
+            if let Some(advance) = &barrier.step {
+                advance.verify(&server.custodian).map_err(domain)?;
+            }
+            server.member.lock().map_err(|_| stale())?.step(step, &body)
+        })
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -379,6 +386,10 @@ pub async fn change(state: &Path, gateway: bool, input: Vec<u8>) -> Result<Value
         if rtk_codec::to_vec(&step).map_err(domain)?.len() + held.manifest.len() + 65_536 > LIMIT {
             return Err(Error::refused(Outcome::Overloaded, "V archive"));
         }
+        c.reserve_handover(&step.record.begin)
+            .await
+            .map_err(domain)?;
+        rtk_env::failpoint!("verifier.reserved").map_err(domain)?;
         step.record.frozen = collect(&held, &step).await?;
         rtk_env::failpoint!("verifier.before_archive").map_err(domain)?;
         let archive = Archive {
@@ -397,6 +408,7 @@ pub async fn change(state: &Path, gateway: bool, input: Vec<u8>) -> Result<Value
         rtk_crypto::private_fs::sync_directory(&dir)?;
         archive
     };
+    rtk_env::failpoint!("verifier.archived").map_err(domain)?;
     let old = archive.old.pins()?;
     let target = new.set().map_err(domain)?;
     if archive.record.begin.statement.digest.successor != target
@@ -430,8 +442,10 @@ pub async fn change(state: &Path, gateway: bool, input: Vec<u8>) -> Result<Value
         accepted: vec![],
     };
     step.accepted = collect(&new, &step).await?;
+    rtk_env::failpoint!("verifier.accepted").map_err(domain)?;
     step.phase = Phase::Activate;
     let active = collect(&new, &step).await?;
+    rtk_env::failpoint!("verifier.activated").map_err(domain)?;
     if !adopted {
         c.finish_handover(&old, &new, &step.record.begin, &step.record.frozen, &active)
             .await
@@ -446,6 +460,7 @@ pub async fn change(state: &Path, gateway: bool, input: Vec<u8>) -> Result<Value
         Some(&rtk_codec::to_vec(&held).map_err(domain)?),
         &rtk_codec::to_vec(&new).map_err(domain)?,
     )?;
+    rtk_env::failpoint!("verifier.published").map_err(domain)?;
     let mut value = check(state, gateway).await?;
     value["checked_witnesses"] = checked.into();
     value["old_votes"] = step.record.frozen.len().into();

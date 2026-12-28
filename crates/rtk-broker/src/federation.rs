@@ -99,8 +99,12 @@ pub const MAX_HOPS: u8 = 4;
 const MAX_PATH: usize = 8;
 /// How long a forwarded request or query waits for its answer.
 pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(30);
-/// How long a locate query waits for each peer.
-pub(crate) const LOCATE_WAIT: Duration = Duration::from_secs(5);
+/// How long a locate query on behalf of another broker waits for each peer, before halving.
+const LOCATE_WAIT: Duration = Duration::from_secs(5);
+/// Each level of a nested locate query waits half as long as the one that asked it.
+fn nested_wait(path: &[BrokerId]) -> Duration {
+    LOCATE_WAIT / 2u32.saturating_pow(path.len().min(8) as u32)
+}
 /// A link with nothing to say sends a ping this often; one silent for four times as long ends.
 const HEARTBEAT: Duration = Duration::from_secs(10);
 /// Messages queued on each of a link's lanes before senders wait.
@@ -1027,8 +1031,12 @@ impl Federation {
 
     /// The peer through which this broker reaches `space`'s sequencer, asking every peer when it
     /// is not known. `target-unavailable` when none has it and one could not be asked: that one may.
-    pub(crate) async fn locate(&self, space: SpaceId) -> BrokerResult<Option<BrokerId>> {
-        match self.locate_from(space, &[]).await {
+    pub(crate) async fn locate(
+        &self,
+        space: SpaceId,
+        wait: Duration,
+    ) -> BrokerResult<Option<BrokerId>> {
+        match self.locate_from(space, &[], wait).await {
             (Some((peer, _)), _) => Ok(Some(peer)),
             (None, true) => Ok(None),
             (None, false) => Err(BrokerError::refused(Outcome::TargetUnavailable)),
@@ -1037,13 +1045,13 @@ impl Federation {
 
     /// The next broker toward `space`'s sequencer and the forwarding brokers beyond it, for a
     /// question that already passed through `path`: never one of those brokers, and the answer
-    /// with the fewest forwarding brokers. Each level of a nested question waits half as long
-    /// as the one that asked it. With it, whether every peer asked has answered; one of the own
-    /// cluster need not.
+    /// with the fewest forwarding brokers. With it, whether every peer asked has answered within
+    /// `wait`; one of the own cluster need not.
     async fn locate_from(
         &self,
         space: SpaceId,
         path: &[BrokerId],
+        wait: Duration,
     ) -> (Option<(BrokerId, u8)>, bool) {
         let known = self
             .routes
@@ -1059,7 +1067,6 @@ impl Federation {
         }
         let mut asked = path.to_vec();
         asked.push(self.id);
-        let wait = LOCATE_WAIT / 2u32.saturating_pow(path.len().min(8) as u32);
         let queries = self
             .peers
             .keys()
@@ -1430,10 +1437,7 @@ impl Federation {
             }) if &validation.statement.certificate == certificate
                 && &validation.statement.permission == permission =>
             {
-                crate::identity_admission::check_home(
-                    validation.verify(&self.peers[&peer].key)?,
-                    org,
-                )?;
+                validation.verify(&self.peers[&peer].key)?.check_home(org)?;
                 Ok(*validation)
             }
             Ok(_) => Err(BrokerError::not_found()),
@@ -2489,7 +2493,7 @@ where
                 } else if path.len() < usize::from(MAX_HOPS) {
                     // A request reaching here could still take another hop: look further.
                     federation
-                        .locate_from(space, &path)
+                        .locate_from(space, &path, nested_wait(&path))
                         .await
                         .0
                         .map(|(_, relays)| relays.saturating_add(1))
@@ -2910,7 +2914,7 @@ where
     let located = tokio::select! {
         biased;
         () = over.cancelled() => return refused(BrokerError::refused(Outcome::TargetUnavailable)),
-        located = federation.locate_from(space, &route.path) => located.0,
+        located = federation.locate_from(space, &route.path, nested_wait(&route.path)) => located.0,
     };
     let next = match located {
         Some((next, relays)) if u16::from(relays) + 2 <= u16::from(route.hops_left) => next,

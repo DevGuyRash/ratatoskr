@@ -40,6 +40,7 @@ pub struct BrokerBuilder<P, J> {
     clock: Arc<dyn Clock>,
     limits: Limits,
     rates: RateLimits,
+    relay_lookups: std::collections::BTreeMap<std::net::IpAddr, crate::config::Rate>,
     trust: Vec<TrustAnchor>,
     operator: OperatorStatement,
     tls: rtk_net::tls::ServerTls,
@@ -118,6 +119,7 @@ where
             clock,
             limits: Limits::default(),
             rates: RateLimits::default(),
+            relay_lookups: Default::default(),
             trust: Vec::new(),
             operator,
             tls: tls.into(),
@@ -159,6 +161,23 @@ where
     pub(crate) fn enrollment(mut self, service: Option<Arc<dyn crate::DeviceCodeService>>) -> Self {
         self.enrollment = service;
         self
+    }
+
+    #[cfg(feature = "ohttp")]
+    pub(crate) fn relay_lookups(
+        mut self,
+        gateway: &crate::config::ObliviousGatewayConfig,
+    ) -> crate::BrokerResult<Self> {
+        for (address, &rate) in &gateway.relay_lookups {
+            if self
+                .relay_lookups
+                .insert(address.to_canonical(), rate)
+                .is_some()
+            {
+                return Err(crate::BrokerError::Config("duplicate relay address".into()));
+            }
+        }
+        Ok(self)
     }
 
     /// Serve anonymous fetches through the same handlers as direct reads (§5, A4).
@@ -677,6 +696,7 @@ where
             sessions: sessions.clone(),
             router,
             tls: self.tls,
+            relay_lookups: self.relay_lookups,
             #[cfg(feature = "ohttp")]
             oblivious_gateways: self.oblivious_gateways,
             allowed_origins: self.allowed_origins,

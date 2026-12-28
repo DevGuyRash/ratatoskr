@@ -52,8 +52,16 @@ pub(crate) async fn require_path(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
     clause: &UseClause,
+    budget: rtk_secrets::budget::BudgetMode,
     path: rtk_types::EnforcementClass,
 ) -> Result<()> {
+    endpoint
+        .require_mechanisms(crate::ops::withdrawal::use_mechanisms(
+            &clause.form,
+            budget,
+        )?)
+        .await
+        .map_err(crate::ops::domain)?;
     require_member(endpoint, space).await?;
     let limits = endpoint
         .secret_delivery_constraints(space)
@@ -89,6 +97,7 @@ pub(crate) async fn require_member(
 }
 
 struct Cell {
+    id: rtk_secrets::CellId,
     key: SigningKey,
     attestation: Vec<u8>,
     valid_until: Timestamp,
@@ -171,7 +180,7 @@ impl BoundUses {
             })
             .await
             .map_err(|error| Error::refused(error.outcome(), "execution cell"))?;
-        let GateAnswer::Cell { attestation, .. } = answer else {
+        let GateAnswer::Cell { attestation, cell } = answer else {
             return Err(match answer {
                 GateAnswer::Refused(outcome) => Error::refused(outcome, "execution cell"),
                 _ => Error::malformed("execution cell reply"),
@@ -180,12 +189,27 @@ impl BoundUses {
         cells.insert(
             principal,
             Cell {
+                id: cell,
                 key: key.clone(),
                 attestation: attestation.clone(),
                 valid_until,
             },
         );
         Ok((key, attestation))
+    }
+
+    /// A direct use owns these cells until its last possible release. Their
+    /// keys are never reused, even if the custodian is no longer reachable.
+    pub(crate) async fn finish(&self, gate: &impl UseGate) {
+        let cells = std::mem::take(&mut *self.cells.lock().await);
+        for cell in cells.into_values() {
+            if !matches!(
+                gate.ask(GateCall::DestroyCell { cell: cell.id }).await,
+                Ok(GateAnswer::Done)
+            ) {
+                tracing::warn!("secret execution cell cleanup was not confirmed");
+            }
+        }
     }
 
     /// The signed call for one use of the clause `name` of the secret `handle`, with the
@@ -218,7 +242,14 @@ impl BoundUses {
             matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }),
         )?;
         crate::secret_ends::require_standing(&runtime, record.gift).await?;
-        require_path(endpoint, record.space, clause, context.classes.enforcement).await?;
+        require_path(
+            endpoint,
+            record.space,
+            clause,
+            record.policy.budget.mode,
+            context.classes.enforcement,
+        )
+        .await?;
         self.hold(gate, handle, &record).await?;
         if let Err(error) = crate::secret_reception::carry_feed(&runtime, gate, handle).await {
             #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]

@@ -44,6 +44,7 @@ impl OpenedLink {
 /// factor stays in this endpoint's private store.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DropBoxInfo {
+    pub level: LinkLevel,
     pub link: LinkId,
     pub receiver: rtk_links::machine::DropReceiver,
     pub origin: String,
@@ -80,6 +81,15 @@ impl Endpoint {
         redeem: bool,
         network: &rtk_net::Network,
     ) -> Result<OpenedLink> {
+        // The URL hides the level. Check the requested opening before a
+        // one-time redemption, then the authenticated level before handoff.
+        let level = if passphrase.is_some() {
+            LinkLevel::L2
+        } else {
+            LinkLevel::L1
+        };
+        self.run(move |ctx| super::require_level(ctx.tx, level))
+            .await?;
         let mut open = OpenUrl::parse(url).map_err(mapped)?;
         let public = PublicLinkUrl::parse(open.destination().url()).map_err(mapped)?;
         let origin = public.origin().as_str().to_owned();
@@ -90,9 +100,7 @@ impl Endpoint {
                     .map_err(|_| SdkError::from(Outcome::Malformed))
             })
             .transpose()?;
-        let boxed = rtk_links::client::fetch_box(network, &mut open, redeem)
-            .await
-            .map_err(mapped)?;
+        let boxed = rtk_links::client::fetch_box(network, &mut open, redeem).await?;
         let fragment = open.fragment;
         let id = public.id();
         let (unverified, known) = self
@@ -136,6 +144,9 @@ impl Endpoint {
                     .map_err(mapped)
             })
             .await?;
+        let verified = opened.provenance.statement.level;
+        self.run(move |ctx| super::require_level(ctx.tx, verified))
+            .await?;
         Ok(OpenedLink {
             link: id,
             origin,
@@ -151,8 +162,10 @@ impl Endpoint {
         network: &rtk_net::Network,
     ) -> Result<DropBoxInfo> {
         let opened = self.open_link(url, passphrase, false, network).await?;
+        let level = opened.level();
         let descriptor = OpenedDropBox::from_verified(opened.opened).map_err(mapped)?;
         let info = DropBoxInfo {
+            level,
             link: opened.link,
             receiver: descriptor.receiver.clone(),
             origin: opened.origin,

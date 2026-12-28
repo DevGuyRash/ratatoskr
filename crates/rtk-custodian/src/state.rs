@@ -75,6 +75,15 @@ impl<'de> Deserialize<'de> for Meta {
     }
 }
 
+/// An endpoint envelope carried over a key rotation before first use.
+/// It confers no acceptance, budget or authority.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Deferred {
+    pub policy: rtk_secrets::policy::UsePolicy,
+    pub original: [u8; 32],
+    pub envelope: SecretEnvelope,
+}
+
 /// One secret this custodian can open.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct HandleRecord {
@@ -191,6 +200,17 @@ pub(crate) struct AttemptBinding {
     /// Bind closure to the original OAuth client without retaining the identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_client: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<PairSettlement>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PairSettlement {
+    /// The first issue is certain before the second is attempted.
+    pub first_issued: bool,
+    pub second_issued: bool,
+    pub first_closed: Option<crate::protocol::ExchangeEnd>,
+    pub second_closed: Option<crate::protocol::ExchangeEnd>,
 }
 
 /// Where a bound effect stands on the custodian's side, in `rtk_delivery::AttemptState`'s
@@ -233,11 +253,14 @@ impl AttemptStage {
     }
 }
 
-/// A use admitted by the sequenced preflight, waiting for its register winner. The passport's
+/// A sequenced preflight awaiting its winner or an internal reservation awaiting its claim. The passport's
 /// nonce is already consumed; this record lets the same passport complete admission once, and
 /// lets the gate reserve only for the exact passport and cell that passed every check.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Preflight {
+    /// A counted internal use awaiting its first execution permit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<[u8; 32]>,
     #[serde(default)]
     pub cell: Option<CellId>,
     /// The tagged digest of the exact signed passport.
@@ -479,6 +502,13 @@ pub(crate) struct OpenRelease {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct IssuanceState {
     pub book: rtk_secrets::issuance::IssuanceBook,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deliveries: BTreeMap<[u8; 32], crate::delivery::Delivery>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired_relays: BTreeSet<(rtk_types::PrincipalId, rtk_types::RequestId)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub relays:
+        BTreeMap<(rtk_types::PrincipalId, rtk_types::RequestId), crate::protocol::RelayCopy>,
     pub pending: BTreeMap<SecretHandleId, IssuedSecret>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -519,6 +549,7 @@ pub(crate) struct State {
     pub releases: ReleaseBook,
     pub reflection: ReflectionBook,
     pub issuance: IssuanceState,
+    pub deferred: BTreeMap<SecretHandleId, Deferred>,
     pub handles: BTreeMap<SecretHandleId, HandleRecord>,
     pub cells: BTreeMap<CellId, CellRecord>,
     /// Bound E2/E3 effects by external idempotency key.
@@ -551,6 +582,7 @@ impl State {
             releases: ReleaseBook::default(),
             reflection: ReflectionBook::default(),
             issuance: IssuanceState::default(),
+            deferred: BTreeMap::new(),
             handles: BTreeMap::new(),
             cells: BTreeMap::new(),
             attempts: BTreeMap::new(),

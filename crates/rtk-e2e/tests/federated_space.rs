@@ -396,20 +396,61 @@ async fn seats<C: rtk_sdk::Connector>(
     kind: rtk_proto::PrincipalKind,
     custody: rtk_types::KeyCustody,
 ) -> (Seat, Seat) {
-    // Both devices refresh authority from their own live logs. A synthetic
-    // transparency head from enrollment cannot be continued by either broker.
-    let alice = sdk::Member::enroll_mode(
+    let alice = listed_member(
         &world.a_pki,
+        world.alices(),
         9101,
         rtk_proto::PrincipalKind::Agent,
-        world.a_pki.feeds_without_kt(1),
-        rtk_types::KeyCustody::PrincipalHeld,
         true,
     )
     .await;
+    seats_beside(world, alice, observe, kind, custody).await
+}
+
+/// A self-signed first device must be listed at its own broker before login.
+async fn listed_member(
+    pki: &sdk::Pki,
+    broker: &common::TestBroker,
+    seed: u64,
+    kind: rtk_proto::PrincipalKind,
+    org_managed: bool,
+) -> sdk::Member {
+    let member = sdk::Member::enroll_mode(
+        pki,
+        seed,
+        kind,
+        pki.feeds_without_kt(1),
+        rtk_types::KeyCustody::PrincipalHeld,
+        org_managed,
+    )
+    .await;
+    list_member(broker, &member).await;
+    member
+}
+
+/// Bob, a person, beside an `alice` who is enrolled and listed already.
+async fn seated_beside(world: &World, alice: sdk::Member) -> (Seat, Seat) {
+    seats_beside(
+        world,
+        alice,
+        |c| c,
+        rtk_proto::PrincipalKind::Human,
+        rtk_types::KeyCustody::PrincipalHeld,
+    )
+    .await
+}
+
+async fn seats_beside<C: rtk_sdk::Connector>(
+    world: &World,
+    alice: sdk::Member,
+    observe: impl FnOnce(rtk_sdk::WssConnector) -> C,
+    kind: rtk_proto::PrincipalKind,
+    custody: rtk_types::KeyCustody,
+) -> (Seat, Seat) {
+    // Both devices refresh authority from their own live logs. A synthetic
+    // transparency head from enrollment cannot be continued by either broker.
     let feeds = world.b_pki.feeds_without_kt(1);
     let bob = sdk::Member::enroll_with_custody(&world.b_pki, 9102, kind, feeds, custody).await;
-    list_member(world.alices(), &alice).await;
     list_b(world, &bob).await;
     let alice_client = BrokerClient::start_bootstrap(
         alice.endpoint.clone(),
@@ -484,7 +525,14 @@ async fn opened(
 
 /// Alice and Bob in one space at A's broker: a direct one, or a group.
 async fn together(world: &World, group: bool) -> (Seat, Seat, SpaceId) {
-    let (alice, bob) = seated(world).await;
+    together_with(world, group, seated(world).await).await
+}
+
+async fn together_with(
+    world: &World,
+    group: bool,
+    (alice, bob): (Seat, Seat),
+) -> (Seat, Seat, SpaceId) {
     if world.b.is_some() {
         let [a, b] = world.partners();
         alice.member.endpoint.trust_partners(Some(a)).await.unwrap();
@@ -1217,6 +1265,55 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
     let endpoint = &bob.member.endpoint;
     endpoint.require_fresh_authority().await.unwrap();
     assert!(!endpoint.partners_due().await.unwrap());
+    // A forwarded session cannot register pings, but withdrawal must still
+    // reconcile the partner space, including an empty list.
+    let withdrawal = rtk_proto::Signed::sign(
+        rtk_policy::CapabilityWithdrawal {
+            capability: "webhook.ping".parse().unwrap(),
+            withdrawn_at: world.b_pki.now(),
+            reason: "retire".into(),
+        },
+        &world.b_pki.release,
+    )
+    .unwrap();
+    endpoint.withdraw_capability(withdrawal).await.unwrap();
+    bob.client.retire_withdrawn_pings().await.unwrap();
+    world.close([alice, bob]).await;
+}
+
+/// §3.6. Only the server sequencing the space can speak for its admission path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_independent_admission_needs_the_sequencers_statement() {
+    let world = World::peered().await;
+    // Organization-managed enrollment itself opens the fraudulent-device path.
+    let creator = listed_member(
+        &world.a_pki,
+        world.alices(),
+        9101,
+        rtk_proto::PrincipalKind::Agent,
+        false,
+    )
+    .await;
+    let seats = seated_beside(&world, creator).await;
+    let (alice, bob, space) = together_with(&world, false, seats).await;
+    let endpoint = &bob.member.endpoint;
+    let home = rtk_kt::sign_operator_statement(operator(), &world.b_pki.broker).unwrap();
+    endpoint
+        .record_broker_operator_statement(home, None, None)
+        .await
+        .unwrap();
+    let name = "host-independent admission";
+    let before = endpoint.checked_conditions(space).await.unwrap();
+    let host = rtk_kt::sign_operator_statement(operator(), &world.a_pki.broker).unwrap();
+    endpoint
+        .record_operator_statement(space, host, None, None)
+        .await
+        .unwrap();
+    let after = endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(
+        (before.conditions.get(name), after.conditions.get(name)),
+        (None, Some(&true))
+    );
     world.close([alice, bob]).await;
 }
 

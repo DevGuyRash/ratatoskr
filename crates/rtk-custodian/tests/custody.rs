@@ -2300,3 +2300,53 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
     );
     assert!(adopted.explain(revoked.handle).await.is_err());
 }
+
+/// An end that is already recorded stages nothing, so the daemon can repeat it each round.
+#[tokio::test]
+async fn a_repeated_end_commits_nothing() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let policy = policy_for_token(&creator, key, env.now());
+    import(&custodian, &creator, &policy, &bearer(), env.now()).await;
+    let sequence = || {
+        rusqlite::Connection::open(env.db())
+            .unwrap()
+            .query_row(
+                "SELECT sequence FROM custodian_head WHERE id = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    custodian
+        .retire(policy.handle, policy.generation)
+        .await
+        .unwrap();
+    let mut heads = vec![sequence()];
+    custodian
+        .retire(policy.handle, policy.generation)
+        .await
+        .unwrap();
+    heads.push(sequence());
+    custodian.revoke(policy.handle).await.unwrap();
+    heads.push(sequence());
+    custodian.revoke(policy.handle).await.unwrap();
+    heads.push(sequence());
+    custodian.burn(policy.handle).await.unwrap();
+    let burned = sequence();
+    let missing = rtk_types::SecretHandleId::from_bytes([42; 16]);
+    assert_eq!(
+        custodian.revoke(missing).await.unwrap_err().outcome,
+        rtk_types::Outcome::NotFound
+    );
+    assert_eq!(sequence(), burned);
+    custodian.burn(policy.handle).await.unwrap();
+    assert_eq!(sequence(), burned);
+    assert_eq!(
+        (heads[1] - heads[0], heads[3] - heads[2]),
+        (0, 0),
+        "commits made by a repeated retirement and a repeated revocation"
+    );
+}

@@ -11,7 +11,10 @@ use rtk_crypto::{KeyStore, OsRng, X25519Secret};
 use rtk_custodian::Custodian;
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, PrincipalKind, Signed};
 use rtk_testkit::canary::{Canary, CanaryScanner};
-use rtk_types::{CustodianClass, DurationMs, EnforcementClass, HasOutcome, Outcome, RequestId};
+use rtk_types::{
+    CustodianClass, DurationMs, EnforcementClass, HasOutcome, HeaderDigest, MessageRef, Outcome,
+    RequestId, Seq,
+};
 use rtkd_core::{
     custody::{CustodianPeer, RemoteCustodian},
     process::ProcessRole,
@@ -178,7 +181,8 @@ async fn journey() {
         space,
         value.value().len(),
         &[(b.member.principal, 8)],
-        &[c.member.principal],
+        // Permit forwarding the envelope sealed to b, independently of relay to c.
+        &[b.member.principal, c.member.principal],
     );
     metadata["policy"]["contained_uses"] = json!([]);
     metadata["policy"]["reveal"] = json!(SecretRevealPolicy::HumanRecipient);
@@ -190,13 +194,86 @@ async fn journey() {
     let plan = parties::put(&a, metadata).await.unwrap();
     parties::staged(&plan, value.value()).await;
     restart(&mut world, 0, [&a, &b, &c]).await;
+    // Keep the endpoint online for consent but hold the envelope back
+    // from custody until the recipient has replaced its key.
+    b.reception.abort();
+    let _ = (&mut b.reception).await;
     let (handle, accepted) = parties::confirm(&a, &phone, plan.proposal.unwrap()).await;
     assert!(matches!(accepted, Reply::Completed { .. }), "{accepted:?}");
     restart(&mut world, 1, [&a, &b, &c]).await;
+    rotate(&b, &holder).await;
+    publish(&world.b_pki, &mut b, &[&a, &c]).await;
+    parties::stated(&[&a, &b, &c]).await;
+    // Leave the maker away after the recipient asks for the new envelope.
+    a.reception.abort();
+    let _ = (&mut a.reception).await;
+    b.reception = tokio::spawn(b.daemon.context.clone().run_secret_reception());
+    parties::eventually("a request to replace the retired key", || async {
+        a.endpoint()
+            .secret_delivery_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.gift.handle == handle && r.next == Some(holder.identity().custodian_key))
+    })
+    .await;
+    let changes = b.endpoint().changes();
+    let before = *changes.borrow();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let wakes = *changes.borrow() - before;
+    assert!(wakes <= 60, "{wakes} wakes in 10 s waiting for the maker");
+    assert_eq!(b.remaining(handle).await, None);
+    let faults = ["repair.posture", "repair.class", "repair.no_custodian"];
+    for fault in faults {
+        rtk_env::failpoints::set(fault, rtk_env::failpoints::Action::Error);
+    }
+    a.reception = tokio::spawn(a.daemon.context.clone().run_secret_reception());
+    for fault in faults {
+        parties::eventually(fault, || async {
+            assert_ne!(
+                b.endpoint().secret_delivery_notice(handle).await.unwrap(),
+                Some(Outcome::NotFound)
+            );
+            rtk_env::failpoint!(fault).is_ok()
+        })
+        .await;
+    }
     parties::eventually("acceptance on the other server", || async {
         b.remaining(handle).await == Some(8)
     })
     .await;
+    let message = b
+        .endpoint()
+        .secret_given(handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .message;
+    // The source is looked at before its recipients: one that is not there, and one that is
+    // another message than the caller names.
+    let absent = MessageRef {
+        seq: Seq(message.seq.0 + 1000),
+        ..message
+    };
+    let other = MessageRef {
+        header_digest: HeaderDigest::from_bytes([0x5A; 32]),
+        ..message
+    };
+    for (source, expected) in [
+        (absent, Outcome::NotVisible),
+        (other, Outcome::TargetMismatch),
+    ] {
+        let refused = forward(&b, source).await;
+        assert!(
+            matches!(&refused, Reply::Reported { outcome, .. } if *outcome == expected),
+            "{expected:?}: {refused:?}"
+        );
+    }
+    let forwarded = forward(&b, message).await;
+    assert!(
+        matches!(&forwarded, Reply::Reported { outcome: Outcome::UnsupportedForRecipient, reason: Some(reason), .. } if reason.contains("revocation")),
+        "{forwarded:?}"
+    );
     let old = holder.identity().custodian_key;
     rotate(&b, &holder).await;
     publish(&world.b_pki, &mut b, &[&a, &c]).await;
@@ -266,10 +343,27 @@ async fn journey() {
     let home = world.b.take().unwrap();
     let address = home.addr;
     home.stop().await;
+    let missed = sent_and_burned(&a, space).await;
     let revoked = parties::revoke(&a, handle).await;
     assert!(matches!(revoked, Reply::Completed { .. }), "{revoked:?}");
     world.starts(1, address).await;
     reconnect([&a, &b, &c]).await;
+    parties::eventually("the burn of a message that never came", || async {
+        let row = b.endpoint().history_entry(missed).await.unwrap();
+        row.is_some_and(|row| row.status == rtk_sdk::HistoryStatus::Burned)
+    })
+    .await;
+    let refused = forward(&b, missed).await;
+    assert!(
+        matches!(
+            &refused,
+            Reply::Reported {
+                outcome: Outcome::BurnedBeforeDelivery,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
     for gate in [&holder, &final_holder] {
         parties::eventually("withdrawal in custody", || async {
             gate.explain(handle)
@@ -440,6 +534,7 @@ async fn rotate(party: &Party, holder: &Custodian) {
         .unwrap();
     let identity = holder
         .rotate_key(&rtk_custodian::KeyRotation {
+            unopened: Vec::new(),
             old,
             new,
             device_key,
@@ -465,6 +560,35 @@ async fn rotate(party: &Party, holder: &Custodian) {
         .describe()
         .await
         .unwrap();
+}
+
+async fn forward(party: &Party, message: MessageRef) -> Reply<SecretForwardResult> {
+    let request = SecretForwardRequest {
+        message,
+        space: message.space,
+        thread: None,
+    };
+    party
+        .daemon
+        .call::<ops::SecretForward>(&request)
+        .await
+        .reply
+}
+
+/// A message of `party` that it burned at once: a member that is away never gets its content.
+async fn sent_and_burned(party: &Party, space: rtk_types::SpaceId) -> MessageRef {
+    let sdk = party.endpoint();
+    let thread = sdk.space_info(space).await.unwrap().main_thread;
+    let sent = sdk.send_text(space, thread, "gone".into()).await.unwrap();
+    party.client.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    let message = sdk.sent_ref(sent).await.unwrap();
+    let request = BurnRequest {
+        message,
+        preserve_for_report: Some(false),
+    };
+    let burned = party.daemon.call::<ops::Burn>(&request).await.reply;
+    assert!(matches!(burned, Reply::Completed { .. }), "{burned:?}");
+    message
 }
 
 async fn reveal(party: &Party, input: &SecretRevealRequest) -> SecretRevealView {
