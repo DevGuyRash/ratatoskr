@@ -926,37 +926,52 @@ async fn takeover_at<P, J>(
     let request = effect_request(&alice, &[&bob, &carol], &a, space, op, 7).await;
 
     if between == Between::RefusedFirst {
-        let other = effect_request(&alice, &[&bob, &carol], &a, space, op, 8).await;
+        broker.serve_evidence();
+        let mut others = Vec::new();
+        for amount in 8..11 {
+            others.push(effect_request(&alice, &[&bob, &carol], &a, space, op, amount).await);
+        }
         c.close().await;
-        miss_a_limit(pki, broker, (&alice, &a), &carol, (space, other)).await;
+        miss_a_limit(pki, broker, (&alice, &a), &carol, (space, others[0])).await;
         c = BrokerClient::start(carol.endpoint.clone(), connector());
         c.connected(WAIT).await.unwrap();
         let_in_again((&alice, &a), &carol, space).await;
         // Carol speaks for herself. While somebody may still take a request, nobody can say that nothing
         // of it began.
-        for refused in [request, other] {
+        for refused in others.iter().copied().chain([request]) {
             eventually(&alice.endpoint, || async {
                 assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+                carol.endpoint.drive_rejoin(&c).await.unwrap();
                 asked_again(&alice, space, refused).await == Some(true)
             })
             .await;
             assert_eq!(outcome_of(&alice, space, refused).await, UNKNOWN);
         }
-        // Nobody takes the other one any more once it is cancelled, and the journal says that nobody had.
-        let cancel = rtk_delivery::SafetyCommand::Cancel {
-            request: other,
-            cleanup: Vec::new(),
-            reason: "asked again".into(),
-        };
-        let cancel = alice.endpoint.safety_control(space, cancel).await.unwrap();
-        a.wait_accepted(cancel, WAIT).await.unwrap();
-        assert_eq!(outcome_of(&alice, space, other).await, UNKNOWN);
+        // Nobody takes the others any more once they are cancelled.
+        for other in others.iter().copied() {
+            let cancel = rtk_delivery::SafetyCommand::Cancel {
+                request: other,
+                cleanup: Vec::new(),
+                reason: "asked again".into(),
+            };
+            let cancel = alice.endpoint.safety_control(space, cancel).await.unwrap();
+            a.wait_accepted(cancel, WAIT).await.unwrap();
+            assert_eq!(outcome_of(&alice, space, other).await, UNKNOWN);
+        }
+        // Of the first the journal says that nobody had begun it. For the second the server marks that
+        // something is missing from the journal, and of the third a person says that it is done.
+        broker.mark_evidence_gap(others[1]);
+        let done = Resolution::ConfirmedDone;
+        reconcile(&alice, &a, space, others[2], done).await.unwrap();
         clock.advance(DurationMs::from_secs(1));
-        broker.replay_evidence(&alice.endpoint, space).await;
-        assert_eq!(
-            outcome_of(&alice, space, other).await,
-            Some(Outcome::EpochStale)
-        );
+        alice.endpoint.drive_rejoin(&a).await.unwrap();
+        let gap = Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap),
+        };
+        let expected = [Some(Outcome::EpochStale), Some(gap), UNKNOWN];
+        for (other, expected) in others.into_iter().zip(expected) {
+            assert_eq!(outcome_of(&alice, space, other).await, expected);
+        }
         let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
         eventually(&bob.endpoint, || async {
             bob.endpoint.space_info(space).await.unwrap().epoch == epoch
@@ -1096,7 +1111,8 @@ async fn takeover_at<P, J>(
             // The answer closed the request. What the journal says from then on is certain.
             assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
             clock.advance(DurationMs::from_secs(1));
-            broker.replay_evidence(&alice.endpoint, space).await;
+            broker.serve_evidence();
+            alice.endpoint.drive_rejoin(&a).await.unwrap();
             assert_eq!(
                 outcome_of(&alice, space, request).await,
                 Some(Outcome::EpochStale)
