@@ -117,6 +117,7 @@ Some words are never used as a guarantee on their own: *vetted*, *signed*, *repr
 - Attempt-journal metadata: attempt IDs, claim generations, effect classes, executor devices, timestamps, and coarse attempt status. Not arguments and not outcome details (§10.3). This includes the attempts of secret uses that are E2 or E3 effects, never the value, the secret's name, its use policy, or its destination (§7.11).
 - Authority-journal metadata: that an authority event of a given class (a revocation, a role change, a controller-set change, a bridge detachment) was committed for a scope, and when (§19).
 - Burn notices: the sequence number, the header digest, and the trigger class of every burned message (§8.5).
+- Encrypted files: every upload and download, with the device, the ciphertext hash, the size, and the time. The broker that sequences the space also learns which stored files an accepted message uses and when each of them ends, because it has to delete them on time without any endpoint's help (§7.9). It keeps this association only while it needs it. No other broker, and no courier, learns it from a submission.
 - Link records and every fetch or redemption of a link (time, IP address, user agent), and the registry of broker-emitted webhooks, including their sink URLs.
 - Join requests to Listed and Unlisted spaces: who asked to join which space, and when (§13.9).
 - For calls: which devices are connected to the media forwarder, packet timing and sizes, and, where a space enables it, speaking activity (§6.14).
@@ -125,7 +126,7 @@ Some words are never used as a guarantee on their own: *vetted*, *signed*, *repr
 
 Push providers (APNs, FCM) see that a ping was sent to a device, and when.
 
-**What the host cannot see:** message bodies, operation arguments, attachments, thread titles, reply references, mentions, the targets of locators (§6.12), register names and values, secret values, their use policies and their budgets, call media, consent manifests (other than the broker-enforced subset), members' egress declarations (which are sealed control messages), the payloads of egress webhooks and notify notices sent by endpoints, the sealed outcome details of attempts, or any field inside the encrypted envelope.
+**What the host cannot see:** message bodies, operation arguments, the content, keys, names, and media types of attachments, thread titles, reply references, mentions, the targets of locators (§6.12), register names and values, secret values, their use policies and their budgets, call media, consent manifests (other than the broker-enforced subset), members' egress declarations (which are sealed control messages), the payloads of egress webhooks and notify notices sent by endpoints, the sealed outcome details of attempts, or any other field inside the encrypted envelope.
 
 **What the host can do:**
 - Withhold or delay delivery, or refuse service.
@@ -662,7 +663,7 @@ The broker is one transport for frames, not the only one. A principal keeps work
   - **Restore.** The embedded broker's authority journal and execution-evidence journal are written to an independent store whenever one is configured (§19). With none configured, a restore cannot prove the journals complete, so E2 and E3 work and authority changes in that space stay fail-closed until the owner reconciles them.
 - **LAN direct.** Devices on one network can reach a sequencer on that network over mutually authenticated TLS, discovered by mDNS or configured by hand. mDNS announces only that a Ratatoskr sequencer is present and how to reach it; it never announces spaces or principals (P14). A sequencer that cannot be reached means that senders queue; two sides never sequence concurrently (§18.3).
 - **Bundles.** `rtk bundle export` writes a file (or a sequence of QR codes) of signed frames: sequenced ciphertext with broker annotations, MLS commits, Welcomes, and a **freshness stamp**. `rtk bundle import` validates every item exactly as network delivery would: signatures, sequencer generation, sender chains, and the policy generation. Members who are offline send by writing a bundle addressed to the sequencer.
-  - **A bundle is transport, not authority.** A courier receives no usable unwrapped secrets. A Welcome in a bundle is HPKE-encrypted to its invitee, and a secret envelope is sealed to a custodian key (§7.11), so a courier who holds them holds ciphertext it cannot open. Whoever carries a bundle sees headers, as a broker does, and never sees content.
+  - **A bundle is transport, not authority.** A courier receives no usable unwrapped secrets. A Welcome in a bundle is HPKE-encrypted to its invitee, and a secret envelope is sealed to a custodian key (§7.11), so a courier who holds them holds ciphertext it cannot open. Whoever carries a bundle sees headers, as a broker does, and never sees content. Which files a submission uses, and how many, stands only in a part sealed to the broker that sequences the space (§7.9).
   - **Freshness is not portable, so it is stamped and checked.** A bundle can carry authentic old messages without carrying current revocations, burns, consent changes, succession, or KT freshness. Every bundle therefore carries the exporter's high-water marks at export time: sequencer generation, policy generation, burn-feed head, revocation-feed head, KT head, and the export time. On import:
     - If the endpoint holds a higher mark than the stamp for any of these, the bundle is rejected as `bundle-stale` where it would roll state back, and its content items are accepted only as history.
     - If the endpoint has no mark (a restored device, which has already discarded its state, §4.6), it accepts the bundle's content as `offline-stale`, and shows it that way, until it has synchronized the missing feeds from any authoritative source.
@@ -747,6 +748,8 @@ The header travels as MLS authenticated data, so it is covered by the sender's s
 | `effect_key` | For a request with an E2 or E3 operation: a random 256-bit key from which the attempt-journal commitments and the external idempotency key are derived (§10.3) |
 
 **Delivery annotations** are signed by the broker and kept separate from the header. They include the sequence number, the sequencer generation, the delivery time, and `wake_granted`. The broker never writes into the sender's header, and the sender never writes the broker's annotations. This is why the wake a sender requested and the wake the broker granted have separate authenticated representations (§11.2).
+
+**File uses.** The body describes a message's attachments. So that the sequencer can end the stored files on time, a submission that uses files also carries a **file-use instruction**, sealed to that broker (§7.9). It is not part of the delivered message.
 
 **Header honesty.** The recipient's endpoint checks that the body matches the header. The operation inside the body must fall within `op_class`, and the kind and size must agree. A quote must not weaken the retention or burn class that the quoted message carries (§6.7). If a check fails, the message is rejected *before injection* and is never shown to a model. The sender receives a typed denial, and the recipient can report the mismatch (§9.4).
 
@@ -1345,7 +1348,10 @@ Members exchange epoch authenticators and sender-chain checkpoints inside the sp
 
 - **Attachments.**
   - Each attachment has its own random key. Its content is chunked under an adopted streaming-AEAD construction (a STREAM-style design, as used by the `age` format), with the chunk index and the final-chunk flag authenticated.
-  - The key and the ciphertext hash travel inside the message body, and the broker stores only the ciphertext chunks.
+  - The key, the name, the media type, and the ciphertext hash travel inside the message body, and the broker stores only the ciphertext chunks.
+  - **File-use instruction.** A submission that uses files names them, with the end of each, in an instruction encrypted with HPKE to a key of the broker that sequences the space. That broker authenticates its key, replaces it regularly, and destroys the old one. The instruction is bound to the space, the sender, and the message, and its length does not tell how many files it names. Home and forwarding brokers and couriers pass it on without being able to read it. A device that has no current key for that broker holds the submission back; it never sends the list readable. Recipients can check that the sequencer was given the same files that the body describes.
+  - **Life at the broker.** The sequencer records a message's file uses in the same transaction that accepts the message. Each use ends with its message, or earlier at its own end. A stored file stays as long as one accepted use, floor, or hold needs it. An ended use is never revived. Once the sequencer no longer needs to know which message a file belonged to, it forgets it: the association does not enter headers, tombstones, journals, or logs. The operator statement gives the longest time between the end of a file and the removal of its chunks (§3.8).
+  - An upload that no accepted message uses can be read by its uploader alone, and it ends within a fixed time even in a space without a ceiling. An introduction prepared for a newcomer is the exception for reading, and it has an end of its own.
   - Burning an attachment deletes its chunks at the broker and its key at every endpoint.
   - Attachments are never deduplicated across spaces (§6.10).
 - **Projections.**
@@ -1890,6 +1896,7 @@ Precedence, highest first:
 - The space sequencer, which is the single writer for the space, decides whether a message is burned or delivered. Each recipient's broker-side delivery outcome is therefore exactly one of `delivered`, then later `burned`, or `burned-before-delivery`. Burns never race the broker's own retries of that delivery. Sections 17.3 and 17.6 state what that does and does not cover for external HTTP deliveries and bridge posts, which the broker cannot serialize.
 - Retries stop as soon as a message is burned. That includes webhook and bridge retries (§17.3, §17.6).
 - Time-based triggers do not wait for delivery or acknowledgment.
+- A global burn ends the message's file uses in the same decision of the sequencer (§7.9). It takes effect even if no endpoint ever connects again. Where a floor or `hide-until-floor` still holds the message, its files are hidden with it and deleted with it.
 
 **Burn scope.** A burn is one of two kinds, and the difference decides what happens to derivatives:
 
@@ -3696,7 +3703,7 @@ flowchart TD
 ### 18.7 Routing and metadata exposure
 
 - **Routing.** Each message's route header carries its path and a hop limit. This prevents routing loops. Every broker deduplicates by message ID.
-- **What each broker on a route sees.** Every broker on a route sees the header metadata of the traffic it handles. That includes each member's home broker and every forwarding broker. The **sequencer sees the metadata for the entire space.** Each of them publishes an operator statement (§3.8), and the space's label links to all of them.
+- **What each broker on a route sees.** Every broker on a route sees the header metadata of the traffic it handles. That includes each member's home broker and every forwarding broker. The **sequencer sees the metadata for the entire space**, and it alone learns which files a message uses (§7.9). Each of them publishes an operator statement (§3.8), and the space's label links to all of them.
 - **Links, webhooks, bridges, and consent filters** are homed on the creator's or registrant's home broker. The sequencer sees their sealed control messages' headers.
 - **Disclosure.** When a space is federated, its configuration states this exposure.
 
@@ -3788,6 +3795,8 @@ sequenceDiagram
 3. **If either journal is unavailable, or a gap appears in its hash chain,** or the journal's head is behind the last head the witnesses co-signed, the broker starts **fail-closed**. It does no dispatch, no admission, no new claims, **serves no links, emits no webhooks, posts through no bridge, sends no notices, and accepts no E2 or E3 attempt and no authority event.** Cursor reads are allowed. It stays that way until an operator reconciles the journals to completeness.
 4. **Evidence gap.** If the execution-evidence journal cannot be shown complete up to the present, every E2 and E3 request that could have been claimed or attempted since the last witnessed journal head is marked **`outcome-unknown: evidence-gap`**. No executor re-executes any of them. E2 requests are resolved by outcome lookup by `ext_key` at the external system. E3 requests go to the reconciler. The restore report lists them.
 5. Endpoints that find the broker's record older than their own state or other members' checkpoints report `broker-record-regressed` (§4.6) and take no new E2 or E3 work from that broker until the report is resolved.
+
+**Files after a restore.** File uses (§7.9) are restored with the messages they belong to, from the same backup. Before the broker serves or removes a stored file, it applies the journaled burns, holds, and policy changes to them, so an ended use stays ended and a held file stays. A message accepted after the backup is lost at the broker, and its file uses with it: such a file counts as an upload that no accepted message uses. The broker does not keep a separate record of file uses to prevent this, because that record would preserve exactly the association it is meant to forget. The restore report says so.
 
 Because the journal is the commit log, "the journal is complete" means exactly "its hash chain is unbroken and its head is at or beyond the last witnessed head." An event absent from an unbroken journal never committed.
 
@@ -4141,6 +4150,7 @@ Writing code in-house moves the security burden onto Ratatoskr; it does not remo
 | Key transparency | **Adopt** the IETF KEYTRANS architecture and a reviewed construction, including its VRF-based indexing. Witness co-signing uses an established transparency-log witness protocol, under the witness model of §7.6. |
 | Release transparency and operator statements | **Adopt** an established transparency-log design with the same witnesses. |
 | Attachment and archive encryption | **Adopt** HPKE plus a STREAM-style streaming AEAD. The composition goes through the review gate. |
+| File-use instructions | **Adopt** HPKE. The sequencer's encryption key with its authentication, replacement, and destruction, the binding of an instruction to its message, and the recipients' check (§7.9) are a Ratatoskr composition and go through the review gate. |
 | Link boxes | **Adopt** the `age` format and a maintained implementation. The composition (an identity layer, an inner passphrase layer, and the signed provenance record) goes through the review gate. |
 | Call media | **Adopt** SFrame (RFC 9605) keyed through the MLS exporter, and a maintained real-time media transport. The keying integration goes through the review gate. |
 | Oblivious fetch | **Adopt** Oblivious HTTP (RFC 9458) and a maintained implementation. |
