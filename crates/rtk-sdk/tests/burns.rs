@@ -1460,6 +1460,7 @@ async fn a_text_whose_new_tries_went_unanswered_is_settled_by_reading() {
         let epoch_before = epoch().await;
         read.broker.overload_sends(0, false);
         let b = read.connect_bob();
+        b.connected(WAIT).await.unwrap();
         b.read_through(space, WAIT).await.unwrap();
         let (within, known) = if in_a_file {
             (std::time::Duration::from_secs(2), UNKNOWN)
