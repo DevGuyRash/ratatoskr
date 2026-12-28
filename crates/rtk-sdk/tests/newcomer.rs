@@ -7328,16 +7328,19 @@ async fn a_copy_of_a_withdrawn_consent_brings_the_last_one_with_it() {
     t.close(vec![]).await;
 }
 
-/// Without a copy Alice lets him in again. What he kept under the number of her last decision does not
-/// stand against it.
+/// After a commit no copy helps any more, and Alice lets him in again. What he kept under the number of
+/// her last decision does not stand against it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_return_after_a_missed_withdrawal_takes_the_last_consent() {
-    let (clock, t) = bob_missed_that_alice_took_it_back(14_041).await;
-    t.may_return_after(&clock, &t.bob, &t.alice).await;
+    let (_clock, t) = bob_missed_that_alice_took_it_back(14_041).await;
+    let (carol, c) = carol_of(&t, 14_043).await;
+    t.admit(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.asks_to_return(&t.bob, &t.alice).await;
     let welcome = returning(&t, &t.bob, (&t.alice, &t.a)).await;
     t.bob.endpoint.accept_welcome(welcome).await.unwrap();
     assert_eq!(t.state(&t.bob).await, SpaceState::Active);
     let last = Some(rtk_proto::DerivativeValue::WithinSpace);
     assert_eq!(decision_of_alice(&t, &t.bob).await, last);
-    t.close(vec![]).await;
+    t.close(vec![c]).await;
 }
