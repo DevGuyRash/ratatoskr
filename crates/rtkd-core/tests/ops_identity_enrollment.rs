@@ -2338,6 +2338,15 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
         d.call::<ops::SpaceCreate>(&team("undeclared")).await,
         Outcome::SeparationRequired,
     );
+    // Nor is there a name for a key: the authority has not followed this journal yet, so nothing can be
+    // brought to a custodian that takes no key on this daemon's word.
+    for device in [second.device(), runtime.device()] {
+        let evidence = runtime.endpoint().named_key(principal, device, None).await;
+        assert_eq!(
+            rtk_types::HasOutcome::outcome(&evidence.unwrap_err()),
+            Outcome::PolicyInputStale
+        );
+    }
     rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
     rtkd_core::identity::maintain(&runtime).await.unwrap();
     let declared = runtime
