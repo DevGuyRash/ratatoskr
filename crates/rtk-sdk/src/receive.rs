@@ -2439,8 +2439,18 @@ pub(crate) fn accept_entry(
             )?;
             // From here the history holds the only plaintext copy.
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
+            if body.is_none() {
+                let made_of = outbox::made_of(ctx.tx, entry.id)?;
+                crate::derivation::copy_without_words(ctx, entry.id, message, made_of)?;
+                // As with any copy here whose source burned (§8.5, §8.8).
+                crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Source)?;
+            }
             if let Some(body) = body {
                 let body = crate::store::stored_body(&body)?;
+                if let Some((target, digest)) = outbox::lost_quote(ctx.tx, &entry, &header, &body)?
+                {
+                    crate::burn::sent_with_quote(ctx.tx, message, target, digest)?;
+                }
                 if let Payload::Secret(secret) = &body.payload {
                     let (me, device) = (identity.certificate.statement.principal, ctx.inner.device);
                     crate::secret_standing::given(ctx, message, me, device, secret)?;

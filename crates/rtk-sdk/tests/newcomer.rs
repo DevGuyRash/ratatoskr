@@ -7679,10 +7679,11 @@ async fn bob_missed_that_the_ceiling_was_lowered(seed: u64) -> (Team, Seq) {
     let lowered = set_ceiling(&t, 2).await;
     (t, lowered)
 }
-async fn decides_on_copies(t: &Team, value: rtk_proto::DerivativeValue) {
+/// Alice decides on copies of her words in the space; where that was sequenced.
+async fn decides_on_copies(t: &Team, value: rtk_proto::DerivativeValue) -> Seq {
     let decided = t.alice.endpoint.publish_derivative_consent(t.space, value);
     let decided = decided.await.unwrap();
-    t.a.wait_accepted(decided, WAIT).await.unwrap();
+    t.a.wait_accepted(decided, WAIT).await.unwrap()
 }
 /// What `member` holds of Alice's decision on copies.
 async fn decision_of_alice(t: &Team, member: &Member) -> Option<rtk_proto::DerivativeValue> {
@@ -7764,8 +7765,7 @@ async fn bob_missed_that_alice_took_it_back(seed: u64) -> (Arc<ManualClock>, Tea
     decides_on_copies(&t, Allow).await;
     t.caught_up(&[&t.alice, &t.bob]).await;
     t.away().await;
-    decides_on_copies(&t, Deny).await;
-    let missing = t.info_cursor(&t.alice).await;
+    let missing = decides_on_copies(&t, Deny).await;
     loosens(&t, WithinSpace).await;
     t.caught_up(&[&t.alice]).await;
     deliver_altered(&t, &t.bob, &[missing], withhold).await;
@@ -7804,7 +7804,8 @@ async fn a_return_after_a_missed_withdrawal_takes_the_last_consent() {
     t.close(vec![c]).await;
 }
 
-/// Nobody may copy from `thread` any more, says Alice; where that was sequenced.
+/// Nobody may copy from `thread` any more, says Alice; where that was sequenced. Something else may be
+/// sequenced meanwhile, so it is her record itself that is looked for.
 async fn closes(t: &Team, thread: rtk_types::ThreadId) -> Seq {
     use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
     let alice = &t.alice.endpoint;
@@ -7829,14 +7830,15 @@ async fn closes(t: &Team, thread: rtk_types::ThreadId) -> Seq {
         None,
     );
     next.rules.push(rule.unwrap());
-    let before = t.broker.log(t.space).await.len();
+    let before = t.info_cursor(&t.alice).await;
+    let said = async || {
+        let name = "rtk-sdk.derivative-narrowing".into();
+        let said = alice.control_records(t.space, name, before, 1).await;
+        said.unwrap().first().map(|record| record.message.seq)
+    };
     alice.narrow_consent(next).await.unwrap();
-    eventually(alice, || async {
-        t.broker.log(t.space).await.len() > before
-    })
-    .await;
-    t.caught_up(&[&t.alice]).await;
-    t.info_cursor(&t.alice).await
+    eventually(alice, || async { said().await.is_some() }).await;
+    said().await.unwrap()
 }
 
 /// Bob missed something that Alice said about copies of her words. What she says of the other kind
@@ -7904,8 +7906,7 @@ async fn what_an_author_says_later_ends_only_what_it_takes_the_place_of() {
             decides_on_copies(&t, Allow).await;
             missed
         } else {
-            decides_on_copies(&t, WithinSpace).await;
-            let missed = t.info_cursor(&t.alice).await;
+            let missed = decides_on_copies(&t, WithinSpace).await;
             closes(&t, aside).await;
             missed
         };

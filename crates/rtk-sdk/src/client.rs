@@ -672,10 +672,11 @@ impl BrokerClient {
         self.flush();
         let accepted = tokio::time::timeout(timeout, async {
             loop {
-                match self.endpoint.outbox_status(id).await? {
-                    OutboxStatus::Accepted { seq } => return Ok(seq),
-                    OutboxStatus::Failed(outcome) => return Err(SdkError::Outcome(outcome)),
-                    OutboxStatus::Queued | OutboxStatus::Held(_) => {}
+                match self.endpoint.known_status(id).await? {
+                    Some(OutboxStatus::Accepted { seq }) => return Ok(seq),
+                    Some(OutboxStatus::Failed(outcome)) => return Err(SdkError::Outcome(outcome)),
+                    // This session reads the log, which settles what is not known yet.
+                    Some(OutboxStatus::Queued | OutboxStatus::Held(_)) | None => {}
                 }
                 // A change wakes the driver as well, so only a wait without one asks again.
                 if tokio::time::timeout(Duration::from_millis(200), changes.changed())
@@ -690,7 +691,9 @@ impl BrokerClient {
         .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)));
         match (accepted, self.endpoint.outbox_status(id).await?) {
             // Say what it waits for: a broker that answers does not help it.
-            (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
+            (Err(_), OutboxStatus::Held(outcome) | OutboxStatus::Failed(outcome)) => {
+                Err(SdkError::Outcome(outcome))
+            }
             (accepted, _) => accepted,
         }
     }
