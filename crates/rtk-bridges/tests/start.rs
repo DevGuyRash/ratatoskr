@@ -785,7 +785,7 @@ async fn passed_on_world() {
 }
 
 /// When the log has grown, the bridge does not know whose a name is until it has read it again. It
-/// says so in the same words, and no sooner, to whoever asks for somebody it knows to be out of reach.
+/// says so in the same words to whoever asks for somebody it knows to be out of reach.
 #[test]
 fn a_grown_log_tells_nobody_which_names_exist() {
     world::on_large_stack(grown_log_world);
@@ -821,9 +821,7 @@ async fn grown_log_world() {
     let told = async |handle: &str| {
         blanks.set(blanks.get() + 1);
         let asked = format!("{handle}{}", " ".repeat(blanks.get()));
-        let before = std::time::Instant::now();
         j.talks("U-eve", &asked).await;
-        assert!(before.elapsed() >= std::time::Duration::from_millis(500));
         j.told("U-eve").last().unwrap().clone()
     };
     // Alice and Carol have one name between them.
@@ -845,11 +843,116 @@ async fn grown_log_world() {
     for handle in out_of_reach {
         assert_eq!(told(handle).await, NOT_KNOWN_YET, "{handle}");
     }
+    reads().await;
+    assert!(told("carol@test.example").await.contains(NOT_IN_YET));
     // A name taken away stops counting as soon as one that is given begins to.
     pki.kt_named(carol, "carol@test.example", Retired);
     pki.kt_named(bob, BOB_HANDLE, Retired);
     reads().await;
     assert_eq!(told("carol@test.example").await, UNREACHABLE);
+}
+
+/// Whoever had a name does not go on being asked for because the log does not answer for them.
+#[test]
+fn a_former_holder_whose_lookup_fails_is_not_invited() {
+    world::on_large_stack(|| former_holder_world(false));
+}
+#[test]
+fn a_name_given_on_leads_to_the_new_holder_although_the_old_ones_lookup_fails() {
+    world::on_large_stack(|| former_holder_world(true));
+}
+async fn former_holder_world(given_on: bool) {
+    use rtk_kt::HandleStatus::{Active, Retired};
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, Terms::default()).await;
+    let j = Journey::on(s).await;
+    let (s, pki) = (&j.s, &j.s.world.pki);
+    let bob = s.bob.endpoint.identity().await.unwrap();
+    let carol = s.carol.endpoint.identity().await.unwrap();
+    pki.kt_named(bob.certificate.statement, BOB_HANDLE, Retired);
+    if given_on {
+        pki.kt_named(carol.certificate.statement, BOB_HANDLE, Active);
+    }
+    s.pass_time(&clock, DurationMs::from_mins(6)).await;
+    s.bridge_watches_the_log().await;
+    let (answers, lost) = (pki.kt_answers(), s.bob.principal);
+    let asked_for = rtk_sdk::kt_lookup_request(lost).unwrap();
+    let answer = move |seen: &platform::Seen, _| match seen.body == asked_for {
+        true => (503, Vec::new()),
+        false => answers(&seen.path, &seen.body),
+    };
+    let log = platform::HttpsFake::with(&s.log_ca, Arc::new(answer)).await;
+    let source = rtk_sdk::KtSource {
+        network: sdk::loopback_network(&s.log_ca, pki.clock.clone(), &[log.port]),
+        broker: log.origin(),
+    };
+    let bridge = &s.member.endpoint;
+    bridge
+        .keep_member_lookups(&source, &[s.space])
+        .await
+        .unwrap();
+    j.talks("U-dan", BOB_HANDLE).await;
+    let told = j.told("U-dan");
+    let asked = j.read_by_the_bridge().await;
+    let invitees: Vec<_> = asked
+        .iter()
+        .filter_map(|said| match said {
+            Dialogue::PairInvitation { invitation, .. } => Some(invitation.statement.invitee),
+            _ => None,
+        })
+        .collect();
+    if given_on {
+        assert!(told[0].contains(NOT_IN_YET), "{told:?}");
+        assert_eq!(invitees, [s.carol.principal]);
+    } else {
+        assert_eq!(told, [NOT_KNOWN_YET]);
+        assert_eq!(invitees, []);
+    }
+}
+
+/// While the log grows all the time, people stay reachable by what it said of them a moment ago.
+#[test]
+fn a_name_read_a_moment_ago_counts_although_the_log_has_grown() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        let alice = j.s.alice.endpoint.identity().await.unwrap();
+        let active = rtk_kt::HandleStatus::Active;
+        let pki = &j.s.world.pki;
+        pki.kt_named(alice.certificate.statement, "alice@test.example", active);
+        j.s.bridge_watches_the_log().await;
+        j.talks("U-dan", BOB_HANDLE).await;
+        let told = j.told("U-dan");
+        assert!(told[0].contains(NOT_IN_YET), "{told:?}");
+    });
+}
+
+/// Somebody who could open a direct space on a device of their own hears no more of a no than others.
+#[test]
+fn a_linked_user_cannot_tell_a_no_from_a_name_nobody_has() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        world::link_bob(&j.s).await;
+        let pki = &j.s.world.pki;
+        let deny = contact(ConsentSubject::ViaBridge, ConsentDecision::Deny, pki);
+        also(&j.s.carol, deny).await;
+        j.talks("U-bob", &format!("{CAROL_HANDLE} here")).await;
+        until(&j.s.member.endpoint, || async {
+            j.counterpart(&j.s.carol).await;
+            j.service.round().await;
+            (j.told("U-bob").last().unwrap() == UNREACHABLE).then_some(())
+        })
+        .await;
+        let said = j.told("U-bob").len();
+        let nobody = "nobody@test.example";
+        for ask in [CAROL_HANDLE, nobody] {
+            j.talks("U-bob", ask).await;
+            j.talks("U-bob", &format!("{ask} here ")).await;
+        }
+        assert_eq!(j.told("U-bob")[said..], [UNREACHABLE; 4]);
+    });
 }
 
 /// A large space is not asked about in one go.
@@ -879,7 +982,10 @@ async fn a_few_at_a_time_world() {
     let bridge = &s.member.endpoint;
     let asked = async |log: &platform::HttpsFake, source: &rtk_sdk::KtSource| {
         let before = log.seen.lock().unwrap().len();
-        bridge.keep_member_lookups(source, s.space).await.unwrap();
+        bridge
+            .keep_member_lookups(source, &[s.space])
+            .await
+            .unwrap();
         let seen = log.seen.lock().unwrap();
         let lookups = seen[before..]
             .iter()

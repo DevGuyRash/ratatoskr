@@ -322,7 +322,7 @@ impl Base {
     pub async fn bridge_reads_the_log(&self) {
         let bridge = &self.member.endpoint;
         bridge
-            .keep_member_lookups(&self.log(), self.space)
+            .keep_member_lookups(&self.log(), &[self.space])
             .await
             .unwrap();
     }

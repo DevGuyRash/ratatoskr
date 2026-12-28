@@ -627,7 +627,6 @@ impl Endpoint {
                     continue;
                 }
                 let fresh = facts.log_recent(ctx.tx, ctx.now, trust)?;
-                // Until it is read again, a name counts as it was when the log was shorter.
                 named.complete &= fresh && facts.log_seen(ctx.tx, trust)?;
                 let Some(proof) = facts.newest_lookup().filter(|_| fresh) else {
                     continue;
@@ -639,6 +638,7 @@ impl Endpoint {
                 };
                 if crate::trust::root(ctx, org)?.namespace() == Some(handle.org.as_str())
                     && entry.principal == member
+                    && facts.names_count(ctx.tx, ctx.now, trust)?
                     && crate::facts::handles_of(entry).any(|name| name == handle.as_str())
                 {
                     named.holders.push(member);

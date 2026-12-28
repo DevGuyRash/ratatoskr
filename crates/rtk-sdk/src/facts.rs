@@ -521,6 +521,26 @@ impl PrincipalFacts {
         Ok(held >= seen.map(|note| note.head().size))
     }
 
+    /// Whether the newest lookup still tells which names this principal has: nothing newer of the log is
+    /// known, or it was made at most five minutes ago. A log that never stops growing would otherwise
+    /// leave nobody a name.
+    pub(crate) fn names_count(
+        &self,
+        tx: &Tx<'_>,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<bool> {
+        const COUNTS: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+        let log = crate::partner::log_of(tx, trust, self.credential.statement.org);
+        let Ok(log) = crate::receive::verdict(log)? else {
+            return Ok(false);
+        };
+        let at = self
+            .newest_lookup()
+            .and_then(|proof| proof.witnessed_at(&log.kt, now));
+        Ok(at.is_some_and(|at| now.saturating_since(at) <= COUNTS) || self.log_seen(tx, trust)?)
+    }
+
     /// What a card adds to what is held of its principal: of two histories, one of which extends
     /// the other, the longer one, with the credential issued last and the lookups of the card. Two
     /// histories that part are left for [`record`] to refuse.

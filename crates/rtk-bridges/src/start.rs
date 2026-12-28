@@ -45,10 +45,6 @@ pub const HAS_JOINED: &str = "{handle} has joined. What you write now reaches th
 /// What a user is told who asked for people too often, whoever they ask for now.
 pub const ASKED_TOO_OFTEN: &str = "You have asked for people too often. Try again tomorrow. Conversations you already have go on.";
 
-/// Nobody is reached this long after the request was taken up, whatever the reason: a quicker answer
-/// would tell that nobody has the name. Looking up somebody who said no takes far less.
-const REFUSED_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
-
 /// How often one platform user may ask for somebody within [`ASKING`]: each request can look up a name
 /// and put a question before a person (PRD §13.3).
 const MAX_ASKED: usize = 20;
@@ -186,24 +182,21 @@ impl<T: PlatformTransport> Bridge<T> {
             tell(PAIRING_UNAVAILABLE).await?;
             return Err(Outcome::CapabilityAbsent.into());
         }
-        let answered = tokio::time::Instant::now() + REFUSED_AFTER;
         let (counterpart, unreachable) = self.counterpart(target, config.space).await?;
-        let refuse = async || {
-            tokio::time::sleep_until(answered).await;
-            tell(unreachable).await?;
-            Err(Outcome::NotFound.into())
+        let found = match counterpart {
+            Some(member) => Some((member, self.progress(&start.account, member).await?)),
+            None => None,
         };
-        let Some(counterpart) = counterpart else {
-            return refuse().await;
+        // Nobody is asked again who said no, and whoever asks for them hears what they would hear of a
+        // name nobody has, whatever they could be offered.
+        let found = found.filter(|(_, progress)| *progress != Progress::Declined);
+        let Some((counterpart, progress)) = found else {
+            tell(unreachable).await?;
+            return Err(Outcome::NotFound.into());
         };
         // Said first, once: what the bridge would create, before it creates anything.
         let (_, offer, said) = self.start_plan(&start.account, keep).await?;
         let asks = keep || !matches!(offer, StartOffer::NativeOrBridged { .. });
-        // Nobody is asked again who said no, and the user was told these words then.
-        let progress = self.progress(&start.account, counterpart).await?;
-        if asks && progress == Progress::Declined {
-            return refuse().await;
-        }
         let waits = progress == Progress::Waits;
         let said = if asks && waits {
             format!("{said} {NOT_IN_YET}")

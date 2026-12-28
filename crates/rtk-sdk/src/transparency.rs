@@ -354,10 +354,17 @@ const ASK_AGAIN_FOR_OWN: rtk_types::DurationMs = rtk_types::DurationMs::from_sec
 /// When the log was last asked for a member only because it had grown. Kept apart from [`ASKED`]: it
 /// holds up no question that somebody waits for.
 const ASKED_ANEW: &str = "lookup-asked-anew";
-/// When a broker last refused a lookup because it had answered this address too many.
+/// When the broker of a log last refused a lookup because it had answered this address too many.
 const LIMITED: &[u8] = b"lookup-limited";
-/// How long after that nothing is asked that can wait, so that what cannot is answered.
+/// How long after that it is asked nothing that can wait, so that what cannot is answered.
 const GIVE_WAY: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+
+/// Whether the broker of `org`'s log refused a lookup a short time ago because there were too many.
+fn gives_way(ctx: &crate::endpoint::Ctx<'_>, org: OrgId) -> Result<bool> {
+    let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
+    let limited: Option<Timestamp> = ctx.tx.get(kind::SINGLETON, &log.key(LIMITED))?;
+    Ok(limited.is_some_and(|at| ctx.now.saturating_since(at) < GIVE_WAY))
+}
 
 /// Whether to ask the log for `principal` now, noting that it is.
 fn ask_again(ctx: &crate::endpoint::Ctx<'_>, principal: rtk_types::PrincipalId) -> Result<bool> {
@@ -651,15 +658,27 @@ impl Endpoint {
         source: &KtSource,
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
+        self.refresh_lookup(source, principal, TRIES).await
+    }
+
+    /// The same with at most `tries` questions.
+    async fn refresh_lookup(
+        &self,
+        source: &KtSource,
+        principal: rtk_types::PrincipalId,
+        tries: usize,
+    ) -> Result<()> {
         let source = self.log_source(source, principal).await?;
-        let proof = match fetch_proof(&source.network, &source.broker, principal).await {
-            Err(limited @ SdkError::LookupLimited(_)) => {
-                self.run(|ctx| ctx.tx.put(kind::SINGLETON, LIMITED, &ctx.now))
-                    .await?;
-                return Err(limited);
-            }
-            answer => answer?,
-        };
+        let request = kt_lookup_request(principal)?;
+        let answer = look_up_within(&source.network, &source.broker, request, tries).await;
+        if let Err(SdkError::LookupLimited(_)) = answer {
+            self.run(move |ctx| {
+                let log = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, principal)?;
+                ctx.tx.put(kind::SINGLETON, &log.key(LIMITED), &ctx.now)
+            })
+            .await?;
+        }
+        let proof = answer?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
         let mut facts = self
             .run(move |ctx| crate::facts::load(ctx.tx, principal))
             .await?
@@ -750,7 +769,7 @@ impl Endpoint {
                 Ok(due)
             })
             .await?;
-        self.refresh_all(source, due).await;
+        self.refresh_all(source, due, TRIES).await;
         Ok(())
     }
 
@@ -784,28 +803,28 @@ impl Endpoint {
                 Ok(due)
             })
             .await?;
-        self.refresh_all(source, due).await;
+        self.refresh_all(source, due, TRIES).await;
         self.run(move |ctx| Ok(old(ctx, &principals)?.len())).await
     }
 
-    /// Keep what the log says of the members of `space` fresh, for somebody who names one of them
+    /// Keep what the log says of the members of `spaces` fresh, for somebody who names one of them
     /// ([`members_named`](Self::members_named)). A few lookups are read again at a time, those asked
-    /// longest ago first, so whoever repeats this spreads the questions about a large space. After
+    /// longest ago first whatever their space, so whoever repeats this spreads the questions. After
     /// those that age come those made before the log grew to where this endpoint has seen it: a name
     /// may have been given or taken away since. They give way to every other question to the log.
     pub async fn keep_member_lookups(
         &self,
         source: &KtSource,
-        space: rtk_types::SpaceId,
+        spaces: &[rtk_types::SpaceId],
     ) -> Result<()> {
         const AT_A_TIME: usize = 8;
         /// How long a member whose lookup did not become fresh is left before it is asked again.
         const PAUSE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
-        /// How many members of all spaces together are asked about within [`PAUSE`] only because the
-        /// log grew: half of what a broker answers an address, which an endpoint on the same machine
-        /// may share.
-        const ASKED_ANEW_IN_ALL: usize = 30;
+        /// How many questions are asked within [`PAUSE`] only because the log grew: a third of what a
+        /// broker answers an address, which an endpoint on the same machine may share.
+        const ASKED_ANEW_IN_ALL: usize = 20;
         for grown in [false, true] {
+            let spaces = spaces.to_vec();
             let due = self
                 .run(move |ctx| {
                     let now = ctx.now;
@@ -813,20 +832,24 @@ impl Endpoint {
                     let table = if grown { ASKED_ANEW } else { ASKED };
                     let mut room = AT_A_TIME;
                     if grown {
-                        let limited: Option<Timestamp> = ctx.tx.get(kind::SINGLETON, LIMITED)?;
-                        if limited.is_some_and(|at| ctx.now.saturating_since(at) < GIVE_WAY) {
-                            return Ok(Vec::new());
-                        }
                         let asked = ctx.tx.scan::<Timestamp>(table, &[])?;
                         let asked = asked.iter().filter(|(_, at)| recent(at)).count();
                         room = room.min(ASKED_ANEW_IN_ALL.saturating_sub(asked));
                     }
                     let me = ctx.principal()?;
-                    let members: std::collections::BTreeSet<_> = crate::space::roster(ctx, space)?
-                        .into_iter()
-                        .map(|member| member.principal)
-                        .filter(|member| *member != me)
-                        .collect();
+                    let mut members = std::collections::BTreeSet::new();
+                    for space in spaces {
+                        // This endpoint may not be in one of them yet. That holds up no other.
+                        match crate::space::roster(ctx, space) {
+                            Ok(roster) => {
+                                members.extend(roster.into_iter().map(|one| one.principal))
+                            }
+                            Err(error) => {
+                                tracing::debug!(%space, %error, "members' names not read again");
+                            }
+                        }
+                    }
+                    members.remove(&me);
                     let mut due = Vec::new();
                     for member in members {
                         let asked: Option<Timestamp> = ctx.tx.get(table, member.as_bytes())?;
@@ -837,31 +860,46 @@ impl Endpoint {
                             continue;
                         };
                         let trust = &ctx.inner.trust;
-                        let current = facts.log_current(ctx.tx, ctx.now, trust)?;
-                        if current == grown && !(grown && facts.log_seen(ctx.tx, trust)?) {
+                        let current = facts.log_current(ctx.tx, now, trust)?;
+                        let is_due = match grown {
+                            false => !current,
+                            true => {
+                                current
+                                    && !facts.log_seen(ctx.tx, trust)?
+                                    && !gives_way(ctx, facts.credential.statement.org)?
+                            }
+                        };
+                        if is_due {
                             due.push((asked, member));
                         }
                     }
                     due.sort_unstable();
                     due.truncate(room);
                     for (_, member) in &due {
-                        ctx.tx.put(table, member.as_bytes(), &ctx.now)?;
+                        ctx.tx.put(table, member.as_bytes(), &now)?;
                     }
                     Ok(due.into_iter().map(|(_, member)| member).collect())
                 })
                 .await?;
-            self.refresh_all(source, due).await;
+            // One that the log grew under is due again anyway.
+            let tries = if grown { 1 } else { TRIES };
+            self.refresh_all(source, due, tries).await;
         }
         Ok(())
     }
 
     /// Ask the log for each of `principals`. It answers for one at a time, so several are asked at
     /// once.
-    async fn refresh_all(&self, source: &KtSource, principals: Vec<rtk_types::PrincipalId>) {
+    async fn refresh_all(
+        &self,
+        source: &KtSource,
+        principals: Vec<rtk_types::PrincipalId>,
+        tries: usize,
+    ) {
         use futures::{StreamExt, stream};
         stream::iter(principals)
             .for_each_concurrent(8, |principal| async move {
-                if let Err(error) = self.refresh_principal_kt(source, principal).await {
+                if let Err(error) = self.refresh_lookup(source, principal, tries).await {
                     tracing::debug!(%principal, outcome = %rtk_types::HasOutcome::outcome(&error), "lookup not refreshed");
                 }
             })
@@ -1149,8 +1187,20 @@ pub(crate) async fn look_up(
     broker: &str,
     request: Vec<u8>,
 ) -> Result<Option<crate::KtProof>> {
-    // The log can grow between the two reads; the pair is retried once before giving up.
-    for _ in 0..2 {
+    look_up_within(network, broker, request, TRIES).await
+}
+
+/// How often the log is asked at most for one lookup: it can grow between the two reads, and the pair
+/// is retried once before giving up.
+const TRIES: usize = 2;
+
+async fn look_up_within(
+    network: &rtk_net::Network,
+    broker: &str,
+    request: Vec<u8>,
+    tries: usize,
+) -> Result<Option<crate::KtProof>> {
+    for _ in 0..tries {
         let url = format!("{broker}{KT_LOOKUP_PATH}");
         let Some(lookup) = fetch_held(network, &url, request.clone()).await? else {
             return Ok(None);
