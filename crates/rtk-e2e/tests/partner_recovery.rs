@@ -78,6 +78,19 @@ fn a_later_backup_over_returned_journals_keeps_the_lost_attempt_blocked() {
     run_journey(Return::Later);
 }
 
+/// Nobody can tell from a failed read that the later backup's requests are marked already.
+#[test]
+fn a_failed_read_of_the_last_return_does_not_lose_the_marks_of_a_later_backup() {
+    run_journey(Return::Unread);
+}
+
+/// The partner's copy holds the records of an earlier return, and a removal that these journals lack.
+/// While those records are copied, none of them says how far this return is.
+#[test]
+fn an_earlier_returns_records_do_not_pass_for_the_state_of_a_later_one() {
+    run_journey(Return::Behind);
+}
+
 /// §18.3: nothing is marked, so the member needs no majority before it starts.
 #[test]
 fn a_cluster_member_without_open_requests_returns_and_restarts() {
@@ -111,6 +124,8 @@ enum Return {
     Early,
     Twice,
     Later,
+    Unread,
+    Behind,
     Member(Marks),
 }
 
@@ -389,7 +404,10 @@ async fn journey(case: Return) {
             .unwrap();
     };
     // This backup knows the space and nothing that anybody claimed in it.
-    let unaware = matches!(case, Return::Member(Marks::None) | Return::Later);
+    let unaware = matches!(
+        case,
+        Return::Member(Marks::None) | Return::Later | Return::Unread
+    );
     if unaware {
         save("restored-primary.db");
     }
@@ -582,6 +600,19 @@ async fn journey(case: Return) {
             .unwrap(),
         counts
     );
+    // Where the store keeps the records of returns.
+    let records = format!(
+        "evidence/{}/",
+        data_encoding::HEXLOWER.encode(&rtk_codec::to_vec(&rtk_proto::Scope::Deployment).unwrap())
+    );
+    if case == Return::Behind {
+        // Journals with the same beginning that no return has filled yet.
+        store.copy(
+            "/bucket/journals/",
+            "/bucket/again/",
+            &format!("/bucket/journals/{records}"),
+        );
+    }
     let summary = std::fs::read_to_string(directory.join("partner-return.txt")).unwrap();
     assert!(summary.contains("seconds old") && summary.contains("additional entries"));
     if let Some(third_holder) = third_holder {
@@ -609,7 +640,7 @@ async fn journey(case: Return) {
         s2.shutdown().await.unwrap();
         return;
     }
-    if case == Return::Later {
+    if matches!(case, Return::Later | Return::Unread) {
         let first = Box::pin(rtk_broker::launch(&config, true)).await.unwrap();
         assert_eq!(first.report.mode, rtk_broker::ServingMode::Serving);
         assert!(first.report.evidence_gaps.is_empty());
@@ -619,6 +650,23 @@ async fn journey(case: Return) {
         // second start is an ordinary one: the marks have to last.
         std::fs::copy(env.path("later-primary.db"), backup.path().join("primary")).unwrap();
         put_back(backup.path(), &directory, &primary);
+        if case == Return::Unread {
+            let last = format!("/bucket/journals/{records}{RECORDS}-");
+            let path = store
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .find(|path| path.starts_with(&last))
+                .unwrap()
+                .clone();
+            *store.fail_read.lock().unwrap() = Some(path);
+            assert!(
+                Box::pin(rtk_broker::launch(&config, true)).await.is_err(),
+                "it served without knowing how far the return came"
+            );
+            assert!(store.fail_read.lock().unwrap().is_none());
+        }
         for restored in [true, false] {
             let later = Box::pin(rtk_broker::launch(&config, restored))
                 .await
@@ -773,6 +821,111 @@ async fn journey(case: Return) {
         // Three starts stopped around the marks, one of them between append and apply.
         let held = copied(&state, &home.key, counts[1]).await;
         assert_eq!(held[1] - counts[1], RECORDS + 1, "one batch of marks");
+    }
+    if case == Return::Behind {
+        bob.close().await;
+        // After the first return a device is removed. Then the server and its journals are lost.
+        let phone = env.org.device_of(alice_id.principal);
+        let mut alice = Client::connect(launched.local_addr, &env.ca, &alice_id).await;
+        let removal = rtk_broker::wire::RevokeSubmit {
+            id: rtk_proto::RevocationId::from_bytes(random16()),
+            target: rtk_proto::RevocationTarget::Device {
+                principal: phone.principal,
+                device: phone.device,
+            },
+            compromised_since: None,
+            requested_at: now(),
+        };
+        open_or_refusal::<rtk_broker::wire::AuthorityAck>(&alice.call(&removal).await).unwrap();
+        alice.close().await;
+        let held = tokio::time::timeout(Duration::from_secs(180), async {
+            loop {
+                if let Ok(held) = inspect(&state, &home.key)
+                    && held[0] > counts[0]
+                    && held[1] > counts[1] + RECORDS
+                {
+                    return held;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the partner copies the removal");
+        launched.shutdown().await;
+        std::fs::write(&configuration.retained_heads, &older).unwrap();
+        let tables = TABLES.replace("ENDPOINT", &format!("{endpoint}/bucket/again"));
+        let other_directory = || {
+            put_back(backup.path(), &directory, &primary);
+            home.config(&env, &ca, &partners, &anchors, "");
+            in_object_store(&path, &tables);
+            rtk_broker::BrokerConfig::load(&path).unwrap()
+        };
+        other_directory();
+        for copied in 1..=RECORDS {
+            let cut = tokio::process::Command::new(&standalone)
+                .env("RTK_FAILPOINTS", "mirror.evidence=error")
+                .args(["--recover-journals", &remote.name])
+                .arg(&path)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&cut.stderr).contains("interrupted partner restore"),
+                "{cut:?}"
+            );
+            let config = other_directory();
+            match Box::pin(rtk_broker::launch(&config, true)).await {
+                Ok(served) => {
+                    let mode = served.mode();
+                    let removed =
+                        Client::establish(served.local_addr, &env.ca, &phone, Binding::Exporter)
+                            .await
+                            .is_err();
+                    served.shutdown().await;
+                    panic!(
+                        "after {copied} earlier records it started as {mode:?}, device removed: {removed}"
+                    );
+                }
+                Err(error) => assert!(
+                    error.to_string().contains("began to fill these journals"),
+                    "{copied}: {error}"
+                ),
+            }
+        }
+        let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+        assert_eq!(
+            recover(&config, Source::Partner(&remote.name))
+                .await
+                .unwrap(),
+            held
+        );
+        let second = Box::pin(rtk_broker::launch(&config, true)).await.unwrap();
+        assert_eq!(second.report.mode, rtk_broker::ServingMode::Serving);
+        assert_eq!(
+            Client::establish(second.local_addr, &env.ca, &phone, Binding::Exporter)
+                .await
+                .err(),
+            Some(rtk_types::Outcome::PolicyDenied),
+            "the removal holds"
+        );
+        let mut bob = Client::connect(second.local_addr, &env.ca, &bob_id).await;
+        let repeated = open_or_refusal::<rtk_proto::AttemptAck>(
+            &bob.call(&attempt(
+                &bob_id,
+                space,
+                open,
+                Generation(1),
+                EffectClass::E3,
+            ))
+            .await,
+        );
+        assert_eq!(repeated.unwrap_err(), gap);
+        bob.close().await;
+        second.shutdown().await;
+        holder.stop().await;
+        s1.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
+        return;
     }
     if matches!(case, Return::Twice | Return::Member(Marks::Journaled)) {
         bob.close().await;

@@ -26,6 +26,8 @@ pub struct FakeStore {
     pub delay_head_write: Arc<std::sync::atomic::AtomicBool>,
     /// Objects hidden behind a delete marker: their locked versions stay, a read finds nothing.
     pub hidden: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// The next read of the object at this path fails, and only that one.
+    pub fail_read: Arc<Mutex<Option<String>>>,
     pub retention_override: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<RetentionRecords>>,
     requested_retention: Arc<Mutex<HashMap<String, String>>>,
@@ -40,6 +42,28 @@ pub struct FakeStore {
 }
 
 impl FakeStore {
+    /// Copy every object under the path `from` to the same place under `to`, with its lock, but not
+    /// those under `except`.
+    pub fn copy(&self, from: &str, to: &str, except: &str) {
+        fn copy<T: Clone>(map: &Mutex<HashMap<String, T>>, [from, to, except]: [&str; 3]) {
+            let mut map = map.lock().unwrap();
+            let copies: Vec<_> = map
+                .iter()
+                .filter(|(path, _)| !path.starts_with(except))
+                .filter_map(|(path, value)| {
+                    let rest = path.strip_prefix(from)?;
+                    Some((format!("{to}{rest}"), value.clone()))
+                })
+                .collect();
+            map.extend(copies);
+        }
+        let paths = [from, to, except];
+        copy(&self.objects, paths);
+        copy(&self.retention, paths);
+        copy(&self.requested_retention, paths);
+        copy(&self.last_modified, paths);
+    }
+
     pub fn retention_dates(&self) -> Vec<String> {
         self.retention
             .lock()
@@ -217,11 +241,14 @@ pub async fn serve_s3(
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
                 let hidden = method == "GET" && state.hidden.lock().unwrap().contains(&path);
+                let failed = method == "GET"
+                    && state.fail_read.lock().unwrap().take_if(|failing| *failing == path).is_some();
                 let (status, response_body, tag) = {
                     let mut objects = state.objects.lock().unwrap();
                     let mut response_body = Vec::new();
                     let mut tag = None;
                     let status = match method {
+                        "GET" if failed => "503 Service Unavailable",
                         "GET" => {
                             if path.ends_with("/head")
                                 && state.head_put_seen.swap(
