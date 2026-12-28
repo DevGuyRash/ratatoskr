@@ -1204,6 +1204,22 @@ async fn a_journaled_removal_outlasts_its_writer() {
     local_revocation(true).await;
 }
 
+/// Graceful shutdown drains tracked appends. Kill the writer's runtime instead,
+/// while its durable append is still held before primary application.
+fn isolated_writer<T>(start: impl Future<Output = T>) -> (T, impl FnOnce()) {
+    tokio::task::block_in_place(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let writer = runtime.block_on(start);
+        (writer, move || {
+            tokio::task::block_in_place(|| drop(runtime))
+        })
+    })
+}
+
 async fn local_revocation(stop: bool) {
     let Some(env) = Env::new(Backend::Postgres).await else {
         return;
@@ -1213,13 +1229,12 @@ async fn local_revocation(stop: bool) {
         node: true,
         ..partner.options(&env, partner.org.anchor.clone())
     };
-    let (owner, _, journal) = counting::start_site(
+    let ((owner, _, journal), crash) = isolated_writer(counting::start_site(
         &env,
         &partner.site,
         vec![partner.pin.clone()],
         options.clone(),
-    )
-    .await;
+    ));
     let other = second.start(&env, vec![partner.pin.clone()], options).await;
     let local = env.org.identity();
     let spare = env.org.device_of(local.principal);
@@ -1247,9 +1262,7 @@ async fn local_revocation(stop: bool) {
                 () = reached(appended, "journaled") => {}
             }
         }
-        tokio::time::timeout(Duration::from_secs(25), owner.stop())
-            .await
-            .expect("writer stopped");
+        crash();
         // One 10 s lease plus polling and scheduling margin. Include the
         // handshake. No retry, restart or new write.
         let (told, ended) = tokio::time::timeout(Duration::from_secs(18), async {
@@ -1304,6 +1317,7 @@ async fn local_revocation(stop: bool) {
     client.close().await;
     drop((neighbor, idle));
     owner.stop().await;
+    crash();
     other.stop().await;
 }
 
@@ -1471,18 +1485,13 @@ async fn idle_sessions_share_one_applied_cursor() {
         let identity = env.org.identity();
         clients.push(Client::connect(other.addr, &env.ca, &identity).await);
     }
-    // SESSION_READY precedes next_page's first delivery standing check.
-    // Start the idle interval only after all sockets have entered delivery.
-    tokio::time::timeout(WAIT, async {
-        while clients
+    // Admission checks standing before SESSION_READY. An empty delivery
+    // queue needs no second check, so measure from the last ready session.
+    assert!(
+        clients
             .iter()
-            .any(|client| primary.standing_reads(Scope::Principal(client.id.principal)) < 2)
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("every client entered its initial delivery check");
+            .all(|client| primary.standing_reads(Scope::Principal(client.id.principal)) > 0)
+    );
     let before = primary.revocation_reads();
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let after = primary.revocation_reads();
@@ -1688,8 +1697,12 @@ async fn idle_space_journals_outlast_their_writer() {
         ..partner.options(&env, partner.org.anchor.clone())
     };
     let peers = vec![partner.pin.clone()];
-    let (owner, _, authority, evidence) =
-        counting::start_site_journals(&env, &partner.site, peers.clone(), options.clone()).await;
+    let ((owner, _, authority, evidence), crash) = isolated_writer(counting::start_site_journals(
+        &env,
+        &partner.site,
+        peers.clone(),
+        options.clone(),
+    ));
     let (other, primary, _) = counting::start_site(&env, &second, peers, options).await;
     let mut creator = Client::connect(owner.addr, &env.ca, &env.org.identity()).await;
     let mut worker = Client::connect(owner.addr, &env.ca, &env.org.identity()).await;
@@ -1710,9 +1723,7 @@ async fn idle_space_journals_outlast_their_writer() {
     let frame = creator.frame(&create);
     creator.send_frames(vec![frame]).await;
     reached(created, "authority committed").await;
-    tokio::time::timeout(Duration::from_secs(25), owner.stop())
-        .await
-        .expect("writer stopped");
+    crash();
     tokio::time::timeout(Duration::from_secs(18), async {
         for (kind, db, space) in [
             (JournalKind::Authority, Db::Authority, new),
@@ -1825,7 +1836,7 @@ async fn a_failed_object_head_does_not_block_a_healthy_scope() {
             .unwrap();
         (broker, authority)
     };
-    let (owner, journal) = start(&partner.site).await;
+    let ((owner, journal), crash) = isolated_writer(start(&partner.site));
     let (other, _) = start(&second).await;
     let mut peer = partner.replay_to(&second, &other, &[]).await;
     let mut pending = Vec::new();
@@ -1849,7 +1860,7 @@ async fn a_failed_object_head_does_not_block_a_healthy_scope() {
         targets.push(target);
     }
     unavailable.store(true, SeqCst);
-    owner.stop().await;
+    crash();
     assert!(received(&mut peer, targets[1].clone(), Duration::from_secs(18)).await);
     assert!(failed.load(SeqCst), "the unrelated GET failed");
     assert_eq!(
