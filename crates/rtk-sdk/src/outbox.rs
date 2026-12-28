@@ -620,9 +620,13 @@ pub(crate) fn may_hear_of_change(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<b
 
 /// Take a sealed `entry` the broker does not have out of the chain, and every later one with it.
 fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
-    unlink_refused(ctx, &entry)?;
-    unseal(ctx, &mut entry)?;
+    unseal_suffix(ctx, &mut entry)?;
     store(ctx.tx, &entry)
+}
+
+fn unseal_suffix(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
+    unlink_refused(ctx, entry)?;
+    unseal(ctx, entry)
 }
 
 /// `entry` gives up its signature. If no copy of it could be taken any more, it is again one that
@@ -712,6 +716,7 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::safety::CONTROL,
                     crate::secret_word::CONTROL,
                     crate::blocks::CONTROL,
+                    crate::openings::CONTROL,
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,
@@ -737,6 +742,20 @@ pub(crate) fn check_mechanisms(
     let tx = ctx.tx;
     if !record.group.required.is_empty() && carries_content(payload)? {
         crate::withdrawal::require_usable(tx, &record.group.required)?;
+    }
+    if let Payload::Secret(secret) = payload
+        && let Some(authority) = &secret.authority
+        && (authority.statement.creator != ctx.principal()?
+            || authority.statement.space != record.space)
+    {
+        crate::withdrawal::require_named(tx, "secret.s1")?;
+    }
+    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload
+        && (name == crate::consent::PUBLISHED_CONTROL
+            || name == crate::availability::CONTROL
+            || crate::derivation::grants_consent(name, body)?)
+    {
+        crate::withdrawal::require_named(tx, "consent.manifest")?;
     }
     if matches!(payload, Payload::State(_)) {
         crate::withdrawal::require_named(tx, "register")?;
@@ -1218,13 +1237,14 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 
 /// Whether `payload` only stops content from leaving the space, or a secret from being used: the end of
 /// a bridge's attachment, an author's withdrawal of a consent, a creator's word on which of its
-/// secrets stand, or a person's on whom they block, which name no content. Nothing holds it up.
+/// secrets stand, or a person's to their own devices on what they accept, which name no content. Nothing holds it up.
 fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
     match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == crate::bridge_approval::DETACHED_CONTROL
                 || name == crate::secret_word::CONTROL
-                || name == crate::blocks::CONTROL =>
+                || name == crate::blocks::CONTROL
+                || name == crate::openings::CONTROL =>
         {
             Ok(true)
         }
@@ -1928,6 +1948,12 @@ fn secret_refusal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>>
         .then_some(Outcome::SecretUseDenied { reason: None }))
 }
 
+/// A definite epoch refusal rules out the old ciphertext even when an
+/// exported copy would otherwise prevent unlinking it.
+fn can_unlink(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    Ok(crate::transmission::can_recall(ctx, entry)? || ctx.tx.exists(STALE, &entry.id.0)?)
+}
+
 /// Both transports stop at a held or unlinked send. The suffix may need
 /// new chain links before a later pass can send it.
 pub(crate) fn for_release(
@@ -1949,7 +1975,17 @@ pub(crate) fn for_release(
         && matches!(entry.kind, EntryKind::Message)
         && let Some(bytes) = body(ctx.tx, &entry)?
     {
-        let body = crate::store::stored_body(&bytes)?;
+        let mut body = crate::store::stored_body(&bytes)?;
+        if crate::derivation::strip_withdrawn_bridges(ctx, &mut body.payload)? {
+            // Preserve the outbox id and generation. Never replace a signature
+            // while the broker could still accept the original.
+            if can_unlink(ctx, &entry)? {
+                unseal_suffix(ctx, &mut entry)?;
+                store(ctx.tx, &entry)?;
+                replace_queued_body(ctx.tx, &entry, &body.to_plaintext(&[])?.1)?;
+            }
+            return Ok(None);
+        }
         let record = space::load(ctx.tx, entry.space)?;
         for source in crate::derivation::source_spaces(ctx, &body)? {
             if crate::receive::waiting_at_cursor(ctx.tx, source)? {
@@ -1971,10 +2007,7 @@ pub(crate) fn for_release(
         // A burned source (§8.8) is final: this entry is never sent again, so
         // its link would hold up every later send of this device in the space.
         // If an earlier copy arrives after all, `restore_sequenced` follows it.
-        if outcome != Outcome::TargetBurned
-            && !crate::transmission::can_recall(ctx, &entry)?
-            && !ctx.tx.exists(STALE, &entry.id.0)?
-        {
+        if outcome != Outcome::TargetBurned && !can_unlink(ctx, &entry)? {
             return Ok(None);
         }
         unlink_refused(ctx, &entry)?;

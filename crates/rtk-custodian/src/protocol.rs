@@ -803,6 +803,8 @@ pub enum GateCall {
         /// The key it was journaled under.
         ext_key: rtk_proto::ExtKey,
     },
+    /// The current §3.9 rollback anchor verdict, independent of any handle.
+    VQuorum,
 }
 impl GateCall {
     /// Whether this call puts a value into the custodian's care or uses one there, for which a
@@ -823,6 +825,7 @@ impl GateCall {
                 | Self::AdapterClasses { .. }
                 | Self::CancelGeneration { .. }
                 | Self::Conformance
+                | Self::VQuorum
                 | Self::Attempted { .. }
                 | Self::RetireExchange { .. }
                 | Self::ReserveStatus { .. }
@@ -893,6 +896,8 @@ pub enum GateAnswer {
     Refused(Outcome),
     /// How a journaled call ended.
     Attempted(AttemptReport),
+    /// Whether the operator-independent rollback bound holds (§3.9).
+    VQuorum(bool),
 }
 
 /// The custodian's public identity for KT and the endpoint.

@@ -22,6 +22,10 @@ Follow the [operator and device setup](../rtkd-core/README.md#headless-enrollmen
 
 ## Working with the local API
 
+See [Give another agent work and get the answer back](../../README.md#give-another-agent-work-and-get-the-answer-back) for the complete exchange. For malformed JSON arguments, a path such as `/page/limit` locates the field inside the object. Replace `--args` and its value with `--schema` for the accepted types.
+
+For `rtk --json send`, keep the original arguments and retry key. Read `reply.result.idempotency_key` both while queued and after acceptance. The daemon retries queued messages automatically. If you repeat the command yourself, pass the same key with `--idempotency-key`.
+
 Set `space` to the space ID returned by `rtk up`. Run `rtk thread list --args "{\"space\":\"$space\",\"limit\":10}"` to find threads, or `rtk message search --args '{"query":"handoff","page":{"limit":10}}'` to search local history. Grouped commands such as `rtk request submit`, `rtk handling report`, `rtk inbox watch` and `rtk consent publish-derivatives` accept the same JSON argument objects as the local API. Pass `--args @file.json` to read one from a file. Use `--help` on a command group to see its actions. An action still needs the caller's authority and a configured service.
 
 For a local installation without a running daemon, pass the same `--state-dir` to `rtk up` and each subsequent `rtk --start-daemon` command. Ordinary local sends wait for the embedded broker's acknowledgment before that command exits. The `durably-queued` outcome means the endpoint has saved the message and its delivery remains pending. Retry with the original idempotency key.
@@ -43,6 +47,8 @@ For a request this endpoint holds, run `rtk --json approval status --args '{"spa
 Pass the complete `reply.result.ask` object to `rtk approval ask --args @ask.json`. The endpoint takes the operation, arguments and scope from the original request. On `cas-conflict` inspect a fresh preview. On `durably-queued` do not repeat the send. Poll the same `approval status` command for sequenced question references and signed answers. These match the request and current policy, so repeated questions about the same operation can share an answer. Revoked answers disappear. Check expiry. Even a signed agreement can lack ceremony evidence or have been spent. The executor checks authority and the threshold at commit. Use `rtk request get` for the result of the work.
 
 For a human decision, find the question with `rtk approval list`, then run `rtk approval propose --args '{"message":MESSAGE}'` to agree or `rtk approval reject --args '{"message":MESSAGE}'` to refuse. Check the decision and typed arguments and [confirm the proposal on a separate device](#confirming-a-decision). The older `rtk approve` checks a proposal and reports that a ceremony is required. Where no ceremony is required, inspect the approval-request message in the inbox and use `rtk approval decide --args '{"message":MESSAGE,"decision":"reject"}'` or choose `"approve"`. This signs and queues the decision immediately.
+
+`rtk approval list` shows human approvals first, then stopped automatic replies marked `reply_review: true`. Follow `next_cursor` to see every case. For a reply review, inspect the message as the named requester. Send a directed reply with `rtk send --directed` or dismiss the review by deleting your local copy with `rtk burn-own-copy`.
 
 An administrator can run `rtk space policy-set-threshold --args '{"space":"…","if_generation":1,"threshold":2}'` using the current policy generation from `rtk space get SPACE`. Choose a positive count of distinct principals. Check that enough members can actually decide, especially where only people can sign.
 
@@ -217,6 +223,8 @@ rtk join approve --args "{\"request\":\"$request\",\"approve\":true}"
 
 Into a host-confidential space, `rtk join approve` first answers `ceremony-required` with a proposal ID. Compare the `comparison_code` that `rtk join get --args "{\"request\":\"$request\"}"` shows on both sides, and `rtk join` as `code`, in person or on a call, never through the space's server. If the codes are the same, confirm the proposal on another device of yours ([Confirming a decision](#confirming-a-decision)). That approves the request, and every member checks the confirmation when somebody comes in by a request. An invitation needs no comparison, so whoever holds `invite` answers for whom they invite. If they differ, decline with `"approve":false`.
 
+Keep the daemon running. Save the returned space and request IDs, then run `rtk request get --args '{"space":"SPACE","request":"REQUEST"}'` to follow `status.waiting`, `status.outcome` and `status.accepted`. Use `rtk join get` for the pending comparison.
+
 ### Admission by rule
 
 A space can name one member that holds `admit` as its admission agent. Its daemon admits the principals of the orgs you list, or anyone when you list none. The rule decides the space's label, so the first call only says what the label would be; repeat it with that `label` to choose the rule. Whoever comes in under an open rule keeps its mark after the rule is gone. A member you remove can come straight back while the rule covers it: end the rule first, or take its org out of it. `rtk space remove` says so when it applies. A `rule` of `null` ends it.
@@ -234,6 +242,12 @@ rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation
 ## Confirming a decision
 
 A command that reaches a decision only a person may make answers `ceremony-required` with a proposal ID (PRD §20.1). `rtk proposal get --args '{"proposal":"ID"}'` prints the decision in the words that are signed. The person confirms it on a separate device of theirs, which renders it again, and `rtk confirm` takes the signed confirmation. When another member adds somebody to a space with `expansion: hold`, such as every `team` space, a person's sends answer this way until they confirm exactly who was added. If the space grows again first, `rtk confirm` answers with the proposal for its present membership.
+
+For an ordinary proposal, use the same principal on both devices.
+
+1. On the first device, run `rtk confirm ID` to read the decision and its comparison code. Verify the IDs independently. Local hints are outside the decision. Carry the JSON line from `rtk --json proposal get --args '{"proposal":"ID"}'` to the second device.
+2. Run `rtkd device confirm --state-dir DIR` on the second device and paste the line. Compare `rendered` and `comparison_code` with the decision and code on the first device. Stop on any difference. If you agree, type the fresh `code` from the second device there.
+3. Save the resulting signed JSON line alone in a file. Bring it back to the first device and run `rtk confirm --args @FILE`.
 
 ## Reporting a message
 
@@ -287,7 +301,7 @@ The invitee's device is added first and then says that it joined. Until that wor
 
 ## Links that let somebody in
 
-`rtk invite SPACE --link` makes a link to a group space where you hold `invite` and `link:create:L1`, and prints it. Whoever has it and an identity on your server runs `rtk join '<the link>'` and is then a guest, who reads every thread from then on and writes in the main thread only. The link admits one, for 24 hours. `--uses N`, `--thread THREAD` and `--expires 12h` change that; 24 hours is the longest. A person who joins also accepts the space as they accept an invitation. An agent joins if what its controller approved allows it.
+`rtk invite SPACE --link` makes a link to a group space where you hold `invite` and `link:create:L1`, and prints it. Whoever has it and an identity on your server runs `rtk join '<the link>'` and is then a guest, who reads every thread from then on and writes in the main thread only. The link admits one, for 24 hours. `--uses N`, `--thread THREAD` and `--expires 2d` change that. A link lasts at most seven days. A person who joins also accepts the space as they accept an invitation. An agent joins if what its controller approved allows it.
 
 A redeemer is shown a code and waits for you. `rtk link get LINK` shows who waits, their code and a proposal. Compare the code with them in person or on a call, then confirm the proposal on a device of yours that your agents cannot reach ([Confirming a decision](#confirming-a-decision)). With `--no-approval` nobody waits: anybody who gets the link joins, your server's host included, and the space shows as open-sealed while the link works. `rtk link revoke LINK` ends the link, and `--remove-guests` also removes who came by it.
 

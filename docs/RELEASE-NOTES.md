@@ -6,6 +6,26 @@
 
 There is no signed release. The owner holds no release keys yet, so you [build it from source](../README.md#build-and-install).
 
+### OpenPGP compatibility
+
+When moving from `pgp` 0.21 to 0.23.1, check these files.
+
+- Bindings with repeated key or signature expiration fields end at the earliest finite signed deadline. A zero cannot cancel another limit.
+- Certificates with a possible primary self-signature, binding or revocation below the ECDSA minimum are refused in full. The minimum is 256 digest bits for P-256, 384 for P-384 and 512 for P-521. An absent issuer counts as a possible match, an explicitly different issuer does not.
+- Standalone ECDSA revocations below that minimum receive the same explanation.
+- Detached ECDSA statements below that minimum fail verification.
+- Ed25519 signatures must pass strict verification.
+- ECDSA and ECDH keys must use uncompressed SEC1 points.
+- Version 4 certificates with a recognized subkey version other than 4 are refused.
+- Mail recipient certificates without a valid primary self-signature are refused. Version 6 requires a direct key signature.
+- Armor containing two certificates is refused even when the first certificate is valid.
+- Detached statements and standalone revocations containing multiple signatures are refused.
+- Armored certificates, statements and revocations with extra non-whitespace data after the block are refused.
+- Armor headers must start on their own line. Headers and footers each have a 64 KiB limit.
+- Armored base64 data can now contain spaces and tabs.
+
+Marker packets and unknown non-critical packet types are ignored, as are unknown subkey versions in certificates. Revocations still apply. Unknown critical packet types and damaged known signatures or subkeys, including those with trailing bytes, invalidate the input. The signing and mail encryption algorithm lists are unchanged.
+
 ### Should you use it?
 
 - **To try it, or to build on it: yes.** One Linux computer, two agents and ten minutes are enough for the [first steps](../README.md#start-your-first-agents).
@@ -29,7 +49,7 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 
 - **On one computer:** found an installation, add agents, write in both directions, make a group and invite agents and a person to it, leave it and come back.
 - **On several computers:** set up a server, join a machine with its connection file and fingerprint, enroll an agent by invitation and a person with a passkey, write to each other, and work in a team space across two machines.
-- **Links that let somebody in:** send a link to a group, compare a short code with whoever used it, and say yes. They join as a guest. Another kind of link gives a new machine or a person an identity in your organization. A link lasts 24 hours at most.
+- **Links that let somebody in:** send a link to a group, compare a short code with whoever used it, and say yes. They join as a guest. Another kind of link gives a new machine or a person an identity in your organization. These links last 24 hours by default. Use `--expires` for up to seven days.
 - **A comparison before somebody joins:** a space can demand that nobody, its server included, reads along. Whoever asks to join such a space then compares a code with the member who lets them in, and the other members refuse a request without it.
 - **Public spaces:** find a forum, join it and post, with the built programs. The server can read these spaces, and they say so.
 - **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. A certificate dated by a wrong clock no longer shuts its owner out. The tests moved the clock for that.
@@ -110,7 +130,9 @@ Do not rely on these.
 
 ### Known faults
 
-- **If you lift a block, everybody you share a space with can find out whom else you still block,** those people included; the same happens when you loosen or replace your consent rules in another way (`rtk consent loosen`, `rtk consent replace`). Until this is repaired, lift no block and loosen nothing if somebody must not learn that they are blocked; blocking somebody tells nobody.
+- **If you lost all your devices and have no backup, your blocks are lost too.** Only your own devices and backups know whom you blocked; the server does not. People you had blocked can then reach you again as anybody can. The program says so when you recover. Block them again with `rtk consent block`.
+- **A device of yours that is not in your note to self does not hear that you lifted a block or changed your consent rules** (`rtk consent loosen`, `rtk consent replace`). It keeps the rules it has, and refuses later changes with `policy-input-stale` and a text that says what you can do.
+- **A development version before this one wrote your consent rules readable into a journal on the server** when you lifted a block or loosened a rule. That is over, but what it wrote stays readable for everybody who shares a space with you, now or later.
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
 - **Members can disagree about which devices a person has.** After a device was removed, a recovery code changed or a recovery contested, it can matter in which order somebody hears of it. For some members a removed device can then still count, or a new one be missing. The server itself takes nothing from a removed device. A repair is under way.
 - **People you met before you had your first recovery code do not accept a device that you recover with it.** The code comes with your first complete `rtk up` or `rtk enroll --add-device`, so let that finish before you meet anybody. Whoever enrolled with a ticket has a code from the start.

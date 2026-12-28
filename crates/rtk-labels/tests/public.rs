@@ -661,6 +661,15 @@ fn unrelated_security_bound_does_not_hide_space_label() {
 }
 
 #[test]
+fn v_quorum_does_not_decide_authority_journal_durability() {
+    let mut observations = guarantees::Observations::default();
+    let journal = |facts: &guarantees::Observations| facts.view("authority-journal", None).unwrap();
+    let before = journal(&observations);
+    observations.parameters.insert(Param::VQuorum, false);
+    assert_eq!(journal(&observations), before);
+}
+
+#[test]
 fn v_quorum_bootstrap_default_keeps_host_confidential_label() {
     let mut input = base_input();
     input.violated_bounds.insert(Param::VQuorum);
@@ -1412,19 +1421,19 @@ fn guarantee_evidence_uses_registered_capabilities() {
         conditions
             .iter()
             .find(|condition| condition.name == "fresh KT head")
-            .is_some_and(|condition| condition.holds)
+            .is_some_and(|condition| condition.holds == Some(true))
     );
     assert!(
         conditions
             .iter()
             .find(|condition| condition.name == "k independent witnesses")
-            .is_some_and(|condition| !condition.holds)
+            .is_some_and(|condition| condition.holds == Some(false))
     );
     assert!(
         conditions
             .iter()
             .find(|condition| condition.name == "independent release trust")
-            .is_some_and(|condition| condition.holds)
+            .is_some_and(|condition| condition.holds == Some(true))
     );
 
     for definition in guarantees::catalog() {

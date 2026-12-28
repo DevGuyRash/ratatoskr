@@ -28,12 +28,14 @@ rtk-sdk.call/1
 rtk-sdk.capability-issuer/1
 rtk-sdk.ceremony
 rtk-sdk.comparison/2
+rtk-sdk.consent-openings/1
 rtk-sdk.contact-consent
 rtk-sdk.coordination
 rtk-sdk.copy-provenance
 rtk-sdk.departure
 rtk-sdk.derivative-consent
 rtk-sdk.derivative-narrowing
+rtk-sdk.derivative-relax
 rtk-sdk.derivative-widening
 rtk-sdk.device-rotation
 rtk-sdk.device-set

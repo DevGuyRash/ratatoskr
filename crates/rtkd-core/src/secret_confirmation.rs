@@ -434,7 +434,7 @@ async fn confirmed(
             writeln!(
                 output,
                 "{}",
-                serde_json::json!({ "rendered": text, "digest": digest_text, "code": code, "device": endpoint.device() })
+                serde_json::json!({ "rendered": text, "digest": digest_text, "comparison_code": crate::ceremony::short_code(&digest.0), "code": code, "device": endpoint.device() })
             )?;
             Ok(output.flush()?)
         })

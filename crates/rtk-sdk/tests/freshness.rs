@@ -423,3 +423,105 @@ async fn a_replayed_feed_cannot_refresh_kt_age() {
         "replaying a head must not attest that it is current now"
     );
 }
+
+/// §3.9 and §20. Exercise the catalog through a real space, signed posture and
+/// time passing without a feed update. No observation is supplied by the test.
+#[tokio::test]
+async fn guarantee_failures_follow_posture_and_each_feed_deadline() {
+    use rtk_types::{ControllerSeparation, EnforcementClass, Param};
+
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let member = Member::enroll(&pki, 3521, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+
+    let initial = endpoint.checked_conditions(space).await.unwrap();
+    let host = initial.view("host-confidentiality", None).unwrap();
+    assert_ne!(host.states()["host-independent admission"], Some(true));
+    let report = endpoint
+        .explain_metadata(rtk_explain::explain::Target::Bound(Some(
+            Param::KtMaxStaleness,
+        )))
+        .await
+        .unwrap();
+    let Some(rtk_explain::explain::Item::Bound(bound)) = report.detail() else {
+        panic!("bound report")
+    };
+    assert_eq!(bound.observations[&space], Some(true));
+    assert!(bound.guarantees.is_empty());
+    for (id, condition) in [
+        ("direct-space-lock", "the space remains a direct space"),
+        (
+            "authority",
+            "the endpoint enforcement class supports the operation",
+        ),
+    ] {
+        let view = initial.view(id, None).unwrap();
+        assert_eq!(view.states()[condition], Some(false));
+        assert!(view.is_unavailable());
+    }
+
+    let separation = "controller separation exists for loosening";
+    assert_eq!(
+        initial.view("consent", None).unwrap().states()[separation],
+        Some(true)
+    );
+    let mut posture = pki
+        .posture(endpoint, 2, EnforcementClass::X0)
+        .await
+        .statement;
+    posture.declaration.controller_separation = ControllerSeparation::Cc3;
+    for location in &mut posture.controllers {
+        location.separation = ControllerSeparation::Cc3;
+        location.on_agent_host = true;
+    }
+    endpoint
+        .record_posture(rtk_proto::Signed::sign(posture, &pki.root).unwrap())
+        .await
+        .unwrap();
+    let changed = endpoint.checked_conditions(space).await.unwrap();
+    let consent = changed.view("consent", None).unwrap();
+    assert_eq!(consent.states()[separation], Some(false));
+    assert!(consent.is_unavailable());
+
+    let enrolled = clock.now();
+    for (minutes, parameter, ids) in [
+        (
+            5,
+            Param::RevocationFeedFreshness,
+            &[
+                "secrets-opacity-mediated-key-bound",
+                "secrets-use-policy-and-destination-pinning",
+            ][..],
+        ),
+        (15, Param::BurnSyncMaxStaleness, &["burn-and-expiry"][..]),
+        (
+            60,
+            Param::KtMaxStaleness,
+            &["host-confidentiality", "admission"][..],
+        ),
+    ] {
+        clock.set(enrolled.saturating_add(DurationMs::from_mins(minutes)));
+        let current = endpoint.checked_conditions(space).await.unwrap();
+        assert!(current.parameters[&parameter], "{parameter}");
+        clock.advance(DurationMs::from_millis(1));
+        let stale = endpoint.checked_conditions(space).await.unwrap();
+        for &id in ids {
+            let view = stale.view(id, None).unwrap();
+            assert_eq!(
+                view.states()[&format!("bound:{parameter}")],
+                Some(false),
+                "{id}"
+            );
+            assert_eq!(
+                view.unavailable.unwrap().outcome,
+                Some(Outcome::BoundViolated { parameter }),
+                "{id}"
+            );
+        }
+    }
+}

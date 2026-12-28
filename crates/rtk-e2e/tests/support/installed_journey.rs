@@ -685,6 +685,7 @@ pub async fn journey(report: &mut Report) {
         }
         Ok(message)
     });
+    assert_eq!(message["message"]["space"], space, "{message}");
     assert_eq!(message["author"], principal, "{message}");
     // Slack ends a connection after some hours, and the next one is at another host.
     platform.fake.disconnect(false);
@@ -703,9 +704,18 @@ pub async fn journey(report: &mut Report) {
     // ---- Somebody at the platform starts a conversation ----
     // The installed bridge finds the name in the log by itself. Until it has, it says so.
     let told = |text: &str| {
-        let posts = platform.fake.posts().into_iter();
-        let mut direct = posts.filter(|post| post.to != known::SLACK_CHANNEL && post.to != "C-ops");
-        direct.any(|post| post.text.contains(text))
+        // The Slack fake opens D0ANN for messages addressed to U0ANN.
+        let mut count = 0;
+        for post in platform
+            .fake
+            .posts()
+            .into_iter()
+            .filter(|post| post.text.contains(text))
+        {
+            assert_eq!(post.to, "D0ANN", "{post:?}");
+            count += 1;
+        }
+        count
     };
     let mut asks = 0;
     eventually("the bridge says what it is about to create", || {
@@ -713,29 +723,65 @@ pub async fn journey(report: &mut Report) {
         let ask = format!("talk friend@example.org{}", " ".repeat(asks));
         platform.fake.slack_says("U0ANN", &ask, true);
         std::thread::sleep(Duration::from_secs(15));
-        told("Bridged conversation")
+        (told("Bridged conversation") > 0)
             .then_some(())
             .ok_or_else(|| format!("{:?}", platform.fake.posts()))
     });
+    let invitations = || {
+        let list = result(friend.ask(&["airlock", "list"]));
+        list["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["proposal"] != invited)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     let asked = eventually("the friend is asked about the conversation", || {
-        let list = friend.ask(&["airlock", "list"]);
-        let held = list["reply"]["result"]["held"].as_array();
-        held.and_then(|held| held.iter().find(|held| held["proposal"] != invited))
-            .map(|invitation| invitation["proposal"].clone())
-            .filter(Value::is_string)
-            .ok_or_else(|| list.to_string())
+        let held = invitations();
+        (held.len() == 1)
+            .then(|| held[0].clone())
+            .ok_or_else(|| format!("{held:?}"))
     });
-    let read = friend.decide(&asked);
-    assert!(read.contains("U0ANN"), "{read}");
-    eventually("the one who asked hears that the friend came", || {
-        told("friend@example.org has joined")
-            .then_some(())
-            .ok_or_else(|| format!("{:?}", platform.fake.posts()))
-    });
+    let pair = &asked["space"];
+    assert!(pair.is_string() && *pair != space, "{asked}");
+    let before = told("Bridged conversation");
     platform
         .fake
-        .slack_says("U0ANN", "is this the friend?", true);
-    hears("is this the friend?");
+        .slack_says("U0ANN", "talk friend@example.org", true);
+    eventually("a repeat request names the same conversation", || {
+        (told("Bridged conversation") > before)
+            .then_some(())
+            .ok_or_else(|| format!("{:?}", platform.fake.posts()))
+    });
+    assert_eq!(invitations(), std::slice::from_ref(&asked));
+    let read = friend.decide(&asked["proposal"]);
+    assert!(read.contains("U0ANN"), "{read}");
+    eventually("the one who asked hears that the friend came", || {
+        (told("friend@example.org has joined") == 1)
+            .then_some(())
+            .ok_or_else(|| format!("{:?}", platform.fake.posts()))
+    });
+    let private = "is this the friend?";
+    platform.fake.slack_says("U0ANN", private, true);
+    eventually("one private message in the accepted pair alone", || {
+        let inbox = result(friend.ask(&["inbox"]));
+        assert!(inbox["next_cursor"].is_null(), "{inbox}");
+        let destinations: Vec<_> = inbox["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["text"] == private)
+            .map(|item| &item["message"]["space"])
+            .collect();
+        if destinations.is_empty() {
+            return Err(inbox.to_string());
+        }
+        assert_eq!(destinations, [pair], "{inbox}");
+        Ok(())
+    });
+    assert!(invitations().is_empty());
+    assert_eq!(told("friend@example.org has joined"), 1);
     report.step("somebody at the platform asks the installed bridge for a member by the name the organization gave them; the member is asked first, and then hears them in a conversation of their own");
 
     // ---- Only root says which spaces the bridge serves ----

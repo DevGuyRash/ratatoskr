@@ -34,6 +34,8 @@ pub struct Explanation {
     pub importer: rtk_types::PrincipalId,
     /// The handle with its labels.
     pub handle: SecretHandle,
+    /// Whether the rollback anchor meets §3.9 against the operator.
+    pub v_quorum: bool,
     /// This custodian's class.
     pub custody: CustodianClass,
     /// Whether that class is attested or declared.
@@ -91,7 +93,16 @@ pub(crate) fn ledger_page<'a>(
     Ok(page)
 }
 
+fn rollback_protection(durable: &crate::commit::Durable) -> OperatorGuarantee {
+    operator_guarantee(&durable.verifier, None, None)
+}
+
 impl Custodian {
+    pub(crate) async fn v_quorum(&self) -> Result<bool> {
+        self.read(|_, durable| Ok(rollback_protection(durable) == OperatorGuarantee::Available))
+            .await
+    }
+
     /// Inventory only handles this principal is named to receive; pending imports remain
     /// explicitly pending and cannot be used before the independent activation ceremony.
     pub async fn inventory(
@@ -321,10 +332,13 @@ impl Custodian {
 
     /// The handle as this custodian shows it now.
     pub(crate) async fn render(&self, record: &HandleRecord) -> Result<SecretHandle> {
-        Ok(self.panel(record).await?.handle)
+        Ok(self.panel(record).await?.0.handle)
     }
 
-    async fn panel(&self, record: &HandleRecord) -> Result<rtk_secrets::labels::HandlePanel> {
+    async fn panel(
+        &self,
+        record: &HandleRecord,
+    ) -> Result<(rtk_secrets::labels::HandlePanel, bool)> {
         let custody = self.custody();
         let restored = self
             .read(|state, _| Ok(state.meta.restored_at.is_some()))
@@ -335,7 +349,7 @@ impl Custodian {
                 .ledgers()
                 .get(&record.lineage)
                 .ok_or_else(|| Error::failed("lineage ledger"))?;
-            let operator = operator_guarantee(&durable.verifier, None, None);
+            let operator = rollback_protection(durable);
             let adapters = record.bundle.policy.uses.iter().filter_map(|clause| {
                 let UseForm::Bound { adapter, .. } = &clause.form else { return None; };
                 let adapter = self.inner.adapters.get(adapter)?;
@@ -420,7 +434,7 @@ impl Custodian {
                 panel.handle = panel.handle.without_budget_evidence();
             }
             panel.handle = record.bundle.with_grant_labels(panel.handle);
-            Ok(panel)
+            Ok((panel, operator == OperatorGuarantee::Available))
         })
         .await
     }
@@ -444,7 +458,7 @@ impl Custodian {
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))
             })
             .await?;
-        let panel = self.panel(&record).await?;
+        let (panel, v_quorum) = self.panel(&record).await?;
         let custody = self.custody();
         let (ledger, ledger_next, performed, echoed, spent) = self
             .read(|state, _| {
@@ -531,6 +545,7 @@ impl Custodian {
             creation: record.origin,
             importer: record.importer,
             handle: panel.handle,
+            v_quorum,
             custody: custody.class,
             attested: custody.basis == rtk_secrets::custody::ClassBasis::Attested,
             evidence: EvidenceStatus::Unreviewed,

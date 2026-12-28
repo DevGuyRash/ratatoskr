@@ -147,14 +147,13 @@ fn openpgp(value: &SecretValue, ciphertext: &[u8], limit: usize) -> Result<Zeroi
 
 /// Whether every secret key in the armored block is an X25519 or Ed25519 key.
 ///
-/// Private-key operations of the other algorithms leak through timing in the implementations
-/// `pgp` uses, to whoever may submit ciphertexts and measure: RSA (RUSTSEC-2023-0071, Marvin),
-/// and ECDH and ECDSA on the NIST curves, X448 and Ed448 (RUSTSEC-2026-0387, `crypto-bigint`
-/// 0.5). Parsing such a secret already computes with it, so this reads only the public key that
-/// each secret-key packet starts with (RFC 9580 §5.5.3) and skips the rest unparsed.
+/// Read only the public halves before processing any private key material.
 fn curve25519_only(armored: &str) -> Result<bool> {
     use pgp::packet::{PacketHeader, PacketParser, PublicKey};
-    use pgp::types::{EcdhPublicParams, EddsaLegacyPublicParams, KeyDetails, PublicParams, Tag};
+    use pgp::types::{
+        EcdhPublicParams, EcdhPublicParamsCurve, EddsaLegacyPublicParams, KeyDetails, PublicParams,
+        Tag,
+    };
     let armor = pgp::armor::Dearmor::new(armored.as_bytes());
     let mut packets = PacketParser::new(std::io::BufReader::new(armor));
     while let Some(packet) = packets.next_ref() {
@@ -171,7 +170,10 @@ fn curve25519_only(armored: &str) -> Result<bool> {
                 key.public_params(),
                 PublicParams::X25519(_)
                     | PublicParams::Ed25519(_)
-                    | PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy { .. })
+                    | PublicParams::ECDH(EcdhPublicParams {
+                        curve_params: EcdhPublicParamsCurve::Curve25519Legacy { .. },
+                        ..
+                    })
                     | PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Ed25519 { .. })
             ) {
                 return Ok(false);

@@ -40,7 +40,9 @@ const TAKING: &str = "link-deposit-taking";
 /// What a deposit being taken will say in the space, kept sealed locally.
 const CONTENT: &str = "link-deposit-content";
 /// The verified descriptor of a drop box this endpoint opened, and the bearer factor in it.
-pub(super) const DESCRIPTOR: &str = "link-drop-descriptor";
+// Earlier cached descriptors lack the verified link level needed to enforce withdrawal.
+// Reopen the link before posting instead of inferring a level from the receiver.
+pub(super) const DESCRIPTOR: &str = "link-drop-descriptor-v2";
 const FACTOR: &str = "link-drop-factor";
 /// How long one pass waits for the messages it sent to be sequenced, so that a poster still
 /// there is told soon. A later pass reports what took longer.
@@ -1046,6 +1048,7 @@ impl Endpoint {
                     .tx
                     .get(DESCRIPTOR, link.as_bytes())?
                     .ok_or(Outcome::PolicyInputStale)?;
+                super::require_level(ctx.tx, info.level)?;
                 let secret = info.receiver.secret;
                 let deposit = Deposit {
                     link,

@@ -158,6 +158,12 @@ pub mod classes {
     /// Controller statements (§12.9): one tag per statement kind, all controller-class.
     pub const CONTROLLER_CONSENT_NARROW: StatementClass =
         StatementClass::new("ratatoskr.controller.consent-narrow", KeyClass::Controller);
+    /// A consent statement signed by its commitment.
+    pub const CONTROLLER_CONSENT_SEALED: StatementClass =
+        StatementClass::new("ratatoskr.controller.consent-sealed", KeyClass::Controller);
+    /// The `consent:replace` that starts anew.
+    pub const CONTROLLER_CONSENT_RESET: StatementClass =
+        StatementClass::new("ratatoskr.controller.consent-reset", KeyClass::Controller);
     /// `consent:loosen`.
     pub const CONTROLLER_CONSENT_LOOSEN: StatementClass =
         StatementClass::new("ratatoskr.controller.consent-loosen", KeyClass::Controller);
@@ -240,6 +246,8 @@ pub mod classes {
         SECRET_ACCEPTANCE,
         CONSENT_NARROW,
         CONTROLLER_CONSENT_NARROW,
+        CONTROLLER_CONSENT_SEALED,
+        CONTROLLER_CONSENT_RESET,
         CONTROLLER_CONSENT_LOOSEN,
         CONTROLLER_CONSENT_REPLACE,
         CONTROLLER_CHANGE,

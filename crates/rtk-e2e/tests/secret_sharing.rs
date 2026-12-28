@@ -821,13 +821,16 @@ async fn giving_and_ending() {
         ends.unwrap().count()
     };
     let before = ends();
-    rtk_env::failpoints::set(NOTED, rtk_env::failpoints::Action::Sleep(10_000));
+    let pause = rtk_env::failpoints::set_sleep(NOTED, 150_000);
     let asked = SpaceLeaveRequest {
         space: other,
         leave_unadministered: true,
     };
     let (left_there, ()) = tokio::join!(person.daemon.call::<ops::SpaceLeave>(&asked), async {
-        eventually("the end that is noted", || async { ends() > before }).await;
+        eventually("the end that is noted", || async {
+            pause.is_held() && ends() > before
+        })
+        .await;
         let removal = RemoveRequest {
             space: other,
             principal: who(&person),
@@ -840,8 +843,9 @@ async fn giving_and_ending() {
             info.state == rtk_sdk::SpaceState::Removed
         })
         .await;
+        assert!(pause.is_held(), "the device was removed during the leave");
+        rtk_env::failpoints::remove(NOTED);
     });
-    rtk_env::failpoints::remove(NOTED);
     assert!(
         matches!(
             &left_there.reply,
