@@ -727,6 +727,32 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
     ) -> Member {
+        Self::enroll_identity(pki, seed, kind, feeds, custody, org_managed, true).await
+    }
+
+    /// Reproduce a stored signature made before IDs were derived from the home.
+    pub async fn legacy_human(pki: &Pki, seed: u64) -> Member {
+        Self::enroll_identity(
+            pki,
+            seed,
+            PrincipalKind::Human,
+            pki.feeds(1),
+            KeyCustody::PrincipalHeld,
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn enroll_identity(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        feeds: Signed<AuthorityFeeds>,
+        custody: KeyCustody,
+        org_managed: bool,
+        home_bound: bool,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let db = dir.path().join("endpoint.db");
@@ -752,7 +778,11 @@ impl Member {
         let proof = endpoint.enrollment_proof(&ticket, &token).unwrap();
         let claim = ticket.redeem(&token, &proof, now).unwrap();
         let nonce = rand16(&mut rng);
-        let principal = PrincipalCredential::id_for_home(pki.org, nonce);
+        let principal = if home_bound {
+            PrincipalCredential::id_for_home(pki.org, nonce)
+        } else {
+            PrincipalId::from_bytes(nonce)
+        };
         let mut template = ticket
             .certificate_template(
                 &claim,
@@ -779,7 +809,7 @@ impl Member {
         };
         let credential = Signed::sign(
             PrincipalCredential {
-                home_nonce: Some(nonce),
+                home_nonce: home_bound.then_some(nonce),
                 principal_id: principal,
                 kind,
                 org: pki.org,

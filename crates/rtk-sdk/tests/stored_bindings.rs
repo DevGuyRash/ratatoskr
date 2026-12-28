@@ -513,7 +513,7 @@ async fn transitive_compromise_reverts_immediate_grants_and_renewals_in_both_rec
 
 #[tokio::test]
 async fn a_renewals_own_attester_obeys_its_later_compromise() {
-    let member = Member::enroll(&system_pki(), 9404, PrincipalKind::Human).await;
+    let member = Member::legacy_human(&system_pki(), 9404).await;
     let (a, b, e) = (key(31), key(32), key(33));
     let natives = [&a, &b];
     let controllers = set(&natives, &[&e]);
