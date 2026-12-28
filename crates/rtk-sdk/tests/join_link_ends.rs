@@ -1930,6 +1930,14 @@ async fn withdrawn(when: Withdrawal) {
         if withheld {
             let held = async || alice.space_info(space).await.unwrap().agents_held;
             assert!(held().await, "she knows that something is missing");
+            // She has read past the end of the invitation, and only the withdrawal is not there.
+            let later = bob.endpoint.send(text(space, thread, "a day later"));
+            let later = later.await.unwrap();
+            let later = bob_client.wait_accepted(later, WAIT).await.unwrap();
+            common::eventually(alice, || async {
+                alice.space_info(space).await.unwrap().cursor >= later
+            })
+            .await;
             for _ in 0..3 {
                 alice.drive_pending_joins(&world.client).await.unwrap();
             }
@@ -1938,8 +1946,12 @@ async fn withdrawn(when: Withdrawal) {
             assert!(!asked.is_empty());
             common::eventually(alice, || async { !held().await }).await;
         }
+    }
+    if away && !withheld {
         stays_out(&world, link, &url, (&guest, &client)).await;
     } else {
+        // Here the server had let the device go already, so its next redemption reaches the creator.
+        let alice = &world.alice.endpoint;
         let next = redeem(&world, &guest, &url).await.unwrap();
         assert_ne!(first.request, next.request);
         guest.endpoint.drive_pending_joins(&client).await.unwrap();
