@@ -1196,18 +1196,15 @@ where
         }
         _ => false,
     };
-    let credential_principal = credential.principal_id;
-    let device = certificate.statement.device;
     let principal = certificate.statement.principal;
+    if principal != credential.principal_id {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
     let certificate = certificate.clone();
     let credential = credential.clone();
     let result = run_compute(shared, move || {
         let refused = || BrokerError::refused(Outcome::NotAdmitted);
         let statement = &certificate.statement;
-        if statement.principal != credential.principal_id {
-            return Err(refused());
-        }
-        let principal = statement.principal;
         let entry = kt.entry(principal)?;
         if let Some(entry) = &entry
             && !entry.devices.iter().any(|listed| listed == statement)
@@ -1280,12 +1277,17 @@ where
         }
     })
     .await;
-    // Expulsion clears the KT device list. Once the credential has been verified,
-    // report the applied removal even if this device is no longer listed. An
-    // unknown directory entry alone is never evidence of removal.
+    // Expulsion clears every device from KT. Preserve the policy verdict
+    // for that principal. A missing device alone still fails admission.
     if matches!(result, Err(BrokerError::Refused(Outcome::NotAdmitted)))
-        && principal == credential_principal
-        && shared.journal_revoked(None, principal, device).await?
+        && shared
+            .journals
+            .authority_state(
+                rtk_proto::Scope::Principal(principal),
+                crate::journal::revoked_principal_key(),
+            )
+            .await?
+            .is_some()
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
