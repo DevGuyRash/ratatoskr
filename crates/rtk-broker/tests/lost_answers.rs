@@ -8,10 +8,13 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use rtk_broker::config::Limits;
-use rtk_env::failpoints::{self, Action};
-use rtk_proto::{Frame, SendAccepted, SessionClose};
-use rtk_types::{Generation, Outcome, SpaceId};
+use rtk_broker::{config::Limits, wire::AuthorityAck};
+use rtk_env::{
+    Clock as _,
+    failpoints::{self, Action},
+};
+use rtk_proto::{Frame, SendAccepted, SessionClose, Signed};
+use rtk_types::{DurationMs, Generation, Outcome, RetentionClass, SpaceId};
 
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -75,6 +78,28 @@ async fn first_answer(
     client.close().await;
 }
 
+// Publication has already claimed the only session place when the ready write fails (§4.9).
+on_both! {
+    a_failed_ready_write_releases_the_only_session_place => lost_ready;
+}
+
+async fn lost_ready(env: Env) {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let mut options = Start::default();
+    options.limits.max_connections = 1;
+    let broker = env.start(options).await;
+    let point = "broker.write_session_ready";
+    failpoints::set(point, Action::Error);
+    let failed =
+        Client::establish(broker.addr, &env.ca, &env.org.identity(), Binding::Exporter).await;
+    failpoints::remove(point);
+    assert_eq!(failed.err(), Some(Outcome::TargetUnavailable));
+    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    create_space(&mut other).await;
+    other.close().await;
+    broker.stop().await;
+}
+
 /// The broker is told to stop when a message, or a commit, is on its disk and the answer is not
 /// yet on its way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -136,11 +161,15 @@ async fn a_session_that_runs_out_does_not_say_what_became_of_a_message() {
     tokio::time::sleep(std::time::Duration::from_millis(last_second)).await;
     let gap = Held::at(TAKEN, 2_500);
     let sent = client.corr_frame(request.clone());
-    let answer = client.call_frame(sent).await;
+    let corr = client.send_frames(vec![sent]).await[0];
+    let answer = client.response(corr).await;
     assert_eq!(held(&env, space).await, before + 1, "it was stored in time");
     assert!(client.expires <= now(), "and the session ran out");
     drop(gap);
-    assert_eq!(refused(&answer), UNKNOWN);
+    // The WebSocket expiry timer can close the connection before dispatch answers.
+    if let Some(answer) = answer {
+        assert_eq!(refused(&answer), UNKNOWN);
+    }
     first_answer(&env, &broker, &id, request, space).await;
     broker.stop().await;
 }
@@ -190,6 +219,7 @@ async fn a_lost_creation_reply_is_unknown_and_the_space_exists() {
             space,
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(id.principal),
+            retention: None,
         })
         .await;
     failpoints::remove(point);
@@ -211,10 +241,55 @@ async fn a_lost_creation_reply_is_unknown_and_the_space_exists() {
     broker.stop().await;
 }
 
+/// PRD §8.3, §19: a creation that breaks off once its policy is in the journal loses neither the policy
+/// nor how long the space keeps what is said in it. Its creator repeats it, as at every start of its
+/// device, and what it says then changes nothing in a space that is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_creation_keeps_the_ceiling_of_the_space() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let days = |days| {
+        let ceiling = Some(DurationMs::from_days(days));
+        RetentionClass::new(DurationMs::ZERO, ceiling)
+    };
+    for point in [
+        "journal.after_domain_write",
+        "broker.after_authority_commit",
+    ] {
+        let mut create = rtk_broker::wire::SpaceCreate {
+            space: SpaceId::from_bytes(random16()),
+            epoch: 0,
+            policy: rtk_broker::SpacePolicy::new_private(id.principal),
+            retention: days(7),
+        };
+        failpoints::set(point, Action::Error);
+        let answer = client.call(&create).await;
+        failpoints::remove(point);
+        refused(&answer);
+        for retention in [days(7), days(9), None] {
+            create.retention = retention;
+            let answer = client.call(&create).await;
+            open_or_refusal::<rtk_broker::wire::SpaceCreated>(&answer).unwrap();
+            let read = rtk_broker::retention_policy::Read {
+                space: create.space,
+            };
+            let kept: rtk_broker::retention_policy::Current =
+                open_or_refusal(&client.call(&read).await).unwrap();
+            assert_eq!(kept.policy.generation, Generation(1));
+            assert_eq!(kept.retention, days(7), "{point}");
+        }
+    }
+    client.close().await;
+    broker.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_view_grant_is_unknown_and_retry_recovers_the_same_view() {
     use rtk_broker::read_claim::{READ_CLAIM, ReadClaimGrant, ReadClaimRequest};
-    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Signed};
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject};
     use rtk_types::{BurnClass, BurnTrigger};
     let _alone = ONE_AT_A_TIME.lock().await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
@@ -319,4 +394,372 @@ async fn a_lost_hook_declaration_is_unknown_and_the_registration_exists() {
     reader.close().await;
     owner.close().await;
     broker.stop().await;
+}
+
+async fn until(what: &str, done: impl AsyncFn() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !done().await {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// A sink that keeps its worker once it was handed something (`taken`) until `free` is closed.
+struct Occupied {
+    taken: tokio::sync::Semaphore,
+    free: tokio::sync::Semaphore,
+}
+
+impl rtk_broker::FrameSink for Occupied {
+    fn key(&self) -> Vec<u8> {
+        b"occupied".to_vec()
+    }
+
+    fn deliver(
+        &self,
+        _: rtk_types::DeviceId,
+        _: Vec<Frame>,
+        _: rtk_broker::Authority,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        // Only what is polled holds a worker.
+        Box::pin(async {
+            self.taken.add_permits(1);
+            let _ = self.free.acquire().await;
+            true
+        })
+    }
+}
+
+/// The ceiling of a space is lowered to a minute after a message was sent that names none, and ends when a
+/// member's webhook is about to be handed the message. The webhook gets the burn instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_webhook_gets_nothing_past_a_ceiling_that_was_lowered() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    for while_queued in [false, true] {
+        lowered_before_a_webhook_gets_it(while_queued).await;
+    }
+}
+
+/// With `while_queued`, the ceiling is lowered when the delivery already waits for a worker.
+async fn lowered_before_a_webhook_gets_it(while_queued: bool) {
+    use rtk_broker::wire::{MemberHook, MemberHookAction, MemberHookStatus, Notice};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let sink = rtk_testkit::WebhookSink::start(&env.ca).await;
+    let origin = sink.url().trim_end_matches("/hook").to_owned();
+    let network = rtk_net::Network::https(
+        &[sink.url()],
+        &[env.ca.cert_der().to_vec()],
+        &[(origin, vec!["127.0.0.1".parse().unwrap()])],
+        clock.clone(),
+    )
+    .unwrap();
+    let options = |member_network| Start {
+        clock: Some(clock.clone()),
+        member_network,
+        limits: Limits {
+            pool_workers: 1,
+            ..Start::default().limits
+        },
+        ..Start::default()
+    };
+    let (owner, member) = (env.org.identity(), env.org.identity());
+    let busy = env.org.identity();
+
+    let broker = env.start(options(Some(network.clone()))).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &member).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let request = |action| MemberHook { space, action };
+    let declare = request(MemberHookAction::Declare {
+        sink_url: sink.url(),
+        expires: clock.now().saturating_add(DurationMs::from_hours(1)),
+    });
+    let declared: MemberHookStatus = open_or_refusal(&bob.call(&declare).await).unwrap();
+    let id = declared.registration;
+    let proof = declared.challenge.unwrap();
+    sink.install_challenge(format!("/.well-known/ratatoskr-sink/{id}"), proof.token);
+    let verify = request(MemberHookAction::Verify(id));
+    open_or_refusal::<MemberHookStatus>(&bob.call(&verify).await).unwrap();
+    broker.stop().await;
+    alice.abort();
+    bob.abort();
+
+    // While the member is connected its webhook gets nothing, and it asks for nothing itself.
+    let broker = env.start(options(None)).await;
+    let bob = Client::connect(broker.addr, &env.ca, &member).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let sent = send_text(&mut alice, space, 1, b"from before the ceiling").await;
+    let sent = sent.annotation.statement;
+    let mut carol = Client::connect(broker.addr, &env.ca, &busy).await;
+    let elsewhere = create_space(&mut carol).await;
+    send_text(&mut carol, elsewhere, 0, b"keeps the worker").await;
+    let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+    policy.generation = Generation(2);
+    let change = rtk_broker::retention_policy::Change {
+        through: None,
+        policy: rtk_broker::wire::PolicyChange { space, policy },
+        retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_mins(1))).unwrap(),
+    };
+    let lower = Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "retention.policy".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(change, &owner.key).unwrap()).unwrap(),
+    };
+    let lower = async |alice: &mut Client| {
+        let lower = alice.corr_frame(lower.clone());
+        open_or_refusal::<AuthorityAck>(&alice.call_frame(lower).await).unwrap();
+    };
+    if !while_queued {
+        lower(&mut alice).await;
+    }
+    broker.stop().await;
+    for client in [alice, bob, carol] {
+        client.abort();
+    }
+
+    // It writes down whom it hands a message before it asks whether the message is still there.
+    let mut key = Vec::new();
+    rtk_codec::write_bytes(&mut key, b"delivery-history");
+    rtk_codec::write_bytes(&mut key, &sent.seq.0.to_be_bytes());
+    let history = [
+        SqlParam::Bytes(space.as_bytes().to_vec()),
+        SqlParam::Bytes(rtk_crypto::sha256(&key).to_vec()),
+    ];
+    let length = async || {
+        let sql = "SELECT COALESCE(MAX(LENGTH(value)), 0) FROM registers WHERE space_id = $1 AND key = $2";
+        env.query_count(Db::Primary, sql, &history).await
+    };
+    let before = length().await;
+    let handed = async || length().await != before;
+    // The space's answer to a webhook that asks where it stands and whether its messages are still there.
+    let answer = "broker.before_member_transport_reply";
+    let mut paused = failpoints::pause(answer);
+    let broker = env.start(options(Some(network))).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    if while_queued {
+        let occupied = Arc::new(Occupied {
+            taken: tokio::sync::Semaphore::new(0),
+            free: tokio::sync::Semaphore::new(0),
+        });
+        let all = vec![rtk_proto::Cursor {
+            space: elsewhere,
+            after: rtk_types::Seq(0),
+        }];
+        let webhooks = rtk_broker::PoolClass::Webhooks;
+        let busy = broker
+            .running
+            .attach_sink(webhooks, &busy, all, occupied.clone());
+        busy.await.unwrap();
+        let taken = tokio::time::timeout(WAIT, occupied.taken.acquire()).await;
+        taken.expect("the worker is busy").unwrap().forget();
+        until("the webhook asks", async || paused.entered()).await;
+        paused = failpoints::pause(answer);
+        until("it fetches the message", &handed).await;
+        lower(&mut alice).await;
+        occupied.free.close();
+    }
+    // The space fetches nothing while its answer is held back. So once the message was fetched, this is
+    // the answer that it is still there.
+    loop {
+        until("the webhook asks", async || paused.entered()).await;
+        if handed().await {
+            break;
+        }
+        paused = failpoints::pause(answer);
+    }
+    clock.advance(DurationMs::from_secs(61));
+    drop(paused);
+
+    let read = rtk_proto::CursorRead {
+        space,
+        after: rtk_types::Seq(sent.seq.0 - 1),
+        max: 1,
+    };
+    let _ = alice.call(&read).await;
+    let mut count = 1;
+    'burned: loop {
+        let got = sink.wait_for(count, WAIT).await;
+        let batch: rtk_proto::FrameBatch = rtk_codec::from_slice(&got[count - 1].body).unwrap();
+        for frame in batch.frames {
+            match Item::from_frame(&frame).unwrap() {
+                Item::Message(message) => {
+                    let seq = message.annotation.statement.seq;
+                    assert_ne!(seq, sent.seq, "the space's ceiling had passed");
+                }
+                Item::Notice(note) if matches!(note.notice, Notice::Burn(_)) => break 'burned,
+                _ => {}
+            }
+        }
+        count += 1;
+    }
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// A retryable failure in one local space must reach the client even when another subscription stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_resume_reports_a_lost_subscription() {
+    use rtk_proto::{Cursor, SessionResume};
+    use rtk_types::Seq;
+
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &id).await;
+    let (first, a) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (second, b) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &id).await;
+    resume(&mut bob, first, a).await;
+    let request = SessionResume {
+        cursors: vec![
+            Cursor {
+                space: first,
+                after: Seq(a),
+            },
+            Cursor {
+                space: second,
+                after: Seq(b),
+            },
+        ],
+    };
+    // Only the second space needs to submit a new subscription to its actor.
+    let point = "broker.before_subscribe";
+    failpoints::set(point, Action::Error);
+    let reply = bob.call(&request).await;
+    failpoints::remove(point);
+    assert_eq!(refused(&reply), Outcome::TargetUnavailable);
+
+    send_text(&mut alice, second, 1, b"catch up").await;
+    resume(&mut bob, second, b).await;
+    assert_seqs(
+        &items_through(&mut bob, b + 1, WAIT).await,
+        &broker.key,
+        &[b + 1],
+    );
+    send_text(&mut alice, second, 1, b"live").await;
+    assert_seqs(
+        &items_through(&mut bob, b + 2, WAIT).await,
+        &broker.key,
+        &[b + 2],
+    );
+    bob.close().await;
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// Pause inside the store after durability and before its acknowledgement.
+async fn lose_log_answer(env: &Env, sender: &mut Client, space: SpaceId, frame: Frame) -> Frame {
+    const POINT: &str = "sequenced.after_commit";
+    let before = held(env, space).await;
+    let pause = failpoints::pause(POINT);
+    let corr = sender.send_frames(vec![frame]).await[0];
+    paused(&pause).await;
+    assert_eq!(held(env, space).await, before + 1);
+    pause.fail();
+    sender.response(corr).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_quiet_subscriber_gets_membership_even_when_the_commit_answer_is_lost() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let Some(env) = Env::new(backend).await else {
+            continue;
+        };
+        let broker = env.start(Start::default()).await;
+        let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let (space, joined) = space_with(&mut owner, &mut [&mut reader]).await;
+        let _ = reader.next(QUIET).await;
+        let add = commit(
+            &owner.id,
+            space,
+            1,
+            Generation(1),
+            &[&env.org.identity()],
+            &[],
+        );
+        let frame = owner.frame(&add);
+        let reply = lose_log_answer(&env, &mut owner, space, frame).await;
+        assert_eq!(refused(&reply), UNKNOWN);
+        // The retry must not be what wakes this already subscribed reader.
+        let got = items_through(&mut reader, joined + 1, WAIT).await;
+        assert_seqs(&got, &broker.key, &[joined + 1]);
+        assert!(matches!(got.as_slice(), [Item::Message(_)]));
+        let retry: SendAccepted = open_or_refusal(&owner.call(&add).await).unwrap();
+        assert!(retry.deduplicated);
+        assert_eq!(retry.annotation.statement.seq.0, joined + 1);
+        assert!(
+            items_through(&mut reader, joined + 2, QUIET)
+                .await
+                .is_empty()
+        );
+        reader.close().await;
+        owner.close().await;
+        broker.stop().await;
+    }
+}
+
+/// The burn is journaled before its notice. A retry of notice publication
+/// sees an advanced cursor when only the storage acknowledgement was lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_quiet_subscriber_gets_the_durable_burn_notice_without_another_request() {
+    use rtk_broker::wire::{BurnSubmit, Notice};
+    use rtk_proto::{BurnRequest, Scope, Signed};
+    let _alone = ONE_AT_A_TIME.lock().await;
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let Some(env) = Env::new(backend).await else {
+            continue;
+        };
+        let broker = env.start(Start::default()).await;
+        let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let (space, _) = space_with(&mut owner, &mut [&mut reader]).await;
+        let sent = send_text(&mut owner, space, 1, b"explicit burn").await;
+        let target = sent.annotation.statement.message_ref();
+        let seq = target.seq.0;
+        assert_seqs(
+            &items_through(&mut reader, seq, WAIT).await,
+            &broker.key,
+            &[seq],
+        );
+        let _ = reader.next(QUIET).await;
+        let before = env.journal_head(Db::Authority, Scope::Space(space)).await;
+        let burn = BurnSubmit {
+            request: Signed::sign(
+                BurnRequest {
+                    target,
+                    requester: owner.id.device,
+                    requested_at: now(),
+                },
+                &owner.id.key,
+            )
+            .unwrap(),
+        };
+        let frame = owner.frame(&burn);
+        let _answer = lose_log_answer(&env, &mut owner, space, frame).await;
+        let got = items_through(&mut reader, seq + 1, WAIT).await;
+        assert_seqs(&got, &broker.key, &[seq + 1]);
+        let Item::Notice(delivery) = &got[0] else {
+            panic!("expected the burn notice")
+        };
+        assert!(
+            matches!(&delivery.notice, Notice::Burn(n) if n.seq == target.seq && n.header_digest == target.header_digest)
+        );
+        assert_eq!(
+            env.journal_head(Db::Authority, Scope::Space(space))
+                .await
+                .position,
+            before.position + 1
+        );
+        assert!(items_through(&mut reader, seq + 2, QUIET).await.is_empty());
+        reader.close().await;
+        owner.close().await;
+        broker.stop().await;
+    }
 }

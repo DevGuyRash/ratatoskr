@@ -160,7 +160,9 @@ impl<T> Bridge<T> {
         }
     }
     pub async fn registration(&self, id: RegistrationId) -> Result<Registration> {
-        Registration::open(self.store.clone(), id).await
+        Ok(Registration::open(self.store.clone(), id)
+            .await?
+            .for_endpoint(&self.endpoint))
     }
     pub(crate) async fn principal(&self) -> Result<PrincipalId> {
         Ok(self
@@ -225,13 +227,19 @@ impl<T> Bridge<T> {
                 .await
                 .map_err(mapped)?;
             for record in records {
-                match self.consider(me, space, &record).await {
-                    Ok(Some(verdict)) => report.push(verdict),
-                    Ok(None) => {}
-                    // Leave the cursor before this declaration: it is retried.
-                    Err(error) if transient(&error.0) => break,
-                    Err(error) => {
-                        tracing::debug!(outcome = %error.0, "attachment declaration refused");
+                if let Ok(attachment) = rtk_codec::from_slice::<Attachment>(&record.body) {
+                    let registration = attachment.declaration.registration;
+                    match self.consider(me, space, &record, attachment).await {
+                        Ok(Some(verdict)) => report.push(verdict),
+                        Ok(None) => {}
+                        // Leave the cursor before this declaration: it is retried.
+                        Err(error) if transient(&error.0) => {
+                            self.report_wait(space, registration, error.0).await?;
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::debug!(outcome = %error.0, "attachment declaration refused");
+                        }
                     }
                 }
                 cursor = record.message.seq;
@@ -241,20 +249,43 @@ impl<T> Bridge<T> {
         Ok(report)
     }
 
+    /// Only the first unfinished announcement in each space can hold up its scan.
+    async fn report_wait(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+        outcome: Outcome,
+    ) -> Result<()> {
+        let reason = (registration, outcome.to_string());
+        let changed = self
+            .store
+            .transaction(move |tx| {
+                let k = key("bridge-scan-wait", &space)?;
+                if get::<(RegistrationId, String)>(tx, &k)?.as_ref() == Some(&reason) {
+                    return Ok(false);
+                }
+                put(tx, &k, &reason)?;
+                Ok(true)
+            })
+            .await?;
+        if changed {
+            tracing::warn!(target: "rtk_service", %registration, %outcome, "bridge attachment waiting for retry");
+        }
+        Ok(())
+    }
+
     async fn consider(
         &self,
         me: PrincipalId,
         space: SpaceId,
         record: &rtk_sdk::ControlRecord,
+        attachment: Attachment,
     ) -> Result<Option<Adoption>> {
-        let Ok(Attachment {
+        let Attachment {
             declaration,
             bridge: _,
             approved,
-        }) = rtk_codec::from_slice::<Attachment>(&record.body)
-        else {
-            return Ok(None);
-        };
+        } = attachment;
         let id = declaration.registration;
         // Whether this announcement attached anything, and whether that still stands, every member
         // reads in the space's state. One that attached nothing, or another bridge, is passed over.
@@ -293,6 +324,11 @@ impl<T> Bridge<T> {
         {
             return refuse(Outcome::PolicyDenied);
         }
+        // Leave the scan cursor before the announcement if the journal cannot be read yet.
+        self.endpoint
+            .sync_bridge_approvers(&self.client, space, &approved.approval)
+            .await
+            .map_err(|_| Error(Outcome::JournalUnavailable))?;
         // The members agree on who approved this and that it was enough. Whether a human of each
         // approver confirmed it on a device of theirs is judged here, from the approvals: the
         // attacher's word that they did is not enough (PRD §17.6, §6.9).

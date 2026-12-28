@@ -339,6 +339,7 @@ impl Endpoint {
                         space,
                         epoch: info.epoch,
                         policy,
+                        retention: Some(record.policy.envelope()?.retention),
                     },
                     recovery,
                 ))

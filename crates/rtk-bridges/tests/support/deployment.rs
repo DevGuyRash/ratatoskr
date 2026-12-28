@@ -60,6 +60,10 @@ pub struct HoldingTransport<T> {
 }
 /// The space `frame` tells of something sequenced in.
 fn sequenced_in(frame: &rtk_proto::Frame) -> Option<rtk_types::SpaceId> {
+    // The end of a cursor page cannot overtake its withheld deliveries.
+    if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
+        return Some(end.space);
+    }
     let accepted = frame.open::<rtk_proto::SendAccepted>();
     let annotation = accepted.map(|accepted| accepted.annotation).or_else(|_| {
         frame
@@ -356,5 +360,25 @@ impl Deployment {
     ) {
         owner.endpoint.publish_space(client, space).await.unwrap();
         client.flush();
+    }
+}
+
+/// The system clock plus an offset the test can move forward: time passes as it does for the
+/// other endpoints, and a test can add more.
+#[derive(Clone, Default)]
+pub struct OffsetClock(Arc<std::sync::atomic::AtomicU64>);
+impl OffsetClock {
+    pub fn advance(&self, by: rtk_types::DurationMs) {
+        self.0
+            .fetch_add(by.as_millis(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl rtk_env::Clock for OffsetClock {
+    fn now(&self) -> rtk_types::Timestamp {
+        rtk_env::SystemClock
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_millis(
+                self.0.load(std::sync::atomic::Ordering::SeqCst),
+            ))
     }
 }

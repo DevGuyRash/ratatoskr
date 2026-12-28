@@ -533,6 +533,26 @@ async fn restored_rejoin_case<P, J>(
     b.wait_accepted(id, WAIT).await.unwrap();
     b.close().await;
 
+    // Alice retracts her assertion while Bob cannot observe the sequenced change.
+    // Only the admission snapshot will tell him about this replacement.
+    let omitted_at = if replay_host_assertion {
+        let clear = alice
+            .endpoint
+            .publish_gateway_inventory(space, vec![], Default::default())
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(clear, WAIT).await.unwrap();
+        let inventories = alice.endpoint.gateway_inventories(space).await.unwrap();
+        let current = inventories
+            .iter()
+            .find(|i| i.declaration.statement.device == alice.device)
+            .unwrap();
+        assert!(current.host_parties.is_empty());
+        Some(seq)
+    } else {
+        None
+    };
+
     // The disk comes back from the snapshot.
     bob.restore(pki, &snapshot).await;
     assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
@@ -557,23 +577,7 @@ async fn restored_rejoin_case<P, J>(
         .unwrap();
     let pending = alice.endpoint.readmit(request).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
-    let mut welcome = alice.endpoint.welcome(pending).await.unwrap();
-    if replay_host_assertion {
-        use rtk_crypto::KeyStore;
-        let key = alice
-            .keystore
-            .signing_key(rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap();
-        // The inviter controls its snapshot, but cannot retract local observations.
-        welcome
-            .invitation
-            .statement
-            .label_snapshot
-            .host_parties
-            .clear();
-        welcome.invitation = rtk_proto::Signed::sign(welcome.invitation.statement, &key).unwrap();
-    }
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
     if deny_contact {
         bob.narrow_consent(
             pki,
@@ -645,7 +649,14 @@ async fn restored_rejoin_case<P, J>(
     broker.replay_evidence(&bob.endpoint, space).await;
     bob.endpoint.complete_resync().await.unwrap();
     assert!(!bob.endpoint.resync_pending().await.unwrap());
-    if replay_host_assertion {
+    if let Some(seq) = omitted_at {
+        let joined = bob.endpoint.space_inventories(space).await.unwrap();
+        assert!(
+            joined
+                .declarations
+                .iter()
+                .any(|(at, d)| *at == seq && d.statement.device == alice.device)
+        );
         let mut destination = rtk_labels::inventory::Destination {
             id: rtk_labels::inventory::DestinationId([0; 16]),
             name: "known host service".into(),

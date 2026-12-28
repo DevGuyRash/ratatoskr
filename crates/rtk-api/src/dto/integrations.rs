@@ -227,6 +227,10 @@ pub struct LinkView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
     pub enroll_problem: Option<rtk_types::Outcome>,
+    /// This endpoint recorded an automatic revocation because the link could not bar another
+    /// device. Reaching the limit does not prove that the URL leaked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaked: bool,
 }
 fn is_zero(value: &u32) -> bool {
     *value == 0
@@ -474,6 +478,16 @@ pub struct SecretBackupView {
     pub backup: Rce<rtk_proto::CustodyBackup>,
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub secrets: Vec<SecretHandleId>,
+    /// Principals with at least one secret in this backup.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub included_principals: Vec<PrincipalId>,
+    /// Principals with at least one secret left out, even if others were included.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub omitted_principals: Vec<PrincipalId>,
+    /// Handles left out, including unreadable records and partitioned slices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<SecretHandleId>>")]
+    pub omitted_secrets: Vec<SecretHandleId>,
 }
 
 /// Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,
@@ -803,9 +817,7 @@ pub struct BridgeView {
     pub mode: rtk_proto::BridgeMode,
     pub operator: String,
     pub infrastructure: String,
-    /// Absent in the answer of a daemon from before this field: then nothing is known of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<BridgeState>,
+    pub state: BridgeState,
     /// Why the state is `not-joined` or `ended`. `bridge.detach` takes such an attachment off the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<String>,
@@ -1053,7 +1065,7 @@ pub struct DelegateCreateRequest {
     pub rights: Vec<rtk_policy::Right>,
     /// Handles of secrets of this space that the delegate may have used for it, with
     /// `secret.use` or `run`. The caller holds `secret:use` itself. The delegate is
-    /// not given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. Not for `GD`.
+    /// not given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. A `GD` can request bound uses only, through a separated gateway custodian.
     #[serde(default)]
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub secrets: Vec<SecretHandleId>,

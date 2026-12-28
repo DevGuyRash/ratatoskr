@@ -73,6 +73,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::QuorumList(args) => unary::<ops::QuorumList>(client, args),
         Request::LocatorRotate(args) => unary::<ops::LocatorRotate>(client, args),
         Request::NoticeCancel(args) => unary::<ops::NoticeCancel>(client, args),
+        Request::StateList(args) => unary::<ops::StateList>(client, args),
         Request::StateWriters(args) => unary::<ops::StateWriters>(client, args),
         Request::SubscriptionRequest(args) => unary::<ops::SubscriptionRequest>(client, args),
         Request::ReputationInspect(args) => unary::<ops::ReputationInspect>(client, args),

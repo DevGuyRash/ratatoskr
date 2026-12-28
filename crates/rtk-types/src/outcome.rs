@@ -33,6 +33,12 @@ pub trait HasOutcome {
     fn explanation(&self) -> Option<String> {
         None
     }
+
+    /// After how long the same request may succeed, where a program cannot tell from the outcome
+    /// that it may.
+    fn retry_after(&self) -> Option<crate::DurationMs> {
+        None
+    }
 }
 
 impl HasOutcome for Outcome {
@@ -71,6 +77,8 @@ string_enum! {
     pub enum SecretUseDeniedReason {
         /// The request falls outside the bound-use adapter's closed grammar.
         OutsideAdapter => "outside adapter",
+        /// This custodian's sliding window for the use is full (§7.11).
+        RateLimit => "rate-limit",
     }
 }
 

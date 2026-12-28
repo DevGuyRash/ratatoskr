@@ -1104,6 +1104,12 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
         if let Some(retry_after) = reply.get("retry_after").filter(|value| !value.is_null()) {
             rendered.push_str(&format!(" retry_after={retry_after}"));
         }
+        if value["operation"] == OperationId::Enroll.as_str()
+            && let Some(claim) = reply["result"]["claim"].as_str()
+            && let Some(next) = reply["result"]["next"].as_str()
+        {
+            rendered.push_str(&format!("\nclaim: {claim}\n{next}"));
+        }
         return rendered;
     }
     reply.get("result").map_or_else(
@@ -1116,8 +1122,18 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
                 // A new backup's contents were read before its file was written.
                 .or_else(|| result.get("contacts").and_then(|_| backup_contents(result)));
             // Under a long answer, where a terminal ends.
-            let below =
-                identity_note(result).or_else(|| invitation_note(result).map(str::to_owned));
+            let below = identity_note(result)
+                .or_else(|| invitation_note(result).map(str::to_owned))
+                .or_else(|| {
+                    [
+                        OperationId::SecretGet,
+                        OperationId::SecretList,
+                        OperationId::SecretRevoke,
+                    ]
+                    .iter()
+                    .any(|op| value["operation"] == op.as_str())
+                    .then(|| rtk_types::SECRET_END_NOTICE.to_owned())
+                });
             [above, Some(text), below]
                 .into_iter()
                 .flatten()

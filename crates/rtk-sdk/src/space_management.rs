@@ -204,10 +204,29 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
     }
     Ok(())
 }
+/// Keep the disclosure across unrelated revisions. A new floor must describe
+/// the actual transition from its signed predecessor, not an author's assertion.
+fn lowered_from(
+    now: &SpacePolicy,
+    next: &SpacePolicy,
+) -> Option<(rtk_types::ControllerSeparation, u8)> {
+    let old = &now.policy.floor;
+    let new = &next.policy.floor;
+    if old.max_separation == new.max_separation
+        && old.min_controller_keys == new.min_controller_keys
+    {
+        now.lowered_from
+    } else {
+        (!new.is_at_least(old)).then_some((old.max_separation, old.min_controller_keys))
+    }
+}
+
 /// Only groups label a lowered separation floor (§25 F1). Policy shape still
 /// requires every covered right and two keys. Product checks are independent.
 fn check_floor_change(now: &SpacePolicy, next: &SpacePolicy) -> Result<()> {
-    if now.kind != SpaceKind::Group && !next.policy.floor.is_at_least(&now.policy.floor) {
+    if next.lowered_from != lowered_from(now, next)
+        || (now.kind != SpaceKind::Group && next.lowered_from.is_some())
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
@@ -743,6 +762,7 @@ impl Endpoint {
                     ctx.operational()?.burn_ceiling,
                 );
             }
+            next.lowered_from = lowered_from(&record.policy, &next);
             policy_shape(ctx, &next, &group)?;
             check_floor_change(&record.policy, &next)?;
             crate::auto_admit::choose(ctx, &record, &next, stated)?;
@@ -1181,19 +1201,20 @@ pub(crate) fn thread_envelope(
     record: &SpaceRecord,
     thread: ThreadId,
 ) -> Result<rtk_retention::policy::Envelope> {
-    let mut envelope = record.policy.envelope()?;
+    in_thread(tx, record.space, record.policy.envelope()?, thread)
+}
+
+/// What the rules `envelope` of `space` are in `thread`.
+fn in_thread(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    mut envelope: rtk_retention::policy::Envelope,
+    thread: ThreadId,
+) -> Result<rtk_retention::policy::Envelope> {
     if let Some(retention) =
-        tx.get::<RetentionClass>(THREAD_RETENTION, &space::thread_key(record.space, thread))?
+        tx.get::<RetentionClass>(THREAD_RETENTION, &space::thread_key(space, thread))?
     {
-        // Later legal holds raise the floor even for threads created under an older policy.
-        let floor = retention.floor().max(envelope.retention.floor());
-        let ceiling = match (retention.ceiling(), envelope.retention.ceiling()) {
-            (Some(a), Some(b)) => Some(a.min(b).max(floor)),
-            (Some(a), None) => Some(a.max(floor)),
-            (None, other) => other,
-        };
-        envelope.retention =
-            RetentionClass::new(floor, ceiling).ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        envelope.retention = rtk_retention::policy::live_retention(envelope.retention, retention);
     }
     Ok(envelope)
 }
@@ -1205,10 +1226,40 @@ pub(crate) fn message_envelope(
     record: &SpaceRecord,
     header: &rtk_proto::PublicHeader,
 ) -> Result<rtk_retention::policy::Envelope> {
-    let mut envelope = thread_envelope(tx, record, header.thread)?;
+    envelope_under(tx, record.policy.envelope()?, header)
+}
+
+/// [`message_envelope`] under the rules `envelope` of the message's space.
+pub(crate) fn envelope_under(
+    tx: &crate::store::Tx<'_>,
+    envelope: rtk_retention::policy::Envelope,
+    header: &rtk_proto::PublicHeader,
+) -> Result<rtk_retention::policy::Envelope> {
+    // A control has the ceiling of its thread in its header, unless all have to read it: then it names
+    // none and lasts as long as the space lets ([`crate::state_control::lasts`]).
+    let mut envelope = match header.kind {
+        rtk_types::Kind::Control => envelope,
+        _ => in_thread(tx, header.space, envelope, header.thread)?,
+    };
     envelope.retention =
-        rtk_retention::policy::live_retention(envelope.retention, header.retention_class)?;
+        rtk_retention::policy::live_retention(envelope.retention, header.retention_class);
     Ok(envelope)
+}
+
+/// What `held` passes on to whatever is made of it: how long it lives now, which its header alone does
+/// not say (§6.6, §8.8).
+pub(crate) fn source_class(
+    tx: &crate::store::Tx<'_>,
+    record: &SpaceRecord,
+    held: &crate::receive::MessageRecord,
+) -> Result<rtk_retention::derivatives::SourceClass> {
+    let header = &held.header.statement;
+    Ok(rtk_retention::derivatives::SourceClass {
+        source: held.reference(),
+        sequenced_at: held.annotation.statement.delivered_at,
+        burn: header.burn_class.clone(),
+        retention: message_envelope(tx, record, header)?.retention,
+    })
 }
 
 pub(crate) fn apply_thread(
@@ -2067,9 +2118,17 @@ impl Endpoint {
     /// [`admit`](Self::admit) and [`bind_native_admission`](Self::bind_native_admission) in one step,
     /// kept by the invitation: whoever stops right after it finds the admission again.
     pub async fn admit_native(&self, offer: crate::JoinOffer) -> Result<crate::PendingAdmission> {
+        self.admit_native_for(offer, None).await
+    }
+    /// Like [`Self::admit_native`], binding an Add made for a bridge to that registration.
+    pub async fn admit_native_for(
+        &self,
+        offer: crate::JoinOffer,
+        bridge: Option<rtk_types::RegistrationId>,
+    ) -> Result<crate::PendingAdmission> {
         self.run_changed(move |ctx| {
             let invitation = space::invitation_digest(&offer.invitation)?;
-            let pending = space::admit(ctx, offer)?;
+            let pending = space::admit_device(ctx, offer, false, bridge)?;
             bind_admission(ctx, pending)?;
             ctx.tx.put(NATIVE_ADMISSION, &invitation, &pending)?;
             Ok(pending)
@@ -2348,15 +2407,25 @@ pub(crate) fn apply_leave(
     Ok(())
 }
 
+/// Only devices named when this person asked to leave are due for removal.
+pub(crate) fn leaving_devices(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+) -> Result<BTreeSet<DeviceId>> {
+    Ok(tx
+        .get::<LeaveRequest>(LEAVING, &leave_key(space, principal))?
+        .map(|request| request.devices)
+        .unwrap_or_default())
+}
+
 pub(crate) fn self_remove_requested(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<bool> {
-    Ok(tx
-        .get::<LeaveRequest>(LEAVING, &leave_key(space, principal))?
-        .is_some_and(|request| request.devices.contains(&device)))
+    Ok(leaving_devices(tx, space, principal)?.contains(&device))
 }
 
 /// Consume authenticated self-removes on the transport driver's ordinary outbox pass. Any

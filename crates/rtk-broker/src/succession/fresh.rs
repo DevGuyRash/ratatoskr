@@ -618,38 +618,7 @@ pub(crate) fn accepted(
     Ok(Some(signed.statement))
 }
 
-/// A complete, non-space feed response for this device and agreement.
-/// It supplies no membership or signing authority. The receipt can be
-/// checked independently without exporting the home journal cursors.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HomeCheck {
-    pub agreement: [u8; 32],
-    pub device: DeviceId,
-    pub at: Timestamp,
-}
-impl Statement for HomeCheck {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.succession.home/1", KeyClass::Broker)
-    }
-}
-
-impl HomeCheck {
-    /// All three inputs came from the same observation.
-    pub fn current(&self, agreement: [u8; 32], device: DeviceId, now: Timestamp) -> bool {
-        use rtk_types::defaults::{
-            BURN_SYNC_MAX_STALENESS, KT_MAX_STALENESS, REVOCATION_FEED_FRESHNESS,
-        };
-        self.agreement == agreement
-            && self.device == device
-            && [
-                REVOCATION_FEED_FRESHNESS,
-                BURN_SYNC_MAX_STALENESS,
-                KT_MAX_STALENESS,
-            ]
-            .iter()
-            .all(|age| self.at.is_fresh(now, *age))
-    }
-}
+pub use rtk_proto::endpoint_feeds::HomeCheck;
 
 /// Only the consenting organizer can bind the agreed destination to the
 /// new public policy commitment and main thread. No MLS secret is exported.

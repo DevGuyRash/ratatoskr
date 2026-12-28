@@ -200,9 +200,8 @@ fn a_copy_never_becomes_the_whole_server_by_a_final_backup() {
     assert!(!washed.exists() && !path("washed.partial").exists());
     let restored = Server {
         machine: Machine {
-            disk: tempfile::tempdir().unwrap(),
             state: restored.join("operator"),
-            id: None,
+            ..Machine::new()
         },
         directory: restored,
         fingerprint: server.fingerprint.clone(),
@@ -417,9 +416,8 @@ fn an_interrupted_move_is_finished_by_the_same_command() {
     assert!(said.contains("as it was when it was stopped"), "{said}");
     let moved = Server {
         machine: Machine {
-            disk: tempfile::tempdir().unwrap(),
             state: new.join("operator"),
-            id: None,
+            ..Machine::new()
         },
         directory: new,
         fingerprint: server.fingerprint.clone(),

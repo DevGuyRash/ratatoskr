@@ -357,12 +357,21 @@ fn result(reply: Value) -> Value {
 fn refused(reply: &Value, outcome: &str) {
     assert_eq!(reply["reply"]["outcome"], outcome, "{reply}");
 }
-fn eventually<T>(what: &str, mut probe: impl FnMut() -> Result<T, String>) -> T {
+fn eventually<T>(what: &str, probe: impl FnMut() -> Result<T, String>) -> T {
+    eventually_with_diagnostics(what, probe, String::new)
+}
+
+fn eventually_with_diagnostics<T>(
+    what: &str,
+    mut probe: impl FnMut() -> Result<T, String>,
+    diagnostics: impl FnOnce() -> String,
+) -> T {
     let deadline = Instant::now() + WAIT;
     loop {
         match probe() {
             Ok(value) => return value,
-            Err(last) => assert!(Instant::now() < deadline, "{what}: {last}"),
+            Err(last) if Instant::now() >= deadline => panic!("{what}: {last}{}", diagnostics()),
+            Err(_) => {}
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -791,6 +800,18 @@ async fn base(report: &mut Report) {
         &[&members[0].anchor, &members[1].anchor],
         "",
     );
+    // Strangers know each other by this broker's log alone, which its operator hands out with the
+    // broker's address, as for a shipped server.
+    let text = fs::read_to_string(&config).unwrap();
+    let own = text.replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1);
+    assert_ne!(text, own);
+    fs::write(&config, own).unwrap();
+    let log = env.path("broker.log-trust");
+    fs::write(
+        &log,
+        rtk_codec::to_vec(&rtk_sdk::local_broker::kt_trust(&broker_state).unwrap()).unwrap(),
+    )
+    .unwrap();
     let mut broker = Command::new(program("rtk-broker"));
     broker.arg(&config).env_clear();
     let broker = Process::spawn(broker, &env.path("captures"), "broker");
@@ -824,6 +845,8 @@ async fn base(report: &mut Report) {
         brokers.extend([
             "--broker".to_owned(),
             format!("{service}={}", path.display()),
+            "--kt-trust".to_owned(),
+            format!("{service}={}", log.display()),
         ]);
     }
     let mut provisioned = release.options(&rtkd, false);
@@ -1948,9 +1971,19 @@ fn veiled(api: &CredentialApi, value: &str) {
         serde_json::from_str::<Value>(ran["output"].as_str().unwrap().trim()).unwrap(),
         json!({"symbol": 2})
     );
-    // Without a tool of its own, through the local API.
-    let answer = result(secret_use(&up, &handle, "veiled-0", json!({})));
-    assert_eq!(answer["output"], json!({"symbol": 2}));
+    // Two concurrent uses by the same principal must both receive their
+    // own charged symbol. Neither may take the other's release slot.
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let ask = || {
+            start.wait();
+            let answer = result(secret_use(&up, &handle, "veiled-0", json!({})));
+            assert_eq!(answer["output"], json!({"symbol":2}));
+        };
+        let concurrent = scope.spawn(ask);
+        ask();
+        concurrent.join().unwrap();
+    });
     assert_eq!(api.authorized(), before);
 }
 fn custody_root() -> PathBuf {

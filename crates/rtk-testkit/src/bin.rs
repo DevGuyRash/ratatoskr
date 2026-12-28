@@ -21,7 +21,13 @@ pub fn crash_command(executable: impl AsRef<std::ffi::OsStr>) -> Command {
     Command::new(executable)
 }
 
+/// The folder for the programs built with their default features, in the profile directory.
+const ORDINARY: &str = "ordinary";
+
 /// Builds binary `bin` of workspace package `package` and returns its path.
+///
+/// Every program asked for this way lies in one folder under its own name, so each finds the
+/// others beside itself as in an installation.
 ///
 /// The build uses `Cargo.lock` as it is (`--locked`) and the same Cargo profile, target
 /// directory and target triple as the running test executable (derived from
@@ -38,8 +44,10 @@ pub fn bin_path(package: &str, bin: &str) -> PathBuf {
     bin_path_with_features(package, bin, &[])
 }
 
-/// Build a real binary with the explicitly requested optional backend features. The feature
-/// set is part of the cache key and the saved executable name, so concurrent fixtures cannot
+/// Build a real binary with the explicitly requested optional backend features. Cargo puts every
+/// build of a program at one path, whatever its features. So each is saved at a place of its own,
+/// also the one without extra features, and a later build with others leaves it as it was. The
+/// feature set is part of the cache key and of that place, so concurrent fixtures cannot
 /// silently reuse a binary built for a different deployment. The saved executable is replaced
 /// atomically, so another test process may be running it while this one saves it again.
 pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> PathBuf {
@@ -105,36 +113,34 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let path = layout
-        .profile_dir
-        .join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let built = layout.profile_dir.join(format!("{bin}{suffix}"));
     assert!(
-        path.is_file(),
+        built.is_file(),
         "cargo built {package}/{bin} but {} does not exist",
-        path.display()
+        built.display()
     );
-    let path = if features.is_empty() {
-        path
+    let saved = if features.is_empty() {
+        let ordinary = layout.profile_dir.join(ORDINARY);
+        std::fs::create_dir_all(&ordinary)
+            .unwrap_or_else(|e| panic!("cannot create {}: {e}", ordinary.display()));
+        ordinary.join(format!("{bin}{suffix}"))
     } else {
-        let saved = layout.profile_dir.join(format!(
-            "{bin}-{}{}",
-            features.replace(',', "-"),
-            std::env::consts::EXE_SUFFIX
-        ));
-        save_executable(&path, &saved);
-        saved
+        let features = features.replace([',', '/'], "-");
+        layout.profile_dir.join(format!("{bin}-{features}{suffix}"))
     };
+    save_executable(&built, &saved);
     BUILT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(key, path.clone());
-    path
+        .insert(key, saved.clone());
+    saved
 }
 
 /// Publish `built` under the name `saved` without ever opening for writing a file that a process
 /// may execute.
 ///
-/// Every test process saves the same feature build under the same name, and processes that
+/// Every test process saves the same build under the same name, and processes that
 /// saved it earlier may be running it, or about to exec it, while another saves it again. The
 /// build lock serializes the saves, not the executions. Copying over `saved` in place fails with
 /// ETXTBSY ("Text file busy") while any process runs it, and makes a concurrent exec fail or see
@@ -170,7 +176,7 @@ fn save_executable(built: &Path, saved: &Path) {
         });
     if let Err(e) = made {
         let _ = std::fs::remove_file(&staged);
-        panic!("save feature-specific executable {}: {e}", saved.display());
+        panic!("save executable {}: {e}", saved.display());
     }
 }
 

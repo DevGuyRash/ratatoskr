@@ -485,6 +485,121 @@ pub(crate) async fn take_feeds(
         .await
 }
 
+/// The sequencer's exact response, accompanied (never rewritten) by the two
+/// brokers' admission evidence for a foreign space.
+pub struct CustodianPage {
+    pub snapshot: Vec<u8>,
+    pub admission: Option<Box<rtk_proto::Signed<rtk_proto::admission::AdmissionReceipt>>>,
+}
+
+fn partner_error(error: SdkError) -> SdkError {
+    use rtk_types::HasOutcome;
+    match error.outcome() {
+        Outcome::TargetUnavailable
+        | Outcome::NotFound
+        | Outcome::OutcomeUnknown { .. }
+        | Outcome::TimedOut
+        | Outcome::Overloaded
+        | Outcome::Fenced => Outcome::PolicyInputStale.into(),
+        _ => error,
+    }
+}
+
+fn route(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Partner>> {
+    if let Some(reason) = crate::sequencer::held(ctx, space)? {
+        return Err(partner_error(reason.into()));
+    }
+    crate::sequencer::partner(ctx.tx, space)
+}
+
+impl crate::BrokerClient {
+    /// Refresh the endpoint's own authority before a decision in this space.
+    /// No unrelated partner has to answer and this never refreshes the custodian.
+    pub async fn refresh_secret_authority(&self, space: SpaceId) -> Result<()> {
+        // The home connection also carries the partner's answers. A failed
+        // first round leaves the partner list just as unconfirmed as a failed
+        // second round. Check the route after the round, including on failure.
+        let home = self.refresh_authority().await;
+        let at = self.endpoint.run(move |ctx| route(ctx, space)).await?;
+        if let Some(peer) = at {
+            home.map_err(partner_error)?;
+            read_feeds_of(&self.endpoint, self, Some(peer))
+                .await
+                .map_err(partner_error)?;
+            self.synchronize_burns_in(vec![space])
+                .await
+                .map_err(partner_error)?;
+        } else {
+            home?;
+        }
+        Ok(())
+    }
+
+    /// Sign only the reader's own single-space question for this device.
+    /// The home broker routes it by space. This response belongs exclusively
+    /// to that reader and never advances the endpoint's cursors.
+    pub async fn custodian_feed(
+        &self,
+        query: rtk_proto::endpoint_feeds::FeedQuery,
+    ) -> Result<CustodianPage> {
+        let (space, at, frame) = self
+            .endpoint
+            .run(move |ctx| {
+                let [space] = query.spaces.as_slice() else {
+                    return Err(Outcome::PolicyDenied.into());
+                };
+                let space = *space;
+                if query.device != ctx.inner.device
+                    || query
+                        .cursors
+                        .iter()
+                        .any(|c| matches!(c.scope,rtk_proto::Scope::Space(s) if s!=space))
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let at = route(ctx, space)?;
+                if !feed_spaces(ctx, at.as_ref())?.contains(&space) {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let cap = rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+                let frame = crate::client::domain_frame(ctx, cap, "endpoint.feeds".into(), query)?;
+                Ok((space, at, frame))
+            })
+            .await?;
+        let admission = if at.is_some() {
+            Some(Box::new(
+                self.endpoint
+                    .custody_admission(self, space)
+                    .await
+                    .map_err(partner_error)?,
+            ))
+        } else {
+            None
+        };
+        let reply = self.domain(frame).await.map_err(|error| {
+            if at.is_some() {
+                partner_error(error)
+            } else {
+                error
+            }
+        })?;
+        self.endpoint
+            .run(move |ctx| {
+                if route(ctx, space)? != at || !feed_spaces(ctx, at.as_ref())?.contains(&space) {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(CustodianPage {
+            snapshot: reply.body,
+            admission,
+        })
+    }
+}
+
 /// Read the feeds of one broker to their end. Returns whether a burn they named still waits for the
 /// burn feed's own replay.
 pub(crate) async fn read_feeds_of(
@@ -605,14 +720,13 @@ fn apply_feed_snapshot(
         Some(space) => crate::succession::current(ctx.tx, space)?.ok_or(Outcome::Fenced)?,
         None => at.map_or(ctx.inner.trust.broker, |partner| partner.key),
     };
-    let snapshot = snapshot.verify(&sequencer)?;
-    if snapshot.device != query.device
-        || snapshot.nonce != query.nonce
-        || snapshot.spaces != query.spaces
-        || snapshot.after != query.cursors
-    {
-        return Err(Outcome::SignatureInvalid.into());
-    }
+    let snapshot = rtk_proto::endpoint_feeds::verified(snapshot, query, &sequencer).inspect_err(
+        |outcome| {
+            if outcome == &Outcome::PolicyDenied {
+                tracing::warn!(target: "rtk_sdk", "authority feed forked; refused");
+            }
+        },
+    )?;
     if let Some((_, at)) = snapshot
         .feeds
         .as_ref()
@@ -637,27 +751,13 @@ fn apply_feed_snapshot(
     {
         return Ok(FeedRound::Raced);
     }
-    let mut scopes = std::collections::BTreeSet::new();
-    for cursor in &snapshot.cursors {
-        if !queried(cursor, &query.spaces, only)
-            || cursor.position == 0
-            || !scopes.insert(cursor.scope)
-        {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-    }
-    // Each scope's journal only grows, and what was applied of it stays (§19). This is judged for
-    // each scope: the signed head covers whichever spaces were asked about, so it is lower after
-    // this device left one, and another one at the same position after it joined one instead.
-    for old in &query.cursors {
-        let new = snapshot.cursors.iter().find(|new| new.scope == old.scope);
-        if new.is_none_or(|new| new.position < old.position) {
-            return Err(Outcome::PolicyInputStale.into());
-        }
-        if new.is_some_and(|new| new.position == old.position && new.hash != old.hash) {
-            tracing::warn!(target: "rtk_sdk", scope = ?old.scope, "authority feed forked; refused");
-            return Err(Outcome::PolicyDenied.into());
-        }
+    if only.is_some()
+        && snapshot
+            .cursors
+            .iter()
+            .any(|cursor| !queried(cursor, &query.spaces, only))
+    {
+        return Err(Outcome::SignatureInvalid.into());
     }
     if let Some(feeds) = &snapshot.feeds {
         let feeds: rtk_proto::Signed<crate::AuthorityFeeds> =
@@ -686,14 +786,6 @@ fn apply_feed_snapshot(
                 crate::rejoin::feeds_read(ctx.tx)?;
             }
         }
-        if snapshot
-            .logs
-            .iter()
-            .map(|(space, _)| space)
-            .ne(&query.spaces)
-        {
-            return Err(Outcome::SignatureInvalid.into());
-        }
         if let Some(at) = read_at {
             for (space, head) in &snapshot.logs {
                 crate::secret_standing::read_through(ctx, *space, at, *head)?;
@@ -701,9 +793,6 @@ fn apply_feed_snapshot(
         }
     }
     for revoked in &snapshot.revoked_secrets {
-        if !query.spaces.contains(&revoked.space) {
-            return Err(Outcome::SignatureInvalid.into());
-        }
         crate::secret_standing::revoked(
             ctx,
             revoked.space,
@@ -713,9 +802,6 @@ fn apply_feed_snapshot(
         )?;
     }
     for burn in &snapshot.burns {
-        if !query.spaces.contains(&burn.space) {
-            return Err(Outcome::SignatureInvalid.into());
-        }
         // As for the broker's burn notice: further disclosures of the message are held at
         // once; erasure itself still needs the authenticated tombstone (§8.6).
         ctx.tx.put(
@@ -724,7 +810,7 @@ fn apply_feed_snapshot(
             burn,
         )?;
     }
-    stored.retain(|cursor| !scopes.contains(&cursor.scope));
+    stored.retain(|cursor| !queried(cursor, &query.spaces));
     stored.extend(snapshot.cursors.iter().copied());
     stored.sort_by_key(|cursor| cursor.scope);
     ctx.tx.put(FEED_CURSORS, &cursors_of(at), &stored)?;

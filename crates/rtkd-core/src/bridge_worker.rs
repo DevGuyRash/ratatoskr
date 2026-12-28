@@ -74,6 +74,9 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
         if stop.is_cancelled() {
             break;
         }
+        if let Err(error) = client.confirm_bridge_messages(space).await {
+            tracing::debug!(outcome = %error.outcome(), "bridge attribution awaits current journals");
+        }
         let views = match enabled::visible(&runtime, Some(space)).await {
             Ok(views) => views,
             Err(error) => {
@@ -233,6 +236,12 @@ async fn keep(
         record.stood = true;
         if !attach::never_came(endpoint, &registration).await? {
             return attach::note_from_before(endpoint, &registration).await;
+        }
+        // The journal can answer before this endpoint has caught up with
+        // the bridge's declaration. A failed read leaves it for the next pass.
+        client.read_through(space, TICK).await.map_err(refused)?;
+        if attach::has_come(endpoint, &registration).await? {
+            return Ok(());
         }
         record.stood = false;
         over = Some(NEVER_CAME.to_owned());

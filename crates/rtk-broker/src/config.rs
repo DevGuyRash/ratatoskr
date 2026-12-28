@@ -178,6 +178,9 @@ fn refuse_password(conninfo: &str) -> BrokerResult<()> {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObliviousGatewayConfig {
+    /// KT requests per declared relay egress address, including misses (§13.3).
+    #[serde(default)]
+    pub relay_lookups: std::collections::BTreeMap<std::net::IpAddr, Rate>,
     pub broker_origin: String,
     pub seeds: Vec<DailyGatewaySeed>,
 }

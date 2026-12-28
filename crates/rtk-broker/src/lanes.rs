@@ -287,6 +287,10 @@ fn lanes_for(
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_CREATE) => {
             vec![frame.open::<wire::SpaceCreate>().ok()?.space]
         }
+        (caps::SIGNATURE_BINDING, wire::ops::INTRODUCTION_CARD_READ) => {
+            let read = frame.open::<wire::IntroductionCardRead>().ok()?;
+            return Some(vec![Lane::Journal(read.principal)]);
+        }
         (caps::SIGNATURE_BINDING, wire::ops::INTRODUCTION_ACROSS) => {
             let org = frame.open::<wire::IntroductionAcross>().ok()?.org;
             return abroad(org).then_some(vec![Lane::Org(org)]);

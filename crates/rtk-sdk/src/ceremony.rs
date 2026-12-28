@@ -560,7 +560,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     "Messages sent before you join may be shown to you, and later members may be shown yours."
                 }
             ));
-            if !airlock.direct && airlock.policy.policy.floor.without_separation() {
+            if airlock.policy.kind == crate::SpaceKind::Group {
+                text.push_str(&crate::space::controller_label(&airlock.policy));
+                text.push('\n');
+            } else if !airlock.direct && airlock.policy.policy.floor.without_separation() {
                 text.push_str(crate::space::WITHOUT_SEPARATION);
                 text.push('\n');
             }
@@ -677,7 +680,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
             let policy = &plan.template.policy;
             text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its owner joins as an ordinary member.\nSettings do not carry over: the old space's retention limits, approval threshold, declared moderator and how recently members must have compared their views return to what the template says, and its owner sets them again.\n", plan.template.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
-            text.push_str("The old space stays stopped. No role, grant, approval, claim, effect key or message key carries over.\n");
+            text.push_str("The old space stays as it is. No role, grant, emergency stop, approval, claim, effect key or message key carries over: raise a stop again in the new space if it still has to hold.\n");
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
             text.push_str(&format!(

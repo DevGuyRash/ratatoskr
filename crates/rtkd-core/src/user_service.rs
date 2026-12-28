@@ -427,21 +427,40 @@ fn write_definition(path: &Path, contents: &str) -> Result<()> {
 /// The systemd user unit. Within double quotes systemd reads C escapes and expands `%`; the `:`
 /// before the executable turns the expansion of `$` off.
 #[cfg(any(target_os = "linux", test))]
+fn systemd_argument(path: &Path) -> Result<String> {
+    let path = text(path)?;
+    Ok(format!(
+        "\"{}\"",
+        path.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+    ))
+}
+
+/// Stage a per-key user service. The operator chooses when to enable it.
+#[cfg(target_os = "linux")]
+pub(crate) fn verifier_unit(state: &Path, key: rtk_crypto::VerifyingKey) -> Result<PathBuf> {
+    let state = state.canonicalize()?;
+    let unit = state.join(format!(
+        "rtk-verifier-{}.service",
+        data_encoding::HEXLOWER.encode(&key.to_bytes())
+    ));
+    let contents = format!(
+        "[Unit]\nDescription=Ratatoskr verifier\nAfter=network-online.target\n\n[Service]\nType=exec\nExecStart=:{} verifier --state-dir {}\nRestart=on-failure\nRestartSec=2s\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n",
+        systemd_argument(&std::env::current_exe()?)?,
+        systemd_argument(&state)?
+    );
+    write_definition(&unit, &contents)?;
+    Ok(unit)
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn systemd_unit(executable: &Path, state: &Path, token: &Path) -> Result<String> {
-    let quote = |path| -> Result<String> {
-        let path = text(path)?;
-        Ok(format!(
-            "\"{}\"",
-            path.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('%', "%%")
-        ))
-    };
     Ok(format!(
         "# Written by `rtk install`; `rtk install --remove` removes it.\n[Unit]\nDescription=Ratatoskr daemon\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=exec\nExecStart=:{} run --state-dir {} --token-file {} --share-token\nRestart=on-failure\nRestartSec=2s\nKillMode=mixed\nTimeoutStopSec=30s\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n",
-        quote(executable)?,
-        quote(state)?,
-        quote(token)?
+        systemd_argument(executable)?,
+        systemd_argument(state)?,
+        systemd_argument(token)?
     ))
 }
 

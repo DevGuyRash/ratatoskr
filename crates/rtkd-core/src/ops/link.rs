@@ -120,7 +120,9 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::LinkCreate, Request::LinkCreate(input)) => {
-            create(operation, input, &endpoint, &context).await
+            create(operation, input, &endpoint, &context)
+                .await
+                .map_err(|error| creation_error(operation, error))
         }
         (OperationId::LinkGet, Request::LinkGet(input)) => {
             let space = link_scope(&endpoint, &context, input.link).await?;
@@ -220,9 +222,9 @@ pub(super) async fn dispatch(
                 },
             )
         }
-        (OperationId::Paste, Request::Paste(input)) => {
-            paste(operation, input, &endpoint, &context).await
-        }
+        (OperationId::Paste, Request::Paste(input)) => paste(operation, input, &endpoint, &context)
+            .await
+            .map_err(|error| creation_error(operation, error)),
         (OperationId::LinkOpen, Request::LinkOpen(input))
         | (OperationId::LinkRedeem, Request::LinkRedeem(input)) => {
             open(operation, input, &endpoint, &context).await
@@ -231,6 +233,24 @@ pub(super) async fn dispatch(
             post(operation, input, &endpoint, &context).await
         }
         _ => unavailable(operation, "link operation mismatch"),
+    }
+}
+
+pub(crate) const PASTE_TIMEOUT: &str =
+    "The note may already be queued. Repeat the paste with the same input to resume it.";
+
+/// A queued note, request or declaration does not establish link creation.
+fn creation_error(operation: OperationId, error: Error) -> Error {
+    match error.outcome() {
+        Outcome::DurablyQueued | Outcome::TimedOut if operation == OperationId::Paste => {
+            Error::refused(Outcome::TimedOut, PASTE_TIMEOUT)
+        }
+        Outcome::DurablyQueued => domain(Outcome::TimedOut),
+        outcome if !operation.spec().allows(&outcome) => {
+            tracing::warn!(%outcome, "link creation did not settle");
+            domain(Outcome::OutcomeUnknown { reason: None })
+        }
+        _ => error,
     }
 }
 
@@ -319,6 +339,7 @@ fn link_view(
         }),
         enrolling: None,
         enroll_problem: None,
+        leaked: false,
     }
 }
 
@@ -330,6 +351,7 @@ async fn add_redeemers(
     view: &mut rtk_api::dto::LinkView,
 ) -> Result<()> {
     let endpoint = endpoint.endpoint();
+    view.leaked = endpoint.link_leaked(view.link).await.map_err(domain)?;
     if let Some(join) = &mut view.join {
         let waiting = endpoint.link_redeemers(view.link).await.map_err(domain)?;
         join.redeemers = waiting.into_iter().map(redeemer_view).collect();
@@ -642,10 +664,6 @@ fn gateway_of(
     }
 }
 
-/// The most deposits of one box whose secrets are declared as strong as a generated key: strangers
-/// make them, and each uses up a twentieth of what this custodian imports in one epoch.
-const STRONG_USES: u32 = 5;
-
 /// A secret box's intake and the age recipient its custodian derives for it.
 async fn intake_of(
     input: &rtk_api::dto::LinkCreateRequest,
@@ -661,19 +679,6 @@ async fn intake_of(
         .as_ref()
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
     custodian.ingests_locally()?;
-    // Every import of a value as strong as a generated key counts against an allowance of the
-    // whole custodian (§7.11 T-IMPORT-ORACLE), which its creator's own imports need too.
-    if metadata.declared_entropy_bits.unwrap_or(0)
-        >= rtk_types::defaults::RESIDUAL_SECURITY_MARGIN_BITS
-        && input.uses.is_some_and(|uses| uses > STRONG_USES)
-    {
-        return Err(Error::refused(
-            Outcome::BoundViolated {
-                parameter: rtk_types::Param::NImport,
-            },
-            "a box for strong secrets takes at most five deposits",
-        ));
-    }
     crate::ops::secret::check_intake(metadata, endpoint, context).await?;
     // The same request names the same box, so a retried creation finds the same link.
     let drop_box = rtk_proto::tagged_digest(
