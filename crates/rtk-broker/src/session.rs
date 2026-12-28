@@ -1229,6 +1229,8 @@ impl Session {
             .insert(cursor.space, Arc::downgrade(&subscriber));
         drop(outbox);
         let (reply, response) = oneshot::channel();
+        rtk_env::failpoint!("broker.before_subscribe")
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
         handle(shared, cursor.space).submit(
             Command::Subscribe {
                 caller: self.caller.clone(),
