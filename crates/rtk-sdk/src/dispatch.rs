@@ -605,10 +605,13 @@ pub(crate) fn revalidate_execution(
     if crate::safety::asked_before(ctx, message)? {
         return Ok(Err(Outcome::EpochStale));
     }
+    if crate::safety::may_be_constrained(ctx, message)? {
+        return Ok(Err(Outcome::PolicyInputStale));
+    }
     revalidate_work(ctx, record, message)
 }
-/// The same of work that may be another device's. Whether that one missed something, this one cannot
-/// tell.
+/// The same of work that may be another device's. What this device itself may have missed holds only
+/// what it begins itself, so it says nothing here: every member judges what stands in the log alike.
 pub(crate) fn revalidate_work(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
@@ -620,9 +623,6 @@ pub(crate) fn revalidate_work(
     // Causal waits also bind direct tool/effect calls, which need not fetch another briefing.
     if !crate::coordination::wait_gate(ctx, message)? {
         return Ok(Err(Outcome::DependencyMissing));
-    }
-    if crate::safety::may_be_constrained(ctx, message)? {
-        return Ok(Err(Outcome::PolicyInputStale));
     }
     revalidate_at(ctx, record, message, true)
 }

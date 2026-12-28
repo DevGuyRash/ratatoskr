@@ -220,9 +220,6 @@ pub(crate) fn apply(
             }
             let mut graph = workflow(ctx, space, id)?;
             let held = crate::request::require(ctx.tx, space, request)?;
-            if device == ctx.inner.device && crate::safety::asked_before(ctx, held.message())? {
-                return Err(Outcome::EpochStale.into());
-            }
             let authority = if resume {
                 crate::dispatch::revalidate_work(ctx, &record, held.message())
             } else {
@@ -379,10 +376,20 @@ impl Endpoint {
             let thread = crate::space::load(ctx.tx, space)?.main_thread;
             // `apply` judges a step as every member does. What holds only this device's work, it asks
             // itself.
-            if let Command::BeginStep { resume, .. } = command {
+            if let Command::BeginStep {
+                request, resume, ..
+            } = command
+            {
                 let andon = crate::andon::on_own_work(ctx, space)?;
                 if andon.stop_execution || (!resume && andon.pause_dispatch) {
                     return Err(Outcome::PolicyDenied.into());
+                }
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if crate::safety::asked_before(ctx, held.message())? {
+                    return Err(Outcome::EpochStale.into());
+                }
+                if resume && crate::safety::may_be_constrained(ctx, held.message())? {
+                    return Err(Outcome::PolicyInputStale.into());
                 }
             }
             // Validate in a savepoint, then discard the preview: only sequence order mutates machines.

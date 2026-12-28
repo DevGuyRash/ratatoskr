@@ -5160,7 +5160,18 @@ async fn asked(
     BrokerClient,
     (MessageRef, rtk_types::RequestId),
 ) {
-    let t = team(seed).await;
+    asked_on(common::system_pki(), seed).await
+}
+async fn asked_on(
+    pki: Pki,
+    seed: u64,
+) -> (
+    Team,
+    Member,
+    BrokerClient,
+    (MessageRef, rtk_types::RequestId),
+) {
+    let t = team_on(pki, seed).await;
     let agent = Member::enroll(&t.pki, seed + 2, PrincipalKind::Agent).await;
     for member in [&t.alice, &t.bob] {
         introduce(member, &agent).await;
@@ -5281,6 +5292,79 @@ async fn that_members_hold_one_state_does_not_show_what_one_took_back() {
     eventually(&agent.endpoint, || w.knows_the_limit()).await;
     assert_eq!(w.starts(w.forbidden).await, Err(Outcome::PolicyDenied));
     w.t.close(vec![c, carol]).await;
+}
+
+/// Alice's claim on a step of a workflow ran out, and under a new one she takes the step up again. The
+/// agent lacks a restriction that Bob, who asked for it, put on something else since. That may hold back
+/// the agent's own work. But it judges what stands in the log as the others do, and so it follows the end
+/// of the step as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_lacks_something_follows_who_took_a_step_over() {
+    use rtk_delivery::CoordinationCommand as Command;
+    let clock = clock_at(-3 * 60 * 60 * 1000);
+    let (t, agent, c, (work, step)) = asked_on(Pki::new(clock.clone()), 10_861).await;
+    let b = t.b.as_ref().unwrap();
+    let workflow = rtk_types::RequestId::from_bytes([61; 16]);
+    let coordinates = async |member: &Member, client: &BrokerClient, command| {
+        let sent = member.endpoint.coordinate(t.space, command).await.unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap()
+    };
+    let steps = vec![rtk_delivery::WorkflowStep {
+        request: step,
+        effect_class: rtk_types::EffectClass::E1,
+        compensation: None,
+        dependencies: Default::default(),
+    }];
+    coordinates(&t.bob, b, Command::CreateWorkflow { workflow, steps }).await;
+    let runner = rtk_sdk::EffectRunner::new(t.alice.endpoint.clone());
+    let claims = async |generation| {
+        let claimed = runner.claim(&t.a, t.space, step, Generation(generation));
+        claimed.await.unwrap();
+    };
+    let begins = |generation, resume| Command::BeginStep {
+        workflow,
+        request: step,
+        generation: Generation(generation),
+        resume,
+    };
+    claims(1).await;
+    coordinates(&t.alice, &t.a, begins(1, false)).await;
+    t.caught_up(&[&t.alice, &t.bob, &agent]).await;
+    c.close().await;
+
+    let missing = {
+        let limit = rtk_policy::Constraint::NoExternalEffects;
+        let (_, other) = request_of(&t, &t.bob, b).await;
+        forbid(&t, (&t.bob, b), other, &limit).await
+    };
+    clock.advance(rtk_sdk::CLAIM_LEASE.saturating_add(DurationMs::from_millis(1)));
+    t.sees_what_is_current(&[&t.alice, &t.bob, &agent]).await;
+    claims(2).await;
+    coordinates(&t.alice, &t.a, begins(2, true)).await;
+    let info = t.alice.endpoint.space_info(t.space).await.unwrap();
+    let done = rtk_proto::ResultStatus::Completed;
+    let done = (t.alice.endpoint).send_result(t.space, info.main_thread, step, done, vec![]);
+    t.a.wait_accepted(done.await.unwrap(), WAIT).await.unwrap();
+    let finish = Command::FinishStep {
+        workflow,
+        request: step,
+        generation: Generation(2),
+        outcome: None,
+    };
+    coordinates(&t.alice, &t.a, finish).await;
+    t.caught_up(&[&t.bob]).await;
+    deliver_altered(&t, &agent, &[missing], withhold).await;
+    assert!(!t.held(&agent).await);
+
+    let mut held = Vec::new();
+    for member in [&t.bob, &agent] {
+        let view = member.endpoint.coordination(t.space, workflow).await;
+        held.push(rtk_codec::to_vec(&view.unwrap()).unwrap());
+        let known = member.endpoint.body(work).await;
+        known.unwrap();
+    }
+    assert_eq!(held[0], held[1], "both read the same steps");
+    t.close(vec![]).await;
 }
 
 /// `by` puts `limit` on `request`; where that was sequenced.
