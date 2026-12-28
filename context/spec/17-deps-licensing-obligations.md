@@ -600,7 +600,7 @@ Privacy and security come first, so the code is written to make the safe thing t
 | PC-09 | A capability token whose lifetime exceeds the bound for its rights | §3.9, §4.10 |
 | PC-10 | Floor *F* > 0 with a trigger that may fire before *F*, without `hide-until-floor` | §8.3 |
 | PC-11 | An acknowledgment-based or request-based trigger with an infinite ceiling | §8.3 |
-| PC-12 | An acceptance contract requiring reproducible evidence, with evidence that burns before dispute closure | §8.4 |
+| PC-12 | An acceptance contract requiring reproducible evidence, with required evidence (including a file) that becomes unavailable before dispute closure | §8.4 |
 | PC-13 | A `long-term-confidential` space with a member device that lacks the approved hybrid suite | That device cannot join (§7.2) |
 | PC-14 | An E3 operation with automatic retry after an ambiguous outcome, unless declared `duplicate-tolerant` | §10.2, §17.3 |
 | PC-15 | A journal record that carries a bare digest of arguments, or any argument value | §10.3 |
@@ -788,7 +788,7 @@ For each row: **Given** the setup, **When** the configuration/policy/registratio
 | T-PC-09 | Issue a token with `spend` right and 2 h lifetime, or any right with 25 h | refused at issuance and at every boundary |
 | T-PC-10 | Space with *F* > 0; send with view-once trigger without `hide-until-floor` | `burn-conflicts-retention-floor` |
 | T-PC-11 | Space policy allowing after-ack trigger with no ceiling | rejected |
-| T-PC-12 | Acceptance contract requiring reproducible evidence whose evidence burns before dispute close | rejected (`burn-conflicts-acceptance-contract`, §8.4) |
+| T-PC-12 | Reproducible evidence required but a message burns or a required file ends before dispute close | rejected by the endpoint (`burn-conflicts-acceptance-contract`, §8.4) |
 | T-PC-13 | `long-term-confidential` space; device without approved hybrid suite attempts join; or build without suite creates the space | device cannot join; creation returns `unsupported-requirement` |
 | T-PC-14 | Register E3 operation with automatic retry after ambiguous outcome, not `duplicate-tolerant` | rejected |
 | T-PC-15 | Journal writer given an argument value or bare digest | impossible by type; any attempt path rejected |

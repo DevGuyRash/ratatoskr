@@ -466,6 +466,10 @@ Non-transitions: link expiry, link revocation, policy change — mark persists.
 | V quorum | 1 operator-run V (documented bootstrap exception: dependent guarantee unavailable and labeled until independent quorum or hardware counter present) | > half of independent Vs (k_ind > n_ind/2, n_ind ≥ 1), or hardware monotonic counter outside the operator's control | Q_L against the operator; commit ordering and anchor integrity (§7.11) |
 | `Q_L` (lineage lifetime cap on charged-channel bits) | L_ℓ: 48 bits for Tier H at M = 80; H_ℓ − M for Tier M; 0 for Tier L | ≤ L_ℓ, hence ≤ 48 and ≤ H_ℓ − M; never rises | ≤ Q_L bits per live lineage via charged channels; per-lineage recovery ≤ 2^(Q_L − H_ℓ) ≤ 2^−M; slot recovery Σ_live 2^(spent − H) ≤ 2^(1−M) with the `unevidenced-live-values-per-slot` row; holds against the operator only under the V-quorum row and only while no registered H falls below spent_ℓ + M |
 | Lifetime of authority minted through the gate (where issuer supports expiry) | 24 hours | ≤ 7 days | Lifetime of orphaned or misclassified gate-minted authority (§7.11) |
+| Files per message | 64 | fixed | Instruction padding (§7.9) |
+| Permitted transit of a file-use instruction | 7 days | fixed | Sequencer key retirement |
+| Draft lifetime from first byte | 14 days | never shorter than permitted transit | Delayed sends |
+| Time from release to chunk removal | 24 hours | at most 24 hours | Active storage (§7.9) |
 
 Glossary formula (Appendix B): Q_L ≤ L_ℓ = max(0, min(48, H_ℓ − M)), H_ℓ = lowest H of any version ever registered to ℓ.
 

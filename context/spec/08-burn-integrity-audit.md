@@ -39,7 +39,7 @@ Ordered, outermost first: **space → thread → message → recipient copy → 
 - **Thread**: can override the space default (within the envelope).
 - **Message**: can always choose something stricter.
 - **Recipient copy**: local deletion behavior, not cryptographic isolation (see §2.6 RecipientCopyBurn).
-- **Attachment** applies per accepted use (§7.9). End with the message or at an earlier `at-time` or `after-duration` measured from acceptance. No separate manual end. Other uses survive.
+- **Attachment** applies per accepted use (§7.9). End with the message or at an earlier `at-time` or `after-duration` measured from acceptance. No separate manual end. A file's own end closes only that use. The text, other files, independent uses and text quotes survive. There is no burn notice, tombstone or `burned` outcome. Only the sequencer and holders of the opening can check this end.
 - UI: each level is exposed directly on the chat; users never configure a separate hierarchy.
 
 ### 2.3 Envelope (§8.3)
@@ -72,8 +72,8 @@ Triggers are fixed at send time in the signed header (`burn_class`, `retention_c
 |---|---|---|---|---|
 | `view-once` | per-principal / read-based | At most **one** dispatch attempt per recipient principal, into a model context or a human view | **Recipient-local** | *may* fire before *F* |
 | `after-n-reads` | per-principal / read-based | Same rule as view-once, counted per attempt (n attempts) | **Recipient-local** | *may* fire before *F* (by "same rule as view-once"; see Open Q1) |
-| `at-time` | time-based | At the stated time, checked against the sequencer's timestamps; never waits for acknowledgment | Global | *must* fire before *F* iff time < send time + *F* |
-| `after-duration` | time-based | After the stated duration, checked against sequencer timestamps; never waits for acknowledgment | Global | *must* fire before *F* iff duration < *F* |
+| `at-time` | time-based | At the stated time, checked against the sequencer's timestamps; never waits for acknowledgment | Global for message triggers only | *must* fire before *F* iff time < send time + *F* |
+| `after-duration` | time-based | After the stated duration, checked against sequencer timestamps; never waits for acknowledgment | Global for message triggers only | *must* fire before *F* iff duration < *F* |
 | `after-ack` | acknowledgment-based | When every recipient endpoint has acknowledged, or at *C*, whichever comes first | Global | *may* fire before *F* |
 | `on-operational-close` | request-based (secret task inputs) | When the request is cancelled, dead-lettered, or completed | Global | *may* fire before *F* |
 | `on-dispute-close` | request-based (evidence) | When the request reaches *dispute-closed* (§6.5): after acceptance, or after lapse, and after the dispute window has closed | Global | *may* fire before *F* |
@@ -103,7 +103,7 @@ Trigger semantics details:
 |---|---|---|
 | Explicit burn by a holder of `burn` | **Global** | Published in the burn feed. Every compliant endpoint applies §§7.9 and 8.1 to its copy. Quoted excerpts of the message are dropped everywhere (§6.7). |
 | Ceiling `C` reached | Global | As above |
-| `at-time`, `after-duration` | Global | As above |
+| A message's `at-time` or `after-duration` | Global | As above |
 | `after-ack` firing (all recipients acknowledged) | Global | As above |
 | `on-operational-close`, `on-dispute-close` | Global | As above |
 | `on-space-close` | Global | As above |
@@ -161,7 +161,7 @@ The **full tombstone is retrievable** from the notice.
 
 | Trigger | Authorization the tombstone carries |
 |---|---|
-| Time-based | The header plus the sequencer timestamps |
+| A message's time trigger | The header plus the sequencer timestamps |
 | Acknowledgment-based | References to the recipients' signed acknowledgments |
 | `view-once`, `after-n-reads` | The recipients' signed view claims (recipient-local) |
 | Explicit burn | A signed request from a principal holding `burn` |
@@ -293,7 +293,7 @@ Exact outcome strings from this range are in `code`. Outcomes taken from other s
 - **Outcomes:** `accepted-by-broker`; `burn-conflicts-retention-floor`; `quote-weakens-class` (§6.7); per recipient later: `delivered`/`burned`/`burned-before-delivery`, `expired-undelivered`, `expired-unacknowledged`, `view-consumed-unconfirmed`.
 
 ### 3.4 `request.create` with acceptance contract (§8.4)
-- **Precondition:** if an acceptance contract requires independently reproducible evidence, and the request's evidence (including a required file) would burn before dispute closure → reject at creation with `burn-conflicts-acceptance-contract` (also a §23.3 prohibited combination).
+- **Endpoint check:** if an acceptance contract requires independently reproducible evidence, and the request's evidence (including a required file) would become unavailable before dispute closure → reject at creation with `burn-conflicts-acceptance-contract` (also a §23.3 prohibited combination).
 - **Default arithmetic (§25 C1):** D = 30 d, `acceptance-deadline` = 14 d; evidence reaches dispute-close by request deadline + 44 d; a request with a deadline up to 46 d without earlier evidence expiry never hits `burn-conflicts-acceptance-contract` under the 90 d default ceiling.
 - **Outcomes:** created; `burn-conflicts-acceptance-contract`.
 
@@ -304,9 +304,9 @@ Exact outcome strings from this range are in `code`. Outcomes taken from other s
   1. Device requests the broker claim. Only the device that obtains the claim may dispatch.
   2. Endpoint **durably records** `dispatch-attempted` before calling the model or rendering the view (also issued as a receipt).
   3. Inject or render (issue `injected-into-context` claim for agents). Within this single attempt, allow the winning device to present text and each file once in any order and finish an interrupted download. Check for burn or expiry before each chunk and presentation.
-  4. Acknowledge (`acknowledged-by-agent`) → recipient-local burn of this recipient's copy (after-n-reads: when the n-th attempt is consumed). Abandonment also closes the attempt. The claim itself never cuts off the winning view.
+  4. The device's signed acknowledgment closes only the named attempt, ending its file access and burning the recipient's copy after the last permitted attempt. Without acknowledgment access lasts until message end, subject to earlier file ends, restore (§19) or a later grant for that principal. Count each grant even without acknowledgment.
 - **Crash before acknowledgment** (injected, then crashed before recording the outcome or acknowledging): the endpoint does **not** inject again; the sender receives `view-consumed-unconfirmed`; the content may have been lost; the sender may send again. No atomicity is claimed across the endpoint's database and the model provider.
-- **Outcomes:** claim granted / claim denied (another device holds it) [impl note: name e.g. `claim-held`]; `dispatch-attempted`; `injected-into-context`; `view-consumed-unconfirmed`; `burned-before-delivery`.
+- **Outcomes:** claim granted / claim denied (no attempt available) [impl note: name e.g. `claim-held`]; `dispatch-attempted`; `injected-into-context`; `view-consumed-unconfirmed`; `burned-before-delivery`.
 - **Burn authorization produced:** the recipient's signed view claim (recipient-local tombstone).
 
 ### 3.6 `message.burn` (explicit burn; CLI `rtk burn`, §17.1)
@@ -363,14 +363,14 @@ Each component issues only the receipts in its row. No component synthesizes one
 - **`frank.accept`** (broker): store (commitment, sender device, space, epoch, seq, time); compute `t = MAC_broker(commitment ‖ sender ‖ space ‖ epoch ‖ seq)`; include *t* in the delivery annotation.
 - **`report.submit`** (recipient; CLI `rtk report`):
   - **Inputs:** plaintext, *k_f*, header, *t*; optional adjacent messages (each with own plaintext, *k_f*, header, *t*).
-  - **Preconditions:** reporting enabled in the space; the reporter's copy has not burned (or was preserved for report); moderator route declared; disclosure ledger intent written before sending (write-before-effect, §7.10); if the moderator is host-operated, it is a host-readable disclosure and leaves an exposure mark (§3.5), which a host-confidential space cannot perform without first moving to a weaker label by a sequenced policy change (§3.5) [derived from cross-reference]. Warn of included file keys. Refuse ended file uses unless already preserved for report. A redaction cannot serve as the original opening.
+  - **Preconditions:** reporting enabled in the space; the reporter's copy has not burned (or was preserved for report); moderator route declared; disclosure ledger intent written before sending (write-before-effect, §7.10); if the moderator is host-operated, it is a host-readable disclosure and leaves an exposure mark (§3.5), which a host-confidential space cannot perform without first moving to a weaker label by a sequenced policy change (§3.5) [derived from cross-reference]. Warn of included file keys. A file's end does not prevent a report. Include the key but never the ended file. A redaction cannot serve as the original opening.
   - **Outcomes:** report delivered to moderator; refusal when reporting disabled; refusal when copy burned. [impl note: exact strings not in PRD — suggest `reporting-disabled`, `report-unavailable: burned`.]
 - **`report.verify`** (moderator): check the commitment opening (Commit(k_f; header ‖ plaintext) == header.content_commitment), the sender's signature on the header, and the broker tag *t*. Outcomes: report verified; forged (opening fails or tag fails). [impl note: suggest `report-invalid:opening` / `report-invalid:tag` / `report-invalid:signature`.]
 - **`message.preserve_for_report`** (UI "preserve for report", before a burn): a **declassification under the `report` right**; recorded (disclosure ledger) and logged. Outcomes: preserved; denied without `report`.
 
 ### 3.16 Derivative creation and export (§8.8)
 - **Inputs:** source messages, derivative kind, export path.
-- **Rules:** derivative inherits strictest retention and burn class among sources; an exception requires `declassify`, is flagged and logged, and never overrides an author's `derivative_policy` or consent manifest; evaluate strictest of {space policy, author policy, deriving principal's rights} against a policy the deriving endpoint holds fresh (`consent-freshness`); bridge mirroring and relay-sealing need the author's platform-specific opt-in.
+- **Rules:** derivative inherits strictest retention and burn class among sources. A file's own end passes only to derivatives containing the file or content from it. Text-only quotes of the message do not inherit it. Delete re-shares and forwards on learning of a source burn (§7.9). An exception requires `declassify`, is flagged and logged, and never overrides an author's `derivative_policy` or consent manifest; evaluate strictest of {space policy, author policy, deriving principal's rights} against a policy the deriving endpoint holds fresh (`consent-freshness`); bridge mirroring and relay-sealing need the author's platform-specific opt-in.
 - **Three separate checks at each export path** (link creation, each webhook delivery, each bridge post, forks, cross-posts): (a) the registration or creation approval, (b) the per-object author consent, (c) the per-delivery effective authority (§12.1). Passing one never substitutes for another.
 - **Outcomes (cross-ref):** `policy-stale: sync required` (§12.9, stale/missing consent projection), `quote-denied-by-author` (§6.7), `declined-by-recipient-policy` (§12.9), §23.3 prohibited combination "Declassification that overrides an author's `derivative_policy`".
 
@@ -421,11 +421,12 @@ Sender-visible mapping: ceiling at `Sequenced` → `expired-undelivered`; ceilin
 | From | To | Condition |
 |---|---|---|
 | Validated | ClaimRequested | device asks broker for claim |
-| ClaimRequested | Claimed | broker grants (only one device per recipient principal) |
-| ClaimRequested | NotClaimed | another device holds the claim → this device must not dispatch |
+| ClaimRequested | Claimed | broker grants (immediately closes any earlier attempt for that message and principal) |
+| ClaimRequested | NotClaimed | claim denied → this device must not dispatch |
 | Claimed | AttemptRecorded | `dispatch-attempted` durably recorded |
 | AttemptRecorded | Injected | injected/rendered |
-| Injected | Acknowledged | acknowledgment recorded → recipient-local burn (after-n-reads: when attempts reach n) |
+| Injected | Acknowledged | signed acknowledgment for this open attempt recorded → recipient-local burn (after-n-reads: when attempts reach n) |
+| Claimed / AttemptRecorded / Injected / ConsumedUnconfirmed | Closed | later grant for this message and principal or broker restore ends access. Ignore late acknowledgments for closed attempts. |
 | AttemptRecorded / Injected | ConsumedUnconfirmed | crash before outcome/ack → never re-injected; sender gets `view-consumed-unconfirmed` |
 | any pre-dispatch | BurnedBeforeDelivery | burn state check fails (global burn or ceiling) |
 
@@ -519,12 +520,12 @@ Triggers
 28. After a crash between injection and outcome/acknowledgment, the endpoint never injects the message again, and the sender receives `view-consumed-unconfirmed`. The content may have been lost, because the call might never have reached the model; this is an explicit choice (view-once means *at most one attempt*: possible loss is traded for no duplication), and the sender may send the message again.
 29. No atomicity is claimed across the endpoint's database and the model provider.
 30. `after-n-reads` follows the view-once rule counted per attempt.
-31. `at-time` and `after-duration` are checkable by anyone against the sequencer's timestamps and never wait for acknowledgment (or delivery).
+31. A message's `at-time` and `after-duration` are checkable by anyone against the sequencer's timestamps and never wait for acknowledgment (or delivery).
 32. `after-ack` fires when every recipient endpoint has acknowledged, or at *C*, whichever comes first.
 33. `on-operational-close` fires when the request is cancelled, dead-lettered, or completed.
 34. `on-dispute-close` fires only when the request reaches dispute-closed; evidence is kept until dispute closure even when a request is cancelled.
 35. A never-accepted request lapses at `acceptance-deadline` and its dispute window then runs out; it is not held open forever.
-36. A request whose acceptance contract requires independently reproducible evidence, and whose evidence, including required files, would burn before dispute closure, is rejected at creation with `burn-conflicts-acceptance-contract`.
+36. A request whose acceptance contract requires independently reproducible evidence, and whose evidence, including required files, would become unavailable before dispute closure, is rejected by the endpoint at creation with `burn-conflicts-acceptance-contract`.
 37. `on-space-close` fires when the space's closure is sequenced under a signed close statement.
 38. A secret envelope burns at the expiry in its use policy.
 
@@ -532,7 +533,7 @@ Burn and delivery
 39. The space sequencer (single writer) decides burned vs delivered; each recipient's broker-side outcome is exactly one of `delivered` (then later `burned`) or `burned-before-delivery`.
 40. Burns never race the broker's own retries of a delivery. This no-race guarantee covers only deliveries the broker serializes; external HTTP deliveries (webhooks) and bridge posts cannot be serialized by the broker, and §17.3 and §17.6 state what is and is not covered for them (stated in-flight exposure window, not a no-race claim).
 41. Retries stop as soon as a message is burned, including webhook and bridge retries.
-42. Explicit burn, ceiling, `at-time`, `after-duration`, `after-ack` firing, `on-operational-close`, `on-dispute-close`, and `on-space-close` are global burns.
+42. Explicit burn, ceiling, a message's `at-time` or `after-duration`, `after-ack` firing, `on-operational-close`, `on-dispute-close`, and `on-space-close` are global burns.
 43. `view-once`/`after-n-reads` consumption by one recipient principal and a recipient burning its own copy are recipient-local: they never delete others' copies or excerpts others hold.
 44. On a recipient-local burn, that recipient's endpoint drops excerpts of the message that it would render from its own burned copy.
 45. A reply carrying the same per-principal trigger burns per recipient by its own rules.
@@ -594,7 +595,7 @@ Reporting and franking
 87. Adjacent context messages in a report are each verifiable on their own.
 88. Moderators are declared plaintext recipients for reports with their own retention and egress policy, and each report is an entry in the disclosure ledger.
 89. A report to a host-operated moderator is a host-readable disclosure and leaves an exposure mark.
-90. After the reporter’s copy or an included file use ends, a full report requires prior preservation under §9.4.
+90. After the reporter's copy burns, reporting requires prior preservation. A file's own end does not prevent reporting (§9.4).
 91. "Preserve for report" is offered before a burn, and using it is a declassification under the `report` right.
 92. A space may disable reporting, and its label then says so.
 93. The reporting claim is not labeled enforced until the construction, including its MLS integration, passes the review gate (§22.3).
@@ -626,10 +627,11 @@ All scenarios are intended for end-to-end or integration runs (real broker + ≥
 
 ### 7.2 Triggers
 - **T-TRG-1 (view-once, multi-device).** Given recipient principal P with devices D1, D2 online, When a `view-once` message arrives, Then exactly one device obtains the broker claim and dispatches; the other never injects or renders.
-- **T-TRG-1a One view with files.** Race two devices of P for the same message. The loser gets neither text nor files. On the winner interrupt a download, resume it within the attempt and present each part once. Repeat with text first and last. Refuse a repeated part and any access after acknowledgment or abandonment. Repeat with a global burn or expiry between chunks and refuse the next chunk even to the winner. Another recipient retains its own attempt until a global end.
+- **T-TRG-1a One view with files.** Refuse chunks to both devices of P before a claim. Race them for the same message. The loser gets neither text nor files. On the winner interrupt a download, resume it within the attempt and present each part once. Repeat with text first and last. Refuse a repeated part and any access after signed acknowledgment. Repeat with a global burn or expiry between chunks and refuse the next chunk even to the winner. Another recipient retains its own attempt until a global end.
 - **T-TRG-2 (view-once crash) [H] "a crash before acknowledgment under view-once".** Given D1 holds the claim, When D1 records `dispatch-attempted`, injects, and crashes before recording the outcome, Then on restart D1 does not inject again, the sender receives `view-consumed-unconfirmed`, and no other device of P dispatches it.
 - **T-TRG-3 (dispatch-attempted durability).** Given a fault injected between `dispatch-attempted` persistence and the model call, When the endpoint restarts, Then the record exists and no injection happens; Given a crash *before* the record is durable, Then the model was never called [harness check of ordering].
-- **T-TRG-4 (after-n-reads).** Given `after-n-reads` with n = 3, When the recipient dispatches three times, Then the third attempt consumes it and the copy is burned recipient-locally; a fourth dispatch is impossible; crash rules as T-TRG-2 apply per attempt.
+- **T-TRG-4 (after-n-reads).** Given `after-n-reads` with n = 3, When the recipient dispatches three times, Then closing the third attempt consumes it and the copy is burned recipient-locally; a fourth dispatch is impossible; crash rules as T-TRG-2 apply per attempt.
+- **T-TRG-4a (overlapping attempts).** With n = 2, grant device A a view and serve one chunk. Before acknowledgment grant device B of the same principal the second view. Refuse A's next chunk. Accept no further claims. Deliver A's late signed acknowledgment. B still downloads until its own signed acknowledgment, then its next chunk is refused.
 - **T-TRG-5 (time triggers ignore delivery).** Given an `at-time` message to an offline recipient, When the time passes, Then the message is burned globally, the offline recipient's outcome is `burned-before-delivery`, and the tombstone carries the header plus sequencer timestamps such that a third verifier recomputes the firing from them.
 - **T-TRG-6 (after-ack).** Given recipients A, B, When both acknowledge, Then a global burn fires, a burn notice is published, and the tombstone references both signed acknowledgments.
 - **T-TRG-7 (operational close).** Given a request with a secret input under `on-operational-close` and evidence under `on-dispute-close`, When the request is cancelled, Then the secret input burns immediately and the evidence is retained; When the request lapses at `acceptance-deadline` (14 d) and the dispute window (30 d) closes, Then the evidence burns and its tombstone carries the signed request transitions, the lapse record, and the window end.
@@ -657,6 +659,7 @@ All scenarios are intended for end-to-end or integration runs (real broker + ≥
 - **T-BRN-16 (attachment end).** Burn the only use while endpoints are offline. Immediately refuse the next chunk. Retain hidden bytes until the floor and any covering hold end, then remove within the declared delay. Check local cleanup on synchronization and that receipts distinguish retention from deletion.
 - **T-BRN-16a (two uses).** Accept A and B using the same file with different ends. Burn A. Refuse A even to the uploader. B still downloads and decrypts. At B's deadline refuse further chunks and, absent retention, verify active removal by the cleanup bound.
 - **T-BRN-16b (late hold).** Two individual ends straddle a hold. The first file was due for removal but remains queued. Only the second gains protection. Its timer still stops access.
+- **T-BRN-16c (one file ends).** Send text with two files and quote the text in a reply. When the first file expires, refuse its next chunk. The text, second file and quote remain available even to a recipient synchronizing only then. Verify no burn notice, tombstone, `burned` outcome or `contradicted` state. Check that a derivative made from the first file inherits its deadline. Then burn the message and verify the notice, tombstone, quote removal and cleanup of the remaining file.
 - **T-BRN-17 (burn after archival) [H].** Given an archived message that later acquires a burn trigger, When the trigger fires, Then custodians' compliant endpoints delete the wrapped per-message keys; at the next archive-epoch rotation the old epoch key is destroyed (§7.9).
 - **T-BRN-18 (burn after mirror post) [H].** Given a message mirrored to a bridge platform, When burned, Then the bridge requests deletion as an E3 `duplicate-tolerant` effect, and the UI says "deletion requested, not guaranteed"; `view-once`/`after-n-reads` content is never mirrored.
 - **T-BRN-19 (burn UI lists exposures).** Given disclosure-ledger entries for a message without files, When it burns, Then the UI shows "Deleted from compliant copies. Already left via: …. That copy cannot be recalled." using ledger entries.
@@ -715,7 +718,7 @@ All scenarios are intended for end-to-end or integration runs (real broker + ≥
 - **T-FRK-11 (ledger and mark).** Given a report to a host-operated moderator, Then a disclosure-ledger entry is written before sending and an exposure mark is recorded; Given a host-confidential space, Then the report to a host-operated moderator is refused until the space moves to a weaker label by a sequenced policy change.
 - **T-FRK-12 (label gate).** Given the franking construction's evidence status `unreviewed`, Then the reporting claim is not labeled enforced anywhere (`rtk explain`, labels).
 - **T-FRK-14 (reporting undoes nothing).** Given a reported message that already caused a spend, a leak, or an expensive wake, When the report is verified, Then no effect is reversed, refunded, or retracted; the operator's only lever is a penalty applied going forward, and the UI/labels describe reporting as accountability, not prevention.
-- **T-FRK-13 (header honesty mismatch report).** Given a message whose body mismatches its header, Then the recipient rejects before injection and can report the mismatch with a verifiable report. For files check the key disclosure warning, refusal after file expiry absent prior preservation and refusal of a redacted opening.
+- **T-FRK-13 (header honesty mismatch report).** Given a message whose body mismatches its header, Then the recipient rejects before injection and can report the mismatch with a verifiable report. For files check the key disclosure warning, successful verification after file expiry without prior preservation or inclusion of the file and refusal of a redacted opening.
 
 ## 8. Gated / unavailable in this build
 
@@ -726,7 +729,7 @@ All scenarios are intended for end-to-end or integration runs (real broker + ≥
 | Reporting claim labeled **enforced** | Gated on review gate (§22.3); until then evidence status `unreviewed`, cannot carry an enforced label (§23.2). Franking integration with MLS "goes through the review gate". |
 | Reporting in a space that disabled it | Unavailable; the label says so (T22: keeps deniability, gives up accountability). |
 | `burn-sync-max-staleness` > 24 h | Dependent guarantees (managed-quote convergence; in-flight window for exports) **unavailable**; `bound-violated:burn-sync-max-staleness`. |
-| Prohibited combinations (rejected at configuration time with a typed error, §23.3) | (a) Floor *F* > 0 with a trigger that may fire before *F*, without `hide-until-floor`; (b) an acknowledgment-based or request-based trigger with an infinite ceiling; (c) an acceptance contract requiring reproducible evidence, with evidence that burns before dispute closure (`burn-conflicts-acceptance-contract`); (d) declassification that overrides an author's `derivative_policy`; (e) a quote whose header class is weaker than its target's; (f) rendering or injecting a quoted excerpt without a fresh burn feed; (g) any managed derivative of a secret object. |
+| Prohibited combinations (rejected at configuration time with a typed error, §23.3) | (a) Floor *F* > 0 with a trigger that may fire before *F*, without `hide-until-floor`; (b) an acknowledgment-based or request-based trigger with an infinite ceiling; (c) an acceptance contract requiring reproducible evidence, with required evidence (including a file) that becomes unavailable before dispute closure (`burn-conflicts-acceptance-contract`); (d) declassification that overrides an author's `derivative_policy`; (e) a quote whose header class is weaker than its target's; (f) rendering or injecting a quoted excerpt without a fresh burn feed; (g) any managed derivative of a secret object. |
 | Egress of `view-once` / `after-n-reads` content | Forbidden (§17.3). Other burn classes carry an advisory `burn-by` hint, **no bound**. |
 | Mirror/relay-sealing of `view-once` / `after-n-reads` | Never; notify carries only `new-message` for it (§17.6). |
 | Bridge deletion of mirrored content | E3, advisory, **no bound**. |

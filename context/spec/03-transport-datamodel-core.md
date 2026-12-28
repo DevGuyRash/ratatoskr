@@ -303,7 +303,7 @@ Outcome strings are reproduced exactly. Where the PRD requires "a typed denial/e
 
 **OP-T2 Submit message (send)**
 - Inputs: sender-signed header (MLS authenticated data) + MLS ciphertext, `idempotency_key`. With `file_commitment`, require the sealed list and opening addressed to the sequencer.
-- Broker checks (sequence diagram §6.4): header policy, wake rights, budget claim, broker consent filters. Check the authenticated instruction and every use (§7.9). Reject missing, extra or mismatched instructions before committing any part. Deliver no instruction.
+- Broker checks (sequence diagram §6.4): header policy, wake rights, budget claim, broker consent filters. Check the authenticated instruction and every use (§7.9). Reject missing, extra or mismatched instructions with `header-mismatch` before committing any part. Deliver no instruction.
 - Outcomes on success: `accepted-by-broker`, sequence number, `wake_granted` (with reason; e.g. `delivered, wake-downgraded: rate-limit`, `delivered, wake-denied: no-right`; recipient-policy reductions reported as `recipient-policy` [xref §11.2]).
 - Typed outcomes reachable at send: `policy-denied`, `policy-input-stale`, `budget-denied`, `budget-unboundable`, `bound-violated`, `wake-denied`, `wake-downgraded`, `declined-by-recipient-policy`, `epoch-stale`, `overloaded` (with retry-after [xref §15.2]), `unregistered-target`, `target-unavailable`, `durably-queued`, `capability-absent`, `unsupported-requirement`, `fenced`, `not-admitted`.
 
@@ -401,7 +401,7 @@ Steps (a compliant endpoint injects nothing until every step has passed):
 7. Record `dispatch-attempted` where the trigger requires it (durably), then inject framed with provenance. Issue `injected-into-context`.
 
 - Failure of any step: not injected; sender receives a typed denial; for a header/body mismatch the recipient can also report the mismatch (§9.4).
-- Outcomes reachable: `policy-denied`, `policy-input-stale`, `budget-denied`, `budget-unboundable`, `bound-violated`, `declined-by-recipient-policy`, `burned-before-delivery`, `expired-undelivered`, `expired-unacknowledged`, `epoch-stale`, `not-admitted`, `capability-absent`, `unsupported-requirement`, `wake-denied`, `wake-downgraded`. [impl note] header-honesty failure and signature failure have no named string in the PRD; suggest `header-mismatch` and `signature-invalid`, documented as implementation-local.
+- Outcomes reachable: `policy-denied`, `policy-input-stale`, `budget-denied`, `budget-unboundable`, `bound-violated`, `declined-by-recipient-policy`, `burned-before-delivery`, `expired-undelivered`, `expired-unacknowledged`, `epoch-stale`, `not-admitted`, `capability-absent`, `unsupported-requirement`, `wake-denied`, `wake-downgraded`. For a missing, extra or mismatched file declaration return `header-mismatch`. [impl note] Other header-honesty and signature failures have implementation-local names.
 
 **OP-R2 Dispatch level computation** [xref §11.2] — dispatched level = min(requested, granted, recipient consent + local policy, level authorized by the sender's role proof as verified by the endpoint). `none` ⇒ inbox entry and flags only, no model run. `interrupt` ⇒ two-phase cooperative interrupt only if the sender holds the interrupt right and consent allows.
 
@@ -813,7 +813,7 @@ Tests are written for whole-path integration/e2e harnesses (real broker + endpoi
 - **T-BUN-13 (deadline)** Given a bundle carrying a request whose deadline has passed, Then the outcome is `timed-out (state unknown)`.
 - **T-BUN-14 (epoch)** Given two partitions where both attempt an MLS commit, When they reconnect, Then exactly one commit wins and a bundled message from the stale epoch yields `epoch-stale` and is re-sent.
 - **T-BUN-15 (courier)** Given a bundle with a Welcome and a secret envelope, When a courier inspects it, Then it can read headers only; the Welcome is HPKE-sealed to the invitee and the envelope to a custodian key.
-- **T-BUN-16** Export an outgoing submission under a verified cached key. Rotate during transit. At the permitted limit accept it once. Beyond retirement refuse an unaccepted submission sealed to that key with `policy-input-stale`. After confirming nonacceptance, re-export under the new key with identical signed message and send identity. Check that history conveys neither instruction nor access.
+- **T-BUN-16** Export an outgoing submission under a verified cached key. Rotate during transit. At the 7-day transit limit accept it once. Beyond retirement refuse an unaccepted submission sealed to that key with `policy-input-stale`. After confirming nonacceptance, re-export under the new key with identical signed message and send identity. Check that history conveys neither instruction nor access.
 - **T-BUN-16 (no wake)** Given a bundle with a message carrying `wake_requested=urgent`, When imported, Then no wake semantics apply.
 - **T-BUN-17 (offline register)** Given two offline register writes delivered via bundles, Then the current value is the latest valid write in eventual sequence order, and a conditional write that lost reports `cas-conflict`.
 - **T-SEC-OFF-1** Given a custodian holding a partitioned slice offline, When the revocation feed age exceeds the freshness bound (≤ 15 min), Then further offline uses are refused.
@@ -830,11 +830,11 @@ Tests are written for whole-path integration/e2e harnesses (real broker + endpoi
 - **T-HDR-2** Given a header with `wake_requested=none` and non-empty `wake_targets`, or `wake_targets` not ⊆ `audience`, Then it is rejected.
 - **T-HDR-3** Given a broker that alters a header field, When the recipient verifies, Then signature/header binding fails and nothing is injected.
 - **T-HDR-4** Given a broker annotation with `wake_granted` higher than `wake_requested`, Then the endpoint dispatches at most the requested level.
-- **T-HDR-5 Stripped instruction.** Forward a valid signed file submission through a broker that drops only the instruction. The sequencer refuses it without sequencing, scheduling or recording a use. Repeat with a different instruction and with an unsolicited one on a file-free send.
+- **T-HDR-5 Stripped instruction.** Forward a valid signed file submission through a broker that drops only the instruction. The sequencer returns `header-mismatch` without sequencing, scheduling or recording a use. Repeat with a different instruction and with an unsolicited one on a file-free send.
 - **T-HON-1** Given a request whose body op has registry `op_class=act` but header says `inform`, When received, Then it is rejected before injection, the sender gets a typed denial, and the recipient can file a franking report.
 - **T-HON-2** Given a header `kind=text` with a body `request`, or a `size_bucket` that does not match, Then rejected before injection.
 - **T-HON-3** Given a quote that would weaken the quoted message's retention or burn class, Then rejected before injection.
-- **T-HON-4 Inconsistent files.** A sender signs a message whose instruction opens the header commitment but whose sealed body changes one reference or only its end. After acceptance the recipient refuses before validation, display, download, dispatch or forwarding, returns a typed denial and allows reporting under §9.4. Repeat with files and no commitment or instruction.
+- **T-HON-4 Inconsistent files.** A sender signs a message whose instruction opens the header commitment but whose sealed body changes one reference or only its end. After acceptance the recipient refuses before validation, display, download, dispatch or forwarding, returns `header-mismatch` and allows reporting under §9.4. Repeat with files and no commitment or instruction.
 
 ### 7.4 Validation pipeline and authority
 

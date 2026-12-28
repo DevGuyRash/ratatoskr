@@ -324,7 +324,7 @@ Outcome strings are exact where the PRD gives one. Where the PRD requires a type
 
 **OP-C1-1 `set-space-ceiling` / create space with burn trigger.** Default C = 90 d when the policy enables a burn trigger. A default trigger longer than C requires explicitly raising C.
 
-**OP-C1-2 `create-request`.** If the acceptance contract requires independently reproducible evidence and evidence would burn before dispute closure (deadline + 14 d + 30 d > remaining C or earlier end of a required file): reject with `burn-conflicts-acceptance-contract` (xref §8.4). With C = 90 d, a request deadline ≤ 46 d without earlier evidence expiry never hits it.
+**OP-C1-2 `create-request`.** For independently reproducible evidence the endpoint rejects the request with `burn-conflicts-acceptance-contract` if the deadline plus 14 d plus 30 d exceeds the remaining ceiling or the remaining lifetime of a required file (xref §8.4). With C = 90 d, a request deadline ≤ 46 d without earlier evidence expiry never hits it.
 
 **OP-C1-3 `create-link`.** Lifetime ≤ level max (table §5); default applied when unspecified; serving expiry capped at the earliest included message or file time limit and the remaining ceiling. L1/L2 join and enrollment tickets remain `once`. Exceeding max: refused (PRD gives no string here; **[impl note]** `bound-violated`-style naming is reserved for §3.9 bounds, so use a distinct `link-lifetime-exceeds-max`).
 

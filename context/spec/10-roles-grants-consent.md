@@ -57,7 +57,7 @@ Rationale that makes the per-boundary check mandatory (PRD): checking only when 
 
 - MLS read boundary: all-or-nothing per epoch per group; threads are not a read boundary.
 - Exception: secret envelopes are sealed again to custodian keys; epoch keys yield the handle, not the value (§7.11).
-- Finer read boundary requires separately keyed groups or separately keyed objects: projections, per-attachment keys, secret envelopes.
+- Finer read boundary requires separately keyed groups or separately keyed objects: projections or secret envelopes. Every reader of the ordinary sealed body gets any file keys in it.
 - Forms (exactly three):
   - **(a) Delegate**: parent's endpoint passes scoped plaintext to the subagent (§12.5).
   - **(b) Projection**: a projecting member, acting as a declassification authority, re-encrypts selected content into a separately keyed sub-space (§7.9).
@@ -531,7 +531,7 @@ A configuration outside a security bound makes the dependent guarantee **unavail
 12. Grants to send MUST be enforced by the broker.
 13. Threads MUST NOT be presented as a read boundary inside one MLS group.
 14. Holding epoch keys MUST yield a secret envelope's handle, never its value.
-15. A finer read boundary MUST use separately keyed groups or separately keyed objects (projections, per-attachment keys, secret envelopes). A key inside the ordinary MLS body is available to everyone who can decrypt it, regardless of audience.
+15. A finer read boundary MUST use separately keyed groups or separately keyed objects (projections or secret envelopes). A key inside the ordinary MLS body is available to everyone who can decrypt it, regardless of audience.
 16. A delegate running under the same OS user with no sandbox MUST be classified D2, regardless of intent.
 17. D1 IPC MUST use a per-delegate socket and token with peer credentials checked; D1 holds no group secrets and signs with a delegated key.
 18. D2 delegated credentials MUST be presented as attribution only.
