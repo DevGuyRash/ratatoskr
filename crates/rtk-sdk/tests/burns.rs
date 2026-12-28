@@ -408,6 +408,11 @@ struct Pair {
 
 impl Pair {
     async fn new(clock: Arc<dyn Clock>, seed: u64) -> Pair {
+        Pair::within(clock, seed, false).await
+    }
+
+    /// In a direct space, or in a `team` of Alice's.
+    async fn within(clock: Arc<dyn Clock>, seed: u64, team: bool) -> Pair {
         let pki = Pki::new(clock);
         let broker = pki.sqlite_broker();
         let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
@@ -417,7 +422,15 @@ impl Pair {
         let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
         a.connected(WAIT).await.unwrap();
         b.connected(WAIT).await.unwrap();
-        let space = direct_space(&pki, &alice, &a, &bob).await;
+        let space = if team {
+            let team = pki.template(SpaceTemplate::Team);
+            let team = alice.endpoint.create_space(team, SpaceKind::Group);
+            let team = team.await.unwrap();
+            join(&pki, &alice, &a, &bob, team).await;
+            team
+        } else {
+            direct_space(&pki, &alice, &a, &bob).await
+        };
         let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
         Pair {
             pki,
@@ -992,7 +1005,17 @@ struct Read {
 
 impl Read {
     async fn new(seed: u64) -> Read {
-        let p = Pair::new(Arc::new(SystemClock), seed).await;
+        Read::after(Pair::new(Arc::new(SystemClock), seed).await).await
+    }
+
+    /// In a team, where Alice lets Bob archive.
+    async fn archiving(seed: u64) -> Read {
+        let read = Read::after(Pair::within(Arc::new(SystemClock), seed, true).await).await;
+        read.let_archive().await;
+        read
+    }
+
+    async fn after(p: Pair) -> Read {
         let (space, thread) = (p.space, p.thread);
         let source = p.alice_sends(text(space, thread, SAID)).await;
         let own = p.bob.endpoint.send_text(space, thread, "a draft".into());
@@ -1025,18 +1048,37 @@ impl Read {
         self.bob.endpoint.apply_feeds(feeds).await.unwrap();
     }
 
+    async fn let_archive(&self) {
+        let rights = ["read", "send", "declassify"].map(|right| Right::new(right).unwrap());
+        let rules = rtk_sdk::AuthorityRules {
+            rights: Some(rights.into()),
+            ..Default::default()
+        };
+        let (space, bob) = (self.source.space, &self.bob);
+        let alice = &self.alice.endpoint;
+        let given = alice.publish_authority(space, bob.principal, rules);
+        let given = self.a.wait_accepted(given.await.unwrap(), WAIT).await;
+        let given = given.unwrap();
+        let b = self.connect_bob();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= given
+        })
+        .await;
+        b.close().await;
+    }
+
     /// Whether Bob's record of his own `message` still opens what he signed, as an archive has to
     /// know.
     async fn archives(&self, message: MessageRef) -> Result<(), Outcome> {
         let (bob, space) = (&self.bob.endpoint, message.space);
-        let (archive, day) = (rtk_sdk::ArchiveId([7; 16]), DurationMs::from_days(1));
-        let until = bob.now().saturating_add(day);
-        let consent = bob.consent_to_archive(archive, space, day, until, 1);
+        let (archive, hour) = (rtk_sdk::ArchiveId([7; 16]), DurationMs::from_hours(1));
+        let until = bob.now().saturating_add(hour);
+        let consent = bob.consent_to_archive(archive, space, hour, until, 1);
         let plan = rtk_sdk::ArchivePlan {
             archive,
             space,
             sources: vec![message],
-            retention: day,
+            retention: hour,
             custodians: vec![consent.await.unwrap()],
         };
         let made = bob.archive_system(plan).await;
@@ -1205,7 +1247,7 @@ async fn a_reply_that_lost_both_its_quote_and_its_source_holds_nothing_up() {
     let mut seed = 4571;
     for edit in [false, true] {
         for quote_first in [true, false] {
-            for taken in [false, true] {
+            for taken in [true, false] {
                 seed += 10;
                 let case = format!("edit: {edit}, quote first: {quote_first}, taken: {taken}");
                 let read = Read::new(seed).await;
@@ -1284,7 +1326,7 @@ async fn a_reply_that_lost_both_its_quote_and_its_source_holds_nothing_up() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reply_accepted_after_its_quote_burned_is_marked() {
     for (seed, given_up) in [(4661, false), (4671, true)] {
-        let read = Read::new(seed).await;
+        let read = Read::archiving(seed).await;
         let endpoint = &read.bob.endpoint;
         let reply = endpoint.reply(read.source, read.thread, MADE.into(), Some(SAID.into()));
         let reply = reply.await.unwrap();
@@ -1375,7 +1417,7 @@ async fn an_unanswered_text_is_not_tried_again_after_its_source_burned() {
 /// and the excerpt does not (§6.7).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sealed_reply_leaves_without_the_excerpt_that_burned() {
-    let read = Read::new(4561).await;
+    let read = Read::archiving(4561).await;
     let (space, thread, source) = (read.source.space, read.thread, read.source);
     let endpoint = &read.bob.endpoint;
     let reply = endpoint.reply(source, thread, MADE.into(), Some(SAID.into()));

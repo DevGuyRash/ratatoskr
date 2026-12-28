@@ -1072,6 +1072,18 @@ async fn an_announcement_space_can_be_created_transparent() {
 
 const SAID: &str = "what alice took back";
 
+/// Alice says something in a transparent space, and Bob's reply, which quotes it, waits offline.
+async fn quoted_in_the_clear(seed: u64) -> (Pair, MessageRef, rtk_sdk::OutboxId) {
+    let mut pair = pair(SpaceTemplate::Forum, seed).await;
+    let target = pair.say(&pair.alice, &pair.a, SAID).await;
+    pair.reaches(&pair.bob, target.seq).await;
+    pair.offline().await;
+    let endpoint = &pair.bob.endpoint;
+    let reply = endpoint.reply(target, pair.thread, "I agree".into(), Some(SAID.into()));
+    let reply = reply.await.unwrap();
+    (pair, target, reply)
+}
+
 /// What `member` hands out in a file of the history after `after`: where each message stood, and what
 /// goes with its header.
 async fn handed_out(member: &Member, after: MessageRef) -> Vec<(Seq, Vec<u8>)> {
@@ -1097,13 +1109,8 @@ async fn handed_out(member: &Member, after: MessageRef) -> Vec<(Seq, Vec<u8>)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burned_quote_leaves_no_clear_frame_behind() {
     for (seed, late) in [(7951, false), (7961, true)] {
-        let mut pair = pair(SpaceTemplate::Forum, seed).await;
-        let target = pair.say(&pair.alice, &pair.a, SAID).await;
-        pair.reaches(&pair.bob, target.seq).await;
-        pair.offline().await;
+        let (pair, target, reply) = quoted_in_the_clear(seed).await;
         let endpoint = pair.bob.endpoint.clone();
-        let reply = endpoint.reply(target, pair.thread, "I agree".into(), Some(SAID.into()));
-        let reply = reply.await.unwrap();
         if late {
             let copy = endpoint.outbox_batch(16).await.unwrap().remove(0).1;
             let answer = pair.broker.sequence_raw(pair.bob.device, copy).await;
@@ -1114,28 +1121,10 @@ async fn a_burned_quote_leaves_no_clear_frame_behind() {
             b.close().await;
         }
         let other = pair.say(&pair.alice, &pair.a, "something else").await;
-        let mut staged = Vec::new();
-        for member in [&pair.alice, &pair.bob] {
-            let (length, items) = (rtk_proto::MAX_BUNDLE_LEN, rtk_proto::MAX_BUNDLE_ITEMS);
-            let files = member
-                .endpoint
-                .stage_bundle_files(pair.space, target.seq, length, items, false);
-            let (files, receipt) = files.await.unwrap();
-            if files.iter().any(|file| holds(file, SAID)) {
-                staged.push((member, receipt));
-            }
-        }
-        // Where the reply is in the log here, the file has it.
-        assert_eq!(staged.len(), if late { 1 } else { 2 });
-
         let burn = pair.pki.global_burn(&pair.broker, &pair.alice, target, 2);
         let burn = burn.await;
         for member in [&pair.alice, &pair.bob] {
             member.endpoint.apply_feeds(burn.clone()).await.unwrap();
-        }
-        for (member, receipt) in staged {
-            let given = member.endpoint.publish_bundles(vec![receipt]).await;
-            assert_eq!(given.unwrap_err().outcome(), Outcome::BundleStale);
         }
         let b = BrokerClient::start(endpoint.clone(), pair.broker.connector());
         b.wait_accepted(reply, WAIT).await.unwrap();
@@ -1145,7 +1134,6 @@ async fn a_burned_quote_leaves_no_clear_frame_behind() {
             let body = member.endpoint.body(reply).await.unwrap();
             assert!(matches!(body.payload, Payload::Text(t) if t.text == "I agree"));
             assert_eq!(body.reply, Some(rtk_sdk::ReplyState::TargetBurned));
-            assert!(!holds(&member.snapshot(), SAID), "late: {late}");
             let frames = handed_out(member, target).await;
             let frame = |message: MessageRef| {
                 let mut frames = frames.iter();
@@ -1153,8 +1141,34 @@ async fn a_burned_quote_leaves_no_clear_frame_behind() {
             };
             assert!(frame(reply).is_empty(), "late: {late}");
             assert!(holds(frame(other), "something else"));
+            assert!(!holds(&member.snapshot(), SAID), "late: {late}");
         }
         b.close().await;
         pair.a.close().await;
     }
+}
+
+/// Such a file was prepared before the burn and not given to anybody yet. It stays that way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_prepared_before_a_burn_is_not_handed_over() {
+    let (pair, target, reply) = quoted_in_the_clear(7971).await;
+    let endpoint = &pair.bob.endpoint;
+    let b = BrokerClient::start(endpoint.clone(), pair.broker.connector());
+    b.wait_accepted(reply, WAIT).await.unwrap();
+    let prepared = async || {
+        let (length, items) = (rtk_proto::MAX_BUNDLE_LEN, rtk_proto::MAX_BUNDLE_ITEMS);
+        let files = endpoint.stage_bundle_files(pair.space, target.seq, length, items, false);
+        files.await.unwrap()
+    };
+    let (files, receipt) = prepared().await;
+    assert!(files.iter().any(|file| holds(file, SAID)));
+    let burn = pair.pki.global_burn(&pair.broker, &pair.alice, target, 2);
+    endpoint.apply_feeds(burn.await).await.unwrap();
+    let given = endpoint.publish_bundles(vec![receipt]).await;
+    assert_eq!(given.unwrap_err().outcome(), Outcome::BundleStale);
+    let (files, receipt) = prepared().await;
+    endpoint.publish_bundles(vec![receipt]).await.unwrap();
+    assert!(!files.iter().any(|file| holds(file, SAID)));
+    b.close().await;
+    pair.a.close().await;
 }
