@@ -369,6 +369,10 @@ pub(crate) fn comes_back(tx: &Tx<'_>, record: &SpaceRecord, commit: Seq) -> Resu
     }
     Ok(())
 }
+/// Whether anything that was asked in `space` has to be asked again.
+pub(crate) fn asks_anew(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.exists(ANEW, space.as_bytes())
+}
 /// Whether what was asked in `space` at `seq` has to be asked again.
 pub(crate) fn asked_before(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
     let anew: Option<Seq> = tx.get(ANEW, space.as_bytes())?;
@@ -397,6 +401,10 @@ pub(crate) fn may_have_taken_back(
     Ok(gaps(tx, space)?.iter().any(|(seq, gap)| {
         *seq > given && gap.takes_away && gap.sender.is_none_or(|sender| sender == principal)
     }))
+}
+/// Whether anybody may have taken something back in `space` without this device having read it.
+pub(crate) fn lacks_a_withdrawal(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(gaps(tx, space)?.values().any(|gap| gap.takes_away))
 }
 /// Whether `author` may have forbidden copies of its messages in `space` without this device having
 /// read it, and has not said since what counts ([`crate::governance::said_anew`]). Whose a header is
