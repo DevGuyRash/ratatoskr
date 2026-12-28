@@ -335,6 +335,8 @@ struct Offer {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Answer {
+    sender: PrincipalId,
+    secret: [u8; 32],
     refusal: Option<Outcome>,
     acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
 }
@@ -396,6 +398,7 @@ async fn a_gift_from_outside_is_accepted_only_under_its_alias() {
         };
         eventually(&creator.endpoint, || async { answer().await.is_some() }).await;
         let answer = answer().await.unwrap();
+        assert_eq!(answer.sender, creator.principal);
         assert_eq!(answer.refusal, refusal);
         let signed = answer.acceptance.map(|signed| signed.statement.space);
         assert_eq!(signed, refusal.is_none().then_some(alias));
