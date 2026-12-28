@@ -366,7 +366,7 @@
     "schema": "cli.json.config.set/1"
   },
   "confirm": {
-    "outcomes": "ed88918e4b735806400f4f88c47c28f381535253e87f560a5432d20e7a2a1d7f",
+    "outcomes": "86153c7495a4401f8b8f9befebec47904c6475208f82dbf1914b473a1eb5958c",
     "request": "dc34a7af0301da5fdfa32b525885327559bd79ca6e377739d604de7d72b3c2ee",
     "response": "af34897d8d6e5ef1826aa1682fb59ca823e481a196dd52dc55212c538adb0ec1",
     "schema": "cli.json.confirm/5"
@@ -492,7 +492,7 @@
     "schema": "cli.json.custodian.get/1"
   },
   "custodian.rotate": {
-    "outcomes": "d82725ac15bd420066b3b05902b471b55711b5fe4636f04eca9d03f3bd9c334f",
+    "outcomes": "1f4f0e4346cc83eb002ce5c47f2df5810fc4601a3b67745f3230d922ede59202",
     "request": "d47449cbac1fb5b5c43be3b0f0eac1d03036a32f05a64b29b82df3ee9c0031dc",
     "response": "1c2505c80d46db164602fa22044ee5e5ac7814eea94c757ed67e6c226d57572f",
     "schema": "cli.json.custodian.rotate/2"
@@ -1314,13 +1314,13 @@
     "schema": "cli.json.secret.backup/2"
   },
   "secret.forward": {
-    "outcomes": "96b9cf399245b213318758a194a7ab156752eca0bc6229d84b70d728a0717ccc",
+    "outcomes": "00561db8a21baf59e608612f8d8395fc36b3012c8ad30dc65113107c8da6a8f2",
     "request": "d5ff2084cfcfedb4efe0e6479fce7058361e860aef158a01fcae6cfad44ba1ad",
     "response": "818ccb673da22a6c3562d786d5a182fd8a4267523ea1ea44061aa593a9c85330",
     "schema": "cli.json.secret.forward/2"
   },
   "secret.get": {
-    "outcomes": "32f492a47c9369cc4d90a2faeeb7987f71fc768355fc53231b47d0f56e8e67cd",
+    "outcomes": "e9d6ea1e16acf2dab37831ef7949c5690864004c59df3eeb8b68b0e40bc43e3c",
     "request": "fad7fed1ffaac2388a496ea309e8a2d1899cb85ae1a8568d0abea5405340cd5a",
     "response": "080b20a5a10d533cba4a6d77d4702d254d913190a7e2dcfd22dc0b37b3892787",
     "schema": "cli.json.secret.get/4"
@@ -1338,13 +1338,13 @@
     "schema": "cli.json.secret.policy/3"
   },
   "secret.put": {
-    "outcomes": "a5d77c1ff69e7984120cb2bcb953d5bc25fa213b85209f975ced46cad2684aa6",
+    "outcomes": "fec64f87b98784f9cdd9a3be4e3a8a4eb15612b724424601e84c7a7d34b2cd15",
     "request": "38bc8fdf8e17b0f1a0be516e630fe9cd8cad957c8dae2934f32c509d39dbefaa",
     "response": "61d21ce01dcfe39e2481340d2bc7091a9775c679a432e0e5c4157471b4c14786",
     "schema": "cli.json.secret.put/10"
   },
   "secret.relay": {
-    "outcomes": "cd708aeadbe15dcaba6e965c2a7d78ca24d04075e1f8ccdea525ca620c9128b8",
+    "outcomes": "7bfa229a8ec06aef60dcfee3e1ee79e2a956870900cac1ffb11719ad6ca9bfdd",
     "request": "aa78e97c2a9e8556231dff6dcc618ed452e25028025efe5de9e86e9870f5602a",
     "response": "c12e565748f26fc8fadff133432b399eddbae2ec4c7a838ebc03752e0172d83e",
     "schema": "cli.json.secret.relay/9"

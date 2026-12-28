@@ -259,15 +259,41 @@ impl OperationSpec {
                 F::BudgetDenied,
                 F::BudgetUnboundable,
             ]),
-            SecretRelay => result.push(F::DecryptFailed),
+            // What gives a secret away is a message that ends with it, so the space must let it end then.
+            SecretPut => result.push(F::BurnConflictsRetentionFloor),
+            SecretRelay => result.extend([F::DecryptFailed, F::BurnConflictsRetentionFloor]),
             // A custodian that is changing its verifiers answers none of these.
-            SecretList | SecretGet | CustodianRotate => result.push(F::EpochStale),
+            SecretList => result.push(F::EpochStale),
+            SecretGet => result.extend([
+                F::EpochStale,
+                // Of one that is over here, or was given and refused here: with that reason (§7.11).
+                F::SecretUseDenied { reason: None },
+                F::DeclinedByRecipientPolicy,
+                F::UnsupportedForRecipient,
+                F::SecretBudgetUnreachable,
+                F::TwinNotDistinct,
+                F::TwinNotIndependent,
+                F::SignatureInvalid,
+                F::DecryptFailed,
+            ]),
+            // It seals again what was never opened here, and a remote custodian can withhold its class.
+            CustodianRotate => {
+                result.extend([F::EpochStale, F::DecryptFailed, F::UnsupportedForRecipient])
+            }
             // It activates or reveals a secret, and refuses with that secret's reason.
-            Confirm => result.extend(Profile::Secret.outcomes()),
+            Confirm => {
+                result.extend(Profile::Secret.outcomes());
+                result.push(F::BurnConflictsRetentionFloor);
+            }
             // The tool's use of a secret is a request that this endpoint's own rules can decline.
             Run => result.push(F::DeclinedByExecutor),
-            // The message it forwards can be gone, or another than the one named.
-            SecretForward => result.extend([F::TargetBurned, F::NotVisible, F::TargetMismatch]),
+            // The message it forwards can be gone, before it came too, or another than the one named.
+            SecretForward => result.extend([
+                F::TargetBurned,
+                F::BurnedBeforeDelivery,
+                F::NotVisible,
+                F::TargetMismatch,
+            ]),
             HandleResolve => result.push(F::HandleRetired),
             // The request to decide on is itself a message that can burn before it is read.
             ApprovalAsk | ApprovalDecide => result.extend([
@@ -337,10 +363,6 @@ impl OperationSpec {
         }
         if matches!(self.id, MessageEdit | Result) {
             result.extend([F::TargetBurned, F::NotVisible]);
-        }
-        if self.id == SecretGet {
-            // One that is over here, with the reason (§7.11).
-            result.push(F::SecretUseDenied { reason: None });
         }
         if self.id == MessageSend {
             // A stored attachment is copied only through its source's read, burn and STREAM

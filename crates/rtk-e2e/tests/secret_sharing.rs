@@ -35,13 +35,34 @@ use rtk_custodian::protocol::GateCall;
 use rtk_proto::{Payload, PrincipalKind};
 use rtk_sdk::Compose;
 use rtk_testkit::canary::{Canary, CanaryScanner};
-use rtk_types::{CustodianClass, EnforcementClass, HasOutcome, KeyCustody, Outcome, PrincipalId};
+use rtk_types::{
+    CustodianClass, DurationMs, EnforcementClass, HasOutcome, KeyCustody, Outcome, PrincipalId,
+};
 use rtkd_core::{
     custody::{CustodianPeer, RemoteCustodian},
     process::ProcessRole,
     supervisor::{RestartPolicy, Supervisor, SupervisorPlan},
 };
 use std::{sync::Arc, time::Duration};
+
+/// Change a byte of the sealed copy of `handle` that `party`'s daemon keeps until its first use.
+async fn damage(party: &Party, space: rtk_types::SpaceId, handle: rtk_types::SecretHandleId) {
+    let message = message_of(party, space, handle).await;
+    let payload = party.endpoint().sealed_secret(message).await.unwrap();
+    let sealed = &payload.envelopes[0].envelope.ciphertext;
+    let file = party.state.path().join("secret-policies");
+    let file = file.join(format!("{}.rce", handle.to_bare_string()));
+    let mut record = std::fs::read(&file).unwrap();
+    let mut found = 0;
+    for at in 0..=record.len() - sealed.len() {
+        if record[at..].starts_with(sealed) {
+            record[at] ^= 1;
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1, "the record holds one sealed copy");
+    std::fs::write(&file, record).unwrap();
+}
 
 /// Whether confirming `proposal` now is refused.
 async fn find_refused(
@@ -772,7 +793,7 @@ async fn giving_and_ending() {
     c_peer.assume_published();
     assert!(!ended(&c_custodian, revoked).await, "it knows of no end");
     let (member, state) = c.stop().await;
-    let c = Party::resume(&world, member, state, Some(apart(c_peer))).await;
+    let mut c = Party::resume(&world, member, state, Some(apart(c_peer))).await;
     eventually("the ends at the restored custodian", || async {
         ended(&c_custodian, revoked).await && c_custodian.explain(handle).await.unwrap().burned
     })
@@ -795,7 +816,40 @@ async fn giving_and_ending() {
     assert!(c_custodian.explain(later).await.is_err());
 
     // ---- The recipient's own rule decides, and nothing moves without it (§12.9) ----
+    // It said yes to this one, and changes its mind before its custodian takes it in.
+    c.reception.abort();
+    let _ = (&mut c.reception).await;
+    let declined = given(&person, &[(who(&c), 1)], None).await;
+    eventually("the gift that waits for the recipient", || async {
+        let waiting = c.endpoint().received_secrets().await.unwrap();
+        waiting.iter().any(|given| given.gift.handle == declined)
+    })
+    .await;
     sdk::refuse_secrets(&world.pki, &c.member).await;
+    c.reception = tokio::spawn(c.daemon.context.clone().run_secret_reception());
+    eventually("the recipient's refusal", || async {
+        let notice = c.endpoint().secret_delivery_notice(declined).await;
+        notice.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
+    })
+    .await;
+    let request = SecretRequest { handle: declined };
+    let shown = c.daemon.call::<ops::SecretGet>(&request).await.reply;
+    assert!(
+        matches!(
+            &shown,
+            Reply::Reported {
+                outcome: Outcome::DeclinedByRecipientPolicy,
+                reason: Some(reason),
+                ..
+            } if reason.contains("consent policy")
+        ),
+        "{shown:?}"
+    );
+    let taken_back = revoke(&person, declined).await;
+    assert!(
+        matches!(taken_back, Reply::Completed { .. }),
+        "{taken_back:?}"
+    );
     assert_eq!(
         put(&person, credential(space, VALUE_LEN, &[(who(&c), 1)], &[]))
             .await
@@ -1215,6 +1269,66 @@ async fn a_service_holds_a_credential_of_its_own_and_is_given_none() {
         put(&person, own()).await.err(),
         Some(Outcome::UnsupportedForRecipient),
         "a bridge is given nobody's credential"
+    );
+
+    // ---- A deadline before the space's retention floor, at once or by the time it is confirmed ----
+    let floor = DurationMs::from_hours(1);
+    let base = service.endpoint().space_info(space).await.unwrap();
+    let change = rtk_sdk::space_management::PolicyChange {
+        retention: rtk_types::RetentionClass::new(floor, None),
+        ..Default::default()
+    };
+    let (change, _) = service
+        .endpoint()
+        .change_space_policy(space, base.policy_generation, change)
+        .await
+        .unwrap();
+    let accepted = service.client.wait_accepted(change, sdk::WAIT).await;
+    accepted.unwrap();
+    let until = |lifetime| {
+        let mut metadata = own();
+        let expiry = service.endpoint().now().saturating_add(lifetime);
+        metadata["policy"]["expiry"] = serde_json::json!(expiry);
+        (metadata, expiry)
+    };
+    let (metadata, _) = until(DurationMs::from_mins(30));
+    assert_eq!(
+        put(&service, metadata).await.err(),
+        Some(Outcome::BurnConflictsRetentionFloor)
+    );
+    let (metadata, expiry) = until(floor.saturating_add(DurationMs::from_secs(20)));
+    let plan = put(&service, metadata).await.unwrap();
+    staged(&plan, Canary::generate(&mut OsRng).value()).await;
+    eventually("less than the floor to be left", || async {
+        expiry.saturating_since(service.endpoint().now()) < floor
+    })
+    .await;
+    let (_, late) = confirm(&service, &phone, plan.proposal.unwrap()).await;
+    assert!(
+        matches!(
+            &late,
+            Reply::Reported {
+                outcome: Outcome::BurnConflictsRetentionFloor,
+                ..
+            }
+        ),
+        "{late:?}"
+    );
+
+    // ---- A sealed copy that this device kept and that no longer opens stops a change of key ----
+    damage(&service, space, handle).await;
+    let request = CustodianKeyRequest { replace: None };
+    let rotated = service.daemon.call::<ops::CustodianRotate>(&request);
+    let rotated = rotated.await.reply;
+    assert!(
+        matches!(
+            &rotated,
+            Reply::Reported {
+                outcome: Outcome::DecryptFailed,
+                ..
+            }
+        ),
+        "{rotated:?}"
     );
     for party in [service, person] {
         party.stop().await;

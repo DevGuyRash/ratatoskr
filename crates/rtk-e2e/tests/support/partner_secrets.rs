@@ -241,28 +241,20 @@ async fn journey() {
         header_digest: HeaderDigest::from_bytes([0x5A; 32]),
         ..message
     };
-    let forward = async |message| {
-        let request = SecretForwardRequest {
-            message,
-            space,
-            thread: None,
-        };
-        b.daemon.call::<ops::SecretForward>(&request).await.reply
-    };
     for (source, expected) in [
         (absent, Outcome::NotVisible),
         (other, Outcome::TargetMismatch),
     ] {
-        let refused = forward(source).await;
+        let refused = forward(&b, source).await;
         assert!(
             matches!(&refused, Reply::Reported { outcome, .. } if *outcome == expected),
             "{expected:?}: {refused:?}"
         );
     }
-    let forward = forward(message).await;
+    let forwarded = forward(&b, message).await;
     assert!(
-        matches!(&forward, Reply::Reported { outcome: Outcome::UnsupportedForRecipient, reason: Some(reason), .. } if reason.contains("revocation")),
-        "{forward:?}"
+        matches!(&forwarded, Reply::Reported { outcome: Outcome::UnsupportedForRecipient, reason: Some(reason), .. } if reason.contains("revocation")),
+        "{forwarded:?}"
     );
     let old = holder.identity().custodian_key;
     rotate(&b, &holder).await;
@@ -333,10 +325,27 @@ async fn journey() {
     let home = world.b.take().unwrap();
     let address = home.addr;
     home.stop().await;
+    let missed = sent_and_burned(&a, space).await;
     let revoked = parties::revoke(&a, handle).await;
     assert!(matches!(revoked, Reply::Completed { .. }), "{revoked:?}");
     world.starts(1, address).await;
     reconnect([&a, &b, &c]).await;
+    parties::eventually("the burn of a message that never came", || async {
+        let row = b.endpoint().history_entry(missed).await.unwrap();
+        row.is_some_and(|row| row.status == rtk_sdk::HistoryStatus::Burned)
+    })
+    .await;
+    let refused = forward(&b, missed).await;
+    assert!(
+        matches!(
+            &refused,
+            Reply::Reported {
+                outcome: Outcome::BurnedBeforeDelivery,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
     for gate in [&holder, &final_holder] {
         parties::eventually("withdrawal in custody", || async {
             gate.explain(handle)
@@ -533,6 +542,35 @@ async fn rotate(party: &Party, holder: &Custodian) {
         .describe()
         .await
         .unwrap();
+}
+
+async fn forward(party: &Party, message: MessageRef) -> Reply<SecretForwardResult> {
+    let request = SecretForwardRequest {
+        message,
+        space: message.space,
+        thread: None,
+    };
+    party
+        .daemon
+        .call::<ops::SecretForward>(&request)
+        .await
+        .reply
+}
+
+/// A message of `party` that it burned at once: a member that is away never gets its content.
+async fn sent_and_burned(party: &Party, space: rtk_types::SpaceId) -> MessageRef {
+    let sdk = party.endpoint();
+    let thread = sdk.space_info(space).await.unwrap().main_thread;
+    let sent = sdk.send_text(space, thread, "gone".into()).await.unwrap();
+    party.client.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    let message = sdk.sent_ref(sent).await.unwrap();
+    let request = BurnRequest {
+        message,
+        preserve_for_report: Some(false),
+    };
+    let burned = party.daemon.call::<ops::Burn>(&request).await.reply;
+    assert!(matches!(burned, Reply::Completed { .. }), "{burned:?}");
+    message
 }
 
 async fn reveal(party: &Party, input: &SecretRevealRequest) -> SecretRevealView {
