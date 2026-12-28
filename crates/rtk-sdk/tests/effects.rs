@@ -4324,6 +4324,67 @@ async fn what_never_left_twice_is_given_back() {
     t.c.close().await;
 }
 
+/// Whoever executes says `epoch-stale`, by a result or by setting the request aside as undeliverable.
+/// Wherever Alice reads that of an effect outside, also in what her agent is handed, it says that nobody
+/// knows what became of it: asked again, it could happen twice (§10.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_that_is_handed_out_asks_for_an_effect_outside_again() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4211, PrincipalKind::Agent).await;
+    let (alice, bob) = (&t.alice.endpoint, &t.bob.endpoint);
+    let once = rtk_delivery::RetryPolicy::webhook(4, 1).unwrap();
+    retry::set_retry_policy(&t.bob, once);
+    let runner = EffectRunner::new(bob.clone());
+    let stale = Outcome::EpochStale;
+    for (tag, op, read) in [
+        (31, CHARGE_E2, Outcome::OutcomeUnknown { reason: None }),
+        (32, "send", stale.clone()),
+    ] {
+        let failed = ResultStatus::Failed(stale.clone());
+        let request = effect_request(&t.alice, &[&t.bob], &t.a, t.space, op, tag).await;
+        let claimed = runner.claim(&t.b, t.space, request, Generation(1)).await;
+        claimed.unwrap();
+        let thread = bob.space_info(t.space).await.unwrap().main_thread;
+        let result = bob.send_result(t.space, thread, request, failed, Vec::new());
+        let result = result.await.unwrap();
+        t.b.wait_accepted(result, WAIT).await.unwrap();
+        let result = bob.sent_ref(result).await.unwrap();
+        eventually(alice, || async {
+            let ended = alice.request_result(t.space, request).await.unwrap();
+            ended.is_some()
+        })
+        .await;
+        let handed = alice.dispatch(result).await.unwrap();
+        let rtk_proto::DispatchPayload::Content(rtk_proto::Payload::Result(handed)) =
+            handed.message_value.payload()
+        else {
+            panic!("a result")
+        };
+        assert_eq!(handed.status, ResultStatus::Failed(read.clone()), "{op}");
+
+        let aside = effect_request(&t.alice, &[&t.bob], &t.a, t.space, op, tag + 10).await;
+        let claimed = runner.claim(&t.b, t.space, aside, Generation(1)).await;
+        claimed.unwrap();
+        bob.begin_handling(t.space, aside).await.unwrap();
+        let reported = bob.report_handling(t.space, aside, Generation(1), Some(stale.clone()));
+        let row = reported.await.unwrap();
+        assert_eq!(row.state(), rtk_delivery::DeliveryState::Quarantined);
+        eventually(alice, || async {
+            let seen = alice.request_snapshot(t.space, aside).await.unwrap();
+            seen.unwrap().state == rtk_delivery::RequestState::OperationallyClosed
+        })
+        .await;
+        assert_eq!(
+            outcome_of(&t.alice, t.space, aside).await,
+            Some(read),
+            "{op}"
+        );
+    }
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
 /// The decline is on its way and the server has not taken it. The claim still stands on Bob's device, and
 /// nothing begins under it any more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

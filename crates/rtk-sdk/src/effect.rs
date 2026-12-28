@@ -4419,10 +4419,7 @@ pub(crate) fn unresolved_attempts(
         if reconciled.contains(&attempt) {
             continue;
         }
-        if local
-            .as_ref()
-            .is_some_and(|log| log.never_left(attempt))
-        {
+        if local.as_ref().is_some_and(|log| log.never_left(attempt)) {
             continue;
         }
         let outcome = verified_outcome(ctx, space, attempt)?;

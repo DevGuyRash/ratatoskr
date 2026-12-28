@@ -376,8 +376,16 @@ pub(crate) fn became(ctx: &Ctx<'_>, held: &RequestRecord, outcome: Outcome) -> O
     }
     outcome
 }
+/// The status of `result`, which came in `space`, as whoever reads it here is told.
+pub(crate) fn told(ctx: &Ctx<'_>, space: SpaceId, result: &ResultPayload) -> Result<ResultStatus> {
+    let status = result.status.clone();
+    Ok(match load(ctx.tx, space, result.request)? {
+        Some(held) => ended(ctx, &held, status),
+        None => status,
+    })
+}
 /// The same of a result.
-pub(crate) fn ended(ctx: &Ctx<'_>, held: &RequestRecord, status: ResultStatus) -> ResultStatus {
+fn ended(ctx: &Ctx<'_>, held: &RequestRecord, status: ResultStatus) -> ResultStatus {
     match status {
         ResultStatus::Failed(outcome) => ResultStatus::Failed(became(ctx, held, outcome)),
         ResultStatus::Completed => status,

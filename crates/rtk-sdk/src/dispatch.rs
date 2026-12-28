@@ -1599,7 +1599,14 @@ fn gate(
     }
     let sender_device = header.sender_device;
     let thread = header.thread;
-    let value = DispatchableMessage::new(validated, gates, handle, recorded)?;
+    let told = match &validated.body().payload {
+        Payload::Result(result) => Some(crate::request::told(ctx, message.space, result)?),
+        _ => None,
+    };
+    let mut value = DispatchableMessage::new(validated, gates, handle, recorded)?;
+    if let Some(status) = told {
+        value.tell(status);
+    }
     crate::handling::dispatch_succeeded(ctx, message)?;
     Ok(Gate::Dispatch(Box::new(Dispatched {
         message,
@@ -2103,10 +2110,8 @@ pub(crate) fn sealed_view(
         }
         None => SealedBodyView::of(body, reply, reply_meta),
     };
-    if let Payload::Result(result) = &mut view.payload
-        && let Some(held) = crate::request::load(ctx.tx, message.space, result.request)?
-    {
-        result.status = crate::request::ended(ctx, &held, result.status.clone());
+    if let Payload::Result(result) = &mut view.payload {
+        result.status = crate::request::told(ctx, message.space, result)?;
     }
     if let Some(held) = receive::message(ctx.tx, message.space, message.seq)?
         && held.header.statement.burn_class.hide_until_floor

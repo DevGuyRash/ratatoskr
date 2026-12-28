@@ -2245,6 +2245,7 @@ impl Endpoint {
                         .or(outcome);
                 }
             }
+            let outcome = outcome.map(|outcome| crate::request::became(ctx, &record, outcome));
             Ok(Some(RequestSnapshot {
                 space: record.space,
                 message: record.message(),
