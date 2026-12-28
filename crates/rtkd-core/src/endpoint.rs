@@ -1913,7 +1913,7 @@ impl EndpointRuntime {
         if self.endpoint.startup_state() == rtk_sdk::StartupState::Synchronizing {
             // Publication is idempotent and does not advance a ratchet. The comparison needs
             // the broker roster even for a locally created space whose first publication failed.
-            self.publish_broker_spaces(client, None).await?;
+            self.publish_broker_spaces(client).await?;
             // Generation zero has never advanced an outbound ratchet. Finish an interrupted
             // first publication/registration before comparing it; registering zero cannot
             // lower the broker's existing generation high-water mark. Every nonzero generation
@@ -1942,12 +1942,12 @@ impl EndpointRuntime {
                 ));
             }
         }
-        let required = if self.is_service().await? {
-            None
-        } else {
-            Some(self.ensure_solo().await?.0)
-        };
-        self.publish_broker_spaces(client, required).await?;
+        if !self.is_service().await?
+            && let Err(error) = self.ensure_solo().await
+        {
+            tracing::warn!(%error, "solo unavailable during attach, retry with up");
+        }
+        self.publish_broker_spaces(client).await?;
         rtk_env::failpoint!("daemon.after_space_publication").map_err(domain)?;
         // Try startup replay before accepting new effects (§4.6). A broker with stale feeds
         // must remain connected for catch-up and cursor reads; the SDK keeps execution
@@ -1995,18 +1995,9 @@ impl EndpointRuntime {
         Ok(())
     }
 
-    async fn publish_broker_spaces(
-        &self,
-        client: &rtk_sdk::BrokerClient,
-        required: Option<rtk_types::SpaceId>,
-    ) -> Result<()> {
-        let mut result = Ok(());
+    async fn publish_broker_spaces(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
         for space in self.endpoint.spaces().await.map_err(domain)? {
             match self.endpoint.publish_space(client, space).await {
-                // Try the rest even if the solo that up must return failed.
-                Err(error) if required == Some(space) => {
-                    result = Err(assembly(error, "solo space publication"));
-                }
                 // The space exists there, and this device is no member of it any more: it was
                 // removed while it was away. That holds up no other space.
                 Err(error) if error.outcome() == Outcome::PolicyDenied => {
@@ -2018,7 +2009,7 @@ impl EndpointRuntime {
                 Ok(()) => {}
             }
         }
-        result
+        Ok(())
     }
 
     /// Keep the name this principal gives itself. It stays on this device: the directory shows it
@@ -2048,7 +2039,16 @@ impl EndpointRuntime {
     /// secret rights a solo space carries (§6.11). Needs the attached broker for a bridge.
     pub async fn own_space(&self) -> Result<(rtk_types::SpaceId, SpaceInfo)> {
         if !self.is_service().await? {
-            return self.ensure_solo().await;
+            // A device removed while away must resume its cursors even when
+            // its old solo refuses publication. Only up needs a usable solo.
+            // Repeat the idempotent publication here, also on a live session.
+            let (space, info) = self.ensure_solo().await?;
+            let client = self.sequencer().await?;
+            self.endpoint
+                .publish_space(&client, space)
+                .await
+                .map_err(|error| assembly(error, "solo space publication"))?;
+            return Ok((space, info));
         }
         let _guard = self.own_space.lock().await;
         let client = self.sequencer().await?;
