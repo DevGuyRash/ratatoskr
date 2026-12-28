@@ -115,6 +115,8 @@ struct Session {
     /// `secret-echo-detected` records of what the tool sent, each committed when its check
     /// matched; the tool's output reports them.
     echoes: Mutex<Vec<rtk_proto::Signed<crate::UseLedgerEntry>>>,
+    /// Why the tool's latest request could not be checked, so that it never reached the gate.
+    refused: Mutex<Option<Outcome>>,
     /// Credential uses the custodian admitted and performed in this session. The tool's output
     /// is returned only as part of such a use (§7.11 step 7).
     admitted: std::sync::atomic::AtomicU64,
@@ -128,6 +130,9 @@ struct Session {
 pub struct ToolOutput {
     pub output: Vec<u8>,
     pub echoes: Vec<rtk_proto::Signed<crate::UseLedgerEntry>>,
+    /// Why the tool's latest request was refused before the gate learned of it: the session could
+    /// not check it, as while the revocation feed is stale. The output is then withheld unchecked.
+    pub refused: Option<Outcome>,
 }
 
 /// Collects a confined tool's stdout and stderr inside its custodian-owned session (§7.11
@@ -174,10 +179,16 @@ impl OutputCollector {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             )
         };
-        if captured.is_empty() {
+        let refused = session
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if captured.is_empty() || refused.is_some() {
             return Ok(ToolOutput {
                 output: Vec::new(),
                 echoes: reported(),
+                refused,
             });
         }
         if session.admitted.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -192,6 +203,7 @@ impl OutputCollector {
             return Ok(ToolOutput {
                 output: captured.to_vec(),
                 echoes: reported(),
+                refused: None,
             });
         }
         let placeholder = session.placeholder.as_bytes();
@@ -232,7 +244,11 @@ impl OutputCollector {
         if output.len() > 2 * limit {
             return Err(Error::new(Outcome::Overloaded, "scrubbed output bounds"));
         }
-        Ok(ToolOutput { output, echoes })
+        Ok(ToolOutput {
+            output,
+            echoes,
+            refused: None,
+        })
     }
 }
 
@@ -575,6 +591,7 @@ impl EgressProxy {
                 uses,
                 veiled,
                 echoes: Mutex::new(Vec::new()),
+                refused: Mutex::new(None),
                 admitted: std::sync::atomic::AtomicU64::new(0),
                 expires,
                 placeholder,
@@ -938,8 +955,14 @@ async fn refuse_carried(session: &Session, use_name: &str, fields: &[&[u8]]) -> 
                     .any(|field| session.output_scrubber.found_outside(field, placeholder))
             }
         })
-        .await?;
-    match checked {
+        .await;
+    // Only the latest request counts: one that passed may be the use that the run ends after.
+    *session
+        .refused
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        checked.as_ref().err().map(|error| error.outcome.clone());
+    match checked? {
         Checked::Clean => Ok(()),
         Checked::Ended => Err(Error::new(
             Outcome::BoundViolated {

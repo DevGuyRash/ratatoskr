@@ -162,6 +162,28 @@ pub(crate) mod implementation {
         used: Arc<AtomicBool>,
     }
     impl Binding {
+        /// The tool made a new request, so every use before it has ended and was recorded: what
+        /// ends the run from here on is said of this request, not of one before it.
+        fn next_request(&self) {
+            if self.begun.swap(false, Ordering::SeqCst) {
+                self.used.store(true, Ordering::SeqCst);
+            }
+        }
+        /// The custodian did not release the output of a tool whose last request was a use it
+        /// performed. That is no refusal: whoever reads one runs the tool again (§10.2).
+        fn withheld(&self, outcome: Outcome) -> Error {
+            if outcome != Outcome::PolicyInputStale {
+                return Error::refused(outcome, "tool output");
+            }
+            let error = self.peer.refusal(outcome);
+            let why = error.reason().unwrap_or("its evidence is not current");
+            Error::Explained {
+                outcome: Outcome::OutcomeUnknown { reason: None },
+                reason: format!(
+                    "the secret was used, and running the tool again uses it again. The tool's output was withheld afterwards: {why}"
+                ),
+            }
+        }
         /// The mounted clause a request names.
         fn clause(&self, use_name: &str) -> Result<&UseClause> {
             self.clauses
@@ -587,10 +609,7 @@ pub(crate) mod implementation {
         request: crate::secret_proxy::ProxyUse,
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
-        // What ends the run from here on is said of this use, not of one before it.
-        if binding.begun.swap(false, Ordering::SeqCst) {
-            binding.used.store(true, Ordering::SeqCst);
-        }
+        binding.next_request();
         // The gate's own check: only a mounted clause is ever authorized.
         let clause = match binding.clause(&request.use_name) {
             Ok(clause) => clause,
@@ -1088,8 +1107,13 @@ pub(crate) mod implementation {
                             pending = next_event(proxy.clone());
                         }
                         ProxyEvent::Output(scrubbed) => {
-                            let scrubbed = (*scrubbed).map_err(|outcome| Error::refused(outcome, "tool output"))?;
+                            let scrubbed = (*scrubbed).map_err(|outcome| binding.withheld(outcome))?;
                             for ledger in scrubbed.echoes { binding.ledger(ledger, &client).await?; }
+                            // The custodian refused the tool's last request before this gate saw it.
+                            if let Some(outcome) = scrubbed.refused {
+                                binding.next_request();
+                                return Err(binding.peer.refusal(outcome));
+                            }
                             break scrubbed.output;
                         }
                     },

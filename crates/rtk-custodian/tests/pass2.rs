@@ -1838,6 +1838,60 @@ async fn a_confined_cell_serves_no_use_while_the_construction_is_in_doubt() {
     session.tasks.shutdown().await;
 }
 
+/// §3.9, §7.11, §10.2. While the revocation feed is stale the session checks nothing the tool
+/// sends or prints. The gate, which never sees such a request, learns with the output that the
+/// tool's latest one was refused. After a use, a refused output alone does not say so.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gate_learns_which_end_of_a_tool_follows_a_request_refused_unchecked() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 5, env.now());
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let broker =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+    custodian.pin_feed(broker.verifying_key()).unwrap();
+    fixture_feed(&custodian, p.handle, &broker, env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let none = params(&[]);
+    let mut session = LiveSession::start(&env, &custodian, 1, &p, &clause, Some(facts), none).await;
+    let stale = p
+        .revocation_freshness
+        .saturating_add(rtk_types::DurationMs::from_secs(1));
+
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    let collected = session.collector.collect(&b"done"[..]).await.unwrap();
+    assert_eq!(
+        (collected.output, collected.refused),
+        (b"done".to_vec(), None)
+    );
+
+    env.clock.advance(stale);
+    assert_ne!(session.request(&fake.origin, "/resource").await, 200);
+    for printed in [&b""[..], b"done"] {
+        let collected = session.collector.collect(printed).await.unwrap();
+        assert_eq!(collected.output, b"");
+        assert_eq!(collected.refused, Some(Outcome::PolicyInputStale));
+    }
+
+    // The feed is read again and the tool's next request is a use. Then only the output is refused.
+    fixture_feed(&custodian, p.handle, &broker, env.now()).await;
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    env.clock.advance(stale);
+    let withheld = session.collector.collect(&b"done"[..]).await.err().unwrap();
+    assert_eq!(withheld.outcome, Outcome::PolicyInputStale);
+
+    let handed = session.emitted.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((handed, fake.seen().len()), (2, 2));
+    session.tasks.shutdown().await;
+}
+
 /// §7.11 steps 5–7 and scrubbing, §17.5 (the endpoint never receives a value): a confined
 /// tool's stdout and stderr leave custody only through its live session, scrubbed with an echo
 /// recorded, and only as part of a credential use the custodian admitted there. Its rate is

@@ -45,6 +45,9 @@ pub(crate) struct ScrubbedOutput {
     #[serde(with = "serde_bytes")]
     pub output: Vec<u8>,
     pub echoes: Vec<Signed<UseLedgerEntry>>,
+    /// Why the session refused the tool's latest request before it became a `ProxyUse`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Outcome>,
 }
 /// What the custodian's session tells the gate: a request needing its one decision, or, once
 /// the tool's output ended, that output scrubbed (or why it is withheld). The session then ends.
@@ -263,6 +266,7 @@ impl ProxyServer {
                                 .map(|collected| ScrubbedOutput {
                                     output: collected.output,
                                     echoes: collected.echoes,
+                                    refused: collected.refused,
                                 })
                                 .map_err(|error| error.outcome),
                         ));
