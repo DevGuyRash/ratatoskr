@@ -1892,6 +1892,162 @@ async fn the_gate_learns_which_end_of_a_tool_follows_a_request_refused_unchecked
     session.tasks.shutdown().await;
 }
 
+/// A pass-through session at `fake` that may also reach `other`, without the credential.
+struct TwoOrigins {
+    env: Env,
+    custodian: Custodian,
+    policy: UsePolicy,
+    fake: Fake,
+    other: Fake,
+    session: LiveSession,
+}
+impl TwoOrigins {
+    async fn start() -> Self {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+        let other = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"public".to_vec())).await;
+        let mut config = env.config();
+        let origins = [&*fake.origin, &*other.origin];
+        config.network = Some(network(&ca, &origins, env.clock.clone()));
+        let custodian = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let (policy, clause) =
+            pass_through_policy(&custodian, &creator, fake.destination(), 5, env.now());
+        let value = data_encoding::HEXLOWER.encode(&random32());
+        import(&custodian, &creator, &policy, value.as_bytes(), env.now()).await;
+        let facts = Some(grant(&creator, &policy, &clause, env.now()));
+        let none = params(&[]);
+        let session = LiveSession::start(&env, &custodian, 1, &policy, &clause, facts, none).await;
+        Self {
+            env,
+            custodian,
+            policy,
+            fake,
+            other,
+            session,
+        }
+    }
+
+    /// Pin a revocation feed and read it once. The broker's key reads it again.
+    #[cfg(feature = "remote-custodian")]
+    async fn feed(&self) -> rtk_crypto::SigningKey {
+        let broker =
+            rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+        self.custodian.pin_feed(broker.verifying_key()).unwrap();
+        self.read_feed(&broker).await;
+        broker
+    }
+
+    #[cfg(feature = "remote-custodian")]
+    async fn read_feed(&self, broker: &rtk_crypto::SigningKey) {
+        fixture_feed(&self.custodian, self.policy.handle, broker, self.env.now()).await;
+    }
+
+    #[cfg(feature = "remote-custodian")]
+    fn outlive_the_feed(&self) {
+        let second = rtk_types::DurationMs::from_secs(1);
+        let freshness = self.policy.revocation_freshness;
+        self.env.clock.advance(freshness.saturating_add(second));
+    }
+
+    /// What the gate learns from a silent tool that ends now.
+    async fn refused(&self) -> Option<Outcome> {
+        let collected = self.session.collector.collect(&b""[..]).await.unwrap();
+        collected.refused
+    }
+}
+
+/// §7.11, §10.2. What the gate learns of a refused request is said of requests for the
+/// credential: one for another allowed origin neither adds nor removes it.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_requests_for_the_credential_say_how_a_tool_ended() {
+    use std::sync::atomic::Ordering;
+    let mut two = TwoOrigins::start().await;
+    let broker = two.feed().await;
+    // After a use, a public request that could not be checked is no refused use.
+    assert_eq!(two.session.request(&two.fake.origin, "/use").await, 200);
+    two.outlive_the_feed();
+    assert_ne!(two.session.request(&two.other.origin, "/public").await, 200);
+    assert_eq!(two.refused().await, None);
+
+    // A refused use stays refused when a public request reaches the gate after it.
+    assert_ne!(two.session.request(&two.fake.origin, "/use").await, 200);
+    two.read_feed(&broker).await;
+    two.session.refusing.store(true, Ordering::SeqCst);
+    assert_ne!(two.session.request(&two.other.origin, "/public").await, 200);
+    let handed = two.session.emitted.load(Ordering::SeqCst);
+    assert_eq!(handed, 2, "the public request reached the gate");
+    assert_eq!(two.refused().await, Some(Outcome::PolicyInputStale));
+    assert_eq!((two.fake.seen().len(), two.other.seen().len()), (1, 0));
+    two.session.tasks.shutdown().await;
+}
+
+/// §7.11, §10.2. Of two requests that overlap, the one that reaches the gate last counts,
+/// whichever check ended first. The pause belongs to the process, so this runs in one of its own.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_use_that_reaches_the_gate_after_a_refused_one_takes_its_place() {
+    const ALONE: &str = "RTK_CUSTODIAN_OVERLAP_CHILD";
+    if std::env::var_os(ALONE).is_none() {
+        let name = "a_use_that_reaches_the_gate_after_a_refused_one_takes_its_place";
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    }
+    let mut two = TwoOrigins::start().await;
+    let broker = two.feed().await;
+    let (entered, checked) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    rtk_env::failpoints::pause_once("custodian.session.before_gate", async move {
+        let _ = entered.send(());
+        let _ = held.await;
+    });
+    let origin = two.fake.origin.clone();
+    let placeholder = two.session.info.placeholder.clone();
+    let mut client = proxy_client(&two.session.info, &origin, &mut two.session.tasks).await;
+    let first = tokio::spawn(async move {
+        proxy_get(&mut client, &origin, "/use", &placeholder)
+            .await
+            .0
+    });
+    checked.await.unwrap();
+    // The first passed its check and is held before the gate. The second is refused meanwhile.
+    two.outlive_the_feed();
+    assert_ne!(two.session.request(&two.fake.origin, "/use").await, 200);
+    assert_eq!(two.refused().await, Some(Outcome::PolicyInputStale));
+    two.read_feed(&broker).await;
+    release.send(()).unwrap();
+    assert_eq!(first.await.unwrap(), 200);
+    let collected = two.session.collector.collect(&b"done"[..]).await.unwrap();
+    let ended = (collected.output, collected.refused);
+    assert_eq!(ended, (b"done".to_vec(), None));
+    two.session.tasks.shutdown().await;
+}
+
+/// §7.11. The wall clock passes the session's end while its timer still runs. The gate learns that
+/// a silent tool's request for the credential was refused, and nothing of one for another origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gate_learns_of_a_use_refused_after_the_session_ran_out() {
+    let mut two = TwoOrigins::start().await;
+    assert_eq!(two.session.request(&two.fake.origin, "/use").await, 200);
+    let left = two.policy.expires.saturating_since(two.env.now());
+    two.env.clock.advance(left);
+    assert_ne!(two.session.request(&two.other.origin, "/public").await, 200);
+    assert_eq!(two.refused().await, None);
+    assert_ne!(two.session.request(&two.fake.origin, "/use").await, 200);
+    assert_eq!(two.refused().await, Some(Outcome::PolicyInputStale));
+    assert_eq!((two.fake.seen().len(), two.other.seen().len()), (1, 0));
+    two.session.tasks.shutdown().await;
+}
+
 /// §7.11 steps 5–7 and scrubbing, §17.5 (the endpoint never receives a value): a confined
 /// tool's stdout and stderr leave custody only through its live session, scrubbed with an echo
 /// recorded, and only as part of a credential use the custodian admitted there. Its rate is
@@ -2140,6 +2296,13 @@ async fn a_typed_session_performs_typed_uses_and_keeps_the_value_in_custody() {
     let collected = session.collector.collect(token.as_bytes()).await.unwrap();
     assert_eq!(collected.output, token.as_bytes());
     assert!(!collected.echoes.is_empty());
+    // Once the wall clock passed the session's end, the gate learns of the refused use even from
+    // a silent tool.
+    env.clock.advance(p.expires.saturating_since(env.now()));
+    let (status, _) = session.typed(&typed("agent-2", json!(null))).await;
+    assert_ne!(status, 200);
+    let collected = session.collector.collect(&b""[..]).await.unwrap();
+    assert_eq!(collected.refused, Some(Outcome::PolicyInputStale));
 }
 
 /// A4 (§7.11 bound uses): a typed session reaches every operation of its adapter the policy

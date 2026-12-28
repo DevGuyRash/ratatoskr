@@ -371,15 +371,27 @@ async fn a_tool_whose_clock_goes_wrong_after_a_use_ends_as_what_it_did_last() {
     let binary = under(&clock, state.path(), &desk.binary);
     let mut laptop = Daemon::resume_binary_with_failpoints(state, binary, None).await;
     joins(&desk, &mut laptop).await;
-    let (handle, _) = puts_on_the_laptop(&desk, &laptop, canary.value(), |_| {}).await;
+    let slices = json!([{ "recipient": desk.up.principal, "size": 3 }]);
+    let budget = json!({ "mode": "partitioned", "uses": 3, "slices": slices });
+    let (handle, _) = puts_on_the_laptop(&desk, &laptop, canary.value(), |metadata| {
+        metadata["policy"]["budget"] = budget.clone();
+    })
+    .await;
 
     let silent = format!("exec >/dev/null 2>&1; {USE}; sleep 12; {USE}");
     let prints = format!("{USE}; sleep 12; echo printed");
+    // The last jump passes the end of the run's session, whose own timer goes on.
     let ends = [
-        (silent, "policy-input-stale", "earlier use"),
-        (prints, "outcome-unknown", "was used"),
+        (
+            silent.clone(),
+            -120_000,
+            "policy-input-stale",
+            "earlier use",
+        ),
+        (prints, -120_000, "outcome-unknown", "was used"),
+        (silent, 1_200_000, "policy-input-stale", "earlier use"),
     ];
-    for (used, (script, outcome, said)) in ends.into_iter().enumerate() {
+    for (used, (script, off, outcome, said)) in ends.into_iter().enumerate() {
         clock.set_off(0);
         let goes_wrong = async {
             while desk.api.authorized() <= used {
@@ -387,12 +399,14 @@ async fn a_tool_whose_clock_goes_wrong_after_a_use_ends_as_what_it_did_last() {
             }
             // The use that is under way is recorded first.
             tokio::time::sleep(Duration::from_secs(6)).await;
-            clock.set_off(-120_000);
+            clock.set_off(off);
         };
         let ran = tokio::time::timeout(WAIT, async {
             tokio::join!(runs(&laptop, handle, &origin, &script), goes_wrong).0
         });
-        let ran = ran.await.expect("the use before the clock goes wrong");
+        let ran = ran
+            .await
+            .unwrap_or_else(|_| panic!("run {used}: {} uses", desk.api.authorized()));
         assert_eq!(desk.api.authorized(), used + 1, "{ran}");
         assert_eq!(ran["outcome"], outcome, "{ran}");
         let why = ran["reason"].as_str().unwrap();
