@@ -2868,49 +2868,18 @@ impl Endpoint {
 
     /// Where an outbox entry stands.
     pub async fn outbox_status(&self, id: OutboxId) -> Result<OutboxStatus> {
-        self.run(move |ctx| {
-            let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if known_removal(ctx, &entry) || burned_unanswered(ctx, &entry)? {
-                return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
-                    reason: None,
-                }));
-            }
-            // The entry stands whatever became of the space's record.
-            if let Ok(record) = space::load(ctx.tx, entry.space)
-                && let Some(outcome) = crate::verification::hold(ctx, &record)?
-                && unsent_content(ctx, &entry)?
-            {
-                return Ok(OutboxStatus::Held(outcome));
-            }
-            if crate::transparent::unpublished(ctx, entry.space)?
-                .iter()
-                .any(|unpublished| unpublished.id == id)
-            {
-                return Ok(OutboxStatus::Held(Outcome::CeremonyRequired));
-            }
-            let status = entry.status();
-            if status == OutboxStatus::Queued
-                && let Some(outcome) = crate::sequencer::held(ctx, entry.space)?
-            {
-                return Ok(OutboxStatus::Held(outcome));
-            }
-            if status == OutboxStatus::Queued && crate::transmission::exhausted(ctx, id)? {
-                return Ok(OutboxStatus::Failed(
-                    crate::transmission::final_refusal(ctx, id)?
-                        .unwrap_or(Outcome::OutcomeUnknown { reason: None }),
-                ));
-            }
-            Ok(status)
-        })
-        .await
+        self.run(move |ctx| status(ctx, id)).await
     }
 
-    /// Whether the entry is given up because its source burned, and the log may still show that a
-    /// copy was sequenced.
-    pub(crate) async fn may_turn_up(&self, id: OutboxId) -> Result<bool> {
+    /// Where an outbox entry stands, or `None` where its source burned and the log can still show
+    /// what became of it.
+    pub(crate) async fn known_status(&self, id: OutboxId) -> Result<Option<OutboxStatus>> {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
-            burned_unanswered(ctx, &entry)
+            if !known_removal(ctx, &entry) && burned_unanswered(ctx, &entry)? {
+                return Ok(None);
+            }
+            status(ctx, id).map(Some)
         })
         .await
     }
@@ -2989,6 +2958,41 @@ pub(crate) fn burn_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
             ctx.tx.put("derived-burn-pending", &id.0, &())
         }
     }
+}
+
+fn status(ctx: &Ctx<'_>, id: OutboxId) -> Result<OutboxStatus> {
+    let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    if known_removal(ctx, &entry) || burned_unanswered(ctx, &entry)? {
+        return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
+            reason: None,
+        }));
+    }
+    // The entry stands whatever became of the space's record.
+    if let Ok(record) = space::load(ctx.tx, entry.space)
+        && let Some(outcome) = crate::verification::hold(ctx, &record)?
+        && unsent_content(ctx, &entry)?
+    {
+        return Ok(OutboxStatus::Held(outcome));
+    }
+    if crate::transparent::unpublished(ctx, entry.space)?
+        .iter()
+        .any(|unpublished| unpublished.id == id)
+    {
+        return Ok(OutboxStatus::Held(Outcome::CeremonyRequired));
+    }
+    let status = entry.status();
+    if status == OutboxStatus::Queued
+        && let Some(outcome) = crate::sequencer::held(ctx, entry.space)?
+    {
+        return Ok(OutboxStatus::Held(outcome));
+    }
+    if status == OutboxStatus::Queued && crate::transmission::exhausted(ctx, id)? {
+        return Ok(OutboxStatus::Failed(
+            crate::transmission::final_refusal(ctx, id)?
+                .unwrap_or(Outcome::OutcomeUnknown { reason: None }),
+        ));
+    }
+    Ok(status)
 }
 
 /// Status queries can still report the outbox's own evidence when the
