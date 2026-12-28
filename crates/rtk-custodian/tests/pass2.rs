@@ -6635,3 +6635,88 @@ async fn transient_accept_pressure_does_not_end_the_proxy() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// A quorum can finish despite a silent member. Even a total outage must leave
+/// the supervisor able to distinguish the vote from a stuck database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_silent_verifier_and_the_heartbeat() {
+    use rtk_custodian::verifier::{AuthorizeVote, Installation, OnlineRequest, principal as named};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::time::{Duration, timeout};
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let outage = Arc::new(AtomicBool::new(false));
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let mut origins = Vec::new();
+    let mut keys = Vec::new();
+    let mut fakes = Vec::new();
+    for index in 0..3 {
+        let (outage, waiting) = (outage.clone(), waiting.clone());
+        let key = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::OsRng,
+            rtk_crypto::KeyClass::Verifier,
+        );
+        let public = key.verifying_key();
+        let fake = Fake::start(&ca, move |seen| {
+            if outage.load(Ordering::SeqCst) {
+                waiting.notify_one();
+            } else if index != 0 {
+                let request = rtk_codec::from_slice::<OnlineRequest>(&seen.body)
+                    .unwrap()
+                    .request
+                    .statement;
+                let vote = AuthorizeVote {
+                    verifier: named(&public),
+                    request,
+                };
+                let vote = Signed::sign(vote, &key).unwrap();
+                return Reply::Raw(200, vec![], rtk_codec::to_vec(&vote).unwrap());
+            }
+            Reply::Wait(Arc::default(), Box::new(Reply::Hangup))
+        })
+        .await;
+        origins.push(fake.origin.replace("localhost", "127.0.0.1"));
+        keys.push(public);
+        fakes.push(fake);
+    }
+    let mut config = env.config();
+    config.verifier = Some(
+        Installation {
+            generation: 0,
+            configuration: [0; 32],
+            threshold: 2,
+            keys,
+            urls: origins.iter().map(|o| format!("{o}/authorize")).collect(),
+            ca: vec![ca.cert_der().as_ref().to_vec()],
+            internal: origins
+                .iter()
+                .map(|o| (o.clone(), vec![std::net::Ipv4Addr::LOCALHOST.into()]))
+                .collect(),
+            manifest: vec![],
+        }
+        .client(env.compute.clone(), env.clock.clone())
+        .unwrap(),
+    );
+    let c = Custodian::open(config).await.unwrap();
+    let callers = futures::future::join_all((0..6).map(|_| Cell::register(&c, env.now())));
+    let heartbeat = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        timeout(Duration::from_secs(30), c.wait_responsive())
+            .await
+            .expect("supervisor would kill the custodian behind six callers");
+    };
+    tokio::join!(callers, heartbeat);
+    timeout(Duration::from_secs(8), Cell::register(&c, env.now()))
+        .await
+        .expect("two votes must finish before the silent member times out");
+    assert!(!fakes[1].seen().is_empty());
+
+    outage.store(true, Ordering::SeqCst);
+    tokio::select! {
+        _ = Cell::register(&c, env.now()) => panic!("commit without votes"),
+        () = async {
+            waiting.notified().await;
+            timeout(Duration::from_secs(4), c.wait_responsive()).await.expect("heartbeat blocked by a vote in progress");
+        } => {}
+    }
+}
