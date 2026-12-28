@@ -7711,6 +7711,16 @@ async fn a_grant_under_the_second_key_of_an_issuer_waits_for_the_first() {
         .await;
     assert!(stopped(agent).await, "it holds what the others hold");
     assert_eq!(w.next_tool().await, Err(Outcome::PolicyDenied));
+    // Nor does it show anybody that Dave lifted something.
+    #[cfg(feature = "surface")]
+    {
+        let lift = dave.endpoint.sent_ref(lift).await.unwrap();
+        for reader in [&t.alice, agent] {
+            let shown = reader.endpoint.message_view(lift).await.unwrap();
+            let nothing = Some(rtk_api::dto::MessageContent::Unverified);
+            assert_eq!(shown.content, nothing);
+        }
+    }
     let Working { t, d, .. } = w;
     t.close(vec![c, d]).await;
 }

@@ -3215,6 +3215,10 @@ pub(crate) fn judge_again(
     header: &SignedHeader,
     body: &SealedBody,
 ) -> Result<std::result::Result<(), Outcome>> {
+    // What it did when it was judged before says nothing now.
+    let at = &annotation.statement;
+    ctx.tx
+        .delete(kind::TOOK_EFFECT, &seq_key(at.space, at.seq))?;
     ctx.tx.raw().execute_batch("SAVEPOINT judged_again")?;
     let judged = at_time(ctx, annotation.statement.delivered_at, |ctx| {
         crate::state_control::apply(ctx, annotation, header, body)
