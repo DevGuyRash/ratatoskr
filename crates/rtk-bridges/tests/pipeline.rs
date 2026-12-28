@@ -1955,6 +1955,8 @@ async fn slow_ingest_removal(
         .space;
     let dir = tempfile::tempdir().unwrap();
     let journal = Journal::new(dir.path(), space).await;
+    let trace = Arc::new(rtk_env::MemorySink::new());
+    assert!(member.endpoint.trace_decisions(trace.clone()));
     for removed in [false, true] {
         let registration = Registration::create(
             config(
@@ -2062,7 +2064,15 @@ async fn slow_ingest_removal(
             control
         );
         assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        let decisions: Vec<bool> = trace
+            .take()
+            .into_iter()
+            .filter(|row| row.machine == "runtime.bridge.live")
+            .map(|row| rtk_codec::from_slice(&row.decision).unwrap())
+            .collect();
         if removed {
+            // The fetch started live. Both the handoff and the serialized retry saw removal.
+            assert_eq!(decisions, [true, false, false]);
             assert_eq!(first.unwrap_err().outcome(), Outcome::PolicyDenied);
             assert_eq!(retry.unwrap_err().outcome(), Outcome::PolicyDenied);
             assert!(
