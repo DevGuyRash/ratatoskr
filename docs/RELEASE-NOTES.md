@@ -34,7 +34,7 @@ Marker packets and unknown non-critical packet types are ignored, as are unknown
 
 ### Before you start
 
-- **Installations and servers made with any earlier build cannot be opened.** Startup refuses incompatible endpoint records and SQLite or PostgreSQL primary databases, including standalone brokers and restored copies. The old data stays in place. There is no migration. Start with a new state directory, an empty primary database and new invitations. An old server backup cannot be used to upgrade. The next version may ask the same of you.
+- **Installations and servers made with any earlier build cannot be opened.** Startup refuses incompatible endpoint records and SQLite or PostgreSQL primary databases, including standalone brokers and restored copies. The old data stays in place. There is no migration. Start with a new state directory, an empty primary database and new invitations, and start every space anew with members who all run this version: what members tell each other about their spaces has changed. An old server backup cannot be used to upgrade. The next version may ask the same of you.
 - **A server belongs to its disk and its machine.** If you move it without `rtkd server backup --final`, it is closed for good: members can still read, and nobody can write. An ordinary backup brings a server back only if it was set up with its journals in an object store, and even then without the messages since that backup. Read [Keep the server](operations.md#keep-the-server) before you set one up.
 - **A server's directory and its backups are your organization.** They hold its root key and are not encrypted. Whoever can read them can act in its name.
 - **On one computer, agents are not kept from your keys.** Every program of your account can read the state directory. The program says so as `CC-3` and `SC-3`.
@@ -144,7 +144,7 @@ Do not rely on these.
 
 **Secrets**
 
-- **Receiving a secret from somebody on an ordinary install.** Whoever receives one needs a custodian apart from their agents, today the system install on Linux. Two people with ordinary installs cannot share yet. When you take a shared secret back, the others stop within 5 minutes. A server that hides this from them on purpose can keep them going for up to 72 hours, or until the secret expires if you took it back on another device than the one you shared it from. To be certain, change the credential at the service that issued it.
+- **Receiving a secret from somebody on an ordinary install.** Whoever receives one needs a custodian apart from their agents, today the system install on Linux. Two people with ordinary installs cannot share yet. With an honest server, other devices (including yours) stop within the policy’s freshness interval, five minutes by default. A server can hide a revocation or burn for up to 72 hours after the maker’s last confirmation (longer with a slow clock), or until expiry if it hides the end from the maker too. To be certain, change the credential at the service that issued it.
 - **Passing on a secret that somebody else gave you.**
 - **One count for the same token on two of your computers.** It can be stored on both, and each then counts its uses for itself. Only the custodian's own tests show the storing; nobody tried it on two computers.
 - **Secrets that agents must not read, in spaces made from the `swarm` template.** They are refused to everybody, unless whoever creates the space leaves that rule out.
@@ -152,7 +152,6 @@ Do not rely on these.
 
 **People and spaces**
 
-- **Coming back by itself, for a device that missed a change of a space's rules,** such as a removed right or an emergency stop. Its own agents pause in that space until the members compare. If it is behind, the space stops on that device and does not come back by itself; go on in a new space.
 - **Sharing a space with people on another organization's server.** It is written and switched off, because its test across two servers has not passed.
 - **Moving a space to another server.** If its server is lost or signed two different histories, the members start a new space.
 - **Seeing the threads that existed before you joined.** You see one once somebody writes in it, and its title only when a member shares it.

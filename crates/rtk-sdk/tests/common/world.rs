@@ -271,15 +271,20 @@ pub async fn session<P: PrimaryStore + JournalApplier + Clone + 'static>(
 
 /// A client of the world's broker for `member`, whose KT entry it holds already.
 pub fn connect<P>(world: &World<P>, member: &Member) -> BrokerClient {
+    connect_by(connector(world), member)
+}
+
+pub fn connector<P>(world: &World<P>) -> WssConnector {
     let port = world.port;
-    let client = BrokerClient::start_bootstrap(
-        member.endpoint.clone(),
-        WssConnector::new(
-            loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
-            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
-            frame_limits(),
-        ),
-    );
+    WssConnector::new(
+        loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
+        Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+        frame_limits(),
+    )
+}
+
+pub fn connect_by(connector: impl rtk_sdk::Connector, member: &Member) -> BrokerClient {
+    let client = BrokerClient::start_bootstrap(member.endpoint.clone(), connector);
     // As every program does once it is attached: from here on it reads and sends.
     client.flush();
     client

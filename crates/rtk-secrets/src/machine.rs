@@ -229,6 +229,10 @@ pub struct UseState {
     revealed_agents: BTreeSet<PrincipalId>,
     rotate_at_source: bool,
     write_residual: bool,
+    /// An internal debit awaiting its one execution permit, keyed by the
+    /// complete request, policy and release. The nonce is already consumed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unclaimed: BTreeMap<[u8; 32], SpendStamp>,
     used: BTreeSet<([u8; 32], [u8; 32])>,
     /// Persist with the entire custodian snapshot and admitted use. IDs are never reusable
     /// across rotations, restarts or sessions; this is not an in-memory cache.
@@ -255,6 +259,7 @@ impl UseState {
                 .then_some(policy.budget.count)
                 .flatten(),
             rates: BTreeMap::new(),
+            unclaimed: BTreeMap::new(),
             used: BTreeSet::new(),
             releases: BTreeSet::new(),
             relayed: BTreeSet::new(),
@@ -356,6 +361,9 @@ impl UseState {
     }
     pub fn revoke(&mut self) {
         self.revoked = true;
+    }
+    pub fn burned(&self) -> bool {
+        self.burned
     }
     pub fn burn(&mut self) {
         self.burned = true;
@@ -462,8 +470,11 @@ impl UseState {
             || policy.caller != passport.caller()
             || policy.holder != request.cell_key.to_bytes()
             || policy.space != request.space
-            || self.used.contains(&nonce)
-            || self.releases.contains(&context.release)
+            || ((self.used.contains(&nonce) || self.releases.contains(&context.release))
+                && (self.unclaimed.is_empty()
+                    || !self
+                        .unclaimed
+                        .contains_key(&Self::claim_key(policy, passport, context)?)))
         {
             return Err(Error::denied(
                 "passport and policy verification binding or replay",
@@ -743,6 +754,44 @@ impl UseState {
         })
     }
 
+    fn claim_key(
+        policy: &VerifiedPolicy<'_>,
+        passport: &VerifiedPassport<'_>,
+        context: &UseContext<'_>,
+    ) -> Result<[u8; 32]> {
+        rtk_proto::tagged_digest(
+            "ratatoskr.secret.internal-claim/1",
+            &(
+                policy.policy().digest()?,
+                passport.request(),
+                context.release,
+                context.custodian,
+            ),
+        )
+        .map_err(|_| Error::malformed("claim encoding"))
+    }
+
+    /// Stage a counted internal use without permission to execute. Persist
+    /// this state first. Only a subsequent successful admit may run the use.
+    pub fn reserve_internal(
+        &mut self,
+        policy: &VerifiedPolicy<'_>,
+        passport: &VerifiedPassport<'_>,
+        context: &UseContext<'_>,
+        ledger: &mut LeakageLedger,
+        now: Timestamp,
+    ) -> Result<AdmittedUse> {
+        let key = Self::claim_key(policy, passport, context)?;
+        if !matches!(passport.request().effect, UseEffect::Internal)
+            || self.unclaimed.contains_key(&key)
+        {
+            return Err(Error::denied("invalid internal reservation"));
+        }
+        let admission = self.admit(policy, passport, context, ledger, now)?;
+        self.unclaimed.insert(key, admission.count());
+        Ok(admission)
+    }
+
     /// All validation precedes local mutation. Refusal leaves this state and ledger unchanged.
     /// For sequenced budgets, first call with `register: None`; only
     /// `secret-budget-unreachable` permits the driver to reserve at the spend register.
@@ -774,56 +823,66 @@ impl UseState {
             .iter()
             .find(|r| r.principal == passport.caller() && r.custodian == context.custodian)
             .ok_or_else(|| Error::denied("wrong recipient custodian"))?;
-        let mut counts = self.counts.clone();
-        let mut new_ledger = ledger.clone();
-        let mut window = self
-            .rates
-            .get(&(context.custodian, clause.name.clone()))
-            .cloned()
-            .unwrap_or_default();
-        if let Some(rate) = clause.rate {
-            window.admit(rate, now)?;
-        } else if candidates > 0 {
-            return Err(Error::bound(Param::SecretUseRate));
-        }
-        for _ in 0..candidates {
-            new_ledger.candidate_comparison()?;
-        }
-        if charged {
-            new_ledger.ensure_active()?;
-            let created = new_ledger.reserve(
-                context.release,
-                context.leak_slice,
-                context.ledger_owner,
-                clause.response_alphabet,
-            )?;
-            if !created {
-                return Err(Error::denied(
-                    "charged use release identity already reserved or consumed",
-                ));
-            }
-        }
-        let stamp = match counts.mode() {
-            BudgetMode::None | BudgetMode::Partitioned => {
-                counts.spend_partitioned(context.custodian, context.count_slice)?
-            }
-            BudgetMode::Sequenced => context
-                .register
-                .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?
-                .validate(
-                    p,
-                    context.custodian,
-                    epoch_count_command(request, context.count_epoch)?,
-                    1,
-                )?,
+        let claim = if self.unclaimed.is_empty() {
+            None
+        } else {
+            Some(Self::claim_key(policy, passport, context)?)
         };
-        self.observe_sequenced_count(p, stamp);
-        self.counts = counts;
-        self.used.insert(nonce);
-        self.releases.insert(context.release);
-        *ledger = new_ledger;
-        self.rates
-            .insert((context.custodian, clause.name.clone()), window);
+        let stamp = if let Some(stamp) = claim.and_then(|key| self.unclaimed.remove(&key)) {
+            stamp
+        } else {
+            let mut counts = self.counts.clone();
+            let mut new_ledger = ledger.clone();
+            let mut window = self
+                .rates
+                .get(&(context.custodian, clause.name.clone()))
+                .cloned()
+                .unwrap_or_default();
+            if let Some(rate) = clause.rate {
+                window.admit(rate, now)?;
+            } else if candidates > 0 {
+                return Err(Error::bound(Param::SecretUseRate));
+            }
+            for _ in 0..candidates {
+                new_ledger.candidate_comparison()?;
+            }
+            if charged {
+                new_ledger.ensure_active()?;
+                let created = new_ledger.reserve(
+                    context.release,
+                    context.leak_slice,
+                    context.ledger_owner,
+                    clause.response_alphabet,
+                )?;
+                if !created {
+                    return Err(Error::denied(
+                        "charged use release identity already reserved or consumed",
+                    ));
+                }
+            }
+            let stamp = match counts.mode() {
+                BudgetMode::None | BudgetMode::Partitioned => {
+                    counts.spend_partitioned(context.custodian, context.count_slice)?
+                }
+                BudgetMode::Sequenced => context
+                    .register
+                    .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?
+                    .validate(
+                        p,
+                        context.custodian,
+                        epoch_count_command(request, context.count_epoch)?,
+                        1,
+                    )?,
+            };
+            self.observe_sequenced_count(p, stamp);
+            self.counts = counts;
+            self.used.insert(nonce);
+            self.releases.insert(context.release);
+            *ledger = new_ledger;
+            self.rates
+                .insert((context.custodian, clause.name.clone()), window);
+            stamp
+        };
         let reveal_equivalent = class == UseClass::Mediated(MraClass::Mra4)
             || ledger.tier() == crate::ledger::Tier::L
                 && context.adapter.is_some_and(|a| a.reads_own_verifier);

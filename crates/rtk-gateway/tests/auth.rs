@@ -42,6 +42,7 @@ async fn expired_operator_revocations_are_forgotten_without_restoring_authority(
         .unwrap();
     auth.register(
         DelegateRegistration {
+            gifts: Vec::new(),
             principal,
             holder: member.endpoint.device_key(),
             signature_key: None,
@@ -100,6 +101,7 @@ async fn expired_operator_revocations_are_forgotten_without_restoring_authority(
     assert_eq!(
         auth.register(
             DelegateRegistration {
+                gifts: Vec::new(),
                 principal,
                 holder: member.endpoint.device_key(),
                 signature_key: None,
@@ -160,6 +162,7 @@ async fn task_credentials_can_rotate_past_the_live_registration_bound() {
             .unwrap();
         auth.register(
             DelegateRegistration {
+                gifts: Vec::new(),
                 principal: PrincipalId::from_bytes(index.to_be_bytes()),
                 holder: member.endpoint.device_key(),
                 signature_key: None,
@@ -189,6 +192,7 @@ async fn task_credentials_can_rotate_past_the_live_registration_bound() {
         .unwrap();
     auth.register(
         DelegateRegistration {
+            gifts: Vec::new(),
             principal: PrincipalId::from_bytes([100; 16]),
             holder: member.endpoint.device_key(),
             signature_key: None,
@@ -223,6 +227,7 @@ async fn bearer_ceiling_unexamined_floor_and_observed_url_breach_are_durable() {
         member.endpoint.clone(),
     );
     let registration = DelegateRegistration {
+        gifts: Vec::new(),
         principal: PrincipalId::from_bytes([91; 16]),
         holder: member.endpoint.device_key(),
         signature_key: None,
@@ -424,6 +429,7 @@ async fn a_signature_expiring_in_the_worker_queue_never_authenticates() {
         .unwrap();
     auth.register(
         DelegateRegistration {
+            gifts: Vec::new(),
             principal,
             holder,
             signature_key: Some(holder.to_bytes()),
