@@ -256,8 +256,7 @@ pub(crate) fn carry_lost_tightening(
     if undecided(&lost) {
         return Ok(false);
     }
-    let key = rtk_codec::to_vec(&(lost.space, lost.principal))?;
-    let Some(held) = ctx.tx.get::<rtk_policy::ConsentProjection>(CONSENT, &key)? else {
+    let Some(held) = recorded_projection(ctx.tx, lost.space, lost.principal)? else {
         return Ok(false);
     };
     let value = if breadth(lost.value) < breadth(held.value) {
@@ -278,18 +277,19 @@ pub(crate) fn carry_lost_tightening(
         .max(lost.cg)
         .checked_add(1)
         .ok_or(SdkError::Outcome(Outcome::Malformed))?;
-    queue_projection(
-        ctx,
-        thread,
-        &rtk_policy::ConsentProjection {
-            principal: lost.principal,
-            space: lost.space,
-            cg: next,
-            value,
-            bridge_attachments,
-            published_at: ctx.now,
-        },
-    )?;
+    // Compare the actual publications above, then carry only what still stands.
+    let mut carried = rtk_policy::ConsentProjection {
+        principal: lost.principal,
+        space: lost.space,
+        cg: next,
+        value,
+        bridge_attachments,
+        published_at: ctx.now,
+    };
+    if !crate::consent::usable(ctx)? {
+        withdraw_grants(&mut carried);
+    }
+    queue_projection(ctx, thread, &carried)?;
     Ok(true)
 }
 
@@ -344,6 +344,34 @@ pub(crate) fn grants_consent(name: &str, bytes: &[u8]) -> Result<bool> {
     }
     let (p, _) = publication(name, bytes)?;
     Ok(p.value == DerivativeValue::Allow || !p.bridge_attachments.is_empty())
+}
+
+/// Keep a queued refusal or in-space decision without refreshing any bridge.
+/// A first bridge opt-in carries no general decision of its own.
+pub(crate) fn strip_withdrawn_bridges(ctx: &Ctx<'_>, payload: &mut Payload) -> Result<bool> {
+    let Payload::Control(ControlPayload::Domain { name, body }) = payload else {
+        return Ok(false);
+    };
+    if !matches!(name.as_str(), CONSENT_CONTROL | WIDENING_CONTROL) || crate::consent::usable(ctx)?
+    {
+        return Ok(false);
+    }
+    let (mut projection, decision) = publication(name, body)?;
+    if projection.value == DerivativeValue::Allow
+        || projection.bridge_attachments.is_empty()
+        || undecided(&projection)
+    {
+        return Ok(false);
+    }
+    withdraw_grants(&mut projection);
+    *body = match decision {
+        Some(decision) => rtk_codec::to_vec(&Widening {
+            projection,
+            decision,
+        })?,
+        None => rtk_codec::to_vec(&projection)?,
+    };
+    Ok(true)
 }
 
 /// The projection a control of this module publishes, and the decision that lets it be wider.
@@ -411,15 +439,17 @@ pub(crate) fn generation_seen(
             if (refused.principal, refused.space) == (sender, space) && refused.cg > held.cg =>
         {
             let cg = refused.cg;
+            let mut narrow = held;
             if let Some(decision) = decision
-                && follows(&refused, &held, &decision)
+                && follows(&refused, &narrow, &decision)
                 && refused.published_at <= ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
             {
+                narrow = fallback(&narrow, &refused);
                 ctx.tx.put(
                     PROOFS,
                     &proof_key(sender, space),
                     &Proof {
-                        narrow: rtk_policy::ConsentProjection { cg, ..held.clone() },
+                        narrow: narrow.clone(),
                         proof: Some(Widening {
                             projection: refused,
                             decision,
@@ -427,8 +457,8 @@ pub(crate) fn generation_seen(
                     },
                 )?;
             }
-            let held = rtk_policy::ConsentProjection { cg, ..held };
-            ctx.tx.put(CONSENT, &key, &held)
+            narrow.cg = cg;
+            ctx.tx.put(CONSENT, &key, &narrow)
         }
         _ => Ok(()),
     }
@@ -455,10 +485,7 @@ pub(crate) fn apply_consent(
     match (&decision, &old) {
         (Some(decision), Some(held)) if follows(&value, held, decision) => {
             let confirmed = decided(ctx, &value, decision)?;
-            let narrow = rtk_policy::ConsentProjection {
-                cg: value.cg,
-                ..held.clone()
-            };
+            let narrow = fallback(held, &value);
             let proof = Widening {
                 projection: value.clone(),
                 decision: decision.clone(),
@@ -540,8 +567,22 @@ fn follows(
     decision: &SignedControllerStatement,
 ) -> bool {
     old.cg.checked_add(1) == Some(next.cg)
-        && next.bridge_attachments == old.bridge_attachments
+        // A signed change of the general decision may drop opt-ins, never add them.
+        && next.bridge_attachments.is_subset(&old.bridge_attachments)
         && next.principal == decision.statement.principal
+}
+
+/// Dropping a bridge needs no controller approval. Keep that part even
+/// while the general widening awaits verification.
+fn fallback(
+    old: &rtk_policy::ConsentProjection,
+    next: &rtk_policy::ConsentProjection,
+) -> rtk_policy::ConsentProjection {
+    rtk_policy::ConsentProjection {
+        cg: next.cg,
+        bridge_attachments: next.bridge_attachments.clone(),
+        ..old.clone()
+    }
 }
 
 /// Members can read the same controller journal at different times.
@@ -1834,6 +1875,11 @@ pub(crate) fn record(
     attribute(ctx, reference, reference, &content.manifest)
 }
 
+fn withdraw_grants(p: &mut rtk_policy::ConsentProjection) {
+    p.value = p.value.min(DerivativeValue::WithinSpace);
+    p.bridge_attachments.clear();
+}
+
 /// The signed history must stay intact for sequencing and replication. Only
 /// decisions use this view, including decisions based on a queued publication.
 fn effective(
@@ -1843,8 +1889,7 @@ fn effective(
     if let Some(p) = &mut held
         && !crate::consent::usable(ctx)?
     {
-        p.value = p.value.min(DerivativeValue::WithinSpace);
-        p.bridge_attachments.clear();
+        withdraw_grants(p);
     }
     Ok(held)
 }

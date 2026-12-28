@@ -605,9 +605,13 @@ pub(crate) fn may_hear_of_change(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<b
 
 /// Take a sealed `entry` the broker does not have out of the chain, and every later one with it.
 fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
-    unlink_refused(ctx, &entry)?;
-    unseal(ctx, &mut entry)?;
+    unseal_suffix(ctx, &mut entry)?;
     store(ctx.tx, &entry)
+}
+
+fn unseal_suffix(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
+    unlink_refused(ctx, entry)?;
+    unseal(ctx, entry)
 }
 
 /// `entry` gives up its signature. If no copy of it could be taken any more, it is again one that
@@ -1939,7 +1943,17 @@ pub(crate) fn for_release(
         && matches!(entry.kind, EntryKind::Message)
         && let Some(bytes) = body(ctx.tx, &entry)?
     {
-        let body = crate::store::stored_body(&bytes)?;
+        let mut body = crate::store::stored_body(&bytes)?;
+        if crate::derivation::strip_withdrawn_bridges(ctx, &mut body.payload)? {
+            // Preserve the outbox id and generation. Never replace a signature
+            // while the broker could still accept the original.
+            if crate::transmission::can_recall(ctx, &entry)? {
+                unseal_suffix(ctx, &mut entry)?;
+                store(ctx.tx, &entry)?;
+                replace_queued_body(ctx.tx, &entry, &body.to_plaintext(&[])?.1)?;
+            }
+            return Ok(None);
+        }
         let record = space::load(ctx.tx, entry.space)?;
         for source in crate::derivation::source_spaces(ctx, &body)? {
             if crate::receive::waiting_at_cursor(ctx.tx, source)? {
