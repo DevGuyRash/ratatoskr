@@ -632,3 +632,170 @@ async fn replacing_both_keys_keeps_the_original_recovery_windows() {
             .unwrap();
     }
 }
+
+/// A lost member's re-issuance is signed again when the root is replaced, or left out then (§4.6,
+/// §18.6). Kept, it still enrolls the reserved successor once its window ends. Left out, it
+/// enrolls nobody. An invitation from before the replacement works in neither case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_reissue_kept_through_a_root_replacement_is_delivered() {
+    for kept in [true, false] {
+        reissued_across_a_replacement(kept).await;
+    }
+}
+
+async fn reissued_across_a_replacement(kept: bool) {
+    use rtk_broker::wire::{AuthorityAccess, IdentityAuthorityAccess};
+    use rtk_identity::{
+        AnnouncementSigner, IdentityRecord, RecoveryAnnouncement, RecoveryEventKind,
+    };
+    let clock = common::OffClock::default();
+    let mut pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    broker.keep_journal(vec![]);
+    let mut operator = Member::enroll(&pki, 9371, PrincipalKind::Human).await;
+    let lost = Member::enroll(&pki, 9372, PrincipalKind::Agent).await;
+    introduce(&operator, &lost).await;
+    let previous = lost.principal;
+    let mut rng = SeededRng::from_u64(9373);
+    let recipient = rtk_crypto::X25519Secret::generate(&mut rng);
+    let issue = async |pki: &common::Pki, operator: &Member, nonce: u8| {
+        let announcement = Signed::sign(
+            RecoveryAnnouncement {
+                principal: previous,
+                kind: RecoveryEventKind::IdentityReissued,
+                signer: AnnouncementSigner::Authority,
+                device: None,
+                approving_device: None,
+                removed_device: None,
+                replacement: Some([nonce; 16]),
+                org: Some(pki.org),
+                controller_set: None,
+                proposed_at: pki.now(),
+            },
+            &pki.authority,
+        )
+        .unwrap();
+        let grant = operator
+            .endpoint
+            .issue_reissue_ticket(
+                recipient.public_key(),
+                PrincipalKind::Agent,
+                rtk_types::KeyCustody::PrincipalHeld,
+                previous,
+                announcement.clone(),
+            )
+            .await
+            .unwrap();
+        (announcement, grant)
+    };
+    // What the machine behind `seed` brings back to redeem `grant`.
+    let claim = async |pki: &common::Pki, seed: u64, grant: rtk_identity::TicketGrant| {
+        let handoff = rtk_sdk::TicketHandoff::open(grant, &recipient).unwrap();
+        let device = common::NewDevice::create(pki, seed).await;
+        let controllers = common::controllers(handoff.ticket.principal.unwrap());
+        let presented = device
+            .endpoint
+            .present_enrollment_ticket(handoff.ticket, controllers, None, None, None)
+            .await
+            .unwrap();
+        let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
+            panic!("an agent needs no ceremony of its own")
+        };
+        handoff.bearer.claim(*presentation).unwrap()
+    };
+
+    let (announcement, before) = issue(&pki, &operator, 1).await;
+    let reserved = before.ticket.principal.unwrap();
+    let access = AuthorityAccess {
+        access: Signed::sign(
+            IdentityAuthorityAccess {
+                org: pki.org,
+                principal: previous,
+                issued_at: pki.now(),
+            },
+            &pki.authority,
+        )
+        .unwrap(),
+        authority: pki.authority_cert.clone(),
+    };
+    let client = BrokerClient::start(operator.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    operator
+        .endpoint
+        .authority_submit(
+            &client,
+            access,
+            IdentityRecord::Recovery {
+                authority: Some(pki.authority_cert.clone()),
+                certificate: None,
+                controllers: None,
+                code: None,
+                announcement,
+            },
+        )
+        .await
+        .unwrap();
+    client.stop().await.unwrap();
+    let old_claim = claim(&pki, 9374, before).await;
+
+    let held = operator
+        .endpoint
+        .issued_credentials(pki.authority.verifying_key())
+        .await
+        .unwrap();
+    assert_eq!(held.decisions.len(), 1);
+    pki.root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    pki.authority = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    pki.authority_cert = IdentityAuthorityKeyCertificate::sign(
+        pki.org,
+        pki.authority.verifying_key(),
+        pki.authority_cert.issued_at,
+        pki.now().saturating_add(DurationMs::from_days(30)),
+        &pki.root,
+    )
+    .unwrap();
+    let credentials = [&operator, &lost]
+        .map(|member| {
+            Signed::sign(member.facts.credential.statement.clone(), &pki.authority).unwrap()
+        })
+        .to_vec();
+    let decisions = held
+        .decisions
+        .into_iter()
+        .filter(|_| kept)
+        .map(|decision| {
+            decision
+                .reissue(&pki.authority, &pki.authority_cert)
+                .unwrap()
+        })
+        .collect();
+    operator.reopen(&pki).await;
+    operator
+        .endpoint
+        .take_on_reissued_with_decisions(pki.authority_cert.clone(), credentials, vec![], decisions)
+        .await
+        .unwrap();
+
+    let (_, after) = issue(&pki, &operator, 2).await;
+    assert_eq!(after.ticket.principal == Some(reserved), kept);
+    let new_claim = claim(&pki, 9375, after).await;
+    let redeem = async |claim: &rtk_identity::TicketClaim| {
+        let claim = rtk_codec::from_slice(&rtk_codec::to_vec(claim).unwrap()).unwrap();
+        operator
+            .endpoint
+            .redeem_enrollment_ticket(claim, pki.authority.clone())
+            .await
+            .map(|approval| approval.credential.statement.principal_id)
+            .map_err(|error| error.outcome())
+    };
+    assert_eq!(redeem(&new_claim).await, Err(Outcome::PolicyDenied));
+    clock.advance(DurationMs::from_hours(73));
+    assert_eq!(redeem(&old_claim).await, Err(Outcome::NotAdmitted));
+    let delivered = redeem(&new_claim).await;
+    if kept {
+        assert_eq!(delivered, Ok(reserved));
+    } else {
+        // Nobody journaled the new announcement, and the old decision counts for nothing.
+        assert_eq!(delivered, Err(Outcome::PolicyDenied));
+    }
+}

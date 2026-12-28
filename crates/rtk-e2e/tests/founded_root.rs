@@ -848,3 +848,80 @@ async fn catch_up(env: common::Env, pinned_ahead: bool) {
     assert_eq!(late.root().await["root"], after["root"]);
     assert_eq!(home(late.daemon.state.path()), before_home);
 }
+
+/// Ask the operator's daemon for the invitation that replaces the lost `principal` (§4.6): the
+/// decision it carries out, and the ticket.
+async fn reissue(operator: &Daemon, principal: &str) -> (Value, rtk_identity::EnrollmentTicket) {
+    let key = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng).public_key();
+    let request = serde_json::from_value(json!({
+        "new_device": false,
+        "display_name": "",
+        "link": {
+            "step": "reissue",
+            "principal": principal,
+            "recipient": data_encoding::HEXLOWER.encode(&key.to_bytes()),
+            "kind": "agent",
+        },
+    }))
+    .unwrap();
+    let reply = completed(operator.call::<ops::Enroll>(&request).await);
+    let grant: rtk_identity::TicketGrant = reply.ticket.unwrap().decode().unwrap();
+    (json!(reply.proposal.unwrap()), grant.ticket)
+}
+
+/// §4.6, §18.6. The program says of a kept decision that it remains in force. So the operator can
+/// still hand out its invitation after the replacement, and only a new one. Of a decision left out
+/// nothing can be handed out any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reissue_kept_through_a_replacement_can_still_be_handed_out() {
+    let mut operator = Daemon::start_person().await;
+    let rtkd = operator.executable().to_owned();
+    let state = operator.state.path().to_str().unwrap().to_owned();
+    attach_own(&operator).await;
+    let kept = Member::enroll(&operator).await.principal;
+    let left_out = Member::enroll(&operator).await.principal;
+    let (kept_decision, kept_before) = reissue(&operator, &kept).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let since = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .as_millis()
+        .to_string();
+    let (_, left_out_before) = reissue(&operator, &left_out).await;
+
+    // Whatever was decided since the theft is left out unless the operator names it.
+    drop(operator.process.take());
+    let compromise = ["compromise", "--state-dir", &state, "--since", &since];
+    let declared = step(&rtkd, &compromise, None, true, None).unwrap();
+    operator.restart().await;
+    attach_own(&operator).await;
+    let statement = declared.last().unwrap().to_string();
+    done(&operator, &["org-root", "apply", "--args", &statement]).await;
+    drop(operator.process.take());
+    let replace = ["replace", "--state-dir", &state];
+    let printed = step(&rtkd, &replace, None, true, None).unwrap();
+    let decisions = printed[0]["decisions"].as_array().unwrap();
+    let of = |principal: &str| {
+        decisions
+            .iter()
+            .find(|decision| decision["principal"] == *principal)
+            .unwrap_or_else(|| panic!("{principal}: {decisions:?}"))
+    };
+    assert_eq!(of(&kept)["keep"], true);
+    assert!(text(&of(&kept)["effect"]).contains("remain in force"));
+    assert_eq!(of(&left_out)["keep"], false);
+    operator.restart().await;
+    attach_own(&operator).await;
+
+    for ticket in [&kept_before, &left_out_before] {
+        let cancel = json!({"new_device": false, "display_name": "", "link": {
+            "step": "cancel-ticket", "ticket": rtk_api::dto::Rce::new(ticket).unwrap(),
+        }});
+        let refused = reply(&operator, &["enroll", "--args", &cancel.to_string()]).await;
+        assert_eq!(refused["outcome"], "not-found", "{refused}");
+    }
+    let (decision, kept_after) = reissue(&operator, &kept).await;
+    assert_eq!(decision, kept_decision);
+    assert_eq!(kept_after.principal, kept_before.principal);
+    assert_ne!(kept_after.id, kept_before.id);
+    let (_, left_out_after) = reissue(&operator, &left_out).await;
+    assert_ne!(left_out_after.principal, left_out_before.principal);
+}
