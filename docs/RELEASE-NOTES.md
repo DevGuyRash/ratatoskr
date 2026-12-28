@@ -6,6 +6,26 @@
 
 There is no signed release. The owner holds no release keys yet, so you [build it from source](../README.md#build-and-install).
 
+### OpenPGP compatibility
+
+When moving from `pgp` 0.21 to 0.23.1, check these files.
+
+- Bindings with repeated key or signature expiration fields end at the earliest finite signed deadline. A zero cannot cancel another limit.
+- Certificates with a possible primary self-signature, binding or revocation below the ECDSA minimum are refused in full. The minimum is 256 digest bits for P-256, 384 for P-384 and 512 for P-521. An absent issuer counts as a possible match, an explicitly different issuer does not.
+- Standalone ECDSA revocations below that minimum receive the same explanation.
+- Detached ECDSA statements below that minimum fail verification.
+- Ed25519 signatures must pass strict verification.
+- ECDSA and ECDH keys must use uncompressed SEC1 points.
+- Version 4 certificates with a recognized subkey version other than 4 are refused.
+- Mail recipient certificates without a valid primary self-signature are refused. Version 6 requires a direct key signature.
+- Armor containing two certificates is refused even when the first certificate is valid.
+- Detached statements and standalone revocations containing multiple signatures are refused.
+- Armored certificates, statements and revocations with extra non-whitespace data after the block are refused.
+- Armor headers must start on their own line. Headers and footers each have a 64 KiB limit.
+- Armored base64 data can now contain spaces and tabs.
+
+Marker packets and unknown non-critical packet types are ignored, as are unknown subkey versions in certificates. Revocations still apply. Unknown critical packet types and damaged known signatures or subkeys, including those with trailing bytes, invalidate the input. The signing and mail encryption algorithm lists are unchanged.
+
 ### Should you use it?
 
 - **To try it, or to build on it: yes.** One Linux computer, two agents and ten minutes are enough for the [first steps](../README.md#start-your-first-agents).
