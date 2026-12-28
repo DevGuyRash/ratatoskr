@@ -53,6 +53,20 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
         .unwrap(),
     )
     .unwrap();
+    // An unreadable direct space must neither hide the solo space nor abort publication of the rest.
+    let direct = first
+        .endpoint()
+        .create_space(
+            first
+                .release_template(rtk_policy::SpaceTemplate::Direct)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Direct {
+                peer: rtk_types::PrincipalId::from_bytes([96; 16]),
+            },
+        )
+        .await
+        .unwrap();
+    let (solo, _) = first.ensure_solo().await.unwrap();
     drop(first);
     let runtime = Arc::new(EndpointRuntime::open(state.path()).await.unwrap());
     let server = api::Api::start(state.path(), runtime.clone()).await;
@@ -70,20 +84,6 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
     let credential = enrolled.credential.unwrap().decode().unwrap();
     assert_eq!(credential.statement.principal_id, runtime.principal());
     assert_eq!(enrolled.device, runtime.device());
-    // An unreadable direct space must neither hide the solo space nor abort publication of the rest.
-    let direct = runtime
-        .endpoint()
-        .create_space(
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Direct)
-                .unwrap(),
-            rtk_sdk::SpaceKind::Direct {
-                peer: rtk_types::PrincipalId::from_bytes([96; 16]),
-            },
-        )
-        .await
-        .unwrap();
-    let (solo, _) = runtime.ensure_solo().await.unwrap();
     rtk_env::failpoints::set(
         "endpoint.describe_direct",
         rtk_env::failpoints::Action::Error,
