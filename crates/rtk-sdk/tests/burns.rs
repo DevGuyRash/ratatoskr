@@ -383,7 +383,9 @@ use std::sync::Arc;
 use common::{CHARGE_E2, Member, Pki, WAIT, direct_space, eventually, introduce, join};
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_policy::{Right, SpaceTemplate};
-use rtk_proto::{Audience, HeaderBurnClass, Payload, PrincipalKind, RegisterWrite, TextPayload};
+use rtk_proto::{
+    Audience, Excerpt, HeaderBurnClass, Payload, PrincipalKind, Quote, RegisterWrite, TextPayload,
+};
 use rtk_sdk::{
     BrokerClient, Compose, EffectRunner, Erasure, HistoryStatus, OutboxStatus, Quoted, ReplyState,
     RequestSpec, SpaceKind,
@@ -1023,6 +1025,24 @@ impl Read {
         self.bob.endpoint.apply_feeds(feeds).await.unwrap();
     }
 
+    /// Whether Bob's record of his own `message` still opens what he signed, as an archive has to
+    /// know.
+    async fn archives(&self, message: MessageRef) -> Result<(), Outcome> {
+        let (bob, space) = (&self.bob.endpoint, message.space);
+        let (archive, day) = (rtk_sdk::ArchiveId([7; 16]), DurationMs::from_days(1));
+        let until = bob.now().saturating_add(day);
+        let consent = bob.consent_to_archive(archive, space, day, until, 1);
+        let plan = rtk_sdk::ArchivePlan {
+            archive,
+            space,
+            sources: vec![message],
+            retention: day,
+            custodians: vec![consent.await.unwrap()],
+        };
+        let made = bob.archive_system(plan).await;
+        made.map(drop).map_err(|error| error.outcome())
+    }
+
     fn connect_bob(&self) -> BrokerClient {
         BrokerClient::start(self.bob.endpoint.clone(), self.broker.connector())
     }
@@ -1177,11 +1197,128 @@ async fn what_left_once_does_not_leave_again_after_its_source_burned() {
     }
 }
 
+/// What Bob handed out quotes one message of Alice's and is made of another, and both burn, in either
+/// order. He says that he does not know what became of it until the log tells him, and whatever that
+/// is, he goes on receiving and sending (§8.5, §8.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_that_lost_both_its_quote_and_its_source_holds_nothing_up() {
+    let mut seed = 4571;
+    for edit in [false, true] {
+        for quote_first in [true, false] {
+            for taken in [false, true] {
+                seed += 10;
+                let case = format!("edit: {edit}, quote first: {quote_first}, taken: {taken}");
+                let read = Read::new(seed).await;
+                let (space, thread, quoted) = (read.source.space, read.thread, read.source);
+                let endpoint = &read.bob.endpoint;
+                let b = read.connect_bob();
+                let used = read.alice.endpoint.send_text(space, thread, "used".into());
+                let used = used.await.unwrap();
+                read.a.wait_accepted(used, WAIT).await.unwrap();
+                let used = read.alice.endpoint.sent_ref(used).await.unwrap();
+                held(&read.bob, used).await;
+                b.close().await;
+
+                let mut reply = text(space, thread, MADE);
+                if edit {
+                    reply.payload = Payload::Text(TextPayload {
+                        text: MADE.into(),
+                        supersedes: Some(read.own),
+                    });
+                }
+                let excerpt = Excerpt::Text(SAID.into());
+                reply.reply_to = Some(quoted);
+                reply.quote = Some(Quote {
+                    excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+                    excerpt,
+                });
+                reply.derived_from.insert(used);
+                let made = endpoint.send(reply).await.unwrap();
+                let (id, copy) = endpoint.outbox_batch(16).await.unwrap().remove(0);
+                assert_eq!(id, made);
+                if taken {
+                    let answer = read.broker.sequence_raw(read.bob.device, copy).await;
+                    assert!(answer.is::<rtk_proto::SendAccepted>(), "{case}");
+                }
+                let burned = if quote_first {
+                    [quoted, used]
+                } else {
+                    [used, quoted]
+                };
+                for (message, position) in burned.into_iter().zip(2..) {
+                    let burn = read
+                        .pki
+                        .global_burn(&read.broker, &read.alice, message, position);
+                    endpoint.apply_feeds(burn.await).await.unwrap();
+                    assert!(endpoint.outbox_batch(16).await.unwrap().is_empty());
+                    assert_eq!(read.bob_says(made).await, UNKNOWN, "{case}");
+                }
+                assert!(!on_disk(&read.bob, SAID), "{case}");
+                assert_eq!(on_disk(&read.bob, MADE), edit, "{case}");
+
+                let later = endpoint.send_text(space, thread, "later".into());
+                let later = later.await.unwrap();
+                assert_eq!(endpoint.outbox_batch(16).await.unwrap()[0].0, later);
+                let b = read.connect_bob();
+                let sent = b.wait_accepted(later, WAIT).await;
+                assert!(sent.is_ok(), "{case}: {sent:?}");
+                if taken {
+                    b.wait_accepted(made, WAIT).await.unwrap();
+                    let sent = endpoint.sent_ref(made).await.unwrap();
+                    held(&read.alice, sent).await;
+                    assert_eq!(endpoint.body(sent).await.is_ok(), edit, "{case}");
+                } else {
+                    let gone = OutboxStatus::Failed(Outcome::TargetBurned);
+                    assert_eq!(read.bob_says(made).await, gone, "{case}");
+                    assert!(!on_disk(&read.bob, MADE), "{case}");
+                }
+                b.close().await;
+                read.a.close().await;
+            }
+        }
+    }
+}
+
+/// The message that Bob's reply quotes burned before he heard that the broker had the reply. His record
+/// says that the excerpt was taken out of it, and is not taken for damaged (§6.7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_accepted_after_its_quote_burned_is_marked() {
+    for (seed, given_up) in [(4661, false), (4671, true)] {
+        let read = Read::new(seed).await;
+        let endpoint = &read.bob.endpoint;
+        let reply = endpoint.reply(read.source, read.thread, MADE.into(), Some(SAID.into()));
+        let reply = reply.await.unwrap();
+        let copy = endpoint.outbox_batch(16).await.unwrap().remove(0).1;
+        let answer = read.broker.sequence_raw(read.bob.device, copy).await;
+        assert!(answer.is::<rtk_proto::SendAccepted>());
+        read.burn().await;
+        if given_up {
+            assert!(endpoint.outbox_batch(16).await.unwrap().is_empty());
+        }
+        let b = read.connect_bob();
+        b.wait_accepted(reply, WAIT).await.unwrap();
+        let reply = endpoint.sent_ref(reply).await.unwrap();
+        let body = endpoint.body(reply).await.unwrap();
+        assert_eq!(body.reply, Some(ReplyState::TargetBurned));
+        assert_eq!(read.archives(read.own).await, Ok(()));
+        let archived = read.archives(reply).await;
+        assert_eq!(archived, Err(Outcome::TargetBurned), "{given_up}");
+        b.close().await;
+        read.a.close().await;
+    }
+}
+
 /// The broker did not answer a text whose source then burned for everybody. The next session finds out
-/// whether the broker has it, without another try (§8.5, §10.1).
+/// whether the broker has it, without another try, also if Bob emptied his outbox before (§8.5, §10.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unanswered_text_is_not_tried_again_after_its_source_burned() {
-    for (seed, taken) in [(4541, false), (4551, true)] {
+    let cases = [
+        (4541, false, false),
+        (4551, true, false),
+        (4681, false, true),
+        (4691, true, true),
+    ];
+    for (seed, taken, emptied) in cases {
         let read = Read::new(seed).await;
         let made = read.made().await;
         let (before, accepted) = (read.broker.send_attempts(), read.broker.accepted());
@@ -1201,6 +1338,16 @@ async fn an_unanswered_text_is_not_tried_again_after_its_source_burned() {
         read.burn().await;
         assert_eq!(read.bob_says(made).await, UNKNOWN);
         assert!(!on_disk(&read.bob, MADE), "taken: {taken}");
+        let endpoint = &read.bob.endpoint;
+        if emptied {
+            assert!(endpoint.outbox_batch(16).await.unwrap().is_empty());
+            assert_eq!(read.bob_says(made).await, UNKNOWN);
+        }
+        let epoch = async || {
+            let info = endpoint.space_info(read.source.space).await;
+            info.unwrap().epoch
+        };
+        let before = epoch().await;
 
         let b = read.connect_bob();
         let answer = b.wait_accepted(made, WAIT).await;
@@ -1209,6 +1356,8 @@ async fn an_unanswered_text_is_not_tried_again_after_its_source_burned() {
         } else {
             assert_eq!(answer.unwrap_err().outcome(), Outcome::TargetBurned);
         }
+        // Reading was enough: no later commit had to settle it.
+        assert_eq!(epoch().await, before);
         let made = rtk_proto::IdempotencyKey(made.0);
         let log = read.broker.log(read.source.space).await;
         let there = log.iter().map(|item| item.header.statement.idempotency_key);
@@ -1245,6 +1394,8 @@ async fn a_sealed_reply_leaves_without_the_excerpt_that_burned() {
     let came = read.alice.endpoint.body(reply).await.unwrap();
     assert!(matches!(came.payload, Payload::Text(t) if t.text == MADE));
     assert_eq!(came.reply, Some(ReplyState::Resolved(None)));
+    // It was signed without the excerpt, so nothing is missing from it.
+    assert_eq!(read.archives(reply).await, Ok(()));
     b.close().await;
     read.a.close().await;
 }

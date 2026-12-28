@@ -17,6 +17,11 @@ pub(crate) fn exported(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
     tx.put(EXPORTED, &id.0, &())
 }
 
+/// Whether another transport than the broker's session was given the entry.
+pub(crate) fn handed_on(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
+    tx.exists(EXPORTED, &id.0)
+}
+
 const EXHAUSTED_AT: &str = "outbox-transmission-exhausted-at";
 
 #[derive(Serialize, Deserialize)]
@@ -111,9 +116,7 @@ pub(crate) fn absent(
     entry: &crate::outbox::OutboxEntry,
     before_read: Option<u64>,
 ) -> Result<()> {
-    if before_read == Some(generation(ctx.tx, entry.space)?)
-        && !ctx.tx.exists(EXPORTED, &entry.id.0)?
-    {
+    if before_read == Some(generation(ctx.tx, entry.space)?) && !handed_on(ctx.tx, entry.id)? {
         settled(ctx.tx, entry.id)?;
     }
     Ok(())

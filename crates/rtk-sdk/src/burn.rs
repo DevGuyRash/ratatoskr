@@ -204,8 +204,7 @@ pub(crate) fn track_quote(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> 
     if target.space != reply.space || target.seq >= reply.seq {
         return Ok(());
     }
-    let entry: QuoteEntry = (reply, target, quote.excerpt_digest);
-    tx.put(kind::QUOTE, &quote_key(target, reply), &entry)?;
+    index_quote(tx, reply, target, quote.excerpt_digest)?;
     let burned_globally = crate::facts::burn_notice(tx, target.space, target.seq)?
         .is_some_and(|notice| notice.header_digest == target.header_digest);
     let burned_here = crate::receive::message(tx, target.space, target.seq)?
@@ -214,6 +213,23 @@ pub(crate) fn track_quote(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> 
         redact(tx, reply, target, quote.excerpt_digest)?;
     }
     Ok(())
+}
+
+fn index_quote(tx: &Tx<'_>, reply: MessageRef, target: MessageRef, digest: [u8; 32]) -> Result<()> {
+    let entry: QuoteEntry = (reply, target, digest);
+    tx.put(kind::QUOTE, &quote_key(target, reply), &entry)
+}
+
+/// This device's own `reply` was sequenced with an excerpt of `target` that its copy here lost while it
+/// waited: it is marked like any other reply whose target burned.
+pub(crate) fn sent_with_quote(
+    tx: &Tx<'_>,
+    reply: MessageRef,
+    target: MessageRef,
+    digest: [u8; 32],
+) -> Result<()> {
+    index_quote(tx, reply, target, digest)?;
+    redact(tx, reply, target, digest)
 }
 
 /// A reply once carried an excerpt of this message, even if already redacted here.

@@ -348,6 +348,9 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
             tx.delete(crate::approval::REQUIRED_PROOF, &entry.id.0)?;
         }
         tx.delete(kind::OUTBOX_REDACTED, &entry.id.0)?;
+        if !tx.exists(UNANSWERED, &key)? {
+            tx.delete(LOST_QUOTE, &entry.id.0)?;
+        }
         crate::transmission::settled(tx, entry.id)?;
         tx.delete(kind::OUTBOX_OPEN, &key)
     }
@@ -418,6 +421,31 @@ pub(crate) fn forget_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result
     Ok(())
 }
 
+/// The excerpt a waiting body lost because the message it quotes burned: that message, and the digest
+/// of the excerpt. It stays while a copy that was signed with the excerpt may still be sequenced.
+const LOST_QUOTE: &str = "outbox-lost-quote";
+
+/// What `entry` quoted, if `header`, which was sequenced, was signed for its body with the excerpt that
+/// `body` does not have any more (§6.7). One that was signed again since says what `body` says.
+pub(crate) fn lost_quote(
+    tx: &Tx<'_>,
+    entry: &OutboxEntry,
+    header: &SignedHeader,
+    body: &SealedBody,
+) -> Result<Option<(MessageRef, [u8; 32])>> {
+    let Some(lost) = tx.get(LOST_QUOTE, &entry.id.0)? else {
+        return Ok(None);
+    };
+    let header = &header.statement;
+    let opens = rtk_crypto::verify_opening(
+        &header.content_commitment,
+        &body.franking_key,
+        &header.commitment_input()?,
+        &body.encode()?,
+    );
+    Ok(opens.is_err().then_some(lost))
+}
+
 /// Erase an excerpt from a pending body, retaining its non-quoted content. Prepared headers
 /// stay immutable; their encrypted epoch is retired by the same burn's forced update.
 pub(crate) fn redact_quote(tx: &Tx<'_>, id: OutboxId, target: MessageRef) -> Result<()> {
@@ -428,7 +456,13 @@ pub(crate) fn redact_quote(tx: &Tx<'_>, id: OutboxId, target: MessageRef) -> Res
         return Ok(());
     };
     let mut body = crate::store::stored_body(&bytes)?;
-    if body.reply_to == Some(target) && body.quote.take().is_some() {
+    if body.reply_to == Some(target)
+        && let Some(quote) = body.quote.take()
+    {
+        let key = entry_key(entry.space, entry.order);
+        if entry.waits() || tx.exists(UNANSWERED, &key)? {
+            tx.put(LOST_QUOTE, &id.0, &(target, quote.excerpt_digest))?;
+        }
         if matches!(entry.state, EntryState::Prepared { .. }) {
             // Its immutable signed commitment opened the original body. If the broker later
             // refuses this ciphertext's epoch, it cannot be resealed after the excerpt is gone.
@@ -569,6 +603,7 @@ fn content(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
 /// so that what verifies the space again can go before it.
 fn hold_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     drop_sealed_excerpt(ctx, space)?;
+    pass_hidden(ctx, space)?;
     let record = space::load(ctx.tx, space)?;
     if crate::verification::hold(ctx, &record)?.is_none() {
         return Ok(());
@@ -602,6 +637,99 @@ fn drop_sealed_excerpt(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         Some(entry) => queue_again(ctx, entry),
         None => Ok(()),
     }
+}
+
+/// What is made of a message waits while a burn of it is ahead of the log, for up to a day
+/// ([`source_hidden`]). Whatever this device wrote after it and does not depend on it goes ahead,
+/// in its order. Once one of them was handed on, its place in the chain may be taken, so all wait.
+fn pass_hidden(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if !crate::burn_sync::any_waiting(ctx.tx)?
+        || crate::transparent::went_public(ctx, space)?
+        || space::load(ctx.tx, space)?.pending_commit.is_some()
+    {
+        return Ok(());
+    }
+    let mut ahead = Vec::new();
+    let mut behind: Vec<OutboxEntry> = Vec::new();
+    let mut open = true;
+    for entry in entries(ctx.tx, space)? {
+        let hidden = source_hidden(ctx, &entry)?;
+        if behind.is_empty() && !hidden {
+            continue;
+        }
+        if !matches!(entry.kind, EntryKind::Message)
+            || !crate::transmission::can_recall(ctx, &entry)?
+        {
+            return Ok(());
+        }
+        if open && !hidden && !depends_on(ctx.tx, &entry, &behind)? {
+            ahead.push(entry);
+        } else {
+            // The place of anything else, such as a register write, decides what it does.
+            open &= matches!(
+                entry.meta.kind,
+                Kind::Text | Kind::Notice | Kind::Request | Kind::Result | Kind::Progress
+            );
+            behind.push(entry);
+        }
+    }
+    if ahead.is_empty() {
+        return Ok(());
+    }
+    let order: Vec<_> = ahead.iter().chain(&behind).map(|entry| entry.id).collect();
+    let sealed = ahead
+        .into_iter()
+        .chain(behind)
+        .filter(|entry| matches!(entry.state, EntryState::Prepared { .. }))
+        .min_by_key(|entry| entry.order);
+    if let Some(entry) = sealed {
+        // This queues every later one again.
+        queue_again(ctx, entry)?;
+    }
+    let mut queued = Vec::with_capacity(order.len());
+    for id in order {
+        let entry = load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("outbox entry"))?;
+        // One whose source burned failed as it was taken back.
+        if entry.waits() {
+            queued.push(entry);
+        }
+    }
+    rearrange(ctx.tx, queued)
+}
+
+/// Whether `entry` has to stay behind one of `earlier`: it is about the same request, is another
+/// version of the same message, or names it as what has to be sequenced first.
+fn depends_on(tx: &Tx<'_>, entry: &OutboxEntry, earlier: &[OutboxEntry]) -> Result<bool> {
+    let requests = |meta: &SendMeta| [Some(meta.request_id), meta.parent_request];
+    let own = requests(&entry.meta);
+    let replaced = replaces(tx, entry)?;
+    let first = [
+        tx.get::<OutboxId>(crate::approval::REQUIRED_PROOF, &entry.id.0)?,
+        tx.get::<OutboxId>("fork-disclosure-carrier", &entry.id.0)?,
+    ];
+    for other in earlier {
+        if first.contains(&Some(other.id))
+            || requests(&other.meta)
+                .iter()
+                .any(|request| request.is_some() && own.contains(request))
+            || (replaced.is_some() && replaced == replaces(tx, other)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The message that `entry` is a new version of.
+fn replaces(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<MessageRef>> {
+    let Some(bytes) = body(tx, entry)? else {
+        return Ok(None);
+    };
+    Ok(match crate::store::stored_body(&bytes)?.payload {
+        Payload::Text(text) => text.supersedes,
+        Payload::Notice(notice) => notice.supersedes,
+        _ => None,
+    })
 }
 
 /// The broker refused the message `entry` because the space's policy changed since it was signed,
@@ -1979,6 +2107,9 @@ struct GivenUp {
     joined_at: Seq,
     epoch: u64,
     cursor: Seq,
+    /// The last try in the space by then, where the broker alone had the entry: a session that began
+    /// to read after it, and read to the end, knows whether the broker has it.
+    tried: Option<u64>,
 }
 
 fn epoch_of(ctx: &Ctx<'_>, space: SpaceId) -> Result<u64> {
@@ -2016,6 +2147,11 @@ fn fail_burned(ctx: &Ctx<'_>, mut entry: OutboxEntry, outcome: Outcome) -> Resul
             joined_at: record.joined_at,
             epoch: epoch_of(ctx, entry.space)?,
             cursor: record.cursor,
+            tried: if crate::transmission::handed_on(ctx.tx, entry.id)? {
+                None
+            } else {
+                Some(crate::transmission::generation(ctx.tx, entry.space)?)
+            },
         };
         if outcome == Outcome::TargetBurned && !settles_with_words(ctx.tx, &entry)? {
             forget_words(ctx.tx, &entry)?;
@@ -2048,8 +2184,9 @@ fn forget_words(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
 }
 
 /// Settle the entries of `space` in [`UNANSWERED`] that the log shows by now were not sequenced. One
-/// that was is restored when its place is applied ([`restore_sequenced`]).
-fn settle_unanswered(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+/// that was is restored when its place is applied ([`restore_sequenced`]). `before_read` is the last
+/// try before a session began to read the space, which it has read to the end since.
+fn settle_unanswered(ctx: &Ctx<'_>, space: SpaceId, before_read: Option<u64>) -> Result<()> {
     let waiting = ctx.tx.scan::<GivenUp>(UNANSWERED, space.as_bytes())?;
     if waiting.is_empty() {
         return Ok(());
@@ -2060,15 +2197,18 @@ fn settle_unanswered(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     let epoch = epoch_of(ctx, space)?;
     for (key, given_up) in waiting {
         if record.joined_at != given_up.joined_at
-            || !(epoch > given_up.epoch || place_taken(ctx.tx, space, &key, given_up.cursor)?)
+            || !(epoch > given_up.epoch
+                || (given_up.tried.is_some() && before_read >= given_up.tried)
+                || place_taken(ctx.tx, space, &key, given_up.cursor)?)
         {
             continue;
         }
         ctx.tx.delete(UNANSWERED, &key)?;
-        if let Some(entry) = ctx.tx.get::<OutboxEntry>(kind::OUTBOX, &key)?
-            && matches!(entry.state, EntryState::Failed(Outcome::TargetBurned))
-        {
-            forget_words(ctx.tx, &entry)?;
+        if let Some(entry) = ctx.tx.get::<OutboxEntry>(kind::OUTBOX, &key)? {
+            ctx.tx.delete(LOST_QUOTE, &entry.id.0)?;
+            if matches!(entry.state, EntryState::Failed(Outcome::TargetBurned)) {
+                forget_words(ctx.tx, &entry)?;
+            }
         }
     }
     Ok(())
@@ -2096,7 +2236,7 @@ fn place_taken(tx: &Tx<'_>, space: SpaceId, key: &[u8], cursor: Seq) -> Result<b
 /// Whether what `entry` was made of burned while a copy of it may have been sequenced, and the log
 /// has not settled that.
 fn burned_unanswered(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
-    settle_unanswered(ctx, entry.space)?;
+    settle_unanswered(ctx, entry.space, None)?;
     Ok(ctx
         .tx
         .exists(UNANSWERED, &entry_key(entry.space, entry.order))?
@@ -2434,7 +2574,20 @@ pub(crate) fn sendable(
         }
     }
     for space in spaces {
-        settle_unanswered(ctx, space.space)?;
+        // Only the session that resumed this destination may send it.
+        let closed =
+            |ctx: &Ctx<'_>| -> Result<bool> {
+                Ok(session
+                    .is_some_and(|read| read.applied.get(&space.space) != Some(&space.joined_at))
+                    || unread.contains(&space.space)
+                    || crate::contradiction::lost(ctx.tx, space.space)?
+                    || crate::receive::waiting_at_cursor(ctx.tx, space.space)?)
+            };
+        let before_read = session.and_then(|read| read.before_read.get(&space.space).copied());
+        if ctx.tx.any_with_prefix(UNANSWERED, space.space.as_bytes())? {
+            let before_read = if closed(ctx)? { None } else { before_read };
+            settle_unanswered(ctx, space.space, before_read)?;
+        }
         // Most spaces have nothing to do in most passes. Each step below reads the space's whole
         // record again, so tell those apart first.
         if !rotating
@@ -2446,12 +2599,7 @@ pub(crate) fn sendable(
         {
             continue;
         }
-        // Only the session that resumed this destination may send it.
-        if session.is_some_and(|read| read.applied.get(&space.space) != Some(&space.joined_at))
-            || unread.contains(&space.space)
-            || crate::contradiction::lost(ctx.tx, space.space)?
-            || crate::receive::waiting_at_cursor(ctx.tx, space.space)?
-        {
+        if closed(ctx)? {
             continue;
         }
         hold_unsent(ctx, space.space)?;
@@ -2485,9 +2633,8 @@ pub(crate) fn sendable(
         }
         if let Some(entry) = first_open(ctx, space.space)? {
             use crate::transmission::Decision;
-            let before_read = session
-                .filter(|r| !r.reserved.contains(&entry.id))
-                .and_then(|r| r.before_read.get(&space.space).copied());
+            let before_read =
+                before_read.filter(|_| session.is_some_and(|r| !r.reserved.contains(&entry.id)));
             let decision = if source_burned(ctx.tx, &entry)? {
                 // It is not tried again. An answer to its last try may be on the way; without one the
                 // space is read again before the entry is given up.
@@ -2937,15 +3084,21 @@ pub(crate) fn check_effect_key(effect_class: Option<EffectClass>, key: bool) -> 
 /// only where a copy may have been sequenced and this device needs them to follow it, and no longer
 /// than until the log settles that ([`settle_unanswered`]).
 pub(crate) fn burn_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
-    let Some(entry) = load(ctx.tx, id)? else {
+    let Some(mut entry) = load(ctx.tx, id)? else {
         return Ok(());
     };
     match entry.state {
         EntryState::Accepted { .. } => Ok(()),
         EntryState::Failed(_) => {
             let key = entry_key(entry.space, entry.order);
-            if ctx.tx.exists(UNANSWERED, &key)? && settles_with_words(ctx.tx, &entry)? {
-                return Ok(());
+            if ctx.tx.exists(UNANSWERED, &key)? {
+                // Given up for the excerpt it lost, it is now one whose source burned: if it was
+                // sequenced after all, its place is followed as such.
+                if !settles_with_words(ctx.tx, &entry)? {
+                    forget_words(ctx.tx, &entry)?;
+                }
+                entry.state = EntryState::Failed(Outcome::TargetBurned);
+                return store(ctx.tx, &entry);
             }
             // One that was refused for another reason keeps its words until now.
             forget_body(ctx.tx, id.key())

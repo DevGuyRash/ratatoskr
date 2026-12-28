@@ -2439,6 +2439,10 @@ pub(crate) fn accept_entry(
             }
             if let Some(body) = body {
                 let body = crate::store::stored_body(&body)?;
+                if let Some((target, digest)) = outbox::lost_quote(ctx.tx, &entry, &header, &body)?
+                {
+                    crate::burn::sent_with_quote(ctx.tx, message, target, digest)?;
+                }
                 if let Payload::Secret(secret) = &body.payload {
                     let (me, device) = (identity.certificate.statement.principal, ctx.inner.device);
                     crate::secret_standing::given(ctx, message, me, device, secret)?;
