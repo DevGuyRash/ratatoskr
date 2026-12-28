@@ -160,7 +160,8 @@ async fn journey() {
         space,
         value.value().len(),
         &[(b.member.principal, 8)],
-        &[c.member.principal],
+        // Permit forwarding the envelope sealed to b, independently of relay to c.
+        &[b.member.principal, c.member.principal],
     );
     metadata["policy"]["contained_uses"] = json!([]);
     metadata["policy"]["reveal"] = json!(SecretRevealPolicy::HumanRecipient);

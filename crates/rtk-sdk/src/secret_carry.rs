@@ -9,6 +9,12 @@ use rtk_proto::{Payload, SealedBody, SecretPayload};
 use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId};
 
 impl Endpoint {
+    /// Check S1 authority without disclosing the message or queueing a transfer.
+    pub async fn check_secret_forward(&self, source: MessageRef) -> Result<()> {
+        self.inspect(move |ctx| carried(ctx, source).map(|_| ()))
+            .await
+    }
+
     /// Forward the `secret` message `source` unchanged into `thread` of `space`: its handle, every
     /// envelope (each sealed to a recipient's custodian key, which this endpoint cannot open) and
     /// the creator-signed policy. Handing a secret onward needs `secret:share` where it is

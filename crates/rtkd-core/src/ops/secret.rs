@@ -125,8 +125,20 @@ pub(super) async fn dispatch(
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
         },
-        Request::SecretForward(_) => {
-            context.endpoint()?;
+        Request::SecretForward(input) => {
+            let endpoint = context.endpoint()?;
+            if let Err(error) = endpoint
+                .endpoint()
+                .check_secret_forward(input.message)
+                .await
+            {
+                return crate::api::reported(
+                    operation,
+                    error.outcome(),
+                    None,
+                    error.explanation().as_deref(),
+                );
+            }
             crate::api::reported(
                 operation,
                 Outcome::UnsupportedForRecipient,
