@@ -1655,8 +1655,9 @@ async fn registration_overlapping_an_applied_page_cannot_miss_it() {
         compromised_since: None,
         requested_at: now(),
     };
+    let mut idle = Https::new(other.addr, &env.ca);
     let (admission, ()) = tokio::join!(
-        Client::establish(other.addr, &env.ca, &spare, Binding::Exporter),
+        idle.establish(&spare),
         async {
             reached(checked, "standing read before the removal").await;
             open_or_refusal::<AuthorityAck>(&client.call(&revoke).await).unwrap();
@@ -1671,13 +1672,17 @@ async fn registration_overlapping_an_applied_page_cannot_miss_it() {
             publish.send(()).unwrap();
         }
     );
-    match admission {
-        Err(reason) => assert_eq!(reason, rtk_types::Outcome::PolicyDenied),
-        Ok(mut session) => assert_eq!(
-            session.ended(Duration::from_secs(4)).await,
-            Some(Some(rtk_types::Outcome::PolicyDenied))
-        ),
-    }
+    admission.expect("the initial check preceded the removal");
+    // No delivery task and no further action on this HTTPS session. Wait for
+    // another two cursor reads, then test whether the session itself is gone.
+    let polls = primary.revocation_reads().0;
+    tokio::time::timeout(WAIT, async {
+        while primary.revocation_reads().0 < polls + 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("the watcher revisited overlapping registrations");
+    let body = rtk_codec::to_vec(&Vec::<rtk_proto::Frame>::new()).unwrap();
+    assert_eq!(idle.authed("POST", "/v1/frames", body).await.status, 401);
     client.close().await;
     other.stop().await;
     owner.stop().await;

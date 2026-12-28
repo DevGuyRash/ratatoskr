@@ -1196,9 +1196,12 @@ where
         }
         _ => false,
     };
+    let credential_principal = credential.principal_id;
+    let device = certificate.statement.device;
+    let principal = certificate.statement.principal;
     let certificate = certificate.clone();
     let credential = credential.clone();
-    run_compute(shared, move || {
+    let result = run_compute(shared, move || {
         let refused = || BrokerError::refused(Outcome::NotAdmitted);
         let statement = &certificate.statement;
         if statement.principal != credential.principal_id {
@@ -1276,7 +1279,17 @@ where
             rtk_proto::Admitter::RecoverySigner(_) => Err(refused()),
         }
     })
-    .await
+    .await;
+    // Expulsion clears the KT device list. Once the credential has been verified,
+    // report the applied removal even if this device is no longer listed. An
+    // unknown directory entry alone is never evidence of removal.
+    if matches!(result, Err(BrokerError::Refused(Outcome::NotAdmitted)))
+        && principal == credential_principal
+        && shared.journal_revoked(None, principal, device).await?
+    {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    result
 }
 
 impl Session {
