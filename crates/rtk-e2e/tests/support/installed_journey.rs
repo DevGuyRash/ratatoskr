@@ -619,11 +619,6 @@ pub async fn journey(report: &mut Report, across: bool) {
     let answer: Vec<&str> = answer.iter().map(String::as_str).collect();
     friend.device.finish(&rtkd, &result(friend.ask(&answer)));
 
-    // The organization's operator gives the friend a name (§13.9).
-    let named = json!({ "principal": their["principal"], "handle": "friend@example.org" });
-    let named = named.to_string();
-    result(server.operator(&["handle", "issue", "--args", &named]));
-
     // ---- A space they share ----
     let endpoint = Someone::service(Service::Endpoint);
     let bridge = Someone::service(slack);
@@ -873,7 +868,12 @@ pub async fn journey(report: &mut Report, across: bool) {
     report.step("what somebody writes in the channel reaches the space as what its bridge asserts of them, once the operator configured the token that Slack's socket needs");
 
     // ---- Somebody at the platform starts a conversation ----
-    // The installed bridge finds the name in the log by itself. Until it has, it says so.
+    // The organization's operator gives the friend a name (§13.9) only now: the
+    // bridge holds what the log said of them before.
+    let named = json!({ "principal": their["principal"], "handle": "friend@example.org" });
+    let named = named.to_string();
+    result(server.operator(&["handle", "issue", "--args", &named]));
+    // The installed bridge finds the name in the log by itself, once it learns that the log grew.
     let told = |text: &str| {
         // The Slack fake opens D0ANN for messages addressed to U0ANN.
         let mut count = 0;

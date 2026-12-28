@@ -468,6 +468,39 @@ impl PrincipalFacts {
             && self.in_log(tx, None, now, trust)?)
     }
 
+    /// Whether the newest lookup was made when the log had grown as far as this endpoint has seen it
+    /// grow. What changed in the log since an earlier one may be about this principal.
+    pub(crate) fn log_seen(&self, tx: &Tx<'_>, trust: &TrustAnchors) -> Result<bool> {
+        let log = crate::partner::log_of(tx, trust, self.credential.statement.org);
+        let Ok(log) = crate::receive::verdict(log)? else {
+            // Nothing is read there any more.
+            return Ok(true);
+        };
+        let seen = crate::verification::known_kt_head(tx, &log)?;
+        let held = self.newest_lookup().map(|proof| proof.lookup.head.size);
+        Ok(held >= seen.map(|note| note.head().size))
+    }
+
+    /// Whether the newest lookup still tells which names this principal has: nothing newer of the log is
+    /// known, or it was made at most five minutes ago. A log that never stops growing would otherwise
+    /// leave nobody a name.
+    pub(crate) fn names_count(
+        &self,
+        tx: &Tx<'_>,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<bool> {
+        const COUNTS: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+        let log = crate::partner::log_of(tx, trust, self.credential.statement.org);
+        let Ok(log) = crate::receive::verdict(log)? else {
+            return Ok(false);
+        };
+        let at = self
+            .newest_lookup()
+            .and_then(|proof| proof.witnessed_at(&log.kt, now));
+        Ok(at.is_some_and(|at| now.saturating_since(at) <= COUNTS) || self.log_seen(tx, trust)?)
+    }
+
     /// This card with the credential issued last, its own or the one `held` has.
     pub(crate) fn with_last_issued(mut self, held: &Self, now: Timestamp) -> Self {
         let (own, other) = (&self.credential.statement, &held.credential.statement);

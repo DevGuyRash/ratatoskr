@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 pub struct NamedMembers {
     /// More than one is a fault of whoever keeps the names.
     pub holders: Vec<PrincipalId>,
-    /// Whether what is held of every member who could have the handle is fresh enough to tell.
+    /// Whether what is held of every member is fresh, and as new as the log is known to be. It does not
+    /// depend on the handle.
     pub complete: bool,
 }
 
@@ -640,29 +641,33 @@ impl Endpoint {
                 };
                 let trust = &ctx.inner.trust;
                 let org = facts.credential.statement.org;
-                // Somebody of an org that is trusted no longer has no name here.
-                let log = crate::partner::log_of(ctx.tx, trust, org);
-                let Ok(log) = crate::receive::verdict(log)? else {
-                    continue;
+                // Whether enough is known of the member, and whether the handle is theirs.
+                let judge = || {
+                    // Somebody of an org that is trusted no longer has no name here.
+                    let log = crate::partner::log_of(ctx.tx, trust, org);
+                    let Ok(log) = crate::receive::verdict(log)? else {
+                        return Ok((true, false));
+                    };
+                    if facts.credential.statement.expiry <= ctx.now {
+                        return Ok((true, false));
+                    }
+                    facts.device_set_with_trust(ctx.tx, ctx.now, trust)?;
+                    let fresh = facts.log_recent(ctx.tx, ctx.now, trust)?;
+                    let Some(proof) = facts.newest_lookup().filter(|_| fresh) else {
+                        return Ok((false, false));
+                    };
+                    let entry = rtk_kt::verify_lookup(&proof.lookup, log.kt.vrf)?;
+                    let holds = crate::trust::root(ctx, org)?.namespace()
+                        == Some(handle.org.as_str())
+                        && entry.principal == member
+                        && facts.names_count(ctx.tx, ctx.now, trust)?
+                        && crate::facts::handles_of(entry).any(|name| name == handle.as_str());
+                    Ok((facts.log_seen(ctx.tx, trust)?, holds))
                 };
-                if crate::trust::root(ctx, org)?.namespace() != Some(handle.org.as_str())
-                    || facts.credential.statement.expiry <= ctx.now
-                {
-                    continue;
-                }
-                let fresh = facts.log_recent(ctx.tx, ctx.now, trust)?;
-                let Some(proof) = facts.newest_lookup().filter(|_| fresh) else {
-                    named.complete = false;
-                    continue;
-                };
-                // An entry that cannot be read says nothing of this member, and nothing of the others.
-                let Ok(entry) = rtk_kt::verify_lookup(&proof.lookup, log.kt.vrf) else {
-                    named.complete = false;
-                    continue;
-                };
-                if entry.principal == member
-                    && crate::facts::handles_of(entry).any(|name| name == handle.as_str())
-                {
+                // One that cannot be checked says nothing of this member, and nothing of the others.
+                let (known, holds) = crate::receive::verdict(judge())?.unwrap_or((false, false));
+                named.complete &= known;
+                if holds {
                     named.holders.push(member);
                 }
             }
