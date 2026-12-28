@@ -825,7 +825,7 @@ impl Endpoint {
             })
             .await?;
         for space in owed {
-            if let Err(error) = client.synchronize_evidence(space).await {
+            if let Err(error) = client.read_owed_evidence(space).await {
                 failure.get_or_insert(error);
             }
         }
@@ -868,7 +868,7 @@ impl Endpoint {
         if !held && !owed {
             return Ok(());
         }
-        client.synchronize_evidence(space).await?;
+        client.read_owed_evidence(space).await?;
         if !held {
             return Ok(());
         }

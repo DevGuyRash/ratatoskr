@@ -71,22 +71,68 @@ impl crate::BrokerClient {
     /// to its present head just now, and the broker holds no gap mark for the request. A broker
     /// that cannot be asked, or does not know the question, establishes nothing.
     pub(crate) async fn evidence_is_whole(&self, space: SpaceId, request: RequestId) -> bool {
-        if self.synchronize_evidence(space).await.is_err() {
-            return false;
-        }
-        let Ok(capability) = rtk_proto::caps::SIGNATURE_BINDING.parse() else {
-            return false;
-        };
-        self.domain_request(
-            capability,
-            rtk_broker::endpoint_evidence::EVIDENCE_GAP.into(),
-            rtk_broker::endpoint_evidence::GapRequest { space, request },
-        )
-        .await
-        .ok()
-        .and_then(|frame| rtk_codec::from_slice::<bool>(&frame.body).ok())
-            == Some(false)
+        self.synchronize_evidence(space).await.is_ok()
+            && matches!(self.evidence_gap(space, request).await, Ok(false))
     }
+
+    /// Whether the broker marks a gap for `request` in the journal it has now.
+    async fn evidence_gap(&self, space: SpaceId, request: RequestId) -> Result<bool> {
+        let frame = self
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                rtk_broker::endpoint_evidence::EVIDENCE_GAP.into(),
+                rtk_broker::endpoint_evidence::GapRequest { space, request },
+            )
+            .await?;
+        Ok(rtk_codec::from_slice(&frame.body)?)
+    }
+
+    /// Replay the journal of `space`, which this device owes itself, and ask for each request that
+    /// waits for it ([`ask_gap`]) whether the broker marks a gap.
+    pub(crate) async fn read_owed_evidence(&self, space: SpaceId) -> Result<()> {
+        self.synchronize_evidence(space).await?;
+        let (read, asked) = self
+            .endpoint
+            .run(move |ctx| {
+                let read: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
+                let asked = ctx.tx.scan::<RequestId>(GAP_ASKED, space.as_bytes())?;
+                Ok((read, asked))
+            })
+            .await?;
+        let read = read.ok_or_else(gap)?.nonce;
+        for (key, request) in asked {
+            let marked = self.evidence_gap(space, request).await?;
+            self.endpoint
+                .run_changed(move |ctx| {
+                    ctx.tx.put(GAP_SAID, &key, &(read, marked))?;
+                    ctx.tx.delete(GAP_ASKED, &key)
+                })
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// The requests of which the broker has to say whether it marks a gap, by space and request.
+const GAP_ASKED: &str = "evidence-gap-asked";
+/// What it said, after which replay, by its challenge.
+const GAP_SAID: &str = "evidence-gap-said";
+/// Have the journal of `space` read, and the broker asked whether it marks a gap for `request`.
+pub(crate) fn ask_gap(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    crate::missed::owe_evidence(ctx.tx, space)?;
+    ctx.tx
+        .put(GAP_ASKED, &crate::request::key(space, request), &request)
+}
+/// Whether the broker marks a gap for `request`, as far as it said so since the last replay.
+pub(crate) fn gap_said(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<bool>> {
+    let head: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
+    let said: Option<([u8; 32], bool)> =
+        ctx.tx.get(GAP_SAID, &crate::request::key(space, request))?;
+    Ok(said
+        .filter(|(read, _)| head.is_some_and(|head| head.nonce == *read))
+        .map(|(_, marked)| marked))
 }
 
 /// The replay that last showed an attempt, by its challenge. Rows of [`ATTEMPT`] stay when a later

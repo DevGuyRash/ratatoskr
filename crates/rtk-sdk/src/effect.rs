@@ -4254,9 +4254,15 @@ fn acts_outside(ctx: &Ctx<'_>, held: &RequestRecord) -> bool {
         || outside(Some(ctx.inner.registry.resolve(&held.op).effect_class))
 }
 /// Whether an attempt of `held` is known here that may have reached the outside, and that no reconciler
-/// found not to have.
+/// found not to have, or somebody decided of the effect as a whole that it is done or may be.
 fn may_have_acted(ctx: &Ctx<'_>, held: &RequestRecord, log: Option<&AttemptLog>) -> Result<bool> {
     let (space, request) = (held.space, held.request_id());
+    // Also by somebody who may no longer decide: that settles nothing, and is a warning.
+    if decisions(ctx, space, request)?.iter().any(|decided| {
+        decided.attempt_id == NO_ATTEMPT && decided.resolution != Resolution::ConfirmedNotDone
+    }) {
+        return Ok(true);
+    }
     let mut attempts = attempts_of(ctx, space, request, log)?;
     if let Some(log) = log {
         attempts.retain(|attempt| {
@@ -4349,13 +4355,18 @@ pub(crate) fn asked_anew(
     let Some(over) = over else {
         return Ok(Some(unknown));
     };
-    if crate::rejoin::resync_held(ctx.tx, held.space)?
-        || !crate::evidence::complete_after(ctx, held.space, over)?
+    let (space, request) = (held.space, held.request_id());
+    let marked = crate::evidence::gap_said(ctx, space, request)?;
+    if marked != Some(false)
+        || crate::rejoin::resync_held(ctx.tx, space)?
+        || !crate::evidence::complete_after(ctx, space, over)?
     {
-        crate::missed::owe_evidence(ctx.tx, held.space)?;
-        return Ok(Some(unknown));
+        crate::evidence::ask_gap(ctx, space, request)?;
+        // Read to its end, a journal does not say what is missing from it. The broker does (§19).
+        let reason = (marked == Some(true)).then_some(UnknownReason::EvidenceGap);
+        return Ok(Some(Outcome::OutcomeUnknown { reason }));
     }
-    let log = read_log(ctx, &log_key(held.space, held.request_id()))?;
+    let log = read_log(ctx, &log_key(space, request))?;
     let acted = may_have_acted(ctx, held, log.as_ref())?;
     Ok(Some(if acted { unknown } else { Outcome::EpochStale }))
 }
