@@ -10,10 +10,11 @@
 use crate::endpoint::Ctx;
 use crate::outbox::{self, EntryState};
 use crate::secret_standing::{self, GivenSecret, SecretEnd, SecretGift, SecretStanding};
-use crate::{Compose, OutboxId, Result, SdkError};
+use crate::{Compose, OutboxId, Result, SdkError, SpaceState};
 use rtk_proto::{Audience, ControlPayload, Payload, SecretPayload, Signed};
 use rtk_types::{
-    DeviceId, DurationMs, MessageRef, Outcome, PrincipalId, SpaceId, Timestamp, defaults,
+    DeviceId, DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId, Timestamp,
+    defaults,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +28,8 @@ const CARRYING_LASTS: DurationMs = DurationMs::from_hours(1);
 /// before that, and the word still counts long enough for an answer.
 const LOW: DurationMs = DurationMs::from_mins(3);
 const CARRYING_REPEATED: DurationMs = DurationMs::from_mins(15);
-/// How many gifts of one maker a device can carry out of a space.
+/// How many gifts of one maker a device can carry out of a space. The carrier refuses one more
+/// before it hands it over, and the maker keeps to it whatever a carrier says.
 const MOST_CARRIED: usize = 256;
 /// How many proofs, each about 430 bytes, one message holds.
 const PROOFS_EACH: usize = 64;
@@ -69,8 +71,9 @@ struct Route {
 #[derive(Serialize, Deserialize)]
 struct Carrier {
     principal: PrincipalId,
-    /// What it carries, and when it said so last.
-    subjects: BTreeMap<Subject, Timestamp>,
+    /// What it carries, as it said last, and when that was.
+    subjects: BTreeSet<Subject>,
+    said: Timestamp,
     /// The date of the last renewal, and its message where it went to another device.
     renewed: Option<(Timestamp, Option<OutboxId>)>,
     ended: BTreeMap<Subject, Option<OutboxId>>,
@@ -259,9 +262,8 @@ fn within(ctx: &Ctx<'_>, from: Timestamp, long: DurationMs) -> bool {
     from <= ctx.clock && ctx.clock.saturating_since(from) < long
 }
 fn renewal_due(ctx: &Ctx<'_>, space: SpaceId, carrier: &Carrier) -> Result<bool> {
-    let carries = |said: &Timestamp| within(ctx, *said, CARRYING_LASTS);
     let there = crate::space::find(ctx.tx, space)?.is_some_and(|record| record.is_operational());
-    if !there || !carrier.subjects.values().any(carries) {
+    if !there || !within(ctx, carrier.said, CARRYING_LASTS) {
         return Ok(false);
     }
     Ok(match carrier.renewed {
@@ -297,8 +299,8 @@ fn hand_over(
     queue(ctx, space, [to].into(), &Word::Proofs(proofs.to_vec())).map(Some)
 }
 
-/// Tell every known carrier of what is over, at once and before any renewal.
-pub(crate) fn end(ctx: &mut Ctx<'_>, only: Option<SpaceId>) -> Result<Vec<OutboxId>> {
+/// Tell every known carrier of what is over.
+fn tell_carriers(ctx: &mut Ctx<'_>, only: Option<SpaceId>) -> Result<Vec<OutboxId>> {
     let mut sent = Vec::new();
     for (space, via, carrier) in carriers(ctx, only)? {
         let ends = apart(ctx, |ctx| end_for(ctx, (space, via), carrier))?;
@@ -313,8 +315,9 @@ fn end_for(
 ) -> Result<Vec<OutboxId>> {
     let known = outward(ctx, space)?;
     let key = carrier_key(space, via);
+    let before = carrier.subjects.len();
     if known.whole {
-        carrier.subjects.retain(|one, _| known.gifts.contains_key(one));
+        carrier.subjects.retain(|one| known.gifts.contains_key(one));
         carrier.ended.retain(|one, _| known.gifts.contains_key(one));
         if carrier.subjects.is_empty() {
             ctx.tx.delete(CARRIER, &key)?;
@@ -322,7 +325,7 @@ fn end_for(
         }
     }
     let mut proofs = Vec::new();
-    for subject in carrier.subjects.keys() {
+    for subject in &carrier.subjects {
         let Some(proof) = known.gifts.get(subject).filter(|p| p.end.is_some()) else {
             continue;
         };
@@ -345,7 +348,7 @@ fn end_for(
         let subjects = part.iter().map(|proof| (proof.statement.subject, id));
         carrier.ended.extend(subjects);
     }
-    if !proofs.is_empty() {
+    if !proofs.is_empty() || carrier.subjects.len() < before {
         ctx.tx.put(CARRIER, &key, &(space, via, carrier))?;
     }
     Ok(sent)
@@ -372,9 +375,8 @@ fn renew_for(
         return Ok(Vec::new());
     };
     let gate = crate::secret_gate::gate_state(ctx, space, "secret:create");
-    let shares = |policy: &crate::SpacePolicy| {
-        policy.holds_at(carrier.principal, "secret:share", ctx.now)
-    };
+    let shares =
+        |policy: &crate::SpacePolicy| policy.holds_at(carrier.principal, "secret:share", ctx.now);
     if !crate::receive::verdict(gate)?.is_ok_and(|state| state.require().is_ok())
         || !shares(&crate::space::load(ctx.tx, space)?.policy)
     {
@@ -382,9 +384,8 @@ fn renew_for(
     }
     let mut proofs = Vec::new();
     for (subject, proof) in outward(ctx, space)?.gifts {
-        let said = carrier.subjects.get(&subject);
         if proof.end.is_some()
-            || !said.is_some_and(|said| within(ctx, *said, CARRYING_LASTS))
+            || !carrier.subjects.contains(&subject)
             || !secret_standing::stayed(ctx, space, via, source(ctx, proof.gift)?.after)?
         {
             continue;
@@ -413,48 +414,45 @@ fn renew_for(
 /// Whether a carrier waits only because this maker has not read its space's feed and log lately.
 pub(crate) fn waits_for_read(ctx: &Ctx<'_>) -> Result<bool> {
     for (space, _, carrier) in carriers(ctx, None)? {
-        if renewal_due(ctx, space, &carrier)? && matches!(read_for(ctx, space, &carrier)?, Read::Old) {
+        if renewal_due(ctx, space, &carrier)?
+            && matches!(read_for(ctx, space, &carrier)?, Read::Old)
+        {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// `via` says that it carries `subjects` out of `space`. Only what this device gave there counts.
+/// `via` says that `subjects` is all it carries out of `space`. Only what this device gave there
+/// counts. A gift it names no longer is over by what it heard, or it cannot reach the recipient.
 fn carrying(
     ctx: &Ctx<'_>,
     space: SpaceId,
     (principal, via): (PrincipalId, DeviceId),
-    subjects: BTreeSet<Subject>,
+    mut subjects: BTreeSet<Subject>,
 ) -> Result<()> {
     let known = outward(ctx, space)?.gifts;
     let key = carrier_key(space, via);
-    let old: Option<(SpaceId, DeviceId, Carrier)> = ctx.tx.get(CARRIER, &key)?;
-    // What it names no longer may still lie with a recipient, who has to learn of the end.
-    let mut carrier = old.map_or_else(
-        || Carrier {
-            principal,
-            subjects: BTreeMap::new(),
-            renewed: None,
-            ended: BTreeMap::new(),
-        },
-        |(_, _, old)| old,
-    );
-    for subject in subjects {
-        let new = !carrier.subjects.contains_key(&subject);
-        if !known.contains_key(&subject) || new && carrier.subjects.len() >= MOST_CARRIED {
-            continue;
-        }
-        if new {
-            carrier.renewed = None;
-        }
-        carrier.subjects.insert(subject, ctx.clock);
+    let old = ctx
+        .tx
+        .get::<(SpaceId, DeviceId, Carrier)>(CARRIER, &key)?
+        .map(|(_, _, old)| old);
+    // One that cannot be judged now stays, so that its end goes out once it can.
+    let had = |one: &Subject| old.as_ref().is_some_and(|old| old.subjects.contains(one));
+    subjects.retain(|one| known.contains_key(one) || had(one));
+    let subjects: BTreeSet<_> = subjects.into_iter().take(MOST_CARRIED).collect();
+    if subjects.is_empty() {
+        return ctx.tx.delete(CARRIER, &key);
+    }
+    let new = !subjects.iter().all(had);
+    let carrier = Carrier {
+        principal,
+        subjects,
+        said: ctx.clock,
+        renewed: old.and_then(|old| old.renewed).filter(|_| !new),
         // It asks while it has no word that a gift is over, so an end said before is said again.
-        carrier.ended.remove(&subject);
-    }
-    if carrier.subjects.is_empty() {
-        return Ok(());
-    }
+        ended: BTreeMap::new(),
+    };
     ctx.tx.put(CARRIER, &key, &(space, via, carrier))
 }
 
@@ -526,8 +524,9 @@ fn send(ctx: &mut Ctx<'_>, key: &[u8], mut route: Route) -> Result<Option<Outbox
     Ok(Some(id))
 }
 
-/// This device forwarded `payload` into `space`. Its maker is told in the same transaction, and
-/// a recent word of the maker goes along after the message. Returns whether there was one.
+/// This device forwards `payload` into `space`. Its maker is told in the same transaction, and
+/// a recent word of the maker goes along after the message. Returns whether there was one. Refused
+/// where this device cannot keep up one more, and then the caller's message is not sent either.
 pub(crate) fn carry(
     ctx: &mut Ctx<'_>,
     gift: SecretGift,
@@ -546,6 +545,10 @@ pub(crate) fn carry(
         sent: None,
     };
     ctx.tx.put(ROUTE, &key, &route)?;
+    let all = carried(ctx)?;
+    if all[&(gift.space, gift.device)].subjects.len() > MOST_CARRIED {
+        return Err(SdkError::CarriesEnough);
+    }
     tell_makers(ctx)?;
     if gift.device == ctx.inner.device {
         renew(ctx)?;
@@ -571,13 +574,18 @@ pub(crate) fn carried_into(ctx: &Ctx<'_>, message: MessageRef, space: SpaceId) -
     }
 }
 
-/// Say to each maker what this device carries: at once when that grows, now and then while it
-/// does, and again when the last word of one runs out. So a maker that lost its records learns
-/// it anew.
-fn tell_makers(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
-    let mut carried: BTreeMap<_, (PrincipalId, BTreeSet<Subject>, bool)> = BTreeMap::new();
+/// What this device carries of one maker's out of one space, and has not heard the end of.
+struct Load {
+    principal: PrincipalId,
+    subjects: BTreeSet<Subject>,
+    /// Whether the maker's last word on one of them runs out.
+    low: bool,
+}
+fn carried(ctx: &Ctx<'_>) -> Result<BTreeMap<(SpaceId, DeviceId), Load>> {
+    let mut all = BTreeMap::new();
     for (key, route) in ctx.tx.scan::<Route>(ROUTE, &[])? {
-        let gone = crate::space::find(ctx.tx, route.space)?.is_none_or(|s| !s.is_operational());
+        let gone = crate::space::find(ctx.tx, route.space)?
+            .is_none_or(|there| matches!(there.state, SpaceState::Removed | SpaceState::Closed));
         if gone || route.gift.expires <= ctx.now {
             ctx.tx.delete(ROUTE, &key)?;
             continue;
@@ -586,64 +594,86 @@ fn tell_makers(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
         if last.as_ref().is_some_and(|p| p.statement.end.is_some()) {
             continue;
         }
-        let low = last.is_none_or(|p| !within(ctx, p.statement.as_of, LOW));
-        let (_, subjects, any_low) = carried
+        let load = all
             .entry((route.gift.space, route.gift.device))
-            .or_insert_with(|| (route.gift.creator, BTreeSet::new(), false));
-        if subjects.len() < MOST_CARRIED {
-            subjects.insert(route.subject);
-            *any_low |= low;
-        }
+            .or_insert_with(|| Load {
+                principal: route.gift.creator,
+                subjects: BTreeSet::new(),
+                low: false,
+            });
+        load.subjects.insert(route.subject);
+        load.low |= last.is_none_or(|p| !within(ctx, p.statement.as_of, LOW));
     }
+    Ok(all)
+}
+
+/// Say to each maker what this device carries: at once when that grows, now and then while it
+/// does, and again when the last word of one runs out. So a maker that lost its records learns
+/// it anew.
+fn tell_makers(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
     let mut sent = Vec::new();
-    for ((space, maker), (principal, subjects, low)) in carried {
+    for ((space, maker), load) in carried(ctx)? {
         if maker == ctx.inner.device {
-            carrying(ctx, space, (principal, maker), subjects)?;
+            carrying(ctx, space, (load.principal, maker), load.subjects)?;
             continue;
         }
         let key = carrier_key(space, maker);
         if let Some(told) = ctx.tx.get::<Told>(TOLD, &key)? {
             let state = outbox::load(ctx.tx, told.sent)?.map(|entry| entry.state);
-            let again = if low { RENEWED } else { CARRYING_REPEATED };
+            let again = if load.low { RENEWED } else { CARRYING_REPEATED };
             let waits = matches!(
                 state,
                 Some(EntryState::Queued | EntryState::Prepared { .. })
             );
-            if subjects.is_subset(&told.subjects) && (waits || within(ctx, told.at, again)) {
+            if load.subjects.is_subset(&told.subjects) && (waits || within(ctx, told.at, again)) {
                 continue;
             }
         }
-        let word = Word::Carrying(subjects.clone());
-        if let Ok(id) = crate::receive::verdict(queue(ctx, space, [principal].into(), &word))? {
+        let word = Word::Carrying(load.subjects.clone());
+        let id = apart(ctx, |ctx| {
+            let id = queue(ctx, space, [load.principal].into(), &word)?;
             let told = Told {
                 at: ctx.clock,
-                subjects,
+                subjects: load.subjects,
                 sent: id,
             };
             ctx.tx.put(TOLD, &key, &told)?;
-            sent.push(id);
+            Ok(id)
+        })?;
+        sent.extend(id);
+    }
+    Ok(sent)
+}
+
+/// Pass on to the recipients what their makers said last: only the ends, or only the rest.
+fn pass_on(ctx: &mut Ctx<'_>, ends: bool) -> Result<Vec<OutboxId>> {
+    let mut sent = Vec::new();
+    for (key, route) in ctx.tx.scan::<Route>(ROUTE, &[])? {
+        let last = ctx.tx.get::<Signed<Proof>>(LAST, &route.subject)?;
+        let there = crate::space::find(ctx.tx, route.space)?.is_some_and(|s| s.is_operational());
+        if there && last.is_some_and(|proof| proof.statement.end.is_some() == ends) {
+            let word = apart(ctx, |ctx| send(ctx, &key, route))?;
+            sent.extend(word.flatten());
         }
     }
     Ok(sent)
 }
 
+/// Say what is over: of this device's own gifts to every known carrier, and of those it carries to
+/// their recipients. Everything else comes after that.
+pub(crate) fn ends(ctx: &mut Ctx<'_>, own: Option<SpaceId>) -> Result<Vec<OutboxId>> {
+    let mut sent = apart(ctx, |ctx| tell_carriers(ctx, own))?.unwrap_or_default();
+    sent.extend(apart(ctx, |ctx| pass_on(ctx, true))?.unwrap_or_default());
+    Ok(sent)
+}
+
 /// Everything there is to say now about gifts outside their space: as their maker and as a
-/// carrier. Whatever is over goes first.
+/// carrier.
 pub(crate) fn keep(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
-    let mut sent = end(ctx, None)?;
-    sent.extend(apart(ctx, tell_makers)?.into_iter().flatten());
-    sent.extend(renew(ctx)?);
-    let mut routes = Vec::new();
-    for (key, route) in ctx.tx.scan::<Route>(ROUTE, &[])? {
-        if let Some(proof) = ctx.tx.get::<Signed<Proof>>(LAST, &route.subject)? {
-            routes.push((proof.statement.end.is_none(), key, route));
-        }
-    }
-    routes.sort_by_key(|(stands, _, _)| *stands);
-    for (_, key, route) in routes {
-        let word = apart(ctx, |ctx| send(ctx, &key, route))?;
-        sent.extend(word.flatten());
-    }
+    let mut sent = ends(ctx, None)?;
+    sent.extend(apart(ctx, tell_makers)?.unwrap_or_default());
+    sent.extend(apart(ctx, renew)?.unwrap_or_default());
+    sent.extend(apart(ctx, |ctx| pass_on(ctx, false))?.unwrap_or_default());
     Ok(sent)
 }
 
@@ -658,7 +688,7 @@ fn candidate_key(subject: &Subject, space: SpaceId, via: DeviceId) -> Vec<u8> {
 }
 /// The devices that forwarded `payload` into `space` and are there now.
 pub(crate) fn forwarders(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     payload: &SecretPayload,
     space: SpaceId,
 ) -> Result<BTreeMap<DeviceId, PrincipalId>> {

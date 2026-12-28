@@ -320,9 +320,8 @@ impl Endpoint {
     pub async fn vouch_for_secrets(&self) -> Result<Vec<OutboxId>> {
         let given = self
             .run(|ctx| {
-                let mut given = crate::secret_proof::apart(ctx, crate::secret_proof::keep)?
+                let mut given = crate::secret_proof::keep(ctx)?
                     .into_iter()
-                    .flatten()
                     .map(|id| (id, true))
                     .collect::<Vec<_>>();
                 for space in secret_standing::spaces_given_in(ctx, ctx.principal()?)? {

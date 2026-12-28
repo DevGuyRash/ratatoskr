@@ -103,9 +103,7 @@ async fn journey() {
     let (custody, b_peer, _serving) =
         parties::networked_custodian(homes[1].path(), true, Some(network)).await;
     let (_, c_peer) = parties::separate_custodian(homes[2].path(), true).await;
-    custody
-        .pin_feed(world.pki.broker.verifying_key())
-        .unwrap();
+    custody.pin_feed(world.pki.broker.verifying_key()).unwrap();
     let apart = |remote: RemoteCustodian| CustodianPeer::Remote(Arc::new(remote.assume_vouched()));
     let mut a = Party::start(&world, giver, Some(CustodianPeer::Local(role))).await;
     let mut b = Party::start(&world, member(9403).await, Some(apart(b_peer))).await;
@@ -238,7 +236,13 @@ async fn journey() {
             word.statement.as_of > last
         })
         .await;
-        last = b.endpoint().carried_proof(gift).await.unwrap().statement.as_of;
+        last = b
+            .endpoint()
+            .carried_proof(gift)
+            .await
+            .unwrap()
+            .statement
+            .as_of;
     }
     let request = SecretUseRequest {
         space: delivery,

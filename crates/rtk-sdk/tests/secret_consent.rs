@@ -333,7 +333,7 @@ struct Offer {
     to: std::collections::BTreeSet<PrincipalId>,
     secret: OfferedSecret,
 }
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Answer {
     refusal: Option<Outcome>,
     acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,

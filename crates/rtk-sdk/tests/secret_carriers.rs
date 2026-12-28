@@ -26,7 +26,7 @@ use rtk_proto::{
     ControlPayload, Payload, PrincipalKind, SecretEnvelope, SecretPayload, SecretProof, Signed,
 };
 use rtk_sdk::{AuthorityRules, BrokerClient, SecretEnd, SecretGift, SecretStanding};
-use rtk_types::{DurationMs, KeyCustody, MessageRef, SpaceId, Timestamp};
+use rtk_types::{DurationMs, HasOutcome, KeyCustody, MessageRef, Outcome, SpaceId, Timestamp};
 use sdk::{self as common, Member, WAIT, eventually, introduce};
 
 /// Give `to` the right, or take it, and wait until `to` knows.
@@ -63,14 +63,27 @@ async fn onward(
     creator: (&Member, &BrokerClient),
     space: SpaceId,
     user: &Member,
-    nonce: u8,
+    nonce: u16,
 ) -> MessageRef {
+    let payload = outside(creator.0, space, user, nonce, DurationMs::from_days(1)).await;
+    gifts::post(creator, space, payload).await
+}
+
+/// What the message of such a gift holds, which expires after `lasts`.
+async fn outside(
+    creator: &Member,
+    space: SpaceId,
+    user: &Member,
+    nonce: u16,
+    lasts: DurationMs,
+) -> SecretPayload {
     let custodian = key(7204);
+    let mut unique = [0; 32];
+    unique[..2].copy_from_slice(&nonce.to_le_bytes());
     let authority = creator
-        .0
         .endpoint
         .sign_onward_authority(
-            [nonce; 32],
+            unique,
             rtk_types::Generation(1),
             space,
             rtk_proto::IngestOrigin::Import,
@@ -85,14 +98,10 @@ async fn onward(
         rtk_types::SecretKind::Token,
         Vec::new(),
         None,
-        creator
-            .0
-            .endpoint
-            .now()
-            .saturating_add(DurationMs::from_days(1)),
+        creator.endpoint.now().saturating_add(lasts),
         Vec::new(),
     );
-    let payload = SecretPayload {
+    SecretPayload {
         handle,
         envelopes: vec![SecretEnvelope {
             device: user.device,
@@ -101,8 +110,7 @@ async fn onward(
         }],
         policy: vec![7, 1, 0, 4],
         authority: Some(authority),
-    };
-    gifts::post(creator, space, payload).await
+    }
 }
 
 /// Forward `source` into `space` and say which gift arrived there.
@@ -228,7 +236,7 @@ impl Parties {
     fn carrier(&self, index: usize) -> (&Member, &BrokerClient) {
         (&self.carriers[index].0, &self.carriers[index].1)
     }
-    async fn give(&self, nonce: u8) -> MessageRef {
+    async fn give(&self, nonce: u16) -> MessageRef {
         let root = onward(self.maker(), self.source, &self.user, nonce).await;
         for index in 0..self.carriers.len() {
             gifts::read(self.carrier(index), &self.creator, self.source).await;
@@ -412,15 +420,18 @@ async fn a_giver_that_forgot_who_carries_goes_on_by_itself() {
     assert!(stands(&p.user, gift).await);
 }
 
-/// The giver's word that it is sending as `word`.
-#[derive(serde::Deserialize)]
+/// The makers' words that `by` is sending as `word`: of which secret, and whether it is over.
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Word {
     Proofs(Vec<Signed<SecretProof>>),
 }
-async fn proofs(p: &Parties, word: rtk_sdk::OutboxId) -> Vec<(rtk_types::SecretHandleId, bool)> {
-    p.creators.wait_accepted(word, WAIT).await.unwrap();
-    let message = p.creator.endpoint.sent_ref(word).await.unwrap();
-    let body = p.creator.endpoint.body(message).await.unwrap().payload;
+async fn proofs(
+    by: (&Member, &BrokerClient),
+    word: rtk_sdk::OutboxId,
+) -> Vec<(rtk_types::SecretHandleId, bool)> {
+    by.1.wait_accepted(word, WAIT).await.unwrap();
+    let message = by.0.endpoint.sent_ref(word).await.unwrap();
+    let body = by.0.endpoint.body(message).await.unwrap().payload;
     let Payload::Control(ControlPayload::Domain { body, .. }) = body else {
         panic!("a control")
     };
@@ -434,7 +445,7 @@ async fn proofs(p: &Parties, word: rtk_sdk::OutboxId) -> Vec<(rtk_types::SecretH
 }
 
 /// Two gifts are carried, and the giver's next word on both is due.
-async fn two_due(nonce: u8) -> (Parties, [(MessageRef, SecretGift); 2]) {
+async fn two_due(nonce: u16) -> (Parties, [(MessageRef, SecretGift); 2]) {
     let p = Parties::meet(1, 1, false).await;
     let mut given = Vec::new();
     for nonce in [nonce, nonce + 1] {
@@ -453,8 +464,118 @@ async fn an_end_goes_before_a_due_renewal_and_apart_from_it() {
     gifts::burn(p.maker(), burned).await;
     p.creators.refresh_authority().await.unwrap();
     let words = p.creator.endpoint.vouch_for_secrets().await.unwrap();
-    assert_eq!(proofs(&p, words[0]).await, [(first.handle, true)]);
-    assert_eq!(proofs(&p, words[1]).await, [(second.handle, false)]);
+    assert_eq!(proofs(p.maker(), words[0]).await, [(first.handle, true)]);
+    assert_eq!(proofs(p.maker(), words[1]).await, [(second.handle, false)]);
+}
+
+/// The carrier of one gift gives another one in the space it carried the first into, and has both
+/// to say there: that the first is over, and that its own stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_carried_end_goes_before_a_renewal_of_the_carriers_own_gift() {
+    let p = Parties::meet(1, 1, false).await;
+    let root = p.give(81).await;
+    let (_, carried) = forward(p.carrier(0), root, p.delivery, &p.user).await;
+    p.confirmed(0, carried).await;
+    let (carrier, client) = p.carrier(0);
+    for (who, named) in [
+        (carrier, "secret:create"),
+        (carrier, "secret:share"),
+        (&p.user, "secret:share"),
+    ] {
+        right(p.user(), p.delivery, who, named, true).await;
+    }
+    let third = p.world.team(p.user(), &[p.maker()]).await;
+    let root = onward((carrier, client), p.delivery, &p.creator, 82).await;
+    gifts::read(p.user(), carrier, p.delivery).await;
+    let (_, own) = forward(p.user(), root, third, &p.creator).await;
+    let deadline = std::time::Instant::now() + WAIT;
+    while !stands(&p.creator, own).await {
+        assert!(std::time::Instant::now() < deadline, "it is not confirmed");
+        gifts::read((carrier, client), &p.user, p.delivery).await;
+        gifts::vouched((carrier, client)).await;
+        gifts::read(p.user(), carrier, p.delivery).await;
+        gifts::vouched(p.user()).await;
+        gifts::read(p.maker(), &p.user, third).await;
+    }
+
+    p.clock.advance(DurationMs::from_mins(3));
+    p.creator
+        .endpoint
+        .withdraw_secret(p.source, carried.handle, None)
+        .await
+        .unwrap();
+    gifts::vouched(p.maker()).await;
+    gifts::read((carrier, client), &p.creator, p.source).await;
+    client.refresh_use_authority().await.unwrap();
+    let mut there = Vec::new();
+    for word in carrier.endpoint.vouch_for_secrets().await.unwrap() {
+        let said = proofs((carrier, client), word).await;
+        let message = carrier.endpoint.sent_ref(word).await.unwrap();
+        if message.space == p.delivery && !said.is_empty() {
+            there.push((message.seq, said));
+        }
+    }
+    there.sort_by_key(|(seq, _)| *seq);
+    let said: Vec<_> = there.into_iter().map(|(_, said)| said).collect();
+    assert_eq!(
+        said,
+        [vec![(carried.handle, true)], vec![(own.handle, false)]]
+    );
+}
+
+/// One device keeps up 256 gifts of a giver. It refuses one more before anything leaves it, and
+/// takes that one once another has expired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_carrier_without_a_place_refuses_until_one_comes_free() {
+    let p = Parties::meet(1, 1, false).await;
+    let (carrier, client) = p.carrier(0);
+    let source = p.creator.endpoint.space_info(p.source).await.unwrap();
+    let mut posted = Vec::new();
+    for nonce in 0..257 {
+        let lasts = if nonce == 0 {
+            DurationMs::from_mins(30)
+        } else {
+            DurationMs::from_days(1)
+        };
+        let payload = outside(&p.creator, p.source, &p.user, nonce, lasts).await;
+        let compose = rtk_sdk::Compose::new(p.source, source.main_thread, Payload::Secret(payload));
+        posted.push(p.creator.endpoint.send(compose).await.unwrap());
+    }
+    let mut roots = Vec::new();
+    for sent in posted {
+        p.creators.wait_accepted(sent, WAIT).await.unwrap();
+        roots.push(p.creator.endpoint.sent_ref(sent).await.unwrap());
+    }
+    gifts::vouched(p.maker()).await;
+    gifts::read((carrier, client), &p.creator, p.source).await;
+
+    let last = roots.pop().unwrap();
+    let there = carrier.endpoint.space_info(p.delivery).await.unwrap();
+    for root in roots {
+        let sent = carrier
+            .endpoint
+            .forward_sealed_secret(root, p.delivery, there.main_thread);
+        client
+            .wait_accepted(sent.await.unwrap().0, WAIT)
+            .await
+            .unwrap();
+    }
+    let refused = carrier
+        .endpoint
+        .forward_sealed_secret(last, p.delivery, there.main_thread)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::Overloaded);
+    p.round(0).await;
+    let handle = handle(&p, last).await;
+    let received = p.user.endpoint.secret_given(handle).await.unwrap();
+    assert!(received.is_none(), "it was refused and still arrived");
+
+    p.clock.advance(DurationMs::from_mins(31));
+    p.round(0).await;
+    let (_, gift) = forward((carrier, client), last, p.delivery, &p.user).await;
+    p.confirmed(0, gift).await;
+    assert!(p.user.endpoint.secret_given(handle).await.unwrap().is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
