@@ -1,0 +1,257 @@
+//! What a withdrawn `consent.manifest` still leaves (PRD §12.9, §23.4). Each case also runs
+//! without the withdrawal, as a control.
+mod common;
+use common::{Member, WAIT, eventually, introduce, join, system_pki};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{
+    BridgeTarget, ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject,
+    DerivativeValue, PrincipalKind,
+};
+use rtk_sdk::{BrokerClient, SpaceKind};
+use rtk_types::{DurationMs, HasOutcome, RegistrationId, SpaceId};
+
+/// An agent whose own rule accepts a space the host can read goes on writing there after growth.
+async fn agent_in_a_forum(withdraw: bool, seed: u64) {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, seed + 1, PrincipalKind::Agent).await;
+    let carol = Member::enroll(&pki, seed + 2, PrincipalKind::Human).await;
+    introduce(&alice, &agent).await;
+    introduce(&alice, &carol).await;
+    introduce(&agent, &carol).await;
+    let ask = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Admission,
+        ConsentDecision::Ask,
+        None,
+        ConsentScope::Global,
+        Some(pki.now().saturating_add(DurationMs::from_days(29))),
+        false,
+        None,
+        None,
+    );
+    let keep = [
+        ConsentAction::Contact,
+        ConsentAction::Dispatch,
+        ConsentAction::Wake,
+    ];
+    // `narrow_consent` keeps the allowance for the space posture by itself.
+    agent.narrow_consent(&pki, vec![ask.unwrap()], &keep).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Forum), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &agent, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = agent
+        .endpoint
+        .send_text(space, thread, "before".into())
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    if withdraw {
+        agent.withdraw_manifest(&pki).await;
+    }
+    join(&pki, &alice, &a, &carol, space).await;
+    eventually(&agent.endpoint, || async {
+        let info = agent.endpoint.space_info(space).await.unwrap();
+        info.members.contains(&carol.principal)
+    })
+    .await;
+    let sent = agent
+        .endpoint
+        .send_text(space, thread, "after growth".into())
+        .await;
+    let sent = match sent {
+        Ok(id) => b.wait_accepted(id, WAIT).await.map(drop),
+        Err(error) => Err(error),
+    };
+    assert_eq!(sent.map_err(|error| error.outcome()), Ok(()));
+    for client in [a, b, c] {
+        client.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_agent_in_a_forum() {
+    agent_in_a_forum(false, 9701).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_agent_in_a_forum() {
+    agent_in_a_forum(true, 9711).await;
+}
+
+#[tokio::test]
+async fn withdrawn_agent_keeps_its_own_notice_destination() {
+    let pki = system_pki();
+    let agent = Member::enroll(&pki, 9741, PrincipalKind::Agent).await;
+    let space = agent
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let check = || {
+        agent
+            .endpoint
+            .check_notify_registration(space, "email".into())
+    };
+    check().await.unwrap();
+    agent.withdraw_manifest(&pki).await;
+    check().await.unwrap();
+}
+
+const BRIDGE: RegistrationId = RegistrationId::from_bytes([9; 16]);
+
+async fn opted_in(
+    pki: &common::Pki,
+    broker: &common::SqliteBroker,
+    seed: u64,
+) -> (Member, SpaceId) {
+    let opts_in = ConsentRule::new(
+        ConsentSubject::ViaBridge,
+        ConsentAction::Derivatives,
+        ConsentDecision::Allow,
+        None,
+        ConsentScope::Global,
+        Some(pki.now().saturating_add(DurationMs::from_days(7))),
+        false,
+        Some(BridgeTarget::Attachment(BRIDGE)),
+        None,
+    );
+    let bob = Member::enroll_with_rule(pki, seed, PrincipalKind::Human, opts_in.unwrap()).await;
+    let endpoint = &bob.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let allowed = endpoint
+        .publish_derivative_consent(space, DerivativeValue::Allow)
+        .await
+        .unwrap();
+    client.wait_accepted(allowed, WAIT).await.unwrap();
+    let candidates = vec![rtk_sdk::BridgeCandidate::new(
+        BRIDGE,
+        "slack".into(),
+        "acme",
+    )];
+    let opted = endpoint
+        .sync_bridge_consent(space, candidates)
+        .await
+        .unwrap()
+        .expect("the opt-in");
+    client.wait_accepted(opted, WAIT).await.unwrap();
+    client.close().await;
+    (bob, space)
+}
+
+/// An author who opted in to a bridge writes `deny` while away. It still has to go out.
+async fn queued_refusal(withdraw: bool, seed: u64) {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let (bob, space) = opted_in(&pki, &broker, seed).await;
+    let endpoint = &bob.endpoint;
+    let refusal = endpoint
+        .publish_derivative_consent(space, DerivativeValue::Deny)
+        .await
+        .unwrap();
+    if withdraw {
+        bob.withdraw_manifest(&pki).await;
+    }
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let sent = client.wait_accepted(refusal, WAIT).await;
+    let value = endpoint
+        .consent_projections(space, [bob.principal].into())
+        .await
+        .unwrap()
+        .fresh(
+            bob.principal,
+            space,
+            endpoint.now(),
+            DurationMs::from_days(1),
+        )
+        .map(|held| held.value);
+    assert_eq!(
+        (sent.map(drop).map_err(|error| error.outcome()), value),
+        (Ok(()), Some(DerivativeValue::Deny))
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_queued_refusal() {
+    queued_refusal(false, 9721).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_queued_refusal() {
+    queued_refusal(true, 9731).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_author_can_reopen_quoting_without_renewing_a_bridge() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(common::broker::JournalPage::Kept);
+    let (bob, space) = opted_in(&pki, &broker, 9751).await;
+    let alice = Member::enroll(&pki, 9752, PrincipalKind::Human).await;
+    introduce(&bob, &alice).await;
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    a.connected(WAIT).await.unwrap();
+    join(&pki, &bob, &b, &alice, space).await;
+    let deny = bob
+        .endpoint
+        .publish_derivative_consent(space, DerivativeValue::Deny)
+        .await
+        .unwrap();
+    b.wait_accepted(deny, WAIT).await.unwrap();
+    let sees = async |value, attached| {
+        let held = alice
+            .endpoint
+            .consent_projections(space, [bob.principal].into())
+            .await
+            .unwrap();
+        held.fresh(
+            bob.principal,
+            space,
+            alice.endpoint.now(),
+            DurationMs::from_days(1),
+        )
+        .is_some_and(|p| p.value == value && p.bridge_attachments.contains(&BRIDGE) == attached)
+    };
+    eventually(&alice.endpoint, || sees(DerivativeValue::Deny, true)).await;
+    bob.withdraw_manifest(&pki).await;
+    let body = bob
+        .endpoint
+        .derivative_widening(space, DerivativeValue::WithinSpace)
+        .await
+        .unwrap();
+    let statement = rtk_proto::ControllerStatement {
+        principal: bob.principal,
+        body,
+        signed_at: bob.endpoint.now(),
+    };
+    let keys = common::controller_keys(bob.principal);
+    let keys: Vec<_> = keys.iter().collect();
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys).unwrap();
+    let id = bob.endpoint.widen_derivative_consent(signed).await.unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || {
+        sees(DerivativeValue::WithinSpace, false)
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+}
