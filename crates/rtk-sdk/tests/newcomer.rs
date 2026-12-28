@@ -7597,6 +7597,8 @@ async fn a_state_that_agrees_does_not_settle_what_an_author_closed() {
         for member in all {
             common::confirm_growth(member, t.space).await;
         }
+        let host = write("host", 0, &["invite"], &[dave.principal]);
+        t.role(RoleMutation::Create, host, &all).await;
         let refused = Err(Outcome::PolicyInputStale);
         assert_eq!(quotes(&t, &carol, said).await, refused);
         t.caught_up(&all).await;

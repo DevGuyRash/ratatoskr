@@ -38,6 +38,7 @@
 "newcomer.rs rtk-sdk::Gap.sender: added Option<PrincipalId> without a known default and omission pair" = "Local note of what a device missed. store::has_layout rejects endpoint databases of the release before reading any."
 "newcomer.rs rtk-sdk::Gap.since: added Timestamp without a known default and omission pair" = "Local note of what a device missed. store::has_layout rejects endpoint databases of the release before reading any."
 "newcomer.rs rtk-sdk::Gap.takes_away: added bool without a known default and omission pair" = "Local note of what a device missed. store::has_layout rejects endpoint databases of the release before reading any."
+"newcomer.rs rtk-sdk::Handoff.settled: added Missed default skip_serializing_if=missed::Missed::is_empty without a known default and omission pair" = "It defaults to naming nothing and is left out then. A device of an earlier build that is handed one refuses the signature."
 "newcomer.rs rtk-sdk::Missed: removed type named { more: bool, named: BTreeSet<Seq> }" = "It is in missed.rs now, with the same fields."
 "newcomer.rs rtk-sdk::Gaps: removed type named { asked: u32, asked_at: Option<Timestamp>, missed: BTreeMap<Seq, Gap>, rest: Option<(Seq, Gap)> }" = "Local note of what a device missed. store::has_layout rejects endpoint databases of the release before reading any."
 "reinitialize.rs rtk-sdk::RecoveryMembership.excluded: Option<PrincipalId> -> BTreeSet<PrincipalId>" = "`store::has_layout` refuses every endpoint database of an earlier build, so no build that reads this meets the old form."
