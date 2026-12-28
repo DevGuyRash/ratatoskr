@@ -1347,7 +1347,8 @@ async fn a_checked_widening_outlasts_the_repair_of_a_later_gap() {
     assert_eq!(decision().await, Some((2, DerivativeValue::Deny)));
     let b = common::consent::online(&broker, &reader).await;
     reader.endpoint.sync_member_identities(&b).await.unwrap();
-    assert_eq!(decision().await, Some((2, DerivativeValue::Allow)));
+    // It is no refusal any more. What is missing may have taken it back, so nobody uses it yet.
+    assert_eq!(decision().await, None);
 
     let held = async || {
         let info = reader.endpoint.space_info(space).await;

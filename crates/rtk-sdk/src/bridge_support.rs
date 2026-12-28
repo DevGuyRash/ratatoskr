@@ -203,7 +203,9 @@ impl Endpoint {
     }
 
     /// The consent projections the named authors published in `space`, as this endpoint may use
-    /// them. Staleness is judged by the policy evaluator, never here.
+    /// them. Staleness is judged by the policy evaluator, never here. A permission its author may
+    /// have taken back without this endpoint having read it counts as one that ran out (§3.6): it
+    /// is good again once that was read. A refusal stands.
     pub async fn consent_projections(
         &self,
         space: SpaceId,
@@ -212,7 +214,14 @@ impl Endpoint {
         self.run(move |ctx| {
             let mut store = ProjectionStore::default();
             for author in authors {
-                if let Some(projection) = crate::derivation::projection(ctx, space, author)? {
+                if let Some(mut projection) = crate::derivation::projection(ctx, space, author)? {
+                    let permits = projection.value == rtk_proto::DerivativeValue::Allow
+                        || !projection.bridge_attachments.is_empty();
+                    if permits
+                        && crate::missed::may_have_forbidden_copies(ctx.tx, space, author, true)?
+                    {
+                        projection.published_at = Timestamp::UNIX_EPOCH;
+                    }
                     store.accept(projection)?;
                 }
             }
