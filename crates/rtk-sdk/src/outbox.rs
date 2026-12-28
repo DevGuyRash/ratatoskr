@@ -1922,6 +1922,12 @@ fn secret_refusal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>>
         .then_some(Outcome::SecretUseDenied { reason: None }))
 }
 
+/// A definite epoch refusal rules out the old ciphertext even when an
+/// exported copy would otherwise prevent unlinking it.
+fn can_unlink(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    Ok(crate::transmission::can_recall(ctx, entry)? || ctx.tx.exists(STALE, &entry.id.0)?)
+}
+
 /// Both transports stop at a held or unlinked send. The suffix may need
 /// new chain links before a later pass can send it.
 pub(crate) fn for_release(
@@ -1947,7 +1953,7 @@ pub(crate) fn for_release(
         if crate::derivation::strip_withdrawn_bridges(ctx, &mut body.payload)? {
             // Preserve the outbox id and generation. Never replace a signature
             // while the broker could still accept the original.
-            if crate::transmission::can_recall(ctx, &entry)? {
+            if can_unlink(ctx, &entry)? {
                 unseal_suffix(ctx, &mut entry)?;
                 store(ctx.tx, &entry)?;
                 replace_queued_body(ctx.tx, &entry, &body.to_plaintext(&[])?.1)?;
@@ -1975,10 +1981,7 @@ pub(crate) fn for_release(
         // A burned source (§8.8) is final: this entry is never sent again, so
         // its link would hold up every later send of this device in the space.
         // If an earlier copy arrives after all, `restore_sequenced` follows it.
-        if outcome != Outcome::TargetBurned
-            && !crate::transmission::can_recall(ctx, &entry)?
-            && !ctx.tx.exists(STALE, &entry.id.0)?
-        {
+        if outcome != Outcome::TargetBurned && !can_unlink(ctx, &entry)? {
             return Ok(None);
         }
         unlink_refused(ctx, &entry)?;
