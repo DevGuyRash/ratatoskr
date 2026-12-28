@@ -2248,6 +2248,7 @@ async fn resume<T: FrameTransport>(
                     || !crate::sequencer::followed(ctx, record.space)?
                     || crate::secret_gate::feeds_first(ctx, record.space)?
                     || !crate::device_rotation::resumable(ctx, &record)?
+                    || crate::native_broker::is_unpublished(ctx.tx, record.space)?
                 {
                     continue;
                 }

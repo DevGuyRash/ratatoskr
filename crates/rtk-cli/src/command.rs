@@ -4159,6 +4159,12 @@ async fn warn_expiring(client: &SurfaceClient) {
             other.org, other.remedy
         );
     }
+    for waiting in result.unpublished {
+        eprintln!(
+            "The space {} ({}) is not published ({}), so what you write there stays on this device: {}.",
+            waiting.name, waiting.space, waiting.outcome, waiting.remedy
+        );
+    }
     if let Some(refused) = result.partners_refused {
         eprintln!(
             "The installed list of partner organizations does not count ({}), so nobody of another organization is trusted: {}.",

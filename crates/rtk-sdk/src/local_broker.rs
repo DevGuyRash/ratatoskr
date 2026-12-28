@@ -333,7 +333,20 @@ impl Endpoint {
     /// Publish a new space to its authenticated sequencer. The broker's private-space
     /// constructor owns initial header authority (including creation's administrative right);
     /// the endpoint retains its stricter MLS policy and the authenticated membership lock.
+    ///
+    /// Where that fails, the space waits by itself: [`Endpoint::unpublished_spaces`] names it, and
+    /// the broker is asked nothing about it until a later call publishes it.
     pub async fn publish_space(&self, client: &BrokerClient, space: SpaceId) -> Result<()> {
+        let published = self.publish_to_broker(client, space).await;
+        if let Err(error) = &published {
+            let outcome = error.outcome();
+            self.run(move |ctx| crate::native_broker::not_published(ctx, space, &outcome))
+                .await?;
+        }
+        published
+    }
+
+    async fn publish_to_broker(&self, client: &BrokerClient, space: SpaceId) -> Result<()> {
         let elsewhere = self
             .run(move |ctx| Ok(crate::sequencer::partner(ctx.tx, space)?.is_some()))
             .await?;

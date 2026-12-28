@@ -527,8 +527,7 @@ impl Endpoint {
                 record.state = crate::SpaceState::Active;
                 space::store(ctx.tx, &record)?;
             }
-            ctx.tx
-                .put(crate::native_broker::PUBLISHED_SPACE, space.as_bytes(), &())
+            crate::native_broker::published(ctx.tx, space)
         })
         .await
     }

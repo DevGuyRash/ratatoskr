@@ -3384,7 +3384,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.start/4:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.start/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -3436,7 +3436,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.stop/4:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.stop/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -3554,7 +3554,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.status/5:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.status/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },
@@ -7309,8 +7309,8 @@
           "properties": {
             "at_authority": {
               "default": false,
-              "type": "boolean",
-              "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline."
+              "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline.",
+              "type": "boolean"
             },
             "expires": {
               "$ref": "#/$defs/Timestamp",
@@ -7490,8 +7490,8 @@
       "properties": {
         "at_authority": {
           "default": false,
-          "type": "boolean",
-          "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline."
+          "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline.",
+          "type": "boolean"
         },
         "expires": {
           "$ref": "#/$defs/Timestamp",

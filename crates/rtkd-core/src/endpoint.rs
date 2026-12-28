@@ -25,7 +25,7 @@ use rtk_types::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     net::IpAddr,
     num::NonZeroUsize,
@@ -113,6 +113,10 @@ const AUTHORITY_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long after asking the partner orgs' servers they are asked again at the earliest.
 const PARTNER_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often spaces to publish are looked for, and the first pause after a failure.
+const PUBLICATION_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+/// The longest pause between two tries to publish a space, also one the broker refuses for good.
+const PUBLICATION_PAUSE: std::time::Duration = std::time::Duration::from_mins(10);
 /// How often it reads the logs of the partner orgs it shares a space with.
 const PARTNER_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often it looks for messages that time alone made due.
@@ -207,6 +211,8 @@ struct BrokerSession {
     /// Follows the servers and the logs of partner orgs (§18.1). One that is slow or away holds up
     /// its own spaces and nothing else.
     _partners: tokio_util::task::AbortOnDropHandle<()>,
+    /// Publishes the spaces whose first publication failed.
+    _publications: tokio_util::task::AbortOnDropHandle<()>,
 }
 impl BrokerSession {
     fn new(
@@ -215,6 +221,7 @@ impl BrokerSession {
         child: Option<std::process::Child>,
         local: Option<LocalBroker>,
         remote: Option<RemoteRoute>,
+        listed: Option<rtk_proto::Signed<rtk_sdk::PartnerList>>,
     ) -> Self {
         let mut changes = endpoint.changes();
         let worker = Arc::downgrade(&client);
@@ -278,10 +285,16 @@ impl BrokerSession {
                 }
             }
         });
-        let partners = tokio::spawn(with_partners(endpoint.clone(), Arc::downgrade(&client)));
+        let partners = tokio::spawn(with_partners(
+            endpoint.clone(),
+            Arc::downgrade(&client),
+            listed,
+        ));
+        let publications = tokio::spawn(publish_waiting(endpoint.clone(), Arc::downgrade(&client)));
         Self {
             _links: tokio_util::task::AbortOnDropHandle::new(links),
             _partners: tokio_util::task::AbortOnDropHandle::new(partners),
+            _publications: tokio_util::task::AbortOnDropHandle::new(publications),
             client,
             child,
             local,
@@ -292,7 +305,18 @@ impl BrokerSession {
 
 /// Follow the servers of the partner orgs whose spaces this endpoint is in, as soon as something of
 /// one is due, and read the logs of the orgs it shares spaces with, until `client` is gone.
-async fn with_partners(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::BrokerClient>) {
+///
+/// The `listed` partners count again as soon as a clock that was behind their list's date is right.
+async fn with_partners(
+    endpoint: Endpoint,
+    client: std::sync::Weak<rtk_sdk::BrokerClient>,
+    listed: Option<rtk_proto::Signed<rtk_sdk::PartnerList>>,
+) {
+    let refused = matches!(
+        endpoint.partners().await,
+        Ok(Err(Outcome::PolicyInputStale))
+    );
+    let mut ahead = listed.filter(|_| refused);
     let servers = async {
         let mut changes = endpoint.changes();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -306,6 +330,11 @@ async fn with_partners(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::Brok
             let Some(client) = client.upgrade() else {
                 break;
             };
+            if let Some(list) = ahead.take_if(|list| !list.statement.dated_ahead(endpoint.now()))
+                && let Err(error) = crate::partners::trust(&endpoint, Some(list)).await
+            {
+                tracing::warn!(outcome = %error.outcome(), "the list of partner organizations was not judged again");
+            }
             // The home server relays the questions.
             if asked.is_none_or(|asked| asked.elapsed() >= PARTNER_RETRY)
                 && client.connected(std::time::Duration::ZERO).await.is_ok()
@@ -333,6 +362,73 @@ async fn with_partners(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::Brok
         () = logs => {}
     }
 }
+
+/// Publish `space` to its broker and register what that changed of this device.
+async fn publish(
+    endpoint: &Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+) -> Result<()> {
+    endpoint
+        .publish_space(client, space)
+        .await
+        .map_err(|error| assembly(error, "new space publication"))?;
+    client.register_endpoint_state().await.map_err(domain)
+}
+
+/// Publish the spaces the broker does not know yet, each again after a growing pause, until `client`
+/// is gone. The person sees those that failed in `rtk daemon status`.
+async fn publish_waiting(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::BrokerClient>) {
+    let mut tick = tokio::time::interval(PUBLICATION_RETRY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut later = BTreeMap::new();
+    loop {
+        tick.tick().await;
+        let Some(client) = client.upgrade() else {
+            break;
+        };
+        // The comparison at the start comes before anything is registered (§4.6).
+        if endpoint.startup_state() == rtk_sdk::StartupState::Synchronizing
+            || client.connected(std::time::Duration::ZERO).await.is_err()
+        {
+            continue;
+        }
+        let Ok(waiting) = endpoint.unpublished_spaces().await else {
+            continue;
+        };
+        later.retain(|space, _| {
+            waiting
+                .iter()
+                .any(|unpublished| unpublished.space == *space)
+        });
+        for rtk_sdk::UnpublishedSpace { space, .. } in waiting {
+            // One seen for the first time may just be on its way.
+            let (due, pause) = later.entry(space).or_insert_with(|| {
+                (
+                    tokio::time::Instant::now() + PUBLICATION_RETRY,
+                    PUBLICATION_RETRY,
+                )
+            });
+            if tokio::time::Instant::now() < *due {
+                continue;
+            }
+            if let Err(error) = publish(&endpoint, &client, space).await {
+                *pause = pause.saturating_mul(2).min(PUBLICATION_PAUSE);
+                *due = tokio::time::Instant::now() + *pause;
+                tracing::warn!(%space, outcome = %error.outcome(), again_in = ?*pause, "a space is still not published");
+                continue;
+            }
+            // A fork's attachments wait for the space.
+            if let Err(error) = endpoint
+                .complete_fork_attachments(space, rtk_proto::MAX_BUNDLE_LEN as u64, client.as_ref())
+                .await
+            {
+                tracing::warn!(%space, outcome = %error.outcome(), "attachments of a fork stay held");
+            }
+        }
+    }
+}
+
 impl Drop for BrokerSession {
     fn drop(&mut self) {
         if let Some(child) = &mut self.child {
@@ -742,7 +838,7 @@ impl EndpointRuntime {
             identity: None,
         });
         let session =
-            client.map(|client| BrokerSession::new(&endpoint, client, None, None, remote));
+            client.map(|client| BrokerSession::new(&endpoint, client, None, None, remote, None));
         Ok(Self {
             principal,
             enrollment: None,
@@ -1117,19 +1213,12 @@ impl EndpointRuntime {
     }
 
     /// Publish a newly created local space when this daemon already has a broker session.
-    /// Offline creation remains local; `up` publishes those spaces on the next attachment.
+    /// Offline creation remains local; `up` publishes those spaces on the next attachment, and the
+    /// session goes on trying where that fails.
     pub async fn publish_space(&self, space: rtk_types::SpaceId) -> Result<()> {
         let session = self.broker.lock().await;
         if let Some(session) = session.as_ref() {
-            self.endpoint
-                .publish_space(&session.client, space)
-                .await
-                .map_err(|error| assembly(error, "new space publication"))?;
-            session
-                .client
-                .register_endpoint_state()
-                .await
-                .map_err(domain)?;
+            publish(&self.endpoint, &session.client, space).await?;
         }
         Ok(())
     }
@@ -1475,6 +1564,7 @@ impl EndpointRuntime {
             Some(child),
             Some(LocalBroker { directory, port }),
             None,
+            self.partners.clone(),
         );
         let started = std::time::Instant::now();
         while let Err(error) = session
@@ -1790,6 +1880,7 @@ impl EndpointRuntime {
             None,
             local,
             remote,
+            self.partners.clone(),
         ));
         drop(slot);
         if let Err(error) = self.refresh_broker_operator_labels().await {
@@ -1873,6 +1964,7 @@ impl EndpointRuntime {
             None,
             None,
             Some(route),
+            self.partners.clone(),
         ));
         drop(slot);
         if let Err(error) = self.refresh_broker_operator_labels().await {
@@ -2013,7 +2105,7 @@ impl EndpointRuntime {
                     result = Err(assembly(error, "solo space publication"));
                 }
                 Err(error) => {
-                    tracing::warn!(%space, outcome = %error.outcome(), "space publication failed, retry on next attach");
+                    tracing::warn!(%space, outcome = %error.outcome(), "space publication failed; the session tries it again");
                 }
                 Ok(()) => {}
             }
@@ -2056,7 +2148,7 @@ impl EndpointRuntime {
             self.endpoint
                 .publish_space(&client, space)
                 .await
-                .map_err(|error| assembly(error, "solo space publication"))?;
+                .map_err(|error| assembly(error, "solo space publication. Run `rtk up` again: a device that was removed from its shared solo space gets one of its own then"))?;
             return Ok((space, info));
         }
         let _guard = self.own_space.lock().await;
@@ -2154,7 +2246,10 @@ impl EndpointRuntime {
         {
             match self.endpoint.space_info(space).await {
                 Ok(info) => solo.push((space, info)),
-                Err(error) => unreadable = Some(error),
+                Err(error) => {
+                    tracing::warn!(%space, outcome = %error.outcome(), "a solo space cannot be read; another one is taken where there is one");
+                    unreadable = Some(error);
+                }
             }
         }
         let shared = solo.into_iter().min_by_key(|(space, info)| {

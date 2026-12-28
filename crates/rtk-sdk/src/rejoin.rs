@@ -159,12 +159,14 @@ fn hold_partners(tx: &Tx<'_>, restored: bool) -> Result<()> {
 }
 
 /// Whether this endpoint reads `record`'s authority feeds: a space it is a member of, closed or not, or
-/// one it can no longer rejoin but whose burns it still owes its own copies.
+/// one it can no longer rejoin but whose burns it still owes its own copies. The broker has none of a
+/// space it does not know yet.
 pub(crate) fn reads_feeds(
     ctx: &crate::endpoint::Ctx<'_>,
     record: &space::SpaceRecord,
 ) -> Result<bool> {
-    Ok(record.is_followed() || stranded(ctx, record)?)
+    Ok((record.is_followed() || stranded(ctx, record)?)
+        && !crate::native_broker::is_unpublished(ctx.tx, record.space)?)
 }
 
 /// The spaces of the own broker whose execution evidence a resynchronization needs: all this device
@@ -174,6 +176,7 @@ pub(crate) fn resynced(tx: &Tx<'_>) -> Result<Vec<SpaceId>> {
     for record in space::all(tx)? {
         if record.state != SpaceState::Removed
             && crate::sequencer::partner(tx, record.space)?.is_none()
+            && !crate::native_broker::is_unpublished(tx, record.space)?
         {
             spaces.push(record.space);
         }

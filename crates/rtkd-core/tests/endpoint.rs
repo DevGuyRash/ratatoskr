@@ -384,3 +384,173 @@ async fn up_retries_publication_of_the_solo_it_returns() {
     drop(runtime);
     broker.shutdown().await;
 }
+
+/// A device with a solo and a direct space, both made offline, and the server it then attaches to.
+struct MadeOffline {
+    state: tempfile::TempDir,
+    runtime: std::sync::Arc<EndpointRuntime>,
+    broker: rtk_sdk::local_broker::LocalSequencer,
+    up: rtk_api::dto::UpRequest,
+    solo: rtk_types::SpaceId,
+    direct: rtk_types::SpaceId,
+}
+
+impl MadeOffline {
+    async fn new() -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = std::sync::Arc::new(EndpointRuntime::open(state.path()).await.unwrap());
+        let (address, broker) = api::provision_broker(&state, &runtime).await;
+        let (solo, _) = runtime.ensure_solo().await.unwrap();
+        let template = runtime.release_template(rtk_policy::SpaceTemplate::Direct);
+        let peer = rtk_types::PrincipalId::from_bytes([96; 16]);
+        let kind = rtk_sdk::SpaceKind::Direct { peer };
+        let direct = runtime.endpoint().create_space(template.unwrap(), kind);
+        let direct = direct.await.unwrap();
+        let up = rtk_api::dto::UpRequest {
+            broker: Some(address),
+            display_name: None,
+        };
+        Self {
+            state,
+            runtime,
+            broker,
+            up,
+            solo,
+            direct,
+        }
+    }
+
+    fn failpoint(&self) -> String {
+        format!("endpoint.publish.{}", self.direct)
+    }
+
+    async fn send(&self, space: rtk_types::SpaceId) -> rtk_sdk::OutboxId {
+        let info = self.runtime.endpoint().space_info(space).await.unwrap();
+        let text = rtk_proto::TextPayload {
+            text: "a note".into(),
+            supersedes: None,
+        };
+        let payload = rtk_proto::Payload::Text(text);
+        let note = rtk_sdk::Compose::new(space, info.main_thread, payload);
+        self.runtime.endpoint().send(note).await.unwrap()
+    }
+
+    async fn accepted(&self, id: rtk_sdk::OutboxId) {
+        let client = self.runtime.sequencer().await.unwrap();
+        let wait = std::time::Duration::from_secs(60);
+        client.wait_accepted(id, wait).await.unwrap();
+    }
+
+    /// Work in the other spaces goes on, and nobody is told that the server lost something.
+    async fn undisturbed(&self) {
+        let client = self.runtime.sequencer().await.unwrap();
+        client.refresh_authority().await.unwrap();
+        let endpoint = self.runtime.endpoint();
+        endpoint.require_fresh_authority().await.unwrap();
+        assert!(!endpoint.broker_regressed(), "the broker lost nothing");
+        self.accepted(self.send(self.solo).await).await;
+    }
+}
+
+/// Until a space whose publication failed is published, on the same connection, it holds up nothing
+/// but itself, and `daemon.status` names it. What was written there leaves then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_whose_publication_failed_waits_alone_and_is_published_without_a_restart() {
+    use rtk_api::{dto::Empty, ops};
+    let made = MadeOffline::new().await;
+    let server = api::Api::start(made.state.path(), made.runtime.clone()).await;
+    rtk_env::failpoints::set(&made.failpoint(), rtk_env::failpoints::Action::Error);
+    let up = api::completed(server.call::<ops::Up>(&made.up).await);
+    assert_eq!(up.solo.space, made.solo);
+    let waiting = made.send(made.direct).await;
+    // Long enough for several tries, each after a longer pause.
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    made.undisturbed().await;
+    let status = api::completed(server.call::<ops::DaemonStatus>(&Empty {}).await);
+    let [unpublished] = &status.unpublished[..] else {
+        panic!("{status:?}")
+    };
+    assert_eq!(unpublished.space, made.direct);
+    assert!(status.held.is_none(), "{status:?}");
+
+    rtk_env::failpoints::remove(&made.failpoint());
+    made.accepted(waiting).await;
+    made.undisturbed().await;
+    let status = api::completed(server.call::<ops::DaemonStatus>(&Empty {}).await);
+    assert!(status.unpublished.is_empty(), "{status:?}");
+    server.close().await;
+    let MadeOffline {
+        runtime, broker, ..
+    } = made;
+    drop(runtime);
+    broker.shutdown().await;
+}
+
+/// The server refuses the space for good. That stops neither the connection nor the next start, and
+/// `daemon.status` says that the space is not published, and why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_the_server_refuses_for_good_waits_alone_and_is_shown() {
+    use rtk_api::{dto::Empty, ops};
+    let mut made = MadeOffline::new().await;
+    let refused = {
+        let owner = &made.runtime;
+        owner
+            .start_remote_broker(made.up.broker.as_ref().unwrap())
+            .await
+            .unwrap();
+        let directory = made.state.path().join("agents").join("second");
+        let other = EndpointRuntime::open_agent(&directory, owner, None);
+        let other = other.await.unwrap();
+        other.attach_with(owner).await.unwrap();
+        let template = owner.release_template(rtk_policy::SpaceTemplate::Team);
+        let refused = owner
+            .endpoint()
+            .create_space(template.unwrap(), rtk_sdk::SpaceKind::Group)
+            .await
+            .unwrap();
+        // Another identity has a space of this name there already.
+        let taken = rtk_broker::wire::SpaceCreate {
+            space: refused,
+            epoch: 0,
+            policy: rtk_broker::SpacePolicy::new_private(other.principal()),
+        };
+        let _: rtk_broker::wire::SpaceCreated = other
+            .sequencer()
+            .await
+            .unwrap()
+            .request(&taken, std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+        refused
+    };
+    for restarted in [false, true] {
+        if restarted {
+            let before = std::sync::Arc::into_inner(made.runtime).unwrap();
+            drop(before);
+            made.runtime =
+                std::sync::Arc::new(EndpointRuntime::open(made.state.path()).await.unwrap());
+        }
+        let server = api::Api::start(made.state.path(), made.runtime.clone()).await;
+        api::completed(server.call::<ops::Up>(&made.up).await);
+        let told = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let status = api::completed(server.call::<ops::DaemonStatus>(&Empty {}).await);
+                if let [unpublished] = &status.unpublished[..] {
+                    break unpublished.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        });
+        let told = told.await.unwrap();
+        assert_eq!(told.space, refused);
+        assert_eq!(told.outcome, rtk_types::Outcome::PolicyDenied);
+        made.undisturbed().await;
+        made.accepted(made.send(made.direct).await).await;
+        server.close().await;
+    }
+    let MadeOffline {
+        runtime, broker, ..
+    } = made;
+    drop(runtime);
+    broker.shutdown().await;
+}

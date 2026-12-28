@@ -5402,8 +5402,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     crate::availability::announce(ctx, space)?;
     // The broker sequenced the commit this Welcome follows, so the space is published there
     // whichever device of this principal created it.
-    ctx.tx
-        .put(crate::native_broker::PUBLISHED_SPACE, space.as_bytes(), &())?;
+    crate::native_broker::published(ctx.tx, space)?;
     Ok(space)
 }
 

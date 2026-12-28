@@ -499,21 +499,21 @@
   },
   "daemon.start": {
     "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
-    "request": "ce523aea0680e24aef57a54f2cf8f14051d38af1bc3584e6ee80d14b543a8c79",
-    "response": "8df9e62964cb77148160bb880675d38e1d07024ae9dbe784f5f2ba70f5f24f0d",
-    "schema": "cli.json.daemon.start/4"
+    "request": "060576de86b2f142a8543de38aacd6e64a4ee215d7fd842304dab5f185ea79cf",
+    "response": "b1c604ce9da93e5ac0c9921c4cb0576783563f88add4dd198dd850ce8e9c3546",
+    "schema": "cli.json.daemon.start/5"
   },
   "daemon.status": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "f4c68476dd0d69188bc1956b621455d9b46705158559973ef4b4f2ba72152d3a",
-    "response": "326073e839cfd77d435d118854e12c143c7ac4257d92b9796372b3a7465a942d",
-    "schema": "cli.json.daemon.status/5"
+    "request": "990706eb5bdebc66b4ec8e034889812f6c49af40d0d144abd4328247d64addd1",
+    "response": "b5886fe0719120821d21184f70830ffb6df20fcf01142bbe676b8cd1594a2086",
+    "schema": "cli.json.daemon.status/6"
   },
   "daemon.stop": {
     "outcomes": "6a5e77a606661b3a9fa1629b1f04877e5eedfa62c1c06fd52ae109c1fdd4f1cf",
-    "request": "5fc12932d7eb0ce828a73e06376dc44ff0ed0dafd2f1a36292dec32870f62ac1",
-    "response": "80e6172386cc398c4fb70618f69e5e0c527f892c7c36b890a5c7a2cb1c6d440f",
-    "schema": "cli.json.daemon.stop/4"
+    "request": "b061aca6e49d99af332801e84ac2ca6392274a1a2030ff3e08f2b7c628ef4554",
+    "response": "2a737153fc5345d8112f628d2169942faeb516de536010a08efc8d3e0f649bc9",
+    "schema": "cli.json.daemon.stop/5"
   },
   "defect.report": {
     "outcomes": "dee0ebd478fcbb6c4b4a499c4ed253cc9f0dc5c864e42ba74207b948118d93bd",
