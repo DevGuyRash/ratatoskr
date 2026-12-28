@@ -183,11 +183,30 @@ async fn journey() {
     rotate(&b, &holder).await;
     publish(&world.b_pki, &mut b, &[&a, &c]).await;
     parties::stated(&[&a, &b, &c]).await;
+    // Leave the maker away after the recipient asks for the new envelope.
+    a.reception.abort();
+    let _ = (&mut a.reception).await;
+    b.reception = tokio::spawn(b.daemon.context.clone().run_secret_reception());
+    parties::eventually("a request to replace the retired key", || async {
+        a.endpoint()
+            .secret_delivery_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.gift.handle == handle && r.next == Some(holder.identity().custodian_key))
+    })
+    .await;
+    let changes = b.endpoint().changes();
+    let before = *changes.borrow();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let wakes = *changes.borrow() - before;
+    assert!(wakes <= 60, "{wakes} wakes in 10 s waiting for the maker");
+    assert_eq!(b.remaining(handle).await, None);
     let faults = ["repair.posture", "repair.class", "repair.no_custodian"];
     for fault in faults {
         rtk_env::failpoints::set(fault, rtk_env::failpoints::Action::Error);
     }
-    b.reception = tokio::spawn(b.daemon.context.clone().run_secret_reception());
+    a.reception = tokio::spawn(a.daemon.context.clone().run_secret_reception());
     for fault in faults {
         parties::eventually(fault, || async {
             assert_ne!(

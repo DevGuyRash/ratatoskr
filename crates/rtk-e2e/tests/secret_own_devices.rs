@@ -197,9 +197,22 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         put(&desk, wrong).await.err(),
         Some(Outcome::UnsupportedForRecipient)
     );
+    let wakes = async || {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let changes = laptop.endpoint().changes();
+        let before = *changes.borrow();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        *changes.borrow() - before
+    };
+    let idle = wakes().await;
     // ---- It arrives, whatever else was posted ----
     let kept = given(&desk).await;
     eventually("the first secret on the laptop", || has(&laptop, kept)).await;
+    let unused = wakes().await;
+    assert!(
+        unused <= idle * 3 + 60,
+        "in 10 s: {idle} wakes without a gift, {unused} with one unused gift"
+    );
     let mut garbled = agent
         .endpoint()
         .sealed_secret(sent_secret(&agent, space).await)
