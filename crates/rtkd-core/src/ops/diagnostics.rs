@@ -1159,7 +1159,20 @@ async fn explain_endpoint(
             "The server says that a recipient's device refused this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names.",
         );
         if outcome == Outcome::EpochStale {
-            meaning.push_str(" That device was let into the space again and may have missed that somebody restricted or withdrew what was asked before, so it did not begin. Submit the request again with a new key.");
+            meaning.push_str(" That device was let into the space again and may have missed that somebody restricted or withdrew what was asked before, so it does not begin. It cannot speak for others.");
+            // The refusal alone does not say whether somebody else began.
+            let request = match request_target {
+                Some(request) => endpoint
+                    .request_snapshot(message.space, request)
+                    .await
+                    .map_err(domain)?,
+                None => None,
+            };
+            meaning.push_str(match request.and_then(|request| request.outcome) {
+                Some(Outcome::EpochStale) => " Nobody began anything outside. Cancel the request, because somebody else may still take it, and submit it again with a new key.",
+                Some(Outcome::OutcomeUnknown { .. }) => " Somebody else may have begun. Do not submit it again before `rtk reconcile` shows what became of it.",
+                _ => " `rtk request get` shows what became of the request.",
+            });
         }
         denials.push(rtk_api::dto::DenialTrace {
             retry_after: None,

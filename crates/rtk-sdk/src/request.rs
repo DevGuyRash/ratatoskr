@@ -42,6 +42,9 @@ impl ClaimRecord {
     }
 }
 
+/// When the last claim of a request was given up, by space and request.
+const RELEASED_AT: &str = "released-at";
+
 /// A request this endpoint holds, sent or received. Its arguments are content and live in the
 /// record's secret column, so a burn removes them with the request message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,6 +70,17 @@ impl RequestRecord {
             None => Ok(tx
                 .get("released-generation", &key(self.space, self.request_id()))?
                 .unwrap_or(Generation(0))),
+        }
+    }
+
+    /// From when on the evidence tells of everything that whoever last had this request may have begun,
+    /// where it is not this device's own: its claim is over then, and the broker takes no attempt.
+    pub(crate) fn free_since(&self, tx: &Tx<'_>) -> Result<Timestamp> {
+        match self.claim {
+            Some(claim) => Ok(claim.expires()),
+            None => Ok(tx
+                .get(RELEASED_AT, &key(self.space, self.request_id()))?
+                .unwrap_or(Timestamp::from_millis(0))),
         }
     }
 
@@ -280,6 +294,7 @@ pub(crate) fn apply_claim(
                     &key(header.space, header.request_id),
                     &header.claim_generation,
                 )?;
+                tx.put(RELEASED_AT, &key(header.space, header.request_id), &at)?;
                 held.claim = None;
             }
         }

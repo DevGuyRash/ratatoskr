@@ -4288,10 +4288,18 @@ pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
     {
         return Ok(Begun::Never);
     }
-    let since = other.map_or(Timestamp::from_millis(0), |claim| claim.expires());
-    if crate::rejoin::resync_held(ctx.tx, space)?
-        || !crate::evidence::complete_since(ctx, space, since)?
+    // Who read everything since the request was made, and of no claim, needs no journal to know.
+    if held.last_generation(ctx.tx)? == Generation(0)
+        && log.is_none()
+        && !crate::safety::asked_before(ctx, held.message())?
     {
+        return Ok(Begun::Never);
+    }
+    let read = match held.claim.filter(|_| other.is_none()) {
+        Some(own) => crate::evidence::covers(ctx, space, request, own.generation)?,
+        None => crate::evidence::complete_since(ctx, space, held.free_since(ctx.tx)?)?,
+    };
+    if crate::rejoin::resync_held(ctx.tx, space)? || !read {
         return Ok(Begun::Unread);
     }
     // The journal itself is in doubt, and a reconciler decides.

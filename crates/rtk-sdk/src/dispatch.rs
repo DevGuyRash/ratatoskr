@@ -695,7 +695,7 @@ fn to_ask_again(
     entry: &InboxEntry,
 ) -> Result<Option<crate::request::RequestRecord>> {
     let message = entry.message;
-    if entry.kind != Kind::Request || entry.bundled || !crate::safety::asked_before(ctx, message)? {
+    if entry.kind != Kind::Request || !crate::safety::asked_before(ctx, message)? {
         return Ok(None);
     }
     let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
@@ -719,10 +719,13 @@ pub(crate) fn returned(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         return Ok(());
     }
     for (_, mut entry) in ctx.tx.scan::<InboxEntry>(kind::INBOX, space.as_bytes())? {
-        if matches!(
-            entry.state,
-            InboxState::InboxOnly | InboxState::Dispatched(_)
-        ) && to_ask_again(ctx, &entry)?.is_some()
+        // What came in a file is judged once somebody reads it: nothing of it runs by itself.
+        if !entry.bundled
+            && matches!(
+                entry.state,
+                InboxState::InboxOnly | InboxState::Dispatched(_)
+            )
+            && to_ask_again(ctx, &entry)?.is_some()
         {
             entry.state = InboxState::Pending;
             store_entry(ctx.tx, &entry)?;
