@@ -231,35 +231,36 @@ pub async fn recorded(
     ) {
         return completed;
     }
-    let last = runner
-        .attempts(space, request)
-        .await
-        .ok()
-        .and_then(|attempts| attempts.last().copied());
-    let status = runner
-        .outcome_records(space, request)
-        .await
-        .ok()
-        .and_then(|records| {
-            records
-                .into_iter()
-                .find(|record| Some(record.statement.attempt_id) == last)
-        })
-        .map(|record| record.statement.status);
-    match status {
-        Some(rtk_proto::OutcomeStatus::FailedDefinite) => {
-            let response = runner.last_response(space, request).await.ok().flatten();
-            (
-                response.map_or(rtk_types::Outcome::Failed, |response| refusal(&response)),
-                "the use ended in this definite failure",
-            )
+    let unknown = (
+        rtk_types::Outcome::OutcomeUnknown { reason: None },
+        "the use began, and how it ended is not on record",
+    );
+    let Ok(records) = runner.outcome_records(space, request).await else {
+        return unknown;
+    };
+    // One success settles the action, but a refusal settles only its own
+    // attempt. A later refusal cannot speak for an earlier missing answer.
+    let mut failed = BTreeSet::new();
+    for record in records {
+        match record.statement.status {
+            rtk_proto::OutcomeStatus::Done => return completed,
+            rtk_proto::OutcomeStatus::FailedDefinite => {
+                failed.insert(record.statement.attempt_id);
+            }
+            rtk_proto::OutcomeStatus::Unknown => {}
         }
-        Some(rtk_proto::OutcomeStatus::Done) => completed,
-        _ => (
-            rtk_types::Outcome::OutcomeUnknown { reason: None },
-            "the use began, and how it ended is not on record",
-        ),
     }
+    let Ok(attempts) = runner.known_attempts(space, request).await else {
+        return unknown;
+    };
+    if attempts.is_empty() || !attempts.iter().all(|id| failed.contains(id)) {
+        return unknown;
+    }
+    let response = runner.last_response(space, request).await.ok().flatten();
+    (
+        response.map_or(rtk_types::Outcome::Failed, |response| refusal(&response)),
+        "the use ended in this definite failure",
+    )
 }
 
 /// The outcome that an adapter's definite failure was recorded with.

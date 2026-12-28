@@ -732,6 +732,15 @@ pub async fn journey(
             tokio::time::timeout(WAIT, destination.arrived.notified())
                 .await
                 .unwrap();
+            // A repeat refused by the current class cannot settle the call
+            // still at the destination. It must not issue another request.
+            remote.unmarked.store(true, Ordering::Release);
+            let pending = curl(config, &one, space, first, 5).await;
+            assert_eq!(pending["reply"]["outcome"], "outcome-unknown");
+            assert!(pending["reply"]["result"].is_null());
+            assert_eq!(destination.seen.lock().unwrap().len(), calls + 1);
+            answers.push(pending);
+            remote.unmarked.store(false, Ordering::Release);
             gateway.kill().await.unwrap();
             destination.release.notify_one();
         }
