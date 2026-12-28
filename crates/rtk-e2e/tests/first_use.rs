@@ -1291,6 +1291,13 @@ fn a_conversation_right_after_the_start_opens() {
 #[cfg(unix)]
 #[test]
 fn a_person_hears_that_the_daemon_died_and_repeats_the_command() {
+    for _ in 0..25 {
+        interrupted_up();
+    }
+}
+
+#[cfg(unix)]
+fn interrupted_up() {
     use std::os::unix::fs::PermissionsExt;
     let machine = Installation::new();
     // This daemon is killed once `rtk up` has begun to set up its broker.
@@ -1310,7 +1317,20 @@ fn a_person_hears_that_the_daemon_died_and_repeats_the_command() {
     let reason = text(reply, "reason");
     assert!(reason.contains("ended before it answered"), "{reason}");
     assert!(reason.contains("rtk daemon run"), "{reason}");
-    machine.done(None, &["up"]);
+    let files: Vec<_> = std::fs::read_dir(machine.state.path().join("broker"))
+        .unwrap()
+        .flatten()
+        .map(|entry| (entry.file_name(), entry.metadata().unwrap().len()))
+        .collect();
+    let retry = machine.command(None, &["up"]).output().unwrap();
+    let answer: Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(
+        answer["reply"]["status"],
+        "completed",
+        "{files:?} {:?} {}",
+        answer["reply"]["reason"],
+        String::from_utf8_lossy(&retry.stderr)
+    );
 }
 
 /// An agent with an identity is never removed and never replaced, whatever is left of its
