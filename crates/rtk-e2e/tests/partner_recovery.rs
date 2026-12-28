@@ -72,6 +72,12 @@ fn a_second_return_from_the_same_partner_keeps_the_marks_of_the_first() {
     run_journey(Return::Twice);
 }
 
+/// The return was closed for a backup that does not know the request. A later backup does.
+#[test]
+fn a_later_backup_over_returned_journals_keeps_the_lost_attempt_blocked() {
+    run_journey(Return::Later);
+}
+
 /// §18.3: nothing is marked, so the member needs no majority before it starts.
 #[test]
 fn a_cluster_member_without_open_requests_returns_and_restarts() {
@@ -104,6 +110,7 @@ enum Return {
     Cut,
     Early,
     Twice,
+    Later,
     Member(Marks),
 }
 
@@ -362,18 +369,16 @@ async fn journey(case: Return) {
     let mut alice = Client::connect(owner.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(owner.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
-    let save = || {
+    let save = |name: &str| {
         rusqlite::Connection::open(env.path("primary.db"))
             .unwrap()
-            .execute(
-                "VACUUM INTO ?1",
-                [env.path("restored-primary.db").to_str().unwrap()],
-            )
+            .execute("VACUUM INTO ?1", [env.path(name).to_str().unwrap()])
             .unwrap();
     };
     // This backup knows the space and nothing that anybody claimed in it.
-    if case == Return::Member(Marks::None) {
-        save();
+    let unaware = matches!(case, Return::Member(Marks::None) | Return::Later);
+    if unaware {
+        save("restored-primary.db");
     }
     let first = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let open = request_and_claim(&mut bob, space, EffectClass::E3).await;
@@ -418,9 +423,11 @@ async fn journey(case: Return) {
     holder.stop().await;
     // The backup holds the claim of `open`. Then its effect is carried out, and the server is lost
     // before the next heads.
-    if case != Return::Member(Marks::None) {
-        save();
-    }
+    save(if unaware {
+        "later-primary.db"
+    } else {
+        "restored-primary.db"
+    });
     open_or_refusal::<rtk_proto::AttemptAck>(
         &bob.call(&attempt(
             &bob_id,
@@ -583,6 +590,46 @@ async fn journey(case: Return) {
         } else {
             serve_as_cluster(&env, &cluster, &bob_id, space, None).await;
             assert!(!pending.exists());
+        }
+        holder.stop().await;
+        s1.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
+        return;
+    }
+    if case == Return::Later {
+        let first = Box::pin(rtk_broker::launch(&config, true)).await.unwrap();
+        assert_eq!(first.report.mode, rtk_broker::ServingMode::Serving);
+        assert!(first.report.evidence_gaps.is_empty());
+        first.shutdown().await;
+        assert!(!pending.exists());
+        // The journals stay. The later backup holds the claim, and nobody has its attempt. The
+        // second start is an ordinary one: the marks have to last.
+        std::fs::copy(env.path("later-primary.db"), backup.path().join("primary")).unwrap();
+        put_back(backup.path(), &directory, &primary);
+        for restored in [true, false] {
+            let later = Box::pin(rtk_broker::launch(&config, restored))
+                .await
+                .unwrap();
+            assert_eq!(later.report.mode, rtk_broker::ServingMode::Serving);
+            let mut bob = Client::connect(later.local_addr, &env.ca, &bob_id).await;
+            let again = open_or_refusal::<rtk_proto::AttemptAck>(
+                &bob.call(&attempt(
+                    &bob_id,
+                    space,
+                    open,
+                    Generation(1),
+                    EffectClass::E3,
+                ))
+                .await,
+            );
+            bob.close().await;
+            later.shutdown().await;
+            assert_eq!(
+                again.unwrap_err(),
+                rtk_types::Outcome::OutcomeUnknown {
+                    reason: Some(rtk_types::UnknownReason::EvidenceGap),
+                }
+            );
         }
         holder.stop().await;
         s1.shutdown().await.unwrap();
