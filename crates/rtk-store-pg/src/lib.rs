@@ -327,6 +327,7 @@ impl PostgresPrimaryStore {
             CREATE TABLE IF NOT EXISTS sequenced_dedup(space_id BYTEA NOT NULL, dedup_key BYTEA NOT NULL, value BYTEA NOT NULL, expires_at BIGINT, PRIMARY KEY(space_id,dedup_key));
             ALTER TABLE space_log ADD COLUMN IF NOT EXISTS burned BOOLEAN NOT NULL DEFAULT false;
             ALTER TABLE sequenced_dedup ADD COLUMN IF NOT EXISTS expires_at BIGINT;
+            CREATE TABLE IF NOT EXISTS object_pending(kind TEXT NOT NULL,scope BYTEA NOT NULL,position BIGINT NOT NULL,PRIMARY KEY(kind,scope));
             CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(kind,scope));
             CREATE TABLE IF NOT EXISTS applied_revocations(id BIGSERIAL PRIMARY KEY, scope BYTEA NOT NULL, position BIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BYTEA NOT NULL,key BYTEA NOT NULL,value BYTEA NOT NULL,PRIMARY KEY(kind,scope,key));
@@ -1104,6 +1105,64 @@ impl JournalStore for PostgresJournalStore {
     }
     fn qualification(&self) -> Qualification {
         self.qualification
+    }
+}
+
+/// The primary's object-journal index (§19). Supply a separate pool to the
+/// same database: every ordinary connection could already hold an apply lock
+/// while its writer waits for a hint to commit.
+pub struct PostgresObjectIndex(pub Pool);
+
+impl rtk_store::ObjectJournalIndex for PostgresObjectIndex {
+    fn record(&self, kind: JournalKind, scope: Scope, position: u64) -> rtk_store::ApplyFuture<'_> {
+        Box::pin(async move {
+            checked_client(&self.0).await?.execute(
+                "INSERT INTO object_pending(kind,scope,position) VALUES ($1,$2,$3)
+                 ON CONFLICT(kind,scope) DO UPDATE SET position=GREATEST(object_pending.position,excluded.position)",
+                &[&kind.name(), &scope_bytes(scope)?, &u64_i64(position, "journal position")?],
+            ).await.map_err(pg_error)?;
+            Ok(())
+        })
+    }
+
+    fn page(
+        &self,
+        kind: JournalKind,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> rtk_store::PendingPage<'_> {
+        Box::pin(async move {
+            let start = after.map(scope_bytes).transpose()?.unwrap_or_default();
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            checked_client(&self.0).await?.query(
+                "SELECT scope,position FROM object_pending WHERE kind=$1 AND scope>$2 ORDER BY scope LIMIT $3",
+                &[&kind.name(), &start, &limit],
+            ).await.map_err(pg_error)?.into_iter().map(|row| {
+                let scope = rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0)).map_err(|e| StoreError::Invalid(e.to_string()))?;
+                Ok((scope, i64_u64(row.get(1), "journal position")?))
+            }).collect()
+        })
+    }
+
+    fn acknowledge<'a>(
+        &'a self,
+        kind: JournalKind,
+        applied: &'a [(Scope, u64)],
+    ) -> rtk_store::ApplyFuture<'a> {
+        Box::pin(async move {
+            let mut keys = Vec::with_capacity(applied.len());
+            let mut positions = Vec::with_capacity(applied.len());
+            for &(scope, position) in applied {
+                keys.push(scope_bytes(scope)?);
+                positions.push(u64_i64(position, "journal position")?);
+            }
+            checked_client(&self.0).await?.execute(
+                "DELETE FROM object_pending p USING unnest($2::bytea[], $3::bigint[]) AS a(scope,position)
+                 WHERE p.kind=$1 AND p.scope=a.scope AND p.position<=a.position",
+                &[&kind.name(), &keys, &positions],
+            ).await.map_err(pg_error)?;
+            Ok(())
+        })
     }
 }
 

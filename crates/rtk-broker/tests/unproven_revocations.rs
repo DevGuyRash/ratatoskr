@@ -1811,21 +1811,26 @@ async fn a_failed_object_head_does_not_block_a_healthy_scope() {
             }
         }
     };
+    let index = Arc::new(rtk_store_pg::PostgresObjectIndex(
+        pg.pool(&partner.site.stores.primary, 4),
+    ));
     let start = async |site: &Site| {
-        let open = async |name: &str| {
+        let open = async |kind: JournalKind| {
+            let name = kind.name();
             let key = ObjectKey::new(zeroize::Zeroizing::new([7; 32]));
             counting::Counting::new(
                 ObjectJournalStore::new(&format!("{endpoint}/{name}"), transport.clone(), key)
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .with_index(kind, index.clone()),
             )
         };
-        let authority = open("authority").await;
+        let authority = open(JournalKind::Authority).await;
         let broker = env
             .run(
                 primary.clone(),
                 authority.clone(),
-                open("evidence").await,
+                open(JournalKind::Evidence).await,
                 Start {
                     node: true,
                     ..partner.options(&env, partner.org.anchor.clone())

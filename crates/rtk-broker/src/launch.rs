@@ -392,6 +392,7 @@ async fn launch_stores(
                     let [authority, evidence] = crate::object_store::journals(
                         config,
                         store,
+                        primary.object_journal_index(),
                         restored,
                         Arc::new(SystemClock),
                     )
@@ -428,6 +429,11 @@ async fn launch_stores(
                     let [authority, evidence] = crate::object_store::journals(
                         config,
                         store,
+                        Arc::new(rtk_store_pg::PostgresObjectIndex(crate::pg::pool(
+                            conninfo,
+                            &config.state_path(ca),
+                            4,
+                        )?)),
                         restored,
                         Arc::new(SystemClock),
                     )

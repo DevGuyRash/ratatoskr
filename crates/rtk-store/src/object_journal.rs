@@ -12,14 +12,15 @@
 //! taken from another journal is refused as [`StoreError::Forged`].
 //!
 //! An older version put back in its own place still carries its MAC. So each version of the mutable
-//! objects (heads, scope registry and pending applications) is counted, and before a write is
+//! objects (heads and scope registry) is counted, and before a write is
 //! acknowledged its number is left in the store as an object of its own (`mark`). The writer's
 //! credential cannot take such a number away again: a locked version stays, and S3 says when it
 //! is hidden behind a delete marker. A version whose successor's number is there is refused
 //! (`latest`). What the store itself withholds, only the witnessed heads and the primary reveal.
 use crate::{
-    AppendOutcome, DedupKey, EntryHash, JournalEntry, JournalHead, JournalStore, Qualification,
-    Scope, SequencerLease, StoreError, StoreResult, encode_scope,
+    AppendOutcome, DedupKey, EntryHash, JournalEntry, JournalHead, JournalKind, JournalStore,
+    ObjectJournalIndex, Qualification, Scope, SequencerLease, StoreError, StoreResult,
+    encode_scope,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use rtk_proto::BrokerId;
@@ -36,15 +37,6 @@ const PROBE: &str = "_rtk_";
 /// The list of scopes, and the numbers of its versions: it only grows, so its length counts them.
 const SCOPES: &str = "scopes";
 const SCOPES_SERIES: &str = "scopes-revision";
-const PENDING: &str = "pending";
-const PENDING_SERIES: &str = "pending-revision";
-
-#[derive(Default, Serialize, Deserialize)]
-struct Pending {
-    revision: u64,
-    positions: BTreeMap<Scope, u64>,
-}
-
 const MAC_BYTES: usize = 32;
 const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
 /// The secret a journal's objects are authenticated with. The authority and the evidence journal
@@ -93,6 +85,7 @@ pub struct ObjectJournalStore<T> {
     retention_days: Option<u64>,
     clock: Arc<dyn rtk_env::Clock>,
     known: Arc<Mutex<Known>>,
+    index: Option<(JournalKind, Arc<dyn ObjectJournalIndex>)>,
 }
 
 /// Committed heads remembered at every multiple of this position.
@@ -150,6 +143,13 @@ where
     T: Fn(Request<Vec<u8>>) -> F + Send + Sync,
     F: Future<Output = StoreResult<Response<Vec<u8>>>> + Send,
 {
+    /// Bind serving writers and recovery readers to the same primary index.
+    /// Standalone journal tools without a primary fall back to the scope registry.
+    pub fn with_index(mut self, kind: JournalKind, index: Arc<dyn ObjectJournalIndex>) -> Self {
+        self.index = Some((kind, index));
+        self
+    }
+
     /// HTTPS and a real stale-ETag CAS probe are mandatory. Without deployment evidence
     /// this constructor remains LocalOnly; use `new_independent` for a C3 journal.
     pub async fn new(endpoint: &str, transport: T, key: ObjectKey) -> StoreResult<Self> {
@@ -172,6 +172,7 @@ where
             retention_days: None,
             clock: Arc::new(rtk_env::SystemClock),
             known: Arc::default(),
+            index: None,
         };
         // The probe has its own permanent reserved key; it is never a journal entry.
         let mut old = store
@@ -754,59 +755,6 @@ where
         }
         Err(StoreError::Unavailable)
     }
-    // The hint is durable before the head CAS. A crash in between may leave
-    // an extra candidate until that position is used, never an invisible commit.
-    async fn pending(&self) -> StoreResult<(Pending, Option<String>)> {
-        for _ in 0..8 {
-            let object = self.request(Method::GET, PENDING, None, None).await?;
-            let pending = if object.status == StatusCode::NOT_FOUND {
-                Pending::default()
-            } else if object.status.is_success() && object.tag.is_some() {
-                decode(&object.body)?
-            } else {
-                return Err(StoreError::Unavailable);
-            };
-            if self.latest(PENDING_SERIES, pending.revision).await? {
-                return Ok((pending, object.tag));
-            }
-        }
-        Err(StoreError::Unavailable)
-    }
-
-    async fn update_pending(
-        &self,
-        change: impl Fn(&mut BTreeMap<Scope, u64>) -> bool + Send,
-    ) -> StoreResult<()> {
-        for _ in 0..16 {
-            let (mut pending, tag) = self.pending().await?;
-            if !change(&mut pending.positions) {
-                return Ok(());
-            }
-            pending.revision = pending
-                .revision
-                .checked_add(1)
-                .ok_or(StoreError::Unavailable)?;
-            let condition = tag
-                .map(|t| ("if-match", t))
-                .unwrap_or(("if-none-match", "*".into()));
-            let result = self
-                .request(
-                    Method::PUT,
-                    PENDING,
-                    Some(encode(&pending)?),
-                    Some(condition),
-                )
-                .await?;
-            if result.status.is_success() {
-                return self.mark(PENDING_SERIES, pending.revision).await;
-            }
-            if result.status != StatusCode::PRECONDITION_FAILED {
-                return Err(StoreError::Unavailable);
-            }
-        }
-        Err(StoreError::Unavailable)
-    }
-
     async fn register_scope(&self, scope: Scope) -> StoreResult<()> {
         if self.known().registered.contains(&scope) {
             return Ok(());
@@ -850,30 +798,22 @@ where
         after: Option<Scope>,
         limit: usize,
     ) -> StoreResult<Vec<(Scope, Option<u64>)>> {
-        let (pending, _) = self.pending().await?;
-        Ok(pending
-            .positions
+        let Some((kind, index)) = &self.index else {
+            return Ok(crate::scope_page(self.scopes().await?, after, limit));
+        };
+        Ok(index
+            .page(*kind, after, limit)
+            .await?
             .into_iter()
-            .filter(|(scope, _)| after.is_none_or(|cursor| *scope > cursor))
-            .take(limit)
             .map(|(scope, position)| (scope, Some(position)))
             .collect())
     }
 
     async fn acknowledge_applications(&self, applied: &[(Scope, u64)]) -> StoreResult<()> {
-        self.update_pending(|positions| {
-            let before = positions.len();
-            for &(scope, position) in applied {
-                if positions
-                    .get(&scope)
-                    .is_some_and(|&wanted| wanted <= position)
-                {
-                    positions.remove(&scope);
-                }
-            }
-            positions.len() != before
-        })
-        .await
+        if let Some((kind, index)) = &self.index {
+            index.acknowledge(*kind, applied).await?;
+        }
+        Ok(())
     }
 
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
@@ -1014,15 +954,14 @@ where
             return Err(StoreError::Unavailable);
         }
         rtk_env::failpoint!("object.after_entry_put").map_err(|_| StoreError::Unavailable)?;
-        self.update_pending(|positions| {
-            let wanted = positions.entry(scope).or_default();
-            if *wanted >= position {
-                return false;
-            }
-            *wanted = position;
-            true
-        })
-        .await?;
+        // No head CAS until the primary can remember the work independently
+        // of the writer. A failed CAS may leave a redundant hint, never a commit.
+        if let Some((kind, index)) = &self.index {
+            index
+                .record(*kind, scope, position)
+                .await
+                .map_err(|_| StoreError::Unavailable)?;
+        }
         document.head = entry.head();
         match self.save_head(&document, tag).await {
             Ok(_) => Ok(AppendOutcome::Committed(entry.head())),

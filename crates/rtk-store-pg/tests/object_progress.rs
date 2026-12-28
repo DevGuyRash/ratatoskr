@@ -6,6 +6,7 @@ use rtk_store::{
     AppendOutcome, ApplyFuture, JournalApplier, JournalKind, JournalStore, ObjectJournalStore,
     ObjectKey, SequencerLease, StoreError, StoreResult,
 };
+use rtk_store_pg::{PostgresObjectIndex, PostgresPrimaryStore};
 use rtk_types::{Generation, SpaceId};
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -109,11 +110,12 @@ fn inert<'a, T: Send>(_: &'a mut T, _: &'a JournalEntry) -> ApplyFuture<'a> {
 }
 
 /// Independent scopes, each with one writer, at 20 ms for each request.
-async fn crowd(writers: u8, each: u64) -> (usize, Duration) {
+async fn crowd(index: Arc<PostgresObjectIndex>, writers: u8, each: u64) -> (usize, Duration) {
     let bucket = Bucket::default();
     let journal = ObjectJournalStore::new("https://bucket.test/j", bucket.transport(), key())
         .await
-        .unwrap();
+        .unwrap()
+        .with_index(JournalKind::Authority, index);
     for id in 0..writers {
         journal
             .advance_generation(space(id), lease().generation, lease().holder)
@@ -168,14 +170,38 @@ async fn crowd(writers: u8, each: u64) -> (usize, Duration) {
         start.elapsed(),
         bucket.requests.load(SeqCst)
     );
+    if failed == 0 {
+        let pending = journal.pending_applications(None, 128).await.unwrap();
+        assert_eq!(pending.len(), usize::from(writers));
+        assert!(pending.iter().all(|entry| entry.1 == Some(each)));
+        let applied: Vec<_> = (0..writers).map(|id| (space(id), each)).collect();
+        journal.acknowledge_applications(&applied).await.unwrap();
+        assert!(
+            journal
+                .pending_applications(None, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     (failed, slowest)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writers_of_different_scopes_do_not_refuse_each_other() {
+    let mut cluster = match rtk_testkit::PgCluster::start().await {
+        Ok(c) => c,
+        Err(skip) => return skip.report(),
+    };
+    let tls = support::TlsPools::configure(&mut cluster).await;
+    let db = cluster.create_database().await;
+    let _primary = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 4))
+        .await
+        .unwrap();
+    let index = Arc::new(PostgresObjectIndex(tls.pool(cluster.config(&db), 4)));
     let mut results = Vec::new();
     for (writers, each) in [(1, 10), (4, 10), (8, 10), (16, 10), (32, 1), (32, 5)] {
-        let (failed, slowest) = crowd(writers, each).await;
+        let (failed, slowest) = crowd(index.clone(), writers, each).await;
         results.push((writers, each, failed, slowest));
     }
     assert!(results.iter().all(|row| row.2 == 0), "{results:?}");
@@ -195,10 +221,9 @@ async fn a_restored_primary_takes_in_a_long_suffix_from_an_object_store() {
     let mut results = Vec::new();
     for length in [100_u64, 500] {
         let db = cluster.create_database().await;
-        let primary =
-            rtk_store_pg::PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 4))
-                .await
-                .unwrap();
+        let primary = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 4))
+            .await
+            .unwrap();
         let bucket = Bucket::default();
         let open = || ObjectJournalStore::new("https://bucket.test/j", bucket.transport(), key());
         let journal = open().await.unwrap();
@@ -236,7 +261,7 @@ async fn a_restored_primary_takes_in_a_long_suffix_from_an_object_store() {
                 &journal,
                 JournalKind::Authority,
                 scope,
-                &inert::<<rtk_store_pg::PostgresPrimaryStore as JournalApplier>::ApplyTxn>,
+                &inert::<<PostgresPrimaryStore as JournalApplier>::ApplyTxn>,
             )
             .await;
             let applied = primary
@@ -248,9 +273,102 @@ async fn a_restored_primary_takes_in_a_long_suffix_from_an_object_store() {
                 "PROBE length={length} start={start} took={:?} result={replayed:?} applied={applied}",
                 began.elapsed()
             );
-            results.push((length, start, applied));
+            results.push((length, start, applied, replayed.is_ok()));
         }
         bucket.delay.store(0, SeqCst);
     }
-    assert!(results.iter().all(|row| row.0 == row.2), "{results:?}");
+    assert!(
+        results.iter().all(|row| row.0 == row.2 && row.3),
+        "{results:?}"
+    );
+}
+
+/// The intent has to survive losing the primary after a head write. While
+/// disconnected a new append must stop short of committing an invisible head.
+#[tokio::test]
+async fn a_primary_outage_cannot_hide_an_object_commit() {
+    let mut cluster = match rtk_testkit::PgCluster::start().await {
+        Ok(c) => c,
+        Err(skip) => return skip.report(),
+    };
+    let tls = support::TlsPools::configure(&mut cluster).await;
+    let db = cluster.create_database().await;
+    let primary = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 1))
+        .await
+        .unwrap();
+    let bucket = Bucket::default();
+    let journal = ObjectJournalStore::new("https://bucket.test/j", bucket.transport(), key())
+        .await
+        .unwrap();
+    let index = |config| Arc::new(PostgresObjectIndex(tls.pool(config, 1)));
+    let kind = JournalKind::Authority;
+    let journal = journal.with_index(kind, index(cluster.config(&db)));
+    let id = SpaceId::from_bytes([1; 16]);
+    let scope = Scope::Space(id);
+    primary
+        .advance_generation(id, lease().generation, lease().holder)
+        .await
+        .unwrap();
+    journal
+        .advance_generation(scope, lease().generation, lease().holder)
+        .await
+        .unwrap();
+    // The individual requests finish promptly, but together take longer
+    // than the idle transaction limit. Only one apply connection is available.
+    bucket.delay.store(1000, SeqCst);
+    let began = Instant::now();
+    let AppendOutcome::Committed(head) = rtk_store::commit_journal_first(
+        &primary,
+        &journal,
+        kind,
+        lease(),
+        (scope, dedup(1, 1), vec![1]),
+        |_| Box::pin(async { Ok(()) }),
+        &inert::<<PostgresPrimaryStore as JournalApplier>::ApplyTxn>,
+    )
+    .await
+    .unwrap() else {
+        panic!("new entry")
+    };
+    bucket.delay.store(0, SeqCst);
+    assert!(began.elapsed() > Duration::from_secs(10));
+    assert_eq!(primary.applied_head(kind, scope).await.unwrap(), head);
+    drop(primary);
+    cluster.stop("primary").await;
+    assert!(journal.pending_applications(None, 1).await.is_err());
+    assert!(matches!(
+        journal
+            .append_cas(scope, 2, lease(), head.hash, dedup(1, 2), vec![2])
+            .await,
+        Err(StoreError::Unavailable)
+    ));
+    assert_eq!(journal.head(scope).await.unwrap(), head);
+
+    cluster.restart("primary").await;
+    let index = index(cluster.config(&db));
+    let journal = journal.with_index(kind, index.clone());
+    assert_eq!(
+        journal.pending_applications(None, 1).await.unwrap(),
+        vec![(scope, Some(1))]
+    );
+    journal
+        .append_cas(scope, 2, lease(), head.hash, dedup(1, 2), vec![2])
+        .await
+        .unwrap();
+    journal
+        .acknowledge_applications(&[(scope, 1)])
+        .await
+        .unwrap();
+    assert_eq!(
+        journal.pending_applications(None, 1).await.unwrap(),
+        vec![(scope, Some(2))]
+    );
+    assert!(
+        journal
+            .with_index(JournalKind::Evidence, index)
+            .pending_applications(None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

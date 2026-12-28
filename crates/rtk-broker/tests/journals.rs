@@ -2781,11 +2781,20 @@ async fn a_restored_broker_serves_after_a_slow_object_journal_catch_up() {
     }
     let head = journal.head(scope).await.unwrap();
     drop(journal);
+    // The restored primary has no live recovery hints. Startup must discover
+    // this entire scope from the journal and its witness.
+    let index = Arc::new(rtk_store_pg::PostgresObjectIndex(
+        pg.pool(&stores.primary, 4),
+    ));
     let broker = env
         .run(
             primary,
-            open("authority", true).await,
-            open("evidence", false).await,
+            open("authority", true)
+                .await
+                .with_index(rtk_store::JournalKind::Authority, index.clone()),
+            open("evidence", false)
+                .await
+                .with_index(rtk_store::JournalKind::Evidence, index),
             Start {
                 restored: true,
                 witnessed: Some(witnessed(&[head], &log_key(7))),

@@ -188,6 +188,7 @@ impl Client {
 pub(crate) async fn journals(
     config: &BrokerConfig,
     store: &ObjectStoreConfig,
+    index: Arc<dyn rtk_store::ObjectJournalIndex>,
     restored: bool,
     clock: Arc<dyn Clock>,
 ) -> BrokerResult<[impl JournalStore + Clone + 'static; 2]> {
@@ -247,7 +248,9 @@ pub(crate) async fn journals(
     };
     let endpoint = store.endpoint.trim_end_matches('/');
     let master = master_key(config, store, restored)?;
-    let open = |name: &str| {
+    let open = |kind: rtk_store::JournalKind| {
+        let name = kind.name();
+        let index = index.clone();
         let key = ObjectKey::new(Zeroizing::new(rtk_crypto::hmac_sha256(
             master.as_slice(),
             name.as_bytes(),
@@ -260,6 +263,7 @@ pub(crate) async fn journals(
         async move {
             ObjectJournalStore::new_independent(&endpoint, transport, key, deployment, clock)
                 .await
+                .map(|journal| journal.with_index(kind, index))
                 .map_err(|error| match error {
                     StoreError::Invalid(reason) => {
                         BrokerError::Config(format!("object store: {reason}"))
@@ -271,5 +275,8 @@ pub(crate) async fn journals(
                 })
         }
     };
-    Ok([open("authority").await?, open("evidence").await?])
+    Ok([
+        open(rtk_store::JournalKind::Authority).await?,
+        open(rtk_store::JournalKind::Evidence).await?,
+    ])
 }

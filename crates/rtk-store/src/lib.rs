@@ -195,6 +195,35 @@ impl StoreError {
 /// A shared result alias used by the storage interfaces.
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// Live recovery for an object journal (§19). The primary holds one pending
+/// position per journal and scope. This index is disposable on restore.
+pub trait ObjectJournalIndex: Send + Sync {
+    /// Commit the maximum requested position independently of the apply transaction.
+    fn record(&self, kind: JournalKind, scope: Scope, position: u64) -> ApplyFuture<'_>;
+    fn page(&self, kind: JournalKind, after: Option<Scope>, limit: usize) -> PendingPage<'_>;
+    /// Remove only positions covered by observed primary progress.
+    fn acknowledge<'a>(&'a self, kind: JournalKind, applied: &'a [(Scope, u64)])
+    -> ApplyFuture<'a>;
+}
+
+/// A page of pending positions in the index's own scope order.
+pub type PendingPage<'a> =
+    std::pin::Pin<Box<dyn Future<Output = StoreResult<Vec<(Scope, u64)>>> + Send + 'a>>;
+
+fn scope_page(
+    mut scopes: Vec<Scope>,
+    after: Option<Scope>,
+    limit: usize,
+) -> Vec<(Scope, Option<u64>)> {
+    scopes.sort_unstable();
+    scopes
+        .into_iter()
+        .filter(|s| after.is_none_or(|a| *s > a))
+        .take(limit)
+        .map(|scope| (scope, None))
+        .collect()
+}
+
 /// A storage implementation for an authority or execution-evidence journal.
 ///
 /// Implementations must make `append_cas` durable before returning `Committed`. The caller can
@@ -211,16 +240,7 @@ pub trait JournalStore: Send + Sync {
         after: Option<Scope>,
         limit: usize,
     ) -> impl Future<Output = StoreResult<Vec<(Scope, Option<u64>)>>> + Send {
-        async move {
-            let mut scopes = self.scopes().await?;
-            scopes.sort_unstable();
-            Ok(scopes
-                .into_iter()
-                .filter(|s| after.is_none_or(|a| *s > a))
-                .take(limit)
-                .map(|scope| (scope, None))
-                .collect())
-        }
+        async move { Ok(scope_page(self.scopes().await?, after, limit)) }
     }
     /// Retire only hints covered by observed primary progress. Startup recovery
     /// always uses the journal itself, including after restoring an older primary.
