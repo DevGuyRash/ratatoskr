@@ -504,8 +504,15 @@ pub(crate) fn enrolled(
     if let Some(binding) = crate::identity_ticket::binding_of(principal, presentation)
         && made_here(ctx, principal)? == Some(binding.statement.key)
     {
-        ctx.tx
-            .put(kind::SINGLETON, &registration(principal), &binding)?;
+        if presentation.ceremony.is_some() {
+            // Both issuers commit the human's first signer with the ticket.
+            // Keep that acknowledgment across an interrupted transcription.
+            ctx.tx
+                .put(kind::SINGLETON, RECORDED, &binding.statement.key)?;
+        } else {
+            ctx.tx
+                .put(kind::SINGLETON, &registration(principal), &binding)?;
+        }
     }
     if presentation.ceremony.is_some() {
         ctx.tx.put(kind::SINGLETON, FIRST_DEVICE, presentation)?;
