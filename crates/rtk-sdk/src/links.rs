@@ -753,10 +753,9 @@ fn authorize_creation(
     require_level(ctx.tx, declaration.level)?;
     crate::facts::require_fresh_in(ctx, declaration.space)?;
     let record = crate::space::load(ctx.tx, declaration.space)?;
-    // A link an agent makes is an effect of its own, and it makes none while this device may have
-    // missed a stop.
+    // A link an agent makes is an effect of its own.
     if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human
-        && crate::newcomer::may_be_behind(ctx.tx, declaration.space)?
+        && crate::andon::on_own_work(ctx, declaration.space)?.stop_execution
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -838,6 +837,7 @@ fn source_consent(
         &record,
         author,
         held.header.statement.thread,
+        true,
     )?;
     if crate::derivation::projection(ctx, reference.space, author)?
         .is_some_and(|projection| projection.value != rtk_proto::DerivativeValue::Allow)
@@ -875,7 +875,8 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             .filter(|held| held.reference() == *reference && held.has_content())
             .ok_or(Outcome::NotVisible)?;
         let per_principal = held.header.statement.burn_class.is_per_principal();
-        if per_principal || held.header.statement.kind == Kind::Secret {
+        // A control may name no ceiling although the space's ends it ([`crate::state_control`]).
+        if per_principal || matches!(held.header.statement.kind, Kind::Secret | Kind::Control) {
             return Err(Outcome::PolicyDenied.into());
         }
         crate::dispatch::retention_gate(ctx, *reference)?.map_err(SdkError::from)?;

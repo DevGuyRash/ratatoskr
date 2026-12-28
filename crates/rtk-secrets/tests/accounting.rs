@@ -304,7 +304,15 @@ fn sliding_rates_and_revocation_freshness() {
     let mut w = RateWindow::default();
     w.admit(rate, Timestamp::from_millis(0)).unwrap();
     w.admit(rate, Timestamp::from_millis(1)).unwrap();
-    assert!(w.admit(rate, Timestamp::from_millis(59_999)).is_err());
+    let refusal = w
+        .admit(rate, Timestamp::from_millis(59_999))
+        .unwrap_err()
+        .outcome();
+    assert_eq!(refusal.to_string(), "secret-use-denied: rate-limit");
+    assert_eq!(
+        "secret-use-denied: rate-limit".parse::<Outcome>().unwrap(),
+        refusal
+    );
     w.admit(rate, Timestamp::from_millis(60_000)).unwrap();
     // The window is full, whatever time a use names.
     assert!(w.admit(rate, Timestamp::from_millis(0)).is_err());

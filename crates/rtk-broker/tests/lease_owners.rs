@@ -147,6 +147,7 @@ async fn failed_journal_fence_leaves_no_renewing_owner() {
             space,
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(owner.id.principal),
+            retention: None,
         });
         let corr = owner.send_frames(vec![frame]).await[0];
         paused(&pause).await;

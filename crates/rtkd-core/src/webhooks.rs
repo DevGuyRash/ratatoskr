@@ -261,7 +261,7 @@ pub fn operation_descriptors() -> Result<Vec<rtk_policy::OperationDescriptor>> {
 }
 fn operation(stance: &Stance) -> &'static str {
     match stance {
-        Stance::AtMostOnce => "rtk.webhooks.egress.once",
+        Stance::AtMostOnce => crate::reconciler::WEBHOOK_ONCE,
         Stance::DuplicateTolerant => "rtk.webhooks.egress.tolerant",
         Stance::E2 { .. } => "rtk.webhooks.egress.keyed",
     }
@@ -1831,7 +1831,7 @@ fn answered(status: u16) -> CallResult {
     match status {
         200..=299 => CallResult::Done(response),
         // These say the sink did nothing.
-        400 | 401 | 403 | 404 | 410 | 413 | 422 => CallResult::Refused(response),
+        status if rtk_delivery::definite_refusal(status) => CallResult::Refused(response),
         _ => CallResult::Ambiguous(response),
     }
 }

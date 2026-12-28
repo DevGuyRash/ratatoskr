@@ -133,12 +133,14 @@ struct Waiting {
     proposal: Option<ProposalId>,
     approval: Option<AdmissionApproval>,
     decision: Option<Decision>,
-    /// A withdrawal sequenced before this time still counts during catch-up.
+    /// A withdrawal sequenced before this time still counts during catch-up, and when a member
+    /// hands over one that was missing.
     invited_until: Option<Timestamp>,
 }
 impl Waiting {
     /// A late collection must not reopen a refused device's earlier redemption.
-    /// A lapse matters until the space has caught up with the end of the invitation.
+    /// A lapse matters until the space has caught up with the end of the invitation, and as long as
+    /// a withdrawal may be missing.
     fn needed_after_exchange(&self, ctx: &Ctx<'_>) -> Result<bool> {
         if ctx.now >= ticket_end(ctx, &self.declaration)? {
             return Ok(false);
@@ -150,7 +152,8 @@ impl Waiting {
             return Ok(false);
         };
         let space = rtk_links::ticket::target_space(&self.declaration);
-        Ok(crate::receive::applied_until(ctx.tx, space)?.is_none_or(|at| at < until))
+        Ok(crate::missed::lacks_a_withdrawal(ctx.tx, space)?
+            || crate::receive::applied_until(ctx.tx, space)?.is_none_or(|at| at < until))
     }
 }
 /// When an exchange of the link `declaration` made is over: at the time the broker said, and with the

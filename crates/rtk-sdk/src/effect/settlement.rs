@@ -265,6 +265,37 @@ impl EffectRunner {
         Ok(true)
     }
 
+    /// Drop a legacy secret creation's sealed recovery copy after installation or
+    /// termination (§10.6). This changes no attempt, outcome, or reconciliation decision.
+    pub async fn forget_exchange_response(&self, space: SpaceId, request: RequestId) -> Result<()> {
+        let _guard = self.lock(space, request).await;
+        let device = self.endpoint.device();
+        self.endpoint
+            .run(move |ctx| {
+                let Some(mut log) = read_log(ctx, &log_key(space, request))? else {
+                    return Ok(());
+                };
+                if log
+                    .response
+                    .as_ref()
+                    .is_none_or(|response| response.body.is_empty())
+                    || standing(ctx, space, request)? != EffectStanding::Done
+                {
+                    return Ok(());
+                }
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if held.op != "secret.create"
+                    || held.requester != ctx.principal()?
+                    || held.header.statement.sender_device != device
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                log.show_answer(None);
+                persist_log(ctx, &mut log)
+            })
+            .await
+    }
+
     /// What this device holds of the response of an effect that happened.
     pub async fn done_response(
         &self,

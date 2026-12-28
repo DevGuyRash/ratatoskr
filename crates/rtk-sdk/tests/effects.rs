@@ -480,6 +480,19 @@ async fn effect_request(
     op: &str,
     amount: u32,
 ) -> RequestId {
+    let audience = Audience::ThreadSubscribers;
+    effect_request_to(alice, holders, a, space, op, amount, audience).await
+}
+
+async fn effect_request_to(
+    alice: &Member,
+    holders: &[&Member],
+    a: &BrokerClient,
+    space: SpaceId,
+    op: &str,
+    amount: u32,
+    audience: Audience,
+) -> RequestId {
     let info = alice.endpoint.space_info(space).await.unwrap();
     let capability = alice
         .endpoint
@@ -504,7 +517,7 @@ async fn effect_request(
                 .now()
                 .saturating_add(DurationMs::from_hours(1)),
             parent: None,
-            audience: Audience::ThreadSubscribers,
+            audience,
             wake: WakeLevel::Normal,
             wake_targets: holders.iter().map(|m| m.principal).collect(),
         })
@@ -838,14 +851,41 @@ async fn an_agent_executes_its_own_request_and_not_its_delegates_unlisted_one() 
 }
 
 /// A team space where Bob and Carol both hold Alice's requests; Carol is the replacement.
-async fn takeover(op: &str, target: impl Fn(&ExternalFake) -> EffectTarget, mode: ExternalMode) {
+/// What happens between the first executor's end and the work of its replacement.
+#[derive(Clone, Copy, PartialEq)]
+enum Between {
+    Nothing,
+    /// The first executor recorded the outcome before it stopped.
+    Recorded,
+    /// The answer to the first lookup is lost.
+    LostLookup,
+    /// Before anybody takes the request, the replacement misses a limit on another one for good, is let
+    /// into the space again and takes this one up no more.
+    RefusedFirst,
+    /// The replacement misses a limit on the request for good and is let into the space again.
+    Return,
+    /// The same, and the first executor died before its call.
+    ReturnUncalled,
+}
+impl Between {
+    fn returns(self) -> bool {
+        matches!(self, Between::Return | Between::ReturnUncalled)
+    }
+}
+
+async fn takeover(
+    op: &str,
+    target: impl Fn(&ExternalFake) -> EffectTarget,
+    mode: ExternalMode,
+    between: Between,
+) {
     // The clock starts behind real time so leases can expire without running ahead of the
     // system clock OpenMLS checks lifetimes against.
     let start = SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis();
     let clock = ManualClock::new(Timestamp::from_millis(start));
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
-    takeover_at(&pki, &clock, &broker, op, target, mode, "executor.pb3").await;
+    takeover_at(&pki, &clock, &broker, op, target, mode, between).await;
 }
 
 async fn takeover_at<P, J>(
@@ -855,12 +895,12 @@ async fn takeover_at<P, J>(
     op: &str,
     target: impl Fn(&ExternalFake) -> EffectTarget,
     mode: ExternalMode,
-    boundary: &str,
+    between: Between,
 ) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
-    let transient_lookup = boundary == "lost lookup";
+    let transient_lookup = between == Between::LostLookup;
     if op == CHARGE_E2 {
         broker.serve_evidence();
     }
@@ -904,14 +944,51 @@ async fn takeover_at<P, J>(
         .unwrap();
     let request = effect_request(&alice, &[&bob, &carol], &a, space, op, 7).await;
 
+    let mut others = Vec::new();
+    if between == Between::RefusedFirst {
+        for amount in 8..11 {
+            others.push(effect_request(&alice, &[&bob, &carol], &a, space, op, amount).await);
+        }
+        c.close().await;
+        miss_a_limit(pki, broker, (&alice, &a), &carol, (space, others[0])).await;
+        c = BrokerClient::start(carol.endpoint.clone(), connector());
+        c.connected(WAIT).await.unwrap();
+        let_in_again((&alice, &a), &carol, space).await;
+        released(&carol, space).await;
+        // Carol speaks for herself, and Alice reads that nobody knows what became of it.
+        for refused in others.iter().copied().chain([request]) {
+            eventually(&alice.endpoint, || async {
+                assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+                carol.endpoint.drive_rejoin(&c).await.unwrap();
+                answer(&alice, space, refused).await.is_some()
+            })
+            .await;
+            assert_eq!(answer(&alice, space, refused).await, UNKNOWN);
+            assert_eq!(outcome_of(&alice, space, refused).await, UNKNOWN);
+        }
+        // Of the first the journal says nothing. For the second the server marks that something is missing
+        // from the journal, and of the third a person says that it is done.
+        broker.mark_evidence_gap(others[1]);
+        let done = Resolution::ConfirmedDone;
+        reconcile(&alice, &a, space, others[2], done).await.unwrap();
+        let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().epoch == epoch
+        })
+        .await;
+        let growth = bob.endpoint.acknowledge_membership(space, None);
+        growth.await.unwrap();
+    }
+
     // Bob claims and runs; he dies after the call and before recording its outcome.
     let runner = EffectRunner::new(bob.endpoint.clone());
     runner
         .claim(&b, space, request, Generation(1))
         .await
         .unwrap();
+    let mut b = Some(b);
     if transient_lookup {
-        b.close().await;
+        b.take().unwrap().close().await;
         crash_executor(
             (&bob, pki.now()),
             (space, request),
@@ -924,12 +1001,18 @@ async fn takeover_at<P, J>(
         .await;
         broker.replay_evidence(&carol.endpoint, space).await;
     } else {
-        failpoints::set(boundary, Action::Error);
-        assert!(runner.run(&b, space, request, &system).await.is_err());
-        failpoints::remove(boundary);
-        b.close().await;
+        let end = match between {
+            Between::ReturnUncalled => "executor.pb2",
+            Between::Recorded => "executor.pb4",
+            _ => "executor.pb3",
+        };
+        failpoints::set(end, Action::Error);
+        let sent = b.as_ref().unwrap();
+        assert!(runner.run(sent, space, request, &system).await.is_err());
+        failpoints::remove(end);
     }
-    assert_eq!(fake.counts().performed, 1);
+    let performed = u64::from(between != Between::ReturnUncalled);
+    assert_eq!(fake.counts().performed, performed);
     let mut replacement = EffectRunner::new(carol.endpoint.clone());
     // Carol has Bob's sealed attempt copy.
     eventually(&carol.endpoint, || async {
@@ -941,10 +1024,54 @@ async fn takeover_at<P, J>(
             == 1
     })
     .await;
+    if let Some(b) = b {
+        b.close().await;
+    }
+
+    if between.returns() {
+        c.close().await;
+        miss_a_limit(pki, broker, (&alice, &a), &carol, (space, request)).await;
+        c = BrokerClient::start(carol.endpoint.clone(), connector());
+        c.connected(WAIT).await.unwrap();
+        let_in_again((&alice, &a), &carol, space).await;
+        // Bob is back for a moment and says what the state is, but does not go on with his work.
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        released(&carol, space).await;
+        b.close().await;
+    }
 
     // Bob's lease runs out; Carol takes the claim at the next fencing generation.
     clock.advance(DurationMs::from_mins(11));
     carol.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    if between == Between::RefusedFirst {
+        // Bob's claim of the one he began lapsed. Whatever Alice reads of the journal, before the requests are
+        // over and after, she is not told to ask for one of them again.
+        eventually(&alice.endpoint, || async {
+            let seen = alice.endpoint.request_snapshot(space, request).await;
+            seen.unwrap().unwrap().claim.is_some()
+        })
+        .await;
+        for cancelled in [false, true] {
+            for asked in others.iter().copied().filter(|_| cancelled) {
+                let cancel = rtk_delivery::SafetyCommand::Cancel {
+                    request: asked,
+                    cleanup: Vec::new(),
+                    reason: "nobody knows".into(),
+                };
+                let cancel = alice.endpoint.safety_control(space, cancel).await.unwrap();
+                a.wait_accepted(cancel, WAIT).await.unwrap();
+                assert_ne!(outcome_of(&alice, space, asked).await, STALE);
+            }
+            clock.advance(DurationMs::from_secs(1));
+            a.synchronize_evidence(space).await.unwrap();
+            alice.endpoint.drive_rejoin(&a).await.unwrap();
+            for asked in others.iter().copied() {
+                assert_ne!(outcome_of(&alice, space, asked).await, STALE);
+                assert_eq!(answer(&alice, space, asked).await, UNKNOWN);
+            }
+            assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
+        }
+    }
     replacement
         .claim(&c, space, request, Generation(2))
         .await
@@ -965,8 +1092,11 @@ async fn takeover_at<P, J>(
         c.connected(WAIT).await.unwrap();
         replacement = EffectRunner::new(carol.endpoint.clone());
     }
+    if between == Between::ReturnUncalled {
+        broker.replay_evidence(&carol.endpoint, space).await;
+    }
     let outcome = replacement.run(&c, space, request, &system).await.unwrap();
-    if boundary == "executor.pb4" {
+    if between == Between::Recorded {
         // The sealed details may not have come here. The key finds the answer then.
         let EffectOutcome::Done { response, result } = outcome else {
             panic!("{outcome:?}")
@@ -982,9 +1112,34 @@ async fn takeover_at<P, J>(
         return;
     }
     let repeated = op == CHARGE_E2 && mode == ExternalMode::NonConforming;
-    assert_eq!(fake.counts().performed, 1 + u64::from(repeated));
+    assert_eq!(fake.counts().performed, performed + u64::from(repeated));
     assert_eq!(fake.counts().duplicates, u64::from(repeated));
+    if between.returns() {
+        assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+        assert_ne!(answer(&alice, space, request).await, STALE);
+    }
     match op {
+        _ if between == Between::ReturnUncalled => {
+            // The other system knows nothing of it. That is no leave to try again for a request that
+            // may have been withdrawn, and a reconciler says what holds.
+            assert_eq!(outcome, EffectOutcome::OutcomeUnknown { reason: None });
+            assert_eq!(fake.counts().lookups, 1);
+            let not_done = Resolution::ConfirmedNotDone;
+            reconcile(&alice, &a, space, request, not_done)
+                .await
+                .unwrap();
+            // Now Carol answers. Asked again, it would be another effect.
+            eventually(&alice.endpoint, || async {
+                assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+                answer(&alice, space, request).await.is_some()
+            })
+            .await;
+            assert_eq!(answer(&alice, space, request).await, UNKNOWN);
+            assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
+            let refused = replacement.run(&c, space, request, &system).await;
+            assert!(!matches!(refused, Ok(EffectOutcome::Done { .. })));
+            assert_eq!(fake.counts().requests, 0);
+        }
         CHARGE_E2 => {
             // E2: the same `ext_key` finds the outcome by lookup, and Carol completes it.
             assert!(matches!(outcome, EffectOutcome::Done { .. }));
@@ -1049,17 +1204,138 @@ async fn takeover_at<P, J>(
             // E3 `at-most-once`: Bob's journaled attempt has no outcome, and his sealed copy is
             // not the journal, so the step is `outcome-unknown: evidence-gap` for the
             // reconciler; Carol never calls again.
-            assert_eq!(
-                outcome,
-                EffectOutcome::OutcomeUnknown {
-                    reason: Some(rtk_types::UnknownReason::EvidenceGap)
-                }
-            );
+            let reason = Some(UnknownReason::EvidenceGap);
+            assert_eq!(outcome, EffectOutcome::OutcomeUnknown { reason });
             assert_eq!(fake.counts().requests, 1);
         }
     }
     a.close().await;
     c.close().await;
+}
+
+const UNKNOWN: Option<Outcome> = Some(Outcome::OutcomeUnknown { reason: None });
+const STALE: Option<Outcome> = Some(Outcome::EpochStale);
+/// What `alice` reads of her `request`.
+async fn outcome_of(alice: &Member, space: SpaceId, request: RequestId) -> Option<Outcome> {
+    let seen = alice.endpoint.request_snapshot(space, request).await;
+    seen.unwrap().unwrap().outcome
+}
+
+/// What became of `alice`'s `request` by the word of whoever answered it, or nothing.
+async fn answer(alice: &Member, space: SpaceId, request: RequestId) -> Option<Outcome> {
+    let seen = alice.endpoint.request_snapshot(space, request).await;
+    let work = seen.unwrap().unwrap().message;
+    match alice.endpoint.request_result(space, request).await.unwrap() {
+        Some(ResultStatus::Failed(outcome)) => Some(outcome),
+        Some(ResultStatus::Completed) => None,
+        None => alice.endpoint.denial(work).await.unwrap(),
+    }
+}
+
+/// Alice limits `request`, and `device`, whose client is stopped, goes on without having read that. Then
+/// somebody joins, so no copy closes the gap any more.
+async fn miss_a_limit<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+    (alice, a): (&Member, &BrokerClient),
+    device: &Member,
+    (space, request): (SpaceId, RequestId),
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    broker.serve_evidence();
+    let limits = [rtk_policy::Constraint::Named("not any more".into())].into();
+    let less = alice
+        .endpoint
+        .add_request_constraints(space, request, limits);
+    let missing = a.wait_accepted(less.await.unwrap(), WAIT).await.unwrap();
+    let dave = Member::enroll(pki, 58, PrincipalKind::Human).await;
+    introduce(alice, &dave).await;
+    introduce(device, &dave).await;
+    let d = BrokerClient::start(dave.endpoint.clone(), broker.connector());
+    d.connected(WAIT).await.unwrap();
+    common::join(pki, alice, a, &dave, space).await;
+    d.close().await;
+    let from = device.endpoint.space_info(space).await.unwrap().cursor;
+    for mut item in broker.log(space).await {
+        let seq = item.annotation.statement.seq;
+        if seq > from {
+            if seq == missing {
+                item.mls.clear();
+            }
+            device.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    common::confirm_growth(device, space).await;
+}
+
+/// `device` is let in again after that.
+async fn let_in_again((alice, a): (&Member, &BrokerClient), device: &Member, space: SpaceId) {
+    eventually(&device.endpoint, || async {
+        let asked = device.endpoint.rejoin_request(space, alice.principal);
+        asked.await.is_ok()
+    })
+    .await;
+    let request = device.endpoint.rejoin_request(space, alice.principal);
+    let pending = alice.endpoint.readmit(request.await.unwrap()).await;
+    let pending = pending.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    eventually(&device.endpoint, || async {
+        let info = device.endpoint.space_info(space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Contradicted
+    })
+    .await;
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    device.endpoint.accept_welcome(welcome).await.unwrap();
+    common::confirm_growth(device, space).await;
+}
+
+/// Somebody who lacks nothing agreed with the state `device` was handed, and it works again.
+async fn released(device: &Member, space: SpaceId) {
+    eventually(&device.endpoint, || async {
+        !device.endpoint.space_info(space).await.unwrap().agents_held
+    })
+    .await;
+}
+
+const KEEPS_KEYS: ExternalMode = ExternalMode::Conforming {
+    retention: Duration::from_secs(30 * 24 * 3600),
+};
+
+/// Asked again, the charge would be another effect with another key, which the other system does not
+/// recognize. So the outcome of the first is looked up although the request is old (§10.3, §10.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_executor_that_returned_finds_an_e2_outcome_without_duplicating_it() {
+    let _serial = FAILPOINTS.lock().await;
+    let between = Between::Return;
+    Box::pin(takeover(CHARGE_E2, e2_target, KEEPS_KEYS, between)).await;
+}
+
+/// A device that was let in again takes up nothing old, and cannot say what others did. So nobody is told
+/// to ask for an effect outside again, whatever is known of it, and each happens once at most (§10.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_is_told_to_ask_for_an_effect_outside_again() {
+    let _serial = FAILPOINTS.lock().await;
+    let first = Between::RefusedFirst;
+    Box::pin(takeover(CHARGE_E2, e2_target, KEEPS_KEYS, first)).await;
+    let forgets = ExternalMode::NonConforming;
+    Box::pin(takeover(NOTIFY_E3, e3_target, forgets, first)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_executor_that_returned_hands_an_unknown_e3_outcome_to_the_reconciler() {
+    let _serial = FAILPOINTS.lock().await;
+    let (mode, between) = (ExternalMode::NonConforming, Between::Return);
+    Box::pin(takeover(NOTIFY_E3, e3_target, mode, between)).await;
+}
+
+/// Looking an outcome up starts nothing, also where the other system says that it knows of none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_executor_that_returned_does_not_try_an_old_effect_again() {
+    let _serial = FAILPOINTS.lock().await;
+    let between = Between::ReturnUncalled;
+    Box::pin(takeover(CHARGE_E2, e2_target, KEEPS_KEYS, between)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1071,6 +1347,7 @@ async fn a_replacement_executor_finds_an_e2_outcome_by_lookup_without_duplicatin
         ExternalMode::Conforming {
             retention: Duration::from_secs(30 * 24 * 3600),
         },
+        Between::Nothing,
     )
     .await;
 }
@@ -1078,7 +1355,8 @@ async fn a_replacement_executor_finds_an_e2_outcome_by_lookup_without_duplicatin
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_reports_the_duplicate_when_the_provider_forgot_its_key() {
     let _serial = FAILPOINTS.lock().await;
-    takeover(CHARGE_E2, e2_target, ExternalMode::NonConforming).await;
+    let forgets = ExternalMode::NonConforming;
+    takeover(CHARGE_E2, e2_target, forgets, Between::Nothing).await;
 }
 
 /// §19 step 4. Restoring a missing journal reopens lookup, never a POST.
@@ -1300,7 +1578,8 @@ async fn a_replacement_reports_tolerated_e3_duplicates_unless_restore_requires_c
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_executor_hands_an_unknown_e3_outcome_to_the_reconciler() {
     let _serial = FAILPOINTS.lock().await;
-    takeover(NOTIFY_E3, e3_target, ExternalMode::NonConforming).await;
+    let (mode, between) = (ExternalMode::NonConforming, Between::Nothing);
+    takeover(NOTIFY_E3, e3_target, mode, between).await;
 }
 
 // The HTTPS lookup reaches the provider, but its answer is lost at the adapter boundary.
@@ -1343,7 +1622,7 @@ async fn a_replacement_delivers_the_answer_of_an_effect_the_journal_shows_as_don
         ExternalMode::Conforming {
             retention: Duration::from_secs(30 * 24 * 3600),
         },
-        "executor.pb4",
+        Between::Recorded,
     ))
     .await;
 }
@@ -1365,7 +1644,7 @@ async fn an_e2_replacement_resumes_after_a_lost_lookup_on_sqlite() {
         ExternalMode::Conforming {
             retention: Duration::from_secs(30 * 24 * 3600),
         },
-        "lost lookup",
+        Between::LostLookup,
     ))
     .await;
 }
@@ -1389,7 +1668,7 @@ async fn an_e2_replacement_resumes_after_a_lost_lookup_on_postgresql() {
         ExternalMode::Conforming {
             retention: Duration::from_secs(30 * 24 * 3600),
         },
-        "lost lookup",
+        Between::LostLookup,
     ))
     .await;
 }
@@ -2870,6 +3149,53 @@ async fn approval_revocation_stops_before_commit_and_reports_false_after_commit(
     t.a.close().await;
     t.b.close().await;
     t.c.close().await;
+}
+
+/// Carol approved, and her device was let into the space again. For Bob, who executes and was never away,
+/// her approval still counts, so she can still take it back (§6.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_returned_can_still_take_an_approval_back() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(364, PrincipalKind::Human).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, KEEPS_KEYS).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+    let holders = [&t.bob, &t.carol];
+    let other = effect_request(&t.alice, &holders, &t.a, t.space, CHARGE_E2, 5).await;
+    let request = effect_request(&t.alice, &holders, &t.a, t.space, DEPLOY_E2, 6).await;
+    let runner = EffectRunner::new(t.bob.endpoint.clone());
+    let claimed = runner.claim(&t.b, t.space, request, Generation(1)).await;
+    claimed.unwrap();
+    let carol = &t.carol.endpoint;
+    let ask = carol.approval_request(t.space, request).await.unwrap();
+    let until = t.pki.now().saturating_add(DurationMs::from_mins(20));
+    let approval = carol.approve(ask, ApprovalDecision::Approve, until);
+    let approval = approval.await.unwrap();
+    t.c.wait_accepted(approval, WAIT).await.unwrap();
+    let approval = carol.sent_ref(approval).await.unwrap();
+
+    t.c.close().await;
+    let alice = (&t.alice, &t.a);
+    miss_a_limit(&t.pki, &t.broker, alice, &t.carol, (t.space, other)).await;
+    let c = BrokerClient::start(carol.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    let_in_again(alice, &t.carol, t.space).await;
+    released(&t.carol, t.space).await;
+
+    assert!(carol.revoke_approval(approval, &c).await.unwrap());
+    let tip = carol.space_info(t.space).await.unwrap().cursor;
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= tip
+    })
+    .await;
+    common::confirm_growth(&t.bob, t.space).await;
+    let ran = runner.run(&t.b, t.space, request, &system).await;
+    assert_eq!(ran.unwrap_err().outcome(), Outcome::PolicyDenied);
+    assert_eq!(fake.counts().requests, 0);
+    t.a.close().await;
+    t.b.close().await;
+    c.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4368,6 +4694,293 @@ async fn an_inbox_names_the_unknown_effect_of_whoever_took_a_request_over() {
     t.c.close().await;
 }
 
+/// Bob declines, by the call for that or by a message he puts together himself.
+async fn decline(
+    t: &Team,
+    request: RequestId,
+    generation: Generation,
+    by_hand: bool,
+) -> rtk_sdk::Result<rtk_sdk::OutboxId> {
+    let bob = &t.bob.endpoint;
+    let thread = bob.space_info(t.space).await.unwrap().main_thread;
+    if !by_hand {
+        return bob
+            .release_claim(t.space, thread, request, generation)
+            .await;
+    }
+    let note = "no".into();
+    let payload = rtk_proto::Payload::Progress(rtk_proto::ProgressPayload { request, note });
+    let mut compose = rtk_sdk::Compose::new(t.space, thread, payload);
+    compose.state_change = Some((rtk_proto::StateChange::Decline, generation));
+    compose.request = Some(rtk_sdk::RequestHeader {
+        request_id: request,
+        parent: None,
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
+    bob.send(compose).await
+}
+
+/// Bob alone may do it, so his decline would tell Alice that nobody was willing (§12.9), and she would
+/// ask for the effect again under another key. After a call that may have acted he keeps the claim, and
+/// the ways that exist go on: he delivers the result he has, or a reconciler settles what is unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_may_have_acted_outside_does_not_give_the_request_back() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4181, PrincipalKind::Agent).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    let unknown = Outcome::OutcomeUnknown { reason: None };
+    let asks = async |tag| {
+        let only = Audience::Principals([t.bob.principal].into());
+        let to = [&t.bob];
+        let request = effect_request_to(&t.alice, &to, &t.a, t.space, NOTIFY_E3, tag, only).await;
+        let claimed = bob.claim(&t.b, t.space, request, Generation(1)).await;
+        claimed.unwrap();
+        request
+    };
+    // What Bob's device answers, and what Alice reads once she has seen a decline it let out.
+    let gives_back = async |request, by_hand| {
+        let id = decline(&t, request, Generation(1), by_hand).await;
+        if let Ok(id) = &id {
+            let seq = t.b.wait_accepted(*id, WAIT).await.unwrap();
+            eventually(&t.alice.endpoint, || async {
+                let info = t.alice.endpoint.space_info(t.space).await.unwrap();
+                info.cursor >= seq
+            })
+            .await;
+        }
+        let read = outcome_of(&t.alice, t.space, request).await;
+        (id.map(drop).map_err(|error| error.outcome()), read)
+    };
+    let interrupted = async |request, boundary| {
+        failpoints::set(boundary, Action::Error);
+        assert!(bob.run(&t.b, t.space, request, &system).await.is_err());
+        failpoints::remove(boundary);
+    };
+
+    // The answer was lost, then written down but not handed over.
+    let lost = asks(11).await;
+    interrupted(lost, "executor.pb3").await;
+    let kept = asks(12).await;
+    interrupted(kept, "executor.pb4").await;
+    assert_eq!(fake.counts().performed, 2);
+    for request in [lost, kept] {
+        for by_hand in [true, false] {
+            let (given, read) = gives_back(request, by_hand).await;
+            assert_ne!(read, Some(Outcome::NoWillingExecutor), "it was done");
+            assert_eq!(given, Err(unknown.clone()));
+        }
+    }
+
+    let done = bob.run(&t.b, t.space, kept, &system).await.unwrap();
+    assert!(matches!(done, EffectOutcome::Done { .. }), "{done:?}");
+    let after = bob.run(&t.b, t.space, lost, &system).await.unwrap();
+    assert_eq!(after, EffectOutcome::OutcomeUnknown { reason: None });
+    assert_eq!(gives_back(lost, false).await.0, Err(unknown));
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    eventually(&t.alice.endpoint, || async {
+        !alice
+            .known_attempts(t.space, lost)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    // The server shows no evidence here, so a person confirms what the reconciler says.
+    let settled = reconcile(&t.alice, &t.a, t.space, lost, Resolution::ConfirmedDone).await;
+    settled.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        let run = bob.run(&t.b, t.space, lost, &system).await;
+        matches!(run, Ok(EffectOutcome::Done { .. }))
+    })
+    .await;
+    assert_eq!(fake.counts().performed, 2);
+
+    // What definitely did not happen holds nobody.
+    let refused = asks(13).await;
+    fake.queue(Disposition::FailBefore(422));
+    interrupted(refused, "executor.pb4").await;
+    let nobody = (Ok(()), Some(Outcome::NoWillingExecutor));
+    assert_eq!(gives_back(refused, true).await, nobody);
+    assert_eq!(fake.counts().performed, 2);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// Its calls end as listed, and it never reaches anything.
+struct Ends(
+    ExternalDeclaration,
+    std::sync::Mutex<Vec<rtk_sdk::CallResult>>,
+);
+impl rtk_sdk::ExternalSystem for Ends {
+    fn declaration(&self) -> ExternalDeclaration {
+        self.0
+    }
+    fn target(&self) -> &str {
+        "https://nowhere.example"
+    }
+    async fn call(&self, _: &rtk_sdk::EffectPermit, _: &str, _: &[u8]) -> rtk_sdk::CallResult {
+        self.1.lock().unwrap().remove(0)
+    }
+    async fn lookup(&self, _: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        rtk_sdk::LookupAnswer::Unknown
+    }
+}
+
+/// Two calls of Bob's provably never left his device, and the copies of both attempts came back to him.
+/// He gives the request back all the same. He does not where the first of two may have acted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_never_left_twice_is_given_back() {
+    use rtk_sdk::CallResult::{Ambiguous, NotSent};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4201, PrincipalKind::Agent).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    let tolerant = ExternalDeclaration {
+        durable_external_keys: false,
+        external_lookup: false,
+        external_retention: DurationMs::ZERO,
+        duplicate_tolerant: true,
+    };
+    let lost = ExternalResponse {
+        status: None,
+        body: Vec::new(),
+    };
+    for (tag, first, given) in [
+        (21, NotSent, Ok(())),
+        (
+            22,
+            Ambiguous(lost),
+            Err(Outcome::OutcomeUnknown { reason: None }),
+        ),
+    ] {
+        let request = effect_request(&t.alice, &[&t.bob], &t.a, t.space, PING_E3, tag).await;
+        let claimed = bob.claim(&t.b, t.space, request, Generation(1)).await;
+        claimed.unwrap();
+        let system = Ends(tolerant, std::sync::Mutex::new(vec![first, NotSent]));
+        while !system.1.lock().unwrap().is_empty() {
+            let ran = bob.run(&t.b, t.space, request, &system).await;
+            assert_eq!(ran.unwrap_err().outcome(), Outcome::TargetUnavailable);
+        }
+        eventually(&t.bob.endpoint, || async {
+            let known = bob.known_attempts(t.space, request).await.unwrap();
+            known.len() == 2
+        })
+        .await;
+        // The copies come back in the order they were sent, before the next thing Bob says.
+        let thread = t
+            .bob
+            .endpoint
+            .space_info(t.space)
+            .await
+            .unwrap()
+            .main_thread;
+        let said = t.bob.endpoint.send_text(t.space, thread, "tried".into());
+        t.b.wait_accepted(said.await.unwrap(), WAIT).await.unwrap();
+        let back = decline(&t, request, Generation(1), false).await;
+        assert_eq!(back.map(drop).map_err(|error| error.outcome()), given);
+    }
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// Whoever executes says `epoch-stale`, by a result or by setting the request aside as undeliverable.
+/// Wherever Alice reads that of an effect outside, also in what her agent is handed, it says that nobody
+/// knows what became of it: asked again, it could happen twice (§10.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_that_is_handed_out_asks_for_an_effect_outside_again() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4211, PrincipalKind::Agent).await;
+    let (alice, bob) = (&t.alice.endpoint, &t.bob.endpoint);
+    let once = rtk_delivery::RetryPolicy::webhook(4, 1).unwrap();
+    retry::set_retry_policy(&t.bob, once);
+    let runner = EffectRunner::new(bob.clone());
+    let stale = Outcome::EpochStale;
+    for (tag, op, read) in [
+        (31, CHARGE_E2, Outcome::OutcomeUnknown { reason: None }),
+        (32, "send", stale.clone()),
+    ] {
+        let failed = ResultStatus::Failed(stale.clone());
+        let request = effect_request(&t.alice, &[&t.bob], &t.a, t.space, op, tag).await;
+        let claimed = runner.claim(&t.b, t.space, request, Generation(1)).await;
+        claimed.unwrap();
+        let thread = bob.space_info(t.space).await.unwrap().main_thread;
+        let result = bob.send_result(t.space, thread, request, failed, Vec::new());
+        let result = result.await.unwrap();
+        t.b.wait_accepted(result, WAIT).await.unwrap();
+        let result = bob.sent_ref(result).await.unwrap();
+        eventually(alice, || async {
+            let ended = alice.request_result(t.space, request).await.unwrap();
+            ended.is_some()
+        })
+        .await;
+        let handed = alice.dispatch(result).await.unwrap();
+        let rtk_proto::DispatchPayload::Content(rtk_proto::Payload::Result(handed)) =
+            handed.message_value.payload()
+        else {
+            panic!("a result")
+        };
+        assert_eq!(handed.status, ResultStatus::Failed(read.clone()), "{op}");
+
+        let aside = effect_request(&t.alice, &[&t.bob], &t.a, t.space, op, tag + 10).await;
+        let claimed = runner.claim(&t.b, t.space, aside, Generation(1)).await;
+        claimed.unwrap();
+        bob.begin_handling(t.space, aside).await.unwrap();
+        let reported = bob.report_handling(t.space, aside, Generation(1), Some(stale.clone()));
+        let row = reported.await.unwrap();
+        assert_eq!(row.state(), rtk_delivery::DeliveryState::Quarantined);
+        eventually(alice, || async {
+            let seen = alice.request_snapshot(t.space, aside).await.unwrap();
+            seen.unwrap().state == rtk_delivery::RequestState::OperationallyClosed
+        })
+        .await;
+        assert_eq!(
+            outcome_of(&t.alice, t.space, aside).await,
+            Some(read),
+            "{op}"
+        );
+    }
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// The decline is on its way and the server has not taken it. The claim still stands on Bob's device, and
+/// nothing begins under it any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_that_is_being_given_back_begins_no_effect() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4191, PrincipalKind::Agent).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let request = effect_request(&t.alice, &[&t.bob], &t.a, t.space, NOTIFY_E3, 14).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    let claimed = bob.claim(&t.b, t.space, request, Generation(1)).await;
+    claimed.unwrap();
+    t.b.stop().await.unwrap();
+    decline(&t, request, Generation(1), false).await.unwrap();
+    // Nor does a decline of a claim that Bob doesn't hold bring this one back.
+    for by_hand in [true, false] {
+        let other = decline(&t, request, Generation(2), by_hand).await;
+        assert_eq!(other.unwrap_err().outcome(), Outcome::Fenced);
+    }
+    let refused = bob.run(&t.b, t.space, request, &system).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::Fenced);
+    assert!(bob.attempts(t.space, request).await.unwrap().is_empty());
+    assert_eq!(fake.counts().requests, 0);
+    t.a.close().await;
+    t.c.close().await;
+}
+
 /// Bob's one attempt at an E3 effect whose answer cannot be told, with the journal Alice's device
 /// can replay.
 async fn unknown_effect(t: &Team, tag: u32) -> (RequestId, rtk_types::AttemptId) {
@@ -4811,8 +5424,15 @@ async fn a_second_restore_at_the_same_time_repeats_no_call_either() {
     p.b.wait_accepted(sent, WAIT).await.unwrap();
 
     p = restored(p, &snapshot).await;
+    // What was asked before that has to be asked again.
+    for member in [&p.alice, &p.bob] {
+        common::confirm_growth(member, p.space).await;
+    }
+    p.request = effect_request(&p.alice, &[&p.bob], &p.a, p.space, NOTIFY_E3, 10).await;
 
     let runner = EffectRunner::new(p.bob.endpoint.clone());
+    let claimed = runner.claim(&p.b, p.space, p.request, Generation(1));
+    claimed.await.unwrap();
     failpoints::set("executor.pb1", Action::Error);
     let logged = runner.run(&p.b, p.space, p.request, &system).await;
     failpoints::remove("executor.pb1");
@@ -7460,4 +8080,175 @@ async fn a_late_success_of_an_earlier_attempt_is_not_reported_as_a_failure() {
     t.a.close().await;
     t.b.close().await;
     t.c.close().await;
+}
+
+// §7.11 and §10.2. An external secret use is addressed only to its executor.
+// An approver learns the operation being authorized from the approval question.
+#[cfg(feature = "secret-driver")]
+async fn secret_effect<P, J>(pki: Pki, broker: common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    use rtk_sdk::secret_driver::bound;
+    let owner = Member::enroll(&pki, 934, PrincipalKind::Human).await;
+    let approver = Member::enroll(&pki, 935, PrincipalKind::Human).await;
+    introduce(&owner, &approver).await;
+    let endpoint = &owner.endpoint;
+    let a = BrokerClient::start(endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(approver.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut template = pki.template(SpaceTemplate::Team);
+    template.policy.approvals_on_e3 = true;
+    let space = endpoint
+        .create_space(template.sign(&pki.release).unwrap(), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &owner, &a, &approver, space).await;
+    let view = endpoint
+        .authority_view(space, owner.principal)
+        .await
+        .unwrap();
+    let mut rights = view.rights;
+    rights.insert(Right::new("secret:use").unwrap());
+    let id = endpoint
+        .publish_authority(
+            space,
+            owner.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..view.rules
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let request = RequestId::from_bytes([91; 16]);
+    let args = rtk_codec::to_vec(&(
+        rtk_types::SecretHandleId::from_bytes([90; 16]),
+        "bound:github-actions:cancel_run",
+        BTreeSet::<String>::new(),
+    ))
+    .unwrap();
+    let deadline = endpoint.now().saturating_add(DurationMs::from_mins(15));
+    let original = bound::submit(
+        endpoint,
+        owner.principal,
+        None,
+        space,
+        endpoint.space_info(space).await.unwrap().main_thread,
+        request,
+        deadline,
+        args.clone(),
+        rtk_crypto::sha256(&args),
+    )
+    .await
+    .unwrap();
+    a.wait_accepted(original, WAIT).await.unwrap();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let runner = EffectRunner::new(endpoint.clone());
+    assert!(!bound::approved(endpoint, &a, space, request).await.unwrap());
+    assert!(!bound::approved(endpoint, &a, space, request).await.unwrap());
+    runner
+        .claim(&a, space, request, Generation(1))
+        .await
+        .unwrap();
+    let refused = runner.run(&a, space, request, &system).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(fake.counts().requests, 0);
+    assert!(runner.attempts(space, request).await.unwrap().is_empty());
+    // This policy requires a named signature. Only human ceremonies are
+    // listed by approval_asks, so read the actual private question.
+    let status = endpoint
+        .approval_status(rtk_api::dto::RequestRef { space, request })
+        .await
+        .unwrap();
+    assert!(!status.ceremony_required);
+    assert_eq!(status.questions.len(), 1);
+    assert_eq!(status.approvers, [approver.principal]);
+    let message = status.questions[0];
+    let signer = &approver.endpoint;
+    eventually(signer, || async {
+        signer.space_info(space).await.unwrap().cursor >= message.seq
+    })
+    .await;
+    let rtk_proto::Payload::ApprovalRequest(question) = signer.body(message).await.unwrap().payload
+    else {
+        panic!("expected the private approval question");
+    };
+    assert_eq!(question.request_id, request);
+    assert_eq!(question.args, args);
+    let signed = signer
+        .decide_approval(rtk_api::dto::ApprovalDecisionRequest {
+            message,
+            decision: rtk_api::dto::ApprovalDecisionView::Approve,
+        })
+        .await
+        .unwrap();
+    b.wait_accepted(signed, WAIT).await.unwrap();
+    eventually(endpoint, || async {
+        bound::approved(endpoint, &a, space, request).await.unwrap()
+    })
+    .await;
+    fake.queue(Disposition::FailAfter(503));
+    for _ in 0..2 {
+        assert!(matches!(
+            runner.run(&a, space, request, &system).await.unwrap(),
+            EffectOutcome::OutcomeUnknown { .. }
+        ));
+        assert_eq!(fake.counts().requests, 1);
+    }
+    let attempt = runner
+        .unreconciled_attempt(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt.statement.effect_class, rtk_types::EffectClass::E3);
+    reconcile(&owner, &a, space, request, Resolution::ConfirmedDone)
+        .await
+        .unwrap();
+    assert_eq!(
+        runner.standing(space, request).await.unwrap(),
+        rtk_sdk::EffectStanding::Done
+    );
+    assert!(
+        runner
+            .unreconciled_attempt(space, request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fake.counts().requests, 1);
+    let recovered = runner.run(&a, space, request, &system).await.unwrap();
+    assert!(matches!(
+        bound::projection(recovered),
+        Err(Outcome::OutcomeUnknown { .. })
+    ));
+    assert_eq!(fake.counts().requests, 1);
+    a.close().await;
+    b.close().await;
+}
+
+#[cfg(feature = "secret-driver")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secret_effect_approval_and_settlement_sqlite() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    Box::pin(secret_effect(pki, broker)).await;
+}
+
+#[cfg(feature = "secret-driver")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secret_effect_approval_and_settlement_postgres() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    Box::pin(secret_effect(pki, broker)).await;
 }

@@ -726,6 +726,31 @@ async fn a_message_its_author_did_not_allow_is_skipped_and_the_snapshot_says_so(
     shutdown(world).await;
 }
 
+/// A control names no ceiling although the space's ends it, so no snapshot holds one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_takes_no_control() {
+    let world = world().await;
+    let (space, message) = space_with_message(&world, "beside a control").await;
+    let endpoint = &world.alice.endpoint;
+    let allows = rtk_proto::DerivativeValue::Allow;
+    let control = endpoint.publish_derivative_consent(space, allows).await;
+    let control = control.unwrap();
+    let seq = world.client.wait_accepted(control, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let control = endpoint.sent_ref(control).await.unwrap();
+    let prepare = async |messages| {
+        let input = view(space, messages, LinkLevel::L1, &world);
+        endpoint.prepare_link(input, world.origin(), None).await
+    };
+    prepare(vec![message]).await.unwrap();
+    let refused = prepare(vec![message, control]).await;
+    assert_eq!(refused.err().unwrap().outcome(), Outcome::PolicyDenied);
+    shutdown(world).await;
+}
+
 /// The rights ceiling (§13.5): no link can grant `invite`, and every link expires within its
 /// level's maximum (§13.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

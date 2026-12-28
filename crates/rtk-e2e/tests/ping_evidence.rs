@@ -41,6 +41,7 @@ async fn a_ping_waits_for_evidence_and_journals_each_retry() {
                     space,
                     epoch: 0,
                     policy,
+                    retention: None,
                 })
                 .await,
         )

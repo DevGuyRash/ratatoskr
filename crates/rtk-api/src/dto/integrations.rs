@@ -478,6 +478,16 @@ pub struct SecretBackupView {
     pub backup: Rce<rtk_proto::CustodyBackup>,
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub secrets: Vec<SecretHandleId>,
+    /// Principals with at least one secret in this backup.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub included_principals: Vec<PrincipalId>,
+    /// Principals with at least one secret left out, even if others were included.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub omitted_principals: Vec<PrincipalId>,
+    /// Handles left out, including unreadable records and partitioned slices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<SecretHandleId>>")]
+    pub omitted_secrets: Vec<SecretHandleId>,
 }
 
 /// Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,
@@ -1058,7 +1068,7 @@ pub struct DelegateCreateRequest {
     pub rights: Vec<rtk_policy::Right>,
     /// Handles of secrets of this space that the delegate may have used for it, with
     /// `secret.use` or `run`. The caller holds `secret:use` itself. The delegate is
-    /// not given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. Not for `GD`.
+    /// not given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. A `GD` can request bound uses only, through a separated gateway custodian.
     #[serde(default)]
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub secrets: Vec<SecretHandleId>,

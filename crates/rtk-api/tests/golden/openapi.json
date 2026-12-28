@@ -5647,6 +5647,13 @@
               "$ref": "#/components/schemas/DaemonRole"
             },
             "type": "array"
+          },
+          "secrets_unavailable": {
+            "description": "Why the custodian cannot serve secrets while messaging continues.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5898,7 +5905,7 @@
           },
           "secrets": {
             "default": [],
-            "description": "Handles of secrets of this space that the delegate may have used for it, with\n`secret.use` or `run`. The caller holds `secret:use` itself. The delegate is\nnot given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. Not for `GD`.",
+            "description": "Handles of secrets of this space that the delegate may have used for it, with\n`secret.use` or `run`. The caller holds `secret:use` itself. The delegate is\nnot given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. A `GD` can request bound uses only, through a separated gateway custodian.",
             "items": {
               "$ref": "#/components/schemas/SecretHandleId"
             },
@@ -8400,6 +8407,38 @@
               },
               "kind": {
                 "const": "secret",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Continue the local secret history at this inclusive ledger sequence.",
+            "properties": {
+              "id": {
+                "properties": {
+                  "after": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "handle": {
+                    "$ref": "#/components/schemas/SecretHandleId"
+                  }
+                },
+                "required": [
+                  "handle",
+                  "after"
+                ],
+                "type": "object"
+              },
+              "kind": {
+                "const": "secret-ledger",
                 "type": "string"
               }
             },
@@ -13881,6 +13920,7 @@
               "wake-downgraded: not-in-space",
               "secret-use-denied",
               "secret-use-denied: outside adapter",
+              "secret-use-denied: rate-limit",
               "outcome-unknown",
               "outcome-unknown: evidence-gap",
               "bound-violated:kt-max-staleness",
@@ -31294,6 +31334,27 @@
             "$ref": "#/components/schemas/Rce",
             "description": "Canonical RCE artifact: CustodyBackup, sealed to the recovery key."
           },
+          "included_principals": {
+            "description": "Principals with at least one secret in this backup.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "omitted_principals": {
+            "description": "Principals with at least one secret left out, even if others were included.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "omitted_secrets": {
+            "description": "Handles left out, including unreadable records and partitioned slices.",
+            "items": {
+              "$ref": "#/components/schemas/SecretHandleId"
+            },
+            "type": "array"
+          },
           "secrets": {
             "items": {
               "$ref": "#/components/schemas/SecretHandleId"
@@ -31303,7 +31364,9 @@
         },
         "required": [
           "backup",
-          "secrets"
+          "secrets",
+          "included_principals",
+          "omitted_principals"
         ],
         "type": "object"
       },
@@ -31694,6 +31757,13 @@
             "default": false,
             "description": "Creator tag used with org policy to determine the F2 custody floor.",
             "type": "boolean"
+          },
+          "recipient_devices": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/DeviceId"
+            },
+            "description": "Optional device ID per recipient. A named device has no fallback.",
+            "type": "object"
           },
           "recipients": {
             "items": {
@@ -36036,7 +36106,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.accept/3"
+                          "const": "cli.json.accept/4"
                         }
                       }
                     }
@@ -36061,7 +36131,7 @@
         },
         "summary": "Accept a result with signed, referenced evidence.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.accept/3",
+        "x-rtk-json-capability": "cli.json.accept/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -36522,7 +36592,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.adapter.status/1"
+                          "const": "cli.json.adapter.status/2"
                         }
                       }
                     }
@@ -36547,7 +36617,7 @@
         },
         "summary": "Read each local agent's wake tier, classes, activation state and file drop.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.adapter.status/1",
+        "x-rtk-json-capability": "cli.json.adapter.status/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -36968,7 +37038,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.airlock.list/3"
+                          "const": "cli.json.airlock.list/4"
                         }
                       }
                     }
@@ -36993,7 +37063,7 @@
         },
         "summary": "List the invitations waiting for this principal's controller, whose names and notes are untrusted, and what became of those it sent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.airlock.list/3",
+        "x-rtk-json-capability": "cli.json.airlock.list/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -37406,7 +37476,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.approval.ask/1"
+                          "const": "cli.json.approval.ask/2"
                         }
                       }
                     }
@@ -37431,7 +37501,7 @@
         },
         "summary": "Queue a question with the exact ask from approval.status. Poll approval.status with target for its message and answers.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.approval.ask/1",
+        "x-rtk-json-capability": "cli.json.approval.ask/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -37581,7 +37651,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.approval.decide/1"
+                          "const": "cli.json.approval.decide/2"
                         }
                       }
                     }
@@ -37606,7 +37676,7 @@
         },
         "summary": "Sign and queue an approval or rejection for a question that needs no human ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.approval.decide/1",
+        "x-rtk-json-capability": "cli.json.approval.decide/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -39090,7 +39160,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.authority.get/3"
+                          "const": "cli.json.authority.get/4"
                         }
                       }
                     }
@@ -39115,7 +39185,7 @@
         },
         "summary": "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.authority.get/3",
+        "x-rtk-json-capability": "cli.json.authority.get/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -39234,7 +39304,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.authority.set/1"
+                          "const": "cli.json.authority.set/2"
                         }
                       }
                     }
@@ -39259,7 +39329,7 @@
         },
         "summary": "As the space's policy issuer, state at the expected generation what one member may not do and which disclosures it may make; what the member's roles and grants confer stays.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.authority.set/1",
+        "x-rtk-json-capability": "cli.json.authority.set/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -41471,7 +41541,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.budget.apply/2"
+                          "const": "cli.json.budget.apply/3"
                         }
                       }
                     }
@@ -41496,7 +41566,7 @@
         },
         "summary": "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.budget.apply/2",
+        "x-rtk-json-capability": "cli.json.budget.apply/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -42099,7 +42169,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bundle.import/5"
+                          "const": "cli.json.bundle.import/6"
                         }
                       }
                     }
@@ -42124,7 +42194,7 @@
         },
         "summary": "Import bounded bundles idempotently through the normal validators.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bundle.import/5",
+        "x-rtk-json-capability": "cli.json.bundle.import/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "bundle-stale",
@@ -42744,7 +42814,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.audio_write/2"
+                          "const": "cli.json.call.audio_write/3"
                         }
                       }
                     }
@@ -42769,7 +42839,7 @@
         },
         "summary": "Queue up to ten 20 ms PCM16 capture frames for this endpoint's media process and learn whether they are sent, muted or held; a full queue is overloaded.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.audio_write/2",
+        "x-rtk-json-capability": "cli.json.call.audio_write/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -42896,7 +42966,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.end/8"
+                          "const": "cli.json.call.end/9"
                         }
                       }
                     }
@@ -42921,7 +42991,7 @@
         },
         "summary": "End the announced call for everyone: its starter and a space administrator may, and any participant or call starter once the call's own starter no longer answers; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.end/8",
+        "x-rtk-json-capability": "cli.json.call.end/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -43048,7 +43118,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.join/8"
+                          "const": "cli.json.call.join/9"
                         }
                       }
                     }
@@ -43073,7 +43143,7 @@
         },
         "summary": "Join the announced call as an authorized participant; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.join/8",
+        "x-rtk-json-capability": "cli.json.call.join/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -43200,7 +43270,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.leave/8"
+                          "const": "cli.json.call.leave/9"
                         }
                       }
                     }
@@ -43225,7 +43295,7 @@
         },
         "summary": "Leave the announced call: this device's media stops at once, and the others are told as soon as they can be; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.leave/8",
+        "x-rtk-json-capability": "cli.json.call.leave/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -43352,7 +43422,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.list/3"
+                          "const": "cli.json.call.list/4"
                         }
                       }
                     }
@@ -43377,7 +43447,7 @@
         },
         "summary": "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.list/3",
+        "x-rtk-json-capability": "cli.json.call.list/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -43496,7 +43566,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.media_status/3"
+                          "const": "cli.json.call.media_status/4"
                         }
                       }
                     }
@@ -43521,7 +43591,7 @@
         },
         "summary": "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.media_status/3",
+        "x-rtk-json-capability": "cli.json.call.media_status/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -43640,7 +43710,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.mute/8"
+                          "const": "cli.json.call.mute/9"
                         }
                       }
                     }
@@ -43665,7 +43735,7 @@
         },
         "summary": "Mute or unmute a participant under moderation policy; muting this device silences it at once; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.mute/8",
+        "x-rtk-json-capability": "cli.json.call.mute/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -44093,7 +44163,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.start/8"
+                          "const": "cli.json.call.start/9"
                         }
                       }
                     }
@@ -44118,7 +44188,7 @@
         },
         "summary": "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.start/8",
+        "x-rtk-json-capability": "cli.json.call.start/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -44547,7 +44617,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.claim/2"
+                          "const": "cli.json.claim/3"
                         }
                       }
                     }
@@ -44572,7 +44642,7 @@
         },
         "summary": "Claim by space and request with lease in milliseconds. Omit generation to take the next fence. Save the returned generation for result, claim_renew or claim_release.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.claim/2",
+        "x-rtk-json-capability": "cli.json.claim/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -44733,7 +44803,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.claim.release/2"
+                          "const": "cli.json.claim.release/3"
                         }
                       }
                     }
@@ -44758,7 +44828,7 @@
         },
         "summary": "Decline under the held generation. Other eligible devices can claim. The last decline reports no-willing-executor to the requester.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.claim.release/2",
+        "x-rtk-json-capability": "cli.json.claim.release/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -44919,7 +44989,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.claim.renew/2"
+                          "const": "cli.json.claim.renew/3"
                         }
                       }
                     }
@@ -44944,7 +45014,7 @@
         },
         "summary": "Renew the current claim without reviving a stale holder.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.claim.renew/2",
+        "x-rtk-json-capability": "cli.json.claim.renew/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -45402,7 +45472,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.confirm/4"
+                          "const": "cli.json.confirm/5"
                         }
                       }
                     }
@@ -45427,21 +45497,26 @@
         },
         "summary": "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.confirm/4",
+        "x-rtk-json-capability": "cli.json.confirm/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
+          "burn-conflicts-retention-floor",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",
+          "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
           "durably-queued",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
           "handle-unavailable",
+          "imported, pending-activation",
+          "issuance-aborted",
           "journal-unavailable",
           "leave-pending",
           "malformed",
@@ -45453,11 +45528,18 @@
           "policy-input-stale",
           "policy-stale",
           "prohibited-combination",
+          "secret-budget-exhausted",
+          "secret-budget-unreachable",
+          "secret-budget-zero-veiled-refused",
+          "secret-use-denied",
           "separation-required",
           "signature-invalid",
           "target-unavailable",
           "timed-out (state unknown)",
+          "twin-not-distinct",
+          "twin-not-independent",
           "unsupported-for-reach-class",
+          "unsupported-for-recipient",
           "unsupported-requirement",
           "verification-stale"
         ],
@@ -48170,7 +48252,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.coordination.apply/1"
+                          "const": "cli.json.coordination.apply/2"
                         }
                       }
                     }
@@ -48195,7 +48277,7 @@
         },
         "summary": "Sequence a commit-reveal round, workflow or register-history transition.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.coordination.apply/1",
+        "x-rtk-json-capability": "cli.json.coordination.apply/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -48644,7 +48726,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.custodian.rotate/1"
+                          "const": "cli.json.custodian.rotate/2"
                         }
                       }
                     }
@@ -48669,7 +48751,7 @@
         },
         "summary": "Seal every held secret again to a new custodian key and destroy the old one.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.custodian.rotate/1",
+        "x-rtk-json-capability": "cli.json.custodian.rotate/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -48678,7 +48760,9 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "decrypt-failed",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -48699,6 +48783,7 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
+          "unsupported-for-recipient",
           "unsupported-requirement",
           "verification-stale"
         ],
@@ -48797,7 +48882,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.start/6"
+                          "const": "cli.json.daemon.start/7"
                         }
                       }
                     }
@@ -48822,7 +48907,7 @@
         },
         "summary": "Start a daemon role through the supervisor.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.start/6",
+        "x-rtk-json-capability": "cli.json.daemon.start/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -48950,7 +49035,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.status/6"
+                          "const": "cli.json.daemon.status/7"
                         }
                       }
                     }
@@ -48975,7 +49060,7 @@
         },
         "summary": "Inspect roles, platform classes and delivery holds after restart. A controller should inspect reply_review and decide whether to direct an answer.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.status/6",
+        "x-rtk-json-capability": "cli.json.daemon.status/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -49094,7 +49179,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.stop/6"
+                          "const": "cli.json.daemon.stop/7"
                         }
                       }
                     }
@@ -49119,7 +49204,7 @@
         },
         "summary": "Stop a daemon role with owned-task cleanup.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.stop/6",
+        "x-rtk-json-capability": "cli.json.daemon.stop/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -49243,7 +49328,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.defect.report/2"
+                          "const": "cli.json.defect.report/3"
                         }
                       }
                     }
@@ -49268,7 +49353,7 @@
         },
         "summary": "Send a structured defect report to the space's owner role.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.defect.report/2",
+        "x-rtk-json-capability": "cli.json.defect.report/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -52704,7 +52789,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.explain/8"
+                          "const": "cli.json.explain/9"
                         }
                       }
                     }
@@ -52729,7 +52814,7 @@
         },
         "summary": "Explain an authorized item and optionally render Mermaid locally.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.explain/8",
+        "x-rtk-json-capability": "cli.json.explain/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -53675,7 +53760,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.ext.swap/1"
+                          "const": "cli.json.ext.swap/2"
                         }
                       }
                     }
@@ -53700,7 +53785,7 @@
         },
         "summary": "Hot-swap an extension to another provisioned module: quiesce, revoke, migrate, then activate or roll back under a fresh generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.ext.swap/1",
+        "x-rtk-json-capability": "cli.json.ext.swap/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -53825,7 +53910,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.floor/1"
+                          "const": "cli.json.floor/2"
                         }
                       }
                     }
@@ -53850,7 +53935,7 @@
         },
         "summary": "Request, grant or yield the broker-enforced rotating send right.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.floor/1",
+        "x-rtk-json-capability": "cli.json.floor/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -55656,7 +55741,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.handling.begin/1"
+                          "const": "cli.json.handling.begin/2"
                         }
                       }
                     }
@@ -55681,7 +55766,7 @@
         },
         "summary": "Begin guarded local request handling.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.handling.begin/1",
+        "x-rtk-json-capability": "cli.json.handling.begin/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -55986,7 +56071,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.handling.report/2"
+                          "const": "cli.json.handling.report/3"
                         }
                       }
                     }
@@ -56011,7 +56096,7 @@
         },
         "summary": "Report handling success or failure under its claim generation, with bounded retry and poison quarantine.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.handling.report/2",
+        "x-rtk-json-capability": "cli.json.handling.report/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -57080,7 +57165,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.interrupt/3"
+                          "const": "cli.json.interrupt/4"
                         }
                       }
                     }
@@ -57105,7 +57190,7 @@
         },
         "summary": "Request a cooperative interrupt with its deadline.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.interrupt/3",
+        "x-rtk-json-capability": "cli.json.interrupt/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -57394,7 +57479,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.introduction.send/3"
+                          "const": "cli.json.introduction.send/4"
                         }
                       }
                     }
@@ -57419,7 +57504,7 @@
         },
         "summary": "Introduce known principals under recipient contact consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.introduction.send/3",
+        "x-rtk-json-capability": "cli.json.introduction.send/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -57565,7 +57650,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.join/5"
+                          "const": "cli.json.join/6"
                         }
                       }
                     }
@@ -57590,7 +57675,7 @@
         },
         "summary": "Ask for admission or redeem a link. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.join/5",
+        "x-rtk-json-capability": "cli.json.join/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -58610,7 +58695,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.create/6"
+                          "const": "cli.json.link.create/7"
                         }
                       }
                     }
@@ -58635,7 +58720,7 @@
         },
         "summary": "Create a declared link with an explicit level, verb and expiry.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.create/6",
+        "x-rtk-json-capability": "cli.json.link.create/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -58762,7 +58847,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.get/6"
+                          "const": "cli.json.link.get/7"
                         }
                       }
                     }
@@ -58787,7 +58872,7 @@
         },
         "summary": "Read public link metadata.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.get/6",
+        "x-rtk-json-capability": "cli.json.link.get/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -58906,7 +58991,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.list/6"
+                          "const": "cli.json.link.list/7"
                         }
                       }
                     }
@@ -58931,7 +59016,7 @@
         },
         "summary": "List links visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.list/6",
+        "x-rtk-json-capability": "cli.json.link.list/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -60265,7 +60350,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.mention.results/1"
+                          "const": "cli.json.mention.results/2"
                         }
                       }
                     }
@@ -60290,7 +60375,7 @@
         },
         "summary": "Read how each mention in one of the caller's messages ended, with the subscription offer a member that does not follow the thread can be sent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.mention.results/1",
+        "x-rtk-json-capability": "cli.json.mention.results/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -60413,7 +60498,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.cross-post/4"
+                          "const": "cli.json.message.cross-post/5"
                         }
                       }
                     }
@@ -60438,7 +60523,7 @@
         },
         "summary": "Re-encrypt messages into another space with provenance and consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.cross-post/4",
+        "x-rtk-json-capability": "cli.json.message.cross-post/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -60759,7 +60844,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.edit/5"
+                          "const": "cli.json.message.edit/6"
                         }
                       }
                     }
@@ -60784,7 +60869,7 @@
         },
         "summary": "Supersede a text message without editing a typed request.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.edit/5",
+        "x-rtk-json-capability": "cli.json.message.edit/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -61377,7 +61462,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.reshare/2"
+                          "const": "cli.json.message.reshare/3"
                         }
                       }
                     }
@@ -61402,7 +61487,7 @@
         },
         "summary": "Share earlier messages of a space with members who joined after them, with provenance and author consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.reshare/2",
+        "x-rtk-json-capability": "cli.json.message.reshare/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -61698,7 +61783,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.send/10"
+                          "const": "cli.json.message.send/11"
                         }
                       }
                     }
@@ -61723,7 +61808,7 @@
         },
         "summary": "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.send/10",
+        "x-rtk-json-capability": "cli.json.message.send/11",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -61872,7 +61957,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notice.cancel/2"
+                          "const": "cli.json.notice.cancel/3"
                         }
                       }
                     }
@@ -61897,7 +61982,7 @@
         },
         "summary": "Cancel a notice, which unpins it; only its author or a space:admin holder may.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notice.cancel/2",
+        "x-rtk-json-capability": "cli.json.notice.cancel/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -62190,7 +62275,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notice.post/3"
+                          "const": "cli.json.notice.post/4"
                         }
                       }
                     }
@@ -62215,7 +62300,7 @@
         },
         "summary": "Post an expiring scoped notice.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notice.post/3",
+        "x-rtk-json-capability": "cli.json.notice.post/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -63101,7 +63186,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.outbox.redrive/1"
+                          "const": "cli.json.outbox.redrive/2"
                         }
                       }
                     }
@@ -63126,7 +63211,7 @@
         },
         "summary": "Redrive an exhausted immutable send with its original idempotency key after reauthorization.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.outbox.redrive/1",
+        "x-rtk-json-capability": "cli.json.outbox.redrive/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -63369,7 +63454,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.paste/8"
+                          "const": "cli.json.paste/9"
                         }
                       }
                     }
@@ -63394,7 +63479,7 @@
         },
         "summary": "Create an authenticated transient-space paste; anonymous pastes do not exist.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.paste/8",
+        "x-rtk-json-capability": "cli.json.paste/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -63521,7 +63606,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/17"
+                          "const": "cli.json.preflight/18"
                         }
                       }
                     }
@@ -63546,7 +63631,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/17",
+        "x-rtk-json-capability": "cli.json.preflight/18",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -63713,7 +63798,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.progress.send/3"
+                          "const": "cli.json.progress.send/4"
                         }
                       }
                     }
@@ -63738,7 +63823,7 @@
         },
         "summary": "Report sealed progress on a request.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.progress.send/3",
+        "x-rtk-json-capability": "cli.json.progress.send/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -64027,7 +64112,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.quorum.arrange/2"
+                          "const": "cli.json.quorum.arrange/3"
                         }
                       }
                     }
@@ -64052,7 +64137,7 @@
         },
         "summary": "Send a message that wakes its targets once k of n members have acknowledged a message or claimed a request; set private to evaluate on this endpoint alone. Otherwise the broker learns the condition.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.quorum.arrange/2",
+        "x-rtk-json-capability": "cli.json.quorum.arrange/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -64213,7 +64298,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.quorum.list/2"
+                          "const": "cli.json.quorum.list/3"
                         }
                       }
                     }
@@ -64238,7 +64323,7 @@
         },
         "summary": "List the quorum wakes arranged here with who has been counted and whether each fired or expired unmet.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.quorum.list/2",
+        "x-rtk-json-capability": "cli.json.quorum.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -64357,7 +64442,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.reaction.send/3"
+                          "const": "cli.json.reaction.send/4"
                         }
                       }
                     }
@@ -64382,7 +64467,7 @@
         },
         "summary": "Send an informational reaction with no authority or wake.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.reaction.send/3",
+        "x-rtk-json-capability": "cli.json.reaction.send/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -64527,7 +64612,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.reconcile/4"
+                          "const": "cli.json.reconcile/5"
                         }
                       }
                     }
@@ -64552,7 +64637,7 @@
         },
         "summary": "Resolve a request's uncertain effect, optionally naming its attempt; the endpoint signs confirmed-done, confirmed-not-done or abandoned.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.reconcile/4",
+        "x-rtk-json-capability": "cli.json.reconcile/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -64866,7 +64951,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.rehearse/4"
+                          "const": "cli.json.rehearse/5"
                         }
                       }
                     }
@@ -64891,7 +64976,7 @@
         },
         "summary": "Run deterministic scenarios locally with rtk rehearse. The daemon returns target-unavailable.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.rehearse/4",
+        "x-rtk-json-capability": "cli.json.rehearse/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -65303,7 +65388,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.report/4"
+                          "const": "cli.json.report/5"
                         }
                       }
                     }
@@ -65328,7 +65413,7 @@
         },
         "summary": "Create a franked report for the named moderator.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.report/4",
+        "x-rtk-json-capability": "cli.json.report/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -66544,7 +66629,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.reputation.respond/3"
+                          "const": "cli.json.reputation.respond/4"
                         }
                       }
                     }
@@ -66569,7 +66654,7 @@
         },
         "summary": "Attach the subject's response to a local reputation input; no global score exists.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.reputation.respond/3",
+        "x-rtk-json-capability": "cli.json.reputation.respond/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -66714,7 +66799,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.cancel/3"
+                          "const": "cli.json.request.cancel/4"
                         }
                       }
                     }
@@ -66739,7 +66824,7 @@
         },
         "summary": "Cancel a request tree with cooperative cleanup.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.cancel/3",
+        "x-rtk-json-capability": "cli.json.request.cancel/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -66900,7 +66985,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.constraints-add/1"
+                          "const": "cli.json.request.constraints-add/2"
                         }
                       }
                     }
@@ -66925,7 +67010,7 @@
         },
         "summary": "Add inherited restrictions without removing any parent constraint.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.constraints-add/1",
+        "x-rtk-json-capability": "cli.json.request.constraints-add/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -67230,7 +67315,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.dispute/3"
+                          "const": "cli.json.request.dispute/4"
                         }
                       }
                     }
@@ -67255,7 +67340,7 @@
         },
         "summary": "Dispute a result with accountable evidence.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.dispute/3",
+        "x-rtk-json-capability": "cli.json.request.dispute/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -67416,7 +67501,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.force-close/1"
+                          "const": "cli.json.request.force-close/2"
                         }
                       }
                     }
@@ -67441,7 +67526,7 @@
         },
         "summary": "Force-close under operator authority, recording unfinished cleanup and unknown effects.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.force-close/1",
+        "x-rtk-json-capability": "cli.json.request.force-close/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -67890,7 +67975,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.redrive/3"
+                          "const": "cli.json.request.redrive/4"
                         }
                       }
                     }
@@ -67915,7 +68000,7 @@
         },
         "summary": "Deliberately redrive dead-lettered work after reauthorization.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.redrive/3",
+        "x-rtk-json-capability": "cli.json.request.redrive/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -68076,7 +68161,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.resolve/3"
+                          "const": "cli.json.request.resolve/4"
                         }
                       }
                     }
@@ -68101,7 +68186,7 @@
         },
         "summary": "Resolve a dispute under the named authority.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.resolve/3",
+        "x-rtk-json-capability": "cli.json.request.resolve/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -68262,7 +68347,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.submit/4"
+                          "const": "cli.json.request.submit/5"
                         }
                       }
                     }
@@ -68287,7 +68372,7 @@
         },
         "summary": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. A wake requires distinct named targets and asks to wake each. Empty targets with wake none selects thread subscribers. Follow with request_get.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.submit/4",
+        "x-rtk-json-capability": "cli.json.request.submit/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -68448,7 +68533,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.result/4"
+                          "const": "cli.json.result/5"
                         }
                       }
                     }
@@ -68473,7 +68558,7 @@
         },
         "summary": "Return result.request, status and output under the generation from claim. Optional reply_to is a full same-space message reference. Requester acceptance is separate.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.result/4",
+        "x-rtk-json-capability": "cli.json.result/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -69386,7 +69471,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.run/4"
+                          "const": "cli.json.run/5"
                         }
                       }
                     }
@@ -69411,7 +69496,7 @@
         },
         "summary": "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.run/4",
+        "x-rtk-json-capability": "cli.json.run/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -69423,6 +69508,7 @@
           "ceremony-required",
           "declined-by-executor",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -69547,7 +69633,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.safety.apply/1"
+                          "const": "cli.json.safety.apply/2"
                         }
                       }
                     }
@@ -69572,7 +69658,7 @@
         },
         "summary": "Sequence cancellation, cleanup or cooperative interrupt reports.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.safety.apply/1",
+        "x-rtk-json-capability": "cli.json.safety.apply/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -69877,7 +69963,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.backup/1"
+                          "const": "cli.json.secret.backup/2"
                         }
                       }
                     }
@@ -69902,7 +69988,7 @@
         },
         "summary": "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.backup/1",
+        "x-rtk-json-capability": "cli.json.secret.backup/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -69911,6 +69997,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -70035,7 +70122,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.forward/1"
+                          "const": "cli.json.secret.forward/2"
                         }
                       }
                     }
@@ -70060,15 +70147,17 @@
         },
         "summary": "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.forward/1",
+        "x-rtk-json-capability": "cli.json.secret.forward/2",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -70077,6 +70166,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -70090,6 +70180,7 @@
           "separation-required",
           "signature-invalid",
           "target-burned",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "twin-not-distinct",
@@ -70194,7 +70285,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.get/3"
+                          "const": "cli.json.secret.get/4"
                         }
                       }
                     }
@@ -70219,11 +70310,14 @@
         },
         "summary": "Inspect a handle and its allowed uses, never its value.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.get/3",
+        "x-rtk-json-capability": "cli.json.secret.get/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
           "capability-withdrawn",
+          "declined-by-recipient-policy",
+          "decrypt-failed",
+          "epoch-stale",
           "failed",
           "malformed",
           "not-admitted",
@@ -70236,12 +70330,17 @@
           "policy-input-stale",
           "policy-stale",
           "quote-hidden",
+          "secret-budget-unreachable",
           "secret-use-denied",
+          "signature-invalid",
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
+          "twin-not-distinct",
+          "twin-not-independent",
           "unknown",
           "unsupported-for-reach-class",
+          "unsupported-for-recipient",
           "unsupported-requirement"
         ],
         "x-rtk-peer-credentials-required": true
@@ -70339,7 +70438,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.list/3"
+                          "const": "cli.json.secret.list/4"
                         }
                       }
                     }
@@ -70364,11 +70463,12 @@
         },
         "summary": "List canonical non-secret handles.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.list/3",
+        "x-rtk-json-capability": "cli.json.secret.list/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
           "capability-withdrawn",
+          "epoch-stale",
           "failed",
           "malformed",
           "not-admitted",
@@ -70483,7 +70583,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.policy/2"
+                          "const": "cli.json.secret.policy/3"
                         }
                       }
                     }
@@ -70508,7 +70608,7 @@
         },
         "summary": "Change secret policy using a signed controller statement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.policy/2",
+        "x-rtk-json-capability": "cli.json.secret.policy/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -70517,6 +70617,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -70641,7 +70742,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.put/9"
+                          "const": "cli.json.secret.put/10"
                         }
                       }
                     }
@@ -70666,15 +70767,17 @@
         },
         "summary": "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.put/9",
+        "x-rtk-json-capability": "cli.json.secret.put/10",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "burn-conflicts-retention-floor",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -70799,7 +70902,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.relay/8"
+                          "const": "cli.json.secret.relay/9"
                         }
                       }
                     }
@@ -70824,9 +70927,10 @@
         },
         "summary": "Relay a handle with policy intersection and budget transfer.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.relay/8",
+        "x-rtk-json-capability": "cli.json.secret.relay/9",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "burn-conflicts-retention-floor",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",
@@ -70834,6 +70938,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "decrypt-failed",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -70958,7 +71063,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.reserve/2"
+                          "const": "cli.json.secret.reserve/3"
                         }
                       }
                     }
@@ -70983,7 +71088,7 @@
         },
         "summary": "Reserve a sequenced secret-budget slice.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.reserve/2",
+        "x-rtk-json-capability": "cli.json.secret.reserve/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -70992,6 +71097,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -71116,7 +71222,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.restore/1"
+                          "const": "cli.json.secret.restore/2"
                         }
                       }
                     }
@@ -71141,7 +71247,7 @@
         },
         "summary": "Restore a custody backup into a custodian that holds no secret; the backup's key goes straight to the custodian.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.restore/1",
+        "x-rtk-json-capability": "cli.json.secret.restore/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -71150,6 +71256,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -71274,7 +71381,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.reveal/3"
+                          "const": "cli.json.secret.reveal/4"
                         }
                       }
                     }
@@ -71299,7 +71406,7 @@
         },
         "summary": "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.reveal/3",
+        "x-rtk-json-capability": "cli.json.secret.reveal/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -71308,6 +71415,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -71432,7 +71540,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.revoke/2"
+                          "const": "cli.json.secret.revoke/3"
                         }
                       }
                     }
@@ -71457,7 +71565,7 @@
         },
         "summary": "Revoke future secret use journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.revoke/2",
+        "x-rtk-json-capability": "cli.json.secret.revoke/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -71467,6 +71575,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "durably-queued",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -71591,7 +71700,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.use/3"
+                          "const": "cli.json.secret.use/4"
                         }
                       }
                     }
@@ -71616,7 +71725,7 @@
         },
         "summary": "Use a handle through an authorized bound or contained adapter.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.use/3",
+        "x-rtk-json-capability": "cli.json.secret.use/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -71629,6 +71738,7 @@
           "declined-by-executor",
           "declined-by-recipient-policy",
           "decrypt-failed",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -72823,7 +72933,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.invite/3"
+                          "const": "cli.json.space.invite/4"
                         }
                       }
                     }
@@ -72848,7 +72958,7 @@
         },
         "summary": "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.invite/3",
+        "x-rtk-json-capability": "cli.json.space.invite/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -75967,7 +76077,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.subscription.request/3"
+                          "const": "cli.json.subscription.request/4"
                         }
                       }
                     }
@@ -75992,7 +76102,7 @@
         },
         "summary": "Offer a thread subscription to a principal; expands delivery audience and grants no authority.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.subscription.request/3",
+        "x-rtk-json-capability": "cli.json.subscription.request/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -77497,7 +77607,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.wait-for/1"
+                          "const": "cli.json.wait-for/2"
                         }
                       }
                     }
@@ -77522,7 +77632,7 @@
         },
         "summary": "Hold dependent dispatch until prerequisites arrive or expire. To wait for answers use request_get for work or inbox for prose.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.wait-for/1",
+        "x-rtk-json-capability": "cli.json.wait-for/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",

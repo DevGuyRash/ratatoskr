@@ -634,6 +634,16 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::Burn, Request::Burn(input)) => {
+            if let Err(denied) = context.require_secret_owner().await
+                && endpoint
+                    .endpoint()
+                    .secret_ended_by_burning(input.message)
+                    .await
+                    .map_err(domain)?
+                    .is_some()
+            {
+                return Err(denied);
+            }
             if let Some(answer) = super::reports::before_burn(
                 operation,
                 &endpoint,
@@ -650,10 +660,25 @@ pub(super) async fn dispatch(
                 .request_burn(input.message)
                 .await
                 .map_err(domain)?;
-            let unconfirmed =
-                crate::secret_ends::burning(&context, &endpoint, input.message).await?;
             let client = endpoint.sequencer().await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
+            // Only a verified burn ends a gift. If the answer is lost, the same
+            // journal notice drives secret_ends::settle_created on replay.
+            let unconfirmed = match crate::secret_ends::burning(&context, &endpoint, input.message)
+                .await
+            {
+                Ok(gift) => gift,
+                Err(_) => {
+                    return crate::api::reported(
+                        operation,
+                        Outcome::DurablyQueued,
+                        None,
+                        Some(
+                            "The message is burned. The daemon is still confirming the end of its secret.",
+                        ),
+                    );
+                }
+            };
             // The burn has committed. A failed read cannot turn it into a refusal or grant
             // access to ledger entries the caller could not read before the burn.
             let missing = super::security::synchronize(&endpoint, &[input.message.space]).await;

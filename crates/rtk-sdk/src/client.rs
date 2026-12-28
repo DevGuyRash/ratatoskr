@@ -691,10 +691,11 @@ impl BrokerClient {
         self.flush();
         let accepted = tokio::time::timeout(timeout, async {
             loop {
-                match self.endpoint.outbox_status(id).await? {
-                    OutboxStatus::Accepted { seq } => return Ok(seq),
-                    OutboxStatus::Failed(outcome) => return Err(SdkError::Outcome(outcome)),
-                    OutboxStatus::Queued | OutboxStatus::Held(_) => {}
+                match self.endpoint.known_status(id).await? {
+                    Some(OutboxStatus::Accepted { seq }) => return Ok(seq),
+                    Some(OutboxStatus::Failed(outcome)) => return Err(SdkError::Outcome(outcome)),
+                    // This session reads the log, which settles what is not known yet.
+                    Some(OutboxStatus::Queued | OutboxStatus::Held(_)) | None => {}
                 }
                 // A change wakes the driver as well, so only a wait without one asks again.
                 if tokio::time::timeout(Duration::from_millis(200), changes.changed())
@@ -709,7 +710,9 @@ impl BrokerClient {
         .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)));
         match (accepted, self.endpoint.outbox_status(id).await?) {
             // Say what it waits for: a broker that answers does not help it.
-            (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
+            (Err(_), OutboxStatus::Held(outcome) | OutboxStatus::Failed(outcome)) => {
+                Err(SdkError::Outcome(outcome))
+            }
             (accepted, _) => accepted,
         }
     }
@@ -1722,6 +1725,7 @@ impl ReportPause {
 struct Inflight {
     reader: Arc<()>,
     sends: BTreeMap<u64, Admission>,
+    sent_through: Option<SpaceId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
     // A cursor query receives a page of deliveries before its answer.
@@ -2378,10 +2382,10 @@ async fn flush<T: FrameTransport>(
 ) -> Result<Option<SessionEnd>> {
     let (retired, ready, unqueued) = match endpoint
         .prepare_sends(
-            SEND_WINDOW * 2,
             SEND_WINDOW,
             inflight.sends.values().copied().collect(),
             outbox::Reading {
+                after: inflight.sent_through,
                 applied: inflight
                     .subscribed
                     .iter()
@@ -2431,6 +2435,7 @@ async fn flush<T: FrameTransport>(
             }
         }
         inflight.sends.insert(corr, admission);
+        inflight.sent_through = Some(space);
         inflight.ids.insert(id);
     }
     session.send(frames).await?;
@@ -3032,9 +3037,7 @@ async fn take_reports(
                     continue;
                 }
                 // A late individual refusal cannot undo the broker's final pool decision.
-                if crate::client::denial(ctx.tx, denial.message)?
-                    == Some(Outcome::NoWillingExecutor)
-                {
+                if crate::client::denial(ctx, denial.message)? == Some(Outcome::NoWillingExecutor) {
                     continue;
                 }
                 ctx.tx.put(
@@ -3132,19 +3135,39 @@ impl Endpoint {
     /// The typed denial a recipient returned for one of this endpoint's messages.
     /// It carries no signature: that a recipient returned it is the broker's word.
     pub async fn denial(&self, message: rtk_types::MessageRef) -> Result<Option<Outcome>> {
-        self.run(move |ctx| denial(ctx.tx, message)).await
+        self.run(move |ctx| denial(ctx, message)).await
+    }
+
+    /// Test support: refuse `message` with `outcome`, whatever this device knows of it, as a careless
+    /// recipient would.
+    #[cfg(feature = "test-support")]
+    pub async fn refuse(&self, message: rtk_types::MessageRef, outcome: Outcome) -> Result<()> {
+        self.run_changed(move |ctx| crate::receive::queue_denial(ctx.tx, message, outcome))
+            .await
     }
 }
 
-/// The typed denial a recipient returned for this endpoint's `message`.
+/// The typed denial a recipient returned for this endpoint's `message`, as [`crate::request::became`]
+/// reads it where that is a request.
 pub(crate) fn denial(
-    tx: &crate::store::Tx<'_>,
+    ctx: &crate::endpoint::Ctx<'_>,
     message: rtk_types::MessageRef,
 ) -> Result<Option<Outcome>> {
-    tx.get(
-        kind::DENIAL,
-        &crate::store::seq_key(message.space, message.seq),
-    )
+    let key = crate::store::seq_key(message.space, message.seq);
+    let Some(outcome) = ctx.tx.get(kind::DENIAL, &key)? else {
+        return Ok(None);
+    };
+    let asked = match crate::receive::message(ctx.tx, message.space, message.seq)? {
+        Some(sent) => {
+            let request = sent.header.statement.request_id;
+            crate::request::load(ctx.tx, message.space, request)?
+        }
+        None => None,
+    };
+    Ok(Some(match asked.filter(|held| held.message() == message) {
+        Some(held) => crate::request::became(ctx, &held, outcome),
+        None => outcome,
+    }))
 }
 
 #[cfg(test)]

@@ -36,7 +36,9 @@ const MOST_QUESTIONS: u32 = 8;
 /// What the custodian does for this endpoint under the call's own key: every use of a secret with
 /// an effect, of the local API and of `rtk run`, and an exchange, whose secret [`exchanges`]
 /// finishes.
-const IN_CUSTODY: [&str; 2] = ["secret.use", "secret.create"];
+const IN_CUSTODY: [&str; 3] = ["secret.use", "secret.create", WEBHOOK_ONCE];
+/// Only at-most-once deliveries are handed to the reconciler (§17.3).
+pub(crate) const WEBHOOK_ONCE: &str = "rtk.webhooks.egress.once";
 
 /// What became of one unknown outcome in one pass.
 pub(crate) enum Pass {
@@ -133,7 +135,7 @@ pub(crate) fn answered(response: Option<rtk_sdk::ExternalResponse>) -> Shown {
     Shown {
         resolution: Resolution::ConfirmedDone,
         response,
-        note: "the custodian made this call and holds its answer".into(),
+        note: "the custodian recorded a completed call".into(),
     }
 }
 
@@ -160,6 +162,19 @@ async fn in_custody(
             continue;
         }
         let settled = async {
+            // Only the activation owner can decide whether to install a sealed
+            // answer or revoke it. An outstanding acknowledgement alone is fine.
+            if effect.operation == "secret.create"
+                && crate::secret_state::find(&context.state_dir, |record| {
+                    record
+                        .exchanging
+                        .as_ref()
+                        .is_some_and(|exchange| exchange.request == effect.request)
+                })?
+                .is_some()
+            {
+                return Ok(Pass::Open);
+            }
             let runner = EffectRunner::new(endpoint.endpoint().clone());
             let client = endpoint.sequencer().await?;
             let Some(permit) = runner
@@ -169,11 +184,33 @@ async fn in_custody(
             else {
                 return Ok(Pass::Open);
             };
-            let AttemptReport::Done { .. } = custodian_report(context, &permit).await? else {
-                return Ok(Pass::Open);
+            let shown = match custodian_report(context, &permit).await? {
+                AttemptReport::Webhook { status } if effect.operation == WEBHOOK_ONCE => {
+                    // ConfirmedNotDone would have the worker send again. A definite
+                    // rejection ends this delivery, just as the live sink response does.
+                    let resolution = match status {
+                        200..=299 => Resolution::ConfirmedDone,
+                        s if rtk_delivery::definite_refusal(s) => Resolution::Abandoned,
+                        _ => return Ok(Pass::Open),
+                    };
+                    Shown {
+                        resolution,
+                        response: None,
+                        note: format!("the custodian recorded HTTP {status} from the webhook sink"),
+                    }
+                }
+                // A direct secret.use asks for the adapter call, not delivery of a queued job.
+                AttemptReport::Webhook { .. } if effect.operation == "secret.use" => answered(None),
+                AttemptReport::Done { .. } if effect.operation != WEBHOOK_ONCE => answered(None),
+                AttemptReport::Refused(_) if effect.operation == "secret.use" => Shown {
+                    resolution: Resolution::ConfirmedNotDone,
+                    response: None,
+                    note: "the destination refused the use without taking effect".into(),
+                },
+                _ => return Ok(Pass::Open),
             };
             runner
-                .settle_shown(&client, &permit, answered(None))
+                .settle_shown(&client, &permit, shown)
                 .await
                 .map(Pass::of)
                 .map_err(domain)
@@ -331,7 +368,8 @@ async fn exchanges(
     endpoint: &Arc<EndpointRuntime>,
     waits: &mut Waits,
 ) -> Result<()> {
-    for (handle, request) in crate::secret_state::all_exchanging(&context.state_dir)? {
+    for entry in crate::secret_state::all_exchanging(&context.state_dir) {
+        let (handle, request) = entry?;
         if waits.due(request) {
             let settled =
                 secret::finish_exchange(handle, request, waits.may_ask(request), context, endpoint)
