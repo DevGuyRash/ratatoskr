@@ -1458,7 +1458,8 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitation() {
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryBinding, RecoveryCode};
-    use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
+    use rtk_proto::Signed;
+    use serde_json::json;
     let mut org = Org::new();
     let (offline, provision, kt, _) = certified(&mut org).await;
     let running = host(&org).await;
@@ -1518,32 +1519,7 @@ async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitatio
             .unwrap();
         // A submission receipt alone does not establish which code was first.
         endpoint.sync_identity(&client).await.unwrap();
-        let alert = endpoint.foreign_first_code().await.unwrap().unwrap();
-        let proposal = endpoint
-            .prepare_identity_decision(rtk_sdk::identity_ops::IdentityDecision::AcceptAlerts {
-                alerts: vec![alert],
-            })
-            .await
-            .unwrap();
-        let rendered = endpoint.proposal(proposal).await.unwrap();
-        let confirmation = Signed::sign(
-            CeremonyConfirmation {
-                proposal,
-                class: rendered.proposal.class,
-                decision: CeremonyDecision::Confirm,
-                rendered: rendered.digest,
-                channel: CeremonyChannel::SeparateDevice,
-                device: human.device,
-                confirmed_at: endpoint.now(),
-            },
-            &human.device_key,
-        )
-        .unwrap();
-        endpoint
-            .confirm_identity(&client, proposal, confirmation)
-            .await
-            .unwrap();
-        assert!(endpoint.foreign_first_code().await.unwrap().is_none());
+        assert!(endpoint.foreign_first_code().await.unwrap().is_some());
         assert!(
             running
                 .call(AuthorityRequest::BindRecoverySigner(binding))
@@ -1552,6 +1528,34 @@ async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitatio
         );
         client.stop().await.unwrap();
     }
+    // Follow the alert's instructions on a real second device. The first
+    // device alone cannot confirm this decision.
+    assert_eq!(home.up(&provision)["status"], "completed");
+    let rtkd = support::binary();
+    let pocket = tempfile::tempdir().unwrap();
+    let phone = second_device::SecondDevice::new(&pocket.path().join("phone"), None);
+    let admit = phone.join(&rtkd, &home.done(&["enroll", "--add-device"]));
+    let admitted = home.done(&admit.each_ref().map(String::as_str));
+    let finished = phone.step(&rtkd, "finish", admitted["handover"].as_str().unwrap());
+    assert!(finished["unconfirmed_code"].is_string());
+    let status = home.done(&["daemon", "status"]);
+    let alert = status["foreign_codes"][0]["alert"].as_str().unwrap();
+    let args = json!({"alerts": [alert]}).to_string();
+    // The authority publishes the new device's declaration asynchronously.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let asked = loop {
+        let reply = home.run(&["device", "accept-alerts", "--args", &args]);
+        if reply["outcome"] != "separation-required" || std::time::Instant::now() >= deadline {
+            break reply;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    let get = json!({"proposal": asked["proposal_id"]}).to_string();
+    let shown = home.done(&["proposal", "get", "--args", &get]);
+    let (_, confirmation) = phone.confirm(&rtkd, "confirm", &shown.to_string());
+    let confirmed = home.run(&["confirm", "--args", &confirmation]);
+    assert_eq!(confirmed["outcome"], "durably-queued", "{confirmed}");
     let up = home.up(&provision);
     let note = up["result"]["recovery_note"].as_str().unwrap();
     assert!(
