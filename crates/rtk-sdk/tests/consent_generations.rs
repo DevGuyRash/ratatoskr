@@ -1822,10 +1822,14 @@ impl Unconfirmed {
 /// check the widening yet takes that back all the same, at once and for good (§4.5, §12.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bridge_is_withdrawn_where_the_widening_before_it_cannot_be_checked_yet() {
-    let t = Unconfirmed::new(5101).await;
+    let mut t = Unconfirmed::new(5101).await;
     t.widens(DerivativeValue::WithinSpace).await;
     assert_eq!(t.holds(&t.reader).await, (3, DerivativeValue::Deny, true));
     t.opts_in(false).await;
+    assert_eq!(t.holds(&t.reader).await, (4, DerivativeValue::Deny, false));
+    t.r.close().await;
+    t.reader.reopen(&t.pki).await;
+    t.r = common::consent::online(&t.broker, &t.reader).await;
     assert_eq!(t.holds(&t.reader).await, (4, DerivativeValue::Deny, false));
     let (early, e) = t.admits(5104).await;
     assert_eq!(t.holds(&t.reader).await, (4, DerivativeValue::Deny, false));
@@ -2177,26 +2181,111 @@ async fn a_signed_publication_that_widens_nothing_renews_nothing() {
     }
 }
 
-/// A signature is for opening. A decision that is signed for less than there is, is refused by everybody: it
-/// takes away what it does not allow and renews nothing.
+/// A single signature cannot authorize Allow or prevent a later, properly signed WithinSpace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_signed_publication_that_opens_less_is_refused() {
+async fn a_smaller_widening_counts_on_its_own_signatures() {
     let t = Unconfirmed::new(5261).await;
-    t.widens(DerivativeValue::Allow).await;
-    let said = t.decision(&t.alice).await.published_at;
-    let body = rtk_proto::ControllerStatementBody::DerivativeLoosen {
-        space: t.space,
-        base: 3,
-        value: DerivativeValue::WithinSpace,
-    };
-    let decision = with_external(&t.bob, &t.external, body);
-    let outcome = t
-        .is_refused(4, DerivativeValue::WithinSpace, true, decision)
-        .await;
-    assert_eq!(outcome, rtk_types::Outcome::CasConflict);
+    let mut signed = t.signs(DerivativeValue::Allow).await;
+    signed.signatures.truncate(1);
+    let refused = t.is_refused(3, DerivativeValue::Allow, true, signed).await;
+    assert_eq!(refused, rtk_types::Outcome::CasConflict);
+    assert_eq!(t.holds(&t.bob).await, (3, DerivativeValue::Deny, true));
+    t.widens(DerivativeValue::WithinSpace).await;
     assert_eq!(t.holds(&t.reader).await, (4, DerivativeValue::Deny, true));
     t.agrees_once_read((4, DerivativeValue::WithinSpace, true))
         .await;
-    assert_eq!(t.decision(&t.alice).await.published_at, said);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsigned_allow_cannot_renew_an_unconfirmed_decision() {
+    use rtk_types::{HasOutcome, Outcome};
+    let mut t = Unconfirmed::new(5271).await;
+    let (phone, p) = t.links(5274).await;
+    t.widens(DerivativeValue::Allow).await;
+    t.phone_read(&phone).await;
+    let asked = phone
+        .endpoint
+        .publish_derivative_consent(t.space, DerivativeValue::Allow)
+        .await;
+    let policy = phone
+        .endpoint
+        .default_derivative_policy(t.space)
+        .await
+        .unwrap();
+    assert_eq!(policy.project, DerivativeValue::Deny);
+    assert_eq!(asked.unwrap_err().outcome(), Outcome::CeremonyRequired);
+    p.close().await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_widening_keeps_the_bridge_that_returned_on_another_device() {
+    let mut t = Unconfirmed::new(5281).await;
+    let (phone, p) = t.links(5284).await;
+    t.widens(DerivativeValue::WithinSpace).await;
+    t.opts_in(false).await;
+    t.opts_in(true).await;
+    t.phone_read(&phone).await;
+    assert_eq!(t.holds(&phone).await, (5, DerivativeValue::Deny, false));
+    assert_eq!(
+        t.holds(&t.bob).await,
+        (5, DerivativeValue::WithinSpace, true)
+    );
+    let body = phone
+        .endpoint
+        .derivative_widening(t.space, DerivativeValue::Allow)
+        .await
+        .unwrap();
+    let signed = common::consent::as_it_reads(&phone, body);
+    let sent = phone
+        .endpoint
+        .widen_derivative_consent(signed)
+        .await
+        .unwrap();
+    t.phone_sent(&phone, &p, sent).await;
+    for member in [&phone, &t.bob, &t.alice] {
+        assert_eq!(t.holds(member).await, (6, DerivativeValue::Allow, true));
+    }
+    p.close().await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offline_bridge_withdrawal_survives_a_general_refusal() {
+    let mut t = Unconfirmed::undecided(5291).await;
+    t.publishes(DerivativeValue::Allow).await;
+    t.opts_in(true).await;
+    let (phone, p) = t.links(5294).await;
+    assert_eq!(t.holds(&phone).await, (2, DerivativeValue::Allow, true));
+    t.b.close().await;
+    let laptop = &t.bob.endpoint;
+    let renewal = laptop
+        .publish_derivative_consent(t.space, DerivativeValue::Allow)
+        .await
+        .unwrap();
+    let withdrawal = laptop
+        .sync_bridge_consent(t.space, vec![])
+        .await
+        .unwrap()
+        .unwrap();
+    let deny = phone
+        .endpoint
+        .publish_derivative_consent(t.space, DerivativeValue::Deny)
+        .await
+        .unwrap();
+    p.wait_accepted(deny, WAIT).await.unwrap();
+    assert_eq!(t.holds(&phone).await, (3, DerivativeValue::Deny, true));
+    t.b = common::consent::online(&t.broker, &t.bob).await;
+    for id in [renewal, withdrawal] {
+        t.b.wait_accepted(id, WAIT).await.unwrap_err();
+    }
+    for member in [&t.alice, &t.bob, &phone, &t.reader] {
+        eventually(&member.endpoint, || async {
+            t.holds(member).await == (5, DerivativeValue::Deny, false)
+        })
+        .await;
+    }
+    p.close().await;
     t.close().await;
 }
