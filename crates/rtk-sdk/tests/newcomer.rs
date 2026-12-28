@@ -5648,6 +5648,9 @@ async fn a_return_that_skipped_nothing_goes_on_with_what_was_asked() {
     t.ask(&[(&agent, &c)]).await;
     t.may_return(&agent, &t.alice).await;
     let welcome = returning(&t, &agent, (&t.alice, &t.a)).await;
+    // Between the commit and the Welcome nothing is decided about what waits.
+    assert!(agent.endpoint.next_dispatch().await.unwrap().is_none());
+    agent.endpoint.dispatch(work).await.unwrap_err();
     agent.endpoint.accept_welcome(welcome).await.unwrap();
     t.released(&agent).await;
     common::confirm_growth(&agent, t.space).await;

@@ -1695,8 +1695,12 @@ pub(crate) fn next(
                 continue;
             }
             if let Some(record) = space::find(ctx.tx, entry.message.space)?
-                && record.state != SpaceState::Contradicted
-                && crate::activation::held_off(ctx, &record)?
+                && if record.state == SpaceState::Contradicted {
+                    // It may still return, and then goes on with what waits there.
+                    crate::contradiction::only_behind(ctx.tx, &record)?
+                } else {
+                    crate::activation::held_off(ctx, &record)?
+                }
             {
                 // Past every key of this space.
                 let mut skip = entry.message.space.as_bytes().to_vec();
@@ -1762,6 +1766,12 @@ pub(crate) fn component(
         && let Some(record) = space::find(ctx.tx, message.space)?
         && (automation_paused(ctx.tx, ctx.now, &record)?
             || crate::andon::on_own_work(ctx, record.space)?.engaged())
+    {
+        return Ok(Err(Outcome::PolicyDenied));
+    }
+    // Nor is anything decided, for a person either, while this device may still return to the space.
+    if let Some(record) = space::find(ctx.tx, message.space)?
+        && crate::contradiction::only_behind(ctx.tx, &record)?
     {
         return Ok(Err(Outcome::PolicyDenied));
     }
