@@ -567,12 +567,15 @@ pub(crate) fn stated(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<Missed> 
 }
 /// This device takes the state its committer handed it at `commit`, and what is `handed` as missing in
 /// it, a `hole` among that if the committer had one: its newcomer may lack the same stop. What it went
-/// on without in an earlier stay ends. `back` says whether it came back because of that.
+/// on without in an earlier stay ends, but for what an author took back that this committer lacks as
+/// well, or that its word about an author in `unsettled` does not settle: copies stay held back for
+/// that. `back` says whether it came back because of what it lacked.
 pub(crate) fn replace(
     ctx: &Ctx<'_>,
     space: SpaceId,
     commit: Seq,
     (handed, hole): (&Missed, Option<Seq>),
+    unsettled: &BTreeSet<PrincipalId>,
     back: bool,
 ) -> Result<()> {
     // Only one that read everything up to `commit` knows whether it may lack a stop. One that stopped
@@ -582,6 +585,14 @@ pub(crate) fn replace(
         Some((seq, held)) if seq == commit => held,
         _ => true,
     };
+    let mut lacked = gaps(ctx.tx, space)?;
+    lacked.retain(|seq, gap| {
+        let named = handed.named.contains(seq) || handed.more;
+        gap.takes_away
+            && gap
+                .sender
+                .is_some_and(|sender| named || unsettled.contains(&sender))
+    });
     for of in [MISSED, GIVEN, ASKERS] {
         ctx.tx.delete_prefix(of, space.as_bytes())?;
     }
@@ -592,18 +603,22 @@ pub(crate) fn replace(
         true => ctx.tx.put(MORE, space.as_bytes(), &())?,
         false => ctx.tx.delete(MORE, space.as_bytes())?,
     }
-    let named = handed.named.iter().take(NAMED).copied();
-    for seq in named.chain(hole).filter(|seq| *seq < commit) {
+    let mut named: BTreeSet<Seq> = handed.named.iter().take(NAMED).copied().collect();
+    named.extend(hole);
+    named.extend(lacked.keys());
+    for seq in named.into_iter().filter(|seq| *seq < commit) {
         let hole = hole == Some(seq);
+        // The header of one that this device lacked itself says whose it is.
+        let own = lacked.get(&seq);
         let gap = Gap {
             epoch: 0,
-            sender: None,
-            takes_away: hole,
+            sender: own.and_then(|gap| gap.sender),
+            takes_away: hole || own.is_some(),
             restricts: hole,
             hole,
             by_sender: true,
             since: ctx.now,
-            overtaken: true,
+            overtaken: hole || own.is_none(),
             agreed: false,
             differs: false,
         };

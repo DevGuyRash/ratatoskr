@@ -206,6 +206,10 @@ struct Handoff {
     /// The first of them that may have been a stop, or have taken a right from somebody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hole: Option<Seq>,
+    /// How authors narrowed what may be copied of their messages, for a thread for example (§12.9).
+    /// Each is signed by its author. No digest covers them, because an author holds its own at once.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    narrowings: BTreeMap<PrincipalId, Signed<rtk_proto::ConsentManifest>>,
 }
 impl rtk_proto::Statement for Handoff {
     fn statement_class(&self) -> StatementClass {
@@ -564,8 +568,11 @@ fn mandatory(
     roster: &[DeviceCertificate],
 ) -> Result<Handoff> {
     let present: BTreeSet<PrincipalId> = roster.iter().map(|member| member.principal).collect();
+    let narrowings = crate::governance::narrowings(ctx.tx, space)?;
+    let mut signers = signers(ctx, &state)?;
+    signers.extend(narrowings.keys().copied());
     let mut departed = Vec::new();
-    for principal in signers(ctx, &state)?.difference(&present) {
+    for principal in signers.difference(&present) {
         departed.extend(crate::facts::load(ctx.tx, *principal)?);
     }
     let labels = Some(crate::label_state::snapshot(ctx, space, roster)?);
@@ -586,6 +593,7 @@ fn mandatory(
         roots,
         missed: missed::stated(ctx.tx, space, u64::MAX)?,
         hole: missed::hole(ctx.tx, space)?,
+        narrowings,
     })
 }
 
@@ -780,6 +788,7 @@ pub(crate) fn accept(
         }
         ctx.tx.put(crate::derivation::CONSENT, &key, projection)?;
     }
+    let unsettled = crate::governance::take_narrowings(ctx, space, commit, &handoff.narrowings)?;
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     install(ctx, space, &state)?;
     crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
@@ -800,7 +809,7 @@ pub(crate) fn accept(
         ctx.tx.delete(of, space.as_bytes())?;
     }
     let handed = (&handoff.missed, handoff.hole);
-    missed::replace(ctx, space, commit, handed, held.is_some())?;
+    missed::replace(ctx, space, commit, handed, &unsettled, held.is_some())?;
     crate::verification::joined(ctx.tx, space)?;
     put_admissions(ctx, space, &state.admissions)?;
     // What is held now is exactly what was handed over, so the digest to compare is its.

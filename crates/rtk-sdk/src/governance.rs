@@ -2338,6 +2338,65 @@ impl Endpoint {
         .await
     }
 }
+/// The narrowings members published in `space`, by author.
+pub(crate) fn narrowings(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<BTreeMap<PrincipalId, rtk_proto::Signed<ConsentManifest>>> {
+    let mut found = BTreeMap::new();
+    for (key, narrowing) in tx.scan(NARROWING_PROJECTION, &[])? {
+        let (of, author): (SpaceId, PrincipalId) = rtk_codec::from_slice(&key)?;
+        if of == space {
+            found.insert(author, narrowing);
+        }
+    }
+    Ok(found)
+}
+/// Take the narrowings this device was `handed` when it was let in at `commit`. One that it holds
+/// itself gives way only to one that says all of it. Returns the authors where neither says all of the
+/// other: it keeps its own and cannot tell which one counts.
+pub(crate) fn take_narrowings(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    commit: Seq,
+    handed: &BTreeMap<PrincipalId, rtk_proto::Signed<ConsentManifest>>,
+) -> Result<BTreeSet<PrincipalId>> {
+    let says_all_of = |new: &ConsentManifest, old: &ConsentManifest| {
+        let mut new = new.clone();
+        new.base_version = Some(old.version);
+        rtk_policy::validate_narrowing(old, &new).is_ok()
+    };
+    let mut unsettled = BTreeSet::new();
+    for (&author, narrowing) in handed {
+        let manifest = &narrowing.statement;
+        let facts = crate::facts::load(ctx.tx, author)?.ok_or(Outcome::PolicyInputStale)?;
+        let signed = facts.chain.iter().any(|entry| {
+            let key = &entry.certificate.statement.device_key;
+            narrowing.verify(key).is_ok()
+        });
+        if !signed
+            || manifest.principal != author
+            || manifest.rules != derivative_rules(manifest, space)
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let key = rtk_codec::to_vec(&(space, author))?;
+        let held: Option<rtk_proto::Signed<ConsentManifest>> =
+            ctx.tx.get(NARROWING_PROJECTION, &key)?;
+        match held.as_ref().map(|held| &held.statement) {
+            Some(held) if held == manifest || says_all_of(held, manifest) => {}
+            Some(held) if !says_all_of(manifest, held) => {
+                unsettled.insert(author);
+            }
+            _ => ctx.tx.put(NARROWING_PROJECTION, &key, narrowing)?,
+        }
+        // Whatever comes as a copy from before the commit is older than this.
+        let mut key = said_key(space, author, Said::Narrowing);
+        key.extend_from_slice(ctx.inner.device.as_bytes());
+        ctx.tx.put(CONSENT_SAID, &key, &commit)?;
+    }
+    Ok(unsettled)
+}
 /// What an author says about derivatives of its messages: what holds for the space in general, or the
 /// rules that narrow it, for a thread for example. Neither takes the place of the other.
 #[derive(Clone, Copy)]
