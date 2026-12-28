@@ -104,6 +104,21 @@ pub(crate) fn decision(
     })
 }
 
+/// This session read the space of `entry` to its end after the last try, and the broker does not have
+/// it. Another transport may still bring a copy, so one that was given out stays uncertain.
+pub(crate) fn absent(
+    ctx: &Ctx<'_>,
+    entry: &crate::outbox::OutboxEntry,
+    before_read: Option<u64>,
+) -> Result<()> {
+    if before_read == Some(generation(ctx.tx, entry.space)?)
+        && !ctx.tx.exists(EXPORTED, &entry.id.0)?
+    {
+        settled(ctx.tx, entry.id)?;
+    }
+    Ok(())
+}
+
 /// A silent connection must eventually release its slots. Only the
 /// durable retry policy decides whether those bytes can go out again.
 pub(crate) const RESPONSE_LIMIT: DurationMs = DurationMs::from_secs(30);

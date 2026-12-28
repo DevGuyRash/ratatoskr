@@ -2431,6 +2431,10 @@ pub(crate) fn accept_entry(
             )?;
             // From here the history holds the only plaintext copy.
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
+            if body.is_none() {
+                // As with any copy here whose source burned (§8.5, §8.8).
+                crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Source)?;
+            }
             if let Some(body) = body {
                 let body = crate::store::stored_body(&body)?;
                 if let Payload::Secret(secret) = &body.payload {

@@ -2192,6 +2192,24 @@ async fn an_authorized_burn_ahead_of_the_log_waits_exactly_one_day() {
     })
     .await;
     b.close().await;
+    // Bob made two texts of it, of which one is sealed already.
+    let made = |words: &str| {
+        let text = &bob.endpoint;
+        text.send_derived(space, thread, words.into(), vec![target])
+    };
+    let sealed = made("the sealed text").await.unwrap();
+    let staged = bob
+        .endpoint
+        .stage_bundle_files(space, target.seq, 1 << 20, 128, true);
+    let _ = staged.await.unwrap();
+    let queued = made("the queued text").await.unwrap();
+    let words_kept = || {
+        let snapshot = bob.snapshot();
+        [b"the sealed text", b"the queued text"].map(|words| {
+            let mut places = snapshot.windows(words.len());
+            places.any(|bytes| bytes == words)
+        })
+    };
     let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
     clock.advance(DurationMs::from_secs(1));
     let proof = pki
@@ -2225,6 +2243,14 @@ async fn an_authorized_burn_ahead_of_the_log_waits_exactly_one_day() {
         bob.endpoint.body(target).await.unwrap_err().outcome(),
         Outcome::NotVisible
     );
+    // Whether the burn counts is open, so what Bob made of the message neither leaves nor ends.
+    assert!(bob.endpoint.outbox_batch(16).await.unwrap().is_empty());
+    assert!(common::exported_messages(&bob, space).await.is_empty());
+    for id in [sealed, queued] {
+        let status = bob.endpoint.outbox_status(id).await.unwrap();
+        assert_eq!(status, rtk_sdk::OutboxStatus::Queued);
+    }
+    assert_eq!(words_kept(), [true, true]);
     clock.advance(DurationMs::from_millis(86_399_999));
     bob.endpoint.settle_due_burns().await.unwrap();
     assert_eq!(
@@ -2237,6 +2263,12 @@ async fn an_authorized_burn_ahead_of_the_log_waits_exactly_one_day() {
         bob.endpoint.erasure(target).await.unwrap(),
         rtk_sdk::Erasure::Burned
     );
+    assert_eq!(words_kept(), [false, false]);
+    assert!(bob.endpoint.outbox_batch(16).await.unwrap().is_empty());
+    for id in [sealed, queued] {
+        let status = bob.endpoint.outbox_status(id).await.unwrap();
+        assert_eq!(status, rtk_sdk::OutboxStatus::Failed(Outcome::TargetBurned));
+    }
     assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
     a.close().await;
 }

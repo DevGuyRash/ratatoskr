@@ -2024,10 +2024,7 @@ pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
                     break;
                 }
                 for (key, id) in rows {
-                    match kind {
-                        SOURCE => crate::outbox::burn_derived_draft(ctx, id)?,
-                        _ => crate::outbox::burn_waiting_text(ctx, id)?,
-                    }
+                    crate::outbox::burn_draft(ctx, id)?;
                     after = Some(key);
                 }
             }

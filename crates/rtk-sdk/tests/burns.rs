@@ -385,8 +385,8 @@ use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{Audience, HeaderBurnClass, Payload, PrincipalKind, RegisterWrite, TextPayload};
 use rtk_sdk::{
-    BrokerClient, Compose, EffectRunner, Erasure, HistoryStatus, Quoted, ReplyState, RequestSpec,
-    SpaceKind,
+    BrokerClient, Compose, EffectRunner, Erasure, HistoryStatus, OutboxStatus, Quoted, ReplyState,
+    RequestSpec, SpaceKind,
 };
 use rtk_types::{
     BurnClass, BurnTrigger, DurationMs, Generation, HasOutcome, MessageRef, Outcome, Seq, SpaceId,
@@ -972,56 +972,279 @@ async fn an_elapsed_trigger_burns_the_copy_at_every_content_boundary() {
     p.close().await;
 }
 
+const SAID: &str = "what alice said to bob";
+const MADE: &str = "what bob made of the message";
+
+/// Bob has read a message of Alice's, and then went offline.
+struct Read {
+    broker: common::SqliteBroker,
+    pki: Pki,
+    alice: Member,
+    bob: Member,
+    a: BrokerClient,
+    thread: ThreadId,
+    source: MessageRef,
+    /// Something Bob wrote himself before.
+    own: MessageRef,
+}
+
+impl Read {
+    async fn new(seed: u64) -> Read {
+        let p = Pair::new(Arc::new(SystemClock), seed).await;
+        let (space, thread) = (p.space, p.thread);
+        let source = p.alice_sends(text(space, thread, SAID)).await;
+        let own = p.bob.endpoint.send_text(space, thread, "a draft".into());
+        let own = own.await.unwrap();
+        p.b.wait_accepted(own, WAIT).await.unwrap();
+        let own = p.bob.endpoint.sent_ref(own).await.unwrap();
+        p.b.close().await;
+        Read {
+            broker: p.broker,
+            pki: p.pki,
+            alice: p.alice,
+            bob: p.bob,
+            a: p.a,
+            thread,
+            source,
+            own,
+        }
+    }
+
+    async fn made(&self) -> rtk_sdk::OutboxId {
+        let sources = vec![self.source];
+        let made = &self.bob.endpoint;
+        let made = made.send_derived(self.source.space, self.thread, MADE.into(), sources);
+        made.await.unwrap()
+    }
+
+    /// Bob learns that Alice's message burned for everybody.
+    async fn burn(&self) {
+        let feeds = feeds_that_burn(&self.pki, &self.broker, &self.alice, self.source).await;
+        self.bob.endpoint.apply_feeds(feeds).await.unwrap();
+    }
+
+    fn connect_bob(&self) -> BrokerClient {
+        BrokerClient::start(self.bob.endpoint.clone(), self.broker.connector())
+    }
+
+    async fn bob_says(&self, id: rtk_sdk::OutboxId) -> OutboxStatus {
+        self.bob.endpoint.outbox_status(id).await.unwrap()
+    }
+}
+
+/// Whether the database of `member` holds `words` anywhere.
+fn on_disk(member: &Member, words: &str) -> bool {
+    let snapshot = member.snapshot();
+    let mut places = snapshot.windows(words.len());
+    places.any(|bytes| bytes == words.as_bytes())
+}
+
+const UNKNOWN: OutboxStatus = OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None });
+
 /// Bob makes a text of Alice's message, which waits or is sealed into a file that nobody was given yet.
 /// The first notice of a burn for everybody erases it, and it is not sent in any way (§8.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burn_for_everybody_erases_the_text_that_waits_with_its_words() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
     for (seed, sealed) in [(4431, false), (4441, true)] {
-        let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
-        let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
-        introduce(&alice, &bob).await;
-        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
-        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
-        a.connected(WAIT).await.unwrap();
-        b.connected(WAIT).await.unwrap();
-        let space = direct_space(&pki, &alice, &a, &bob).await;
-        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
-        let said = alice.endpoint.send_text(space, thread, "said".into()).await;
-        let said = said.unwrap();
-        a.wait_accepted(said, WAIT).await.unwrap();
-        let source = alice.endpoint.sent_ref(said).await.unwrap();
-        held(&bob, source).await;
-        b.close().await;
-
-        let words = "what bob made of the message";
-        let on_disk = || {
-            let snapshot = bob.snapshot();
-            let mut places = snapshot.windows(words.len());
-            places.any(|bytes| bytes == words.as_bytes())
-        };
-        let endpoint = &bob.endpoint;
-        let made = endpoint.send_derived(space, thread, words.into(), vec![source]);
-        let made = made.await.unwrap();
+        let read = Read::new(seed).await;
+        let made = read.made().await;
+        let endpoint = &read.bob.endpoint;
         let mut staged = None;
         if sealed {
             let (length, items) = (rtk_proto::MAX_BUNDLE_LEN, rtk_proto::MAX_BUNDLE_ITEMS);
-            let files = endpoint.stage_bundle_files(space, source.seq, length, items, true);
+            let (space, after) = (read.source.space, read.source.seq);
+            let files = endpoint.stage_bundle_files(space, after, length, items, true);
             staged = Some(files.await.unwrap().1);
         }
-        assert!(on_disk());
-        let feeds = feeds_that_burn(&pki, &broker, &alice, source).await;
-        endpoint.apply_feeds(feeds).await.unwrap();
-        assert!(!on_disk(), "sealed: {sealed}");
+        assert!(on_disk(&read.bob, MADE));
+        read.burn().await;
+        assert!(!on_disk(&read.bob, MADE), "sealed: {sealed}");
         if let Some(receipt) = staged {
             let given = endpoint.publish_bundles(vec![receipt]).await;
             assert_eq!(given.unwrap_err().outcome(), Outcome::BundleStale);
         }
-        let b = BrokerClient::start(endpoint.clone(), broker.connector());
+        let b = read.connect_bob();
         let sent = b.wait_accepted(made, WAIT).await;
         assert_eq!(sent.unwrap_err().outcome(), Outcome::TargetBurned);
-        a.close().await;
+        read.a.close().await;
         b.close().await;
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Made {
+    Text,
+    /// An edit of Bob's own message: its author has to know which version counts.
+    Edit,
+    /// A reply that quotes Alice.
+    Reply,
+}
+
+/// Bob handed what he made of Alice's message to a transport, and does not know whether it arrived. Once
+/// the message burned for everybody it is not handed out again, also after a restart, and Bob
+/// says that he does not know until the log tells him. If it arrived, his record says so; if not, it is
+/// gone (§8.5, §8.6, §8.8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_left_once_does_not_leave_again_after_its_source_burned() {
+    let mut seed = 4451;
+    for kind in [Made::Text, Made::Edit, Made::Reply] {
+        for taken in [false, true] {
+            seed += 10;
+            let case = format!("{kind:?}, taken: {taken}");
+            let mut read = Read::new(seed).await;
+            let (space, thread, source) = (read.source.space, read.thread, read.source);
+            let endpoint = &read.bob.endpoint;
+            let made = match kind {
+                Made::Text => read.made().await,
+                Made::Edit => {
+                    let mut edit = text(space, thread, MADE);
+                    edit.payload = Payload::Text(TextPayload {
+                        text: MADE.into(),
+                        supersedes: Some(read.own),
+                    });
+                    edit.derived_from.insert(source);
+                    endpoint.send(edit).await.unwrap()
+                }
+                Made::Reply => {
+                    let reply = endpoint.reply(source, thread, MADE.into(), Some(SAID.into()));
+                    reply.await.unwrap()
+                }
+            };
+            let (id, copy) = endpoint.outbox_batch(16).await.unwrap().remove(0);
+            assert_eq!(id, made);
+            if taken {
+                let answer = read.broker.sequence_raw(read.bob.device, copy).await;
+                assert!(answer.is::<rtk_proto::SendAccepted>(), "{case}");
+            }
+
+            read.burn().await;
+            for restarted in [false, true] {
+                if restarted {
+                    read.bob.reopen(&read.pki).await;
+                }
+                let batch = read.bob.endpoint.outbox_batch(16).await.unwrap();
+                assert!(batch.is_empty(), "{case}");
+                assert_eq!(read.bob_says(made).await, UNKNOWN, "{case}");
+                let sent = read.bob.endpoint.sent_ref(made).await.unwrap_err();
+                assert!(matches!(sent.outcome(), Outcome::OutcomeUnknown { .. }));
+                assert!(!on_disk(&read.bob, SAID), "{case}");
+                // An edit keeps its words until Bob knows whether it counts, a reply its own.
+                assert_eq!(on_disk(&read.bob, MADE), kind != Made::Text, "{case}");
+            }
+
+            let endpoint = &read.bob.endpoint;
+            let later = endpoint.send_text(space, thread, "later".into());
+            let later = later.await.unwrap();
+            // Signed for the place that the first one gave up.
+            assert_eq!(endpoint.outbox_batch(16).await.unwrap()[0].0, later);
+            let b = read.connect_bob();
+            b.wait_accepted(later, WAIT).await.unwrap();
+            if taken {
+                b.wait_accepted(made, WAIT).await.unwrap();
+                let sent = endpoint.sent_ref(made).await.unwrap();
+                assert!(sent.seq < endpoint.sent_ref(later).await.unwrap().seq);
+                held(&read.alice, sent).await;
+                let kept = endpoint.body(sent).await;
+                if kind == Made::Text {
+                    assert_eq!(kept.unwrap_err().outcome(), Outcome::TargetBurned);
+                    assert_eq!(status(&read.bob, sent).await, HistoryStatus::Burned);
+                    assert!(!on_disk(&read.bob, MADE));
+                } else {
+                    let kept = kept.unwrap();
+                    assert!(matches!(kept.payload, Payload::Text(t) if t.text == MADE));
+                    let quoted = (kind == Made::Reply).then_some(ReplyState::TargetBurned);
+                    assert_eq!(kept.reply, quoted, "{case}");
+                }
+            } else {
+                let outcome = match kind {
+                    Made::Reply => Outcome::BurnedBeforeDelivery,
+                    _ => Outcome::TargetBurned,
+                };
+                assert_eq!(read.bob_says(made).await, OutboxStatus::Failed(outcome));
+                assert_eq!(on_disk(&read.bob, MADE), kind == Made::Reply, "{case}");
+                let log = read.broker.log(space).await;
+                let key = rtk_proto::IdempotencyKey(made.0);
+                assert!(
+                    log.iter()
+                        .all(|item| item.header.statement.idempotency_key != key)
+                );
+            }
+            let info = endpoint.space_info(space).await.unwrap();
+            assert_eq!(info.state, rtk_sdk::SpaceState::Active, "{case}");
+            b.close().await;
+            read.a.close().await;
+        }
+    }
+}
+
+/// The broker did not answer a text whose source then burned for everybody. The next session finds out
+/// whether the broker has it, without another try (§8.5, §10.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unanswered_text_is_not_tried_again_after_its_source_burned() {
+    for (seed, taken) in [(4541, false), (4551, true)] {
+        let read = Read::new(seed).await;
+        let made = read.made().await;
+        let (before, accepted) = (read.broker.send_attempts(), read.broker.accepted());
+        if taken {
+            read.broker.drop_next_acceptance();
+        } else {
+            read.broker.overload_sends(100, true);
+        }
+        let b = read.connect_bob();
+        eventually(&read.bob.endpoint, || async {
+            read.broker.send_attempts() > before && (!taken || read.broker.accepted() > accepted)
+        })
+        .await;
+        b.close().await;
+        read.broker.overload_sends(0, false);
+        let tried = read.broker.send_attempts();
+        read.burn().await;
+        assert_eq!(read.bob_says(made).await, UNKNOWN);
+        assert!(!on_disk(&read.bob, MADE), "taken: {taken}");
+
+        let b = read.connect_bob();
+        let answer = b.wait_accepted(made, WAIT).await;
+        if taken {
+            answer.unwrap();
+        } else {
+            assert_eq!(answer.unwrap_err().outcome(), Outcome::TargetBurned);
+        }
+        let made = rtk_proto::IdempotencyKey(made.0);
+        let log = read.broker.log(read.source.space).await;
+        let there = log.iter().map(|item| item.header.statement.idempotency_key);
+        assert_eq!(there.filter(|key| *key == made).count(), usize::from(taken));
+        // Whatever else Bob's device sent since, such as the update that ends the epoch, this text
+        // was not among it.
+        let since = read.broker.send_attempts() - tried;
+        assert!(since <= u64::from(taken), "tried again: {since}");
+        b.close().await;
+        read.a.close().await;
+    }
+}
+
+/// A reply was sealed with its excerpt and given to nobody when the message it quotes burned. It leaves,
+/// and the excerpt does not (§6.7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_reply_leaves_without_the_excerpt_that_burned() {
+    let read = Read::new(4561).await;
+    let (space, thread, source) = (read.source.space, read.thread, read.source);
+    let endpoint = &read.bob.endpoint;
+    let reply = endpoint.reply(source, thread, MADE.into(), Some(SAID.into()));
+    let reply = reply.await.unwrap();
+    let (length, items) = (rtk_proto::MAX_BUNDLE_LEN, rtk_proto::MAX_BUNDLE_ITEMS);
+    let files = endpoint.stage_bundle_files(space, source.seq, length, items, true);
+    let receipt = files.await.unwrap().1;
+    read.burn().await;
+    let given = endpoint.publish_bundles(vec![receipt]).await;
+    assert_eq!(given.unwrap_err().outcome(), Outcome::BundleStale);
+    let b = read.connect_bob();
+    b.wait_accepted(reply, WAIT).await.unwrap();
+    let reply = endpoint.sent_ref(reply).await.unwrap();
+    held(&read.alice, reply).await;
+    // Alice's device was not told of the burn: an excerpt in the reply would still show.
+    let came = read.alice.endpoint.body(reply).await.unwrap();
+    assert!(matches!(came.payload, Payload::Text(t) if t.text == MADE));
+    assert_eq!(came.reply, Some(ReplyState::Resolved(None)));
+    b.close().await;
+    read.a.close().await;
 }
