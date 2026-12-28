@@ -430,7 +430,11 @@ pub(crate) fn generation_seen(
         return Ok(());
     }
     match publication(name, body) {
-        Ok((refused, decision)) if (refused.principal, refused.space) == (sender, space) => {
+        // Where nothing is held yet there is nothing to take away.
+        Ok((refused, decision))
+            if (refused.principal, refused.space) == (sender, space)
+                && recorded_projection(ctx.tx, space, sender)?.is_some() =>
+        {
             advance(ctx, &refused, decision).map(drop)
         }
         _ => Ok(()),
@@ -476,9 +480,8 @@ fn advance(
     };
     let mut proof = snapshot(ctx, held.clone())?;
     if next.cg > held.cg {
-        let confirmed = proof.confirmed(&held);
         proof.advance(next, decision, dated(ctx, next));
-        held = hold(ctx, &proof, confirmed)?;
+        held = hold(ctx, &proof)?;
     }
     Ok(held == *next
         || (next.principal != ctx.principal()?
@@ -526,6 +529,8 @@ fn widenable(
 
 const SCHEDULED: &str = "derivative-decisions";
 const PROOFS: &str = "derivative-proofs";
+/// The widenings this endpoint confirmed, by digest.
+const CONFIRMED: &str = "derivative-widenings-confirmed";
 
 fn follows(
     next: &rtk_policy::ConsentProjection,
@@ -560,10 +565,10 @@ struct Wider {
 }
 
 impl Proof {
-    /// Follow `next`, a later publication, in each case by one rule: whoever holds something as wide
-    /// or wider takes it, and for everybody else it is a widening, which changes the generation and
-    /// takes away the bridges it does not name. Nobody has to sign what only takes back (§4.5, §12.9).
-    /// One that is not `dated` counts for nobody and takes away the same.
+    /// Follow `next`, a later publication, in each case by one rule. Where it widens nothing it takes the
+    /// place of what is held. Where it does, it is refused: it takes the generation and takes away what
+    /// it does not allow, and adds nothing. Nobody has to sign what only takes back (§4.5, §12.9). One
+    /// that is not `dated`, or signed for something else than what it follows, is refused in every case.
     fn advance(
         &mut self,
         next: &rtk_policy::ConsentProjection,
@@ -571,19 +576,25 @@ impl Proof {
         dated: bool,
     ) {
         let widest = self.wider.last().map_or(&self.narrow, |wider| &wider.held);
-        let signed = decision.filter(|decision| dated && follows(next, widest, decision));
+        let counts = dated
+            && decision
+                .as_ref()
+                .is_none_or(|decision| follows(next, widest, decision));
         let cases = self.wider.iter_mut().map(|wider| &mut wider.held);
         for held in cases.chain([&mut self.narrow]) {
-            if dated && !widens(next, held) {
+            if counts && !widens(next, held) {
                 *held = next.clone();
             } else {
                 held.cg = next.cg;
+                if breadth(next.value) < breadth(held.value) {
+                    held.value = next.value;
+                }
                 held.bridge_attachments
                     .retain(|bridge| next.bridge_attachments.contains(bridge));
             }
         }
         let mut cases = std::mem::take(&mut self.wider);
-        cases.extend(signed.map(|decision| Wider {
+        cases.extend(decision.filter(|_| counts).map(|decision| Wider {
             held: next.clone(),
             by: Widening {
                 projection: next.clone(),
@@ -600,13 +611,6 @@ impl Proof {
         }
         self.wider.reverse();
     }
-
-    /// The generation of the widening by which this endpoint holds `held`. What it confirmed once stays
-    /// confirmed for it, also after the author's controllers changed.
-    fn confirmed(&self, held: &rtk_policy::ConsentProjection) -> Option<u64> {
-        let by = self.wider.iter().find(|wider| wider.held == *held)?;
-        Some(by.by.projection.cg)
-    }
 }
 
 pub(crate) fn snapshot(ctx: &Ctx<'_>, current: rtk_policy::ConsentProjection) -> Result<Proof> {
@@ -619,16 +623,27 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, current: rtk_policy::ConsentProjection) ->
         }))
 }
 
-/// Keep `proof` and hold what counts of it now, given the widening this endpoint `confirmed` before.
-fn hold(
-    ctx: &Ctx<'_>,
-    proof: &Proof,
-    confirmed: Option<u64>,
-) -> Result<rtk_policy::ConsentProjection> {
+/// Whether this endpoint can confirm `widening`, or once could. It stays confirmed after the author's
+/// controllers changed, and where the state is taken over or repaired. That is this device's own
+/// knowledge, so it is kept apart from the [`Proof`] that all members share.
+fn confirmed(ctx: &Ctx<'_>, widening: &Widening) -> Result<bool> {
+    let key = rtk_proto::tagged_digest("ratatoskr.derivative-widening", widening)?;
+    if ctx.tx.exists(CONFIRMED, &key)? {
+        return Ok(true);
+    }
+    let decided = decided(ctx, &widening.projection, &widening.decision)?;
+    if decided {
+        ctx.tx.put(CONFIRMED, &key, &())?;
+    }
+    Ok(decided)
+}
+
+/// Keep `proof` and hold what counts of it now.
+fn hold(ctx: &Ctx<'_>, proof: &Proof) -> Result<rtk_policy::ConsentProjection> {
     let narrow = &proof.narrow;
     let mut current = narrow;
     for Wider { held, by } in proof.wider.iter().rev() {
-        if confirmed == Some(by.projection.cg) || decided(ctx, &by.projection, &by.decision)? {
+        if confirmed(ctx, by)? {
             current = held;
             break;
         }
@@ -663,9 +678,7 @@ pub(crate) fn inherit(ctx: &Ctx<'_>, proof: &Proof) -> Result<()> {
         }
         below = held;
     }
-    let held = recorded_projection(ctx.tx, narrow.space, narrow.principal)?;
-    let confirmed = held.and_then(|held| proof.confirmed(&held));
-    hold(ctx, proof, confirmed).map(drop)
+    hold(ctx, proof).map(drop)
 }
 const RELAXED: &str = "relaxed-messages";
 
@@ -677,9 +690,7 @@ fn proof_key(sender: PrincipalId, space: SpaceId) -> Vec<u8> {
 /// waits for that.
 pub(crate) fn reconsider(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
     for (_, proof) in ctx.tx.scan::<Proof>(PROOFS, principal.as_bytes())? {
-        if let Some(held) = recorded_projection(ctx.tx, proof.narrow.space, principal)? {
-            hold(ctx, &proof, proof.confirmed(&held))?;
-        }
+        hold(ctx, &proof)?;
     }
     Ok(())
 }

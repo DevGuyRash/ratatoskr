@@ -1511,6 +1511,21 @@ struct Unconfirmed {
 
 impl Unconfirmed {
     async fn new(seed: u64) -> Self {
+        let new = Self::undecided(seed).await;
+        new.publishes(DerivativeValue::Deny).await;
+        new.opts_in(true).await;
+        for member in [&new.alice, &new.reader] {
+            assert_eq!(
+                new.holds(member).await,
+                (2, DerivativeValue::Deny, true),
+                "before anything is widened"
+            );
+        }
+        new
+    }
+
+    /// The same before Bob published anything about derivatives.
+    async fn undecided(seed: u64) -> Self {
         let pki = common::system_pki();
         let broker = pki.sqlite_broker();
         broker.serve_journal_pages(common::broker::JournalPage::Kept);
@@ -1557,7 +1572,7 @@ impl Unconfirmed {
         join(&pki, &bob, &b, &reader, space).await;
         accepts_everybody(&bob, space).await;
         alice.endpoint.sync_member_identities(&a).await.unwrap();
-        let new = Unconfirmed {
+        Unconfirmed {
             pki,
             broker,
             bob,
@@ -1569,17 +1584,7 @@ impl Unconfirmed {
             external,
             posture: before,
             space,
-        };
-        new.publishes(DerivativeValue::Deny).await;
-        new.opts_in(true).await;
-        for member in [&new.alice, &new.reader] {
-            assert_eq!(
-                new.holds(member).await,
-                (2, DerivativeValue::Deny, true),
-                "before anything is widened"
-            );
         }
-        new
     }
 
     /// Everybody has read what Bob sent as `id`.
@@ -1612,12 +1617,57 @@ impl Unconfirmed {
         self.arrives(sent.await.unwrap().expect("a change")).await;
     }
 
+    /// What Bob's controllers sign to widen the decision in force to `value`.
+    async fn signs(&self, value: DerivativeValue) -> rtk_proto::SignedControllerStatement {
+        let body = self.bob.endpoint.derivative_widening(self.space, value);
+        with_external(&self.bob, &self.external, body.await.unwrap())
+    }
+
     async fn widens(&self, value: DerivativeValue) {
+        let signed = self.signs(value).await;
+        let sent = self.bob.endpoint.widen_derivative_consent(signed).await;
+        self.arrives(sent.unwrap()).await;
+    }
+
+    /// A device of Bob's publishes what an honest one would not, with `decision` as a widening, and
+    /// everybody refuses it. Everything such a publication says is written here.
+    async fn is_refused(
+        &self,
+        cg: u64,
+        value: DerivativeValue,
+        bridged: bool,
+        decision: impl Into<Option<rtk_proto::SignedControllerStatement>>,
+    ) -> rtk_types::Outcome {
         let endpoint = &self.bob.endpoint;
-        let body = endpoint.derivative_widening(self.space, value).await;
-        let signed = with_external(&self.bob, &self.external, body.unwrap());
-        let sent = endpoint.widen_derivative_consent(signed).await.unwrap();
-        self.arrives(sent).await;
+        let projection = rtk_policy::ConsentProjection {
+            principal: self.bob.principal,
+            space: self.space,
+            cg,
+            value,
+            bridge_attachments: bridged.then_some(BRIDGE).into_iter().collect(),
+            published_at: endpoint.now(),
+        };
+        let (name, body) = match decision.into() {
+            Some(decision) => (
+                "rtk-sdk.derivative-widening",
+                rtk_codec::to_vec(&Widening {
+                    projection,
+                    decision,
+                }),
+            ),
+            None => ("rtk-sdk.derivative-consent", rtk_codec::to_vec(&projection)),
+        };
+        let thread = endpoint.space_info(self.space).await.unwrap().main_thread;
+        let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: name.into(),
+            body: body.unwrap(),
+        });
+        let compose = rtk_sdk::Compose::new(self.space, thread, control);
+        let sent = endpoint.send(compose).await.unwrap();
+        let refused = self.b.wait_accepted(sent, WAIT).await.unwrap_err();
+        let text = endpoint.send_text(self.space, thread, "after it".into());
+        self.arrives(text.await.unwrap()).await;
+        rtk_types::HasOutcome::outcome(&refused)
     }
 
     async fn decision(&self, member: &Member) -> rtk_policy::ConsentProjection {
@@ -1788,6 +1838,31 @@ async fn a_confirmed_widening_stands_after_its_controller_left() {
     for member in [&t.bob, &t.alice] {
         assert_eq!(t.holds(member).await, (4, DerivativeValue::Allow, true));
     }
+
+    // Alice leaves the space, Bob publishes it again, and she is handed the state when she returns.
+    let class = rtk_types::EnforcementClass::X0;
+    let posture = t.pki.posture(&t.bob.endpoint, 3, class).await;
+    t.bob.endpoint.record_posture(posture).await.unwrap();
+    let removal = t.bob.endpoint.remove_device(t.space, t.alice.device);
+    let removal = removal.await.unwrap();
+    t.b.wait_accepted(removal, WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        let info = t.alice.endpoint.space_info(t.space).await.unwrap();
+        info.state == SpaceState::Removed
+    })
+    .await;
+    t.a.close().await;
+    let again = t
+        .bob
+        .endpoint
+        .publish_derivative_consent(t.space, DerivativeValue::Allow);
+    t.b.wait_accepted(again.await.unwrap(), WAIT).await.unwrap();
+    join(&t.pki, &t.bob, &t.b, &t.alice, t.space).await;
+    let a = common::consent::online(&t.broker, &t.alice).await;
+    let t = Unconfirmed { a, ..t };
+    for member in [&t.bob, &t.alice] {
+        assert_eq!(t.holds(member).await, (5, DerivativeValue::Allow, true));
+    }
     t.close().await;
 }
 
@@ -1830,37 +1905,63 @@ async fn an_unchecked_widening_never_outlives_a_withdrawal_of_the_general_decisi
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_publication_still_takes_a_bridge_away() {
     let t = Unconfirmed::new(5161).await;
-    let endpoint = &t.bob.endpoint;
-    let allow = DerivativeValue::Allow;
-    let body = endpoint.derivative_widening(t.space, allow).await.unwrap();
-    let widening = Widening {
-        projection: rtk_policy::ConsentProjection {
-            principal: t.bob.principal,
-            space: t.space,
-            // It was signed for the third.
-            cg: 4,
-            value: allow,
-            bridge_attachments: Default::default(),
-            published_at: endpoint.now(),
-        },
-        decision: with_external(&t.bob, &t.external, body),
-    };
-    let thread = endpoint.space_info(t.space).await.unwrap().main_thread;
-    let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-        name: "rtk-sdk.derivative-widening".into(),
-        body: rtk_codec::to_vec(&widening).unwrap(),
-    });
-    let compose = rtk_sdk::Compose::new(t.space, thread, control);
-    let sent = endpoint.send(compose).await.unwrap();
-    let refused = t.b.wait_accepted(sent, WAIT).await.unwrap_err();
-    assert_eq!(
-        rtk_types::HasOutcome::outcome(&refused),
-        rtk_types::Outcome::CasConflict
-    );
-    let text = endpoint.send_text(t.space, thread, "after it".into()).await;
-    t.arrives(text.unwrap()).await;
+    let allow = t.signs(DerivativeValue::Allow).await;
+    // It was signed for the third.
+    let outcome = t.is_refused(4, DerivativeValue::Allow, false, allow).await;
+    assert_eq!(outcome, rtk_types::Outcome::CasConflict);
     for member in [&t.bob, &t.alice, &t.reader] {
         assert_eq!(t.holds(member).await, (4, DerivativeValue::Deny, false));
+    }
+    t.close().await;
+}
+
+/// What is refused can take something away, and adds nothing: not the bridge it names beside a decision
+/// that is no wider, and nothing at all of an author who published nothing before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_publication_adds_nothing() {
+    let t = Unconfirmed::new(5201).await;
+    t.opts_in(false).await;
+    let decision = t.signs(DerivativeValue::Allow).await;
+    let outcome = t.is_refused(4, DerivativeValue::Deny, true, decision).await;
+    assert_eq!(outcome, rtk_types::Outcome::CasConflict);
+    for member in [&t.bob, &t.alice, &t.reader] {
+        assert_eq!(t.holds(member).await, (4, DerivativeValue::Deny, false));
+    }
+    t.close().await;
+
+    let t = Unconfirmed::undecided(5211).await;
+    let outcome = t.is_refused(0, DerivativeValue::Allow, true, None).await;
+    assert_eq!(outcome, rtk_types::Outcome::PolicyDenied);
+    let (newcomer, n) = t.admits(5214).await;
+    for member in [&t.bob, &t.alice, &t.reader, &newcomer] {
+        let author = t.bob.principal;
+        let held = member
+            .endpoint
+            .consent_projections(t.space, [author].into());
+        assert_eq!(held.await.unwrap().highest_cg(author, t.space), None);
+    }
+    n.close().await;
+    t.close().await;
+}
+
+/// The same for the general decision: what is refused for its form takes back what it no longer allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_publication_still_narrows_the_general_decision() {
+    let t = Unconfirmed::undecided(5221).await;
+    t.publishes(DerivativeValue::Allow).await;
+    let body = rtk_proto::ControllerStatementBody::DerivativeLoosen {
+        space: t.space,
+        base: 1,
+        value: DerivativeValue::Deny,
+    };
+    let decision = with_external(&t.bob, &t.external, body);
+    // It was signed for the second.
+    let outcome = t
+        .is_refused(3, DerivativeValue::Deny, false, decision)
+        .await;
+    assert_eq!(outcome, rtk_types::Outcome::CasConflict);
+    for member in [&t.bob, &t.alice, &t.reader] {
+        assert_eq!(t.holds(member).await, (3, DerivativeValue::Deny, false));
     }
     t.close().await;
 }
