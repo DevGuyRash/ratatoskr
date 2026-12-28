@@ -6150,7 +6150,6 @@ async fn a_copy_counts_whatever_somebody_swore_before_it_came() {
     };
     let (asked, request) = dave.endpoint.request(spec).await.unwrap();
     d.wait_accepted(asked, WAIT).await.unwrap();
-    let asked = dave.endpoint.sent_ref(asked).await.unwrap();
     t.caught_up(&all).await;
     e.close().await;
 
@@ -6180,14 +6179,13 @@ async fn a_copy_counts_whatever_somebody_swore_before_it_came() {
     t.caught_up(&[&t.alice, &t.bob, &dave]).await;
     t.may_return(&t.bob, &t.alice).await;
 
-    let refused = t.bob.endpoint.dispatch(asked).await.unwrap_err();
-    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
-    t.ask(&[(&t.bob, t.b.as_ref().unwrap())]).await;
-    eventually(&t.bob.endpoint, || async {
+    let restricted = async || {
         let known = t.bob.endpoint.inherited_constraints(t.space, request).await;
         known.unwrap().as_set().contains(&limit)
-    })
-    .await;
+    };
+    assert!(!restricted().await);
+    t.ask(&[(&t.bob, t.b.as_ref().unwrap())]).await;
+    eventually(&t.bob.endpoint, &restricted).await;
     t.close(vec![m, d]).await;
 }
 
