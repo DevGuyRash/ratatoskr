@@ -2464,7 +2464,9 @@ pub(crate) fn accept_entry(
                 })?;
                 if let Some(outcome) = outcome {
                     let me = identity.certificate.statement.principal;
-                    crate::derivation::generation_seen(ctx, entry.space, me, &body)?;
+                    at_sequenced_time(ctx, &annotation, &body, |ctx| {
+                        crate::derivation::generation_seen(ctx, entry.space, me, &header, &body)
+                    })?;
                     // The same denied row as every other member keeps. Of a change of the space's state
                     // the content stays, for the reason that [`take_opened`] gives.
                     let key = seq_key(message.space, message.seq);
@@ -3090,7 +3092,10 @@ fn take_opened(
         ctx.tx
             .raw()
             .execute_batch("ROLLBACK TO received_apply; RELEASE received_apply")?;
-        crate::derivation::generation_seen(ctx, record.space, sender.principal, validated.body())?;
+        let (space, body) = (record.space, validated.body());
+        at_sequenced_time(ctx, &annotation, body, |ctx| {
+            crate::derivation::generation_seen(ctx, space, sender.principal, &header, body)
+        })?;
         let refused = deny(
             ctx,
             &annotation,
@@ -3223,7 +3228,9 @@ pub(crate) fn judge_again(
     if judged.is_err() {
         let statement = &header.statement;
         if let Some(sender) = facts::principal_of(ctx.tx, statement.sender_device)? {
-            crate::derivation::generation_seen(ctx, statement.space, sender, body)?;
+            at_time(ctx, annotation.statement.delivered_at, |ctx| {
+                crate::derivation::generation_seen(ctx, statement.space, sender, header, body)
+            })?;
         }
     }
     Ok(judged)

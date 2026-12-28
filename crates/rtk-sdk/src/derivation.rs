@@ -424,10 +424,12 @@ fn decided(
 /// A projection of `sender` that was refused still took its generation (§12.9 "Rollback"): what this
 /// endpoint holds stays as it is and counts from there on. Otherwise a member that refused one, for
 /// want of a controller set it had not read yet, would take an older widening for the next decision.
+/// Run at the time the message was sequenced, as [`apply_consent`] is.
 pub(crate) fn generation_seen(
     ctx: &Ctx<'_>,
     space: SpaceId,
     sender: PrincipalId,
+    header: &rtk_proto::SignedHeader,
     body: &SealedBody,
 ) -> Result<()> {
     let Payload::Control(ControlPayload::Domain { name, body }) = &body.payload else {
@@ -450,6 +452,9 @@ pub(crate) fn generation_seen(
             if let Some(widening) = widening
                 && follows(&refused, &narrow, &widening.decision)
                 && refused.published_at <= ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+                // What a header does not say is taken from nobody: who has only that could not know.
+                && (header.statement.op_class == rtk_types::OpClass::Control
+                    || refused.bridge_attachments == narrow.bridge_attachments)
             {
                 narrow = fallback(&narrow, &refused);
                 ctx.tx.put(
