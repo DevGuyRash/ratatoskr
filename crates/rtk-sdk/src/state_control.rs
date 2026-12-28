@@ -327,7 +327,7 @@ pub(crate) fn apply(
             Effect::Bounded
         }
         crate::capability::CONTROL => {
-            crate::capability::receive(ctx, space, &author, bytes)?;
+            crate::capability::receive(ctx, space, &author, seq, bytes)?;
             Effect::Added
         }
         crate::authority::CONTROL => crate::authority::apply(ctx, space, &author, bytes)?,

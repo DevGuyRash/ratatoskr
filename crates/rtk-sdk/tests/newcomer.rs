@@ -7573,6 +7573,7 @@ async fn grants_andon(
     };
     conferral(Signed::sign(grant, &device_key(signer)).unwrap())
 }
+const CERTIFICATE: &str = "rtk-sdk.capability-issuer/1";
 /// `member` certifies `key` as the one it issues capabilities under.
 fn certificate_of(t: &Team, member: &Member, key: &rtk_policy::CapabilityIssuer) -> Vec<u8> {
     let certificate = rtk_sdk::IssuerKey {
@@ -7638,7 +7639,6 @@ async fn a_grant_under_an_unknown_key_waits_for_what_anybody_sent_before() {
     let (t, agent, dave, d) = (&w.t, &w.agent, &w.dave, &w.d);
     let taken = CapabilityIssuer::from_bytes(&[9; 32]);
     let own = CapabilityIssuer::from_bytes(&[10; 32]);
-    const CERTIFICATE: &str = "rtk-sdk.capability-issuer/1";
     let first = t.send_raw(dave, CERTIFICATE, certificate_of(t, dave, &taken));
     let first = d.wait_accepted(first.await, WAIT).await.unwrap();
     t.caught_up(&[&t.bob]).await;
@@ -7665,6 +7665,150 @@ async fn a_grant_under_an_unknown_key_waits_for_what_anybody_sent_before() {
     assert_eq!(w.next_tool().await, Err(Outcome::PolicyDenied));
     let Working { t, d, .. } = w;
     t.close(vec![c, d]).await;
+}
+
+/// The same, and Bob's phone certified his second key too, which is void where his first device's counts.
+/// For the agent it is the other way round. So it knows the key of Bob's grant to Dave, but as that of
+/// another device than the one that signed the grant. That settles nothing, and the agent waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_known_as_that_of_another_device_settles_nothing() {
+    use rtk_policy::CapabilityIssuer;
+    let lead = write("lead", 0, &["grant:issue", "andon"], &[]);
+    let mut w = Working::start(13_841, Some(lead)).await;
+    let phone = w.t.bob.link_device(&w.t.pki, 13_849).await;
+    let (t, agent, dave, d) = (&w.t, &w.agent, &w.dave, &w.d);
+    let others = [&t.alice, &t.bob, dave];
+    for member in [&t.alice, dave, agent] {
+        introduce(member, &phone).await;
+    }
+    let p = t.connect(&phone).await;
+    t.admit(&phone).await;
+    t.confirmed(&phone).await;
+    t.caught_up(&others).await;
+    deliver_altered(t, agent, &[], withhold).await;
+    for member in others.into_iter().chain([agent, &phone]) {
+        common::confirm_growth(member, t.space).await;
+    }
+    w.next_tool().await.unwrap();
+
+    let taken = CapabilityIssuer::from_bytes(&[11; 32]);
+    let own = CapabilityIssuer::from_bytes(&[12; 32]);
+    let first = t.send_raw(dave, CERTIFICATE, certificate_of(t, dave, &taken));
+    let first = d.wait_accepted(first.await, WAIT).await.unwrap();
+    t.caught_up(&[&t.bob, &phone]).await;
+    for (key, counts) in [(&taken, false), (&own, true)] {
+        let key = certificate_of(t, &t.bob, key);
+        let sent = t.bob_sends(CERTIFICATE, key, |_| (), |_| ()).await;
+        assert_eq!(sent.is_ok(), counts);
+    }
+    let copied = t.send_raw(&phone, CERTIFICATE, certificate_of(t, &phone, &own));
+    p.wait_accepted(copied.await, WAIT).await.unwrap_err();
+    let grant = grants_andon(t, (&t.bob, t.bob.device, &own), dave).await;
+    let sent = t.bob_sends("rtk-sdk.grant/2", grant, |_| (), |_| ()).await;
+    sent.unwrap();
+    t.caught_up(&[dave]).await;
+    w.dave_stops_all().await;
+
+    deliver_altered(t, agent, &[first], withhold).await;
+    assert!(t.held(agent).await);
+    assert_eq!(w.next_tool().await, Err(Outcome::PolicyDenied));
+    let c = t.connect(agent).await;
+    t.works_it_out(&w.clock, &w.all(), async || !t.held(agent).await)
+        .await;
+    let stops = agent.endpoint.andons(t.space).await.unwrap();
+    assert!(stops[0].1.stop_execution, "it holds what the others hold");
+    assert_eq!(w.next_tool().await, Err(Outcome::PolicyDenied));
+    let Working { t, d, .. } = w;
+    t.close(vec![c, d, p]).await;
+}
+
+/// Dave certified a key, and then Bob the same one, which counts for nobody who read Dave's. So nobody
+/// counts what Bob grants Dave under it, nor that Dave lifts Alice's stop. The agent lacks Dave's
+/// certificate and holds the key for Bob's. That was settled after something was missing, so it settles
+/// nothing, and the agent waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_certified_after_something_missing_settles_nothing() {
+    use rtk_policy::CapabilityIssuer;
+    let lead = write("lead", 0, &["grant:issue", "andon"], &[]);
+    let w = Working::start(13_861, Some(lead)).await;
+    let (t, agent, dave, d) = (&w.t, &w.agent, &w.dave, &w.d);
+    let others = [&t.alice, &t.bob, dave];
+    let key = CapabilityIssuer::from_bytes(&[13; 32]);
+    let first = t.send_raw(dave, CERTIFICATE, certificate_of(t, dave, &key));
+    let first = d.wait_accepted(first.await, WAIT).await.unwrap();
+    t.caught_up(&[&t.bob]).await;
+    let copied = certificate_of(t, &t.bob, &key);
+    let void = t.bob_sends(CERTIFICATE, copied, |_| (), |_| ()).await;
+    assert_eq!(void, Err(Outcome::PolicyDenied));
+    stop(t, &t.alice, &t.a).await;
+    let grant = grants_andon(t, (&t.bob, t.bob.device, &key), dave).await;
+    let void = t.bob_sends("rtk-sdk.grant/2", grant, |_| (), |_| ()).await;
+    void.unwrap_err();
+    let lift = t.send_raw(dave, STOP, stop_body(false)).await;
+    let _ = d.wait_accepted(lift, WAIT).await;
+    let stopped = async |member: &Member| {
+        let stops = member.endpoint.andons(t.space).await.unwrap();
+        stops.first().is_some_and(|(_, held)| held.stop_execution)
+    };
+    t.caught_up(&others).await;
+    for member in others {
+        assert!(stopped(member).await, "for them Dave lifted nothing");
+    }
+
+    deliver_altered(t, agent, &[first], withhold).await;
+    assert!(t.held(agent).await);
+    assert_eq!(w.next_tool().await, Err(Outcome::PolicyDenied));
+    let c = t.connect(agent).await;
+    t.works_it_out(&w.clock, &w.all(), async || !t.held(agent).await)
+        .await;
+    assert!(stopped(agent).await, "it holds what the others hold");
+    assert_eq!(w.next_tool().await, Err(Outcome::PolicyDenied));
+    let Working { t, d, .. } = w;
+    t.close(vec![c, d]).await;
+}
+
+/// What that rule costs. The agent missed something of Dave's. Then Bob certified his key and granted
+/// something under it. What is missing could have been a certificate of the same key, so the agent waits.
+/// It was a role, which Dave may not create, or what others may make of his messages. Once the agent has the
+/// copy, it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_waited_for_what_was_no_certificate_goes_on() {
+    for (seed, of_the_state) in [(13_881, true), (13_891, false)] {
+        let lead = write("lead", 0, &["grant:issue", "andon"], &[]);
+        let w = Working::start(seed, Some(lead)).await;
+        let (t, agent, dave) = (&w.t, &w.agent, &w.dave);
+        let (name, body) = match of_the_state {
+            true => (ROLE, new_role(t, "own", dave, dave)),
+            false => {
+                let mut fewer = dave.endpoint.consent_for_narrowing().await.unwrap();
+                fewer.rules.clear();
+                let fewer = Signed::sign(fewer, &device_key(dave)).unwrap();
+                let body = rtk_codec::to_vec(&fewer).unwrap();
+                ("rtk-sdk.derivative-narrowing", body)
+            }
+        };
+        let from = t.info_cursor(dave).await;
+        t.send_raw(dave, name, body).await;
+        let missing = Seq(from.0 + 1);
+        eventually(&dave.endpoint, || async {
+            t.info_cursor(dave).await >= missing
+        })
+        .await;
+        t.caught_up(&[&t.bob]).await;
+        harmless(t, &t.bob).await;
+        grants_alice_andon(t).await;
+        deliver_altered(t, agent, &[missing], withhold).await;
+        assert!(t.held(agent).await);
+        assert_eq!(w.next_tool().await, Err(Outcome::PolicyDenied));
+        let c = t.connect(agent).await;
+        t.works_it_out(&w.clock, &w.all(), async || !t.held(agent).await)
+            .await;
+        let policy = agent.endpoint.managed_policy(t.space).await.unwrap();
+        assert_eq!(policy.grants.len(), 1);
+        w.next_tool().await.unwrap();
+        let Working { t, d, .. } = w;
+        t.close(vec![c, d]).await;
+    }
 }
 
 /// Bob certified two keys. The first one counts, so for everybody who read both the grant under the
@@ -7725,16 +7869,8 @@ async fn a_grant_under_the_second_key_of_an_issuer_waits_for_the_first() {
     t.close(vec![c, d]).await;
 }
 
-/// What the rule above does not cost. Bob's key is known to the agent. Dave, who may only send, sent a
-/// control before Bob's grant that opens for nobody. Only Bob's own device can have certified a key of
-/// Bob's, so the agent goes on.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_others_sent_before_a_grant_holds_nobody() {
-    let lead = write("lead", 0, &["grant:issue", "andon"], &[]);
-    let w = Working::start(13_501, Some(lead)).await;
-    let (t, agent, dave) = (&w.t, &w.agent, &w.dave);
-    harmless(t, &t.bob).await;
-    let garbage = aside(t, dave).await;
+/// Bob lets Alice stop agents, and she has read it.
+async fn grants_alice_andon(t: &Team) {
     let until = t.bob.endpoint.now();
     let grant = t.bob.endpoint.issue_grant(
         t.space,
@@ -7750,13 +7886,34 @@ async fn what_others_sent_before_a_grant_holds_nobody() {
         policy.grants.len() == 1
     })
     .await;
-    deliver_altered(t, agent, &[garbage], damage).await;
-    let policy = agent.endpoint.managed_policy(t.space).await.unwrap();
-    assert_eq!(policy.grants.len(), 1);
-    assert!(!t.held(agent).await);
-    w.next_tool().await.unwrap();
-    let Working { t, d, .. } = w;
-    t.close(vec![d]).await;
+}
+
+/// What the rules above do not cost. Dave, who may only send, sent a control before Bob's grant that
+/// opens for nobody. Whether that was after Bob certified his key or before, the agent goes on: Dave
+/// could otherwise hold everybody's agents, and no copy would ever end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_others_sent_before_a_grant_holds_nobody() {
+    for (seed, before_the_key) in [(13_501, false), (13_511, true)] {
+        let lead = write("lead", 0, &["grant:issue", "andon"], &[]);
+        let w = Working::start(seed, Some(lead)).await;
+        let (t, agent, dave) = (&w.t, &w.agent, &w.dave);
+        if !before_the_key {
+            harmless(t, &t.bob).await;
+        }
+        let garbage = aside(t, dave).await;
+        if before_the_key {
+            t.caught_up(&[&t.bob]).await;
+            harmless(t, &t.bob).await;
+        }
+        grants_alice_andon(t).await;
+        deliver_altered(t, agent, &[garbage], damage).await;
+        let policy = agent.endpoint.managed_policy(t.space).await.unwrap();
+        assert_eq!(policy.grants.len(), 1);
+        assert!(!t.held(agent).await);
+        w.next_tool().await.unwrap();
+        let Working { t, d, .. } = w;
+        t.close(vec![d]).await;
+    }
 }
 
 /// Alice lacks Bob's key, which he certified as an ordinary member, and lets the agent Carol in. Carol

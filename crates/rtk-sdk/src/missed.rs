@@ -13,7 +13,7 @@
 //! * **What says in its header when it goes is no gap.** A control that all have to read is void for
 //!   everybody then ([`state_control::names_its_end`]), so nobody can make one that only some can read.
 //! * **A control it read and cannot judge counts as one it lacks.** That is a grant where it may lack
-//!   an earlier certificate of the issuing device ([`lacks_key_of`]): one from before that member could
+//!   a certificate that decides whose the key is ([`lacks_key_of`]): one from before that member could
 //!   restrict anybody is no hole. Everything else that rights follow from is one. A wider consent to
 //!   derivatives that the controllers known here did not sign is no gap: the state holds the decision
 //!   with what counts until it is verified, the same for everybody. So as long as there
@@ -268,31 +268,36 @@ pub(crate) fn any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
 pub(crate) fn lacks(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
     tx.exists(MISSED, &seq_key(space, seq))
 }
-/// Whether this device may lack a certificate from before `seq` that decides whether a grant of `issuer`
-/// counts.
+/// Whether this device may lack a certificate from before `seq` that decides whether a grant counts that
+/// `issuer` signed. `certified` is where this device accepted the certificate that binds the key of the
+/// grant to that very device, if it has one.
 ///
-/// Where the issuer's key is `known` here, an earlier certificate of its own may be missing, and the first
-/// one holds. Only that device sends one, so what others sent says nothing about it. Nor does a gap that a
-/// handoff named, because it does not say whose it is, or one that a holder who lacks nothing has settled:
-/// a member who may only send could otherwise hold the agents of every newcomer.
+/// The first certificate of a key counts, and the first one of a device. So whose the key is, is settled
+/// here only if nothing was missing before `certified`. Then only an earlier certificate of the issuer's
+/// own may be missing, and what others sent says nothing about it.
 ///
-/// Under a key that nobody certified here every gap counts. Whoever certified a key first is its issuer,
-/// so what is missing may be somebody else's certificate, by which this grant is void.
+/// A member who may only send must not be able to hold anybody's agents. So a gap that a handoff named
+/// does not count for either, because it does not say whose it is, nor one that a holder who lacks
+/// nothing has settled. Nor does it unsettle a key that something of a known sender reached this device
+/// before and did not open: where the host is honest it opened for nobody, and no copy would end it.
+///
+/// Where it is not settled, every gap counts, whoever sent it: it may be the certificate by which the key
+/// is somebody else's.
 pub(crate) fn lacks_key_of(
     tx: &Tx<'_>,
     space: SpaceId,
-    (issuer, known): (DeviceId, bool),
+    (issuer, certified): (DeviceId, Option<Seq>),
     seq: Seq,
 ) -> Result<bool> {
     let gaps = gaps(tx, space)?;
+    let open = |gap: &Gap| !gap.agreed && gap.epoch != 0;
+    let unread = |gap: &Gap| open(gap) && !(gap.by_sender && gap.sender.is_some());
+    let settled = certified.is_some_and(|at| !gaps.range(..at).any(|(_, gap)| unread(gap)));
     let mut earlier = gaps.range(..seq);
-    if !known {
+    if !settled {
         return Ok(earlier.next().is_some() || tx.exists(MORE, space.as_bytes())?);
     }
-    for (at, gap) in earlier {
-        if gap.agreed || gap.epoch == 0 {
-            continue;
-        }
+    for (at, gap) in earlier.filter(|(_, gap)| open(gap)) {
         let sent =
             receive::message(tx, space, *at)?.map(|held| held.header.statement.sender_device);
         if gap.sender.is_none() || sent == Some(issuer) {
