@@ -277,6 +277,15 @@ async fn a_delegate_capability_is_scoped_to_its_threads() {
 /// (§3.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authors_decision_about_derivatives_is_the_default_and_is_renewed() {
+    renewal(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawal_stops_automatic_and_queued_derivative_grants() {
+    renewal(true).await;
+}
+
+async fn renewal(withdraw: bool) {
     use rtk_proto::{DerivativePolicy, DerivativeValue};
     let start = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() - 3 * 60 * 60 * 1000;
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(
@@ -315,6 +324,32 @@ async fn an_authors_decision_about_derivatives_is_the_default_and_is_renewed() {
         common::eventually(endpoint, || async { renew().await }).await;
         assert!(!renew().await);
         assert_eq!(standing().await, decided);
+    }
+
+    if withdraw {
+        client.close().await;
+        let queued = endpoint
+            .publish_derivative_consent(space, DerivativeValue::Allow)
+            .await
+            .unwrap();
+        alice.withdraw_manifest(&pki).await;
+        let client = BrokerClient::start(endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        assert_eq!(
+            client
+                .wait_accepted(queued, WAIT)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::CapabilityWithdrawn {
+                id: "consent.manifest".parse().unwrap()
+            }
+        );
+        assert_eq!(standing().await, DerivativePolicy::default());
+        clock.advance(DurationMs::from_mins(31));
+        assert!(!endpoint.renew_derivative_consent(&client).await.unwrap());
+        client.close().await;
+        return;
     }
 
     // Taken back, it is no default any more and nothing renews it.

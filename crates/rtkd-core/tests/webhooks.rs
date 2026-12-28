@@ -1046,12 +1046,35 @@ async fn ping() {
     r.close().await;
 }
 
+async fn withdraw_capability(r: &Running, id: rtk_types::CapabilityId) {
+    let withdrawal = rtk_api::dto::CapabilityWithdrawRequest {
+        statement: Rce::new(
+            &Signed::sign(
+                rtk_policy::CapabilityWithdrawal {
+                    capability: id,
+                    withdrawn_at: r.base.alice.endpoint.now(),
+                    reason: "retired capability".into(),
+                },
+                &r.base.world.pki.release,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    };
+    completed(
+        r.alice
+            .call::<ops::CapabilityWithdraw>(&withdrawal)
+            .await
+            .reply,
+    );
+}
+
 #[test]
 fn withdrawing_ping_stops_a_pending_retry_and_still_allows_removal() {
     world::on_large_stack(withdraw_ping);
 }
 async fn withdraw_ping() {
-    use rtk_api::dto::{CapabilityWithdrawRequest, PreflightAction, PreflightRequest};
+    use rtk_api::dto::{PreflightAction, PreflightRequest};
     let _serial = SERIAL.lock().await;
     let r = Running::start("", None).await;
     r.grant(&["webhook:register:ping"]).await;
@@ -1068,26 +1091,7 @@ async fn withdraw_ping() {
     r.prove(&view).await;
     r.sink.wait_for(1, PATIENCE).await;
     let id: rtk_types::CapabilityId = "webhook.ping".parse().unwrap();
-    let withdrawal = CapabilityWithdrawRequest {
-        statement: Rce::new(
-            &Signed::sign(
-                rtk_policy::CapabilityWithdrawal {
-                    capability: id.clone(),
-                    withdrawn_at: r.base.alice.endpoint.now(),
-                    reason: "stop using ping".into(),
-                },
-                &r.base.world.pki.release,
-            )
-            .unwrap(),
-        )
-        .unwrap(),
-    };
-    completed(
-        r.alice
-            .call::<ops::CapabilityWithdraw>(&withdrawal)
-            .await
-            .reply,
-    );
+    withdraw_capability(&r, id.clone()).await;
     let denied = Outcome::CapabilityWithdrawn { id };
     assert_eq!(
         outcome(r.alice.call::<ops::Preflight>(&preview).await.reply),
@@ -2563,6 +2567,38 @@ async fn stopped() {
         !r.keeps("fifth secret")
     })
     .await;
+    r.close().await;
+}
+
+#[test]
+fn withdrawing_manifest_stops_a_frozen_webhook_before_retry() {
+    world::on_large_stack(withdraw_manifest_before_retry);
+}
+
+async fn withdraw_manifest_before_retry() {
+    let _serial = SERIAL.lock().await;
+    let (r, id) = repeatable().await;
+    r.road.is(CLOSED);
+    let words = "waiting for the webhook";
+    let message = r.says(words, |_| {}).await;
+    awaited("the frozen webhook", || async {
+        r.keeps(words)
+            && r.undelivered(id, message)
+                .await
+                .is_some_and(|row| row.reason.is_some())
+    })
+    .await;
+    r.stop_worker().await;
+    withdraw_capability(&r, "consent.manifest".parse().unwrap()).await;
+    r.road.is(OPEN);
+    r.base.pass_time(&r.clock, DurationMs::from_mins(2)).await;
+    r.start_worker();
+    let row = r
+        .becomes(id, message, WebhookUndeliveredState::Skipped)
+        .await;
+    assert_eq!(row.reason, Some(Outcome::PolicyDenied));
+    assert!(!r.keeps(words));
+    assert!(r.sink.deliveries().is_empty());
     r.close().await;
 }
 
