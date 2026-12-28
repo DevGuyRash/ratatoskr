@@ -843,6 +843,9 @@ enum Between {
     Nothing,
     /// The answer to the first lookup is lost.
     LostLookup,
+    /// Before anybody takes the request, the replacement misses a limit on another one for good, is let
+    /// into the space again and wants this one asked again.
+    RefusedFirst,
     /// The replacement misses a limit on the request for good and is let into the space again.
     Return,
     /// The same, and the first executor died before its call.
@@ -922,6 +925,28 @@ async fn takeover_at<P, J>(
         .unwrap();
     let request = effect_request(&alice, &[&bob, &carol], &a, space, op, 7).await;
 
+    if between == Between::RefusedFirst {
+        let other = effect_request(&alice, &[&bob, &carol], &a, space, op, 8).await;
+        c.close().await;
+        miss_a_limit(pki, broker, (&alice, &a), &carol, (space, other)).await;
+        c = BrokerClient::start(carol.endpoint.clone(), connector());
+        c.connected(WAIT).await.unwrap();
+        let_in_again((&alice, &a), &carol, space).await;
+        // Nobody took it yet, so nothing of it can have begun.
+        eventually(&alice.endpoint, || async {
+            assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+            outcome_of(&alice, space, request).await == Some(Outcome::EpochStale)
+        })
+        .await;
+        let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().epoch == epoch
+        })
+        .await;
+        let growth = bob.endpoint.acknowledge_membership(space, None);
+        growth.await.unwrap();
+    }
+
     // Bob claims and runs; he dies after the call and before recording its outcome.
     let runner = EffectRunner::new(bob.endpoint.clone());
     runner
@@ -976,6 +1001,14 @@ async fn takeover_at<P, J>(
     // Bob's lease runs out; Carol takes the claim at the next fencing generation.
     clock.advance(DurationMs::from_mins(11));
     carol.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    if between == Between::RefusedFirst {
+        // Carol's refusal is older than Bob's claim and says nothing of it. Alice cannot know what he did
+        // before she reads the journal, and there she finds that he began.
+        let unknown = Some(Outcome::OutcomeUnknown { reason: None });
+        assert_eq!(outcome_of(&alice, space, request).await, unknown);
+        broker.replay_evidence(&alice.endpoint, space).await;
+        assert_eq!(outcome_of(&alice, space, request).await, unknown);
+    }
     replacement
         .claim(&c, space, request, Generation(2))
         .await
@@ -1065,6 +1098,12 @@ async fn takeover_at<P, J>(
     c.close().await;
 }
 
+/// What `alice` reads of her `request`.
+async fn outcome_of(alice: &Member, space: SpaceId, request: RequestId) -> Option<Outcome> {
+    let seen = alice.endpoint.request_snapshot(space, request).await;
+    seen.unwrap().unwrap().outcome
+}
+
 /// Whether `alice` was told that `request` has to be asked again, or nothing where nobody answered it.
 async fn asked_again(alice: &Member, space: SpaceId, request: RequestId) -> Option<bool> {
     let seen = alice.endpoint.request_snapshot(space, request).await;
@@ -1146,6 +1185,14 @@ const KEEPS_KEYS: ExternalMode = ExternalMode::Conforming {
 async fn an_executor_that_returned_finds_an_e2_outcome_without_duplicating_it() {
     let _serial = FAILPOINTS.lock().await;
     let between = Between::Return;
+    Box::pin(takeover(CHARGE_E2, e2_target, KEEPS_KEYS, between)).await;
+}
+
+/// The first refusal speaks for the device that sent it, and for nobody who took the request later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_refusal_does_not_say_that_nobody_began() {
+    let _serial = FAILPOINTS.lock().await;
+    let between = Between::RefusedFirst;
     Box::pin(takeover(CHARGE_E2, e2_target, KEEPS_KEYS, between)).await;
 }
 

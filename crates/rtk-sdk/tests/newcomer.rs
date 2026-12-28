@@ -5179,8 +5179,17 @@ async fn asked(
 }
 impl Forbidden {
     async fn start(seed: u64, by_admin: bool) -> Self {
-        let (t, agent, c, (forbidden, request)) = asked(seed).await;
+        let (t, agent, c, asked) = asked(seed).await;
         c.close().await;
+        Self::missed(t, agent, asked, by_admin).await
+    }
+    /// `agent` is away while `request` is forbidden.
+    async fn missed(
+        t: Team,
+        agent: Member,
+        (forbidden, request): (MessageRef, rtk_types::RequestId),
+        by_admin: bool,
+    ) -> Self {
         let b = t.b.as_ref().unwrap();
         let limit = rtk_policy::Constraint::Named("not any more".into());
         let (who, client) = if by_admin {
@@ -5411,7 +5420,35 @@ async fn a_new_part_of_an_old_request_has_to_be_asked_again() {
     for work in [part, deeper] {
         has_to_be_asked_again(t, agent, work).await;
     }
+    // Nor does it have somebody else do a part of it.
+    let passed_on = submits(t, agent, Some(w.request)).await;
+    assert_eq!(passed_on.unwrap_err().outcome(), Outcome::EpochStale);
     w.starts(other).await.unwrap();
+    w.starts(w.later).await.unwrap();
+    w.t.close(vec![clients.0, clients.1]).await;
+}
+
+/// The agent has the request from a file, as fresh as what it knows itself. Such a request runs only when
+/// somebody reads it, and it is as old as one that came by the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_from_a_bundle_has_to_be_asked_again_after_a_return() {
+    let (t, agent, c, _) = asked(10_931).await;
+    c.close().await;
+    let (work, request) = request_of(&t, &t.bob, t.b.as_ref().unwrap()).await;
+    t.caught_up(&[&t.alice]).await;
+    let (after, most) = (Seq(work.seq.0 - 1), rtk_proto::MAX_BUNDLE_LEN);
+    let files = t
+        .alice
+        .endpoint
+        .export_bundle(t.space, after, most, 100_000);
+    let file = files.await.unwrap().remove(0);
+    let imported = agent.endpoint.import_bundle(file).await.unwrap();
+    assert_eq!(imported.freshness, None);
+    let entry = agent.endpoint.inbox_entry(work).await.unwrap().unwrap();
+    assert_eq!(entry.state, rtk_sdk::InboxState::InboxOnly);
+    let w = Forbidden::missed(t, agent, (work, request), true).await;
+    let clients = w.returns(10_934).await;
+    has_to_be_asked_again(&w.t, &w.agent, work).await;
     w.starts(w.later).await.unwrap();
     w.t.close(vec![clients.0, clients.1]).await;
 }
@@ -6981,6 +7018,15 @@ async fn child_of(
     (member, client): (&Member, &BrokerClient),
     parent: Option<rtk_types::RequestId>,
 ) -> (MessageRef, rtk_types::RequestId) {
+    let (id, request) = submits(t, member, parent).await.unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    (member.endpoint.sent_ref(id).await.unwrap(), request)
+}
+async fn submits(
+    t: &Team,
+    member: &Member,
+    parent: Option<rtk_types::RequestId>,
+) -> rtk_sdk::Result<(rtk_sdk::OutboxId, rtk_types::RequestId)> {
     let (space, endpoint) = (t.space, &member.endpoint);
     let op = "send".to_owned();
     let valid = DurationMs::from_mins(30);
@@ -6997,9 +7043,7 @@ async fn child_of(
         wake: rtk_types::WakeLevel::None,
         wake_targets: Default::default(),
     };
-    let (id, request) = endpoint.request(spec).await.unwrap();
-    client.wait_accepted(id, WAIT).await.unwrap();
-    (endpoint.sent_ref(id).await.unwrap(), request)
+    endpoint.request(spec).await
 }
 
 /// Carol missed that Bob granted Dave something. Bob has lost the right to grant since, which she
