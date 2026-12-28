@@ -5356,10 +5356,43 @@ async fn that_members_hold_one_state_does_not_show_what_one_took_back() {
 /// of the step as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_that_lacks_something_follows_who_took_a_step_over() {
+    takes_a_step_over(10_861, Held::LacksARestriction).await;
+}
+
+/// The same where the agent lacks nothing, but holds the step back for itself: it is to wait for a message
+/// that it burned since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_waits_for_something_follows_who_took_a_step_over() {
+    takes_a_step_over(10_891, Held::Waits).await;
+}
+
+/// The same where the agent's owner lets Bob ask it for nothing any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_refuses_who_asked_follows_who_took_a_step_over() {
+    takes_a_step_over(10_901, Held::Refuses).await;
+}
+
+/// What holds back the agent's own work on the step.
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    LacksARestriction,
+    Waits,
+    Refuses,
+}
+
+async fn takes_a_step_over(seed: u64, by: Held) {
     use rtk_delivery::CoordinationCommand as Command;
     let clock = clock_at(-3 * 60 * 60 * 1000);
-    let (t, agent, c, (work, step)) = asked_on(Pki::new(clock.clone()), 10_861).await;
+    let (t, agent, c, _) = asked_on(Pki::new(clock.clone()), seed).await;
     let b = t.b.as_ref().unwrap();
+    let note = {
+        let info = t.bob.endpoint.space_info(t.space).await.unwrap();
+        let sent = (t.bob.endpoint).send_text(t.space, info.main_thread, "first this".into());
+        let sent = sent.await.unwrap();
+        b.wait_accepted(sent, WAIT).await.unwrap();
+        t.bob.endpoint.sent_ref(sent).await.unwrap()
+    };
+    let (work, step) = request_of(&t, &t.bob, b).await;
     let workflow = rtk_types::RequestId::from_bytes([61; 16]);
     let coordinates = async |member: &Member, client: &BrokerClient, command| {
         let sent = member.endpoint.coordinate(t.space, command).await.unwrap();
@@ -5386,13 +5419,36 @@ async fn a_member_that_lacks_something_follows_who_took_a_step_over() {
     claims(1).await;
     coordinates(&t.alice, &t.a, begins(1, false)).await;
     t.caught_up(&[&t.alice, &t.bob, &agent]).await;
+    match by {
+        Held::LacksARestriction => {}
+        Held::Waits => {
+            let deadline = agent.endpoint.now();
+            let deadline = deadline.saturating_add(DurationMs::from_hours(2));
+            let ready = agent.endpoint.wait_for(work, vec![note], deadline).await;
+            assert!(ready.unwrap());
+            agent.endpoint.burn_local(note).await.unwrap();
+        }
+        Held::Refuses => {
+            let who = rtk_proto::ConsentSubject::Principal(t.bob.principal);
+            let (dispatch, deny) = (
+                rtk_proto::ConsentAction::Dispatch,
+                rtk_proto::ConsentDecision::Deny,
+            );
+            let mut next = common::consent::manifest(&agent).await;
+            next.base_version = Some(next.version);
+            next.version += 1;
+            next.rules.push(common::consent::rule(who, dispatch, deny));
+            agent.endpoint.narrow_consent(next).await.unwrap();
+        }
+    }
     c.close().await;
 
-    let missing = {
+    let mut missing = Vec::new();
+    if by == Held::LacksARestriction {
         let limit = rtk_policy::Constraint::NoExternalEffects;
         let (_, other) = request_of(&t, &t.bob, b).await;
-        forbid(&t, (&t.bob, b), other, &limit).await
-    };
+        missing.push(forbid(&t, (&t.bob, b), other, &limit).await);
+    }
     clock.advance(rtk_sdk::CLAIM_LEASE.saturating_add(DurationMs::from_millis(1)));
     t.sees_what_is_current(&[&t.alice, &t.bob, &agent]).await;
     claims(2).await;
@@ -5409,17 +5465,35 @@ async fn a_member_that_lacks_something_follows_who_took_a_step_over() {
     };
     coordinates(&t.alice, &t.a, finish).await;
     t.caught_up(&[&t.bob]).await;
-    deliver_altered(&t, &agent, &[missing], withhold).await;
+    deliver_altered(&t, &agent, &missing, withhold).await;
     assert!(!t.held(&agent).await);
 
     let mut held = Vec::new();
-    for member in [&t.bob, &agent] {
+    for member in [&t.alice, &t.bob, &agent] {
         let view = member.endpoint.coordination(t.space, workflow).await;
-        held.push(rtk_codec::to_vec(&view.unwrap()).unwrap());
+        let view = view.unwrap();
+        let rtk_delivery::CoordinationView::Workflow(steps) = &view else {
+            panic!("a workflow");
+        };
+        let ended = Some(rtk_delivery::WorkflowStepState::Done);
+        assert_eq!(steps.state(step), ended);
+        held.push(rtk_codec::to_vec(&view).unwrap());
         let known = member.endpoint.body(work).await;
         known.unwrap();
     }
-    assert_eq!(held[0], held[1], "both read the same steps");
+    assert!(
+        held.iter().all(|view| *view == held[0]),
+        "all read the same steps"
+    );
+    if by != Held::LacksARestriction {
+        // What holds the agent back still does, for what it would do itself.
+        let own = agent.endpoint.coordinate(t.space, begins(2, true)).await;
+        let expected = match by {
+            Held::Waits => Outcome::DependencyBurned,
+            _ => Outcome::DeclinedByExecutor,
+        };
+        assert_eq!(own.unwrap_err().outcome(), expected);
+    }
     t.close(vec![]).await;
 }
 
