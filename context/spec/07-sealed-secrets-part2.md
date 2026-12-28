@@ -462,7 +462,7 @@ Zero-trust / assume-breach
 82. Admission MUST be a function of ledger state only (not of outcome).
 83. Every use MUST carry a single-use passport, validated by the custodian (caller-bound proof: attested cell key signs request, nonce, policy clause; owner-signed policy); no cross-use caching beyond policy TTL; admission, charge, and Λ re-derived each time.
 84. Custodian keys are released only to the attested identity, re-attested on a schedule, fail-closed on expiry.
-85. The broker holds no signing or unwrap key; policies travel as encrypted blob plus digest; HPKE with AAD binding.
+85. The broker holds no custodian signing or unwrap key; policies travel as encrypted blob plus digest; HPKE with AAD binding.
 86. Destination connections use pinned identity, no redirects, custodian-side TLS.
 87. The ledger is sealed to the custodian, write-ahead, V-anchored head, atomic reserve-before-release.
 88. Human approvals are signed over exact content; large use-count top-ups need two signers; ceremonies never mint leakage budget.
@@ -497,7 +497,7 @@ No party gets implicit trust — not the agent, not the destination, not the hos
 | Authorization per use | Cached or ambient authority | Single-use passport per use; the custodian re-derives admission, charge, and Λ every time |
 | Custodian isolation | "The boundary holds" | Attested measured code; keys released only to the attested identity, re-attested on a schedule, fail-closed on expiry |
 | Host (storage, clock, network, DNS) | Honest host | Ciphertext only; trusted monotonic clock with epoch in attestation (or per-window V ack); ledger head anchored at V; non-replayable one-time leases; C-side TLS with pinned identity |
-| Broker | Honest relay | HPKE with AAD binding; policy as encrypted blob plus digest; broker holds no signing or unwrap key |
+| Broker | Honest relay | HPKE with AAD binding; policy as encrypted blob plus digest; broker holds no custodian signing or unwrap key |
 | Destination: misdirection | DNS/network trust | Pinned identity, no redirects, custodian-side TLS |
 | Destination: responses | Response content | Allowlist parsing, quarantine closure, seal-on-creation, charged release |
 | Destination: behavior | Honest use of the credential | Issuer-enforced scope, revocability, and per-class accounting bound the damage; twin gating (MRA-2) and AF5 detection; a weaponized destination is assumed adversarial and bounded, not trusted; local budgets never bound a destination holding a bearer value |
@@ -534,7 +534,7 @@ No party gets implicit trust — not the agent, not the destination, not the hos
 | **T-REVOKE / T-RP** | Issuer revocation/expiry and relying-party validation behave as documented. | — | — |
 | **T-MEM / T-CELL** | Clean restart and memory isolation hold. | Without clean-restart evidence, new lineages inherit old ledgers (availability cost, not safety). | — |
 | **T-HUMAN** | Owner keys, closed named set, ceremonies. | A compromised owner can authorize anything within owner authority. | — |
-| **T-META** | Broker-visible metadata is not sensitive beyond traffic analysis. | — | — |
+| **T-META** | Except for sensitive file associations (§3.3), broker-visible metadata is not sensitive beyond traffic analysis. | — | — |
 | **Cross-slot identity** | No global budget principal; separately provisioned same-authority credentials are not linked. | — | — |
 | **T6** | Honest stateful redemption endpoint, required for at-most-once *external effect* (as opposed to at-most-once *creation*, which the mechanism guarantees alone). | — | — |
 | **T-DNR** (destination non-reflection, for bearer writes and twinless reads) | For an MRA-3 operation, the destination computes no function of the credential, beyond the authentication decision, that reaches the declared outcome enumeration or the projected fields. *Assurance:* reviewed with the adapter and rehearsed against a reflecting fake (§21.2); not tested in production. | Up to log2 of the operation's projected alphabet in credential bits per call, undetected in-band. *Not a breach:* comparing an agent-supplied candidate against the *whole* credential (re-authentication, password change) is online guessing — each call tests one candidate, bounded by the rate and the attempt cap, so recovery ≤ N_try · 2^−H. | A twin (moves reads to MRA-2), `charged` mode, and key-bound credentials where the issuer offers them. |

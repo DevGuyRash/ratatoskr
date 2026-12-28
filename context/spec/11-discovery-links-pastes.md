@@ -306,7 +306,7 @@ Outcome strings in backticks are exact PRD strings. Where the PRD requires a typ
   4. Reader capability selects level: local code → L1 (or L2 for extra protection); else header-capable → L3 path; else only an L0 handle ("No content path exists for this reader").
   5. L3: gateway available with declared independent operator and infrastructure **and** creator's policy accepts the gateway operator as a plaintext recipient → else "No host-proof option exists for this reader"; in a host-confidential space a non-independent gateway is forbidden; elsewhere it lowers the label.
   6. L3 approval requirement → obtain approval over the resolved immutable scope.
-  7. Time-based trigger (`at-time`, `after-duration`) included → serving expiry capped at the earliest trigger (acquired copies not recalled; ledger and burn UI say so).
+  7. Message or file time limit (`at-time`, `after-duration`) included → serving expiry capped at the earliest limit or remaining ceiling (acquired copies not recalled; ledger and burn UI say so).
   8. Ceiling check: link grants no ceiling right (§6, I-L-ceiling) → else **Forbidden**.
   9. Expiry present and ≤ level max → **a link with no expiry is Forbidden**.
   10. Join link checks: target space not locked (direct/solo/bridged pair) → else **Forbidden**; host-confidential target requires approve-on-redeem → else **Forbidden**; without approve-on-redeem into a sealed space → **Labeled downgrade** (space becomes open-sealed while live).
@@ -344,7 +344,7 @@ Outcome strings in backticks are exact PRD strings. Where the PRD requires a typ
 
 **OP L3 gateway read** (`GET` with `Authorization`, or `POST` in `once` mode)
 - Only the generated 128-bit credential in the `Authorization` header authorizes (D2); an OPAQUE-signed-in gateway web session never authorizes an L3 read by itself.
-- Every read checked against the delegate's effective authority, the current burn state, the author's consent for managed derivatives; written to the ledger **before** the response is sent. A read after a burn is refused.
+- Every read checked against the delegate's effective authority, the current burn state and file limits, the author's consent for managed derivatives; written to the ledger **before** the response is sent. A read after a burn is refused.
 - A credential sent in a URL is rejected and never logged (§17.4 R1 conformance).
 
 **OP `rtk open <url>`**
@@ -356,7 +356,7 @@ Outcome strings in backticks are exact PRD strings. Where the PRD requires a typ
 **OP revoke-link**
 - Actors: the creator, a holder of the right, or a space admin.
 - Effect: broker stops serving and redeeming; gateway stops honoring; creator may optionally remove guests who joined through it. Authority event (§19): committed journal-first before acknowledgment. Revocation is authoritative at the broker; shortener `delete` is best-effort cleanup.
-- Automatic serving revocation by the creator's endpoint when it learns of: a burn of an included message, a tightening by an included author, or loss of its own authority. Creator token revocation revokes the link (§4.7).
+- Automatic serving revocation by the creator's endpoint when it learns of: a burn of an included message, a tightening by an included author, or loss of its own authority. Creator token revocation revokes the link (§4.7). Until revocation or expiry an immutable snapshot can remain available if the creator is offline.
 - Does not un-read fetched content; does not recall a copied key.
 
 **OP `rtk explain link ⟨id⟩`**
@@ -407,7 +407,7 @@ Never un-publishes what was already seen.
 live --(POST success, once)--> consumed (L1 once box ciphertext deleted)
 live --(expiry)--> expired
 live --(revoke by creator/right-holder/admin)--> revoked
-live --(burn of included msg | author tightening | creator loses authority | creator token revoked)--> serving-revoked
+live --(creator learns of burn of included msg | author tightening | creator loses authority | creator token revoked)--> serving-revoked
 expired|revoked|serving-revoked|consumed --(any GET/POST)--> uniform not-found
 ```
 
@@ -482,7 +482,7 @@ retired --X--> never re-bound
 | L3 serving lifetime | 1 h | 24 h | C1, §13.6 ("twenty-four hours") |
 | L1/L2 join and enrollment tickets | 24 h | 7 d; still `once` | C1 |
 | Drop boxes | their level's values | — | C1 |
-| Serving expiry cap | — | ≤ earliest included time-based trigger and ≤ remaining burn ceiling | C1, §13.6 |
+| Serving expiry cap | — | ≤ earliest included message or file time limit and ≤ remaining burn ceiling | C1, §13.6 |
 | Retrieval mode default | `once` for L3 `view` links and for join and enrollment tickets | — | §13.6 |
 | Lifetimes are serving lifetimes checked at every online redemption, **not** §3.9 capability-token lifetimes | | | C1 |
 | Airlock window (join requests, introductions) | 14 d | none (operational default) | §3.9, C1 |
@@ -576,7 +576,7 @@ Verdict-derived rules
 55. A passphrase sent to the server for checking is accepted only as a generated high-entropy credential at L3.
 56. Any secret registered with or passed through a shortener is forbidden.
 57. A snapshot of a `view-once` or `after-n-reads` message is forbidden; a snapshot of a `secret` message is forbidden.
-58. A snapshot including a time-based trigger has serving expiry ≤ the earliest trigger, and the ledger and burn UI state that acquired copies are not recalled.
+58. A snapshot including a time-based trigger or file end has serving expiry ≤ the earliest such limit and remaining ceiling, and the ledger and burn UI state that acquired copies are not recalled.
 59. Any join link into a direct, solo, or bridged pair space is forbidden.
 60. An action link (a fetch that performs an operation) is forbidden.
 61. A link with no expiry is forbidden.
@@ -600,9 +600,9 @@ Creation, declaration, checks, revocation
 75. A snapshot skips messages whose authors restricted derivatives and says it skipped them; declassification never overrides author restriction.
 76. Creation writes the ledger intent first, then emits the sealed `link-created` control message with level, verb, retrieval mode, scope, expiry, uses, creator, gateway, and shortener.
 77. Every live link appears in the room indicator, the disclosure ledger, and `rtk explain link ⟨id⟩`.
-78. At serving time the broker/gateway checks the link is live, unexpired, not revoked, and the creator's capability is not revoked.
-79. The creator's endpoint revokes serving on a burn of an included message, a tightening by an included author, or loss of its own authority.
-80. Every L3 gateway read is checked against the delegate's effective authority, current burn state, and author consent, and is written to the ledger before the response is sent; a read after a burn is refused.
+78. At serving time the broker/gateway checks the link is live, unexpired, not revoked, and the creator's capability is not revoked. Snapshot and paste creation MUST exclude hidden, consumed or expired files and export separate copies without reusable storage references.
+79. The creator's endpoint revokes serving on learning of a burn of an included message, a tightening by an included author, or loss of its own authority.
+80. Every L3 gateway read is checked against the delegate's effective authority, current burn state and file limits, and author consent, and is written to the ledger before the response is sent; a read after a burn is refused.
 81. Every drop-box deposit is screened by the receiving endpoint at deposit time.
 82. Redemption binds the redeemer's fresh public key to the ticket so a replayed URL fails later.
 83. A fresh public key alone is never an admitted device; certificate chain, KT entry, admission criteria, and invitee join-consent must all hold before any Welcome exists.
@@ -659,7 +659,7 @@ General link principles (§13.4 preamble, §13.9)
 | 14 | `once` mode on a `GET`-only reader | **Not available** | Single-use needs `POST` |
 | 15 | Snapshot of a `view-once` or `after-n-reads` message | **Forbidden** | Per-recipient-principal triggers; bearer has no principal |
 | 16 | Snapshot of a `secret` message | **Forbidden** | Secrets have no derivatives |
-| 17 | Snapshot of a message with a time-based trigger | **Labeled downgrade: serving expiry only** | Serving expiry ≤ earliest trigger; prior acquirers can still decrypt; ledger and burn UI say so |
+| 17 | Snapshot of a message or file with a time limit | **Labeled downgrade: serving expiry only** | Serving expiry ≤ earliest limit or ceiling; prior acquirers can still decrypt; ledger and burn UI say so |
 | 18 | Join link without approve-on-redeem, into a sealed space | **Labeled downgrade** | Open-sealed while live; joiners stay marked |
 | 19 | Join link without approve-on-redeem, into a host-confidential space | **Forbidden** | Admission not host-independent |
 | 20 | Any join link into a direct, solo, or bridged pair space | **Forbidden** | Membership locked |
@@ -757,7 +757,7 @@ Tests are written to run against a real broker + endpoints (SQLite and PostgreSQ
 - **T-LC-2 Level not enabled.** Given space policy disabling L3, When creating an L3 link, Then `policy-denied`.
 - **T-LC-3 Author consent.** Given a snapshot including a message whose author's `derivative_policy` is `deny`, Then the message is skipped and the snapshot says so; declassify does not override.
 - **T-LC-4 view-once / after-n-reads / secret.** Given a snapshot scope including any of these, Then creation is Forbidden.
-- **T-LC-5 Time-trigger cap.** Given a scope with an `at-time` trigger earlier than the requested expiry, Then serving expiry equals the earliest trigger and the ledger and burn UI state that acquired copies are not recalled.
+- **T-LC-5 Time-trigger cap.** Given a scope with an `at-time` trigger earlier than the requested expiry, Then serving expiry equals the earliest trigger and the ledger and burn UI state that acquired copies are not recalled. Repeat with an earlier included file end and the creator offline. Serving stops at the file end.
 - **T-LC-6 No expiry / over max.** A link with no expiry is Forbidden; an expiry above the level's max (L0 365 d, L1/L2 30 d, L3 24 h, tickets 7 d) is refused.
 - **T-LC-7 Ceiling.** A link requesting any ceiling right (each item of invariant 52) is Forbidden.
 - **T-LC-8 Action link.** A link whose fetch would perform an operation is Forbidden.
@@ -796,7 +796,7 @@ Tests are written to run against a real broker + endpoints (SQLite and PostgreSQ
 
 - **T-REV-1 Revoke stops serving.** After revocation, GET/POST return the uniform not-found; gateway stops honoring; previously fetched content remains decryptable by its holder (stated, not prevented).
 - **T-REV-2 Revocation races redemption (harness).** Concurrent revoke and POST redeem: exactly one linearized outcome; never both "revoked acknowledged" and "redeemed after revoke".
-- **T-REV-3 Burn revokes serving.** Burning an included message causes the creator's endpoint to revoke serving; L3 reads after the burn are refused.
+- **T-REV-3 Burn revokes serving.** While the creator is offline, a burn blocks L3 gateway reads but an immutable snapshot may still be served until expiry or revocation. On learning of the burn the creator revokes serving.
 - **T-REV-4 Author tightening.** An included author tightening derivative consent revokes serving.
 - **T-REV-5 Creator capability revoked.** Revoking the creator's device/principal stops its links (descend from token).
 - **T-REV-6 Authority event.** Link revocation is journal-first; a broker restored from backup with and without its authority journal still treats the link as revoked (harness §21.2).
@@ -828,7 +828,7 @@ Tests are written to run against a real broker + endpoints (SQLite and PostgreSQ
 - **T-PASTE-1 Basic.** `rtk paste < file` creates a message in the creator's note-to-self space, an L1 `view` link, ledger intent before creation, and prints a URL with the key in the fragment; an R2 reader decrypts with `curl` + `age`.
 - **T-PASTE-2 Once.** `rtk paste --once` → GET returns instructions only; first POST returns the box; second POST → uniform not-found; ciphertext deleted.
 - **T-PASTE-3 Passphrase.** `--passphrase` produces L2; opening needs the fragment and the passphrase.
-- **T-PASTE-4 Expire.** `--expire 1d` sets serving expiry 1 day; values above L1/L2 max are refused.
+- **T-PASTE-4 Expire.** `--expire 1d` sets serving expiry 1 day; values above L1/L2 max are refused. For a paste with files verify the snapshot exclusions and time cap.
 - **T-PASTE-5 No anonymous.** An unauthenticated paste attempt is impossible (no API); a probationary principal can paste (subject to rate limits).
 - **T-PASTE-6 Revocable.** `rtk revoke` on a paste link stops serving.
 

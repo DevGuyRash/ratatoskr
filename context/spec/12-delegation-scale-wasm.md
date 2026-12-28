@@ -104,7 +104,7 @@ Reference hardware class: 8 vCPU, 16 GiB RAM, NVMe storage, one broker node, dur
 ### 2.13 Extension (§16)
 
 - `ExtensionModule`: WASM bytes, signature, content-hash pin, declared capability set (capability diff computed on update), declared state schema, migration function, exported state blob function, declared reentrancy, declared effect class per extension operation, namespaced extension operations and kinds (§6.1, §6.4).
-- `ExtensionSide`: `broker-side` (headers and metadata only) or `endpoint-side` (plaintext).
+- `ExtensionSide`: `broker-side` (headers and metadata excluding file associations) or `endpoint-side` (plaintext).
 - Broker-side uses: custom routing, reducers over metadata, rate and wake policy, admission logic for transparent spaces, directory ranking.
 - `ExtensionInstance`: generation number (monotone; rollback reactivates the old module under a *fresh* generation), bound capabilities, host resources (handles), meters for all eight axes, state.
 - `ExtensionCapability`: bound to (extension instance, space, principal, operation); never ambient; expires with the invocation or with the instance's generation; each is a separate grant made by a principal holding the matching grant right.
@@ -439,7 +439,7 @@ Open per T11 (§24): whether W2 holds on the reference hardware (especially with
 
 ### §16 WASM extensions
 
-81. Broker-side extensions MUST see only headers and metadata, never sealed content; no sealed content reaches the broker in decryptable form (§16.1).
+81. Broker-side extensions MUST see only headers and metadata, never file associations or sealed content; no sealed content reaches the broker in decryptable form (§16.1).
 82. A broker-side extension with access to sealed bodies is impossible by construction (§23.3).
 83. Endpoint-side extensions that receive plaintext MUST be declared plaintext recipients (P2) and listed in the egress declaration (§16.1, §7.5).
 84. An extension MUST NEVER receive a secret value; an extension that needs a credential MUST use it through the gate like an agent (§7.11), under the same bound and contained classes (§16.1).
@@ -588,7 +588,7 @@ Each scenario is meant to run as an integration or end-to-end test against a rea
 
 ### 7.11 WASM extensions (§16)
 
-- **AT-EXT-1 Broker-side sees no content.** Given a broker-side routing extension, then its input type contains only header and metadata fields; there is no API to reach sealed bodies.
+- **AT-EXT-1 Broker-side sees no content.** Given a broker-side routing extension, then its input type contains only header and metadata fields; there is no API to reach sealed bodies, file-use instructions or readable file associations.
 - **AT-EXT-2 Install grants nothing.** Given `ext:install` of a module, when it is invoked before any grant, then every host call needing a capability returns `capability-absent` (or a typed denial).
 - **AT-EXT-3 Update expansion requires authorization.** Given an update whose capability diff adds network access, then the swap is refused at Validate until a holder of the matching grant right authorizes it.
 - **AT-EXT-4 Pinned network.** Given an extension granted `https://api.example.com`, when it requests another origin, a redirect, a private/metadata/decimal-encoded address, or a DNS answer that changes, then each is refused; oversized responses are capped.
