@@ -809,6 +809,8 @@ where
     let AuthorityEvent::Revocation { target, .. } = &event else {
         return Ok(None);
     };
+    // Replayed ahead of content on the member cursor, never disclosed to every peer in a principal
+    // replay batch.
     if matches!(
         target,
         RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. }

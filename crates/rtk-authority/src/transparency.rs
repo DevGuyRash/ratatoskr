@@ -121,7 +121,9 @@ pub(crate) fn entry(record: &PrincipalRecord) -> KtEntry {
             .statement
             .controller_set
             .clone(),
-        attributes: vec![],
+        attributes: vec![rtk_kt::KtAttribute::EnrollmentCertificate(Box::new(
+            record.enrollment.certificate.clone(),
+        ))],
     }
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {

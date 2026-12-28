@@ -26,8 +26,11 @@ struct TransactionClient(Option<Pooled>);
 impl TransactionClient {
     async fn begin(client: Pooled) -> StoreResult<Self> {
         let guard = Self(Some(client));
+        // A frozen broker cannot cancel its own transaction. Release row and
+        // revocation-index locks at the server even if its socket stays open.
+        // This limits idle time between statements, not total replay time.
         guard
-            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL idle_in_transaction_session_timeout = '10s'")
             .await
             .map_err(pg_error)?;
         Ok(guard)
@@ -324,6 +327,7 @@ impl PostgresPrimaryStore {
             CREATE TABLE IF NOT EXISTS sequenced_dedup(space_id BYTEA NOT NULL, dedup_key BYTEA NOT NULL, value BYTEA NOT NULL, expires_at BIGINT, PRIMARY KEY(space_id,dedup_key));
             ALTER TABLE space_log ADD COLUMN IF NOT EXISTS burned BOOLEAN NOT NULL DEFAULT false;
             ALTER TABLE sequenced_dedup ADD COLUMN IF NOT EXISTS expires_at BIGINT;
+            CREATE TABLE IF NOT EXISTS object_pending(kind TEXT NOT NULL,scope BYTEA NOT NULL,position BIGINT NOT NULL,PRIMARY KEY(kind,scope));
             CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(kind,scope));
             CREATE TABLE IF NOT EXISTS applied_revocations(id BIGSERIAL PRIMARY KEY, scope BYTEA NOT NULL, position BIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BYTEA NOT NULL,key BYTEA NOT NULL,value BYTEA NOT NULL,PRIMARY KEY(kind,scope,key));
@@ -1104,11 +1108,72 @@ impl JournalStore for PostgresJournalStore {
     }
 }
 
+/// The primary's object-journal index (§19). Supply a separate pool to the
+/// same database: every ordinary connection could already hold an apply lock
+/// while its writer waits for a hint to commit.
+pub struct PostgresObjectIndex(pub Pool);
+
+impl rtk_store::ObjectJournalIndex for PostgresObjectIndex {
+    fn record(&self, kind: JournalKind, scope: Scope, position: u64) -> rtk_store::ApplyFuture<'_> {
+        Box::pin(async move {
+            checked_client(&self.0).await?.execute(
+                "INSERT INTO object_pending(kind,scope,position) VALUES ($1,$2,$3)
+                 ON CONFLICT(kind,scope) DO UPDATE SET position=GREATEST(object_pending.position,excluded.position)",
+                &[&kind.name(), &scope_bytes(scope)?, &u64_i64(position, "journal position")?],
+            ).await.map_err(pg_error)?;
+            Ok(())
+        })
+    }
+
+    fn page(
+        &self,
+        kind: JournalKind,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> rtk_store::PendingPage<'_> {
+        Box::pin(async move {
+            let start = after.map(scope_bytes).transpose()?.unwrap_or_default();
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            checked_client(&self.0).await?.query(
+                "SELECT scope,position FROM object_pending WHERE kind=$1 AND scope>$2 ORDER BY scope LIMIT $3",
+                &[&kind.name(), &start, &limit],
+            ).await.map_err(pg_error)?.into_iter().map(|row| {
+                let scope = rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0)).map_err(|e| StoreError::Invalid(e.to_string()))?;
+                Ok((scope, i64_u64(row.get(1), "journal position")?))
+            }).collect()
+        })
+    }
+
+    fn acknowledge<'a>(
+        &'a self,
+        kind: JournalKind,
+        applied: &'a [(Scope, u64)],
+    ) -> rtk_store::ApplyFuture<'a> {
+        Box::pin(async move {
+            let mut keys = Vec::with_capacity(applied.len());
+            let mut positions = Vec::with_capacity(applied.len());
+            for &(scope, position) in applied {
+                keys.push(scope_bytes(scope)?);
+                positions.push(u64_i64(position, "journal position")?);
+            }
+            checked_client(&self.0).await?.execute(
+                "DELETE FROM object_pending p USING unnest($2::bytea[], $3::bigint[]) AS a(scope,position)
+                 WHERE p.kind=$1 AND p.scope=a.scope AND p.position<=a.position",
+                &[&kind.name(), &keys, &positions],
+            ).await.map_err(pg_error)?;
+            Ok(())
+        })
+    }
+}
+
 pub struct PgApplyTxn {
     client: Option<TransactionClient>,
+    next_ping: tokio::time::Instant,
     kind: JournalKind,
     head: JournalHead,
 }
+// Leave room for scheduling and the round trip within the ten-second server limit.
+const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 async fn journal_values(
     client: &Pooled,
     kind: JournalKind,
@@ -1174,6 +1239,7 @@ impl JournalApplier for PostgresPrimaryStore {
         }
         Ok(PgApplyTxn {
             client: Some(client),
+            next_ping: tokio::time::Instant::now() + PING_INTERVAL,
             kind,
             head,
         })
@@ -1267,6 +1333,24 @@ impl JournalApplier for PostgresPrimaryStore {
     }
 }
 impl ApplyTxn for PgApplyTxn {
+    async fn journal_io<R: Send>(&mut self, io: impl Future<Output = R> + Send) -> StoreResult<R> {
+        // Share one deadline across the head, dedup, append and page reads.
+        // Only the caller polls this timer. A frozen runtime still loses its locks.
+        tokio::pin!(io);
+        loop {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(self.next_ping) => {
+                    let client = self.client.take().ok_or(StoreError::Fenced)?;
+                    client.batch_execute("SELECT 1").await.map_err(pg_error)?;
+                    self.client = Some(client);
+                    self.next_ping = tokio::time::Instant::now() + PING_INTERVAL;
+                }
+                result = &mut io => return Ok(result),
+            }
+        }
+    }
+
     async fn require_e1(&mut self) -> StoreResult<()> {
         TransactionClient::require_e1(&mut self.client).await
     }

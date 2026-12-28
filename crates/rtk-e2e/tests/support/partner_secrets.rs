@@ -524,7 +524,7 @@ async fn rotate(party: &Party, holder: &Custodian) {
     let sdk = party.endpoint();
     let device_key = sdk.device_key();
     holder
-        .provision_device(party.member.device, device_key, &[])
+        .provision_device(party.member.principal, party.member.device, device_key, &[])
         .await
         .unwrap();
     let next = holder.next_key().await.unwrap();

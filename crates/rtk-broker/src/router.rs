@@ -72,6 +72,19 @@ pub trait DeviceCodeService: Send + Sync {
             ))
         })
     }
+    /// The authority's current head for a signed endpoint feed (§7.6).
+    /// Implementations that contact witnesses for public reads can return
+    /// the same log head directly from the authority here.
+    fn feed_head(&self) -> Pending<'_, Option<rtk_kt::LogHead>> {
+        Box::pin(async {
+            let bytes = self
+                .transparency(TransparencyQuery::Checkpoint)
+                .await
+                .ok()??;
+            let note = rtk_kt::CheckpointNote::from_note(bytes).ok()?;
+            Some(note.head().clone())
+        })
+    }
     /// Whom the authority revoked since `from`, a place in its own journal, and where to go on.
     fn revoked(&self, from: u64) -> Pending<'_, BrokerResult<(u64, Vec<rtk_types::PrincipalId>)>>;
 }

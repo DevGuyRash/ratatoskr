@@ -402,7 +402,7 @@ pub struct JoinRequest {
     pub link: Option<JoinLinkInput>,
     /// The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody
     /// without this.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accept_disclosure: bool,
     #[serde(default)]
     pub note: String,

@@ -217,9 +217,9 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     // The server took this for Bob, who is away and gets it from the next one.
     bob_daemon.stop();
     let waiting = acknowledged(&ada, &space, "while Bob was away");
-    // Stop Ada before the snapshot. Later background controls from this
-    // device would put her conversation with Dave past the restored head.
-    // Dave opened it, so Ada cannot remove him herself.
+    // Ada must learn of the expulsion only from the replacement. Stop her
+    // before the snapshot so her background controls cannot advance the
+    // conversation with Dave past the head the new server will restore.
     ada_daemon.stop();
     let (left_open, cancelled) = (old.invitation(&[]), old.invitation(&[]));
 
@@ -303,10 +303,12 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     hears_once(&bob, "before the backup");
     assert_eq!([&ada, &bob, &carol, &erin].map(home), before);
     // Whoever was removed stays out, and no invitation of the lost server works.
+    // A proven removal may already be complete on the first read.
     ada.wait_for(&["security", "readers", &with_dave], |readers| {
         let roster = readers["answer"]["confidentiality"]["roster"].as_array()?;
-        let stays = roster.iter().any(|member| member["principal"] == dave_id);
-        (!stays).then_some(())
+        let remains =
+            |principal: &str| roster.iter().any(|member| member["principal"] == principal);
+        (remains(&ada_id) && !remains(&dave_id)).then_some(())
     });
     // A disconnected daemon still queues locally. It cannot report broker acceptance.
     let sent = dave.rtk(&["send", "--space", &with_dave, "--text", "let me in"]);

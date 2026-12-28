@@ -286,14 +286,20 @@ async fn a_full_round_of_unread_notices_cannot_starve_the_next_member() {
                 .unwrap(),
             signer: other.endpoint.device_key(),
         };
-        let notice = recovery::journaled(
-            &pki,
-            1,
-            pki.now(),
-            rtk_identity::IdentityRecord::DeviceSet(change),
-        );
+        let journaled = |position, change| {
+            let record = rtk_identity::IdentityRecord::DeviceSet(change);
+            recovery::journaled(&pki, position, pki.now(), record)
+        };
+        let notice = journaled(2, change);
         if member.principal == last {
-            target = Some((space, member.device, notice));
+            // Only a device that the journal has removes another one.
+            let linked = member.facts.chain.last().unwrap().clone();
+            let linked = rtk_identity::DeviceSetChange::Admitted {
+                certificate: linked.certificate,
+                proof: linked.proof,
+                signer: linked.signer,
+            };
+            target = Some((space, member.device, vec![journaled(1, linked), notice]));
         } else {
             let control = rtk_proto::ControlPayload::Domain {
                 name: "rtk-sdk.identity".into(),
@@ -318,7 +324,7 @@ async fn a_full_round_of_unread_notices_cannot_starve_the_next_member() {
         }
         peer.close().await;
     }
-    let (space, device, notice) = target.unwrap();
+    let (space, device, journal) = target.unwrap();
     broker.serve_journal_pages(JournalPage::EmptyUnsigned { through: 1 });
     broker.take_log_requests();
     reader.endpoint.maintain_members(&client).await.unwrap();
@@ -331,7 +337,7 @@ async fn a_full_round_of_unread_notices_cannot_starve_the_next_member() {
     reader.reopen(&pki).await;
     let client = BrokerClient::start(reader.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
-    broker.keep_journal(vec![notice]);
+    broker.keep_journal(journal);
     reader.endpoint.maintain_members(&client).await.unwrap();
     let resumed = broker.take_log_requests();
     assert!(resumed.len() <= 64);

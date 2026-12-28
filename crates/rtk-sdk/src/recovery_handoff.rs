@@ -42,6 +42,11 @@ fn marker(principal: PrincipalId) -> Vec<u8> {
     [RECOVERY, principal.as_bytes()].concat()
 }
 
+/// Keep the original signed registration independently of journal-derived facts.
+fn registration(principal: PrincipalId) -> Vec<u8> {
+    [b"recovery-registration/".as_slice(), principal.as_bytes()].concat()
+}
+
 /// Generate `principal`'s recovery signer on this device (§4.2, §4.6), once: its code stays
 /// sealed under the endpoint wrap key until a separated ceremony hands it to the human. Returns
 /// the signer's public key and whether it was generated now.
@@ -117,14 +122,17 @@ impl Endpoint {
                     }
                     let (key, _) = generate(ctx, principal)?;
                     facts.recovery_key = Some(key);
-                    facts.recovery_binding = Some(Signed::sign(
+                    let binding = Signed::sign(
                         crate::RecoveryBinding {
                             principal,
                             key,
                             bound_at: facts.next_change_at(ctx.now),
                         },
                         ctx.inner.keys().signing(),
-                    )?);
+                    )?;
+                    ctx.tx
+                        .put(kind::SINGLETON, &registration(principal), &binding)?;
+                    facts.recovery_binding = Some(binding);
                     facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                     ctx.tx.put(kind::PEER, principal.as_bytes(), &facts)?;
                     key
@@ -138,8 +146,28 @@ impl Endpoint {
 
     /// Whether a recovery code can bring this principal back.
     pub async fn is_recoverable(&self) -> Result<bool> {
-        self.run(|ctx| Ok(in_force(ctx, ctx.principal()?)?.is_some()))
-            .await
+        Ok(self.recovery_signer().await?.is_some())
+    }
+
+    /// The recovery signer in force on this device, for checking a proposed handoff.
+    pub async fn recovery_signer(&self) -> Result<Option<VerifyingKey>> {
+        self.run(|ctx| in_force(ctx, ctx.principal()?)).await
+    }
+
+    /// Whether the authority acknowledged the same *first* code that the
+    /// device history starts from. Ordinary rotations leave this unchanged.
+    /// None means this endpoint has no acknowledgment to compare.
+    pub async fn recovery_registration_matches(&self) -> Result<Option<bool>> {
+        self.run(|ctx| {
+            let Some(registered) = ctx.tx.get::<VerifyingKey>(kind::SINGLETON, RECORDED)? else {
+                return Ok(None);
+            };
+            let facts = crate::facts::load(ctx.tx, ctx.principal()?)?;
+            Ok(facts
+                .and_then(|f| f.recovery_key)
+                .map(|key| key == registered))
+        })
+        .await
     }
 
     /// The binding of the recovery signer this device made, while its org's authority has not
@@ -154,10 +182,15 @@ impl Endpoint {
                 .chain
                 .first()
                 .is_some_and(|entry| entry.certificate.statement.device == ctx.inner.device);
-            let recorded = ctx.tx.get::<VerifyingKey>(kind::SINGLETON, RECORDED)?;
-            Ok(facts
-                .recovery_binding
-                .filter(|binding| first && recorded != Some(binding.statement.key)))
+            if !first || ctx.tx.exists(kind::SINGLETON, RECORDED)? {
+                return Ok(None);
+            }
+            if let Some(binding) = facts.recovery_binding
+                && crate::first_code::is_accepted(ctx, binding.statement.key)?
+            {
+                return Ok(Some(binding));
+            }
+            ctx.tx.get(kind::SINGLETON, &registration(principal))
         })
         .await
     }
@@ -262,6 +295,7 @@ impl Endpoint {
                 let rotation = rtk_identity::RecoveryKeyRotation {
                     principal,
                     new_key: next,
+                    old_key: Some(key),
                     rotated_at: facts.next_change_at(ctx.now),
                 };
                 let keys = ctx.inner.keys();
@@ -278,7 +312,7 @@ impl Endpoint {
                     device_signature,
                     signer: keys.verifying_key(),
                 };
-                crate::identity_journal::apply_device_set(ctx, &change)?;
+                crate::device_history::hear(ctx, change.clone())?;
                 if in_force(ctx, principal)? != Some(next) {
                     return Err(Outcome::PolicyInputStale.into());
                 }
@@ -307,10 +341,16 @@ impl Endpoint {
                 .tx
                 .get::<VerifyingKey>(kind::SINGLETON, &marker(principal))?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if !ctx.tx.exists("recovery-code", principal.as_bytes())? {
+            // The proposal ID binds both the signer and the exact recipient. Even
+            // after expiry, a fresh confirmation can retrieve that same envelope.
+            let id = setup(ctx, principal, key, Some(recipient))?.id;
+            if !unreleased(ctx, principal)?
+                && (!ctx.tx.exists(kind::RECOVERY_HANDOFF, id.as_bytes())?
+                    || in_force(ctx, principal)? != Some(key))
+            {
                 return Err(Outcome::NotFound.into());
             }
-            Ok(setup(ctx, principal, key, Some(recipient))?.id)
+            Ok(id)
         })
         .await
     }
@@ -460,6 +500,20 @@ pub(crate) fn enrolled(
     ctx: &Ctx<'_>,
     presentation: &rtk_identity::TicketPresentation,
 ) -> Result<()> {
+    let principal = presentation.certificate.statement.principal;
+    if let Some(binding) = crate::identity_ticket::binding_of(principal, presentation)
+        && made_here(ctx, principal)? == Some(binding.statement.key)
+    {
+        if presentation.ceremony.is_some() {
+            // Both issuers commit the human's first signer with the ticket.
+            // Keep that acknowledgment across an interrupted transcription.
+            ctx.tx
+                .put(kind::SINGLETON, RECORDED, &binding.statement.key)?;
+        } else {
+            ctx.tx
+                .put(kind::SINGLETON, &registration(principal), &binding)?;
+        }
+    }
     if presentation.ceremony.is_some() {
         ctx.tx.put(kind::SINGLETON, FIRST_DEVICE, presentation)?;
     }
@@ -516,6 +570,11 @@ fn names(ctx: &Ctx<'_>, binding: &Signed<BackupKeyBinding>) -> Result<bool> {
     if binding.statement.principal != principal || binding.verify(&signer).is_err() {
         return Ok(false);
     }
+    usable(ctx, principal, signer)
+}
+
+/// Whether the signer in force can be used for backups despite any recovery objections.
+pub(crate) fn usable(ctx: &Ctx<'_>, principal: PrincipalId, signer: VerifyingKey) -> Result<bool> {
     let state = crate::identity_journal::state_of(ctx, principal)?;
     Ok(state.contested_recovery().is_none() && !state.void_codes.contains(&signer))
 }

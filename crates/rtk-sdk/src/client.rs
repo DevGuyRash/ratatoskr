@@ -2466,8 +2466,8 @@ async fn send_frame(
         crate::space_management::self_remove_frame(endpoint, id, &message, corr).await?
     {
         Ok(frame)
-    } else if native {
-        crate::native_broker::outbox_frame(endpoint, id, message, corr).await
+    } else if native || message.header.statement.op_class == rtk_types::OpClass::Membership {
+        crate::native_broker::outbox_frame(endpoint, id, message, corr, native).await
     } else {
         Ok(Frame::wrap(corr, &message)?)
     }

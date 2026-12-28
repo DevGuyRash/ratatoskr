@@ -348,7 +348,7 @@ fn kind(kind: PrincipalKind) -> &'static str {
 /// Give the org this stopped daemon founded a new root and a new authority key, and sign again the
 /// credentials the daemon issued, except those of `without` and of whoever was expelled. A person
 /// reads the list first: a thief who reached the daemon may have had it issue one.
-pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
+pub async fn replace(state: &Path, without: &[PrincipalId], choices: &[String]) -> Result<()> {
     let (runtime, _root, present) = founder(state).await?;
     let endpoint = runtime.endpoint();
     let identity = endpoint.identity().await.map_err(domain)?;
@@ -475,6 +475,26 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
         .map(|held| sign_domain(present.org, generation, &held.statement.domain, &root))
         .transpose()?;
     let old = endpoint.org_root(present.org).await.map_err(domain)?;
+    let mut keep = Vec::new();
+    for choice in choices {
+        let malformed = || Error::malformed("expected --keep-decision PRINCIPAL:POSITION");
+        let (who, position) = choice.rsplit_once(':').ok_or_else(malformed)?;
+        let selected = (
+            who.parse::<PrincipalId>().map_err(|_| malformed())?,
+            position.parse::<u64>().map_err(|_| malformed())?,
+        );
+        if !records
+            .decisions
+            .iter()
+            .any(|d| (d.at.principal, d.at.position) == selected && !d.retain_under(&old, &[]))
+        {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "no matching decision in the compromise window to keep",
+            ));
+        }
+        keep.push(selected);
+    }
     let decisions: Vec<_> = records
         .decisions
         .iter()
@@ -489,7 +509,14 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
                 }
                 _ => "controller-set-reestablished",
             };
-            serde_json::json!({"principal": decision.at.principal, "position":decision.at.position,
+            let retain = decision.retain_under(&old,&keep);
+            let effect = match (retain,kind) {
+                (false,"identity-reissued") => "The old identity does not end through this reissue. Verify the person before issuing a new identity.",
+                (false,_) => "These controllers will not take over. Resolve any outstanding contest by verifying the person and re-establishing their controllers.",
+                (true,"authority-veto") => "The objection still prevents the disputed change.",
+                (true,_) => "The original decision and objection window remain in force.",
+            };
+            serde_json::json!({"keep":retain,"effect":effect,"principal": decision.at.principal, "position":decision.at.position,
             "kind":kind, "sequenced_at":decision.at.sequenced_at.rfc3339(),
             "in_compromise_window":old.statement_is_suspect(decision.at.sequenced_at)})
         })
@@ -498,6 +525,7 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
         decisions: records
             .decisions
             .into_iter()
+            .filter(|decision| decision.retain_under(&old, &keep))
             .map(|decision| decision.reissue(&authority, &certificate).map_err(domain))
             .collect::<Result<_>>()?,
         anchor: TrustAnchor {
@@ -538,7 +566,7 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
             reissue.credentials.len(),
             outside.len(),
             expelled.len(),
-            decisions.len(),
+            reissue.decisions.len(),
             records.unverified.len(),
         ),
     )
@@ -549,7 +577,7 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
             .filter(|value| value["in_compromise_window"] == true)
             .count();
     if suspect > 0 {
-        org_root::confirmed(&mut input, format!("Review the {suspect} flagged decisions. Keep signed decisions in the declared compromise window and leave unverifiable ones out. This can affect objections and controller rights. Stop if this is not the history you recognize.")).await?;
+        org_root::confirmed(&mut input, format!("Review the {suspect} flagged decisions. Only rows marked keep will be signed again. Vetoes stay. To keep an excluded transfer, stop and run again with --keep-decision PRINCIPAL:POSITION for that row. Unverified decisions cannot be kept.")).await?;
     }
     let keys = runtime.identity_keys()?;
     for (name, key) in [(NEXT_ROOT, &root), (NEXT_AUTHORITY, &authority)] {
@@ -610,6 +638,12 @@ fn leave_for_good(count: usize, own: &[&str]) -> String {
 
 /// Take `reissue` on at `endpoint`: its own credential and those it knows of others.
 pub(crate) async fn take_on(endpoint: &rtk_sdk::Endpoint, reissue: &Reissue) -> Result<()> {
+    if !reissue.rotations.is_empty() {
+        endpoint
+            .remember_installed_rotations(reissue.anchor.org, reissue.rotations.clone())
+            .await
+            .map_err(domain)?;
+    }
     if reissue.credentials.is_empty() && reissue.rotations.is_empty() {
         return Ok(());
     }

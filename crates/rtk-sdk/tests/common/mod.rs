@@ -737,8 +737,34 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
     ) -> Member {
+        Self::enroll_identity(pki, seed, kind, feeds, custody, org_managed, true).await
+    }
+
+    /// Reproduce a stored signature made before IDs were derived from the home.
+    pub async fn legacy_human(pki: &Pki, seed: u64) -> Member {
+        Self::enroll_identity(
+            pki,
+            seed,
+            PrincipalKind::Human,
+            pki.feeds(1),
+            KeyCustody::PrincipalHeld,
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn enroll_identity(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        feeds: Signed<AuthorityFeeds>,
+        custody: KeyCustody,
+        org_managed: bool,
+        home_bound: bool,
+    ) -> Member {
         let mut member =
-            Self::enroll_unpublished(pki, seed, kind, custody, org_managed, None).await;
+            Self::unpublished(pki, seed, kind, custody, org_managed, None, home_bound).await;
         let endpoint = &member.endpoint;
         let certificate = endpoint.identity().await.unwrap().certificate.statement;
         member.facts.kt.push(pki.kt(certificate));
@@ -760,6 +786,18 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
         kt: Option<rtk_sdk::KtTrust>,
+    ) -> Member {
+        Self::unpublished(pki, seed, kind, custody, org_managed, kt, true).await
+    }
+
+    async fn unpublished(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        custody: KeyCustody,
+        org_managed: bool,
+        kt: Option<rtk_sdk::KtTrust>,
+        home_bound: bool,
     ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
@@ -788,7 +826,11 @@ impl Member {
         let proof = endpoint.enrollment_proof(&ticket, &token).unwrap();
         let claim = ticket.redeem(&token, &proof, now).unwrap();
         let nonce = rand16(&mut rng);
-        let principal = PrincipalCredential::id_for_home(pki.org, nonce);
+        let principal = if home_bound {
+            PrincipalCredential::id_for_home(pki.org, nonce)
+        } else {
+            PrincipalId::from_bytes(nonce)
+        };
         let mut template = ticket
             .certificate_template(
                 &claim,
@@ -815,7 +857,7 @@ impl Member {
         };
         let credential = Signed::sign(
             PrincipalCredential {
-                home_nonce: Some(nonce),
+                home_nonce: home_bound.then_some(nonce),
                 principal_id: principal,
                 kind,
                 org: pki.org,
@@ -857,9 +899,8 @@ impl Member {
     pub async fn link_device(&mut self, pki: &Pki, seed: u64) -> Member {
         use rtk_proto::{Admitter, DeviceCertificate};
         let made = NewDevice::create(pki, seed).await;
-        let certificate = self
-            .endpoint
-            .certify_device(DeviceCertificate {
+        let certificate = rtk_proto::Signed::sign(
+            DeviceCertificate {
                 device: made.endpoint.device(),
                 principal: self.principal,
                 device_key: made.endpoint.device_key(),
@@ -867,11 +908,21 @@ impl Member {
                 key_custody: KeyCustody::PrincipalHeld,
                 admitted_by: Admitter::Device(self.device),
                 issued_at: self.endpoint.now(),
-            })
-            .await
-            .unwrap();
+            },
+            &rtk_crypto::KeyStore::signing_key(&*self.keystore, rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         let mut facts = self.facts.clone();
         facts.chain.push(ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(
+                &certificate,
+                &rtk_crypto::KeyStore::signing_key(&*made.keystore, rtk_sdk::DEVICE_KEY)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap(),
             certificate: certificate.clone(),
             signer: self.endpoint.device_key(),
         });
@@ -1182,6 +1233,7 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
     };
     agent.facts.kt = vec![pki.kt_entry(entry(&first.statement))];
     agent.facts.chain = vec![ChainEntry {
+        proof: rtk_identity::DeviceProof::Enrollment,
         certificate: first,
         signer,
     }];
@@ -1194,24 +1246,27 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
         .await
         .unwrap();
     let device = endpoint.device();
-    let second = agent
-        .endpoint
-        .certify_device(DeviceCertificate {
+    let second = rtk_proto::Signed::sign(
+        DeviceCertificate {
             device,
             device_key: endpoint.device_key(),
             admitted_by: Admitter::Device(agent.device),
             issued_at: pki.now(),
             ..agent.facts.chain[0].certificate.statement.clone()
-        })
-        .await
-        .unwrap();
+        },
+        &rtk_crypto::KeyStore::signing_key(&*agent.keystore, rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     let certificate_signer = agent.endpoint.device_key();
     let mut facts = agent.facts.clone();
+    let device_key = keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
     facts.chain.push(ChainEntry {
+        proof: rtk_identity::DeviceProof::direct(&second, &device_key).unwrap(),
         certificate: second.clone(),
         signer: certificate_signer,
     });
-    let device_key = keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
     facts.removals = vec![rtk_sdk::DeviceRemoval {
         after_certificates: 2,
         removal: Signed::sign(
@@ -1224,6 +1279,7 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
         )
         .unwrap(),
         signer: device_key.verifying_key(),
+        signed_after: None,
     }];
     facts.kt.push(pki.kt_entry(entry(&second.statement)));
     endpoint.record_principal(facts.clone()).await.unwrap();

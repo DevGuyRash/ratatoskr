@@ -40,11 +40,8 @@ pub(crate) const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const RELEASE_KEY: &str = "daemon-release-signer";
 const ORG_FILE: &str = "daemon.org";
 
-/// The identity authority a runtime serves, once it has one, with the key that goes with it.
-type AuthorityInUse = Option<(
-    Arc<crate::identity_authority::LocalAuthority>,
-    Option<Arc<SigningKey>>,
-)>;
+/// The authority is shared between requests. Its operator's private key stays in the key store.
+type AuthorityInUse = Option<Arc<crate::identity_authority::LocalAuthority>>;
 
 /// One persistent SDK endpoint owned by the `run` process.
 #[derive(Clone)]

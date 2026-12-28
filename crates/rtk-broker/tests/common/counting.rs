@@ -193,6 +193,7 @@ impl<S> Counting<S> {
         hold_scope(&self.standing_stall, scope)
     }
 
+    /// Dropping the release handle simulates losing the commit response.
     pub fn hold_after_append(
         &self,
         scope: Scope,
@@ -880,7 +881,10 @@ impl<S: JournalStore> JournalStore for Counting<S> {
             .take_if(|pending| pending.scope == scope);
         if let Some(stall) = stall {
             let _ = stall.observed.send(());
-            let _ = stall.released.await;
+            stall
+                .released
+                .await
+                .map_err(|_| StoreError::CommitUnknown)?;
         }
         Ok(outcome)
     }

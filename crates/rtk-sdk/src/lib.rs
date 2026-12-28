@@ -136,6 +136,8 @@ mod declaration;
 mod delegate;
 mod departure;
 mod derivation;
+mod device_changes;
+mod device_history;
 mod device_rotation;
 pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;

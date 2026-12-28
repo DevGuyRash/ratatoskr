@@ -40,7 +40,7 @@ pub(super) enum JournalStep {
 }
 
 /// What the authority says of a principal whose journal it read, for the broker to carry out.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct JournalNews {
     pub authority: rtk_identity::IdentityAuthorityKeyCertificate,
     pub entry: rtk_kt::KtEntry,
@@ -57,6 +57,10 @@ struct Held {
     /// What this authority declared last of each device.
     said: BTreeMap<DeviceId, MemberPosture>,
     judged: Option<Timestamp>,
+    revoked: std::collections::BTreeSet<DeviceId>,
+    // An external revocation needs redelivery even when the previous reply
+    // was lost. Retain the signed reply until the next judgment.
+    retry: Option<Box<JournalNews>>,
     /// When the broker last said that this is all of it.
     complete: Option<Timestamp>,
 }
@@ -156,18 +160,18 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
         held.through = through;
     }
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    let due = held
-        .judged
-        .is_none_or(|at| at > now || now.saturating_since(at) >= AGAIN);
-    if held.through >= head {
-        held.complete = Some(now);
-    }
-    let news = if held.through >= head && (due || !record.revoked_devices.is_empty()) {
-        let news = judged(service, principal, held, now).await?;
-        held.judged = Some(now);
-        news.map(Box::new)
-    } else {
+    let due = held.due(now, &record.revoked_devices);
+    held.complete = (held.through >= head).then_some(now);
+    let news = if held.through < head {
         None
+    } else if due {
+        let news = judged(service, principal, held, now).await?.map(Box::new);
+        held.judged = Some(now);
+        held.revoked = record.revoked_devices;
+        held.retry = news.as_ref().filter(|n| !n.expelled.is_empty()).cloned();
+        news
+    } else {
+        held.retry.clone()
     };
     Ok(AuthorityResponse::Followed {
         through: held.through,
@@ -176,6 +180,12 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
 }
 
 impl Held {
+    fn due(&self, now: Timestamp, revoked: &std::collections::BTreeSet<DeviceId>) -> bool {
+        self.revoked != *revoked
+            || self
+                .judged
+                .is_none_or(|at| at > now || now.saturating_since(at) >= AGAIN)
+    }
     fn take(
         &mut self,
         principal: PrincipalId,
@@ -217,7 +227,7 @@ pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
 ) -> Result<Option<rtk_authority::JournalStanding>, AuthorityFailure> {
     let verifier = super::verifier()?;
     Ok(service
-        .follow_journal_with(principal, entries, |context, now| {
+        .follow_journal_with(principal, entries, |entries, context, now| {
             rtk_sdk::replay_authority(
                 entries,
                 &rtk_identity::IdentityContext {
@@ -322,4 +332,86 @@ async fn expelled<P: JournalApplier, J: JournalStore>(
             service.expulsion(principal).await?,
         )],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_unchanged_removal_does_not_restart_replay() {
+        let first = DeviceId::from_bytes([1; 16]);
+        let second = DeviceId::from_bytes([2; 16]);
+        let now = Timestamp::from_millis(1);
+        let held = Held {
+            judged: Some(now),
+            revoked: [first].into(),
+            ..Held::default()
+        };
+        assert!(!held.due(now, &[first].into()));
+        assert!(held.due(now, &[first, second].into()));
+        assert!(held.due(now.saturating_add(AGAIN), &[first].into()));
+    }
+
+    /// Exercise the broker's encoded page interface against a real authority.
+    #[tokio::test]
+    async fn an_incomplete_page_withdraws_readiness_and_a_lost_revocation_is_repeated() {
+        use rtk_crypto::KeyStore;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::endpoint::EndpointRuntime::open(dir.path())
+            .await
+            .unwrap();
+        let service = crate::identity_authority::open(&runtime, dir.path())
+            .await
+            .unwrap();
+        let principal = runtime.principal();
+        let mut journals = Journals::default();
+        let follow = async |journals: &mut Journals, after, through, head| {
+            let page = rtk_codec::to_vec(&JournalStep::Follow {
+                principal,
+                after,
+                through,
+                head,
+                entries: vec![],
+            })
+            .unwrap();
+            let AuthorityResponse::Followed { news, .. } =
+                journal(&service, journals, &page).await.unwrap()
+            else {
+                panic!()
+            };
+            news
+        };
+        follow(&mut journals, 0, 0, 0).await.unwrap();
+        assert!(journals.read(principal).is_some());
+        assert!(follow(&mut journals, 0, 1, 2).await.is_none());
+        assert!(journals.read(principal).is_none());
+        assert!(follow(&mut journals, 1, 2, 2).await.is_none());
+        assert!(journals.read(principal).is_some());
+        let key = runtime
+            .identity_keys()
+            .unwrap()
+            .signing_key(crate::second_device::CONTROLLER_KEYS[0])
+            .unwrap()
+            .unwrap();
+        let revoke = rtk_authority::Revoke {
+            id: rtk_proto::RevocationId::from_bytes([7; 16]),
+            target: rtk_proto::RevocationTarget::Device {
+                principal,
+                device: runtime.device(),
+            },
+            compromised_since: None,
+        };
+        let command = crate::identity_authority::command(
+            service.configuration().org,
+            &key,
+            revoke,
+            runtime.endpoint().now(),
+        )
+        .unwrap();
+        service.revoke(command).await.unwrap();
+        let lost = follow(&mut journals, 2, 2, 2).await.unwrap();
+        assert_eq!(lost.expelled.len(), 1);
+        let retry = follow(&mut journals, 2, 2, 2).await.unwrap();
+        assert_eq!(retry.expelled, lost.expelled);
+    }
 }

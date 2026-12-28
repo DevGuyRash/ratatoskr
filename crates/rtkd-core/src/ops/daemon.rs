@@ -330,9 +330,20 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         }
         let accepted = agent.endpoint().accepted_first_codes().await;
         for code in accepted.map_err(domain)? {
+            let mut description = code.describe();
+            if agent
+                .endpoint()
+                .recovery_registration_matches()
+                .await
+                .map_err(domain)?
+                == Some(false)
+            {
+                description.push(' ');
+                description.push_str(crate::recovery::DIFFERENT_CODE);
+            }
             accepted_codes.push(rtk_api::dto::AcceptedRecoveryCode {
                 principal: agent.principal(),
-                description: code.describe(),
+                description,
             });
         }
         let watched = agent.endpoint().transparency_status().await;

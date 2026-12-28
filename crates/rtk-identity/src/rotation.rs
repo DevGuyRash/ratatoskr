@@ -3,13 +3,12 @@
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
 use rtk_proto::RevocationId;
 pub use rtk_proto::RevocationTarget;
-use rtk_types::{DeviceId, Seq, Timestamp};
+use rtk_types::{DeviceId, PrincipalId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::IdentityError;
 
-/// Device-key continuity statement.  It proves the old holder signed the new key; it is not an
-/// authorization shortcut for admission.
+/// Both device keys sign the same principal-bound transition (§4.5).
 pub const DEVICE_KEY_ROTATION: StatementClass =
     StatementClass::new("ratatoskr.identity.device-key-rotation", KeyClass::Device);
 
@@ -26,6 +25,8 @@ pub struct DeviceKeyRotation {
     pub rotated_at: Timestamp,
     /// Old-key continuity signature.
     pub old_signature: Signature,
+    /// Proof that the device also holds the destination key.
+    pub new_signature: Signature,
 }
 
 impl rtk_proto::Statement for DeviceKeyRotation {
@@ -36,6 +37,7 @@ impl rtk_proto::Statement for DeviceKeyRotation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct DeviceRotationBody {
+    principal: PrincipalId,
     device: DeviceId,
     old_key: VerifyingKey,
     new_key: VerifyingKey,
@@ -43,17 +45,20 @@ struct DeviceRotationBody {
 }
 
 impl DeviceKeyRotation {
-    /// Signs a new device key with the old device key.
+    /// Sign the transition with both keys.
     pub fn sign(
+        principal: PrincipalId,
         device: DeviceId,
         old: &SigningKey,
-        new_key: VerifyingKey,
+        new: &SigningKey,
         rotated_at: Timestamp,
     ) -> Result<Self, IdentityError> {
-        if old.class() != KeyClass::Device {
+        if old.class() != KeyClass::Device || new.class() != KeyClass::Device {
             return Err(IdentityError::PolicyDenied);
         }
+        let new_key = new.verifying_key();
         let body = DeviceRotationBody {
+            principal,
             device,
             old_key: old.verifying_key(),
             new_key,
@@ -68,20 +73,33 @@ impl DeviceKeyRotation {
             new_key,
             rotated_at,
             old_signature,
+            new_signature: new
+                .sign(DEVICE_KEY_ROTATION, &body)
+                .map_err(|_| IdentityError::SignatureInvalid)?,
         })
     }
 
     /// Verifies continuity.
-    pub fn verify(&self) -> Result<(), IdentityError> {
+    pub fn verify(&self, principal: PrincipalId) -> Result<(), IdentityError> {
         let body = DeviceRotationBody {
+            principal,
             device: self.device,
             old_key: self.old_key,
             new_key: self.new_key,
             rotated_at: self.rotated_at,
         };
-        self.old_key
-            .verify(DEVICE_KEY_ROTATION, &body, &self.old_signature)
-            .map_err(|_| IdentityError::SignatureInvalid)
+        crate::known::signed(
+            &self.old_key,
+            DEVICE_KEY_ROTATION,
+            &body,
+            &self.old_signature,
+        )?;
+        crate::known::signed(
+            &self.new_key,
+            DEVICE_KEY_ROTATION,
+            &body,
+            &self.new_signature,
+        )
     }
 }
 

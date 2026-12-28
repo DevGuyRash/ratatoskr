@@ -556,6 +556,15 @@ fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
             Some(claim.device),
         )
         .unwrap();
+    let mut other = certificate.clone();
+    other.device = rtk_types::DeviceId::from_bytes([88; 16]);
+    assert_eq!(
+        outcome(&call(
+            client,
+            json!({"op":"certify-device", "certificate":other})
+        )),
+        "policy-denied"
+    );
     let certificate = serde_json::from_value(value(
         client,
         json!({"op":"certify-device", "certificate":certificate}),

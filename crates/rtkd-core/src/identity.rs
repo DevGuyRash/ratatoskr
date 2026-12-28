@@ -225,6 +225,24 @@ async fn meet_logged(runtime: &EndpointRuntime, client: &BrokerClient) -> Result
     Ok(())
 }
 
+pub(crate) async fn require_recorded_code(runtime: &EndpointRuntime) -> Result<()> {
+    let client = runtime.sequencer().await?;
+    let endpoint = runtime.endpoint();
+    if endpoint.journal_first_code(&client).await.map_err(domain)?
+        && endpoint
+            .recovery_code_recorded()
+            .await
+            .map_err(domain)?
+            .is_some()
+    {
+        return crate::roles::enrollment::require_registration(runtime).await;
+    }
+    Err(Error::refused(
+        Outcome::PolicyInputStale,
+        "Check the identity journal and recovery alerts before retrying the code handoff.",
+    ))
+}
+
 /// Name this device's recovery signer to an authority that is not this daemon, if it has one to
 /// name; the next round tries again.
 pub(crate) async fn register_recovery(runtime: &EndpointRuntime) {
@@ -427,6 +445,10 @@ async fn publish_own(
     // A device this daemon admitted to its own principal with a recovery code (§4.6): nobody meets
     // it before its objection window is open.
     let access = authority_access(endpoint, authority, principal).await?;
+    let carried = endpoint
+        .publish_decisions(client, access.clone())
+        .await
+        .map_err(domain)?;
     let announced = endpoint
         .announce_admitted(client, access, principal)
         .await
@@ -437,7 +459,7 @@ async fn publish_own(
     }
     // The log takes only an entry that reflects the whole journal, and what these wrote there is
     // read back by nobody before the next round.
-    if !matches!((&announced, &declared), (Ok(false), Ok(false))) {
+    if carried || !matches!((&announced, &declared), (Ok(false), Ok(false))) {
         endpoint.sync_identity(client).await.map_err(domain)?;
     }
     let current: KtCurrent = client
@@ -509,7 +531,7 @@ async fn without_unannounced(
 
 /// This daemon as `principal`'s org identity authority: its authority key, its sequencer
 /// session and its access to the principal's journal, which it has read up to now.
-async fn authority_for(
+async fn synced_authority(
     runtime: &EndpointRuntime,
     principal: rtk_types::PrincipalId,
 ) -> Result<(SigningKey, Arc<BrokerClient>, AuthorityAccess)> {
@@ -525,6 +547,15 @@ async fn authority_for(
             .await
             .map_err(domain)?;
     }
+    Ok((authority, client, access))
+}
+
+async fn authority_for(
+    runtime: &EndpointRuntime,
+    principal: rtk_types::PrincipalId,
+) -> Result<(SigningKey, Arc<BrokerClient>, AuthorityAccess)> {
+    let (authority, client, access) = synced_authority(runtime, principal).await?;
+    let endpoint = runtime.endpoint();
     // A principal its org expelled, or that a new one replaced: nothing is done for it any more.
     if endpoint.identity_ended(principal).await.map_err(domain)? {
         return Err(Error::refused(
@@ -535,10 +566,9 @@ async fn authority_for(
     Ok((authority, client, access))
 }
 
-/// The proposal a recovery event journaled for `principal` is shown and vetoed under.
+/// The proposal a journaled recovery event is shown and vetoed under.
 async fn recovery_proposal(
     endpoint: &Endpoint,
-    principal: rtk_types::PrincipalId,
     notice: &rtk_sdk::IdentityNotice,
 ) -> Result<Option<ProposalId>> {
     let Ok(Some(rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::Recovery {
@@ -548,13 +578,21 @@ async fn recovery_proposal(
     else {
         return Ok(None);
     };
+    announcement_proposal(endpoint, &announcement).await
+}
+
+async fn announcement_proposal(
+    endpoint: &Endpoint,
+    announcement: &Signed<rtk_identity::RecoveryAnnouncement>,
+) -> Result<Option<ProposalId>> {
+    let principal = announcement.statement.principal;
     Ok(endpoint
         .identity_events(principal)
         .await
         .map_err(domain)?
         .recoveries
         .into_iter()
-        .find(|record| record.announcement == announcement && record.event.is_some())
+        .find(|record| &record.announcement == announcement && record.event.is_some())
         .and_then(|record| record.event)
         .and_then(|event| event.digest().ok())
         .map(|digest| rtk_sdk::proposal_id(&digest)))
@@ -572,6 +610,12 @@ async fn authority_announcement(
     controller_set: Option<rtk_proto::ControllerSet>,
 ) -> Result<rtk_identity::IdentityRecord> {
     let identity = endpoint.identity().await.map_err(domain)?;
+    let replacement =
+        if kind == rtk_identity::RecoveryEventKind::IdentityReissued && device.is_none() {
+            Some(new_principal(identity.credential.statement.org)?.1)
+        } else {
+            None
+        };
     Ok(rtk_identity::IdentityRecord::Recovery {
         announcement: Signed::sign(
             rtk_identity::RecoveryAnnouncement {
@@ -581,6 +625,7 @@ async fn authority_announcement(
                 device,
                 approving_device: None,
                 removed_device: None,
+                replacement,
                 org: Some(identity.credential.statement.org),
                 controller_set,
                 proposed_at: endpoint.now(),
@@ -644,12 +689,24 @@ async fn reissued(
         }
     }
     let principal = approval.credential.statement.principal_id;
+    // Publication read this principal's journal. A repeated redemption must
+    // not mark the same device a second time and start its window over.
+    let device = approval.certificate.statement.device;
+    let state = endpoint.identity_events(principal).await.map_err(domain)?;
+    if state.recoveries.iter().any(|record| {
+        record.event.is_some()
+            && record.announcement.statement.kind
+                == rtk_identity::RecoveryEventKind::IdentityReissued
+            && record.announcement.statement.device == Some(device)
+    }) {
+        return Ok(());
+    }
     let record = authority_announcement(
         endpoint,
         authority,
         principal,
         rtk_identity::RecoveryEventKind::IdentityReissued,
-        Some(approval.certificate.statement.device),
+        Some(device),
         None,
     )
     .await?;
@@ -666,7 +723,7 @@ async fn reissued(
 
 /// This org identity authority's access to `principal`'s identity journal, signed now with
 /// `authority`, the key that certifies this daemon's own credential.
-async fn authority_access(
+pub(crate) async fn authority_access(
     endpoint: &Endpoint,
     authority: &SigningKey,
     principal: rtk_types::PrincipalId,
@@ -1146,6 +1203,7 @@ pub(crate) async fn install_link(
 }
 
 /// What a person is told once a recovery is in the journal: only then is the code they typed used up.
+const EARLIER_CODE: &str = "This step already succeeded. Its new recovery code is no longer confirmed as current. Keep your codes and backups until you have checked which code counts now.";
 const ANNOUNCED: &str = "The recovery is announced, and the new recovery code counts from now on. The old one still opens the backups you made with it: restore what you need, make a new backup, and then destroy the old code and those backups together.";
 
 /// Have the org's own authority admit a recovered device, where the broker reaches it. `None` where
@@ -1172,6 +1230,8 @@ async fn admit_elsewhere(
     }
 }
 
+const TICKET_REFUSED: &str = "This invitation cannot be used. Ask the organization for a new one. For a re-issue, have the operator repeat the re-issue request for the original principal. The original objection deadline still applies.";
+
 /// What the org's identity authority approves of `step`, asked through the broker.
 async fn approved_remotely(
     runtime: &EndpointRuntime,
@@ -1189,6 +1249,10 @@ async fn approved_remotely(
                 outcome,
                 reason: reason.to_owned(),
             });
+        }
+        // Give the same advice locally without printing arbitrary text from the relay.
+        if outcome == Outcome::NotAdmitted && matches!(step, EnrollLink::RedeemTicket { .. }) {
+            return Err(Error::refused(outcome, TICKET_REFUSED));
         }
         return Err(Error::refused(
             outcome,
@@ -1348,6 +1412,13 @@ async fn publish_principal(
             .await
             .map_err(domain)
     };
+    if current.entry.is_some() {
+        let access = authority_access(endpoint, authority, principal).await?;
+        endpoint
+            .publish_decisions(client, access)
+            .await
+            .map_err(domain)?;
+    }
     let mut journal = read().await?;
     // A device admitted with a recovery code is published only once its objection window is open.
     let announce = async || -> Result<bool> {
@@ -1900,6 +1971,7 @@ pub(crate) async fn enroll_link(
         EnrollLink::AskCodeChange => {
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
+            crate::roles::enrollment::require_registration(runtime).await?;
             let request = endpoint.code_change_request().await.map_err(domain)?;
             completed(
                 operation,
@@ -1917,14 +1989,24 @@ pub(crate) async fn enroll_link(
                 .map_err(|_| Error::malformed("change of the recovery code"))?;
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
+            crate::roles::enrollment::require_registration(runtime).await?;
             endpoint
-                .change_recovery_code(&client, rotation)
+                .change_recovery_code(&client, rotation.clone())
                 .await
                 .map_err(domain)?;
+            let note = if endpoint
+                .recovery_rotation_current(runtime.principal(), rotation)
+                .await
+                .map_err(domain)?
+            {
+                "The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups."
+            } else {
+                EARLIER_CODE
+            };
             completed(
                 operation,
                 EnrollmentResult {
-                    note: Some("The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups.".into()),
+                    note: Some(note.into()),
                     ..result(runtime)
                 },
             )
@@ -1937,7 +2019,15 @@ pub(crate) async fn enroll_link(
             },
         ),
         EnrollLink::AdmitDevice { answer, code } => {
-            let admitted = crate::second_device::admit(runtime, &answer, &code).await?;
+            let admitted = crate::second_device::admit(runtime, &answer, &code)
+                .await
+                .map_err(|error| match error.outcome() {
+                    outcome @ (Outcome::OutcomeUnknown { .. } | Outcome::TimedOut) => Error::refused(
+                        outcome,
+                        "The device may already be admitted. Check `rtk daemon status` and repeat this admission with the same answer and code once the server is reachable.",
+                    ),
+                    _ => error,
+                })?;
             completed(
                 operation,
                 EnrollmentResult {
@@ -2079,7 +2169,12 @@ pub(crate) async fn enroll_link(
             let approval = endpoint
                 .redeem_enrollment_ticket(claim, authority.clone())
                 .await
-                .map_err(domain)?;
+                .map_err(|error| match error {
+                    rtk_sdk::SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable) => {
+                        Error::refused(Outcome::NotAdmitted, TICKET_REFUSED)
+                    }
+                    other => domain(other),
+                })?;
             let principal = approval.credential.statement.principal_id;
             publish_principal(endpoint, &client, &authority, principal, None).await?;
             if let Some((previous, _)) = reissue {
@@ -2139,6 +2234,7 @@ pub(crate) async fn enroll_link(
                 .decode()
                 .map_err(|_| Error::malformed("recovery admission"))?;
             let principal = admission.certificate.statement.principal;
+            let rotation = admission.rotation.clone();
             // The person's own device reads no broker, so what it needs comes with the approval.
             let own_device = admission.controllers.is_some();
             if own_device {
@@ -2149,7 +2245,20 @@ pub(crate) async fn enroll_link(
                 let client = runtime.sequencer().await?;
                 endpoint.sync_identity(&client).await.map_err(domain)?;
             }
+            let check_room = async || {
+                if own_device {
+                    crate::device_handover::check_room(
+                        runtime,
+                        principal,
+                        admission.certificate.statement.device,
+                        true,
+                    )
+                    .await?;
+                }
+                Ok::<_, Error>(())
+            };
             let approval = if own_principal && org_authority(runtime).await.is_err() {
+                check_room().await?;
                 match admit_elsewhere(runtime, &admission).await? {
                     Some(approval) => {
                         // It was announced just now, and what is said below goes by the journal.
@@ -2171,6 +2280,7 @@ pub(crate) async fn enroll_link(
             } else {
                 // The principal's journal is read first: a re-issuance that ended it refuses this.
                 let (authority, client, _) = authority_for(runtime, principal).await?;
+                check_room().await?;
                 let approval = endpoint
                     .admit_recovered_device(admission, authority.verifying_key())
                     .await
@@ -2182,17 +2292,26 @@ pub(crate) async fn enroll_link(
                 }
                 approval
             };
+            let announced = if endpoint
+                .recovery_rotation_current(principal, rotation)
+                .await
+                .map_err(domain)?
+            {
+                ANNOUNCED
+            } else {
+                EARLIER_CODE
+            };
             let (handover, note) = if own_device {
                 let (handover, note) = crate::recovery::admitted(runtime, &approval).await?;
                 (
                     Some(handover),
-                    format!("{ANNOUNCED} {} {note}", crate::recovery::BLOCKS_GONE),
+                    format!("{announced} {} {note}", crate::recovery::BLOCKS_GONE),
                 )
             } else {
                 (
                     None,
                     format!(
-                        "{ANNOUNCED} Tell the person recovering this account that if they have neither another device nor a backup, their blocks are gone. People they blocked can reach them again. They can restore a backup or block those people again with `rtk consent block`."
+                        "{announced} Tell the person recovering this account that if they have neither another device nor a backup, their blocks are gone. People they blocked can reach them again. They can restore a backup or block those people again with `rtk consent block`."
                     ),
                 )
             };
@@ -2219,6 +2338,7 @@ pub(crate) async fn enroll_link(
             )
         }
         EnrollLink::RecoveryCode { confirmation } => {
+            require_recorded_code(runtime).await?;
             let confirmation = confirmation
                 .decode()
                 .map_err(|_| Error::malformed("ceremony confirmation"))?;
@@ -2279,7 +2399,7 @@ pub(crate) async fn enroll_link(
             completed(
                 operation,
                 EnrollmentResult {
-                    proposal: recovery_proposal(endpoint, principal, &notice).await?,
+                    proposal: recovery_proposal(endpoint, &notice).await?,
                     ..result(runtime)
                 },
             )
@@ -2342,8 +2462,10 @@ pub(crate) async fn enroll_link(
                 return Err(Error::denied("re-issue of the authority's own principal"));
             }
             let (kind, custody) = ticket_principal(kind)?;
-            let (authority, client, access) = authority_for(runtime, principal).await?;
-            let record = authority_announcement(
+            // The original identity may have ended while the grant was in transit.
+            // The SDK checks that only the same authorized replacement can continue.
+            let (authority, client, access) = synced_authority(runtime, principal).await?;
+            let mut record = authority_announcement(
                 endpoint,
                 &authority,
                 principal,
@@ -2352,28 +2474,43 @@ pub(crate) async fn enroll_link(
                 None,
             )
             .await?;
-            let rtk_identity::IdentityRecord::Recovery { announcement, .. } = &record else {
+            let rtk_identity::IdentityRecord::Recovery { announcement, .. } = &mut record else {
                 return Err(Error::malformed("re-issuance announcement"));
             };
-            let announcement = announcement.clone();
-            let notice = endpoint
-                .authority_submit(&client, access, record)
-                .await
-                .map_err(domain)?;
             let grant = endpoint
                 .issue_reissue_ticket(
                     rtk_crypto::X25519Public::from_bytes(recipient),
                     kind,
                     custody,
                     principal,
-                    announcement,
+                    announcement.clone(),
                 )
                 .await
                 .map_err(domain)?;
+            let (_, original) = endpoint
+                .reissued_by(grant.ticket.id)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::denied("retired re-issuance ticket"))?;
+            let proposal = match announcement_proposal(endpoint, &original).await? {
+                Some(id) => id,
+                None => {
+                    *announcement = original;
+                    let notice = endpoint
+                        .authority_submit(&client, access, record)
+                        .await
+                        .map_err(domain)?;
+                    rtk_env::failpoint!(&format!("reissue.submitted.{principal}"))
+                        .map_err(domain)?;
+                    recovery_proposal(endpoint, &notice)
+                        .await?
+                        .ok_or_else(|| Error::denied("unverified re-issuance"))?
+                }
+            };
             completed(
                 operation,
                 EnrollmentResult {
-                    proposal: recovery_proposal(endpoint, principal, &notice).await?,
+                    proposal: Some(proposal),
                     ticket: Some(artifact(&grant, "enrollment ticket")?),
                     ..result(runtime)
                 },
@@ -2423,6 +2560,7 @@ pub(crate) async fn enroll_link(
             let ticket = ticket
                 .decode()
                 .map_err(|_| Error::malformed("enrollment ticket"))?;
+            let reissue = endpoint.reissued_by(ticket.id).await.map_err(domain)?;
             match endpoint
                 .cancel_enrollment_ticket(ticket.id)
                 .await
@@ -2431,7 +2569,12 @@ pub(crate) async fn enroll_link(
                 None => completed(
                     operation,
                     EnrollmentResult {
-                        note: Some("Nobody can enroll with this invitation any more.".into()),
+                        note: Some(match reissue {
+                            Some((previous, _)) => format!(
+                                "Nobody can enroll with this invitation any more. To finish the re-issue of {previous}, repeat the request with the intended kind and recipient key. The original objection window and any veto still count."
+                            ),
+                            None => "Nobody can enroll with this invitation any more.".into(),
+                        }),
                         ..result(runtime)
                     },
                 ),

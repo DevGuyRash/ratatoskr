@@ -218,6 +218,15 @@ async fn gateway_route(env: Env) {
             .status,
         429
     );
+    for path in [
+        "/v1/kt/checkpoint",
+        "/v1/kt/consistency?size=0&root=0000000000000000000000000000000000000000000000000000000000000000",
+    ] {
+        assert_eq!(
+            https.request("GET", path, Vec::new(), &[]).await.status,
+            429
+        );
+    }
     let baseline = https.request("GET", "/missing", Vec::new(), &[]).await;
     let mut requests = 0;
     for (method, path, header, body) in [

@@ -1973,8 +1973,7 @@ async fn push_absent(env: Env) {
 }
 
 /// A readmission replaces a device's leaf in one commit (§4.6 step 4), once for each request of
-/// that device, by a holder of `invite` or, where the device's principal is the only one, by any
-/// member. Neither may remove a device alone, nor add anybody else.
+/// that device, by a holder of `invite`. Readmission authorizes no separate removal.
 async fn readmission(env: Env) {
     let broker = env.start(Start::default()).await;
     let ids: Vec<Identity> = (0..4).map(|_| env.org.identity()).collect();
@@ -2004,32 +2003,29 @@ async fn readmission(env: Env) {
         open_or_refusal::<rtk_broker::wire::Readmitters>(&reply).map(|named| named.principals)
     };
 
-    // The owner alone holds `invite`: any other member may readmit its device, once it asked.
-    let mut others = vec![holder_id.principal, bob_id.principal];
-    others.sort_unstable();
-    assert_eq!(named(&mut owner).await.unwrap(), others);
+    // Even when the owner alone holds `invite`, no ordinary member can readmit it.
+    assert!(named(&mut owner).await.unwrap().is_empty());
     assert_eq!(named(&mut bob).await.unwrap(), [owner_id.principal]);
     assert_eq!(named(&mut stranger).await, Err(Outcome::NotFound));
     let early = bob.call(&swap(bob_id, owner_id, 1, 1)).await;
     assert_eq!(refused(&early), Outcome::PolicyDenied);
-    open_or_refusal::<Accepted>(&owner.call(&ask(space)).await).unwrap();
+    let request = ask(space);
+    open_or_refusal::<Accepted>(&owner.call(&request).await).unwrap();
+    let reply = rtk_broker::wire::JoinRequestSubmit {
+        sealed: Vec::new(),
+        response: Some(b"answer".to_vec()),
+        recipient: Some(owner_id.principal),
+        ..request
+    };
+    assert_eq!(refused(&bob.call(&reply).await), Outcome::PolicyDenied);
     let removal = commit(bob_id, space, 1, Generation(1), &[], &[owner_id.device]);
     assert_eq!(refused(&bob.call(&removal).await), Outcome::PolicyDenied);
     let both = [owner_id, stranger_id];
     let smuggled = commit(bob_id, space, 1, Generation(1), &both, &[owner_id.device]);
     assert_eq!(refused(&bob.call(&smuggled).await), Outcome::PolicyDenied);
-    let swapped = bob.call(&swap(bob_id, owner_id, 1, 1)).await;
-    let swapped: SendAccepted = open_or_refusal(&swapped).unwrap();
-    let again = bob.call(&swap(bob_id, owner_id, 2, 1)).await;
-    assert_eq!(
-        refused(&again),
-        Outcome::PolicyDenied,
-        "one request, one leaf"
-    );
-    // It is a member throughout.
-    assert_eq!(named(&mut owner).await.unwrap(), others);
+    let denied = bob.call(&swap(bob_id, owner_id, 1, 1)).await;
+    assert_eq!(refused(&denied), Outcome::PolicyDenied);
 
-    // With another holder there, a member without `invite` stands in for nobody.
     let mut policy = SpacePolicy::new_private(owner_id.principal);
     policy.generation = Generation(2);
     let inviter = [right("invite"), right("send"), right("read")];
@@ -2039,6 +2035,19 @@ async fn readmission(env: Env) {
     let change = rtk_broker::wire::PolicyChange { space, policy };
     open_or_refusal::<AuthorityAck>(&owner.call(&change).await).unwrap();
     assert_eq!(named(&mut owner).await.unwrap(), [holder_id.principal]);
+    let swapped = holder.call(&swap(holder_id, owner_id, 1, 2)).await;
+    let swapped: SendAccepted = open_or_refusal(&swapped).unwrap();
+    assert_eq!(
+        swapped.annotation.statement.readmitted,
+        Some(owner_id.device)
+    );
+    let again = holder.call(&swap(holder_id, owner_id, 2, 2)).await;
+    assert_eq!(
+        refused(&again),
+        Outcome::PolicyDenied,
+        "one request, one leaf"
+    );
+    open_or_refusal::<Accepted>(&owner.call(&ask(space)).await).unwrap();
     // One commit ended its old stay and began the new one. Asked from right before it, the space
     // is the new stay: that commit, everything since, and where the record ends now.
     let at = swapped.annotation.statement.seq;
@@ -2052,6 +2061,10 @@ async fn readmission(env: Env) {
     let first = owner.response(corr).await.expect("an answer");
     let swap_commit: rtk_proto::Deliver = open_or_refusal(&first).unwrap();
     assert_eq!(swap_commit.annotation.statement.seq, at);
+    assert_eq!(
+        swap_commit.annotation.statement.readmitted,
+        Some(owner_id.device)
+    );
     let end = loop {
         let frame = owner.response(corr).await.expect("the read completes");
         if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
@@ -2798,7 +2811,8 @@ async fn key_rotation(env: Env) {
             rotating
         };
     let sign = |device, old: &rtk_crypto::SigningKey| {
-        rtk_identity::DeviceKeyRotation::sign(device, old, next.verifying_key(), now()).unwrap()
+        rtk_identity::DeviceKeyRotation::sign(alice_id.principal, device, old, &next, now())
+            .unwrap()
     };
     let own = sign(alice_id.device, &alice_id.key);
     for (rotation, certificate, refusal) in [

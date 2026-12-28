@@ -2253,8 +2253,8 @@ impl Spec {
 type Heads = BTreeMap<(SpaceId, DeviceId), (u64, ChainLink)>;
 static HEADS: std::sync::Mutex<Heads> = std::sync::Mutex::new(BTreeMap::new());
 
-/// Remember the message or commit in `frame` as the last of its sender if `reply` accepted it. The
-/// next [`header`] of that sender follows it.
+/// Continue the sender's chain when `reply` accepts `frame`. [`Client::call`] does so by itself;
+/// a test that sends frames and awaits their responses apart has to.
 pub fn accepted_header(frame: &Frame, reply: &Frame) {
     if reply.open::<SendAccepted>().is_err() {
         return;

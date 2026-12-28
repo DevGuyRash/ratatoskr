@@ -615,6 +615,66 @@ async fn apply_session(
     }).await
 }
 
+impl crate::ObjectJournalIndex for SqlitePrimaryStore {
+    fn record(&self, kind: JournalKind, scope: Scope, position: u64) -> crate::ApplyFuture<'_> {
+        // The apply transaction released the writer and kept its scope
+        // reservation. This independent write touches no fenced domain state.
+        Box::pin(self.database.write(scope, move |db| {
+            db.execute(
+                "INSERT INTO object_pending(kind,scope,position) VALUES (?1,?2,?3)
+                 ON CONFLICT(kind,scope) DO UPDATE SET position=max(object_pending.position,excluded.position)",
+                params![kind.name(), encode_scope(scope)?, u64_i64(position, "journal position")?],
+            ).map_err(sqlite_error)?;
+            Ok(())
+        }))
+    }
+
+    fn page(
+        &self,
+        kind: JournalKind,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> crate::PendingPage<'_> {
+        Box::pin(self.database.read(move |db| {
+            let start = after.map(encode_scope).transpose()?.unwrap_or_default();
+            let mut statement = db.prepare(
+                "SELECT scope,position FROM object_pending WHERE kind=?1 AND scope>?2 ORDER BY scope LIMIT ?3",
+            ).map_err(sqlite_error)?;
+            let mut rows = statement.query(params![kind.name(), start, i64::try_from(limit).unwrap_or(i64::MAX)]).map_err(sqlite_error)?;
+            let mut page = Vec::new();
+            while let Some(row) = rows.next().map_err(sqlite_error)? {
+                let key: Vec<u8> = row.get(0).map_err(sqlite_error)?;
+                let scope = rtk_codec::from_slice(&key).map_err(|e| StoreError::Invalid(e.to_string()))?;
+                page.push((scope, i64_u64(row.get(1).map_err(sqlite_error)?, "journal position")?));
+            }
+            Ok(page)
+        }))
+    }
+
+    fn acknowledge<'a>(
+        &'a self,
+        kind: JournalKind,
+        applied: &'a [(Scope, u64)],
+    ) -> crate::ApplyFuture<'a> {
+        let page = applied.to_vec();
+        Box::pin(self.database.write(Scope::Deployment, move |db| {
+            let mut delete = db
+                .prepare("DELETE FROM object_pending WHERE kind=?1 AND scope=?2 AND position<=?3")
+                .map_err(sqlite_error)?;
+            for (scope, position) in page {
+                delete
+                    .execute(params![
+                        kind.name(),
+                        encode_scope(scope)?,
+                        u64_i64(position, "journal position")?
+                    ])
+                    .map_err(sqlite_error)?;
+            }
+            Ok(())
+        }))
+    }
+}
+
 impl JournalApplier for SqlitePrimaryStore {
     type ApplyTxn = SqliteApplyTxn;
     async fn begin_apply(
@@ -1112,6 +1172,7 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
          CREATE TABLE IF NOT EXISTS ledger_slices(space_id BLOB NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
          CREATE TABLE IF NOT EXISTS registers(space_id BLOB NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
          CREATE TABLE IF NOT EXISTS sequenced_dedup(space_id BLOB NOT NULL, dedup_key BLOB NOT NULL, value BLOB NOT NULL, expires_at INTEGER, PRIMARY KEY(space_id,dedup_key));
+         CREATE TABLE IF NOT EXISTS object_pending(kind TEXT NOT NULL,scope BLOB NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(kind,scope));
          CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BLOB NOT NULL,position INTEGER NOT NULL,generation INTEGER NOT NULL,hash BLOB NOT NULL,PRIMARY KEY(kind,scope));
          CREATE TABLE IF NOT EXISTS applied_revocations(id INTEGER PRIMARY KEY, scope BLOB NOT NULL, position INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(kind,scope,key));",

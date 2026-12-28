@@ -538,3 +538,89 @@ fn signing_rechecks_the_prepared_date_after_confirmation() {
         Outcome::PolicyInputStale
     );
 }
+
+/// A partner's person was let in on a fresh word of their log (§4.3), which is two days old when their
+/// journal changes their devices. The change counts: it adds a device to somebody known. For whoever
+/// does not know the person yet, the same old word lets nobody in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_known_partners_devices_change_after_the_word_of_their_log_grew_old() {
+    use rtk_env::Clock as _;
+    use rtk_identity::{DeviceSetChange, IdentityEvent, IdentityRecord};
+    let away = rtk_types::DurationMs::from_days(2);
+    let start = rtk_env::SystemClock.now().as_millis() - away.as_millis() - 60_000;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(
+        rtk_types::Timestamp::from_millis(start),
+    ));
+    let home = Pki::new(clock.clone());
+    let mut partner = home.separate_org(9);
+    // One test broker answers for both organizations, so it signs the partner's journals as well.
+    partner.broker = home.broker.clone();
+    let broker = home.sqlite_broker();
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let dave = Member::enroll(&home, 2, PrincipalKind::Human).await;
+    let mut carol = Member::enroll(&partner, 3, PrincipalKind::Human).await;
+    let lost = carol.link_device(&partner, 4).await;
+    for member in [&alice, &dave] {
+        let list = home.partners(vec![file(&partner)]);
+        member.endpoint.trust_partners(Some(list)).await.unwrap();
+    }
+    let list = partner.partners(vec![file(&home)]);
+    carol.endpoint.trust_partners(Some(list)).await.unwrap();
+    introduce(&alice, &carol).await;
+    let connect =
+        |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
+    let (a, c) = (connect(&alice), connect(&carol));
+    a.connected(WAIT).await.unwrap();
+    c.connected(WAIT).await.unwrap();
+    common::direct_space(&home, &alice, &a, &carol).await;
+    a.close().await;
+    c.close().await;
+    let shown = carol.facts.clone();
+
+    clock.advance(away);
+    let new = carol.link_device(&partner, 5).await;
+    let added = carol.facts.chain.last().unwrap().clone();
+    let key = rtk_crypto::KeyStore::signing_key(&*carol.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: carol.principal,
+        device: lost.device,
+        removed_at: home.now(),
+    };
+    broker.keep_journal(Vec::new());
+    for change in [
+        DeviceSetChange::Admitted {
+            certificate: added.certificate,
+            proof: added.proof,
+            signer: added.signer,
+        },
+        DeviceSetChange::Removed {
+            removal: Signed::sign(removal, &key).unwrap(),
+            signer: key.verifying_key(),
+        },
+    ] {
+        let event = IdentityEvent::Record(IdentityRecord::DeviceSet(change));
+        broker.keep_event(event.to_authority().unwrap()).unwrap();
+    }
+    let a = connect(&alice);
+    a.connected(WAIT).await.unwrap();
+    alice.endpoint.sync_member_identities(&a).await.unwrap();
+    let devices = alice.endpoint.identity_devices(carol.principal).await;
+    let active: Vec<_> = devices
+        .unwrap()
+        .into_iter()
+        .map(|held| held.statement.device)
+        .collect();
+    assert!(active.contains(&carol.device), "{active:?}");
+    assert!(active.contains(&new.device), "{active:?}");
+    assert!(!active.contains(&lost.device), "{active:?}");
+    a.close().await;
+
+    // What Alice was shown then lets Carol in nowhere now. A fresh word of the log does.
+    let refused = dave.endpoint.record_principal(shown.clone()).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    let mut fresh = shown;
+    fresh.kt.push(partner.kt_current(carol.principal));
+    dave.endpoint.record_principal(fresh).await.unwrap();
+}

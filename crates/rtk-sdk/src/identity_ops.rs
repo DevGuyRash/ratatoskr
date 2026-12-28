@@ -1,4 +1,5 @@
 //! Public identity reads and value-free, operation-bound ceremony preparation (§4, §20.1).
+use crate::endpoint::Ctx;
 use crate::{Endpoint, Result, SdkError, TypedDecision};
 use rtk_proto::{CeremonyClass, DeviceCertificate, Signed};
 use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
@@ -127,6 +128,21 @@ impl IdentityDecision {
             ),
         })
     }
+}
+
+/// Whether `removal`, which this device made, counts for nobody because the journal had this device's
+/// next key first (§4.5), so that it has to be made again with that key: `facts` still have the device.
+fn does_not_count(
+    ctx: &Ctx<'_>,
+    facts: &crate::PrincipalFacts,
+    removal: &Signed<rtk_identity::DeviceSetRemoval>,
+) -> bool {
+    let device = removal.statement.device;
+    let mut chain = facts.chain.iter();
+    let mut removals = facts.removals.iter();
+    removal.verify(&ctx.inner.keys().verifying_key()).is_err()
+        && chain.any(|held| held.certificate.statement.device == device)
+        && !removals.any(|held| held.removal.statement.device == device)
 }
 
 impl Endpoint {
@@ -317,7 +333,8 @@ impl Endpoint {
                     .iter()
                     .any(|held| held.removal.statement.device == device);
                 let at = removal.statement.removed_at;
-                let done = ctx.tx.exists(REMOVED, device.as_bytes())?;
+                let done = ctx.tx.exists(REMOVED, device.as_bytes())?
+                    && !does_not_count(ctx, &facts, &removal);
                 if done
                     || (ctx.now.saturating_since(at) < REMOVAL_TAKEN
                         && removal.verify(&ctx.inner.keys().verifying_key()).is_ok()
@@ -357,14 +374,20 @@ impl Endpoint {
 
     /// The removals of own devices that were decided or signed here and then cut off, before the
     /// broker's revocation was recorded here. Until they are finished, the revocation may stand
-    /// without the signed removal that the other members need (§4.7).
+    /// without the signed removal that the other members need (§4.7). So does one that was signed with
+    /// this device's key before, behind whose next key it counts for nobody.
     pub async fn unfinished_removals(&self) -> Result<Vec<DeviceId>> {
         self.run(|ctx| {
-            let signed = ctx
+            let removals = ctx
                 .tx
-                .scan::<Signed<rtk_identity::DeviceSetRemoval>>(PENDING_REMOVAL, &[])?
-                .into_iter()
-                .map(|(key, _)| key);
+                .scan::<Signed<rtk_identity::DeviceSetRemoval>>(PENDING_REMOVAL, &[])?;
+            let mut unfinished = std::collections::BTreeSet::new();
+            if let Some(facts) = crate::facts::load(ctx.tx, ctx.principal()?)? {
+                let made = removals.iter().map(|(_, removal)| removal);
+                let void = made.filter(|removal| does_not_count(ctx, &facts, removal));
+                unfinished.extend(void.map(|removal| removal.statement.device));
+            }
+            let signed = removals.into_iter().map(|(key, _)| key);
             let decided = ctx
                 .tx
                 .scan::<rtk_broker::wire::RemovalGround>(
@@ -373,7 +396,6 @@ impl Endpoint {
                 )?
                 .into_iter()
                 .map(|(key, _)| key);
-            let mut unfinished = std::collections::BTreeSet::new();
             for key in signed.chain(decided) {
                 if !ctx.tx.exists(REMOVED, &key)? {
                     let device = <[u8; 16]>::try_from(key.as_slice())
@@ -436,6 +458,7 @@ impl Endpoint {
                     after_certificates: facts.chain.len(),
                     removal: removal.clone(),
                     signer: ctx.inner.keys().verifying_key(),
+                    signed_after: None,
                 });
                 facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 ctx.tx

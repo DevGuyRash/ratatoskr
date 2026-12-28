@@ -7854,7 +7854,6 @@
           "description": "Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,\nthen signs join consent only after approval and the admission checks.",
           "properties": {
             "accept_disclosure": {
-              "default": false,
               "description": "The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody\nwithout this.",
               "type": "boolean"
             },
@@ -7942,7 +7941,6 @@
       "description": "Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,\nthen signs join consent only after approval and the admission checks.",
       "properties": {
         "accept_disclosure": {
-          "default": false,
           "description": "The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody\nwithout this.",
           "type": "boolean"
         },

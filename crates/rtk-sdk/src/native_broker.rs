@@ -101,6 +101,7 @@ pub(crate) async fn outbox_frame(
     id: OutboxId,
     message: SendMessage,
     corr: u64,
+    native: bool,
 ) -> Result<Frame> {
     endpoint
         .run(move |ctx| {
@@ -109,6 +110,19 @@ pub(crate) async fn outbox_frame(
             let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
                 return Ok(Frame::wrap(corr, &message)?);
             };
+            // Even the basic session must tell the sequencer which device is
+            // returning, so its Welcome can prove the replacement (§4.6).
+            if !native
+                && !matches!(
+                    &*purpose,
+                    crate::space::CommitPurpose::Add {
+                        replaces: Some(_),
+                        ..
+                    }
+                )
+            {
+                return Ok(Frame::wrap(corr, &message)?);
+            }
             rtk_env::failpoint!("outbox.before_commit")?;
             let mut commit = MembershipCommit {
                 device_generation: message.device_generation,

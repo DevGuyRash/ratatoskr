@@ -439,6 +439,7 @@ pub(crate) fn install(
         credential: identity.credential.clone(),
         authority: identity.authority.clone(),
         chain: vec![facts::ChainEntry {
+            proof: rtk_identity::DeviceProof::Enrollment,
             certificate: identity.certificate.clone(),
             signer: identity.certificate_signer,
         }],
@@ -954,9 +955,7 @@ impl Endpoint {
         )?)
     }
 
-    /// Sign a device certificate as this device: either this device's own first certificate
-    /// (a new principal's first device admits itself) or, once enrolled, a certificate this
-    /// device admits for another device of the same principal (device linking, §4.3).
+    /// Sign this device's first certificate. Linking another device requires its signed offer.
     pub async fn certify_device(
         &self,
         certificate: DeviceCertificate,
@@ -964,15 +963,11 @@ impl Endpoint {
         let device = self.inner.device;
         let key = self.device_key();
         self.run(move |ctx| {
-            if certificate.admitted_by != Admitter::Device(device) {
+            if certificate.admitted_by != Admitter::Device(device) || certificate.device != device {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            if certificate.device == device {
-                if certificate.device_key != key {
-                    return Err(SdkError::Outcome(Outcome::SignatureInvalid));
-                }
-            } else if ctx.principal()? != certificate.principal {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            if certificate.device_key != key {
+                return Err(SdkError::Outcome(Outcome::SignatureInvalid));
             }
             Ok(Signed::sign(certificate, ctx.inner.keys().signing())?)
         })
@@ -1044,12 +1039,15 @@ impl Endpoint {
     }
 
     /// Record authenticated identity facts about a principal (its credential and device-set
-    /// chain from KT, with KT inclusion evidence for its devices). The chain is append-only: a
-    /// shorter or diverging chain than the one recorded is refused.
+    /// chain from KT, with KT inclusion evidence for its devices). What they say beyond what is
+    /// recorded counts behind the principal's identity journal, as far as it checks there. Facts that
+    /// say only less are refused, and those with another first device or first recovery code.
     pub async fn record_principal(&self, facts: PrincipalFacts) -> Result<()> {
         let org = facts.credential.statement.org;
-        self.run_changed(
-            move |ctx| match facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
+        self.run_changed(move |ctx| {
+            match crate::device_history::take_card(ctx, facts, |facts| {
+                facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+            }) {
                 Ok(()) => {
                     crate::receive::retry_waiting(ctx)?;
                     Ok(Ok(()))
@@ -1059,8 +1057,8 @@ impl Endpoint {
                     Ok(Err(Outcome::PolicyDenied))
                 }
                 Err(error) => Err(error),
-            },
-        )
+            }
+        })
         .await?
         .map_err(SdkError::Outcome)
     }
@@ -1079,6 +1077,7 @@ impl Endpoint {
                 after_certificates: facts.chain.len(),
                 removal,
                 signer,
+                signed_after: None,
             });
             facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
         })
@@ -1096,6 +1095,11 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let mut facts = facts::load(ctx.tx, rotation.statement.principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            facts.require_room(&rtk_identity::DeviceSetChange::RecoveryRotated {
+                rotation: rotation.clone(),
+                device_signature,
+                signer,
+            })?;
             facts.recovery_changes.push(crate::facts::RecoveryChange {
                 after_certificates: facts.chain.len(),
                 rotation,

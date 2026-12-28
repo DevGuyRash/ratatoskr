@@ -2812,6 +2812,11 @@ where
     // session's requests are never forwarded again (forwarding brokers relay below sessions).
     let local = match remote_target(shared, session, &frame, &mut held.abroad).await? {
         Some((Reach::Peer(peer), space)) => {
+            if cap == AUTHORITY_CAP && op == wire::ops::BURN {
+                let burn: wire::BurnSubmit = frame.open()?;
+                crate::identity::check_burn_key(shared, &caller, &burn.request, shared.now())
+                    .await?;
+            }
             return forward(shared, peer, space, session, frame, caller.probationary).await;
         }
         Some((Reach::Here, space)) => Some((caller.clone(), space)),

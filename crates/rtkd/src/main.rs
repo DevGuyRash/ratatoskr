@@ -318,6 +318,14 @@ enum OrgRootStep {
         /// every space for good, and would need a new identity to come back.
         #[arg(long, requires = "state_dir")]
         without: Vec<rtk_types::PrincipalId>,
+        /// Retain this suspect transfer of identity or controllers. Repeat for each decision.
+        #[arg(
+            long,
+            requires = "state_dir",
+            conflicts_with = "resume",
+            value_name = "PRINCIPAL:POSITION"
+        )]
+        keep_decision: Vec<String>,
         /// Recover the committed replacement pin without making another root.
         #[arg(long, requires = "state_dir", conflicts_with = "without")]
         resume: bool,
@@ -1068,10 +1076,7 @@ fn execute(cli: Cli) -> Result<()> {
                 DeviceStep::Enroll {
                     state_dir,
                     invitation,
-                } => {
-                    let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
-                    rtkd_core::first_device::enroll(&state_dir, &invitation).await
-                }
+                } => rtkd_core::first_device::enroll_from_file(&state_dir, &invitation).await,
                 DeviceStep::CheckCode { key } => rtkd_core::recovery::check_code(&key).await,
                 DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1219,6 +1224,7 @@ fn execute(cli: Cli) -> Result<()> {
                     new_key_dir,
                     state_dir,
                     without,
+                    keep_decision,
                     signers,
                     resume,
                 } => match (new_key_dir, state_dir) {
@@ -1226,7 +1232,9 @@ fn execute(cli: Cli) -> Result<()> {
                     (Some(keys), _) => {
                         org_root::replace(&keys, signers.keys()?, signers.threshold).await
                     }
-                    (None, Some(state)) => rtkd_core::founded_root::replace(&state, &without).await,
+                    (None, Some(state)) => {
+                        rtkd_core::founded_root::replace(&state, &without, &keep_decision).await
+                    }
                     (None, None) => Err(which("--new-key-dir or --state-dir")),
                 },
                 OrgRootStep::Install { state_dir, anchor } => {

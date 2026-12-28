@@ -217,9 +217,10 @@ fn rotation(s: &Sample) -> KeyRotation {
     let next = key(14, KeyClass::Device);
     KeyRotation {
         rotation: rtk_identity::DeviceKeyRotation::sign(
+            s.principal,
             s.device,
             &s.device_key,
-            next.verifying_key(),
+            &next,
             s.at,
         )
         .unwrap(),

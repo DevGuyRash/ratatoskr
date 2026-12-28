@@ -27,8 +27,11 @@ fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
             }
         }
     };
+    crate::identity_kt::include_enrollment(ctx, expected.principal, &mut expected.attributes)?;
     // This device knows its own certificate, whichever key rotation it is on.
-    let own = ctx.identity()?.certificate.statement;
+    let identity = ctx.identity()?;
+    crate::identity_kt::include_credential_signature(&mut expected, identity.credential.signature);
+    let own = identity.certificate.statement;
     if !expected.devices.contains(&own) {
         expected.devices.push(own);
     }
@@ -122,15 +125,22 @@ pub(crate) fn raised(tx: &Tx<'_>) -> Result<Vec<MonitorAlert>> {
         .unwrap_or_default())
 }
 
-/// Raise an alert about a first recovery code, in the place of an earlier one about the same.
+/// Preserve the first report. Only an earlier, newly read counting occurrence
+/// can promote an alert that previously did not count.
 pub(crate) fn raise(ctx: &crate::endpoint::Ctx<'_>, alert: MonitorAlert) -> Result<()> {
-    let code = |alert: &MonitorAlert| match alert {
-        MonitorAlert::UnexpectedRecoveryKey { key, .. } => Some(*key),
-        _ => None,
-    };
     let mut status = status(ctx)?;
-    status.alerts.retain(|held| code(held) != code(&alert));
-    status.alerts.push(alert);
+    if let MonitorAlert::UnexpectedRecoveryKey { key, counts, .. } = &alert
+        && let Some(previous) = status.alerts.iter_mut().find(|held| {
+            matches!(held, MonitorAlert::UnexpectedRecoveryKey { key: old, .. } if old == key)
+        })
+    {
+        if !*counts || matches!(previous, MonitorAlert::UnexpectedRecoveryKey { counts: true, .. }) {
+            return Ok(());
+        }
+        *previous = alert;
+    } else {
+        status.alerts.push(alert);
+    }
     if status.state != MonitorState::Contradicted {
         status.state = MonitorState::Alert;
     }
@@ -172,7 +182,7 @@ pub fn describe_alert(alert: &MonitorAlert) -> String {
             let key = data_encoding::HEXLOWER.encode(&key.to_bytes());
             let then = if *counts {
                 format!(
-                    "Nobody confirmed it on a device of yours yet, and it is the code that counts for this identity: a recovery with it takes effect after 72 hours. Find out first whether it is yours. It is if `rtkd device check-code --key {key}`, on a computer of your own where no agent runs, says that it is the code on your paper, or if you know that your first computer was put back from a copy older than the code.\nIf it is yours: 1. Link a device that your agents cannot reach with `rtk enroll --add-device`, unless you have one. 2. Accept the code with `rtk device accept-alerts`, and confirm it on that device. If you do not have it on paper, you cannot recover with it, and there is no other: if you then lose every device, your organization has to issue you a new identity.\nIf it is not yours, somebody else has had the key of your first computer. Do not accept the code. 1. Link a device of yours with `rtk enroll --add-device`. If that is refused because there is one that you never linked, somebody else decides for this identity, and step 2 does not help: go on with step 3. 2. Give your first computer a new key with `rtk device rotate`. 3. Object to every recovery that you did not begin: `rtk` then tells you how. 4. Ask whoever runs your organization to issue this identity anew"
+                    "Nobody confirmed it on a device of yours yet, and the identity journal uses it. A separate authority must also have registered the same first code. After accepting it, run `rtk up` and check the recovery note. An admitted recovery takes effect after 72 hours. Find out first whether it is yours. It is if `rtkd device check-code --key {key}`, on a computer of your own where no agent runs, says that it is the code on your paper, or if you know that your first computer was put back from a copy older than the code.\nIf it is yours: 1. Link a device that your agents cannot reach with `rtk enroll --add-device`, unless you have one. 2. Accept the code with `rtk device accept-alerts`, and confirm it on that device. If you do not have it on paper, you cannot recover with it, and there is no other: if you then lose every device, your organization has to issue you a new identity.\nIf it is not yours, somebody else has had the key of your first computer. Do not accept the code. 1. Link a device of yours with `rtk enroll --add-device`. If that is refused because there is one that you never linked, somebody else decides for this identity, and step 2 does not help: go on with step 3. 2. Give your first computer a new key with `rtk device rotate`. 3. Object to every recovery that you did not begin: `rtk` then tells you how. 4. Ask whoever runs your organization to issue this identity anew"
                 )
             } else {
                 "It counts for nobody, because another code or a further device stood in the journal before it. If you did not make it, somebody else has the key of this identity's first device: remove that device with `rtk device revoke` on another one of yours, and link another one first if you have none".to_owned()

@@ -442,18 +442,26 @@ impl Server {
 /// `rtkd device enroll` on `machine`. The page has one port on a computer, and these machines share
 /// one: it is this person's as long as the file is held.
 fn enrolling(machine: &Machine) -> (std::fs::File, Enrolling) {
+    (page_lock(), Enrolling::start(enroll_command(machine)))
+}
+
+fn page_lock() -> std::fs::File {
     let page = std::fs::File::create(
         Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
     )
     .unwrap();
     page.lock().unwrap();
+    page
+}
+
+fn enroll_command(machine: &Machine) -> Command {
     let mut command = machine.command(rtkd());
     command
         .args(["device", "enroll", "--state-dir"])
         .arg(&machine.state)
         .arg("--invitation")
         .arg(machine.invitation());
-    (page, Enrolling::start(command))
+    command
 }
 
 /// How long an introduction takes at most. An entry of the log counts once its witnesses signed it,
@@ -941,6 +949,11 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     let stranger = server.join();
     let refused = stranger.rtk(&["--start-daemon", "enroll", "--ticket", &invitation]);
     assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+    assert!(
+        refused["reply"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("repeat the re-issue request"))
+    );
 
     // The operator expels Petra: whatever they send after that reaches nobody.
     let petra_id = petra.done(&["up"])["principal"]
@@ -1007,6 +1020,105 @@ fn a_replaced_root_reaches_the_broker_and_the_connection_file() {
     ada_daemon.stop();
     bob_daemon.stop();
     running.stop();
+}
+
+/// §4.2, §4.6: the authority admitted this computer but the person never saw the code.
+#[test]
+fn an_installed_first_device_finishes_offline_until_the_code_is_written_down() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let machine = server.join();
+    let invitation = server.invitation(&["--human"]);
+    let principal = rtk_sdk::TicketHandoff::parse(&invitation)
+        .unwrap()
+        .ticket
+        .principal
+        .unwrap()
+        .to_string();
+    std::fs::write(machine.invitation(), invitation).unwrap();
+    let page = page_lock();
+    let mut command = enroll_command(&machine);
+    command.env("RTK_FAILPOINTS", "first-device.installed=error");
+    let mut interrupted = Enrolling::start(command);
+    interrupted.confirm();
+    drop(interrupted.client.stdin.take());
+    assert!(
+        interrupted
+            .said
+            .all(|line| !line.unwrap().contains("Recovery code"))
+    );
+    assert!(!interrupted.client.wait().unwrap().success());
+    assert!(machine.state.join("endpoint-bootstrap.rce").is_file());
+    drop(page);
+    running.stop();
+
+    // An installed device alone cannot promise that the server recorded its code.
+    let offline = enroll_command(&machine).output().unwrap();
+    assert!(!offline.status.success());
+    assert!(!String::from_utf8_lossy(&offline.stdout).contains("Recovery code"));
+    let running = server.run();
+    // Closing without acknowledging the sheet must leave the same release available.
+    let mut unread = Enrolling::start(enroll_command(&machine));
+    drop(unread.client.stdin.take());
+    let (_, first) = unread.line_with("Recovery code");
+    assert!(!unread.client.wait().unwrap().success());
+    running.stop();
+    std::fs::remove_file(machine.invitation()).unwrap();
+    let written = Enrolling::start(enroll_command(&machine)).finish();
+    assert!(written == first);
+    let done = enroll_command(&machine).output().unwrap();
+    assert!(!done.status.success());
+    assert!(!String::from_utf8_lossy(&done.stdout).contains("Recovery code"));
+    let running = server.run();
+    let new = server.recover(&principal, &written);
+    let (daemon, recovered) = new.up();
+    assert_eq!(recovered, principal);
+    daemon.stop();
+    running.stop();
+}
+
+/// §4.6: the person used the code before acknowledging the enrollment sheet.
+#[test]
+fn an_installed_first_device_does_not_repeat_a_spent_code() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let machine = server.join();
+    std::fs::write(machine.invitation(), server.invitation(&["--human"])).unwrap();
+    let (page, mut client) = enrolling(&machine);
+    client.confirm();
+    let (_, code) = client.line_with("Recovery code");
+    drop(client.client.stdin.take());
+    assert!(!client.client.wait().unwrap().success());
+    drop(page);
+
+    let (daemon, principal) = machine.up();
+    let recovered = server.recover(&principal, &code);
+    let (other, identity) = recovered.up();
+    assert_eq!(identity, principal);
+    // Wait until this computer has actually learned the new signer.
+    machine.wait_for(&["daemon", "status"], |status| {
+        status["expiring"]
+            .as_array()?
+            .iter()
+            .any(|item| item["what"] == "recovery-objection")
+            .then_some(())
+    });
+    daemon.stop();
+    other.stop();
+    running.stop();
+
+    for reason in ["no longer in force", "already enrolled"] {
+        let answer = enroll_command(&machine).output().unwrap();
+        assert!(!answer.status.success());
+        assert!(!String::from_utf8_lossy(&answer.stdout).contains("Recovery code"));
+        let message = String::from_utf8_lossy(&answer.stderr);
+        assert!(message.contains(reason));
+        if reason == "no longer in force" {
+            assert!(message.contains("rtk daemon status"));
+            assert!(message.contains("rtk controller object"));
+            assert!(message.contains("deadline"));
+        }
+    }
 }
 
 /// §4.6: a person loses their computer and comes back on another one, with what they wrote down.

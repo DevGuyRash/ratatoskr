@@ -4246,19 +4246,6 @@ where
         .await
     }
 
-    /// Whether any other member may readmit a device of `returning`: that principal is the only
-    /// member that holds `invite`, so nobody else could. It is the rule the endpoints apply
-    /// (`rtk_identity::EndpointAdmissionPolicy::stands_in`), over the rights enforced here.
-    fn stands_in(&self, returning: PrincipalId) -> bool {
-        let holders: BTreeSet<PrincipalId> = self
-            .roster
-            .principals()
-            .into_iter()
-            .filter(|principal| holds(&self.rights_of(*principal), rights::INVITE))
-            .collect();
-        holders.iter().eq([&returning])
-    }
-
     /// Keep the caller's request to be taken out of the space until a commit does it (§12.4). It has
     /// `read` the space so far.
     async fn leave(&mut self, caller: &Caller, read: Seq) -> BrokerResult<Accepted> {
@@ -4294,9 +4281,7 @@ where
         Ok(request.is_some_and(|leaving| leaving.joined_at == joined_at))
     }
 
-    /// Whom a restored member device asks for its readmission: the `invite` holders, its own
-    /// principal last; or, where that principal is the only one, its other devices and then
-    /// every other member.
+    /// Other devices whose principals hold `invite`, the caller's own principal last (§4.6).
     fn readmitters(&self, caller: &Caller) -> BrokerResult<crate::wire::Readmitters> {
         self.member(caller)?;
         let others: BTreeSet<PrincipalId> = self
@@ -4306,12 +4291,11 @@ where
             .filter(|(device, _)| **device != caller.device)
             .map(|(_, entry)| entry.principal)
             .collect();
-        let alone = self.stands_in(caller.principal);
         let mut principals: Vec<PrincipalId> = others
             .into_iter()
-            .filter(|principal| alone || holds(&self.rights_of(*principal), rights::INVITE))
+            .filter(|principal| holds(&self.rights_of(*principal), rights::INVITE))
             .collect();
-        principals.sort_by_key(|principal| (alone == (*principal != caller.principal), *principal));
+        principals.sort_by_key(|principal| *principal == caller.principal);
         Ok(crate::wire::Readmitters { principals })
     }
 
@@ -4529,8 +4513,7 @@ where
         let role_rights = self.rights_at(caller.principal, now);
         let registry = &shared.registry;
         let mut added = BTreeSet::new();
-        // Whether the commit takes `invite`: all but a readmission by a stand-in do.
-        let mut invited = false;
+        let mut readmission = false;
         let mut guests = BTreeMap::new();
         for cert in &commit.adds {
             let statement = &cert.statement;
@@ -4561,7 +4544,7 @@ where
                 Some(_) => false,
                 None => !replaces,
             };
-            invited |= !replaces || !self.stands_in(statement.principal);
+            readmission |= replaces;
             if !asked
                 || !added.insert(statement.device)
                 || !self.policy.lock_permits(statement.principal)
@@ -4598,8 +4581,8 @@ where
         if !commit.adds.is_empty() {
             // A holder of `admit` alone admits whom it approved: a requester whose offer waits
             // for its Welcome (§12.2, §13.9). Anybody else takes `invite`.
-            if invited
-                && !(holds(&role_rights, rights::ADMIT)
+            if readmission
+                || !(holds(&role_rights, rights::ADMIT)
                     && self.approved(&mut txn, &caller, &commit.adds).await?)
             {
                 authorize(
@@ -4641,7 +4624,7 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
             rotation
-                .verify()
+                .verify(caller.principal)
                 .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
             rotated.certificate.verify(&rotation.new_key)?;
         }
@@ -5804,7 +5787,12 @@ where
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
-        request.verify(&caller.key)?;
+        if crate::identity_admission::Vouched::abroad(&shared, caller.org) {
+            // The authenticated home checked its own journal before forwarding.
+            request.verify(&caller.key)?;
+        } else {
+            crate::identity::check_burn_key(&shared, &caller, &request, now).await?;
+        }
         let target = request.statement.target;
         if request.statement.requester != caller.device || target.space != self.space {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -6414,9 +6402,8 @@ where
                 JoinPhase::AwaitApproval => {
                     let held = self.rights_of(caller.principal);
                     if self.member(&caller).is_err()
-                        || !holds(&held, rights::ADMIT)
-                            && !holds(&held, rights::INVITE)
-                            && !(value.readmission && self.stands_in(value.requester))
+                        || !holds(&held, rights::INVITE)
+                            && (value.readmission || !holds(&held, rights::ADMIT))
                         || recipient != value.requester
                         || value
                             .approver
