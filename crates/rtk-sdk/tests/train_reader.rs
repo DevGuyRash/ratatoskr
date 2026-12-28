@@ -633,3 +633,65 @@ async fn a_refusal_dated_too_far_ahead_still_refuses() {
     b.close().await;
     m.close().await;
 }
+
+/// A control that names a retention ceiling is void for everybody by its header. So a decision about
+/// derivatives in one takes nothing away and renews nothing, and who read it ends like who has only the
+/// header, whether the bridge's permission still stands or ran out.
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_that_is_void_by_its_header_changes_nothing() {
+    let cases = [(false, true), (false, false), (true, true), (true, false)];
+    for ((ran_out, reads), seed) in cases.into_iter().zip((9801..).step_by(4)) {
+        let clock = common::OffClock::default();
+        let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+        let (_pki, broker, bob, mirror, space) = mirrored_by(pki, seed).await;
+        if ran_out {
+            clock.advance(DurationMs::from_hours(2));
+        }
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        b.connected(WAIT).await.unwrap();
+        let from = mirror.endpoint.space_info(space).await.unwrap().cursor;
+        let endpoint = &bob.endpoint;
+        let held = async |member: &Member| {
+            let held = member
+                .endpoint
+                .consent_projections(space, [bob.principal].into());
+            let day = DurationMs::from_days(1);
+            let held = held.await.unwrap();
+            held.fresh(bob.principal, space, endpoint.now(), day)
+                .cloned()
+        };
+        let before = held(&mirror).await.unwrap();
+        let mut said = before.clone();
+        said.cg += 1;
+        said.published_at = endpoint.now();
+        if !ran_out {
+            said.bridge_attachments.clear();
+        }
+        let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "rtk-sdk.derivative-consent".into(),
+            body: rtk_codec::to_vec(&said).unwrap(),
+        });
+        let thread = endpoint.space_info(space).await.unwrap().main_thread;
+        let compose = rtk_sdk::Compose::new(space, thread, control);
+        let kept = Some(DurationMs::from_hours(2));
+        let kept = rtk_types::RetentionClass::new(DurationMs::ZERO, kept).unwrap();
+        let sent = endpoint.send_under(compose, (kept, Default::default()));
+        let void = b.wait_accepted(sent.await.unwrap(), WAIT).await;
+        let void = void.unwrap_err().outcome();
+        assert_eq!(void, rtk_types::Outcome::HeaderMismatch);
+        for mut item in broker.log(space).await {
+            if item.annotation.statement.seq > from {
+                if !reads {
+                    item.mls.clear();
+                }
+                mirror.endpoint.process_delivery(item).await.unwrap();
+            }
+        }
+        for member in [&mirror, &bob] {
+            assert_eq!(held(member).await.as_ref(), Some(&before), "read: {reads}");
+            assert_eq!(crosses(member, &bob, space).await, !ran_out);
+        }
+        b.close().await;
+    }
+}
