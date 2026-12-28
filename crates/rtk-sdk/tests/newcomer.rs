@@ -7388,12 +7388,20 @@ async fn a_grant_in_the_handed_state_shows_who_was_entitled() {
 }
 
 /// Whoever could create roles cannot hand Carol one that they gave themself after somebody took
-/// that back: Alice took them out of the role that let them, denied them the right, or revoked the grant,
-/// and Carol read it. That she missed
-/// something before that is no matter.
+/// that back: Alice took them out of the role that let them, denied them the right, revoked the grant, or
+/// replaced the authority it was given under, and Carol read it. That she missed something before that is no
+/// matter. Of a replacement she did not read, the role itself says that it is newer than the grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_taken_back_entitles_nobody() {
-    for (seed, how) in [(12_411, "role"), (12_381, "denied"), (12_371, "revoked")] {
+    // Under which generation of the space's authority they give it to themself.
+    for (seed, how, generation) in [
+        (12_421, "replaced", 2),
+        (12_431, "replaced", 1),
+        (12_441, "replaced unheard", 2),
+        (12_411, "role", 1),
+        (12_381, "denied", 1),
+        (12_371, "revoked", 1),
+    ] {
         let t = team(seed).await;
         let all = [&t.alice, &t.bob];
         let hire = write("hire", 0, &["invite"], &[t.bob.principal]);
@@ -7415,8 +7423,16 @@ async fn what_was_taken_back_entitles_nobody() {
         c.close().await;
         let unheard = write("unheard", 0, &["send"], &[t.alice.principal]);
         t.role(RoleMutation::Create, unheard, &all).await;
-        let missing = t.info_cursor(&t.alice).await;
-        if how == "role" {
+        let mut missing = t.info_cursor(&t.alice).await;
+        if how.starts_with("replaced") {
+            let hire = write("hire", 1, &["invite"], &[t.bob.principal]);
+            t.role(RoleMutation::ReplaceAuthority, hire, &all).await;
+            if how == "replaced unheard" {
+                let next = write("unheard", 1, &["send"], &[t.alice.principal]);
+                missing = t.info_cursor(&t.alice).await;
+                t.role(RoleMutation::Edit, next, &all).await;
+            }
+        } else if how == "role" {
             t.role(RoleMutation::Edit, makers(1, &[]), &all).await;
         } else if how == "revoked" {
             let endpoint = &t.alice.endpoint;
@@ -7445,13 +7461,18 @@ async fn what_was_taken_back_entitles_nobody() {
         let c = t.connect(&carol).await;
         t.caught_up(&[&t.alice, &t.bob, &carol]).await;
         t.asks_to_return(&carol, &t.bob).await;
-        let own = role_edit(&t, "own", &t.bob, &t.bob);
+        let mut own = role_edit(&t, "own", &t.bob, &t.bob);
+        own.authority_generation = Generation(generation);
         let own = Signed::sign(own, &device_key(&t.bob)).unwrap();
         let lie = false_roles(BTreeMap::from([("own".to_owned(), own)]));
         t.bob.endpoint.falsify_state(t.space, lie).await.unwrap();
         let welcome = returning(&t, &carol, (&t.bob, t.b.as_ref().unwrap())).await;
         let refused = carol.endpoint.accept_welcome(welcome).await.unwrap_err();
-        assert_eq!(refused.outcome(), Outcome::HeaderMismatch, "{how}");
+        assert_eq!(
+            refused.outcome(),
+            Outcome::HeaderMismatch,
+            "{how} {generation}"
+        );
         t.close(vec![c, d]).await;
     }
 }
@@ -7568,23 +7589,8 @@ async fn a_revocation_that_turns_out_void_is_forgotten() {
     let wins = write("lead", 1, &["call:join"], &bob);
     t.role(RoleMutation::Edit, wins, &all).await;
     let missing = t.info_cursor(&t.alice).await;
-    let mut loses = role_edit(t, "lead", &t.bob, &t.bob);
-    (loses.version, loses.holders) = (Generation(2), bob.into());
-    (loses.mutation, loses.rights) = (RoleMutation::Edit, rights(&["grant:issue"]));
-    let loses = conferral(Signed::sign(loses, &device_key(&t.bob)).unwrap());
-    let void = t.bob_sends(ROLE, loses, |_| (), |_| ()).await;
-    assert_eq!(void, Err(Outcome::CasConflict));
-    let revocation = Revocation {
-        space: t.space,
-        issuer: t.bob.device,
-        ids,
-    };
-    let revocation = Signed::sign(revocation, &device_key(&t.bob)).unwrap();
-    let revocation = rtk_codec::to_vec(&revocation).unwrap();
-    let void = t
-        .bob_sends("rtk-sdk.grant-revoke", revocation, |_| (), |_| ())
-        .await;
-    assert_eq!(void, Err(Outcome::PolicyDenied));
+    assert_eq!(t.bob_edits_lead().await, Err(Outcome::CasConflict));
+    assert_eq!(t.bob_revokes(ids).await, Err(Outcome::PolicyDenied));
     deliver_altered(t, agent, &[missing], withhold).await;
     assert_eq!(granted().await, 0);
 
@@ -7595,6 +7601,92 @@ async fn a_revocation_that_turns_out_void_is_forgotten() {
     assert_eq!(granted().await, 1);
     let Working { t, d, .. } = w;
     t.close(vec![c, d]).await;
+}
+
+/// As before, but the agent itself revoked the grant while it had no connection. That Bob's revocation is void
+/// changes nothing about its own, which nobody else has heard of yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_revocation_outlasts_a_void_one_of_the_same_grant() {
+    let w = Working::start(12_451, None).await;
+    let Working {
+        clock,
+        t,
+        agent,
+        dave,
+        d,
+        ..
+    } = w;
+    let bob = [t.bob.principal];
+    for role in [
+        write("editors", 0, &["role:edit"], &bob),
+        write("lead", 0, &["grant:issue"], &bob),
+        write("agents", 0, &["grant:issue"], &[agent.principal]),
+    ] {
+        let others = [&t.alice, &t.bob, &dave];
+        t.role(RoleMutation::Create, role, &others).await;
+    }
+    grants_roles(&t, &t.alice, &t.a, &agent).await;
+    t.caught_up(&[&dave]).await;
+    deliver_altered(&t, &agent, &[], withhold).await;
+    let granted = async || agent.endpoint.grant_records(t.space).await.unwrap().len();
+    assert_eq!(granted().await, 1);
+    let policy = t.alice.endpoint.managed_policy(t.space).await.unwrap();
+    let grant = policy.grants[0].statement.clone();
+
+    // Dave misses the same edit. The copy that he asks for reaches the agent too.
+    d.close().await;
+    let wins = write("lead", 1, &["call:join"], &bob);
+    t.role(RoleMutation::Edit, wins, &[&t.alice, &t.bob]).await;
+    let missing = t.info_cursor(&t.alice).await;
+    assert_eq!(t.bob_edits_lead().await, Err(Outcome::CasConflict));
+    let revoked = agent.endpoint.revoke_grant(t.space, grant.capability);
+    revoked.await.unwrap();
+    let void = t.bob_revokes(grant.revocation).await;
+    assert_eq!(void, Err(Outcome::PolicyDenied));
+    for member in [&agent, &dave] {
+        deliver_altered(&t, member, &[missing], withhold).await;
+        assert!(t.held(member).await);
+    }
+    let d = t.connect(&dave).await;
+    let asks = [&t.alice, &t.bob, &dave];
+    t.works_it_out(&clock, &asks, async || !t.held(&dave).await)
+        .await;
+    deliver_altered(&t, &agent, &[], withhold).await;
+    assert!(!t.held(&agent).await);
+    assert_eq!(granted().await, 0);
+
+    let c = t.connect(&agent).await;
+    eventually(&t.alice.endpoint, || async {
+        let policy = t.alice.endpoint.managed_policy(t.space).await.unwrap();
+        policy.grants.is_empty()
+    })
+    .await;
+    t.agree(&[&t.alice, &agent]).await;
+    assert_eq!(granted().await, 0);
+    t.close(vec![c, d]).await;
+}
+
+impl Team {
+    /// Bob's client edits the role `lead` as if it still had its first version.
+    async fn bob_edits_lead(&self) -> Result<(), Outcome> {
+        let mut edit = role_edit(self, "lead", &self.bob, &self.bob);
+        (edit.version, edit.holders) = (Generation(2), [self.bob.principal].into());
+        (edit.mutation, edit.rights) = (RoleMutation::Edit, rights(&["grant:issue"]));
+        let edit = conferral(Signed::sign(edit, &device_key(&self.bob)).unwrap());
+        self.bob_sends(ROLE, edit, |_| (), |_| ()).await.map(drop)
+    }
+    /// Bob's client revokes `ids`, whether or not he may.
+    async fn bob_revokes(&self, ids: Vec<Vec<u8>>) -> Result<(), Outcome> {
+        let revocation = Revocation {
+            space: self.space,
+            issuer: self.bob.device,
+            ids,
+        };
+        let revocation = Signed::sign(revocation, &device_key(&self.bob)).unwrap();
+        let revocation = rtk_codec::to_vec(&revocation).unwrap();
+        let sent = self.bob_sends("rtk-sdk.grant-revoke", revocation, |_| (), |_| ());
+        sent.await.map(drop)
+    }
 }
 
 async fn running_request(t: &Team) -> MessageRef {

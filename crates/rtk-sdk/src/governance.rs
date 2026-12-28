@@ -765,6 +765,12 @@ pub(crate) fn apply_grant_revocation(
         let ended = retire(&mut current.policy, named, at);
         remember_revoked(ctx, (space, seq), ended.into_iter())?;
     }
+    if value.issuer == ctx.inner.device {
+        // From here on its place in the log decides, as for everybody else's.
+        for id in &value.ids {
+            ctx.tx.delete(kind::GRANT_REVOKED, id)?;
+        }
+    }
     space::store(ctx.tx, &current)
 }
 
@@ -796,8 +802,7 @@ fn retire(
 }
 
 /// Remember the identifiers that somebody revoked in the log of a space at a position, until no token they
-/// name can be live. Every boundary reads them beside the authority's revocation feed. What this device
-/// revoked itself is one of them once it is sequenced.
+/// name can be live. Every boundary reads them beside the authority's revocation feed.
 fn remember_revoked(
     ctx: &Ctx<'_>,
     (space, seq): (SpaceId, Seq),
@@ -807,7 +812,6 @@ fn remember_revoked(
     for (id, until) in ids {
         let key = [seq_key(space, seq).as_slice(), &id].concat();
         ctx.tx.put(kind::GRANT_REVOKED_AT, &key, &until)?;
-        ctx.tx.delete(kind::GRANT_REVOKED, &id)?;
     }
     Ok(())
 }
@@ -1643,25 +1647,45 @@ pub(crate) fn continues(
         record.policy.grants.extend(grants.cloned());
         Ok(record)
     };
+    // The authority generation that this device read of the new state. No older grant counts any more.
+    let replaced = [old, held]
+        .iter()
+        .any(|of| of.replacement == new.replacement);
+    let current = if replaced {
+        new.authority_generation()
+    } else {
+        old.authority_generation()
+    };
     // Somebody may have been entitled by what counted before, or by what counts now: a later document may
-    // have ended the right an earlier one was written under.
-    let before = [candidate(old)?, candidate(held)?];
-    let mut known = before[0].clone();
-    let entitled = |known: &SpaceRecord, principal, right| -> Result<bool> {
+    // have ended the right an earlier one was written under. The last of these is what is shown so far.
+    let mut states = [candidate(old)?, candidate(held)?, candidate(old)?];
+    let entitled = |states: &mut [SpaceRecord; 3], principal, right, under: Generation| {
         let right = Right::new(right).map_err(|_| Outcome::Malformed)?;
-        for state in before.iter().chain([known]) {
+        for state in states {
+            state.policy.replacement = Some(Replacement {
+                generation: under.max(current),
+                since: Seq(0),
+                stop: BTreeSet::new(),
+            });
             if crate::authority::may(ctx, state, principal, &right)? {
                 return Ok(true);
             }
         }
-        Ok(false)
+        Ok::<_, SdkError>(false)
     };
     while !roles.is_empty() {
         let mut left = Vec::new();
         for (name, role) in &roles {
             let edit = &role.statement;
-            if entitled(&known, edit.editor, edit.mutation.right())? {
-                known.policy.roles.insert((*name).clone(), (*role).clone());
+            // Nor does a grant older than the generation the edit was made under. A replacement is made
+            // under the one before it.
+            let mut under = edit.authority_generation;
+            if edit.mutation == RoleMutation::ReplaceAuthority {
+                under = Generation(under.0.saturating_sub(1));
+            }
+            if entitled(&mut states, edit.editor, edit.mutation.right(), under)? {
+                let shown = &mut states[2].policy.roles;
+                shown.insert((*name).clone(), (*role).clone());
             } else {
                 left.push((*name, *role));
             }
@@ -1671,14 +1695,14 @@ pub(crate) fn continues(
         }
         roles = left;
     }
-    known.policy.departed = new.departed.clone();
+    states[2].policy.departed = new.departed.clone();
     if statement != last && statement != read {
         let device = statement.statement.creator_device;
         let later = statement.statement.generation > last.statement.generation;
         let Some(author) = crate::facts::principal_of(ctx.tx, device)?.filter(|_| later) else {
             return Ok(false);
         };
-        return entitled(&known, author, "space:admin");
+        return entitled(&mut states, author, "space:admin", current);
     }
     Ok(true)
 }
