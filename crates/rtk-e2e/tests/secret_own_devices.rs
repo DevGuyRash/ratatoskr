@@ -264,13 +264,10 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     ] {
         eventually(what, || async { !has(&laptop, handle).await }).await;
     }
+    // Only the one that stands still waits, for the first use to be receipted.
     eventually("everything that waited to be read", || async {
-        laptop
-            .endpoint()
-            .received_secrets()
-            .await
-            .unwrap()
-            .is_empty()
+        let waiting = laptop.endpoint().received_secrets().await.unwrap();
+        waiting.iter().all(|given| given.gift.handle == kept)
     })
     .await;
     assert!(!has(&laptop, late).await, "replaced before it was taken in");
