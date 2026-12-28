@@ -120,7 +120,9 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::LinkCreate, Request::LinkCreate(input)) => {
-            create(operation, input, &endpoint, &context).await
+            create(operation, input, &endpoint, &context)
+                .await
+                .map_err(|error| creation_error(operation, error))
         }
         (OperationId::LinkGet, Request::LinkGet(input)) => {
             let client = endpoint.sequencer().await?;
@@ -220,9 +222,9 @@ pub(super) async fn dispatch(
                 },
             )
         }
-        (OperationId::Paste, Request::Paste(input)) => {
-            paste(operation, input, &endpoint, &context).await
-        }
+        (OperationId::Paste, Request::Paste(input)) => paste(operation, input, &endpoint, &context)
+            .await
+            .map_err(|error| creation_error(operation, error)),
         (OperationId::LinkOpen, Request::LinkOpen(input))
         | (OperationId::LinkRedeem, Request::LinkRedeem(input)) => {
             open(operation, input, &endpoint, &context).await
@@ -231,6 +233,24 @@ pub(super) async fn dispatch(
             post(operation, input, &endpoint, &context).await
         }
         _ => unavailable(operation, "link operation mismatch"),
+    }
+}
+
+pub(crate) const PASTE_TIMEOUT: &str =
+    "The note may already be queued. Repeat the paste with the same input to resume it.";
+
+/// A queued note, request or declaration does not establish link creation.
+fn creation_error(operation: OperationId, error: Error) -> Error {
+    match error.outcome() {
+        Outcome::DurablyQueued | Outcome::TimedOut if operation == OperationId::Paste => {
+            Error::refused(Outcome::TimedOut, PASTE_TIMEOUT)
+        }
+        Outcome::DurablyQueued => domain(Outcome::TimedOut),
+        outcome if !operation.spec().allows(&outcome) => {
+            tracing::warn!(%outcome, "link creation did not settle");
+            domain(Outcome::OutcomeUnknown { reason: None })
+        }
+        _ => error,
     }
 }
 
@@ -319,6 +339,7 @@ fn link_view(
         }),
         enrolling: None,
         enroll_problem: None,
+        leaked: false,
     }
 }
 
@@ -330,6 +351,7 @@ async fn add_redeemers(
     view: &mut rtk_api::dto::LinkView,
 ) -> Result<()> {
     let endpoint = endpoint.endpoint();
+    view.leaked = endpoint.link_leaked(view.link).await.map_err(domain)?;
     if let Some(join) = &mut view.join {
         let waiting = endpoint.link_redeemers(view.link).await.map_err(domain)?;
         join.redeemers = waiting.into_iter().map(redeemer_view).collect();

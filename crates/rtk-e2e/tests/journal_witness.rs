@@ -973,6 +973,31 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
 /// the binding; the read fetches, verifies and records a fresh one, finds the binding, and
 /// finds none before the binding is published. This is the read the relay-sealed attach guard
 /// (the attacher's own principal) and the bridge's pass (the attacher's principal) make.
+/// The head of the key log, once the witnesses signed it as it stands. Long before a minute is over:
+/// whoever was just enrolled is admitted nowhere until then.
+async fn signed_as_it_stands(
+    https: &Https,
+    policy: &WitnessPolicy,
+    key: &rtk_kt::TransparencyPublicKey,
+) -> rtk_kt::CheckpointNote {
+    let signed = async {
+        loop {
+            let answer = https.request("GET", "/v1/kt/checkpoint", Vec::new(), &[]);
+            let note = rtk_kt::CheckpointNote::from_note(answer.await.body).unwrap();
+            let origin = note.head().origin.clone();
+            let hour = rtk_types::DurationMs::from_hours(1);
+            let fresh =
+                rtk_kt::evaluate_freshness(&note, None, &[], policy, now(), hour, &origin, key);
+            if fresh.is_ok_and(|fresh| fresh.require_fresh(now()).is_ok()) {
+                return note;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(20), signed).await;
+    waited.expect("the witnesses did not sign the key log as it stands")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
     use rtkd_core::endpoint::{EndpointRuntime, PublicBootstrap, RemoteBrokerProvision};
@@ -1021,6 +1046,10 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
             ..Start::default()
         })
         .await;
+    let https = Https::new(broker.addr, &env.ca);
+    let keys = broker_keys.transparency_key();
+    // From here on nothing but a change of the log makes the witnesses sign before the next minute.
+    signed_as_it_stands(&https, &policy, &keys).await;
     let principal = identity.credential.statement.principal_id;
     let mut entry = rtk_kt::KtEntry {
         principal,
@@ -1037,22 +1066,14 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
             entry.clone(),
         )
         .await;
-    broker.running.checkpoint_journals().await.unwrap();
-    let https = Https::new(broker.addr, &env.ca);
-    let checkpoint = rtk_kt::CheckpointNote::from_note(
-        https
-            .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
-            .await
-            .body,
-    )
-    .unwrap();
+    let checkpoint = signed_as_it_stands(&https, &policy, &keys).await;
     let endpoint_url = format!("https://{}", broker.addr);
     let configuration = MonitoringConfiguration {
         kt: rtk_sdk::KtTrust {
             origin: checkpoint.head().origin.clone(),
             log_key: broker_keys.transparency_key(),
             vrf: broker.kt_vrf,
-            witnesses: policy,
+            witnesses: policy.clone(),
         },
         broker: endpoint_url,
         release: None,
@@ -1088,6 +1109,69 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
         .await
         .expect("a monitored daemon reads KT through its provisioned source");
     let endpoint = runtime.endpoint();
+    // A quiet log gets a new date every minute. The log and each witness
+    // sign once, even if the previous checkpoint still counts.
+    let signed_at = |note: &rtk_kt::CheckpointNote| {
+        let times: Vec<_> = note
+            .signatures()
+            .iter()
+            .filter_map(|signature| rtk_kt::Cosignature::from_note_signature(signature).ok())
+            .map(|signature| signature.timestamp)
+            .collect();
+        assert_eq!(times.len(), 2);
+        times
+    };
+    let mut previous = signed_at(&checkpoint);
+    for _ in 0..12 {
+        // Witness clocks sign whole seconds. An unchanged cached note can still
+        // pass the freshness check even if this round failed to publish.
+        let last = previous.into_iter().max().unwrap();
+        let wait = ((last + 1) * 1000).saturating_sub(now().as_millis());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        broker.running.checkpoint_journals().await.unwrap();
+        let renewed = signed_as_it_stands(&https, &policy, &keys).await;
+        assert_eq!(renewed.head(), checkpoint.head());
+        assert_eq!(renewed.signatures().len(), 3);
+        assert_eq!(renewed.as_bytes().len(), checkpoint.as_bytes().len());
+        previous = signed_at(&renewed);
+        assert!(
+            previous.iter().all(|time| *time > last),
+            "cached checkpoint"
+        );
+    }
+    // Older publishers kept appending the same observations until even one
+    // more signature no longer fit. Renew that last readable note in place.
+    let mut full = checkpoint.clone();
+    let signature = checkpoint.signatures()[1].clone();
+    for _ in 0..100 {
+        let Ok(larger) = full.with_signature(signature.clone()) else {
+            break;
+        };
+        full = larger;
+    }
+    assert!(full.signatures().len() > 3);
+    assert!(full.with_signature(signature).is_err());
+    // Asking the same witness twice still gives one observation.
+    let mut repeated = policy.clone();
+    repeated.witnesses.push(policy.witnesses[0].clone());
+    let recovered = rtk_broker::witnessing::cosign(
+        &source.network,
+        &repeated,
+        &keys,
+        full,
+        now,
+        || Ok(()),
+        |previous| {
+            assert_eq!(&previous, checkpoint.head());
+            std::future::ready(Ok(Vec::new()))
+        },
+    )
+    .await;
+    let recovered = recovered.unwrap();
+    assert_eq!(recovered.head(), checkpoint.head());
+    assert_eq!(recovered.signatures().len(), 3);
+    assert_eq!(recovered.as_bytes().len(), checkpoint.as_bytes().len());
+
     // What the daemon holds cannot decide, and KT shows no binding yet.
     assert!(
         endpoint
@@ -1120,7 +1204,7 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
         .running
         .kt_append(rtk_kt::LookupIdentifier::Principal(principal), entry)
         .await;
-    broker.running.checkpoint_journals().await.unwrap();
+    signed_as_it_stands(&https, &policy, &keys).await;
     let binding = endpoint
         .mail_encryption_binding(principal, Some(&source))
         .await

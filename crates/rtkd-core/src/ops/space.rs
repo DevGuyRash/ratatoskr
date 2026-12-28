@@ -1106,8 +1106,14 @@ async fn remove(
             )),
         );
     }
-    let client = endpoint.sequencer().await?;
     let sdk = endpoint.endpoint();
+    // Who may not remove anybody hears that, whether or not the sequencer can be reached. An order
+    // is kept only where it can be: it goes on by itself once it is written down.
+    match sdk.managed_member_devices(space, principal, true).await {
+        Err(error) if error.outcome() != Outcome::NotFound => return Err(domain(error)),
+        _ => {}
+    }
+    let client = endpoint.sequencer().await?;
     let members = sdk
         .order_removal(space, principal, device)
         .await

@@ -146,6 +146,10 @@ pub(crate) struct Inner {
     pub opened: std::sync::OnceLock<Box<dyn Fn(SpaceId) + Send + Sync>>,
     /// One sender at a time for each commit that `commit_native_change` sends.
     pub commit_locks: SharedLocks<crate::OutboxId>,
+    /// Outbound registrations share one policy generation per carrier space.
+    pub outbound_policy_locks: SharedLocks<rtk_types::SpaceId>,
+    /// One caller at a time takes the steps of a space's admission key (§13.9).
+    pub admission_locks: SharedLocks<SpaceId>,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
     /// The spaces whose agent was told that they are public and has not written there since. After
@@ -723,6 +727,8 @@ impl Endpoint {
                 #[cfg(feature = "test-support")]
                 opened: Default::default(),
                 commit_locks: Default::default(),
+                outbound_policy_locks: Default::default(),
+                admission_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
                 quorum: Default::default(),

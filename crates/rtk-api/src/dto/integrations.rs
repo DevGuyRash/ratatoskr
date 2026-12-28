@@ -227,6 +227,10 @@ pub struct LinkView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
     pub enroll_problem: Option<rtk_types::Outcome>,
+    /// This endpoint recorded an automatic revocation because the link could not bar another
+    /// device. Reaching the limit does not prove that the URL leaked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaked: bool,
 }
 fn is_zero(value: &u32) -> bool {
     *value == 0
@@ -803,9 +807,7 @@ pub struct BridgeView {
     pub mode: rtk_proto::BridgeMode,
     pub operator: String,
     pub infrastructure: String,
-    /// Absent in the answer of a daemon from before this field: then nothing is known of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<BridgeState>,
+    pub state: BridgeState,
     /// Why the state is `not-joined` or `ended`. `bridge.detach` takes such an attachment off the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<String>,

@@ -72,8 +72,8 @@ async fn sibling_revocation() {
     };
     let pending = a.admit(*offer).await.unwrap();
     a.bind_native_admission(pending).await.unwrap();
-    // The daemon refuses a remote attachment while its embedded session is running
-    // and keeps using the very same client.
+    // A requested remote attachment is refused while the embedded broker runs, and preserves its
+    // session. Only changing an already remote session's provisioned URL replaces its client.
     let directory = alice.directory.path().join("broker");
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
         endpoint: "wss://127.0.0.1:1/v1/ws".into(),

@@ -2015,6 +2015,80 @@ impl Endpoint {
         Ok(())
     }
 
+    /// Whether the attacher's journal has no unread identity event (§4.7). A page can
+    /// also skip unrelated authority events. Only an empty page at the head suffices.
+    /// Learning events remains the job of the ordinary identity maintenance round.
+    pub(crate) async fn attacher_current(
+        &self,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        space: SpaceId,
+    ) -> Result<bool> {
+        let (mut after, key, own, org) = self
+            .run(move |ctx| {
+                Ok((
+                    read_through(ctx, principal)?,
+                    journal_key(ctx, principal)?,
+                    principal == ctx.principal()?,
+                    crate::facts::load(ctx.tx, principal)?
+                        .map(|facts| facts.credential.statement.org),
+                ))
+            })
+            .await?;
+        for _ in 0..MAX_LOG_PAGES {
+            let page: IdentityLog = client
+                .request(
+                    &IdentityLogRead {
+                        principal,
+                        after,
+                        authority: None,
+                        space: (!own).then_some(space),
+                        org: if own { None } else { org },
+                    },
+                    SUBMIT_TIMEOUT,
+                )
+                .await?;
+            if !page.entries.is_empty() {
+                return Ok(false);
+            }
+            let (through, _) = checked(&key, principal, after, page)?;
+            if through == after {
+                return Ok(true);
+            }
+            after = through;
+        }
+        Ok(false)
+    }
+
+    /// A newly joined bridge may have the signed approval before it has the confirming
+    /// device's standing. Catch up before making a permanent separation decision (§17.6).
+    pub async fn sync_bridge_approvers(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        approval: &crate::StandingApproval,
+    ) -> Result<()> {
+        // After commitment an approver may leave. The broker then withholds their
+        // journal. The bridge must still verify the approval with the evidence it holds.
+        let members = self.space_info(space).await?.members;
+        for &principal in approval.approvers().intersection(&members) {
+            let mut reading = None;
+            for _ in 0..MAX_LOG_PAGES {
+                reading = self
+                    .read_member_page(client, principal, space, reading)
+                    .await?;
+                if reading.is_none() {
+                    break;
+                }
+            }
+            if let Some(partial) = reading {
+                self.finish_member(partial).await?;
+                return Err(Outcome::PolicyInputStale.into());
+            }
+        }
+        Ok(())
+    }
+
     /// Read one more page of `principal`'s identity journal behind `reading`, or behind where this
     /// endpoint read it through, as a member of `space`. Returns what was read where more may follow,
     /// and records it otherwise.

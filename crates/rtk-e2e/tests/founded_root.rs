@@ -217,6 +217,13 @@ impl Member {
         }
         panic!("a direct space with {with}: {last}");
     }
+    /// Whether `other` can read `space`, as this member's daemon says.
+    async fn reads_with(&self, space: &str, other: &str) -> bool {
+        let readers = done(&self.daemon, &["security", "readers", space]).await;
+        let roster = &readers["answer"]["confidentiality"]["roster"];
+        let roster = roster.as_array().unwrap_or_else(|| panic!("{readers}"));
+        roster.iter().any(|member| member["principal"] == *other)
+    }
     /// Stop, pin what the operator handed out, and start again.
     async fn repin(&mut self, rtkd: &Path, pin: &Value, told: &str) -> Result<(), String> {
         drop(self.daemon.process.take());
@@ -305,6 +312,7 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let get = json!({ "space": shared }).to_string();
     let get = ["space", "get", "--args", &get];
     assert_eq!(done(&prompt.daemon, &get).await["leaving"], json!([]));
+    assert!(prompt.reads_with(&shared, &leaver.principal).await);
 
     // The operator reads the list, does not know one of them, and stops there. A crash before the
     // new root is named changes nothing either.
