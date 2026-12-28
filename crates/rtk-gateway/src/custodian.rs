@@ -33,14 +33,18 @@ enum Transport {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Installed(PathBuf),
 }
-#[derive(Default)]
 struct Publication {
+    identity: custodian::protocol::CustodianIdentity,
     digest: Option<[u8; 32]>,
     issued: u64,
     applied: u64,
 }
 
 impl Publication {
+    fn new(identity: custodian::protocol::CustodianIdentity) -> Self {
+        Self { identity, digest: None, issued: 0, applied: 0 }
+    }
+
     fn begin(&mut self) -> (u64, Option<[u8; 32]>) {
         self.issued += 1;
         (self.issued, self.digest)
@@ -57,7 +61,6 @@ impl Publication {
 
 struct Separate {
     client: Transport,
-    identity: custodian::protocol::CustodianIdentity,
     published: std::sync::Mutex<Publication>,
 }
 impl Separate {
@@ -73,23 +76,20 @@ impl Separate {
         &self,
         call: custodian::protocol::GateCall,
         digest: Option<[u8; 32]>,
-    ) -> Result<(custodian::protocol::GateAnswer, Option<[u8; 32]>)> {
+    ) -> Result<(custodian::protocol::GateAnswer, Option<[u8; 32]>, custodian::protocol::CustodianIdentity)> {
         match &self.client {
             Transport::Remote(client) => {
                 let (answer, seen) = client
                     .call(call, digest)
                     .await
                     .map_err(|e| Error::new(e.outcome, e.reason))?;
-                Ok((answer, seen.accepted_digest().ok()))
+                Ok((answer, seen.accepted_digest().ok(), seen.identity))
             }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Transport::Installed(state) => {
                 let reply =
                     rtk_sdk::secret_driver::installed::exchange(state, digest, call).await?;
-                if reply.identity != self.identity {
-                    return Err(Outcome::Fenced.into());
-                }
-                Ok((reply.answer, reply.verified))
+                Ok((reply.answer, reply.verified, reply.identity))
             }
         }
     }
@@ -132,8 +132,7 @@ impl CustodianClient {
         .await?;
         Ok(Self(Peer::Separate(Arc::new(Separate {
             client: Transport::Installed(state.to_owned()),
-            identity: reply.identity,
-            published: Default::default(),
+            published: std::sync::Mutex::new(Publication::new(reply.identity)),
         }))))
     }
 
@@ -141,14 +140,16 @@ impl CustodianClient {
         let (client, identity) = config.open().map_err(|e| Error::new(e.outcome, e.reason))?;
         Ok(Self(Peer::Separate(Arc::new(Separate {
             client: Transport::Remote(Box::new(client)),
-            identity,
-            published: Default::default(),
+            published: std::sync::Mutex::new(Publication::new(identity)),
         }))))
     }
 
     pub(crate) fn identity(&self) -> Option<custodian::protocol::CustodianIdentity> {
         match &self.0 {
-            Peer::Separate(remote) if remote.standing().digest.is_some() => Some(remote.identity.clone()),
+            Peer::Separate(remote) => {
+                let state = remote.standing();
+                state.digest.map(|_| state.identity.clone())
+            }
             _ => None,
         }
     }
@@ -183,18 +184,24 @@ impl CustodianClient {
         endpoint: &rtk_sdk::Endpoint,
         broker: &rtk_sdk::BrokerClient,
     ) -> Result<Option<[u8; 32]>> {
-        let identity = &remote.identity;
-        let (answer, accepted) = remote
+        let (answer, accepted, identity) = remote
             .exchange(custodian::protocol::GateCall::Conformance, None)
             .await?;
-        let digest = verified_digest(identity, answer, accepted)?;
+        let digest = verified_digest(&identity, answer, accepted)?;
         // Never carry a superseded statement through the publication wait.
         {
             let mut standing = remote.standing();
             if observation < standing.applied {
                 return Ok(None);
             }
-            if standing.digest != accepted {
+            let pinned = &standing.identity;
+            if identity.statement_key != pinned.statement_key
+                || (identity.custodian_key != pinned.custodian_key && !identity.earlier.contains(&pinned.custodian_key))
+            {
+                return Err(Outcome::Fenced.into());
+            }
+            if *pinned != identity || standing.digest != accepted {
+                standing.identity = identity.clone();
                 standing.update(observation, None);
             }
         }
@@ -238,14 +245,14 @@ impl CustodianClient {
                     return Err(Outcome::UnsupportedForRecipient.into());
                 }
                 let response = remote.exchange(call.clone(), digest).await;
-                if !matches!(&response, Ok((answer, seen)) if *seen == digest
+                if !matches!(&response, Ok((answer, seen, identity)) if *seen == digest && *identity == remote.standing().identity
                     && !matches!(answer, custodian::protocol::GateAnswer::Refused(Outcome::UnsupportedForRecipient)))
                 {
                     // It speaks for the evidence it was sent with, not for what a refresh
                     // established meanwhile.
                     remote.standing().update(observation, None);
                 }
-                response.map(|(answer, _)| answer)
+                response.map(|(answer, _, _)| answer)
             }
         }
     }
