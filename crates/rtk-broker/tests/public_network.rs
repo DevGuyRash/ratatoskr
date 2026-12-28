@@ -61,6 +61,39 @@ async fn proxy_tls_and_direct_device_code_enrollment_cannot_share_a_listener() {
 }
 
 #[cfg(feature = "ohttp")]
+fn missing_handle() -> Vec<u8> {
+    rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle(
+        "missing@example.test".into(),
+    ))
+    .unwrap()
+}
+
+#[cfg(feature = "ohttp")]
+async fn relayed_lookup(https: &Https, config: &[u8]) -> (u16, Vec<u8>) {
+    relayed_read(https, config, "POST", "/v1/kt/lookup").await
+}
+
+#[cfg(feature = "ohttp")]
+async fn relayed_read(https: &Https, config: &[u8], method: &str, path: &str) -> (u16, Vec<u8>) {
+    let (encrypted, context) = encapsulate(config, method, path, false, false);
+    let response = https
+        .request(
+            "POST",
+            "/v1/ohttp",
+            encrypted,
+            &[("content-type", "message/ohttp-req".into())],
+        )
+        .await;
+    assert_eq!(response.status, 200);
+    let plain = context.decapsulate(&response.body).unwrap();
+    let inner = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(plain)).unwrap();
+    (
+        inner.control().status().unwrap().into(),
+        inner.content().to_vec(),
+    )
+}
+
+#[cfg(feature = "ohttp")]
 fn encapsulate(
     config: &[u8],
     method: &str,
@@ -77,7 +110,9 @@ fn encapsulate(
     if header {
         message.put_header(b"x-client".to_vec(), b"identity".to_vec());
     }
-    if body {
+    if path == "/v1/kt/lookup" {
+        message.write_content(missing_handle());
+    } else if body {
         message.write_content(b"body");
     }
     let mut plain = Vec::new();
@@ -118,6 +153,7 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
         revoked: false,
     }];
     config.oblivious_gateway = Some(rtk_broker::config::ObliviousGatewayConfig {
+        relay_lookups: Default::default(),
         broker_origin: "https://sink.test".into(),
         seeds: vec![rtk_broker::config::DailyGatewaySeed {
             utc_day: today.as_millis() / 86_400_000,
@@ -143,6 +179,19 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
     };
     assert!(error.to_string().contains("seed must match"), "{error}");
     config.operator.gateway_configs[0].key_config_digest = valid_digest;
+    // The declared egress uses its mapped spelling, the listener sees IPv4.
+    config
+        .oblivious_gateway
+        .as_mut()
+        .unwrap()
+        .relay_lookups
+        .insert(
+            std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+            rtk_broker::config::Rate {
+                count: 2,
+                per_ms: 60_000,
+            },
+        );
     config.rate.link_fetches.count = 0;
     config.rate.oblivious_requests.count = 1;
     config.rate.directory_searches.count = 1;
@@ -249,6 +298,113 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
         429
     );
     broker.shutdown().await;
+
+    // Each miss spends one slot. Two declared egresses and direct traffic stay independent.
+    config.rate.lookups.count = 1;
+    let gateway_config = config.oblivious_gateway.as_mut().unwrap();
+    gateway_config.relay_lookups.insert(
+        [127, 0, 0, 2].into(),
+        rtk_broker::config::Rate {
+            count: 2,
+            per_ms: 60_000,
+        },
+    );
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    let first = Https::new(broker.local_addr, &env.ca);
+    let mut second = Https::new(broker.local_addr, &env.ca);
+    second.local_address = Some([127, 0, 0, 2].into());
+    let mut ordinary = Https::new(broker.local_addr, &env.ca);
+    ordinary.local_address = Some([127, 0, 0, 3].into());
+    let keys = gateway.configuration();
+    for _ in 0..2 {
+        assert_eq!(relayed_lookup(&first, keys).await.0, 404);
+    }
+    assert_eq!(
+        relayed_lookup(&first, keys).await,
+        (429, b"kt-lookup-relay-limit".to_vec())
+    );
+    assert_eq!(relayed_lookup(&second, keys).await.0, 404);
+    assert_eq!(
+        first
+            .request("POST", "/v1/kt/lookup", missing_handle(), &[])
+            .await
+            .status,
+        404
+    );
+    assert_eq!(relayed_lookup(&ordinary, keys).await.0, 404);
+    assert_eq!(
+        ordinary
+            .request(
+                "POST",
+                "/v1/ohttp",
+                vec![0],
+                &[("content-type", "message/ohttp-req".into())]
+            )
+            .await
+            .status,
+        429
+    );
+    let refusal = ordinary
+        .request("POST", "/v1/kt/lookup", missing_handle(), &[])
+        .await;
+    assert_eq!(refusal.status, 429);
+    assert_eq!(refusal.body.as_slice(), b"kt-lookup-address-limit");
+    broker.shutdown().await;
+
+    // Leave envelope headroom so an inner 429 can only come from that read's limit.
+    config.rate.oblivious_requests.count = 6;
+    config.rate.link_fetches.count = 1;
+    config.rate.feeds.count = 1;
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    let mut ordinary = Https::new(broker.local_addr, &env.ca);
+    ordinary.local_address = Some([127, 0, 0, 3].into());
+    for (path, first) in [
+        ("/v1/directory", 200),
+        #[cfg(feature = "gateway-links")]
+        ("/l/missing", 404),
+    ] {
+        for expected in [first, 429] {
+            assert_eq!(
+                relayed_read(&ordinary, keys, "GET", path).await.0,
+                expected,
+                "{path}"
+            );
+        }
+    }
+    // Feeds are outside the gateway allowlist, even with a well-formed space ID.
+    let feed = "/v1/feeds/00000000000000000000000000000001.json";
+    for direct in [404, 429] {
+        let (encrypted, _) = encapsulate(keys, "GET", feed, false, false);
+        assert_eq!(
+            ordinary
+                .request(
+                    "POST",
+                    "/v1/ohttp",
+                    encrypted,
+                    &[("content-type", "message/ohttp-req".into())],
+                )
+                .await
+                .status,
+            404
+        );
+        assert_eq!(
+            ordinary.request("GET", feed, vec![], &[]).await.status,
+            direct
+        );
+    }
+    broker.shutdown().await;
+
+    // An IPv4 client on a dual-stack listener arrives as an IPv4-mapped IPv6 peer.
+    #[cfg(target_os = "linux")]
+    {
+        config.server.listen = "[::ffff:127.0.0.1]:0".parse().unwrap();
+        let broker = rtk_broker::launch(&config, false).await.unwrap();
+        let client = Https::new(([127, 0, 0, 1], broker.local_addr.port()).into(), &env.ca);
+        for _ in 0..2 {
+            assert_eq!(relayed_lookup(&client, keys).await.0, 404);
+        }
+        broker.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -282,6 +438,7 @@ async fn unbuilt_network_capabilities_are_typed_refusals_and_gateway_role_is_req
     {
         let mut config = rtk_broker::BrokerConfig::load(&write_config(&env, &state, "")).unwrap();
         config.oblivious_gateway = Some(rtk_broker::config::ObliviousGatewayConfig {
+            relay_lookups: Default::default(),
             broker_origin: "https://sink.test".into(),
             seeds: Vec::new(),
         });

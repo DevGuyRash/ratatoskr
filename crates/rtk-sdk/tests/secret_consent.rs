@@ -143,6 +143,15 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
 /// The recipient's manifest decides.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recipient_refuses_by_its_own_rule() {
+    recipient_refuses(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_cannot_authorize_a_fresh_secret_offer() {
+    recipient_refuses(true).await;
+}
+
+async fn recipient_refuses(withdraw: bool) {
     let pki = system_pki();
     let broker = pki.sqlite_broker();
     let creator = Member::enroll(&pki, 7211, PrincipalKind::Human).await;
@@ -161,7 +170,11 @@ async fn a_recipient_refuses_by_its_own_rule() {
             .refusal
     };
     assert_eq!(answer(secret(&creator, 1, 3, MraClass::Mra1)).await, None);
-    common::refuse_secrets(&pki, &agent).await;
+    if withdraw {
+        agent.withdraw_manifest(&pki).await;
+    } else {
+        common::refuse_secrets(&pki, &agent).await;
+    }
     assert_eq!(
         answer(secret(&creator, 4, 1, MraClass::Mra1)).await,
         Some(Outcome::DeclinedByRecipientPolicy)

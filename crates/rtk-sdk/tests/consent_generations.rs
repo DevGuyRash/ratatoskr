@@ -842,6 +842,7 @@ async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
     use rtk_types::HasOutcome;
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(common::broker::JournalPage::Kept);
     let alice = Member::enroll(&pki, 491, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 492, PrincipalKind::Human).await;
     common::introduce(&alice, &bob).await;
@@ -933,6 +934,29 @@ async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
             );
         }
     }
+    // Only the named message acquires an exception. It still needs
+    // current space consent, and its original commitment stays intact.
+    let exception = common::consent::decided(
+        &bob,
+        rtk_proto::ControllerStatementBody::DerivativeRelax {
+            target: closed[0],
+            policy: Default::default(),
+        },
+    );
+    common::consent::submits(&bob, &b, exception).await;
+    assert!(bob.endpoint.publish_derivative_decisions().await.unwrap());
+    says("after the exception").await;
+    assert_eq!(quotes(closed[0], excerpt).await, Ok(()));
+    assert_eq!(
+        quotes(closed[1], excerpt).await,
+        Err(rtk_types::Outcome::QuoteDeniedByAuthor)
+    );
+    publish(DerivativeValue::Deny).await;
+    says("after withdrawal").await;
+    assert_eq!(
+        quotes(closed[0], excerpt).await,
+        Err(rtk_types::Outcome::QuoteDeniedByAuthor)
+    );
     a.close().await;
     b.close().await;
 }
@@ -988,6 +1012,7 @@ async fn an_agent_cannot_opt_in_with_two_keys_on_its_host() {
     use rtk_types::{ControllerSeparation, HasOutcome, Outcome};
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(common::broker::JournalPage::Kept);
     let agent = Member::enroll(&pki, 5021, PrincipalKind::Agent).await;
     let endpoint = &agent.endpoint;
     let client = BrokerClient::start(endpoint.clone(), broker.connector());
@@ -1016,15 +1041,434 @@ async fn an_agent_cannot_opt_in_with_two_keys_on_its_host() {
                 expiry: endpoint
                     .now()
                     .saturating_add(rtk_types::DurationMs::from_days(1)),
-            },
+            }
+            .sealed(&mut rtk_crypto::OsRng)
+            .unwrap(),
         },
         &keys.iter().collect::<Vec<_>>(),
     )
     .unwrap();
     let refused = endpoint
-        .submit_controller_statement(&client, opt)
+        .submit_controller_statement(&client, opt.clone())
         .await
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::SeparationRequired);
+    let separated = pki
+        .posture(endpoint, 3, rtk_types::EnforcementClass::X0)
+        .await;
+    endpoint.record_posture(separated).await.unwrap();
+    common::consent::submits(&agent, &client, opt).await;
+    let manifest = common::consent::manifest(&agent).await;
+    assert!(manifest.rules.iter().any(|rule| rule.bridge()
+        == Some(&rtk_proto::BridgeTarget::Attachment(BRIDGE))
+        && rule.decision() == rtk_proto::ConsentDecision::Allow));
     client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_key_waits_for_a_complete_unopposed_window() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtk_types::DurationMs;
+    for veto in [true, false] {
+        let clock = ManualClock::new(SystemClock.now());
+        let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+        let broker = pki.sqlite_broker();
+        broker.serve_journal_pages(common::broker::JournalPage::Kept);
+        let author = Member::enroll(&pki, 5081, PrincipalKind::Human).await;
+        let reader = Member::enroll(&pki, 5082, PrincipalKind::Human).await;
+        common::introduce(&author, &reader).await;
+        let a = common::consent::online(&broker, &author).await;
+        let b = common::consent::online(&broker, &reader).await;
+        let space = common::direct_space(&pki, &author, &a, &reader).await;
+        let endpoint = &author.endpoint;
+        let id = endpoint
+            .publish_derivative_consent(space, DerivativeValue::Deny)
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let body = endpoint
+            .derivative_widening(space, DerivativeValue::Allow)
+            .await
+            .unwrap();
+        let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal: author.principal,
+                signed_at: pki.now(),
+                body: body.sealed(&mut rtk_crypto::OsRng).unwrap(),
+            },
+            &[&common::controller_key(author.principal)],
+        )
+        .unwrap();
+        let digest = signed.digest().unwrap();
+        assert!(matches!(
+            endpoint
+                .submit_controller_statement(&a, signed)
+                .await
+                .unwrap(),
+            rtk_sdk::ControllerWrite::Pending(_)
+        ));
+        assert!(!endpoint.publish_derivative_decisions().await.unwrap());
+        if veto {
+            endpoint
+                .veto_as_device(&a, rtk_sdk::proposal_id(&digest))
+                .await
+                .unwrap();
+        }
+        clock.advance(DurationMs::from_hours(73));
+        for device in [&author, &reader] {
+            device.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+        }
+        endpoint.sync_identity(&a).await.unwrap();
+        assert_eq!(
+            endpoint.publish_derivative_decisions().await.unwrap(),
+            !veto
+        );
+        let thread = endpoint.space_info(space).await.unwrap().main_thread;
+        let id = endpoint
+            .send_text(space, thread, "after the window".into())
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&reader.endpoint, || async {
+            reader.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        reader.endpoint.sync_member_identities(&b).await.unwrap();
+        let seen = reader
+            .endpoint
+            .consent_projections(space, [author.principal].into())
+            .await
+            .unwrap();
+        let projection = seen
+            .fresh(author.principal, space, pki.now(), DurationMs::from_days(4))
+            .unwrap();
+        assert_eq!(
+            (projection.cg, projection.value),
+            if veto {
+                (1, DerivativeValue::Deny)
+            } else {
+                (2, DerivativeValue::Allow)
+            }
+        );
+        a.close().await;
+        b.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_verifies_a_widening_by_an_external_controller_from_the_authors_journal() {
+    use rtk_proto::{
+        BindingRole, ControllerSetChange, ControllerSignature, ControllerStatement,
+        ControllerStatementBody as Body, KeyMaterial, RoleBinding, SignedControllerStatement,
+        Statement,
+    };
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(common::broker::JournalPage::Kept);
+    let author = Member::enroll(&pki, 5091, PrincipalKind::Human).await;
+    let reader = Member::enroll(&pki, 5092, PrincipalKind::Human).await;
+    common::introduce(&author, &reader).await;
+    let a = common::consent::online(&broker, &author).await;
+    let b = common::consent::online(&broker, &reader).await;
+    let space = common::direct_space(&pki, &author, &a, &reader).await;
+    let endpoint = &author.endpoint;
+    let denied = endpoint
+        .publish_derivative_consent(space, DerivativeValue::Deny)
+        .await
+        .unwrap();
+    a.wait_accepted(denied, WAIT).await.unwrap();
+
+    let [working, _] = common::controller_keys(author.principal);
+    let external =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller);
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let start = pki.now();
+    let expiry = start.saturating_add(rtk_types::DurationMs::from_days(1));
+    let evidence = rtk_identity::IdentityAttestation::sign_ed25519(
+        author.principal,
+        key.clone(),
+        start,
+        expiry,
+        &working,
+        &external,
+        None,
+    )
+    .unwrap()
+    .evidence(None, None);
+    let grant = common::consent::as_it_reads(
+        &author,
+        Body::RoleBinding(RoleBinding {
+            role: BindingRole::Controller,
+            key: key.clone(),
+            validity_start: start,
+            expiry,
+            status_sources: vec![],
+        }),
+    );
+    assert_eq!(
+        endpoint
+            .bind_external_key(&a, grant, evidence)
+            .await
+            .unwrap(),
+        rtk_sdk::ControllerWrite::Applied
+    );
+    let change = Body::ControllerChange {
+        base_version: 1,
+        change: ControllerSetChange::AddKey(key.clone()),
+        proposed_at: pki.now(),
+    };
+    common::consent::submits(&author, &a, common::consent::as_it_reads(&author, change)).await;
+    let statement = ControllerStatement {
+        principal: author.principal,
+        body: endpoint
+            .derivative_widening(space, DerivativeValue::Allow)
+            .await
+            .unwrap(),
+        signed_at: pki.now(),
+    };
+    let mut signed =
+        SignedControllerStatement::sign_ed25519(statement.clone(), &[&working]).unwrap();
+    signed.signatures.push((
+        key.id().unwrap(),
+        ControllerSignature::Ed25519(
+            external
+                .sign(statement.statement_class(), &statement)
+                .unwrap(),
+        ),
+    ));
+    let id = endpoint.widen_derivative_consent(signed).await.unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&reader.endpoint, || async {
+        reader.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    reader.endpoint.sync_member_identities(&b).await.unwrap();
+    let seen = reader
+        .endpoint
+        .consent_projections(space, [author.principal].into())
+        .await
+        .unwrap();
+    let held = seen
+        .fresh(
+            author.principal,
+            space,
+            pki.now(),
+            rtk_types::DurationMs::from_hours(1),
+        )
+        .unwrap();
+    assert_eq!((held.cg, held.value), (2, DerivativeValue::Allow));
+    a.close().await;
+    b.close().await;
+}
+
+/// A later relaxation cannot authorize an earlier reply, or hide one
+/// already permitted by its predecessor (§6.7, §12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtk_proto::{
+        ControllerStatementBody, DerivativePolicy, Excerpt, Payload, Quote, SealedBody, TextPayload,
+    };
+    use rtk_sdk::{Compose, Quoted, ReplyState};
+    use rtk_types::{Outcome, RequestId};
+
+    // Equal timestamps make sequence the only way to distinguish the decisions.
+    let pki = common::Pki::new(std::sync::Arc::new(ManualClock::new(SystemClock.now())));
+    let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(common::broker::JournalPage::Kept);
+    let mut author = Member::enroll(&pki, 5111, PrincipalKind::Human).await;
+    let mut peer = common::raw::RawDevice::new(&pki, 5112);
+    author
+        .endpoint
+        .record_principal(peer.facts.clone())
+        .await
+        .unwrap();
+    peer.know(&author.facts);
+    broker.register_device(peer.device, peer.signer.verifying_key().unwrap());
+    let client = common::consent::online(&broker, &author).await;
+    let space = author
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let invitation = author.endpoint.invite(space, peer.principal).await.unwrap();
+    let pending = author
+        .endpoint
+        .admit(peer.offer(&pki, invitation))
+        .await
+        .unwrap();
+    client.wait_accepted(pending.commit, WAIT).await.unwrap();
+    peer.join(&pki, &author.endpoint.welcome(pending).await.unwrap());
+    accepts_everybody(&author, space).await;
+
+    let thread = author.endpoint.space_info(space).await.unwrap().main_thread;
+    let text = |words: &str| {
+        Payload::Text(TextPayload {
+            text: words.into(),
+            supersedes: None,
+        })
+    };
+    let mut source = Compose::new(space, thread, text("original"));
+    source.derivative_policy.quote = DerivativeValue::Deny;
+    let id = author.endpoint.send(source).await.unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let target = author.endpoint.sent_ref(id).await.unwrap();
+    let template = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == target.seq)
+        .unwrap()
+        .header
+        .statement;
+
+    // The ordinary SDK would stop the first quote at send time. Exercise
+    // the recipient independently with real MLS messages from the peer.
+    let mut quote = async |n: u8| {
+        let mut header = template.clone();
+        header.sender_device = peer.device;
+        header.request_id = RequestId::from_bytes([n; 16]);
+        header.ancestry_digest = rtk_proto::AncestryDigest::root(&space, &header.request_id);
+        header.idempotency_key = rtk_proto::IdempotencyKey([n; 16]);
+        let mut body = SealedBody::new(text("reply"), peer.franking());
+        body.reply_to = Some(target);
+        body.reply_depth = 1;
+        let excerpt = Excerpt::Text("original".into());
+        body.quote = Some(Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        let send = peer.seal(&pki, space, header, &body);
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(peer.device, send).await.open().unwrap();
+        let reply = accepted.annotation.statement.message_ref();
+        eventually(&author.endpoint, || async {
+            author
+                .endpoint
+                .history_entry(reply)
+                .await
+                .unwrap()
+                .is_some()
+        })
+        .await;
+        author
+            .endpoint
+            .apply_burn_feed(space, vec![], pki.burn_head(space, reply.seq))
+            .await
+            .unwrap();
+        reply
+    };
+    let relax = async |value| {
+        let policy = DerivativePolicy {
+            quote: value,
+            ..Default::default()
+        };
+        let decision = common::consent::decided(
+            &author,
+            ControllerStatementBody::DerivativeRelax { target, policy },
+        );
+        common::consent::submits(&author, &client, decision).await;
+        assert!(
+            author
+                .endpoint
+                .publish_derivative_decisions()
+                .await
+                .unwrap()
+        );
+        let barrier = author
+            .endpoint
+            .send_text(space, thread, "after decision".into())
+            .await
+            .unwrap();
+        client.wait_accepted(barrier, WAIT).await.unwrap();
+    };
+    let hidden = ReplyState::Resolved(Some(Quoted::Hidden(Outcome::QuoteDeniedByAuthor)));
+    let visible = ReplyState::Resolved(Some(Quoted::Verified("original".into())));
+    let early = quote(11).await;
+    assert_eq!(author.endpoint.reply_state(early).await.unwrap(), hidden);
+    relax(DerivativeValue::WithinSpace).await;
+    let allowed = quote(12).await;
+    assert_eq!(author.endpoint.reply_state(allowed).await.unwrap(), visible);
+    relax(DerivativeValue::Allow).await;
+    assert_eq!(author.endpoint.reply_state(allowed).await.unwrap(), visible);
+    assert_eq!(author.endpoint.reply_state(early).await.unwrap(), hidden);
+
+    // A valid withdrawal applies to later quotes only.
+    relax(DerivativeValue::Deny).await;
+    let after_withdrawal = quote(13).await;
+    assert_eq!(
+        author.endpoint.reply_state(after_withdrawal).await.unwrap(),
+        hidden
+    );
+    // Reopen before the veto. The veto suspends its signing key
+    // for the rest of the window, so no later signing is possible.
+    relax(DerivativeValue::Allow).await;
+    // A device can relay a proposal even after its controller window
+    // was vetoed. It must not displace the preceding valid decision.
+    let body = ControllerStatementBody::DerivativeRelax {
+        target,
+        policy: DerivativePolicy {
+            quote: DerivativeValue::Deny,
+            ..Default::default()
+        },
+    };
+    let opposed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal: author.principal,
+            signed_at: pki.now(),
+            body: body.sealed(&mut rtk_crypto::OsRng).unwrap(),
+        },
+        &[&common::controller_key(author.principal)],
+    )
+    .unwrap();
+    let proposal = rtk_sdk::proposal_id(&opposed.digest().unwrap());
+    let write = author
+        .endpoint
+        .submit_controller_statement(&client, opposed.clone())
+        .await
+        .unwrap();
+    assert!(matches!(write, rtk_sdk::ControllerWrite::Pending(_)));
+    author
+        .endpoint
+        .veto_as_device(&client, proposal)
+        .await
+        .unwrap();
+    let control = Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.derivative-relax".into(),
+        body: rtk_codec::to_vec(&opposed).unwrap(),
+    });
+    let id = author
+        .endpoint
+        .send(Compose::new(space, thread, control))
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let after_veto = quote(14).await;
+    assert_eq!(
+        author.endpoint.reply_state(after_veto).await.unwrap(),
+        visible
+    );
+
+    client.close().await;
+    author.reopen(&pki).await;
+    // A restart needs fresh burn evidence before it can show any quote.
+    // Refresh only that head, leaving every consent decision on disk.
+    author
+        .endpoint
+        .apply_burn_feed(space, vec![], pki.burn_head(space, after_veto.seq))
+        .await
+        .unwrap();
+    assert_eq!(
+        author.endpoint.reply_state(after_veto).await.unwrap(),
+        visible
+    );
+    assert_eq!(
+        author.endpoint.reply_state(after_withdrawal).await.unwrap(),
+        hidden
+    );
+    assert_eq!(author.endpoint.reply_state(allowed).await.unwrap(), visible);
+    assert_eq!(author.endpoint.reply_state(early).await.unwrap(), hidden);
 }

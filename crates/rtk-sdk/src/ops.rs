@@ -96,6 +96,8 @@ pub(crate) fn queue_result(
 }
 pub(crate) const LOCATOR_KEY_CONTROL: &str = "rtk-sdk.locator-key";
 
+/// Stored, unfiltered state for review, replication and restrictions. For permission
+/// decisions use [`crate::consent::for_decision`] so a withdrawn mechanism cannot grant.
 pub(crate) fn consent_config(
     tx: &Tx<'_>,
 ) -> Result<(Option<ConsentManifest>, Option<AgentConsentPolicy>)> {
@@ -640,6 +642,17 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::derivation::RELAX_CONTROL if !history_only => {
+                if let Err(error) = crate::derivation::receive_relaxation(
+                    ctx,
+                    message,
+                    sender,
+                    annotation.statement.delivered_at,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::derivation::PROVENANCE_CONTROL => {
                 if let Err(error) =
                     crate::derivation::receive_provenance(ctx, message, sender, bytes)
@@ -824,6 +837,13 @@ pub(crate) fn apply_sequenced(
                     tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on blocks");
                 }
             }
+            // What fits a commitment in the journal fits it whenever it is read.
+            crate::openings::CONTROL if !own => {
+                let heard = crate::openings::receive(ctx, record, sender, bytes);
+                if let Err(outcome) = receive::verdict(heard)? {
+                    tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on consent statements");
+                }
+            }
             // A withdrawal's authority is its release signature and it only ever refuses more,
             // so one read from history applies as a live one does (§23.4).
             crate::withdrawal::CONTROL => {
@@ -1002,7 +1022,7 @@ pub(crate) fn apply_sequenced(
                     // supplies a deadline, even if this replacement itself burns first.
                     match trigger {
                         BurnTrigger::AfterAck => ctx.tx.put(
-                            "register-replaced",
+                            crate::acknowledgment::REPLACED,
                             &seq_key(record.space, message.seq),
                             &seq,
                         )?,
@@ -1166,7 +1186,7 @@ pub(crate) fn apply_sequenced(
                 crate::quorum::touch(ctx);
             }
             crate::request::apply_claim(
-                ctx.tx,
+                ctx,
                 &header.statement,
                 sender,
                 annotation.statement.delivered_at,
@@ -1527,14 +1547,35 @@ fn replies_automatically(ctx: &mut Ctx<'_>, author: PrincipalId) -> Result<bool>
             .is_none_or(|facts| facts.credential.statement.kind != Human))
 }
 
-pub(crate) const REPLY_REVIEW: &[u8] = b"controller-reply-review";
+const REVIEWS: &str = "controller-reply-reviews";
+const REVIEW_ORDER: &[u8] = b"controller-reply-order";
 
-fn directed(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
-    if ctx.preview.is_some() {
+fn reviews(ctx: &Ctx<'_>) -> Result<Vec<MessageRef>> {
+    let mut rows = ctx.tx.scan::<(u64, MessageRef)>(REVIEWS, &[])?;
+    rows.sort_unstable_by_key(|(_, (order, _))| *order);
+    Ok(rows.into_iter().map(|(_, (_, target))| target).collect())
+}
+
+pub(crate) fn ask_controller(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
+    let key = rtk_codec::to_vec(&target)?;
+    if ctx.tx.exists(REVIEWS, &key)?
+        || !receive::message(ctx.tx, target.space, target.seq)?
+            .is_some_and(|held| held.reference() == target && held.has_content())
+    {
         return Ok(());
     }
-    if ctx.tx.get::<MessageRef>(kind::SINGLETON, REPLY_REVIEW)? == Some(target) {
-        ctx.tx.delete(kind::SINGLETON, REPLY_REVIEW)?;
+    let order = ctx
+        .tx
+        .get::<u64>(kind::SINGLETON, REVIEW_ORDER)?
+        .unwrap_or_default()
+        .saturating_add(1);
+    ctx.tx.put(kind::SINGLETON, REVIEW_ORDER, &order)?;
+    ctx.tx.put(REVIEWS, &key, &(order, target))
+}
+
+pub(crate) fn directed(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
+    if ctx.preview.is_none() {
+        ctx.tx.delete(REVIEWS, &rtk_codec::to_vec(&target)?)?;
     }
     Ok(())
 }
@@ -1574,8 +1615,12 @@ fn automatic_reply(
 impl Endpoint {
     /// Latest automatic reply awaiting the local controller's direction (§6.7).
     pub async fn reply_review(&self) -> Result<Option<MessageRef>> {
-        self.run(|ctx| ctx.tx.get(kind::SINGLETON, REPLY_REVIEW))
-            .await
+        Ok(self.reply_reviews().await?.pop())
+    }
+
+    /// Distinct stopped chains waiting for direction, oldest first.
+    pub async fn reply_reviews(&self) -> Result<Vec<MessageRef>> {
+        self.run(|ctx| reviews(ctx)).await
     }
 
     /// Configure this principal's consent manifest and operator allow-lists (§12.9, F3). A
@@ -1591,6 +1636,15 @@ impl Endpoint {
             if let Some(new) = &manifest {
                 if new.principal != principal {
                     return Err(SdkError::Outcome(Outcome::PolicyDenied));
+                }
+                if old.is_none()
+                    && ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent
+                    && new.rules.iter().any(|rule| {
+                        rule.bridge().is_some()
+                            && rule.decision() == rtk_proto::ConsentDecision::Allow
+                    })
+                {
+                    return Err(Outcome::SeparationRequired.into());
                 }
                 if let Some(old) = &old {
                     rtk_policy::validate_narrowing(old, new)?;
@@ -3499,7 +3553,12 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         _ => None,
     };
     let sequencer = crate::sequencer::key(ctx, target.space)?;
-    let rendering = rtk_retention::derivatives::render_quote(
+    let relaxed = match &target_held {
+        Some(source) => crate::derivation::relaxed(ctx, target, source.sender, Some(reply.seq))?
+            .map(|policy| policy.quote),
+        None => None,
+    };
+    let rendering = rtk_retention::derivatives::render_quote_with_relaxation(
         rtk_retention::derivatives::QuoteContext {
             reply: &reply_class,
             target,
@@ -3512,6 +3571,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
             broker_key: &sequencer,
         },
         ctx.now,
+        relaxed,
     );
     let _ = record;
     let text = body.quote.as_ref().map(|q| match &q.excerpt {

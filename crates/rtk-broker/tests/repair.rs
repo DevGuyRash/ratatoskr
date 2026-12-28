@@ -181,8 +181,31 @@ async fn scenario(env: Env) {
     broker.stop().await;
 }
 
+// The blocked worker must hand its local tasks and I/O driver back to
+// Tokio before signalling arrival. The close uses a new TLS connection.
+fn hold_commit(name: &str) -> failpoints::SleepHandle {
+    failpoints::set_sleep_with(name, 60_000, |wait| tokio::task::block_in_place(wait))
+}
+
+async fn close_during_pause(https: &Https, pause: &failpoints::SleepHandle) {
+    use rtk_proto::Frame;
+    // The serial driver runs on the test thread, outside the worker pool.
+    // Wait here before doing any database I/O on the paused runtime.
+    assert!(pause.wait_until_held(WAIT));
+    https
+        .frames(vec![
+            Frame::wrap(2, &rtk_proto::SessionClose { reason: None }).unwrap(),
+        ])
+        .await;
+    // A successful POST alone could carry a refused close. A new
+    // authenticated poll must no longer find this session.
+    let poll = https.authed("GET", "/v1/poll?wait_ms=1", Vec::new()).await;
+    assert_eq!(poll.status, 401, "the session must be gone before release");
+    assert!(pause.is_held(), "the session closed during the pause");
+}
+
 /// Closing an HTTPS session while its authority append is durable must not expose the old
-/// policy. The observable journal row is the barrier; application is still paused there.
+/// policy. Observe the durable row and hold application until the session closes.
 async fn cancelled_authority(env: Env) {
     use rtk_proto::Frame;
     use std::sync::Arc;
@@ -201,7 +224,7 @@ async fn cancelled_authority(env: Env) {
     let before = env
         .query_count(Db::Authority, sql, std::slice::from_ref(&scope))
         .await;
-    failpoints::set("journal.after_append", Action::Sleep(2_000));
+    let pause = hold_commit("journal.after_append");
     let client = https.clone();
     let change = PolicyChange {
         space,
@@ -209,25 +232,16 @@ async fn cancelled_authority(env: Env) {
     };
     let pending =
         tokio::spawn(async move { client.frames(vec![Frame::wrap(1, &change).unwrap()]).await });
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while env
-        .query_count(Db::Authority, sql, std::slice::from_ref(&scope))
-        .await
-        == before
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "authority append becomes durable"
-        );
-        tokio::task::yield_now().await;
-    }
-    https
-        .frames(vec![
-            Frame::wrap(2, &rtk_proto::SessionClose { reason: None }).unwrap(),
-        ])
-        .await;
-    pending.await.unwrap();
+    close_during_pause(&https, &pause).await;
+    assert!(
+        env.query_count(Db::Authority, sql, std::slice::from_ref(&scope))
+            .await
+            > before,
+        "commit is durable before release"
+    );
+    assert!(pause.is_held());
     failpoints::remove("journal.after_append");
+    pending.await.unwrap();
     let response = member
         .call(&message(
             &member_id,
@@ -763,14 +777,14 @@ async fn cancelled_send(env: Env) {
     let https = Arc::new(https);
     let spec = Spec::text().wake(rtk_types::WakeLevel::Normal, [offline_id.principal]);
     let request = message(&owner_id, space, 1, &spec, b"committed before close");
-    failpoints::set("broker.after_send_commit", Action::Sleep(1000));
+    let pause = hold_commit("broker.after_send_commit");
     let caller = https.clone();
     let pending =
         tokio::spawn(async move { caller.frames(vec![Frame::wrap(1, &request).unwrap()]).await });
     let seq = before.annotation.statement.seq.0 + 1;
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while env
-        .query_count(
+    close_during_pause(&https, &pause).await;
+    assert!(
+        env.query_count(
             Db::Primary,
             "SELECT count(*) FROM space_log WHERE space_id = $1 AND seq = $2",
             &[
@@ -779,18 +793,12 @@ async fn cancelled_send(env: Env) {
             ],
         )
         .await
-        == 0
-    {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
-    https
-        .frames(vec![
-            Frame::wrap(2, &rtk_proto::SessionClose { reason: None }).unwrap(),
-        ])
-        .await;
-    pending.await.unwrap();
+            > 0,
+        "commit is durable before release"
+    );
+    assert!(pause.is_held());
     failpoints::remove("broker.after_send_commit");
+    pending.await.unwrap();
     let delivered = items_through(&mut online, seq, WAIT).await;
     assert_eq!(
         delivered.last().and_then(Item::body),
