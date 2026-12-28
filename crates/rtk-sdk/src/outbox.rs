@@ -2380,6 +2380,8 @@ pub(crate) fn for_release(
             // while the broker could still accept the original.
             if can_unlink(ctx, &entry)? {
                 unseal_suffix(ctx, &mut entry)?;
+                // A widening that loses its bridge here takes something away now.
+                entry.meta.op_class = default_op_class(&body.payload);
                 store(ctx.tx, &entry)?;
                 replace_queued_body(ctx.tx, &entry, &body.to_plaintext(&[])?.1)?;
             }

@@ -336,6 +336,15 @@ fn queue_publication(
 struct Widening {
     projection: rtk_policy::ConsentProjection,
     decision: SignedControllerStatement,
+    /// Whether it takes the permission from a bridge that had one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    drops_bridge: bool,
+}
+
+/// Whether the widening in `bytes` takes something from somebody ([`crate::state_control::takes_away`]).
+/// One that nobody can read is void in any case.
+pub(crate) fn widening_takes_away(bytes: &[u8]) -> bool {
+    rtk_codec::from_slice::<Widening>(bytes).is_ok_and(|widening| widening.drops_bridge)
 }
 
 /// A queued publication can grant access even at the same breadth as before:
@@ -358,7 +367,7 @@ pub(crate) fn strip_withdrawn_bridges(ctx: &Ctx<'_>, payload: &mut Payload) -> R
     {
         return Ok(false);
     }
-    let (mut projection, decision) = publication(name, body)?;
+    let (mut projection, widening) = publication(name, body)?;
     if projection.value == DerivativeValue::Allow
         || projection.bridge_attachments.is_empty()
         || undecided(&projection)
@@ -366,30 +375,25 @@ pub(crate) fn strip_withdrawn_bridges(ctx: &Ctx<'_>, payload: &mut Payload) -> R
         return Ok(false);
     }
     withdraw_grants(&mut projection);
-    *body = match decision {
-        Some(decision) => rtk_codec::to_vec(&Widening {
+    *body = match widening {
+        Some(widening) => rtk_codec::to_vec(&Widening {
             projection,
-            decision,
+            drops_bridge: true,
+            ..widening
         })?,
         None => rtk_codec::to_vec(&projection)?,
     };
     Ok(true)
 }
 
-/// The projection a control of this module publishes, and the decision that lets it be wider.
+/// The projection a control of this module publishes, and the widening it is, if it is one.
 fn publication(
     name: &str,
     bytes: &[u8],
-) -> Result<(
-    rtk_policy::ConsentProjection,
-    Option<SignedControllerStatement>,
-)> {
+) -> Result<(rtk_policy::ConsentProjection, Option<Widening>)> {
     if name == WIDENING_CONTROL {
-        let Widening {
-            projection,
-            decision,
-        } = rtk_codec::from_slice(bytes)?;
-        return Ok((projection, Some(decision)));
+        let widening: Widening = rtk_codec::from_slice(bytes)?;
+        return Ok((widening.projection.clone(), Some(widening)));
     }
     Ok((rtk_codec::from_slice(bytes)?, None))
 }
@@ -432,7 +436,7 @@ pub(crate) fn generation_seen(
     if name != CONSENT_CONTROL && name != WIDENING_CONTROL {
         return Ok(());
     }
-    let Ok((refused, decision)) = publication(name, body) else {
+    let Ok((refused, widening)) = publication(name, body) else {
         return Ok(());
     };
     let key = rtk_codec::to_vec(&(space, sender))?;
@@ -443,8 +447,8 @@ pub(crate) fn generation_seen(
         {
             let cg = refused.cg;
             let mut narrow = held;
-            if let Some(decision) = decision
-                && follows(&refused, &narrow, &decision)
+            if let Some(widening) = widening
+                && follows(&refused, &narrow, &widening.decision)
                 && refused.published_at <= ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
             {
                 narrow = fallback(&narrow, &refused);
@@ -453,10 +457,7 @@ pub(crate) fn generation_seen(
                     &proof_key(sender, space),
                     &Proof {
                         narrow: narrow.clone(),
-                        proof: Some(Widening {
-                            projection: refused,
-                            decision,
-                        }),
+                        proof: Some(widening),
                     },
                 )?;
             }
@@ -474,7 +475,7 @@ pub(crate) fn apply_consent(
     name: &str,
     bytes: &[u8],
 ) -> Result<()> {
-    let (value, decision) = publication(name, bytes)?;
+    let (value, widening) = publication(name, bytes)?;
     if value.cg == 0
         || value.principal != sender
         || value.space != space
@@ -485,20 +486,20 @@ pub(crate) fn apply_consent(
     let key = rtk_codec::to_vec(&(space, sender))?;
     let mut store = rtk_policy::ProjectionStore::default();
     let old: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
-    match (&decision, &old) {
-        (Some(decision), Some(held)) if follows(&value, held, decision) => {
-            let confirmed = decided(ctx, &value, decision)?;
+    match (&widening, &old) {
+        (Some(widening), Some(held)) if follows(&value, held, &widening.decision) => {
+            // Whoever never reads it has to learn from its header that a bridge lost something.
+            if !widening.drops_bridge && value.bridge_attachments != held.bridge_attachments {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+            let confirmed = decided(ctx, &value, &widening.decision)?;
             let narrow = fallback(held, &value);
-            let proof = Widening {
-                projection: value.clone(),
-                decision: decision.clone(),
-            };
             ctx.tx.put(
                 PROOFS,
                 &proof_key(sender, space),
                 &Proof {
                     narrow: narrow.clone(),
-                    proof: Some(proof),
+                    proof: Some(widening.clone()),
                 },
             )?;
             if !confirmed {
@@ -516,7 +517,7 @@ pub(crate) fn apply_consent(
         store.accept(old.clone())?;
     }
     store.accept(value.clone())?;
-    if decision.is_none() && old.as_ref() != Some(&value) {
+    if widening.is_none() && old.as_ref() != Some(&value) {
         ctx.tx.delete(PROOFS, &proof_key(sender, space))?;
     }
     ctx.tx.put(CONSENT, &key, &value)
@@ -849,9 +850,14 @@ fn queue_widening(ctx: &mut Ctx<'_>, decision: SignedControllerStatement) -> Res
     let thread = crate::space::load(ctx.tx, space)?.main_thread;
     let key = rtk_codec::to_vec(&(space, projection.principal))?;
     ctx.tx.put(WIDENING_QUEUED, &key, &projection.cg)?;
+    // The base was sent with a bridge that an author without a usable manifest no longer permits.
+    let sent = recorded_projection(ctx.tx, space, projection.principal)?;
+    let drops_bridge =
+        sent.is_some_and(|sent| sent.bridge_attachments != projection.bridge_attachments);
     let body = rtk_codec::to_vec(&Widening {
         projection: projection.clone(),
         decision,
+        drops_bridge,
     })?;
     queue_publication(ctx, thread, &projection, WIDENING_CONTROL, body)
 }
@@ -2495,6 +2501,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
         let Widening {
             projection,
             decision,
+            ..
         } = rtk_codec::from_slice(body)?;
         let key = rtk_codec::to_vec(&(projection.space, projection.principal))?;
         let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
