@@ -54,7 +54,7 @@ struct State {
     generation: Generation,
     // An automatic daemon restart can finish already journaled host work.
     // Removals and swaps retire that permission.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     continuations_from: Option<Generation>,
     module_hash: Option<[u8; 32]>,
     checkpoint: Option<InstanceCheckpoint>,

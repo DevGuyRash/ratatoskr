@@ -5,7 +5,7 @@ use rtk_proto::{Frame, Scope, Signed, Statement};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
 use rtk_types::{Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// A bounded sync request, authenticated by the member's session and device signature.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,8 +27,8 @@ pub struct EvidenceHead {
     pub nonce: [u8; 32],
     pub head: rtk_proto::JournalHead,
     pub at: rtk_types::Timestamp,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub gaps: std::collections::BTreeSet<rtk_types::RequestId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub gaps: BTreeSet<rtk_types::RequestId>,
     pub claims: std::collections::BTreeMap<rtk_types::RequestId, rtk_types::Generation>,
 }
 impl Statement for EvidenceHead {

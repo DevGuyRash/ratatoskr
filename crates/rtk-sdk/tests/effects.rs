@@ -5857,7 +5857,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
                     .unwrap()
                     .statement
                     .attempt_id;
-                let mut told = Seq(0);
+                let mut told = rtk_types::Seq(0);
                 if end == End::WrongCopy {
                     let thread = t
                         .carol
@@ -6928,7 +6928,6 @@ async fn the_requester_learns_of_a_done_effect_whose_answer_is_not_available() {
         .await
         .unwrap();
     stopped_at("executor.pb4", &bob, &t.b, (space, request), &system).await;
-    t.b.close().await;
     claims_expire(&t, 2).await;
     let carol = EffectRunner::new(t.carol.endpoint.clone());
     carol
@@ -6944,6 +6943,7 @@ async fn the_requester_learns_of_a_done_effect_whose_answer_is_not_available() {
     assert!(told.output_unavailable && told.output.is_empty());
     assert_eq!(fake.counts().requests, 1);
     t.a.close().await;
+    t.b.close().await;
     t.c.close().await;
 }
 
@@ -7109,7 +7109,6 @@ async fn a_decision_about_the_first_attempt_stops_a_second_under_the_old_key() {
         .unwrap();
     fake.queue(Disposition::FailBefore(503));
     stopped_at("executor.pb3", &bob, &t.b, (space, request), &system).await;
-    t.b.close().await;
     claims_expire(&t, 2).await;
     let carol = EffectRunner::new(t.carol.endpoint.clone());
     carol
@@ -7148,5 +7147,6 @@ async fn a_decision_about_the_first_attempt_stops_a_second_under_the_old_key() {
     assert_ne!(sent[0], sent[1], "the decision opened a new round");
     assert_eq!(fake.counts().performed, 1);
     t.a.close().await;
+    t.b.close().await;
     t.c.close().await;
 }
