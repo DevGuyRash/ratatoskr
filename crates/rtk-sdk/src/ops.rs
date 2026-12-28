@@ -686,7 +686,8 @@ pub(crate) fn apply_sequenced(
                 // (§12.9). The device that sent it may not know that it lost: one linked just now
                 // held nothing, and took it for the first. A loosening fails with `cas-conflict`, as
                 // a lost conditional register write does.
-                match crate::derivation::apply_consent(ctx, record.space, sender, name, bytes) {
+                match crate::derivation::apply_consent(ctx, record.space, sender, name, bytes, own)
+                {
                     Ok(()) => {}
                     Err(SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)) => {
                         if sender == ctx.principal()? && name == crate::derivation::CONSENT_CONTROL

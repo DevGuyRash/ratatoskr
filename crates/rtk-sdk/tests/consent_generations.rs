@@ -1491,6 +1491,22 @@ fn with_external(
     signed
 }
 
+/// Where the controllers of `member`'s device are, the `external` one among them.
+async fn posture_with(
+    pki: &common::Pki,
+    member: &Member,
+    external: &rtk_crypto::SigningKey,
+) -> rtk_proto::Signed<rtk_sdk::MemberPosture> {
+    let class = rtk_types::EnforcementClass::X0;
+    let mut posture = pki.posture(&member.endpoint, 2, class).await.statement;
+    posture.controllers.push(rtk_sdk::ControllerLocation {
+        key: rtk_proto::KeyMaterial::ExternalEd25519(external.verifying_key()),
+        separation: rtk_types::ControllerSeparation::Cc1,
+        on_agent_host: false,
+    });
+    rtk_proto::Signed::sign(posture, &pki.root).unwrap()
+}
+
 /// Bob refuses derivatives of what he writes and lets one bridge carry it. Alice read the journal of
 /// his controllers, so she can check what they sign as it arrives. The reader, where the bridge runs,
 /// has not.
@@ -1556,14 +1572,7 @@ impl Unconfirmed {
         // He shares no space yet, so his device tells nobody of it.
         let external = external_controller(&pki, &bob, &b).await;
         let before = bob.endpoint.posture(bob.device).await.unwrap().unwrap();
-        let class = rtk_types::EnforcementClass::X0;
-        let mut posture = pki.posture(&bob.endpoint, 2, class).await.statement;
-        posture.controllers.push(rtk_sdk::ControllerLocation {
-            key: rtk_proto::KeyMaterial::ExternalEd25519(external.verifying_key()),
-            separation: rtk_types::ControllerSeparation::Cc1,
-            on_agent_host: false,
-        });
-        let posture = rtk_proto::Signed::sign(posture, &pki.root).unwrap();
+        let posture = posture_with(&pki, &bob, &external).await;
         bob.endpoint.record_posture(posture).await.unwrap();
         let template = pki.template(rtk_policy::SpaceTemplate::Team);
         let created = bob.endpoint.create_space(template, SpaceKind::Group);
@@ -1756,6 +1765,48 @@ impl Unconfirmed {
         (newcomer, n)
     }
 
+    /// Bob links a phone and lets it into the space. It cannot check what that key signs, and its own
+    /// manifest opts in to no bridge.
+    async fn links(&mut self, seed: u64) -> (Member, BrokerClient) {
+        let phone = self.bob.link_device(&self.pki, seed).await;
+        common::introduce(&self.reader, &phone).await;
+        // Alice and the laptop know of that key, the phone does not.
+        let posture = posture_with(&self.pki, &phone, &self.external).await;
+        let (alice, new) = (&self.alice.endpoint, &phone.endpoint);
+        alice.record_principal(phone.facts.clone()).await.unwrap();
+        new.record_principal(self.alice.facts.clone())
+            .await
+            .unwrap();
+        for endpoint in [alice, &self.bob.endpoint] {
+            endpoint.record_posture(posture.clone()).await.unwrap();
+        }
+        let theirs = alice.posture(self.alice.device).await.unwrap().unwrap();
+        for posture in [theirs, self.posture.clone()] {
+            new.record_posture(posture).await.unwrap();
+        }
+        let p = common::consent::online(&self.broker, &phone).await;
+        join(&self.pki, &self.bob, &self.b, &phone, self.space).await;
+        accepts_everybody(&self.bob, self.space).await;
+        accepts_everybody(&phone, self.space).await;
+        (phone, p)
+    }
+
+    /// Bob's phone has read what he sent, and what it sent as `id` has arrived everywhere.
+    async fn phone_sent(&self, phone: &Member, p: &BrokerClient, id: rtk_sdk::OutboxId) {
+        let seq = p.wait_accepted(id, WAIT).await.unwrap();
+        self.read_through(seq).await;
+        self.phone_read(phone).await;
+    }
+
+    async fn phone_read(&self, phone: &Member) {
+        let seq = self.bob.endpoint.space_info(self.space).await.unwrap();
+        eventually(&phone.endpoint, || async {
+            let info = phone.endpoint.space_info(self.space).await.unwrap();
+            info.cursor >= seq.cursor
+        })
+        .await;
+    }
+
     async fn close(self) {
         for client in [self.a, self.b, self.r] {
             client.close().await;
@@ -1839,10 +1890,16 @@ async fn a_confirmed_widening_stands_after_its_controller_left() {
         assert_eq!(t.holds(member).await, (4, DerivativeValue::Allow, true));
     }
 
-    // Alice leaves the space, Bob publishes it again, and she is handed the state when she returns.
     let class = rtk_types::EnforcementClass::X0;
     let posture = t.pki.posture(&t.bob.endpoint, 3, class).await;
     t.bob.endpoint.record_posture(posture).await.unwrap();
+    // Somebody new cannot confirm it any more, and holds less than the others until Bob decides anew.
+    let (newcomer, n) = t.admits(5174).await;
+    newcomer.endpoint.sync_member_identities(&n).await.unwrap();
+    assert_eq!(t.holds(&newcomer).await, (4, DerivativeValue::Deny, true));
+    n.close().await;
+
+    // Alice leaves the space, Bob publishes it again, and she is handed the state when she returns.
     let removal = t.bob.endpoint.remove_device(t.space, t.alice.device);
     let removal = removal.await.unwrap();
     t.b.wait_accepted(removal, WAIT).await.unwrap();
@@ -1963,5 +2020,106 @@ async fn a_refused_publication_still_narrows_the_general_decision() {
     for member in [&t.bob, &t.alice, &t.reader] {
         assert_eq!(t.holds(member).await, (3, DerivativeValue::Deny, false));
     }
+    t.close().await;
+}
+
+/// Bob takes the bridge's permission back on his laptop. His phone, which cannot check the widening before
+/// it, follows that like anybody else, and what it publishes next takes the widening from nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_that_cannot_check_a_widening_follows_it_and_leaves_it_standing() {
+    let mut t = Unconfirmed::new(5181).await;
+    let (phone, p) = t.links(5184).await;
+    t.widens(DerivativeValue::WithinSpace).await;
+    t.opts_in(false).await;
+    t.phone_read(&phone).await;
+    assert_eq!(t.holds(&phone).await, (4, DerivativeValue::Deny, false));
+    let endpoint = &phone.endpoint;
+    let again = endpoint.publish_derivative_consent(t.space, DerivativeValue::WithinSpace);
+    t.phone_sent(&phone, &p, again.await.unwrap()).await;
+    for member in [&t.alice, &t.bob] {
+        assert_eq!(
+            t.holds(member).await,
+            (5, DerivativeValue::WithinSpace, false)
+        );
+    }
+    assert_eq!(t.holds(&phone).await, (5, DerivativeValue::Deny, false));
+    // It still takes back what Bob says no to there.
+    let closed = endpoint.publish_derivative_consent(t.space, DerivativeValue::Deny);
+    t.phone_sent(&phone, &p, closed.await.unwrap()).await;
+    for member in [&t.alice, &t.bob, &phone] {
+        assert_eq!(t.holds(member).await, (6, DerivativeValue::Deny, false));
+    }
+    p.close().await;
+    t.close().await;
+}
+
+/// The phone's manifest opts in to no bridge, so it takes the permission back by itself: that, and not the
+/// widening it cannot check. It does so too where it holds no such permission and others do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_that_cannot_check_a_widening_takes_back_the_bridge_and_nothing_else() {
+    for (seed, returned) in [(5191, false), (5201, true)] {
+        let mut t = Unconfirmed::new(seed).await;
+        let (phone, p) = t.links(seed + 3).await;
+        t.widens(DerivativeValue::WithinSpace).await;
+        if returned {
+            t.opts_in(false).await;
+            t.opts_in(true).await;
+        }
+        t.phone_read(&phone).await;
+        let cg = if returned { 5 } else { 3 };
+        assert_eq!(
+            t.holds(&phone).await,
+            (cg, DerivativeValue::Deny, !returned)
+        );
+        let sent = phone.endpoint.sync_bridge_consent(t.space, vec![]);
+        let sent = sent.await.unwrap().expect("a withdrawal");
+        t.phone_sent(&phone, &p, sent).await;
+        for member in [&t.alice, &t.bob] {
+            let expected = (cg + 1, DerivativeValue::WithinSpace, false);
+            assert_eq!(t.holds(member).await, expected);
+        }
+        let sent = phone.endpoint.sync_bridge_consent(t.space, vec![]).await;
+        assert_eq!(sent.unwrap(), None, "said once");
+        p.close().await;
+        t.close().await;
+    }
+}
+
+/// Bob takes the bridge's permission back while his laptop is away, and what he does on his phone meanwhile
+/// takes that number. Each of his devices publishes the withdrawal again, and the phone does so without
+/// taking the widening back that it cannot check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_that_cannot_check_a_widening_carries_only_the_lost_withdrawal() {
+    let mut t = Unconfirmed::new(5211).await;
+    let (phone, p) = t.links(5214).await;
+    t.widens(DerivativeValue::Allow).await;
+    t.phone_read(&phone).await;
+    t.b.close().await;
+    let lost = t.bob.endpoint.sync_bridge_consent(t.space, vec![]);
+    lost.await.unwrap().expect("a withdrawal");
+    let first = phone
+        .endpoint
+        .publish_derivative_consent(t.space, DerivativeValue::Allow);
+    p.wait_accepted(first.await.unwrap(), WAIT).await.unwrap();
+    let b = common::consent::online(&t.broker, &t.bob).await;
+    let t = Unconfirmed { b, ..t };
+    eventually(&t.alice.endpoint, || async { !t.holds(&t.alice).await.2 }).await;
+    // Whatever the two publish again has its place once each of them has said something after it.
+    for (member, client) in [(&t.bob, &t.b), (&phone, &p)] {
+        for text in ["one", "two"] {
+            let thread = member.endpoint.space_info(t.space).await.unwrap();
+            let sent = member
+                .endpoint
+                .send_text(t.space, thread.main_thread, text.into());
+            let seq = client.wait_accepted(sent.await.unwrap(), WAIT).await;
+            t.read_through(seq.unwrap()).await;
+            t.phone_read(&phone).await;
+        }
+    }
+    for member in [&t.alice, &t.bob] {
+        let (_, value, bridged) = t.holds(member).await;
+        assert_eq!((value, bridged), (DerivativeValue::Allow, false));
+    }
+    p.close().await;
     t.close().await;
 }

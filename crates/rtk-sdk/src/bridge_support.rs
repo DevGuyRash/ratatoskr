@@ -603,17 +603,19 @@ impl Endpoint {
                 .into_iter()
                 .map(|candidate| candidate.registration)
                 .collect();
-            let old = crate::derivation::latest_own_projection(ctx, space, me)?;
+            let old = crate::derivation::latest_to_follow(ctx, space, me)?;
             let held = old
                 .as_ref()
                 .map(|p| p.bridge_attachments.clone())
                 .unwrap_or_default();
-            let renewable = crate::derivation::renewable_projection(ctx, space, me)?;
-            let aged = renewable.is_some_and(|old| {
-                ctx.now
-                    .as_millis()
-                    .saturating_sub(old.published_at.as_millis())
-                    >= rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2
+            let waits = crate::derivation::renewable_projection(ctx, space, me)?.is_none();
+            let aged = old.as_ref().is_some_and(|old| {
+                !waits
+                    && ctx
+                        .now
+                        .as_millis()
+                        .saturating_sub(old.published_at.as_millis())
+                        >= rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2
             });
             if named == held && (named.is_empty() || !aged) {
                 return Ok(None);

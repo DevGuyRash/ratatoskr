@@ -72,8 +72,27 @@ pub(crate) fn latest_own_projection(
     space: SpaceId,
     me: PrincipalId,
 ) -> Result<Option<rtk_policy::ConsentProjection>> {
+    latest_after(ctx, space, me, recorded_projection(ctx.tx, space, me)?)
+}
+
+/// What the next publication of `me` in `space` follows: as [`latest_own_projection`], but after what
+/// they published last ([`last_published`]) and not after what this device could confirm of it. Otherwise
+/// one that has not read their controllers would take a signed widening back from everybody.
+pub(crate) fn latest_to_follow(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    me: PrincipalId,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    latest_after(ctx, space, me, last_published(ctx, space, me)?)
+}
+
+fn latest_after(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    me: PrincipalId,
+    applied: Option<rtk_policy::ConsentProjection>,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
     let key = rtk_codec::to_vec(&(space, me))?;
-    let applied: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
     let queued: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT_QUEUED, &key)?;
     let widening: Option<u64> = ctx.tx.get(WIDENING_QUEUED, &key)?;
     let latest = match (applied, queued) {
@@ -98,9 +117,11 @@ pub(crate) fn renewable_projection(
     space: SpaceId,
     me: PrincipalId,
 ) -> Result<Option<rtk_policy::ConsentProjection>> {
-    let applied = projection(ctx, space, me)?;
-    let latest = latest_own_projection(ctx, space, me)?;
-    Ok(applied.filter(|applied| latest.as_ref() == Some(applied)))
+    let last = effective(ctx, last_published(ctx, space, me)?)?;
+    if latest_to_follow(ctx, space, me)? != last {
+        return Ok(None);
+    }
+    projection(ctx, space, me)
 }
 
 /// Whether `next` is wider than the decision `held` of the same author. No device can publish that
@@ -138,7 +159,7 @@ fn restores(
 /// Remember which attachments `next`, about to be queued, adds, and to what.
 fn remember_opt_ins(ctx: &Ctx<'_>, next: &rtk_policy::ConsentProjection) -> Result<()> {
     let key = rtk_codec::to_vec(&(next.space, next.principal))?;
-    let applied: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+    let applied = last_published(ctx, next.space, next.principal)?;
     let named = applied.as_ref().map(|applied| &applied.bridge_attachments);
     if named.is_some_and(|named| next.bridge_attachments.is_subset(named)) {
         return Ok(());
@@ -152,10 +173,7 @@ fn remember_opt_ins(ctx: &Ctx<'_>, next: &rtk_policy::ConsentProjection) -> Resu
                 .is_none_or(|applied| before.after.contains(applied))
         })
         .map_or_else(Vec::new, |before| before.after);
-    for follows in [
-        applied,
-        latest_own_projection(ctx, next.space, next.principal)?,
-    ] {
+    for follows in [applied, latest_to_follow(ctx, next.space, next.principal)?] {
         after.extend(follows.filter(|follows| !after.contains(follows)));
     }
     let attachments = next.bridge_attachments.clone();
@@ -230,8 +248,7 @@ fn breadth(value: DerivativeValue) -> u8 {
 /// `space`: somebody who says no is heard at once, whoever joined meanwhile.
 pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<bool> {
     let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(bytes)?;
-    let key = rtk_codec::to_vec(&(space, ctx.principal()?))?;
-    let Some(held) = ctx.tx.get::<rtk_policy::ConsentProjection>(CONSENT, &key)? else {
+    let Some(held) = last_published(ctx, space, ctx.principal()?)? else {
         return Ok(false);
     };
     let attached = next.bridge_attachments.is_subset(&held.bridge_attachments);
@@ -256,7 +273,7 @@ pub(crate) fn carry_lost_tightening(
     if undecided(&lost) {
         return Ok(false);
     }
-    let Some(held) = recorded_projection(ctx.tx, lost.space, lost.principal)? else {
+    let Some(held) = last_published(ctx, lost.space, lost.principal)? else {
         return Ok(false);
     };
     let value = if breadth(lost.value) < breadth(held.value) {
@@ -272,7 +289,7 @@ pub(crate) fn carry_lost_tightening(
     if value == held.value && bridge_attachments == held.bridge_attachments {
         return Ok(false);
     }
-    let next = latest_own_projection(ctx, lost.space, lost.principal)?
+    let next = latest_to_follow(ctx, lost.space, lost.principal)?
         .map_or(held.cg, |latest| latest.cg.max(held.cg))
         .max(lost.cg)
         .checked_add(1)
@@ -435,7 +452,7 @@ pub(crate) fn generation_seen(
             if (refused.principal, refused.space) == (sender, space)
                 && recorded_projection(ctx.tx, space, sender)?.is_some() =>
         {
-            advance(ctx, &refused, decision).map(drop)
+            advance(ctx, &refused, decision, false).map(drop)
         }
         _ => Ok(()),
     }
@@ -447,12 +464,13 @@ pub(crate) fn apply_consent(
     sender: PrincipalId,
     name: &str,
     bytes: &[u8],
+    sent: bool,
 ) -> Result<()> {
     let (next, decision) = publication(name, bytes)?;
     if next.cg == 0 || next.principal != sender || next.space != space || !dated(ctx, &next) {
         return Err(Outcome::PolicyDenied.into());
     }
-    if !advance(ctx, &next, decision)? {
+    if !advance(ctx, &next, decision, sent)? {
         return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
     }
     Ok(())
@@ -464,11 +482,12 @@ fn dated(ctx: &Ctx<'_>, projection: &rtk_policy::ConsentProjection) -> bool {
 
 /// Take `next`, the publication sequenced after what this endpoint holds of its author, and hold what
 /// follows from it. Returns whether it counts, or will once a widening before it or its own is confirmed.
-/// The author's own devices take only what counts now: the one that sent it hears of the conflict.
+/// The device that `sent` a widening hears of a conflict if it cannot confirm that itself.
 fn advance(
     ctx: &Ctx<'_>,
     next: &rtk_policy::ConsentProjection,
     decision: Option<SignedControllerStatement>,
+    sent: bool,
 ) -> Result<bool> {
     let Some(mut held) = recorded_projection(ctx.tx, next.space, next.principal)? else {
         let first = decision.is_none() && dated(ctx, next);
@@ -484,8 +503,10 @@ fn advance(
         held = hold(ctx, &proof)?;
     }
     Ok(held == *next
-        || (next.principal != ctx.principal()?
-            && proof.wider.iter().any(|wider| wider.held == *next)))
+        || proof
+            .wider
+            .iter()
+            .any(|wider| wider.held == *next && !(sent && wider.by.projection == *next)))
 }
 
 /// Refuse a decision that the author's own manifest does not cover (§12.9).
@@ -520,9 +541,7 @@ fn widenable(
     covered(ctx, &record, me, value)?;
     match renewable_projection(ctx, space, me)? {
         Some(held) if breadth(value) > breadth(held.value) => Ok(held),
-        None if latest_own_projection(ctx, space, me)?.is_some() => {
-            Err(Outcome::CasConflict.into())
-        }
+        None if latest_to_follow(ctx, space, me)?.is_some() => Err(Outcome::CasConflict.into()),
         _ => Err(Outcome::NotFound.into()),
     }
 }
@@ -565,6 +584,12 @@ struct Wider {
 }
 
 impl Proof {
+    /// What the author published last, and all that any of the cases permits: each allows no more, in
+    /// value and bridges, than the wider ones.
+    fn widest(&self) -> &rtk_policy::ConsentProjection {
+        self.wider.last().map_or(&self.narrow, |wider| &wider.held)
+    }
+
     /// Follow `next`, a later publication, in each case by one rule. Where it widens nothing it takes the
     /// place of what is held. Where it does, it is refused: it takes the generation and takes away what
     /// it does not allow, and adds nothing. Nobody has to sign what only takes back (§4.5, §12.9). One
@@ -575,7 +600,7 @@ impl Proof {
         decision: Option<SignedControllerStatement>,
         dated: bool,
     ) {
-        let widest = self.wider.last().map_or(&self.narrow, |wider| &wider.held);
+        let widest = self.widest();
         let counts = dated
             && decision
                 .as_ref()
@@ -621,6 +646,18 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, current: rtk_policy::ConsentProjection) ->
             narrow: current,
             wider: Vec::new(),
         }))
+}
+
+/// What `author` published last in `space`, whether or not this endpoint can confirm it. It permits what
+/// anybody may hold of theirs, so whatever takes something back, or follows it, is measured by this one.
+pub(crate) fn last_published(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    author: PrincipalId,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    recorded_projection(ctx.tx, space, author)?
+        .map(|held| Ok(snapshot(ctx, held)?.widest().clone()))
+        .transpose()
 }
 
 /// Whether this endpoint can confirm `widening`, or once could. It stays confirmed after the author's
@@ -1024,7 +1061,7 @@ impl Endpoint {
             let record = crate::space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
             covered(ctx, &record, me, value)?;
-            let old = latest_own_projection(ctx, space, me)?;
+            let old = latest_to_follow(ctx, space, me)?;
             if old
                 .as_ref()
                 .is_some_and(|old| breadth(value) > breadth(old.value))
@@ -2428,8 +2465,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
         // Written while this device was away, and withdrawn from another meanwhile. With the same
         // generation it goes out and loses the race for it, which its author is told.
         let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(body)?;
-        let key = rtk_codec::to_vec(&(next.space, next.principal))?;
-        let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+        let held = last_published(ctx, next.space, next.principal)?;
         let Some(held) = held.filter(|held| next.cg > held.cg) else {
             return Ok(());
         };
