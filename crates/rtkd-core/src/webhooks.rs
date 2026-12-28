@@ -1515,7 +1515,14 @@ impl Round<'_> {
         // lost with the broker as easily as with the sink.
         let standing = runner.standing(carrier, request).await.map_err(domain)?;
         match (result, standing) {
-            (Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }), _)
+            (
+                Ok(
+                    EffectOutcome::Done { .. }
+                    | EffectOutcome::DoneWithoutAnswer { .. }
+                    | EffectOutcome::Recovered { .. },
+                ),
+                _,
+            )
             | (_, EffectStanding::Done) => {
                 tracing::debug!(registration = %id, "webhook-delivered");
                 forget(self.context, self.endpoint(), carrier, hook, &job).await?;

@@ -11,6 +11,7 @@ use crate::{
     Error, Result,
     bound_use::BoundUses,
     endpoint::EndpointRuntime,
+    extension::Looked,
     ops::{DispatchContext, domain, secret},
 };
 use rtk_custodian::protocol::AttemptReport;
@@ -28,7 +29,8 @@ const FIRST_WAIT: Duration = Duration::from_secs(30);
 const LONGEST_WAIT: Duration = Duration::from_secs(16 * 60);
 /// How often the shortener or issuer is asked about one call while the daemon runs, which takes
 /// about an hour. Each question to a shortener spends a use of its key, and an answer that late
-/// rarely changes. What the daemon can find out without them has no such end.
+/// rarely changes. The system of an extension's call is asked as often what a call returned that
+/// the journal shows as done. What the daemon can find out without them has no such end.
 const MOST_QUESTIONS: u32 = 8;
 
 /// What the custodian does for this endpoint under the call's own key: every use of a secret with
@@ -274,17 +276,30 @@ async fn extension_calls(
             else {
                 return Ok(Pass::Open);
             };
-            let Some(shown) = extensions
+            let known = match extensions
                 .looked_up(operation, &permit, endpoint.endpoint(), &client)
                 .await
-            else {
-                return Ok(Pass::Unanswered);
+            {
+                Looked::Shown(shown) => runner
+                    .settle_shown(&client, &permit, shown)
+                    .await
+                    .map_err(domain)?,
+                Looked::Unanswered if waits.may_ask(effect.request) => {
+                    return Ok(Pass::Unanswered);
+                }
+                Looked::Missing | Looked::Unanswered => false,
             };
-            runner
-                .settle_shown(&client, &permit, shown)
-                .await
-                .map(Pass::of)
-                .map_err(domain)
+            // The journal shows that it was done, and the system no longer says what it returned.
+            if known
+                || runner
+                    .close_without_answer(&client, &permit)
+                    .await
+                    .map_err(domain)?
+            {
+                Ok(Pass::Settled)
+            } else {
+                Ok(Pass::Unanswered)
+            }
         }
         .await;
         note(context, waits, effect.request, settled);

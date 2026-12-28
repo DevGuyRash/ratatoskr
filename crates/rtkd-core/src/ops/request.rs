@@ -344,6 +344,7 @@ pub(super) async fn dispatch(
                         status: input.result.status,
                         output,
                         possible_duplicates: 0,
+                        output_unavailable: false,
                     },
                     input.generation,
                     input.reply_to,

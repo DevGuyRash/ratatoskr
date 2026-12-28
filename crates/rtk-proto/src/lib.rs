@@ -101,6 +101,11 @@ pub mod compat {
         }
     }
 
+    /// Whether a newer mark holds its default.
+    pub fn is_unset(value: &bool) -> bool {
+        !*value
+    }
+
     /// Whether a newer counter holds its default.
     pub fn is_zero(value: &u64) -> bool {
         *value == 0

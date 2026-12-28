@@ -259,6 +259,7 @@ pub fn payloads(keys: &Keys) -> Vec<(&'static str, Payload)> {
             "result",
             Payload::Result(ResultPayload {
                 possible_duplicates: 0,
+                output_unavailable: false,
                 request: request(),
                 status: ResultStatus::Failed(Outcome::BudgetDenied),
                 output: vec![4],

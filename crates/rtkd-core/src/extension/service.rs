@@ -5,7 +5,7 @@
 //! The endpoint process never loads extension code. It authorizes, declares and records; the
 //! child meters and executes.
 use super::catalog::{Catalog, PinnedPackage, grant_name};
-use super::effect::{Admitted, AdmittedGrant, looked_up, perform};
+use super::effect::{Admitted, AdmittedGrant, Looked, looked_up, perform};
 use crate::{
     Error, Result,
     process::ProcessRole,
@@ -645,9 +645,9 @@ pub struct Swapped {
 }
 
 /// What `ext.invoke` returns: the guest's value and tagged output, and the result message that
-/// closed the request.
+/// closed the request. No guest's result where its call took effect and the answer is not available.
 pub struct Invocation {
-    pub result: InvocationResult,
+    pub result: Option<InvocationResult>,
     pub completion: Option<MessageRef>,
 }
 
@@ -958,6 +958,18 @@ impl Extensions {
         // process does not lose it.
         if performed {
             self.settle_effect(endpoint, &instance, request).await;
+            // The guest had no answer to work with, so what it made of that is not the request's.
+            if let Some(completion) = endpoint
+                .result_without_answer(space, request)
+                .await
+                .map_err(domain)?
+            {
+                self.checkpoint(endpoint, &instance).await?;
+                return Ok(Invocation {
+                    result: None,
+                    completion: Some(completion),
+                });
+            }
         }
         let result = match finished {
             Ok(result) => result?,
@@ -1028,7 +1040,10 @@ impl Extensions {
             ));
         }
         kept?;
-        Ok(Invocation { result, completion })
+        Ok(Invocation {
+            result: Some(result),
+            completion,
+        })
     }
 
     /// Replace the running module of `namespace` with another provisioned one (PRD §16.5):
@@ -1611,7 +1626,7 @@ impl Extensions {
         permit: &rtk_sdk::EffectPermit,
         endpoint: &Endpoint,
         client: &BrokerClient,
-    ) -> Option<rtk_sdk::Shown> {
+    ) -> Looked {
         looked_up(self, operation, permit, endpoint, client).await
     }
 

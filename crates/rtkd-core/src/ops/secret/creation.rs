@@ -523,8 +523,12 @@ async fn exchange(
             Outcome::OutcomeUnknown { reason },
             "the issuer may have issued a credential",
         )),
+        EffectOutcome::DoneWithoutAnswer { .. } => Err(Error::refused(
+            Outcome::OutcomeUnknown { reason: None },
+            "the issuer answered the exchange, and its answer is not available here",
+        )),
         EffectOutcome::Recovered { .. } | EffectOutcome::Abandoned => Err(Error::refused(
-            Outcome::Failed,
+            Outcome::OutcomeUnknown { reason: None },
             "the exchange ended without this activation's call",
         )),
     }

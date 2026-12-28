@@ -664,7 +664,11 @@ impl<T: PlatformTransport> Bridge<T> {
         let id = registration.config().id;
         let message = flight.message;
         match outcome {
-            Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }) => {
+            Ok(
+                EffectOutcome::Done { .. }
+                | EffectOutcome::DoneWithoutAnswer { .. }
+                | EffectOutcome::Recovered { .. },
+            ) => {
                 self.accepted(registration, flight, report, placeholder)
                     .await
             }

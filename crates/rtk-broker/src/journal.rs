@@ -2059,6 +2059,14 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
     {
         return Err(refused());
     }
+    // Whoever decided had not seen a later attempt. That one may have used the same outside key,
+    // which this decision would change for everybody who looks for it (§10.2).
+    let latest = tx
+        .get(state_key("latest-attempt", record.request_id.as_bytes()))
+        .await?;
+    if original.is_some() && latest.is_some_and(|latest| latest != attempt) {
+        return Err(StoreError::Refused(Outcome::PolicyInputStale));
+    }
     if let Some(proof) = &record.ceremony {
         // The SDK authenticates the declaration. New settlements must carry it.
         if proof.posture.as_ref().is_none_or(|bytes| bytes.is_empty()) {
@@ -2165,6 +2173,11 @@ fn apply_entry<'a, T: ApplyTxn>(
                 tx.put(
                     state_key("attempt", record.attempt_id.as_bytes()),
                     store_encode(&summary)?,
+                )
+                .await?;
+                tx.put(
+                    state_key("latest-attempt", record.request_id.as_bytes()),
+                    record.attempt_id.as_bytes().to_vec(),
                 )
                 .await
             }

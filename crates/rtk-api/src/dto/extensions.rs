@@ -168,7 +168,11 @@ pub struct ExtensionInvocation {
     /// The accepted result message that closed the request.
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub completion: Option<MessageRef>,
-    pub value: i32,
+    /// The extension's call took effect, and what it returned is not available here. The request is
+    /// closed. The extension had no answer to work with, so nothing it returned is passed on.
+    pub answer_unavailable: bool,
+    /// What the extension returned. Absent where the answer to its call is not available.
+    pub value: Option<i32>,
     pub output: Vec<ExtensionOutput>,
 }
 

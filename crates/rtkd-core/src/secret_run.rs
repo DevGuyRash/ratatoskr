@@ -760,9 +760,13 @@ mod implementation {
                 Outcome::OutcomeUnknown { reason },
                 "secret effect outcome",
             )),
+            rtk_sdk::EffectOutcome::DoneWithoutAnswer { .. } => Err(Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "the secret was used, and this run does not have the answer",
+            )),
             rtk_sdk::EffectOutcome::Recovered { .. } | rtk_sdk::EffectOutcome::Abandoned => {
                 Err(Error::refused(
-                    Outcome::Failed,
+                    Outcome::OutcomeUnknown { reason: None },
                     "secret effect ended without this run's call",
                 ))
             }

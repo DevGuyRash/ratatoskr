@@ -2162,6 +2162,7 @@ impl Endpoint {
                     status,
                     output,
                     possible_duplicates: 0,
+                    output_unavailable: false,
                 },
                 None,
                 None,
@@ -2194,6 +2195,32 @@ impl Endpoint {
         self.run(move |ctx| {
             Ok(crate::request::load(ctx.tx, space, request)?
                 .and_then(|record| record.result.map(|(status, _)| status)))
+        })
+        .await
+    }
+
+    /// The result that closed a held request, if it says that the request was done and that its
+    /// answer is not available.
+    pub async fn result_without_answer(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<MessageRef>> {
+        self.run(move |ctx| {
+            let Some((_, reference)) =
+                crate::request::load(ctx.tx, space, request)?.and_then(|record| record.result)
+            else {
+                return Ok(None);
+            };
+            let Some(message) = crate::receive::message(ctx.tx, space, reference.seq)?
+                .filter(crate::receive::MessageRecord::has_content)
+            else {
+                return Ok(None);
+            };
+            Ok(match crate::receive::held_body(ctx.tx, &message)?.payload {
+                rtk_proto::Payload::Result(result) if result.output_unavailable => Some(reference),
+                _ => None,
+            })
         })
         .await
     }

@@ -186,6 +186,33 @@ impl EffectRunner {
         Ok(true)
     }
 
+    /// Close the request `asked` was given out for, where the journal shows that its effect
+    /// happened and nobody can say any more what it returned. Its result says exactly that. Says
+    /// whether the question was still that one.
+    pub async fn close_without_answer(
+        &self,
+        client: &BrokerClient,
+        asked: &EffectPermit,
+    ) -> Result<bool> {
+        let (space, request) = (asked.space, asked.request);
+        let _guard = self.lock(space, request).await;
+        let Some((now, Question::Settled(Resolution::ConfirmedDone))) =
+            self.question(client, space, request).await?
+        else {
+            return Ok(false);
+        };
+        let mut log = self.log(space, request).await?;
+        let Some(contract) = &mut log.extension else {
+            return Ok(false);
+        };
+        if now.attempt != asked.attempt || now.ext_key != asked.ext_key {
+            return Ok(false);
+        }
+        contract.shown = Some(Resolution::ConfirmedDone);
+        self.save(&mut log).await?;
+        Ok(true)
+    }
+
     /// §19 step 4. Journal a provider's positive answer under this holder's
     /// own fence, against the original signed attempt. No new attempt.
     async fn record_extension_lookup(
@@ -404,7 +431,7 @@ impl EffectRunner {
         }
     }
 
-    async fn permit_by_key(
+    pub(super) async fn permit_by_key(
         &self,
         log: &AttemptLog,
         attempt: AttemptId,
@@ -798,11 +825,9 @@ impl EffectRunner {
         {
             self.ensure_outcome(client, &mut log, &outcome).await?;
         }
-        let body = log
-            .response
-            .as_ref()
-            .map_or_else(Vec::new, |response| response.body.clone());
-        self.queue_completion(generation, log, status, body).await?;
+        let output = log.response.as_ref().map(|response| response.body.clone());
+        self.queue_completion(generation, log, status, output)
+            .await?;
         Ok(())
     }
 
@@ -811,7 +836,7 @@ impl EffectRunner {
         generation: Generation,
         mut log: AttemptLog,
         status: ResultStatus,
-        body: Vec<u8>,
+        output: Option<Vec<u8>>,
     ) -> Result<OutboxId> {
         if let Some(id) = log.result {
             return Ok(id);
@@ -826,8 +851,9 @@ impl EffectRunner {
                     log.thread,
                     rtk_proto::ResultPayload {
                         request: log.request,
+                        output_unavailable: status == ResultStatus::Completed && output.is_none(),
                         status,
-                        output: body,
+                        output: output.unwrap_or_default(),
                         possible_duplicates: log.duplicates,
                     },
                     Some(generation),
@@ -922,7 +948,10 @@ fn confirmed_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
     Ok(record.statement.effect_class == EffectClass::E2
         && record.statement.request_id == log.request
         && record.statement.effect_id == log.effect
-        && (saved != Resolution::ConfirmedDone || log.response.is_some())
+        // Without a response only the one that was closed as lacking its answer is confirmed.
+        && (saved != Resolution::ConfirmedDone
+            || log.response.is_some()
+            || contract.shown == Some(Resolution::ConfirmedDone))
         && holds_reconcile(ctx, log.space)?
         && ctx
             .tx
@@ -987,7 +1016,7 @@ pub(super) fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option
         {
             match outcome.statement.status {
                 OutcomeStatus::Done => Some(ResultStatus::Completed),
-                OutcomeStatus::FailedDefinite => Some(ResultStatus::Failed(Outcome::Failed)),
+                OutcomeStatus::FailedDefinite => Some(refusal(log)),
                 OutcomeStatus::Unknown => None,
             }
         }

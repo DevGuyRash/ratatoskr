@@ -647,6 +647,9 @@ async fn outcome(
             Outcome::OutcomeUnknown { reason },
             "whether the use took effect must be reconciled",
         )),
+        EffectOutcome::DoneWithoutAnswer { .. } => Err(unknown(
+            "the use was performed, and its output is not available here",
+        )),
         EffectOutcome::Recovered { .. } | EffectOutcome::Abandoned => Err(unknown(
             "the use ended without a result this endpoint holds",
         )),

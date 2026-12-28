@@ -122,6 +122,14 @@ async fn asked(http: &HttpSystem, permit: &EffectPermit) -> Answer {
     }
 }
 
+/// What the system an extension called says about one attempt.
+pub(crate) enum Looked {
+    Shown(Shown),
+    /// It does not know the key, now.
+    Missing,
+    Unanswered,
+}
+
 /// A final negative fences late sends. An ordinary miss allows continuation.
 pub(crate) async fn looked_up(
     service: &super::service::Extensions,
@@ -129,11 +137,13 @@ pub(crate) async fn looked_up(
     permit: &EffectPermit,
     endpoint: &Endpoint,
     client: &BrokerClient,
-) -> Option<Shown> {
-    let prefix = operation.outcome_lookup.as_deref()?;
+) -> Looked {
+    let Some(prefix) = operation.outcome_lookup.as_deref() else {
+        return Looked::Unanswered;
+    };
     let limit = rtk_types::defaults::RESPONSE_BODY_READ_MAX as usize;
     match asked(&http(&service.network, operation, prefix, 0, limit), permit).await {
-        Answer::Done(response) => Some(Shown {
+        Answer::Done(response) => Looked::Shown(Shown {
             resolution: Resolution::ConfirmedDone,
             response: Some(response),
             note: "the system the extension called shows that it acted on this call's key".into(),
@@ -142,14 +152,14 @@ pub(crate) async fn looked_up(
             if let Err(outcome) = resume(endpoint, client, service, operation, permit).await {
                 tracing::debug!(%outcome, "extension continuation deferred");
             }
-            None
+            Looked::Missing
         }
-        Answer::Absent => Some(Shown {
+        Answer::Absent => Looked::Shown(Shown {
             resolution: Resolution::ConfirmedNotDone,
             response: None,
             note: "the extension's call did not take effect".into(),
         }),
-        Answer::Unknown => None,
+        Answer::Unknown => Looked::Unanswered,
     }
 }
 
@@ -519,7 +529,10 @@ async fn run(
         EffectOutcome::Done { response, .. } => {
             (OutcomeStatus::Done, None, Zeroizing::new(response.body))
         }
-        EffectOutcome::FailedDefinite { .. } => (
+        EffectOutcome::FailedDefinite {
+            earlier_open: false,
+            ..
+        } => (
             OutcomeStatus::FailedDefinite,
             Some(Outcome::Failed),
             Zeroizing::new(Vec::new()),
@@ -529,9 +542,12 @@ async fn run(
             Some(Outcome::OutcomeUnknown { reason }),
             Zeroizing::new(Vec::new()),
         ),
-        // The journal confirms the effect, but there is no response to pass to the guest.
-        EffectOutcome::Recovered { .. } => return Err(Outcome::TargetUnavailable),
-        EffectOutcome::Abandoned => (
+        // It happened, and there is no response to pass to the guest: neither an empty one nor a
+        // failure. `invoke` tells its caller what the closed request says.
+        EffectOutcome::DoneWithoutAnswer { .. } | EffectOutcome::Recovered { .. } => {
+            return Err(Outcome::OutcomeUnknown { reason: None });
+        }
+        EffectOutcome::FailedDefinite { .. } | EffectOutcome::Abandoned => (
             OutcomeStatus::Unknown,
             Some(Outcome::OutcomeUnknown { reason: None }),
             Zeroizing::new(Vec::new()),

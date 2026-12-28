@@ -354,8 +354,8 @@ impl ExternalSystem for HttpSystem {
 /// How an effect ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffectOutcome {
-    /// A completed effect recovered from the authenticated journal. Its original sealed
-    /// response/result may be unavailable after restoration; no external call is repeated.
+    /// An effect the authenticated journal shows as ended, in a space where this endpoint can send
+    /// nothing, so its request has no result from here. No external call is repeated.
     Recovered {
         /// The authenticated original outcome, including its details sequence reference.
         record: Signed<OutcomeRecord>,
@@ -367,12 +367,21 @@ pub enum EffectOutcome {
         /// The sequenced result message.
         result: MessageRef,
     },
-    /// A definite failure, recorded; the request's failed result is sequenced.
+    /// It happened, and nothing here says what it returned. That is neither an empty answer nor a
+    /// failure, and the request's result says so too.
+    DoneWithoutAnswer {
+        /// The sequenced result message.
+        result: MessageRef,
+    },
+    /// The last attempt definitely failed, recorded; the request's result is sequenced.
     FailedDefinite {
         /// The external response.
         response: ExternalResponse,
         /// The sequenced result message.
         result: MessageRef,
+        /// An earlier attempt may have acted (§10.2), so the effect as a whole did not certainly
+        /// fail. The request's result says that its outcome is unknown.
+        earlier_open: bool,
     },
     /// The outcome cannot be determined: `outcome-unknown` (or `outcome-unknown: evidence-gap`),
     /// handed to the reconciler. The effect is never retried silently.
@@ -1481,7 +1490,12 @@ impl EffectRunner {
             if !marked && let Some(resolution) = deciding(&log).cloned() {
                 match resolution.statement.resolution {
                     Resolution::ConfirmedDone => {
-                        log.response.get_or_insert_with(ExternalResponse::none);
+                        // What an uncertain call left behind, a timeout or a refusal, is not what
+                        // the effect returned.
+                        log.response = log.response.take().filter(|response| {
+                            *response != ExternalResponse::none()
+                                && response.status.is_none_or(|s| (200..300).contains(&s))
+                        });
                         return run.finish(log, ResultStatus::Completed).await;
                     }
                     Resolution::Abandoned => {
@@ -1493,6 +1507,8 @@ impl EffectRunner {
                             .as_ref()
                             .is_some_and(|c| c.shown == Some(Resolution::ConfirmedNotDone)) =>
                     {
+                        // A final negative covers the entire key, including earlier sends.
+                        log.duplicates = 0;
                         return run.finish(log, ResultStatus::Failed(Outcome::Failed)).await;
                     }
                     Resolution::ConfirmedNotDone => {
@@ -2955,8 +2971,9 @@ impl EffectRunner {
 
 /// §10.4 and §21.3. Another executor cannot tell which journaled
 /// permits were unused. Within one key epoch, every attempt after the
-/// first may have duplicated an earlier send. Keep a local count when
-/// the latest attempt is still our own (we know our unused permits).
+/// first may have duplicated an earlier send. Keep a local count while
+/// the latest attempt is our own, journaled or only reserved (we know our
+/// unused permits), but never one below what others sent before it.
 fn inherit_attempt_history(
     ctx: &Ctx<'_>,
     log: &mut AttemptLog,
@@ -2967,7 +2984,12 @@ fn inherit_attempt_history(
     };
     let class = latest.statement.effect_class;
     let last_closed = last_closed_position(ctx, log.space, log.request)?;
+    let own = log.record.as_ref();
+    let newest = latest_of(ctx, log.space, log.request, records.iter().chain(own))?;
+    let own_is_newest = own.is_some() && newest == own;
+    let me = ctx.inner.device;
     let mut sends = 0_u64;
+    let mut others = 0_u64;
     let mut first = None;
     for record in records {
         let attempt = &record.statement;
@@ -2980,6 +3002,7 @@ fn inherit_attempt_history(
             let start = (seq, attempt.time);
             first = Some(first.map_or(start, |old| start.min(old)));
             sends += 1;
+            others += u64::from(attempt.executor != me);
         }
     }
     if class == EffectClass::E2
@@ -2991,12 +3014,15 @@ fn inherit_attempt_history(
             log.key_started.map_or(at, |prior| prior.min(at))
         });
     }
-    // PB1 already counted the reservation, which has no journal position yet.
     let inherited = sends.saturating_sub(1);
-    if log.record.is_none() || (log.record_acked && log.record.as_ref() != Some(latest)) {
+    if own_is_newest {
+        if last_closed.is_some() && log.record_acked {
+            log.duplicates = log.duplicates.min(inherited);
+        }
+        log.duplicates = log.duplicates.max(others);
+    } else {
+        // Another holder went on after our reservation, which never left.
         log.duplicates = inherited;
-    } else if last_closed.is_some() && log.record_acked {
-        log.duplicates = log.duplicates.min(inherited);
     }
     Ok(())
 }
@@ -3451,7 +3477,38 @@ impl<S: ExternalSystem> Run<'_, S> {
         rtk_env::failpoint!("executor.before_attempt_copy")?;
         self.emit_attempt_copy(&log, record).await?;
         rtk_env::failpoint!("executor.pb2")?;
+        let repeatable = machine.classification().stance() == E3Stance::AtLeastOnce;
+        self.require_undecided(&mut log, repeatable).await?;
         Box::pin(self.call(log, machine)).await
+    }
+
+    /// A decision about an earlier attempt can enter the journal while its successor is being
+    /// prepared. It changes the outside key, or ends the effect, and this attempt knows neither:
+    /// whoever takes over would look for it under the next key and send again (§10.2). So nothing
+    /// leaves before the journal, read again behind this attempt, shows none. The broker takes no
+    /// later decision about an attempt this one replaced. A `repeatable` effect has no outside key
+    /// and may be repeated without knowing, so there only a decision that is shown counts.
+    async fn require_undecided(&self, log: &mut AttemptLog, repeatable: bool) -> Result<()> {
+        if log.claim_generation == Generation(1) && log.attempts.len() < 2 {
+            return Ok(());
+        }
+        let known = log.resolutions.len();
+        let whole = self.client.evidence_is_whole(log.space, log.request).await;
+        self.runner.adopt_resolutions(log).await?;
+        if (whole || repeatable) && log.resolutions.len() == known {
+            return Ok(());
+        }
+        // An extension's open question ends by asking its service, which finds nothing.
+        if log.extension.is_none() {
+            log.not_sent = log.record.as_ref().map(|r| r.statement.attempt_id);
+        }
+        self.runner.save(log).await?;
+        Err(if log.resolutions.len() != known {
+            Outcome::PolicyInputStale
+        } else {
+            Outcome::JournalUnavailable
+        }
+        .into())
     }
 
     /// The sealed `attempt` control message in this executor's sender chain (§10.3).
@@ -3854,29 +3911,19 @@ impl<S: ExternalSystem> Run<'_, S> {
 
     /// PB5: send the request's result, fenced by the claim, and wait for the broker to accept it.
     async fn finish(&mut self, log: AttemptLog, status: ResultStatus) -> Result<RunStep> {
-        // PB4 may have completed on another device. A missing or private
+        // PB4 may have completed on another device, or a person confirmed it. A missing or private
         // answer is different from a real, empty response.
         let mut log = log;
-        if status == ResultStatus::Completed
-            && log.response.is_none()
-            && !self.artifact_response()
-            && let Some(outcome) = log.outcome.as_ref()
+        if status == ResultStatus::Completed && log.response.is_none() && !self.artifact_response()
         {
-            if !self.system.private()
-                && let Some(attempt) = log.record.clone()
-            {
-                let space = log.space;
-                log.response = self
-                    .endpoint()
-                    .run(move |ctx| settlement::recorded_response(ctx, space, &attempt.statement))
-                    .await?;
-            }
-            if log.response.is_none() {
-                return Ok(std::ops::ControlFlow::Break(EffectOutcome::Recovered {
-                    record: outcome.clone(),
-                }));
-            }
+            log.response = self.answer_elsewhere(&log).await?;
         }
+        let status = match status {
+            ResultStatus::Failed(_) => refusal(&log),
+            completed => completed,
+        };
+        let missing = log.response.is_none();
+        let earlier_open = log.duplicates > 0;
         let receipt = log.response.clone().unwrap_or_else(ExternalResponse::none);
         let response = if let Some(response) = self.artifact.take() {
             response
@@ -3901,19 +3948,61 @@ impl<S: ExternalSystem> Run<'_, S> {
         } else {
             receipt.clone()
         };
-        let posted = self.posted_response(&receipt);
+        // An output is posted only where it is one: what a private call returned stays here.
+        let output = (!missing && !self.system.private()).then_some(receipt.body);
         let id = self
             .runner
-            .queue_completion(log.claim_generation, log, status.clone(), posted.body)
+            .queue_completion(log.claim_generation, log, status.clone(), output)
             .await?;
         rtk_env::failpoint!("executor.pb5")?;
         self.client.wait_accepted(id, WAIT).await?;
         let result = self.endpoint().sent_ref(id).await?;
         Ok(std::ops::ControlFlow::Break(match status {
+            ResultStatus::Completed if missing && !self.artifact_response() => {
+                EffectOutcome::DoneWithoutAnswer { result }
+            }
             ResultStatus::Completed => EffectOutcome::Done { response, result },
-            ResultStatus::Failed(_) => EffectOutcome::FailedDefinite { response, result },
+            ResultStatus::Failed(_) => EffectOutcome::FailedDefinite {
+                response,
+                result,
+                earlier_open,
+            },
         }))
     }
+
+    /// What an effect that happened returned, where this log does not hold it: from the details
+    /// sealed with its outcome, else from the outside system, asked once by the effect's own key.
+    async fn answer_elsewhere(&self, log: &AttemptLog) -> Result<Option<ExternalResponse>> {
+        let Some(attempt) = log.record.clone().filter(|_| !self.system.private()) else {
+            return Ok(None);
+        };
+        let (space, id) = (log.space, attempt.statement.attempt_id);
+        let e2 = attempt.statement.effect_class == EffectClass::E2;
+        let recorded = self
+            .endpoint()
+            .run(move |ctx| settlement::recorded_response(ctx, space, &attempt.statement))
+            .await?;
+        if recorded.is_some() || !e2 || !self.system.declaration().external_lookup {
+            return Ok(recorded);
+        }
+        let Some(permit) = self.runner.permit_by_key(log, id).await? else {
+            return Ok(None);
+        };
+        Ok(match self.system.lookup(&permit).await {
+            LookupAnswer::Found(response) => Some(response),
+            LookupAnswer::NotFound | LookupAnswer::Unknown | LookupAnswer::Burned => None,
+        })
+    }
+}
+
+/// What a request is told whose last attempt was definitely refused. While an earlier one may have
+/// acted, nobody knows how its effect ended (§10.2).
+fn refusal(log: &AttemptLog) -> ResultStatus {
+    ResultStatus::Failed(if log.duplicates > 0 {
+        Outcome::OutcomeUnknown { reason: None }
+    } else {
+        Outcome::Failed
+    })
 }
 
 const RECONCILE_PENDING: &str = "effect-reconcile-pending";

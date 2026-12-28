@@ -468,7 +468,11 @@ impl BrokerClient {
             .await?;
         let response = match outcome {
             EffectOutcome::Done { response, .. } => response,
-            EffectOutcome::FailedDefinite { response, .. } => {
+            EffectOutcome::FailedDefinite {
+                response,
+                earlier_open: false,
+                ..
+            } => {
                 return Err(refusal(&response).into());
             }
             _ => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
@@ -546,8 +550,12 @@ impl BrokerClient {
             .run_effect(space, request, outbox, &origin, false, system)
             .await?
         {
-            EffectOutcome::Done { .. } => {}
-            EffectOutcome::FailedDefinite { response, .. } => return Err(refusal(&response).into()),
+            EffectOutcome::Done { .. } | EffectOutcome::DoneWithoutAnswer { .. } => {}
+            EffectOutcome::FailedDefinite {
+                response,
+                earlier_open: false,
+                ..
+            } => return Err(refusal(&response).into()),
             _ => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
         }
         self.endpoint

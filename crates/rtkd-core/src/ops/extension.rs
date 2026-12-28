@@ -219,11 +219,12 @@ async fn run(
                 dto::ExtensionInvocation {
                     request: input.request,
                     completion: invoked.completion,
-                    value: invoked.result.value,
+                    answer_unavailable: invoked.result.is_none(),
+                    value: invoked.result.as_ref().map(|result| result.value),
                     output: invoked
                         .result
-                        .output
                         .iter()
+                        .flat_map(|result| &result.output)
                         .map(|item| dto::ExtensionOutput {
                             provenance: module(&item.provenance),
                             trust_floor: dto::ExtensionTrustFloor::External,
