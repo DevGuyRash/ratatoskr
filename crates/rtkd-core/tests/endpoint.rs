@@ -85,7 +85,7 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
     assert_eq!(credential.statement.principal_id, runtime.principal());
     assert_eq!(enrolled.device, runtime.device());
     rtk_env::failpoints::set(
-        "endpoint.describe_direct",
+        &format!("endpoint.describe.{direct}"),
         rtk_env::failpoints::Action::Error,
     );
     assert!(runtime.endpoint().space_info(direct).await.is_err());
@@ -98,8 +98,8 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
             .await,
     );
     assert_eq!(runtime.ensure_solo().await.unwrap().0, solo);
-    rtk_env::failpoints::remove("endpoint.describe_direct");
-    runtime.publish_space(direct).await.unwrap();
+    rtk_env::failpoints::remove(&format!("endpoint.describe.{direct}"));
+    assert!(runtime.endpoint().space_info(direct).await.is_ok());
     assert!(!up.embedded_broker);
     assert_eq!(up.principal, credential.statement.principal_id);
     let search = async || {
@@ -210,6 +210,11 @@ async fn persistent_endpoint_bootstraps_identity_and_idempotent_solo_space() {
 
     let reopened = EndpointRuntime::open(directory.path()).await.unwrap();
     assert_eq!(reopened.principal(), principal);
+    let fail = format!("endpoint.describe.{space}");
+    rtk_env::failpoints::set(&fail, rtk_env::failpoints::Action::Error);
+    assert!(reopened.ensure_solo().await.is_err());
+    rtk_env::failpoints::remove(&fail);
+    assert_eq!(reopened.endpoint().spaces().await.unwrap(), vec![space]);
     let (same_space, _) = reopened.ensure_solo().await.unwrap();
     assert_eq!(same_space, space);
 }
@@ -334,4 +339,48 @@ async fn development_layout_is_refused_before_opening_any_registration() {
         );
         assert!(!hooks.join(format!("{}.rce", id.to_bare_string())).exists());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_retries_publication_of_the_solo_it_returns() {
+    use rtk_api::{
+        dto::{Reply, UpRequest},
+        ops,
+    };
+    use std::sync::Arc;
+    let state = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(EndpointRuntime::open(state.path()).await.unwrap());
+    let (endpoint, broker) = api::provision_broker(&state, &runtime).await;
+    let (space, info) = runtime.ensure_solo().await.unwrap();
+    let server = api::Api::start(state.path(), runtime.clone()).await;
+    let request = UpRequest {
+        broker: Some(endpoint),
+        display_name: None,
+    };
+    let fail = format!("endpoint.publish.{space}");
+    rtk_env::failpoints::set(&fail, rtk_env::failpoints::Action::Error);
+    let first = server.call::<ops::Up>(&request).await;
+    rtk_env::failpoints::remove(&fail);
+    assert!(matches!(first.reply, Reply::Reported { .. }), "{first:?}");
+    let up = api::completed(server.call::<ops::Up>(&request).await);
+    assert_eq!(up.solo.space, space);
+    let note = rtk_sdk::Compose::new(
+        space,
+        info.main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "a note after retry".into(),
+            supersedes: None,
+        }),
+    );
+    let id = runtime.endpoint().send(note).await.unwrap();
+    runtime
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(id, std::time::Duration::from_secs(20))
+        .await
+        .unwrap();
+    server.close().await;
+    drop(runtime);
+    broker.shutdown().await;
 }

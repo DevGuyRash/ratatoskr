@@ -354,6 +354,7 @@ impl Endpoint {
                 })
             })
             .await?;
+        rtk_env::failpoint!(&format!("endpoint.publish.{space}"))?;
         let first = request.policy.generation;
         // A broker cluster electing a leader refuses with `fenced` before it writes anything
         // (§18.3). Creating the same space again is idempotent, so wait for the election.
