@@ -70,23 +70,25 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
     let credential = enrolled.credential.unwrap().decode().unwrap();
     assert_eq!(credential.statement.principal_id, runtime.principal());
     assert_eq!(enrolled.device, runtime.device());
-    // An unreadable group must neither hide the solo space nor abort publication of the rest.
-    let group = runtime
+    // An unreadable direct space must neither hide the solo space nor abort publication of the rest.
+    let direct = runtime
         .endpoint()
         .create_space(
             runtime
-                .release_template(rtk_policy::SpaceTemplate::Team)
+                .release_template(rtk_policy::SpaceTemplate::Direct)
                 .unwrap(),
-            rtk_sdk::SpaceKind::Group,
+            rtk_sdk::SpaceKind::Direct {
+                peer: rtk_types::PrincipalId::from_bytes([96; 16]),
+            },
         )
         .await
         .unwrap();
     let (solo, _) = runtime.ensure_solo().await.unwrap();
     rtk_env::failpoints::set(
-        "endpoint.describe_group",
+        "endpoint.describe_direct",
         rtk_env::failpoints::Action::Error,
     );
-    assert!(runtime.endpoint().space_info(group).await.is_err());
+    assert!(runtime.endpoint().space_info(direct).await.is_err());
     let up = api::completed(
         server
             .call::<ops::Up>(&UpRequest {
@@ -96,8 +98,8 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
             .await,
     );
     assert_eq!(runtime.ensure_solo().await.unwrap().0, solo);
-    rtk_env::failpoints::remove("endpoint.describe_group");
-    runtime.publish_space(group).await.unwrap();
+    rtk_env::failpoints::remove("endpoint.describe_direct");
+    runtime.publish_space(direct).await.unwrap();
     assert!(!up.embedded_broker);
     assert_eq!(up.principal, credential.statement.principal_id);
     let search = async || {
