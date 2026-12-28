@@ -28,7 +28,7 @@ pub(super) const ENTRIES: &[CapabilityDef] = &[
     CapabilityDef {
         id: SPACE_CONTROLS,
         kind: SpaceRequired,
-        semantics: "Shared space controls include admission-bound bridge departures, bridge sender positions at admission, device-key-bound secret offers, signed acceptance, transport key replacement, portable signed gift standing, creator-authorized relay, recipient refusal notices and the signed deployment declaration for replay of human reconciliation decisions, with call controls conditional on call.sframe. A control that may take something from somebody counts only if its signed header says so, and a member names the controls it went on without and takes copies of them (§23.4).",
+        semantics: "Shared space controls include admission-bound bridge departures, bridge sender positions at admission, device-key-bound secret offers, signed acceptance, transport key replacement, portable signed gift standing, creator-authorized relay, recipient refusal notices and the signed deployment declaration for replay of human reconciliation decisions, with call controls conditional on call.sframe. A control that may take something from somebody counts only if its signed header says so, and a member names the controls it went on without and takes copies of them. A revocation ends every grant of the same capability, a grant ends with the device key it stands under, a refused first derivative decision keeps its generation, and a workflow step begins by what every member holds (§6.6, §12.2, §12.9, §23.4).",
         bounds: &[],
         withdrawn: false,
     },
