@@ -1697,6 +1697,11 @@ where
                     op: rtk_broker::wire::ops::OWN_PINGS_RESULT.into(),
                     ..frame
                 },
+                Ok(body) if frame.is::<rtk_broker::wire::IdentityMembership>() => {
+                    let reply: rtk_broker::wire::IdentityMembershipAccepted =
+                        rtk_codec::from_slice(&body).ok()?;
+                    Frame::wrap(frame.corr, &reply).ok()?
+                }
                 Ok(body) => Frame { body, ..frame },
                 Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }).ok()?,
             }]);

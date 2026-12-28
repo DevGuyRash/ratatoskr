@@ -1853,6 +1853,111 @@ async fn the_custodians_question_survives_the_home_relay_and_partner_restart() {
     world.close([alice, bob]).await;
 }
 
+/// §7.11, §18.1. A sequencer's receipt that lacks the home's opening proves nothing to a custodian. A
+/// device keeps no such answer, and one that is stored all the same is replaced by a whole one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_incomplete_admission_receipt_is_replaced_before_the_custodian_needs_it() {
+    use rtk_broker::wire::{IdentityMembership, IdentityMembershipAccepted};
+    use rtk_proto::{Signed, admission::AdmissionReceipt};
+    const KEPT: &str = "identity-membership-upgraded";
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    bob.client.follow_partners().await.unwrap();
+    let peer = world.a_pki.broker.verifying_key();
+    let home = world.b_pki.broker.verifying_key();
+    let principal = bob.member.principal;
+    let feed = async |nonce| {
+        let query = rtk_proto::endpoint_feeds::FeedQuery {
+            nonce: [nonce; 32],
+            device: bob.member.device,
+            spaces: vec![space],
+            cursors: vec![],
+        };
+        let page = bob.client.custodian_feed(query).await.unwrap();
+        *page.admission.unwrap()
+    };
+    let store = || rusqlite::Connection::open(&bob.member.db).unwrap();
+    let kept = || -> Option<Signed<AdmissionReceipt>> {
+        let read = store().query_row(
+            "SELECT value FROM sdk_records WHERE kind=?1 AND key=?2",
+            rusqlite::params![KEPT, space.as_bytes()],
+            |row| row.get::<_, Vec<u8>>(0),
+        );
+        match read {
+            Ok(bytes) => Some(rtk_codec::from_slice(&bytes).unwrap()),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let proves = |receipt: &Signed<AdmissionReceipt>| {
+        rtk_proto::admission::verified(receipt, &home, &peer, principal, space)
+            .is_ok_and(|permission| permission.is_some())
+    };
+
+    // The background scan gets a receipt that both brokers signed, without the opening.
+    let certificate = bob.member.facts.chain[0].certificate.clone();
+    let (home_key, sequencer_key) = (world.b_pki.broker.clone(), world.a_pki.broker.clone());
+    let answered = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = answered.clone();
+    let now = bob.member.endpoint.now();
+    let faulty = world.b_pki.sqlite_broker();
+    faulty.answer(
+        rtk_broker::wire::ops::IDENTITY_MEMBERSHIP,
+        Box::new(move |_, _, frame| {
+            let asked: IdentityMembership = rtk_codec::from_slice(&frame.body).unwrap();
+            let validation = rtk_proto::admission::ValidatedAdmission {
+                home_nonce: None,
+                certificate: certificate.clone(),
+                permission: asked.permission,
+            };
+            let receipt = AdmissionReceipt {
+                validation: Signed::sign(validation, &home_key).unwrap(),
+                generation: rtk_types::Generation(1),
+                joined_at: rtk_types::Seq(1),
+                accepted_at: now,
+            };
+            let receipt = Signed::sign(receipt, &sequencer_key).unwrap();
+            *seen.lock().unwrap() = Some(receipt.clone());
+            Ok(rtk_codec::to_vec(&IdentityMembershipAccepted { receipt }).unwrap())
+        }),
+    );
+    let other = BrokerClient::start(bob.member.endpoint.clone(), faulty.connector());
+    other.connected(WAIT).await.unwrap();
+    let _ = bob.member.endpoint.sync_member_identities(&other).await;
+    other.close().await;
+    let incomplete = answered.lock().unwrap().take().expect("the scan asked");
+    assert!(!proves(&incomplete));
+    assert!(proves(&feed(61).await));
+    assert!(proves(&kept().unwrap()));
+
+    // An earlier build may have stored such a receipt. The feed replaces it, and so does the scan.
+    let plant = || {
+        let store = store();
+        store.busy_timeout(WAIT).unwrap();
+        let changed = store.execute(
+            "UPDATE sdk_records SET value=?3 WHERE kind=?1 AND key=?2",
+            rusqlite::params![
+                KEPT,
+                space.as_bytes(),
+                rtk_codec::to_vec(&incomplete).unwrap()
+            ],
+        );
+        assert_eq!(changed.unwrap(), 1);
+        assert!(!proves(&kept().unwrap()));
+    };
+    plant();
+    assert!(proves(&feed(62).await));
+    assert!(proves(&kept().unwrap()));
+    plant();
+    let endpoint = &bob.member.endpoint;
+    // A round that finds the list of spaces at its end begins it anew the next time.
+    for _ in 0..2 {
+        endpoint.sync_member_identities(&bob.client).await.unwrap();
+    }
+    assert!(proves(&kept().unwrap()));
+    world.close([alice, bob]).await;
+}
+
 #[cfg(target_os = "linux")]
 #[path = "../../rtk-bridges/tests/support/deployment.rs"]
 mod deployment;

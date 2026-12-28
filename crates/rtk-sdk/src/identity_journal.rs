@@ -123,6 +123,8 @@ pub(crate) fn unopposed_times(
 
 /// The controller set each principal's journal put in force here.
 const IN_FORCE: &str = "controllers-in-force";
+/// The proof of its own membership this device keeps for each space.
+const MEMBERSHIP_UPGRADED: &str = "identity-membership-upgraded";
 
 /// A journaled identity event and the sequencer's signed receipt for it: the copy each device
 /// keeps and the body of a broadcast notice.
@@ -2324,6 +2326,31 @@ impl Endpoint {
         Ok(rtk_broker::wire::IdentityMembership { permission })
     }
 
+    /// Whether `receipt` proves this device's membership of `space` to a custodian. One that the
+    /// checks refuse for any reason, a missing opening of the home among them, does not.
+    fn proves_membership(
+        ctx: &Ctx<'_>,
+        space: SpaceId,
+        receipt: &Signed<rtk_proto::admission::AdmissionReceipt>,
+    ) -> Result<bool> {
+        let peer = crate::sequencer::key(ctx, space)?;
+        let home = ctx.inner.trust.broker;
+        let checked =
+            rtk_proto::admission::verified(receipt, &home, &peer, ctx.principal()?, space);
+        Ok(matches!(checked, Ok(Some(permission)) if permission.device == ctx.inner.device))
+    }
+
+    /// The receipt kept for `space`, if it proves the membership. Any other counts as absent.
+    fn kept_admission(
+        ctx: &Ctx<'_>,
+        space: SpaceId,
+    ) -> Result<Option<Signed<rtk_proto::admission::AdmissionReceipt>>> {
+        match ctx.tx.get(MEMBERSHIP_UPGRADED, space.as_bytes())? {
+            Some(receipt) if Self::proves_membership(ctx, space, &receipt)? => Ok(Some(receipt)),
+            _ => Ok(None),
+        }
+    }
+
     /// The same upgrade as the background scan, on demand for a custodian
     /// whose first read precedes the scan. Never send an unrelated receipt.
     pub(crate) async fn custody_admission(
@@ -2331,27 +2358,8 @@ impl Endpoint {
         client: &BrokerClient,
         space: SpaceId,
     ) -> Result<Signed<rtk_proto::admission::AdmissionReceipt>> {
-        const KEY: &str = "identity-membership-upgraded";
         let held = self
-            .run(move |ctx| {
-                let home = ctx.inner.trust.broker;
-                let peer = crate::sequencer::key(ctx, space)?;
-                if let Some(receipt) = ctx
-                    .tx
-                    .get::<Signed<rtk_proto::admission::AdmissionReceipt>>(KEY, space.as_bytes())?
-                    && rtk_proto::admission::verified(
-                        &receipt,
-                        &home,
-                        &peer,
-                        ctx.principal()?,
-                        space,
-                    )?
-                    .is_some_and(|p| p.device == ctx.inner.device)
-                {
-                    return Ok(Some(receipt));
-                }
-                Ok(None)
-            })
+            .run(move |ctx| Self::kept_admission(ctx, space))
             .await?;
         if let Some(receipt) = held {
             return Ok(receipt);
@@ -2363,20 +2371,13 @@ impl Endpoint {
             client.request(&upgrade, SUBMIT_TIMEOUT).await?;
         self.run(move |ctx| {
             let receipt = accepted.receipt;
-            let peer = crate::sequencer::key(ctx, space)?;
             if receipt.statement.validation.statement.permission != upgrade.permission
-                || rtk_proto::admission::verified(
-                    &receipt,
-                    &ctx.inner.trust.broker,
-                    &peer,
-                    ctx.principal()?,
-                    space,
-                )?
-                .is_none()
+                || !Self::proves_membership(ctx, space, &receipt)?
             {
                 return Err(Outcome::SignatureInvalid.into());
             }
-            ctx.tx.put(KEY, space.as_bytes(), &receipt)?;
+            ctx.tx
+                .put(MEMBERSHIP_UPGRADED, space.as_bytes(), &receipt)?;
             ctx.tx
                 .delete("identity-membership-retry", space.as_bytes())?;
             Ok(receipt)
@@ -2410,9 +2411,7 @@ impl Endpoint {
                             crate::native_broker::PUBLISHED_SPACE,
                             record.space.as_bytes(),
                         )?
-                        || ctx
-                            .tx
-                            .exists("identity-membership-upgraded", record.space.as_bytes())?
+                        || Self::kept_admission(ctx, record.space)?.is_some()
                     {
                         continue;
                     }
@@ -2427,10 +2426,10 @@ impl Endpoint {
                 client.request(&upgrade, SUBMIT_TIMEOUT).await;
             self.run(move |ctx| {
                 if let Ok(accepted) = &result
-                    && accepted.receipt.verify(&crate::sequencer::key(ctx, space)?).is_ok()
                     && accepted.receipt.statement.validation.statement.permission == upgrade.permission
+                    && Self::proves_membership(ctx, space, &accepted.receipt)?
                 {
-                    ctx.tx.put("identity-membership-upgraded", space.as_bytes(), &accepted.receipt)?;
+                    ctx.tx.put(MEMBERSHIP_UPGRADED, space.as_bytes(), &accepted.receipt)?;
                     ctx.tx.delete("identity-membership-retry", space.as_bytes())?;
                 } else {
                     ctx.tx.put("identity-membership-retry", space.as_bytes(), &ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)))?;
