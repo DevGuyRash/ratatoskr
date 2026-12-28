@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![cfg(unix)]
 //! Recipient-owned notify registrations and optional-build refusals (PRD §17.6, §22.8, §25 E3).
 #[path = "support/ops_l_api.rs"]
