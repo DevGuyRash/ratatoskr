@@ -1769,6 +1769,28 @@ async fn a_renewal_waits_for_the_widening_it_renews() {
     t.close().await;
 }
 
+/// The key that signed a widening leaves Bob's controllers. Whoever confirmed the widening before keeps it
+/// through what he publishes later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_widening_stands_after_its_controller_left() {
+    let t = Unconfirmed::new(5171).await;
+    t.widens(DerivativeValue::Allow).await;
+    let key = rtk_proto::KeyMaterial::ExternalEd25519(t.external.verifying_key());
+    let change = rtk_proto::ControllerStatementBody::ControllerChange {
+        base_version: 2,
+        change: rtk_proto::ControllerSetChange::RemoveKey(key.id().unwrap()),
+        proposed_at: t.pki.now(),
+    };
+    let change = common::consent::as_it_reads(&t.bob, change);
+    common::consent::submits(&t.bob, &t.b, change).await;
+    t.alice.endpoint.sync_member_identities(&t.a).await.unwrap();
+    t.publishes(DerivativeValue::Allow).await;
+    for member in [&t.bob, &t.alice] {
+        assert_eq!(t.holds(member).await, (4, DerivativeValue::Allow, true));
+    }
+    t.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_widenings_and_a_withdrawn_bridge_end_alike_for_a_member_that_checks_them_later() {
     let t = Unconfirmed::new(5131).await;
