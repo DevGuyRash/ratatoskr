@@ -2470,3 +2470,101 @@ async fn an_offline_bridge_withdrawal_survives_a_general_refusal() {
     p.close().await;
     t.close().await;
 }
+
+/// Bob allowed everything, which his phone cannot check: there it is still refused. While the phone is
+/// away, Bob's controllers sign there that his messages may stay in the space, which takes back a part of
+/// what he allowed. The laptop renews the same decision meanwhile and gets the generation. What the phone's
+/// signed decision takes back ends in force all the same, and what it grants does not, whether the phone
+/// reads of the renewal before it sends or the decision was `underway` to the broker by then.
+async fn a_signed_decision_loses_its_generation(seed: u64, underway: bool) {
+    let clock = common::OffClock::default();
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let mut t = Unconfirmed::undecided_by(pki, seed).await;
+    t.publishes(DerivativeValue::Deny).await;
+    let (phone, p) = t.links(seed + 3).await;
+    t.widens(DerivativeValue::Allow).await;
+    t.phone_read(&phone).await;
+    p.close().await;
+    let narrower = DerivativeValue::WithinSpace;
+    let body = phone.endpoint.derivative_widening(t.space, narrower).await;
+    let signed = common::consent::as_it_reads(&phone, body.unwrap());
+    let lost = phone.endpoint.widen_derivative_consent(signed).await;
+    let lost = lost.unwrap();
+    let sealed = if underway {
+        phone.endpoint.outbox_batch(1).await.unwrap()
+    } else {
+        Vec::new()
+    };
+    clock.advance(rtk_types::DurationMs::from_mins(31));
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.renew_derivative_consent(&t.b).await.unwrap()
+    })
+    .await;
+    eventually(&t.alice.endpoint, || async {
+        t.holds(&t.alice).await == (3, DerivativeValue::Allow, false)
+    })
+    .await;
+    for (_, message) in sealed {
+        let taken = t.broker.sequence_raw(phone.device, message).await;
+        assert!(taken.is::<rtk_proto::SendAccepted>());
+    }
+    let p = common::consent::online(&t.broker, &phone).await;
+    let refused = p.wait_accepted(lost, WAIT).await.unwrap_err();
+    let expected = if underway {
+        rtk_types::Outcome::CasConflict
+    } else {
+        rtk_types::Outcome::PolicyDenied
+    };
+    assert_eq!(rtk_types::HasOutcome::outcome(&refused), expected);
+    for member in [&t.alice, &t.bob] {
+        eventually(&member.endpoint, || async {
+            t.holds(member).await.1 == DerivativeValue::WithinSpace
+        })
+        .await;
+    }
+    assert_eq!(t.holds(&phone).await.1, DerivativeValue::Deny);
+    p.close().await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_decision_that_read_of_another_takes_back_what_it_would_have() {
+    a_signed_decision_loses_its_generation(5311, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_decision_sequenced_after_another_takes_back_what_it_would_have() {
+    a_signed_decision_loses_its_generation(5321, true).await;
+}
+
+/// Bob's controllers sign on two devices at once that his decision is widened, on the laptop to
+/// everything and on the phone to the space. The phone's comes later. It took nothing back from what Bob
+/// had published then, so it takes nothing from what he opened since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_widening_that_took_nothing_back_narrows_nothing() {
+    use rtk_types::{HasOutcome, Outcome};
+    let mut t = Unconfirmed::undecided(5331).await;
+    t.publishes(DerivativeValue::Deny).await;
+    let (phone, p) = t.links(5334).await;
+    p.close().await;
+    let narrower = DerivativeValue::WithinSpace;
+    let body = phone.endpoint.derivative_widening(t.space, narrower).await;
+    let signed = common::consent::as_it_reads(&phone, body.unwrap());
+    let lost = phone.endpoint.widen_derivative_consent(signed).await;
+    let lost = lost.unwrap();
+    t.widens(DerivativeValue::Allow).await;
+    let p = common::consent::online(&t.broker, &phone).await;
+    let refused = p.wait_accepted(lost, WAIT).await.unwrap_err().outcome();
+    assert!(matches!(
+        refused,
+        Outcome::PolicyDenied | Outcome::CasConflict
+    ));
+    let thread = phone.endpoint.space_info(t.space).await.unwrap();
+    let after = (phone.endpoint).send_text(t.space, thread.main_thread, "after it".into());
+    t.phone_sent(&phone, &p, after.await.unwrap()).await;
+    for member in [&t.alice, &t.bob] {
+        assert_eq!(t.holds(member).await, (2, DerivativeValue::Allow, false));
+    }
+    p.close().await;
+    t.close().await;
+}

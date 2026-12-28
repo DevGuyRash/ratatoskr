@@ -268,15 +268,18 @@ pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<b
 /// A tightening must reach the export boundary within `consent-freshness` plus synchronization time,
 /// so what `lost` narrows is published again at the next generation: the narrower value of the two,
 /// and only the bridge attachments both name. A loosening is not carried forward; its author learns
-/// it lost (`cas-conflict`). Where several devices carry the same one, the first to be sequenced
+/// it lost (`cas-conflict`). So does the author of a signed widening that also takes something back: that
+/// part alone is published again. One that said it takes nothing back meant to narrow nothing, whatever
+/// was opened since. Where several devices carry the same one, the first to be sequenced
 /// counts. Returns whether the tightening was published again.
 pub(crate) fn carry_lost_tightening(
     ctx: &mut Ctx<'_>,
     thread: ThreadId,
+    name: &str,
     lost: &[u8],
 ) -> Result<bool> {
-    let lost: rtk_policy::ConsentProjection = rtk_codec::from_slice(lost)?;
-    if undecided(&lost) {
+    let (lost, widening) = publication(name, lost)?;
+    if undecided(&lost) || widening.is_some_and(|widening| !widening.takes_back) {
         return Ok(false);
     }
     let Some(held) = last_published(ctx, lost.space, lost.principal)? else {
@@ -285,7 +288,12 @@ pub(crate) fn carry_lost_tightening(
     if !takes_back(&lost, &held) {
         return Ok(false);
     }
-    let next = latest_to_follow(ctx, lost.space, lost.principal)?
+    let latest = latest_to_follow(ctx, lost.space, lost.principal)?;
+    // What cannot leave the queue yet is checked again and again, and carried once.
+    if (latest.as_ref()).is_some_and(|latest| latest.cg > lost.cg && !takes_back(&lost, latest)) {
+        return Ok(true);
+    }
+    let next = latest
         .map_or(held.cg, |latest| latest.cg.max(held.cg))
         .max(lost.cg)
         .checked_add(1)
@@ -471,6 +479,15 @@ pub(crate) fn generation_seen(
         hold(ctx, &proof)?;
     }
     Ok(())
+}
+
+/// Whether the generation of the publication in `bytes` was taken when it was sequenced. If not, it took
+/// back for everybody what it no longer allows, although it was refused ([`generation_seen`]).
+pub(crate) fn outrun(ctx: &Ctx<'_>, name: &str, bytes: &[u8]) -> Result<bool> {
+    let (lost, _) = publication(name, bytes)?;
+    let (space, author) = (lost.space, lost.principal);
+    let held = recorded_projection(ctx.tx, space, author)?;
+    Ok(held.is_some_and(|held| lost.cg <= held.cg))
 }
 
 /// Take the publication in `bytes`, sequenced after what this endpoint holds of its author, and hold what
@@ -2626,7 +2643,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
         if widens(&next, &held) || restores(ctx, &next, &held)? {
             // Carry any withdrawal without restoring the value or a bridge.
             let thread = crate::space::load(ctx.tx, next.space)?.main_thread;
-            carry_lost_tightening(ctx, thread, body)?;
+            carry_lost_tightening(ctx, thread, name, body)?;
             return Err(Outcome::PolicyDenied.into());
         }
         return Ok(());
@@ -2634,7 +2651,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
     if let Payload::Control(ControlPayload::Domain { name, body }) = payload
         && name == WIDENING_CONTROL
     {
-        // Do not send a decision whose base another device already replaced.
+        // Do not send a decision whose base another device already replaced, only what it takes back.
         let Widening {
             projection,
             decision,
@@ -2648,7 +2665,11 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
             {
                 Ok(())
             }
-            _ => Err(Outcome::PolicyDenied.into()),
+            _ => {
+                let thread = crate::space::load(ctx.tx, projection.space)?.main_thread;
+                carry_lost_tightening(ctx, thread, name, body)?;
+                Err(Outcome::PolicyDenied.into())
+            }
         };
     }
     let Payload::External(value) = payload else {
