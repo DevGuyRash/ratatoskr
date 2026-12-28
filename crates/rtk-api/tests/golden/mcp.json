@@ -7319,8 +7319,8 @@
           "properties": {
             "at_authority": {
               "default": false,
-              "type": "boolean",
-              "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline."
+              "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline.",
+              "type": "boolean"
             },
             "expires": {
               "$ref": "#/$defs/Timestamp",
@@ -7500,8 +7500,8 @@
       "properties": {
         "at_authority": {
           "default": false,
-          "type": "boolean",
-          "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline."
+          "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline.",
+          "type": "boolean"
         },
         "expires": {
           "$ref": "#/$defs/Timestamp",

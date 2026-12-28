@@ -146,7 +146,7 @@
   "backup.create": {
     "outcomes": "e2619f2f304d7b1c34d32781206f439102a2e70b2dd008fc2202a3becf3ca9bd",
     "request": "9207f4435efa1d207012a813f3b1ca6e89fb6b7d6f8838ed62849debd657fb8e",
-    "response": "6a0e327fbae06815db389b74268643e31086435fad6c7d654b5d4d0f720c3980",
+    "response": "930aa70b6cfbeb5a2d2fc2761a43b9dc87bad9a35da9ff72bebce5fd6090bad6",
     "schema": "cli.json.backup.create/2"
   },
   "backup.read": {
@@ -158,7 +158,7 @@
   "backup.restore": {
     "outcomes": "cdfc26df96f1be4dc5263058270f19ad3a3c371b8b72171896b47d293cd7da91",
     "request": "643f345887885c4e72bb3fe6d0eebfa026b573d527f4ed0be105305c4ac29909",
-    "response": "6bb1e8d2888fd24740463fc7fddb1f1f1759773379f9735edfdd24e6170265b9",
+    "response": "b9843d2fa2cfb6c2d2927f2fd0475743631c4527d4905fc0944210ee7bff03c2",
     "schema": "cli.json.backup.restore/2"
   },
   "blob.read": {
