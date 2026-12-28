@@ -410,9 +410,8 @@ fn judge_item(
     sender: &DeviceCertificate,
     boundary: Boundary,
 ) -> std::result::Result<Judged, Rejection> {
-    if crate::state_control::takes_away(&opened.body().payload)
-        && opened.header().statement.op_class != OpClass::Control
-    {
+    let header = &opened.header().statement;
+    if crate::state_control::hides_what_it_takes(header, &opened.body().payload) {
         return Err(Rejection::Step(3, Outcome::HeaderMismatch));
     }
     // A control of the space's own state is judged where it is applied, by the control and the

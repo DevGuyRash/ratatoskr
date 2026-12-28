@@ -433,22 +433,18 @@ pub(crate) fn generation_seen(
     space: SpaceId,
     sender: PrincipalId,
     header: &rtk_proto::SignedHeader,
-    body: &SealedBody,
+    sealed: &SealedBody,
 ) -> Result<()> {
-    let Payload::Control(ControlPayload::Domain { name, body }) = &body.payload else {
+    let Payload::Control(ControlPayload::Domain { name, body }) = &sealed.payload else {
         return Ok(());
     };
     if name != CONSENT_CONTROL && name != WIDENING_CONTROL {
         return Ok(());
     }
-    // One that is void by its header changes nothing: whoever has only that ignores it.
-    let statement = &header.statement;
-    if crate::state_control::names_its_end(statement)
-        || !crate::state_control::is_for_all(
-            &statement.audience,
-            &crate::space::roster(ctx, space)?,
-        )
-    {
+    // One that is void by its form changes nothing. Who has only the header ignores it, and the other
+    // members refuse some of them before they come here.
+    let roster = crate::space::roster(ctx, space)?;
+    if crate::state_control::check_form(header, sealed, &roster).is_err() {
         return Ok(());
     }
     let Ok((refused, widening)) = publication(name, body) else {
@@ -462,7 +458,7 @@ pub(crate) fn generation_seen(
         {
             let cg = refused.cg;
             let mut narrow = held;
-            if statement.op_class == rtk_types::OpClass::Control {
+            if header.statement.op_class == rtk_types::OpClass::Control {
                 let kept = &refused.bridge_attachments;
                 narrow.bridge_attachments.retain(|held| kept.contains(held));
                 if breadth(refused.value) < breadth(narrow.value) {

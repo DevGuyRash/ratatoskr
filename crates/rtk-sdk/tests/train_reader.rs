@@ -742,9 +742,9 @@ async fn a_decision_that_is_refused_for_its_form_changes_nothing_for_its_author_
     for member in [&bob, &mirror] {
         introduce(member, &carol).await;
     }
-    join(&pki, &bob, &b, &carol, space).await;
     let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
     c.connected(WAIT).await.unwrap();
+    join(&pki, &bob, &b, &carol, space).await;
     eventually(&carol.endpoint, || async {
         let info = carol.endpoint.space_info(space).await.unwrap();
         info.confirmation == rtk_sdk::StateConfirmation::Confirmed

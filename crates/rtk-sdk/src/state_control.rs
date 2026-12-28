@@ -225,9 +225,17 @@ pub(crate) fn is_for_all(audience: &Audience, roster: &[DeviceCertificate]) -> b
     }
 }
 
+/// Whether `payload` takes something away and `header` does not say it. The sequencer orders commits
+/// against such controls by their headers (`rtk_broker::wire::CommitBasis`), and a member that never reads
+/// one learns from its header that it lacks it.
+pub(crate) fn hides_what_it_takes(header: &rtk_proto::PublicHeader, payload: &Payload) -> bool {
+    takes_away(payload) && header.op_class != rtk_types::OpClass::Control
+}
+
 /// Every member receives the control, for as long as the space keeps anything, and it says nothing
-/// beside itself that a member could judge by its own history.
-fn check_form(
+/// beside itself that a member could judge by its own history. What is refused for this changes nothing
+/// for anybody, its sender included.
+pub(crate) fn check_form(
     header: &SignedHeader,
     body: &SealedBody,
     roster: &[DeviceCertificate],
@@ -237,6 +245,8 @@ fn check_form(
         return Err(Outcome::PolicyDenied.into());
     }
     if names_its_end(header)
+        || hides_what_it_takes(header, &body.payload)
+        || body.payload.kind() != header.kind
         || body.reply_to.is_some()
         || body.quote.is_some()
         || body.reply_depth != 0
@@ -264,11 +274,6 @@ pub(crate) fn apply(
     let (name, bytes) = of(&body.payload).ok_or(Outcome::Malformed)?;
     let roster = space::roster(ctx, space)?;
     check_form(header, body, &roster)?;
-    // The sequencer orders commits against these by their headers (`rtk_broker::wire::CommitBasis`), and
-    // a member that never reads one learns from its header that it lacks it.
-    if takes_away(&body.payload) && header.statement.op_class != rtk_types::OpClass::Control {
-        return Err(Outcome::HeaderMismatch.into());
-    }
     let author = Author::of(&roster, header.statement.sender_device)?;
     // Of the space's own state a guest changes nothing but its own stay (§13.5). An anchor is
     // among what it does not send: whoever found a link's URL would otherwise settle what a
