@@ -1913,7 +1913,7 @@ impl EndpointRuntime {
         if self.endpoint.startup_state() == rtk_sdk::StartupState::Synchronizing {
             // Publication is idempotent and does not advance a ratchet. The comparison needs
             // the broker roster even for a locally created space whose first publication failed.
-            self.publish_broker_spaces(client).await?;
+            self.publish_broker_spaces(client, None).await?;
             // Generation zero has never advanced an outbound ratchet. Finish an interrupted
             // first publication/registration before comparing it; registering zero cannot
             // lower the broker's existing generation high-water mark. Every nonzero generation
@@ -1942,12 +1942,12 @@ impl EndpointRuntime {
                 ));
             }
         }
-        if !self.is_service().await?
-            && let Err(error) = self.ensure_solo().await
-        {
-            tracing::warn!(%error, "solo unavailable during attach, retry with up");
-        }
-        self.publish_broker_spaces(client).await?;
+        let required = if self.is_service().await? {
+            None
+        } else {
+            Some(self.ensure_solo().await?.0)
+        };
+        self.publish_broker_spaces(client, required).await?;
         rtk_env::failpoint!("daemon.after_space_publication").map_err(domain)?;
         // Try startup replay before accepting new effects (§4.6). A broker with stale feeds
         // must remain connected for catch-up and cursor reads; the SDK keeps execution
@@ -1995,7 +1995,12 @@ impl EndpointRuntime {
         Ok(())
     }
 
-    async fn publish_broker_spaces(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
+    async fn publish_broker_spaces(
+        &self,
+        client: &rtk_sdk::BrokerClient,
+        required: Option<rtk_types::SpaceId>,
+    ) -> Result<()> {
+        let mut result = Ok(());
         for space in self.endpoint.spaces().await.map_err(domain)? {
             match self.endpoint.publish_space(client, space).await {
                 // The space exists there, and this device is no member of it any more: it was
@@ -2003,13 +2008,17 @@ impl EndpointRuntime {
                 Err(error) if error.outcome() == Outcome::PolicyDenied => {
                     tracing::warn!(%space, "the broker knows a space this device is no member of");
                 }
+                // Try the rest even if the solo that up must return failed.
+                Err(error) if required == Some(space) => {
+                    result = Err(assembly(error, "solo space publication"));
+                }
                 Err(error) => {
                     tracing::warn!(%space, outcome = %error.outcome(), "space publication failed, retry on next attach");
                 }
                 Ok(()) => {}
             }
         }
-        Ok(())
+        result
     }
 
     /// Keep the name this principal gives itself. It stays on this device: the directory shows it
