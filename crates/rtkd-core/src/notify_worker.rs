@@ -228,7 +228,8 @@ async fn deliver<G: Gate + 'static>(
         registration,
     )
     .await
-    .map_err(|error| Error::refused(error.outcome(), "notify registration"))?;
+    .map_err(|error| Error::refused(error.outcome(), "notify registration"))?
+    .for_endpoint(runtime.endpoint());
     let handle = registration
         .config()
         .credential

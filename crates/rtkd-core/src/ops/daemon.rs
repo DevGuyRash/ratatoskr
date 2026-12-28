@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Shutdown of the endpoint supervisor is owned by `rtkd run`, never by a detached task.
 #[derive(Clone)]
 pub struct Lifecycle {
+    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+    pub(crate) approvals: crate::secret_run::implementation::PendingApprovals,
     endpoint_running: Arc<AtomicBool>,
+    veiled_available: Arc<AtomicBool>,
     custody_failure: Arc<std::sync::Mutex<Option<String>>>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub(super) reminders: Arc<tokio::sync::Notify>,
@@ -16,7 +19,10 @@ pub struct Lifecycle {
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
+            #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+            approvals: Default::default(),
             endpoint_running: Arc::new(AtomicBool::new(true)),
+            veiled_available: Default::default(),
             custody_failure: Default::default(),
             shutdown: Default::default(),
             reminders: Default::default(),
@@ -31,6 +37,10 @@ impl Lifecycle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(super) fn veiled_unavailable(&self) -> bool {
+        !self.veiled_available.load(Ordering::Acquire)
     }
 
     /// Whether veiled use is unavailable. Only the installation's own
@@ -59,7 +69,7 @@ impl Lifecycle {
             .custody_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match result {
+        let unavailable = match result {
             Ok(info) => {
                 if failure.take().is_some() {
                     tracing::info!(target: "rtk_service", "custodian available again");
@@ -81,7 +91,9 @@ impl Lifecycle {
                 }
                 true
             }
-        }
+        };
+        self.veiled_available.store(!unavailable, Ordering::Release);
+        unavailable
     }
 
     pub(super) fn require_endpoint(&self) -> Result<()> {

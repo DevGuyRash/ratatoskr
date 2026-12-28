@@ -123,11 +123,25 @@ impl DispatchContext {
         let keeping = async {
             let mut changes = endpoint.endpoint().changes();
             let mut told = crate::secret_ends::Told::new();
+            let mut child = None;
             let mut refreshed: Option<tokio::time::Instant> = None;
             while !stop.is_cancelled() {
-                if refreshed.is_none_or(|at| at.elapsed() >= ROUND) {
+                let current = match &custodian {
+                    crate::custody::CustodianPeer::Local(role) => Some(role.state()),
+                    #[allow(unreachable_patterns)]
+                    _ => None,
+                };
+                if current != child || refreshed.is_none_or(|at| at.elapsed() >= ROUND) {
                     refreshed = Some(tokio::time::Instant::now());
-                    crate::secret_ends::next_round(&mut told);
+                    crate::secret_ends::next_round(
+                        &mut told,
+                        current == child
+                            && matches!(
+                                current,
+                                Some(crate::supervisor::RoleState::Running { .. })
+                            ),
+                    );
+                    child = current;
                 }
                 if let Err(error) =
                     crate::secret_ends::settle(&self, &endpoint, &custodian, &mut told).await
@@ -410,14 +424,25 @@ async fn receive_one(
 ) -> Result<()> {
     let sdk = endpoint.endpoint();
     let message = given.message;
+    // A confined cell accepts this gift on first use. Keep its receipt
+    // pending until that acceptance is recorded.
+    let unused = || -> Result<bool> {
+        Ok(at_first_use(endpoint, custodian, given.gift.creator)
+            && secret_state::load_received(&context.state_dir, given.gift.handle)?
+                .is_some_and(|r| r.accepted && r.message == message && !r.facts.held_before))
+    };
+    // Decide from local state alone: refreshing the feeds reports a change of
+    // the endpoint, which would start this round again at once.
+    if unused()? {
+        let standing = sdk.secret_standing(given.gift).await.map_err(domain)?;
+        if matches!(standing, rtk_sdk::SecretStanding::Ended(_)) {
+            sdk.secret_handed_over(message).await.map_err(domain)?;
+        }
+        return Ok(());
+    }
     match accept(context, endpoint, custodian, given.gift, message).await {
         Ok(held) => {
-            if at_first_use(endpoint, custodian, given.gift.creator)
-                && secret_state::load_received(&context.state_dir, held)?
-                    .is_some_and(|r| r.message == message && !r.facts.held_before)
-            {
-                // A confined cell accepts this gift on first use. Keep its
-                // receipt pending until that acceptance is recorded.
+            if unused()? {
                 return Ok(());
             }
             sdk.secret_accepted(given).await.map_err(domain)?;

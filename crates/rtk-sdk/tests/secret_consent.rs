@@ -162,6 +162,90 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
 /// The recipient's manifest decides.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recipient_refuses_by_its_own_rule() {
+    recipient_refuses(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_cannot_authorize_a_fresh_secret_offer() {
+    recipient_refuses(true).await;
+}
+
+/// An answer held from before counts no more, even if its recipient cannot be asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_ends_an_acceptance_already_held() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7221, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7222, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    for client in [&creators, &agents] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, &creator, &creators, &[&agent]).await;
+    let offered = secret(&creator, 11, 1, MraClass::Mra1);
+    let given = ask(&creators, space, &agent, offered.clone(), WAIT).await;
+    assert!(given.unwrap().acceptance.is_some());
+    agents.close().await;
+    creator.withdraw_manifest(&pki).await;
+    assert_eq!(
+        ask(&creators, space, &agent, offered, SILENCE).await,
+        Err(Outcome::CapabilityWithdrawn {
+            id: "consent.manifest".parse().unwrap()
+        })
+    );
+    creators.close().await;
+}
+
+/// A signed acceptance that still waits in the outbox does not leave after the withdrawal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_stops_a_queued_acceptance() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7231, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7232, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    for client in [&creators, &agents] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, &creator, &creators, &[&agent]).await;
+    agents.close().await;
+    let offered = secret(&creator, 12, 1, MraClass::Mra1);
+    assert_eq!(
+        ask(&creators, space, &agent, offered.clone(), SILENCE).await,
+        Err(Outcome::PolicyInputStale),
+        "the offer waits for the agent"
+    );
+    // Close the asker too: every refused send from here on is the agent's.
+    creators.close().await;
+    let before = broker.send_attempts();
+    broker.overload_for(100, rtk_types::DurationMs::from_secs(5));
+    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    agents.connected(WAIT).await.unwrap();
+    eventually(&agent.endpoint, || async {
+        broker.send_attempts() > before
+    })
+    .await;
+    agent.withdraw_manifest(&pki).await;
+    broker.overload_sends(0, false);
+    // The statement of the withdrawal follows the answer in the agent's outbox.
+    let accepted = broker.accepted();
+    eventually(&agent.endpoint, || async { broker.accepted() > accepted }).await;
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    creators.connected(WAIT).await.unwrap();
+    assert_eq!(
+        ask(&creators, space, &agent, offered, SILENCE).await,
+        Err(Outcome::PolicyInputStale),
+        "no acceptance arrived"
+    );
+    creators.close().await;
+    agents.close().await;
+}
+
+async fn recipient_refuses(withdraw: bool) {
     let pki = system_pki();
     let broker = pki.sqlite_broker();
     let creator = Member::enroll(&pki, 7211, PrincipalKind::Human).await;
@@ -180,7 +264,11 @@ async fn a_recipient_refuses_by_its_own_rule() {
             .refusal
     };
     assert_eq!(answer(secret(&creator, 1, 3, MraClass::Mra1)).await, None);
-    common::refuse_secrets(&pki, &agent).await;
+    if withdraw {
+        agent.withdraw_manifest(&pki).await;
+    } else {
+        common::refuse_secrets(&pki, &agent).await;
+    }
     assert_eq!(
         answer(secret(&creator, 4, 1, MraClass::Mra1)).await,
         Some(Outcome::DeclinedByRecipientPolicy)

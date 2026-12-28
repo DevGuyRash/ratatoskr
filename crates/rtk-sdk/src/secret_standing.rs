@@ -536,7 +536,7 @@ impl Endpoint {
             let record = crate::space::load(ctx.tx, space)?;
             let burn = policy_burn(expires);
             crate::space_management::check_send(&record, &burn)?;
-            let envelope = crate::outbox::send_envelope(ctx, &record, record.main_thread, None)?;
+            let envelope = crate::outbox::send_envelope(ctx.tx, &record, record.main_thread, None)?;
             rtk_retention::policy::check_send(&envelope, &burn, ctx.now)?;
             Ok(burn)
         })

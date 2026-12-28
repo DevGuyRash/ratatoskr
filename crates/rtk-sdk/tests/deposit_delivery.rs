@@ -19,6 +19,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+use tokio::sync::oneshot;
 use world::*;
 
 const REFUSE_SENDS: &str = "broker.before_send_commit";
@@ -261,6 +262,68 @@ async fn a_lost_notice_acknowledgment_does_not_repeat_the_deposit() {
     .await;
     assert!(client.abandoned_deposits().await.unwrap().is_empty());
     assert_eq!(notices(&world, space).await, 1);
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// Holds what a space sequences next between its commit and its delivery, until released.
+fn hold_fanout() -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (entered, held) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    failpoints::pause_once("broker.before_fanout", async move {
+        let _ = entered.send(());
+        let _ = released.await;
+    });
+    (held, release)
+}
+
+/// The broker refuses the acceptance of a receiver it removed, so nothing was redeemed, however late
+/// the receiver learns why: what its custodian holds is nobody's and has to go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposit_accepted_after_an_unnoticed_removal_is_given_up() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let (world, _clock) = passing_world().await;
+    let space = bare_space(&world).await;
+    let (bob, client) = second_member(&world, space, 322).await;
+    let_create_links(&world, space, &bob).await;
+    let (link, mut found) = waiting_secrets(&world, (&bob, &client), space, 1).await;
+    // The broker sequences the removal and tells no member of it yet. What Alice had queued
+    // before it goes first.
+    let alice = &world.alice.endpoint;
+    let (mut held, mut release) = hold_fanout();
+    alice.remove_device(space, bob.device).await.unwrap();
+    world.client.flush();
+    loop {
+        tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
+        if client.link_get(space, link, world.origin()).await.is_err() {
+            break;
+        }
+        let next = hold_fanout();
+        release.send(()).unwrap();
+        (held, release) = next;
+    }
+    client
+        .take_secret_deposit(
+            found.remove(0),
+            "token".into(),
+            ProposalId::from_bytes([4; 16]),
+        )
+        .await
+        .unwrap();
+    let state = bob.endpoint.space_info(space).await.unwrap().state;
+    assert_ne!(state, rtk_sdk::SpaceState::Removed);
+    assert_eq!(client.unannounced_deposits().await.unwrap().len(), 1);
+    release.send(()).unwrap();
+    common::eventually(&bob.endpoint, || async {
+        let state = bob.endpoint.space_info(space).await.unwrap().state;
+        state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    client.advance_deposits().await.unwrap();
+    assert_eq!(client.abandoned_deposits().await.unwrap().len(), 1);
+    assert!(client.unannounced_deposits().await.unwrap().is_empty());
+    let info = world.client.link_get(space, link, world.origin()).await;
+    assert_eq!(info.unwrap().redemptions, 0);
     client.stop().await.ok();
     shutdown(world).await;
 }

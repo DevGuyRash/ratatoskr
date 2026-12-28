@@ -2476,8 +2476,43 @@ async fn a_rotated_custodian_key_keeps_a_secret_that_was_never_used() {
     let (handle, proposal) = fixture.import(&canary).await;
     let confirmation = fixture.confirm(&proposal).await;
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let state = fixture.daemon.state.path();
+    let token =
+        rtk_ipc::BearerToken::from_authorization(fixture.daemon.authorization.clone()).unwrap();
+    let mut agents = Vec::new();
+    for name in ["first", "second"] {
+        let agent = rtkd_core::api::named_local_agent(
+            &state.join("api/rtkd.sock"),
+            rtk_ipc::current_user_id(),
+            &token,
+            name,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        agents.push((
+            agent.principal,
+            rtkd_core::api::agent_directory(state, name).unwrap(),
+        ));
+    }
+    // Place the only sealed copy in the first agent's directory. The second
+    // agent must block rotation while its records cannot be enumerated.
+    let records = state.join("secret-policies");
+    let other = agents[0].1.join("secret-policies");
+    let broken = agents[1].1.join("secret-policies");
+    std::fs::rename(&records, &other).unwrap();
+    std::fs::write(&broken, []).unwrap();
+    let (_, refused) = fixture.daemon.cli(&["custodian", "rotate"], None).await;
+    assert_ne!(refused["reply"]["status"], "completed", "{refused}");
+    assert!(
+        refused.to_string().contains(&agents[1].0.to_string()),
+        "{refused}"
+    );
+    std::fs::remove_file(broken).unwrap();
     let (_, rotated) = fixture.daemon.cli(&["custodian", "rotate"], None).await;
     assert_eq!(rotated["reply"]["status"], "completed", "{rotated}");
+    std::fs::rename(other, records).unwrap();
     fixture.restart(None).await;
     let used = use_once(&fixture, handle).await;
     assert!(ran(&used), "{used}");
@@ -4781,6 +4816,16 @@ async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_t
     fixture
         .grant_own_rights(space, &["secret:create", "secret:use"])
         .await;
+    let (_, reviewer) = fixture
+        .daemon
+        .cli(&["--agent", "reviewer", "up"], None)
+        .await;
+    let principal = reviewer["reply"]["result"]["principal"].as_str().unwrap();
+    let (_, invited) = fixture
+        .daemon
+        .cli(&["invite", &space.to_string(), principal], None)
+        .await;
+    assert_eq!(invited["reply"]["result"]["accepted"], true, "{invited}");
     let (handle, proposal) = fixture
         .import_with(&canary, |metadata| {
             metadata["space"] = serde_json::json!(space);
@@ -4839,7 +4884,43 @@ async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_t
     .await
     .unwrap_or_else(|_| panic!("the use is named: {answer:?}"));
 
-    let (_, response) = fixture.daemon.cli(&arguments, None).await;
+    // Naming the use does not waive the swarm's E3 approval.
+    let approve = async {
+        let question = loop {
+            let (_, inbox) = fixture
+                .daemon
+                .cli(&["--agent", "reviewer", "inbox"], None)
+                .await;
+            if let Some(row) = inbox["reply"]["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| {
+                    row["kind"] == "approval-request" && row["content"]["operation"] == "secret.use"
+                })
+            {
+                break row["message"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        };
+        assert_eq!(fixture.api.authorized(), 0);
+        let decision = serde_json::json!({"message": question, "decision": "approve"}).to_string();
+        let (_, answer) = fixture
+            .daemon
+            .cli(
+                &[
+                    "--agent", "reviewer", "approval", "decide", "--args", &decision,
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(answer["reply"]["outcome"], "durably-queued", "{answer}");
+    };
+    let ((_, response), approved) = tokio::join!(
+        fixture.daemon.cli(&arguments, None),
+        tokio::time::timeout(support::WAIT, approve)
+    );
+    approved.unwrap();
     let run: RunResult = serde_json::from_value(response["reply"]["result"].clone())
         .unwrap_or_else(|_| panic!("a confined tool: {response}"));
     assert_eq!(run.enforcement, rtk_types::EnforcementClass::X2);

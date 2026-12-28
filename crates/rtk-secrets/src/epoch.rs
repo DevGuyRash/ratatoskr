@@ -144,6 +144,10 @@ impl VerifierState {
     pub fn halted(&self) -> bool {
         self.halted
     }
+    /// How many members a quorum needs in the current regime.
+    pub fn threshold(&self) -> usize {
+        self.set.threshold
+    }
     fn check_quorum(&self, proof: Option<&QuorumEvidence>, command: [u8; 32]) -> Result<()> {
         if self.halted {
             return Err(Error::policy("verifier halted: conflicting anchors"));

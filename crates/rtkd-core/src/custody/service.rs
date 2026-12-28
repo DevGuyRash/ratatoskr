@@ -487,7 +487,7 @@ impl ServicePeer {
     }
 
     /// The classes this installation provides now, with the reason when SC-2 is not among them.
-    /// `veiled_unavailable` is the custodian's own report at start.
+    /// `veiled_unavailable` is the custodian's most recent report.
     pub async fn classes(&self, veiled_unavailable: bool) -> Result<rtk_api::dto::ClassReport> {
         use crate::platform::{
             ClassContext, Custody, HostProbe, InstallType, Platform, class_report, classify,

@@ -52,8 +52,16 @@ pub(crate) async fn require_path(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
     clause: &UseClause,
+    budget: rtk_secrets::budget::BudgetMode,
     path: rtk_types::EnforcementClass,
 ) -> Result<()> {
+    endpoint
+        .require_mechanisms(crate::ops::withdrawal::use_mechanisms(
+            &clause.form,
+            budget,
+        )?)
+        .await
+        .map_err(crate::ops::domain)?;
     require_member(endpoint, space).await?;
     let limits = endpoint
         .secret_delivery_constraints(space)
@@ -234,7 +242,14 @@ impl BoundUses {
             matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }),
         )?;
         crate::secret_ends::require_standing(&runtime, record.gift).await?;
-        require_path(endpoint, record.space, clause, context.classes.enforcement).await?;
+        require_path(
+            endpoint,
+            record.space,
+            clause,
+            record.policy.budget.mode,
+            context.classes.enforcement,
+        )
+        .await?;
         self.hold(gate, handle, &record).await?;
         if let Err(error) = crate::secret_reception::carry_feed(
             &runtime,

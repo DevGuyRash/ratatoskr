@@ -43,6 +43,24 @@ pub(super) async fn dispatch(
         (OperationId::Rehearse, Request::Rehearse(_)) => {
             unavailable(operation, "rehearsal harness is linked by the CLI surface")
         }
+        (OperationId::StateList, Request::StateList(input)) => {
+            let offset = super::thread::offset(&input)?;
+            let (rows, more) = context
+                .endpoint()?
+                .endpoint()
+                .followed_register_slice(input.space, offset, input.limit as usize)
+                .await
+                .map_err(domain)?;
+            let next_cursor = (more > 0).then(|| offset.saturating_add(rows.len()).to_string());
+            let items = rows
+                .into_iter()
+                .map(|row| rtk_api::dto::FollowedRegisterRef {
+                    space: row.space,
+                    register: row.register,
+                })
+                .collect();
+            crate::api::completed(operation, rtk_api::dto::Page { items, next_cursor })
+        }
         (OperationId::StateRead, Request::StateRead(input))
         | (OperationId::StateWatch, Request::StateWatch(input)) => {
             let endpoint = context.endpoint()?;
@@ -115,6 +133,21 @@ pub(super) async fn dispatch(
         }
         _ => unavailable(operation, "diagnostic operation mismatch"),
     }
+}
+
+/// Scope the observation to this read. An absent or unreachable custodian gives no evidence.
+pub(super) async fn diagnostic_endpoint(
+    context: &DispatchContext,
+    endpoint: &rtk_sdk::Endpoint,
+) -> rtk_sdk::Endpoint {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let mut quorum = None;
+    if let Some(peer) = &context.custodian
+        && let Ok(GateAnswer::VQuorum(holds)) = peer.gate(GateCall::VQuorum).await
+    {
+        quorum = Some(holds);
+    }
+    endpoint.with_v_quorum(quorum)
 }
 
 async fn preflight(
@@ -207,8 +240,8 @@ async fn preflight_endpoint(
         return replay();
     };
     let copying = !draft.copies.is_empty();
-    let Some((preview, evaluated)) = runtime
-        .endpoint()
+    let Some((preview, evaluated)) = diagnostic_endpoint(context, runtime.endpoint())
+        .await
         .preview_submission(
             draft.compose,
             draft.copies,
@@ -261,7 +294,7 @@ async fn explain(
     } else {
         None
     };
-    let missing = if let rtk_api::dto::ExplainTarget::Message(message) = &target {
+    let mut missing = if let rtk_api::dto::ExplainTarget::Message(message) = &target {
         endpoint.message_trace(*message).await.map_err(domain)?;
         super::security::synchronize(&runtime, &[message.space]).await
     } else {
@@ -598,6 +631,10 @@ async fn explain(
             }
             crate::api::completed(operation, result)?
         }
+        rtk_api::dto::ExplainTarget::Bound(rtk_types::Param::VQuorum) => {
+            let observed = diagnostic_endpoint(context, endpoint).await;
+            explain_endpoint(operation, input.clone(), &observed, evidence).await?
+        }
         _ => explain_endpoint(operation, input.clone(), endpoint, evidence).await?,
     };
     if matches!(
@@ -673,12 +710,6 @@ async fn explain(
         }
         .await;
         let result = &mut value["reply"]["result"];
-        if result["unknown"].is_null() && (!missing.is_empty() || entries.is_err()) {
-            result["unknown"] = serde_json::json!([]);
-        }
-        if let Some(unknown) = result["unknown"].as_array_mut() {
-            unknown.extend(missing.into_iter().map(Value::String));
-        }
         match entries {
             Ok(entries) => {
                 let generation: Option<rtk_types::Generation> =
@@ -694,12 +725,14 @@ async fn explain(
                 result["authority"] =
                     serde_json::to_value(heads).map_err(|_| Error::malformed("authority heads"))?;
             }
-            Err(error) if offline(&error) => {
-                if let Some(unknown) = result["unknown"].as_array_mut() {
-                    unknown.push(Value::String("authority journal positions".into()));
-                }
-            }
+            Err(error) if offline(&error) => missing.push("authority journal positions".into()),
             Err(error) => return Err(error),
+        }
+        // The answer leaves an empty list out, and indexing a missing field would add a null.
+        if !missing.is_empty() {
+            let mut unknown = result["unknown"].as_array().cloned().unwrap_or_default();
+            unknown.extend(missing.into_iter().map(Value::String));
+            result["unknown"] = Value::Array(unknown);
         }
     }
     if input.diagram && value["reply"]["result"].is_object() {
@@ -1015,6 +1048,7 @@ async fn explain_endpoint(
                     &endpoint.controller_set().await.map_err(domain)?,
                 )
                 .map_err(|_| Error::malformed("controller set"))?,
+                unread_consent: endpoint.unread_consent().await.map_err(domain)?,
                 pending: endpoint
                     .pending_controller_changes()
                     .await
@@ -1179,14 +1213,19 @@ async fn explain_endpoint(
     if entry.status == HistoryStatus::Own
         && let Some(outcome) = endpoint.denial(message).await.map_err(domain)?
     {
+        let mut meaning = String::from(
+            "The server says that a recipient's device refused this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names.",
+        );
+        meaning.push_str(match outcome {
+            Outcome::EpochStale => " That device was let into the space again and may have missed that somebody restricted or withdrew what was asked before, so it does not begin. Cancel the request, because somebody else may still take it, and submit it again with a new key.",
+            Outcome::OutcomeUnknown { .. } => " That device does not take the request up, for example because it was let into the space again, and whether anybody acted on it is not known. Do not submit it again: cancel it or wait for its deadline, and have a person confirm with `rtk reconcile` whether it was done.",
+            _ => "",
+        });
         denials.push(rtk_api::dto::DenialTrace {
-                retry_after: None,
+            retry_after: None,
             outcome,
             published_reason: None,
-            meaning: Some(
-                "The server says that a recipient's device refused this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names."
-                    .into(),
-            ),
+            meaning: Some(meaning),
         });
     }
     let receipts = endpoint.receipts(message).await.map_err(domain)?;
@@ -1816,6 +1855,7 @@ fn evaluated_preflight(
         unknown.push("future approval signatures and consumption".into());
     }
     Ok(rtk_api::dto::PreflightResult {
+        conditions: report.conditions.clone(),
         unknown,
         snapshot: rtk_api::dto::PolicySnapshotId(report.snapshot_id.0),
         cached_only: matches!(
@@ -1909,6 +1949,7 @@ async fn preflight_other(
                 .map_err(|_| Error::malformed("template preview"))?,
         );
         let result = PreflightResult {
+            conditions: Default::default(),
             unknown: vec![],
             snapshot: PolicySnapshotId(snapshot),
             cached_only: true,
@@ -2029,7 +2070,7 @@ async fn preflight_other(
             )
         }
         PreflightAction::Webhook(webhook) => {
-            super::webhook::check_registration(webhook, &rights, endpoint)?;
+            super::webhook::check_registration(webhook, &rights, endpoint).await?;
             registration = Some(RegistrationPrediction {
                 level: None,
                 kind: Some(RegistrationKind::Webhook(webhook.kind.clone())),
@@ -2271,6 +2312,7 @@ async fn preflight_other(
     } else {
         (kind, None)
     };
+    let endpoint = diagnostic_endpoint(context, endpoint).await;
     let evaluated = if let PreflightAction::Notify(notify) = &input.action {
         let platform = super::notify::notify_platform(notify.platform).ok_or_else(|| {
             Error::refused(Outcome::CapabilityAbsent, "notify platform milestone")
@@ -2398,10 +2440,9 @@ fn secret_item(
 ) -> Result<rtk_explain::explain::Item> {
     use rtk_explain::explain::*;
     let policy = &panel.policy;
-    let guarantee = |id| {
-        rtk_labels::guarantees::evaluate(id, &rtk_labels::Bounds::ok(), &Default::default(), None)
-            .map_err(domain)
-    };
+    let mut facts = rtk_labels::guarantees::Observations::default();
+    facts.record_v_quorum(panel.v_quorum);
+    let guarantee = |id| facts.view(id, None).map_err(domain);
     let mut uses = Vec::new();
     let mut echoes = Vec::new();
     for signed in &panel.ledger {

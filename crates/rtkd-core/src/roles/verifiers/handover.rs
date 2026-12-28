@@ -386,6 +386,10 @@ pub async fn change(state: &Path, gateway: bool, input: Vec<u8>) -> Result<Value
         if rtk_codec::to_vec(&step).map_err(domain)?.len() + held.manifest.len() + 65_536 > LIMIT {
             return Err(Error::refused(Outcome::Overloaded, "V archive"));
         }
+        c.reserve_handover(&step.record.begin)
+            .await
+            .map_err(domain)?;
+        rtk_env::failpoint!("verifier.reserved").map_err(domain)?;
         step.record.frozen = collect(&held, &step).await?;
         rtk_env::failpoint!("verifier.before_archive").map_err(domain)?;
         let archive = Archive {
@@ -404,6 +408,7 @@ pub async fn change(state: &Path, gateway: bool, input: Vec<u8>) -> Result<Value
         rtk_crypto::private_fs::sync_directory(&dir)?;
         archive
     };
+    rtk_env::failpoint!("verifier.archived").map_err(domain)?;
     let old = archive.old.pins()?;
     let target = new.set().map_err(domain)?;
     if archive.record.begin.statement.digest.successor != target
@@ -437,8 +442,10 @@ pub async fn change(state: &Path, gateway: bool, input: Vec<u8>) -> Result<Value
         accepted: vec![],
     };
     step.accepted = collect(&new, &step).await?;
+    rtk_env::failpoint!("verifier.accepted").map_err(domain)?;
     step.phase = Phase::Activate;
     let active = collect(&new, &step).await?;
+    rtk_env::failpoint!("verifier.activated").map_err(domain)?;
     if !adopted {
         c.finish_handover(&old, &new, &step.record.begin, &step.record.frozen, &active)
             .await
@@ -453,6 +460,7 @@ pub async fn change(state: &Path, gateway: bool, input: Vec<u8>) -> Result<Value
         Some(&rtk_codec::to_vec(&held).map_err(domain)?),
         &rtk_codec::to_vec(&new).map_err(domain)?,
     )?;
+    rtk_env::failpoint!("verifier.published").map_err(domain)?;
     let mut value = check(state, gateway).await?;
     value["checked_witnesses"] = checked.into();
     value["old_votes"] = step.record.frozen.len().into();

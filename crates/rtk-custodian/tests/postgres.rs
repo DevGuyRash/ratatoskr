@@ -338,12 +338,15 @@ async fn a_grown_store_reopens_when_the_scan_takes_over_three_seconds() {
         "
         ALTER TABLE custodian_records RENAME TO saved_records;
         CREATE VIEW custodian_records AS
-        SELECT key, sealed FROM saved_records CROSS JOIN pg_sleep(3.2);
+        SELECT key, sealed FROM saved_records
+        CROSS JOIN LATERAL pg_sleep(0.05 + 0 * length(key));
     ",
     )
     .await
     .unwrap();
+    let started = std::time::Instant::now();
     let service = open(&env, &pool).await;
+    assert!(started.elapsed() > std::time::Duration::from_secs(5));
     db.batch_execute(
         "
         DROP VIEW custodian_records;
@@ -354,4 +357,39 @@ async fn a_grown_store_reopens_when_the_scan_takes_over_three_seconds() {
     .unwrap();
     service.destroy_cell(first.id).await.unwrap();
     service.destroy_cell(last.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_silent_record_scan_releases_the_running_custodian() {
+    let cluster = match PgCluster::start().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    let pool = pool(&cluster).await;
+    let env = Env::new();
+    let service = open(&env, &pool).await;
+    let cell = Cell::register(&service, env.now()).await;
+    let db = pool.get().await.unwrap();
+    db.batch_execute(
+        "
+        ALTER TABLE custodian_records RENAME TO saved_records;
+        CREATE VIEW custodian_records AS
+        SELECT key, sealed FROM saved_records CROSS JOIN pg_sleep(10);
+    ",
+    )
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(8), service.take_over())
+        .await
+        .expect("a silent database held custody");
+    assert!(matches!(reply, Err(e) if e.outcome == Outcome::Overloaded));
+    db.batch_execute(
+        "
+        DROP VIEW custodian_records;
+        ALTER TABLE saved_records RENAME TO custodian_records;
+    ",
+    )
+    .await
+    .unwrap();
+    service.destroy_cell(cell.id).await.unwrap();
 }

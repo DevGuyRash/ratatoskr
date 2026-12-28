@@ -112,6 +112,7 @@ pub(crate) fn shared_lock<K: Ord>(locks: &SharedLocks<K>, key: K) -> Arc<tokio::
 }
 
 pub(crate) struct Inner {
+    pub consent_trace: std::sync::OnceLock<Arc<rtk_env::MemorySink>>,
     pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub db: Db,
     pub keystore: Arc<dyn KeyStore>,
@@ -148,6 +149,8 @@ pub(crate) struct Inner {
     pub commit_locks: SharedLocks<crate::OutboxId>,
     /// Outbound registrations share one policy generation per carrier space.
     pub outbound_policy_locks: SharedLocks<rtk_types::SpaceId>,
+    /// One caller at a time takes the steps of a space's admission key (§13.9).
+    pub admission_locks: SharedLocks<SpaceId>,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
     /// The spaces whose agent was told that they are public and has not written there since. After
@@ -212,6 +215,7 @@ impl Inner {
 pub struct Endpoint {
     pub(crate) inner: Arc<Inner>,
     pub(crate) delegate: Option<Arc<crate::DelegateContext>>,
+    v_quorum: Option<bool>,
     // Worker jobs retain Inner, never their own pool. Cancelling the last caller must not
     // make a worker drop and join the ComputePool thread it is currently running on.
     pub(crate) pool: Arc<ComputePool>,
@@ -221,6 +225,7 @@ pub struct Endpoint {
 pub(crate) struct Ctx<'a> {
     pub inner: &'a Inner,
     pub preview: Option<Preview>,
+    pub v_quorum: Option<bool>,
     pub tx: &'a Tx<'a>,
     /// The time to judge by: this device's own, or an item's while that is judged at the time the
     /// sequencer gave it.
@@ -459,6 +464,15 @@ tokio::task_local! {
 }
 
 impl Endpoint {
+    /// A diagnostic read with the custodian's current §3.9 observation. The shared
+    /// endpoint retains no verdict across calls or custodian restarts.
+    pub fn with_v_quorum(&self, v_quorum: Option<bool>) -> Self {
+        Self {
+            v_quorum,
+            ..self.clone()
+        }
+    }
+
     /// Scope the endpoint reads of a §21.5 diagnostic, including nested driver lookups.
     /// Only covers SDK transactions awaited here, never spawned tasks or external I/O.
     pub async fn preview_reads<F: std::future::Future>(reads: F) -> F::Output {
@@ -697,7 +711,9 @@ impl Endpoint {
         Endpoint {
             pool: config.pool,
             delegate: None,
+            v_quorum: None,
             inner: Arc::new(Inner {
+                consent_trace: Default::default(),
                 trace: Default::default(),
                 db,
                 keystore: config.keystore,
@@ -725,6 +741,7 @@ impl Endpoint {
                 opened: Default::default(),
                 commit_locks: Default::default(),
                 outbound_policy_locks: Default::default(),
+                admission_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
                 quorum: Default::default(),
@@ -791,24 +808,20 @@ impl Endpoint {
     {
         let inner = self.inner.clone();
         let delegate = self.delegate.clone();
+        let v_quorum = self.v_quorum;
         let preview = PREVIEW.try_with(|head| *head).ok();
         self.pool
             .submit(move || {
                 let result = inner.transaction(preview, |ctx| {
                     ctx.delegate = delegate;
+                    ctx.v_quorum = v_quorum;
                     apply(ctx)
                 });
                 // Save only the question after the refused send has rolled back (§6.7).
                 if preview.is_none()
                     && let Err(crate::SdkError::ReplyStopped(target)) = &result
                 {
-                    inner.transaction(None, |ctx| {
-                        ctx.tx.put(
-                            crate::store::kind::SINGLETON,
-                            crate::ops::REPLY_REVIEW,
-                            target,
-                        )
-                    })?;
+                    inner.transaction(None, |ctx| crate::ops::ask_controller(ctx, *target))?;
                 }
                 result
             })?
@@ -881,6 +894,17 @@ impl Endpoint {
     /// describe decisions inside transactions, including those later rolled back.
     pub fn trace_decisions(&self, sink: Arc<dyn rtk_env::TraceSink>) -> bool {
         self.inner.trace.set(sink).is_ok()
+    }
+
+    /// Share the ordinary decision stream with service drivers of this endpoint.
+    pub fn decision_trace(&self) -> Option<&Arc<dyn rtk_env::TraceSink>> {
+        self.inner.trace.get()
+    }
+
+    /// Capture private rules and evaluation facts only for a disposable in-memory rehearsal.
+    /// Never send this stream to the ordinary daemon trace file.
+    pub fn trace_private_consent(&self, sink: Arc<rtk_env::MemorySink>) -> bool {
+        self.inner.consent_trace.set(sink).is_ok()
     }
 
     /// Share the endpoint's injected clock with public service drivers, without retaining
@@ -1095,7 +1119,7 @@ impl Endpoint {
             else {
                 return Ok(Err(Outcome::PolicyDenied));
             };
-            let mut marks = facts::marks(ctx.tx)?;
+            let mut marks = facts::stored_marks(ctx.tx)?;
             marks.kt = Some(rtk_proto::KtTreeHead {
                 tree_size: head.head().size,
                 root_hash: head.head().root,
@@ -1203,6 +1227,7 @@ impl Inner {
                 rng: &mut **rng,
                 startup_change: std::cell::Cell::new(None),
                 delegate: None,
+                v_quorum: None,
                 unjudged: std::cell::Cell::new(false),
                 waiting: std::cell::Cell::default(),
                 opening: None,

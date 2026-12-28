@@ -293,15 +293,21 @@ impl Endpoint {
                         }
                         return view(&ledger);
                     }
-                    let maximum = rtk_delivery::defensible_maximum(
-                        input,
-                        prices,
-                        if ledger.advisory() {
-                            rtk_delivery::BudgetMode::Advisory
-                        } else {
-                            rtk_delivery::BudgetMode::Strict
-                        },
-                    )?;
+                    let mode = if ledger.advisory() {
+                        rtk_delivery::BudgetMode::Advisory
+                    } else {
+                        rtk_delivery::BudgetMode::Strict
+                    };
+                    let maximum = rtk_delivery::defensible_maximum(input, prices, mode);
+                    if let Some(sink) = ctx.inner.trace.get() {
+                        sink.record(rtk_env::TraceRecord::new(
+                            "runtime.maximum",
+                            rtk_codec::to_vec(&(input, prices, mode)).unwrap_or_default(),
+                            rtk_delivery::trace::encode(&maximum).unwrap_or_default(),
+                            ctx.now,
+                        ));
+                    }
+                    let maximum = maximum?;
                     let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
                     let reservation = maximum
                         .map(|maximum| {

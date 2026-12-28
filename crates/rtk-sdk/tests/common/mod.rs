@@ -5,12 +5,14 @@
 
 pub mod blobs;
 pub mod broker;
+pub mod consent;
 pub mod kt;
 pub mod pg;
 pub mod process;
 pub mod raw;
 pub mod recovery;
 pub mod release;
+pub mod withheld;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -52,6 +54,7 @@ pub const HANDLE_DOMAIN: &str = "test.example";
 
 /// The trust roots of one test deployment.
 pub struct Pki {
+    pub kt_trust: rtk_sdk::KtTrust,
     kt_log: Arc<std::sync::Mutex<kt::Log>>,
     /// Roots of other orgs this deployment's endpoints pin (§18.1).
     pub peers: Vec<OrgRoot>,
@@ -170,7 +173,7 @@ impl Pki {
                 },
                 addresses: vec![address.ip()],
             },
-            kt: kt::trust(),
+            kt: self.kt_trust.clone(),
             witness_routes: Default::default(),
         }
     }
@@ -223,6 +226,7 @@ impl Pki {
             .unwrap(),
         );
         Pki {
+            kt_trust: kt::trust(),
             kt_log: Arc::new(std::sync::Mutex::new(kt::Log::new())),
             peers: Vec::new(),
             org,
@@ -266,7 +270,7 @@ impl Pki {
         )
         .unwrap();
         TrustAnchors {
-            kt: kt::trust(),
+            kt: self.kt_trust.clone(),
             org_roots: std::iter::once(org).chain(self.peers.clone()).collect(),
             broker: self.broker.verifying_key(),
             release_signers: vec![self.release.verifying_key()],
@@ -883,11 +887,15 @@ impl Member {
     }
 
     pub async fn reopen_with_wake(&mut self, pki: &Pki, wake: rtk_sdk::WakeLimits) {
-        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
-        let store = EndpointStore::open(&self.db).unwrap();
         self.seed += 1000;
         let mut config = pki.config(self.keystore.clone(), self.seed);
         config.wake = wake;
+        self.reopen_with_config(pki, config).await;
+    }
+
+    pub async fn reopen_with_config(&mut self, pki: &Pki, config: EndpointConfig) {
+        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
+        let store = EndpointStore::open(&self.db).unwrap();
         self.endpoint = Endpoint::open(store, config).await.unwrap();
         // The broker answers for every space the reopened copy asks about. One that is missing in
         // the later record is one this device was removed from, by a commit it had read.
@@ -924,6 +932,18 @@ impl Member {
 }
 
 impl Member {
+    pub async fn withdraw_manifest(&self, pki: &Pki) {
+        let withdrawal = rtk_policy::CapabilityWithdrawal {
+            capability: "consent.manifest".parse().unwrap(),
+            withdrawn_at: pki.now(),
+            reason: "retired locally".into(),
+        };
+        self.endpoint
+            .withdraw_capability(rtk_proto::Signed::sign(withdrawal, &pki.release).unwrap())
+            .await
+            .unwrap();
+    }
+
     /// Narrow this member's consent manifest (version 1 → 2): the enrollment allowances for
     /// `keep` stay, within their original expiry, and `rules` are added (a deny for a subject,
     /// or an ask that replaces an allowance left out of `keep`).
@@ -1653,4 +1673,20 @@ pub async fn local_delegate(
         .await
         .unwrap()
         .principal
+}
+
+/// `policy` as `creator` publishes it with a new space: without the wake levels that nobody holds
+/// from the start and that the broker's own roles would give (§11.3).
+pub fn as_published(
+    policy: &rtk_broker::SpacePolicy,
+    creator: PrincipalId,
+) -> rtk_broker::SpacePolicy {
+    let withheld = ["wake:urgent", "wake:interrupt"]
+        .map(|right| rtk_policy::Right::new(right).unwrap())
+        .into();
+    let departure = rtk_broker::policy::Departure {
+        withheld,
+        ..Default::default()
+    };
+    policy.with_departures(&[(creator, departure)].into())
 }

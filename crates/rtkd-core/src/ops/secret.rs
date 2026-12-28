@@ -57,6 +57,9 @@ pub(super) async fn dispatch(
             explain(operation, request.handle, context).await
         }
         Request::SecretPut(input) => {
+            if input.rotates.is_some() {
+                context.require_secret_owner().await?;
+            }
             let endpoint = context.endpoint()?;
             match prepare_put(input, endpoint, context).await {
                 Ok(value) => Ok(value),
@@ -97,10 +100,15 @@ pub(super) async fn dispatch(
         }
         Request::Run(input) => crate::secret_run::run(input, context, None).await,
         Request::SecretUse(input) => use_secret(input, context, None).await,
-        Request::SecretRevoke(input) => match revoke(input.handle, context).await {
-            Ok(value) => Ok(value),
-            Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
-        },
+        Request::SecretRevoke(input) => {
+            context.require_secret_owner().await?;
+            match revoke(input.handle, context).await {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    crate::api::reported(operation, error.outcome(), None, error.reason())
+                }
+            }
+        }
         Request::SecretReveal(input) => match reveal(input, context).await {
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
@@ -158,7 +166,10 @@ pub(super) async fn use_secret(
 ) -> Result<Value> {
     #[cfg(feature = "notify")]
     {
-        match Box::pin(crate::secret_use::use_secret(input, context, behalf)).await {
+        // Its type goes deeper than a crate that builds on this one lets the compiler follow.
+        let using: futures::future::BoxFuture<'static, Result<Value>> =
+            Box::pin(crate::secret_use::use_secret(input, context, behalf));
+        match using.await {
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(
                 OperationId::SecretUse,
@@ -190,12 +201,6 @@ async fn forward(
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
-    endpoint
-        .sequencer()
-        .await?
-        .refresh_secret_authority(input.space)
-        .await
-        .map_err(crate::secret_reception::feed_error)?;
     let client = endpoint.sequencer().await?;
     client
         .refresh_secret_authority(input.message.space)
@@ -218,6 +223,11 @@ async fn forward(
                 domain(e)
             }
         })?;
+    // The source is looked at before the space it goes to.
+    client
+        .refresh_secret_authority(input.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
     let [who] = policy.recipients.as_slice() else {
         return Err(unsupported());
     };
@@ -2337,6 +2347,9 @@ async fn ceremony_inner(
     let Request::Confirm(input) = request else {
         return Ok(None);
     };
+    if record.policy.generation > Generation(1) {
+        context.require_secret_owner().await?;
+    }
     let Some(confirmation) = &input.confirmation else {
         return crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
             .map(Some);

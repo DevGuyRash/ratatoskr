@@ -21,6 +21,9 @@ pub(crate) struct HeadRecord {
     /// Last signed epoch step, for a member that missed the boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<rtk_proto::Signed<crate::verifier::AuthorizeRequest>>,
+    /// Reserve this exact head for a verifier barrier before any freeze vote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<[u8; 32]>,
     /// Authenticated intent only. The anchored head and live records are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<serde_bytes::ByteBuf>,
@@ -80,7 +83,7 @@ pub enum StoreConfig {
 pub(crate) enum Store {
     Sqlite(Arc<Mutex<rusqlite::Connection>>),
     #[cfg(feature = "postgres")]
-    Postgres(deadpool_postgres::Pool),
+    Postgres(deadpool_postgres::Pool, Arc<tokio::sync::Notify>),
 }
 
 fn store_error(reason: &'static str) -> impl Fn(rusqlite::Error) -> Error {
@@ -116,7 +119,7 @@ impl Store {
             #[cfg(feature = "postgres")]
             StoreConfig::Postgres(pool) => {
                 crate::store_pg::migrate(&pool).await?;
-                Ok(Self::Postgres(pool))
+                Ok(Self::Postgres(pool, Default::default()))
             }
         }
     }
@@ -141,7 +144,7 @@ impl Store {
                 .map_err(|_| Error::failed("store task"))?
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(pool) => crate::store_pg::head(pool, lock).await,
+            Self::Postgres(pool, _) => crate::store_pg::head(pool, lock).await,
         }
     }
 
@@ -159,7 +162,7 @@ impl Store {
                 .map_err(|_| Error::failed("store task"))?
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(pool) => crate::store_pg::load(pool).await,
+            Self::Postgres(pool, progress) => crate::store_pg::load(pool, progress).await,
         }
     }
 
@@ -180,7 +183,7 @@ impl Store {
                 .map_err(|_| Error::failed("store task"))??;
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(pool) => crate::store_pg::commit(pool, write).await?,
+            Self::Postgres(pool, _) => crate::store_pg::commit(pool, write).await?,
         }
         rtk_env::failpoint!("custodian.store.after_commit")?;
         Ok(())

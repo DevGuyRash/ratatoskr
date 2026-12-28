@@ -147,7 +147,7 @@ where
                 continue;
             };
             if let Some(at) = rtk_retention::policy::next_deadline(
-                &retention_envelope(&message.header.statement, policy, None)?,
+                &retention_envelope(&message.header.statement, policy, None),
                 &message.header.statement.burn_class,
                 message.accepted_at,
                 None,
@@ -195,15 +195,16 @@ where
     }
 }
 
-pub(super) fn retention_envelope(
+/// What holds `header`'s content: the space's `policy`, tightened by the header, and a legal hold that is
+/// `pending`.
+pub(crate) fn retention_envelope(
     header: &rtk_proto::PublicHeader,
     policy: Option<(Generation, rtk_types::RetentionClass)>,
     pending: Option<(Seq, DurationMs)>,
-) -> BrokerResult<Envelope> {
+) -> Envelope {
     let mut envelope = match policy {
         Some((generation, retention)) => Envelope {
-            retention: rtk_retention::policy::live_retention(retention, header.retention_class)
-                .map_err(|e| BrokerError::from_outcome(&e))?,
+            retention: rtk_retention::policy::live_retention(retention, header.retention_class),
             generation,
         },
         None => Envelope {
@@ -214,11 +215,10 @@ pub(super) fn retention_envelope(
     // A role or listing publication leaves the ordered floor in force.
     if let Some((_, floor)) = pending {
         let hold = rtk_types::RetentionClass::new(floor, None)
-            .ok_or(BrokerError::refused(Outcome::Malformed))?;
-        envelope.retention = rtk_retention::policy::live_retention(hold, envelope.retention)
-            .map_err(|e| BrokerError::from_outcome(&e))?;
+            .expect("a floor without a ceiling is always valid");
+        envelope.retention = rtk_retention::policy::live_retention(hold, envelope.retention);
     }
-    Ok(envelope)
+    envelope
 }
 
 /// What the event triggers of one message have come to.
@@ -249,7 +249,7 @@ where
         sequenced_at: Timestamp,
     ) -> BrokerResult<Option<Timestamp>> {
         let deadline = rtk_retention::policy::next_deadline(
-            &retention_envelope(header, self.retention_policy, self.state.pending_floor)?,
+            &retention_envelope(header, self.retention_policy, self.state.pending_floor),
             &header.burn_class,
             sequenced_at,
             None,
@@ -482,7 +482,7 @@ where
                     header_digest: message.header.digest()?,
                 };
                 let envelope =
-                    retention_envelope(header, self.retention_policy, self.state.pending_floor)?;
+                    retention_envelope(header, self.retention_policy, self.state.pending_floor);
                 let mut copy = RecipientCopy::new(
                     target,
                     self.roster

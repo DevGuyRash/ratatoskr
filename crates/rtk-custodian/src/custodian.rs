@@ -277,7 +277,9 @@ impl Custodian {
         {
             durable.halted = Some(Outcome::PolicyDenied);
         }
-        let halted = durable.halted.is_some();
+        // During handover only the command may resume. Settlement would
+        // require another write against the retiring set.
+        let halted = durable.halted.is_some() || durable.handover.is_some();
         let inner = Arc::new(Inner {
             #[cfg(feature = "adapter-platform")]
             platform_sessions: Default::default(),
@@ -668,6 +670,30 @@ impl Custodian {
         self.inner.durable.lock().await.halted.clone()
     }
 
+    /// The supervisor must reach the same lock as a caller. While somebody
+    /// holds that lock, a growing snapshot or a vote under way also proves
+    /// forward progress. A store that hangs shows neither.
+    pub async fn wait_responsive(&self) {
+        let scanning = async {
+            #[cfg(feature = "postgres")]
+            if let crate::store::Store::Postgres(_, progress) = &self.inner.store {
+                return progress.notified().await;
+            }
+            std::future::pending().await
+        };
+        let voting = async {
+            match &self.inner.verifier {
+                Some(config) => config.client.voting().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = scanning => {},
+            () = voting => {},
+            _ = self.inner.durable.lock() => {},
+        }
+    }
+
     /// Take over the anchored head from a previous holder: compare-and-set its fencing token to
     /// the next value. After this, every commit the previous holder attempts is `fenced`.
     pub async fn take_over(&self) -> Result<u64> {
@@ -899,6 +925,7 @@ impl Custodian {
                                 &mut verifier,
                                 Some(&mut Vec::new()),
                                 durable.step.as_ref(),
+                                false,
                             )
                             .await?;
                         verifier.redeem(&authorization, command, Some(&proof))?;
@@ -978,7 +1005,11 @@ impl Custodian {
         }
         // The pending write, full snapshot and quorum futures would otherwise
         // occupy space in every nested read, including local-only operations.
-        Box::pin(self.refresh_snapshot(durable)).await
+        Box::pin(self.refresh_snapshot(durable)).await?;
+        if durable.handover.is_some() {
+            return Err(Outcome::EpochStale.into());
+        }
+        Ok(())
     }
 
     async fn refresh_snapshot(&self, durable: &mut Durable) -> Result<()> {
@@ -1018,11 +1049,11 @@ impl Custodian {
                         .await?
                         .is_none_or(|h| h.anchored == *durable.anchor.head())
                     {
-                        return Err(Error::new(
-                            Outcome::Overloaded,
-                            "prepared commit awaiting confirmation",
-                        ));
+                        return Err(Error::unknown("prepared commit awaiting confirmation"));
                     }
+                }
+                Err(error) if error.outcome == Outcome::SecretBudgetUnreachable => {
+                    return Err(Error::unknown("prepared commit awaiting verifier quorum"));
                 }
                 Err(error) => return Err(error),
             }

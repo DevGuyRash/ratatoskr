@@ -272,21 +272,63 @@ pub(crate) fn header_record(
     Ok(crate::receive::message(ctx.tx, space, reference.seq)?
         .filter(|m| m.reference() == reference))
 }
+/// A request as whoever asked for it signed it, wherever this device keeps it.
+struct Asked {
+    message: MessageRef,
+    header: rtk_proto::SignedHeader,
+    requester: PrincipalId,
+}
+/// `request`, first by its own record: one from a stale bundle has no entry in the index, and the
+/// message of one that burned may be compacted.
+fn asked(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<Asked>> {
+    if let Some(held) = crate::request::load(ctx.tx, space, request)? {
+        return Ok(Some(Asked {
+            message: held.message(),
+            requester: held.requester,
+            header: held.header,
+        }));
+    }
+    Ok(header_record(ctx, space, request)?.map(|held| Asked {
+        message: held.reference(),
+        requester: held.sender,
+        header: held.header,
+    }))
+}
+/// The request in `message` and those it comes from, as far as they are known here, and whether that is
+/// all of them.
+fn lineage(ctx: &Ctx<'_>, message: MessageRef) -> Result<(Vec<Asked>, bool)> {
+    let mut known = Vec::new();
+    let mut current =
+        crate::receive::message(ctx.tx, message.space, message.seq)?.map(|held| Asked {
+            message: held.reference(),
+            requester: held.sender,
+            header: held.header,
+        });
+    for _ in 0..=crate::receive::MAX_HOPS {
+        let Some(held) = current else {
+            return Ok((known, false));
+        };
+        let parent = held.header.statement.parent_request;
+        known.push(held);
+        let Some(parent) = parent else {
+            return Ok((known, true));
+        };
+        current = asked(ctx, message.space, parent)?;
+    }
+    Ok((known, false))
+}
 pub(crate) fn parent_ancestry(
     ctx: &Ctx<'_>,
     space: SpaceId,
     request: RequestId,
 ) -> Result<Option<rtk_delivery::ParentAncestry>> {
-    let header = if let Some(held) = crate::request::load(ctx.tx, space, request)? {
-        Some(held.header)
-    } else {
-        header_record(ctx, space, request)?.map(|m| m.header)
-    };
-    Ok(header.map(|h| rtk_delivery::ParentAncestry {
-        request,
-        digest: h.statement.ancestry_digest,
-        hop_count: h.statement.hop_count,
-    }))
+    Ok(
+        asked(ctx, space, request)?.map(|held| rtk_delivery::ParentAncestry {
+            request,
+            digest: held.header.statement.ancestry_digest,
+            hop_count: held.header.statement.hop_count,
+        }),
+    )
 }
 /// Walk authenticated request parents at every boundary so a later restriction also applies to existing descendants (§14.9).
 pub(crate) fn constraints(
@@ -300,21 +342,46 @@ pub(crate) fn constraints(
         let Some(id) = current else {
             return Ok(result);
         };
-        let parent = if let Some(held) = crate::request::load(ctx.tx, space, id)? {
-            held.header.statement.parent_request
-        } else if let Some(held) = header_record(ctx, space, id)? {
-            held.header.statement.parent_request
-        } else {
-            return Err(Outcome::DependencyMissing.into());
-        };
+        let held = asked(ctx, space, id)?.ok_or(Outcome::DependencyMissing)?;
         let own: InheritedConstraints = ctx
             .tx
             .get(CONSTRAINTS, &crate::request::key(space, id))?
             .unwrap_or_default();
         result = result.attenuate(own.as_set().iter().cloned());
-        current = parent;
+        current = held.header.statement.parent_request;
     }
     Err(Outcome::PolicyDenied.into())
+}
+/// Whether somebody who asked for the request in `message`, or for one it comes from, may have narrowed
+/// it without this device having read that. Who asked for one that is not known here, nobody can say.
+pub(crate) fn may_be_constrained(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    let (known, whole) = lineage(ctx, message)?;
+    for held in known {
+        let (requester, given) = (held.requester, held.message.seq);
+        if crate::missed::may_have_taken_back(ctx.tx, message.space, requester, given)? {
+            return Ok(true);
+        }
+    }
+    Ok(!whole && crate::missed::lacks_a_withdrawal(ctx.tx, message.space)?)
+}
+/// Whether the request in `message`, or one it comes from, was asked before something this device may
+/// have missed for good when it was let in again. Then it may have been restricted or withdrawn, no copy
+/// will say so, and it has to be asked again ([`crate::missed`]). One that comes from a request not known
+/// here may be as old as any.
+pub(crate) fn asked_before(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    if !crate::missed::asks_anew(ctx.tx, message.space)? {
+        return Ok(false);
+    }
+    let (known, whole) = lineage(ctx, message)?;
+    if !whole || crate::missed::asked_before(ctx.tx, message.space, message.seq)? {
+        return Ok(true);
+    }
+    for held in known {
+        if crate::missed::asked_before(ctx.tx, message.space, held.message.seq)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
     if crate::request::load(ctx.tx, space, request)?.is_some()
@@ -344,13 +411,9 @@ pub(crate) fn boundary_for_result(
     Ok(())
 }
 fn requester(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, sender: PrincipalId) -> Result<()> {
-    let requester = if let Some(held) = crate::request::load(ctx.tx, space, request)? {
-        held.requester
-    } else {
-        header_record(ctx, space, request)?
-            .ok_or(SdkError::Outcome(Outcome::NotFound))?
-            .sender
-    };
+    let requester = asked(ctx, space, request)?
+        .ok_or(Outcome::NotFound)?
+        .requester;
     if requester != sender
         && !crate::space::load(ctx.tx, space)?
             .policy
@@ -682,7 +745,7 @@ impl Endpoint {
                 compose.request = Some(crate::outbox::RequestHeader {
                     request_id: request,
                     parent: None,
-                    op_class: rtk_types::OpClass::Inform,
+                    op_class: rtk_types::OpClass::Control,
                     effect_class: None,
                     capability: None,
                     effect_key: None,

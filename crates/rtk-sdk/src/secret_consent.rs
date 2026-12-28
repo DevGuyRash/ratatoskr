@@ -169,22 +169,15 @@ fn consents(
     world.shared_space = shared;
     world.secret_class = Some(if sealed_to_me { "S2" } else { "S1" }.to_owned());
     world.secret_contained = sealed_to_me && uses.iter().any(|(_, class)| contained(*class));
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
-    let mut policy = policy.unwrap_or_default();
+    let mut rules = crate::consent::for_decision(ctx)?;
+    let policy = rules.policy.get_or_insert_with(Default::default);
     policy.own_org = policy.own_org.or(Some(identity.credential.statement.org));
     if own {
         // Another device of this principal sealing to this one is the principal's own act: only
         // its own rule against that refuses it.
         policy.contained_secret_principals.insert(sender);
     }
-    let result = rtk_policy::evaluate_private_consent(
-        ctx.now,
-        manifest.as_ref(),
-        ConsentAction::Secrets,
-        &world,
-        identity.credential.statement.kind,
-        Some(&policy),
-    );
+    let result = rules.evaluate(ctx, ConsentAction::Secrets, &world, own)?;
     if result.is_allow() || own && matches!(result, rtk_policy::ConsentResult::Ask) {
         Ok(())
     } else {
@@ -397,6 +390,19 @@ fn control<T: Serialize>(record: &SpaceRecord, name: &str, body: &T) -> Result<C
     ))
 }
 
+/// Whether a control accepts a secret from somebody else. A refusal, or this principal's answer
+/// to its own other device, rests on no consent.
+pub(crate) fn grants_consent(ctx: &Ctx<'_>, name: &str, bytes: &[u8]) -> Result<bool> {
+    if name != ANSWER_CONTROL {
+        return Ok(false);
+    }
+    let me = ctx.principal()?;
+    let answer: Answer = rtk_codec::from_slice(bytes)?;
+    Ok(answer
+        .acceptance
+        .is_some_and(|given| given.statement.sender != me || given.statement.creator != me))
+}
+
 fn standing(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -416,6 +422,9 @@ fn standing(
         let Some(signed) = &held.acceptance else {
             return Ok(None);
         };
+        if recipient != ctx.principal()? {
+            crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
+        }
         let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, recipient, device)?;
         let Ok(proof) = signed.verify(&key) else {
             return Ok(None);

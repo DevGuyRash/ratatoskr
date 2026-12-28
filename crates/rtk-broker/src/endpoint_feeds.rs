@@ -6,7 +6,7 @@
 use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_proto::{AuthorityEvent, EntryHash, FeedHead, Frame, KtTreeHead, Scope, Signed};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, Outcome, SpaceId};
+use rtk_types::{Outcome, SpaceId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -26,24 +26,45 @@ pub use rtk_proto::endpoint_feeds::{
 pub(crate) async fn member_head<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
-    device: DeviceId,
+    caller: &crate::Caller,
 ) -> BrokerResult<rtk_store::JournalHead>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let head = shared.journals.authority.head(Scope::Space(space)).await?;
-    let bytes = shared
-        .journals
-        .primary
-        .read_register(space, crate::space::roster_key())
-        .await?
-        .ok_or_else(BrokerError::not_found)?;
-    let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
-    if !roster.members.contains_key(&device) {
+    if !is_member(shared, space, caller).await? {
         return Err(BrokerError::not_found());
     }
+    rtk_env::failpoints::rendezvous("broker.member_head").await;
     Ok(head)
+}
+
+/// While KT still lists the previous key, the device must sync burns and revocations
+/// before processing the space log that confirms its rotation. Give that reader the
+/// same time to finish a slow lookup as any other member.
+pub(crate) async fn is_member<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+    caller: &crate::Caller,
+) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let register = crate::space::roster_key();
+    let Some(bytes) = shared
+        .journals
+        .primary
+        .read_register(space, register)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
+    Ok(roster.members.get(&caller.device).is_some_and(|entry| {
+        entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
+    }))
 }
 
 pub(crate) async fn handle<P, J>(
@@ -92,7 +113,7 @@ where
         at = state.time(at);
     }
     for space in &query.spaces {
-        let head = member_head(shared, *space, caller.device).await?;
+        let head = member_head(shared, *space, caller).await?;
         let (through, _) = crate::space::observe(shared, *space, at).await?;
         logs.push((*space, through));
         scopes.insert(Scope::Space(*space), Some(head));

@@ -132,6 +132,9 @@ pub struct Redemption {
     pub device: DeviceId,
     pub public_key: rtk_crypto::VerifyingKey,
     pub key_package: Option<KeyPackageRef>,
+    /// By the device's clock, and later than in every redemption of this link it made before. Of
+    /// two the later one counts, in whatever order they arrive.
+    pub made_at: Timestamp,
 }
 impl Statement for Redemption {
     fn statement_class(&self) -> StatementClass {
@@ -144,6 +147,7 @@ impl Redemption {
         principal: PrincipalId,
         device: DeviceId,
         key_package: Option<KeyPackageRef>,
+        made_at: Timestamp,
         fresh_key: &SigningKey,
     ) -> Result<Signed<Self>> {
         Ok(Signed::sign(
@@ -153,6 +157,7 @@ impl Redemption {
                 device,
                 public_key: fresh_key.verifying_key(),
                 key_package,
+                made_at,
             },
             fresh_key,
         )?)

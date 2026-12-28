@@ -2543,6 +2543,13 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
         swaps.push((part, answer));
     };
     swap("invitation", &|a| a.invitation = later.clone());
+    let mut redirected: Answer = parse(&answered, "test").unwrap();
+    redirected.recipient = theirs.recipient;
+    assert_ne!(redirected.code().unwrap(), code);
+    reported(
+        admit(text(&redirected).unwrap(), code.clone()).await,
+        Outcome::PolicyDenied,
+    );
     swap("offer", &|a| a.offer = theirs.offer.clone());
     swap("standing", &|a| a.standing = theirs.standing.clone());
     swap("a device that serves agents", &|a| {
@@ -2598,6 +2605,7 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
     assert_ne!(after, before);
     let swaps: Vec<Swap<Handover>> = vec![
         ("answer", Box::new(|h| h.answer = [7; 32])),
+        ("private rules", Box::new(|h| h.openings.ciphertext[0] ^= 1)),
         (
             "approval",
             Box::new(|h| {

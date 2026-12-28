@@ -17,6 +17,12 @@ async fn only_the_running_target_can_report_its_safe_point_or_inability() {
     let (sender, worker, other) = (&f.members[0], &f.members[1], &f.members[2]);
     let space = f.space;
     admit(sender, other, worker, space).await;
+    // Automation stays paused until the worker acknowledges the new audience (§20).
+    worker
+        .endpoint()
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
     let a = Api::start(f.dirs[0].path(), sender.clone()).await;
     let b = Api::start(f.dirs[1].path(), worker.clone()).await;
     let client = sender.sequencer().await.unwrap();

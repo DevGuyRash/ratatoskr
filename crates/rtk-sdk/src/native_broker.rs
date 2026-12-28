@@ -358,11 +358,6 @@ fn apply_notice_payload(
                 tombstone,
             )?;
             crate::receive::apply_burn_notice(ctx, burn)?;
-            ctx.tx.put(
-                crate::store::kind::BURN,
-                &crate::store::seq_key(burn.space, burn.seq),
-                burn,
-            )?;
             // A notice does not attest a complete, fresh feed for gateway disclosures.
             ctx.tx.put(
                 "native-burn-pending",
