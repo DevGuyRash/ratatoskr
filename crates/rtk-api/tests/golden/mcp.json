@@ -7813,7 +7813,7 @@
   },
   {
     "name": "join",
-    "description": "Ask for admission or redeem a link. For a partner link, the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
+    "description": "Ask for admission or redeem a link. A partner link is refused until accept_disclosure is true: the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {
@@ -7853,6 +7853,11 @@
           "additionalProperties": false,
           "description": "Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,\nthen signs join consent only after approval and the admission checks.",
           "properties": {
+            "accept_disclosure": {
+              "default": false,
+              "description": "The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody\nwithout this.",
+              "type": "boolean"
+            },
             "introduction": {
               "anyOf": [
                 {
@@ -7936,6 +7941,11 @@
       "additionalProperties": false,
       "description": "Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,\nthen signs join consent only after approval and the admission checks.",
       "properties": {
+        "accept_disclosure": {
+          "default": false,
+          "description": "The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody\nwithout this.",
+          "type": "boolean"
+        },
         "introduction": {
           "anyOf": [
             {

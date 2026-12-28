@@ -159,25 +159,7 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     // The newcomer redeems the URL and reads its code. Both daemons restart while it waits.
     let file = guest.state.path().join("captures/url");
     support::private(&file, url.as_bytes());
-    let source = format!("@{}", file.display());
-    let (status, reply) = guest.cli(&["join", &source], Some(b"yes\n")).await;
-    assert!(!status.success());
-    assert_eq!(reply["reply"]["outcome"], "ceremony-required");
-    let reason = reply["reply"]["reason"].as_str().unwrap();
-    for detail in [
-        "network address",
-        "ticket in cleartext",
-        "--accept-disclosure",
-    ] {
-        assert!(reason.contains(detail), "{reason}");
-    }
-    let (declined, _) = guest
-        .run_cli(false, &["join", &source], Some(b"no\n"))
-        .await;
-    assert!(!declined.success());
-    let view = rtk(&host, &["link", "get", &link]).await;
-    assert_eq!(view["join"]["redeemers"], json!([]));
-    let joining = rtk(&guest, &["join", "--accept-disclosure", &source]).await;
+    let joining = rtk(&guest, &["join", &format!("@{}", file.display())]).await;
     let code = joining["code"].as_str().unwrap().to_owned();
     assert_eq!(joining["space"], json!(space));
     // Whoever joins learns whose space it is before anything is decided.
@@ -341,19 +323,20 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
         format!("@{}", file.display())
     };
     let redeem = |daemon: &Daemon| redeem_at(daemon, "url", &url);
-    let (status, output) = guest
-        .run_cli(false, &["join", &redeem(&guest)], Some(b"yes\n"))
-        .await;
-    assert!(status.success(), "{}", String::from_utf8_lossy(&output));
+    // A person is asked nothing either about a link of their own server.
+    let (status, joining) = guest.cli_human(&["join", &redeem(&guest)]).await;
+    assert!(status.success(), "{joining}");
     let waiting = until("the redeemer reaches the creator", async || {
         let view = rtk(&host, &["link", "get", &link]).await;
         view["join"]["redeemers"].get(0).cloned()
     })
     .await;
+    let code = waiting["code"].as_str().unwrap();
     assert!(
-        String::from_utf8_lossy(&output).contains(waiting["code"].as_str().unwrap()),
-        "both sides show one code"
+        joining.contains(code),
+        "both sides show one code: {joining}"
     );
+    assert!(!joining.contains("partner link"), "{joining}");
     confirm(&host, &key, people[0], &waiting).await;
     until("the guest is in the space", async || {
         let found = guest
@@ -379,9 +362,7 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
     inbox_has(&guest, space, "welcome in").await;
 
     // The link admits one: whoever holds the URL afterwards is refused.
-    let (status, refused) = late
-        .cli(&["join", "--accept-disclosure", &redeem(&late)], None)
-        .await;
+    let (status, refused) = late.cli(&["join", &redeem(&late)], None).await;
     assert!(!status.success(), "{refused}");
 
     // Somebody thinks better of it while the creator decides, and stays out whatever that says.
@@ -392,7 +373,7 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
         .and_then(|(_, rest)| rest.split('`').next())
         .unwrap();
     let joining = redeem_at(&late, "second-url", told.lines().next().unwrap());
-    let joining = rtk(&late, &["join", "--accept-disclosure", &joining]).await;
+    let joining = rtk(&late, &["join", &joining]).await;
     let waiting = until("the second redeemer reaches the creator", async || {
         let view = rtk(&host, &["link", "get", other]).await;
         view["join"]["redeemers"].get(0).cloned()

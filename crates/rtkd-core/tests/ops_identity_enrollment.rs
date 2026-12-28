@@ -1391,6 +1391,7 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
         space: Some(f.space),
         link: None,
         note: "my laptop".into(),
+        accept_disclosure: false,
         introduction: None,
     };
     let request = api::completed(d.call::<ops::Join>(&join).await).request;

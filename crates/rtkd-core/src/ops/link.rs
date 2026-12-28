@@ -413,19 +413,42 @@ pub(crate) async fn redeemable(
     Ok((url, passphrase, network))
 }
 
+/// A link this endpoint redeemed.
+pub(super) struct Joined {
+    pub progress: rtk_sdk::JoinProgress,
+    pub redemption: rtk_sdk::LinkRedemption,
+    /// The server of another organization issued it.
+    partner: bool,
+}
+
+impl Joined {
+    pub fn next_step(&self) -> Option<String> {
+        let state = super::governance::exchange_view(self.progress.clone()).state;
+        let step = rtk_api::dto::JoinView::next_step(&state);
+        if !self.partner {
+            return step;
+        }
+        let told = format!("{} {}", rtk_sdk::GUEST_ROUTE, step.unwrap_or_default());
+        Some(told.trim_end().to_owned())
+    }
+}
+
 /// `join` with a link (§13.5, §13.8): fetch and open its ticket box, then redeem it. The join
-/// driver carries the redemption to the broker and the exchange to its end.
+/// driver carries the redemption to the broker and the exchange to its end. What a partner's link
+/// tells the two servers is `agreed` to before anything is sent (§18.7).
 pub(super) async fn join(
     input: rtk_api::dto::JoinLinkInput,
+    agreed: bool,
     endpoint: &Arc<EndpointRuntime>,
     context: &Arc<DispatchContext>,
-) -> Result<(rtk_sdk::JoinProgress, rtk_sdk::LinkRedemption)> {
+) -> Result<Joined> {
     let (url, passphrase, network) = redeemable(&input, endpoint, context).await?;
     // Fetch only the public box at the exact pinned origin. The SDK checks
     // the creator and sends the redemption over the authenticated peer link.
     let parsed = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
     let origin = parsed.destination().origin().as_str();
-    let network = if origin == broker_origin(endpoint, context).await? {
+    let partner = origin != broker_origin(endpoint, context).await?;
+    let network = if !partner {
         network
     } else {
         let broker = endpoint
@@ -439,6 +462,12 @@ pub(super) async fn join(
                     "a join link needs this organization's broker or an installed partner",
                 )
             })?;
+        if !agreed {
+            return Err(Error::refused(
+                Outcome::CeremonyRequired,
+                rtk_sdk::GUEST_ROUTE,
+            ));
+        }
         crate::endpoint::pinned_network(parsed.destination(), broker.ca, broker.addresses, None)?
     };
     let ticket = endpoint
@@ -448,11 +477,16 @@ pub(super) async fn join(
         .map_err(domain)?;
     frontend(context, ticket.declaration.source_label)?;
     refresh_card(endpoint).await;
-    endpoint
+    let (progress, redemption) = endpoint
         .endpoint()
         .redeem_join_ticket(ticket)
         .await
-        .map_err(domain)
+        .map_err(domain)?;
+    Ok(Joined {
+        progress,
+        redemption,
+        partner,
+    })
 }
 
 /// Read what the transparency log shows of this device now. The other side of a ticket may know

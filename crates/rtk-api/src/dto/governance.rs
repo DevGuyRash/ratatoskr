@@ -400,6 +400,10 @@ pub struct JoinRequest {
     /// Redeem a join link instead of asking (§13.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<JoinLinkInput>,
+    /// The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody
+    /// without this.
+    #[serde(default)]
+    pub accept_disclosure: bool,
     #[serde(default)]
     pub note: String,
     #[schemars(with = "Option<Via<MessageRef>>")]

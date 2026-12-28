@@ -766,6 +766,17 @@ async fn open_space(org: &Org) -> SpaceId {
     completed(org.daemon.call::<ops::SpaceCreate>(&space).await).space
 }
 
+/// A link that lets a guest into a new space of `org`: its ID, and its URL in a file of `reader`'s.
+async fn guest_link(org: &Org, reader: &Org) -> (String, String) {
+    let space = org.done(&["space", "create", "--name", "Visiting"]).await;
+    let space = space["space"].as_str().unwrap();
+    let made = org.done(&["invite", space, "--link"]).await;
+    let file = reader.daemon.state.path().join("captures/link");
+    support::private(&file, made["share_url"].as_str().unwrap().as_bytes());
+    let link = made["link"].as_str().unwrap().to_owned();
+    (link, format!("@{}", file.display()))
+}
+
 /// Ask at `org`'s daemon to join `space`, once the space's owner has published its card.
 async fn asks_to_join(org: &Org, space: SpaceId) -> Value {
     let ask = json!({"space": space, "note": "from the other organization", "introduction": null});
@@ -886,6 +897,10 @@ async fn an_organization_that_is_not_listed_stays_a_stranger() {
         let refused = bob.reply(&["join", "--args", &ask]).await;
         assert_eq!(refused["outcome"], "not-found", "{refused}");
     }
+    // A link of hers is refused as such. Nobody is asked to agree to it first.
+    let (_, url) = guest_link(&alice, &bob).await;
+    let refused = bob.reply(&["join", &url]).await;
+    assert_eq!(refused["outcome"], "target-mismatch", "{refused}");
     // Nothing was asked of Alice.
     let page = PageRequest {
         space: Some(space),
@@ -1039,6 +1054,50 @@ async fn somebody_of_another_server_asks_to_join() {
     bob.hears("you found us").await;
     bob.says(&space, "from the other side").await;
     alice.hears("from the other side").await;
+}
+
+/// §13.8, §18.7. Two servers learn something when a partner's link is redeemed, so whoever redeems
+/// it agrees first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_link_is_redeemed_only_after_the_person_agreed() {
+    let (mut alice, bob) = partners().await;
+    let (link, url) = guest_link(&alice, &bob).await;
+
+    // The refusals come while the server that issued the link is away: none of them needs it.
+    drop(alice.broker.take());
+    let refused = bob.reply(&["join", &url]).await;
+    assert_eq!(refused["outcome"], "ceremony-required", "{refused}");
+    let reason = refused["reason"].as_str().unwrap();
+    for told in ["network address", "cleartext", "--accept-disclosure"] {
+        assert!(reason.contains(told), "{reason}");
+    }
+    for answer in [Some(&b"no\n"[..]), None] {
+        let (status, said) = bob.daemon.run_cli(false, &["join", &url], answer).await;
+        let said = String::from_utf8(said).unwrap();
+        assert!(!status.success(), "{said}");
+        assert!(said.contains("--accept-disclosure"), "{said}");
+    }
+    alice.restart().await;
+    let view = alice.done(&["link", "get", &link]).await;
+    assert_eq!(view["join"]["redeemers"], json!([]), "{view}");
+
+    let yes = Some(&b"yes\n"[..]);
+    let (status, said) = bob.daemon.run_cli(false, &["join", &url], yes).await;
+    let said = String::from_utf8(said).unwrap();
+    assert!(status.success(), "{said}");
+    let waiting = eventually("the redeemer reaches the creator", || async {
+        let view = alice.done(&["link", "get", &link]).await;
+        view["join"]["redeemers"].get(0).cloned()
+    })
+    .await;
+    assert_eq!(waiting["principal"], bob.principal.as_str(), "{waiting}");
+    let code = waiting["code"].as_str().unwrap();
+    assert!(said.contains(code), "{said}");
+
+    let agreed = bob.done(&["join", "--accept-disclosure", &url]).await;
+    assert_eq!(agreed["code"], code, "{agreed}");
+    let step = agreed["next_step"].as_str().unwrap();
+    assert!(step.contains("network address"), "{step}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

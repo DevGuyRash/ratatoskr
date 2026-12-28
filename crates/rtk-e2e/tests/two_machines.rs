@@ -1482,7 +1482,7 @@ fn a_link_brings_an_agent_a_person_and_a_guest_onto_a_server() {
     let (made, url) = link(&[]);
     std::fs::write(ada.invitation(), url).unwrap();
     let at = format!("@{}", ada.invitation().display());
-    let joining = ada.done(&["join", "--accept-disclosure", &at]);
+    let joining = ada.done(&["join", &at]);
     assert_eq!(joining["guest_of"]["space_name"], "Team", "{joining}");
     say_yes(
         &made,

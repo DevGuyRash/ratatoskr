@@ -569,7 +569,8 @@ pub struct LinkCreateArgs {
 /// a request body.
 #[derive(Args, Debug)]
 pub struct JoinLinkArgs {
-    /// Agree to the partner link disclosure without an interactive prompt. Required with --json for links.
+    /// Agree to what a link of another organization's server tells both servers, without being asked.
+    /// With --json such a link needs this. A link of your own server never does.
     #[arg(long)]
     pub accept_disclosure: bool,
     /// The join link's whole URL, with its fragment; `@FILE` reads it.
@@ -2553,6 +2554,17 @@ fn redeemed_link(
     Ok((link, uploads))
 }
 
+/// Say in `invocation`, a `join`, that the caller agreed to the notice about a partner's link.
+fn accept_disclosure(invocation: &mut Invocation) -> bool {
+    let Ok(mut join) = serde_json::from_slice::<JoinRequest>(&invocation.arguments) else {
+        return false;
+    };
+    join.accept_disclosure = true;
+    serde_json::to_vec(&join)
+        .map(|arguments| invocation.arguments = arguments)
+        .is_ok()
+}
+
 fn confirm_join() -> bool {
     use std::io::BufRead;
     eprintln!("Send the join request? Type yes to continue.");
@@ -2571,6 +2583,7 @@ fn join_link_invocation(
         space: None,
         link: Some(link),
         note: String::new(),
+        accept_disclosure: false,
         introduction: None,
     };
     let mut invocation = Invocation::new(
@@ -5008,19 +5021,10 @@ where
         }
     };
     let operation = invocation.operation;
-    // Ask before connecting or staging the URL, including a link passed via --args.
-    if operation == OperationId::Join
-        && serde_json::from_slice::<JoinRequest>(&invocation.arguments)
-            .is_ok_and(|join| join.link.is_some())
-    {
-        let notice = rtk_sdk::GUEST_ROUTE;
-        eprintln!("{notice}");
-        if !agreed && (cli.json || !confirm_join()) {
-            let reason = format!("{notice} To agree, run rtk join again with --accept-disclosure.");
-            let value = reported(operation, Outcome::CeremonyRequired, Some(&reason));
-            emit_line(render(&value, cli.json));
-            return response_exit_code(&value);
-        }
+    if agreed && !accept_disclosure(&mut invocation) {
+        let value = reported(operation, Outcome::Malformed, Some("join arguments"));
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
     }
     let installed = match cli.service.as_deref().map(installed_service).transpose() {
         Ok(installed) => installed,
@@ -5441,6 +5445,34 @@ where
                 invocation.arguments = encoded;
                 continue;
             }
+        }
+        // Only the daemon knows whose link it is. It has sent nothing yet (§18.7).
+        if operation == OperationId::Join
+            && let Ok(body) = &result
+            && let Ok(mut value) = serde_json::from_slice::<Value>(body)
+            && value["reply"]["outcome"] == Outcome::CeremonyRequired.to_string()
+            && value["reply"]["reason"] == rtk_sdk::GUEST_ROUTE
+        {
+            if !cli.json {
+                eprintln!("{}", rtk_sdk::GUEST_ROUTE);
+                let answer = tokio::task::spawn_blocking(confirm_join);
+                match await_with_daemon_shutdown(&mut stop, &mut lease, answer).await {
+                    Ok(Ok(true)) if accept_disclosure(&mut invocation) => continue,
+                    Ok(_) => {}
+                    Err(()) => {
+                        for upload in &invocation.uploads {
+                            let wait = Duration::from_secs(1);
+                            crate::transfer::discard(&client, upload.id, wait).await;
+                        }
+                        return 130;
+                    }
+                }
+            }
+            value["reply"]["reason"] = Value::from(format!(
+                "{} To agree, run rtk join again with --accept-disclosure.",
+                rtk_sdk::GUEST_ROUTE
+            ));
+            break Ok(vec![value.to_string().into_bytes()]);
         }
         break result.map(|body| vec![body]);
     };

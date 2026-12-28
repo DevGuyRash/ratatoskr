@@ -1115,8 +1115,15 @@ async fn join(
     let space = match (input.space, input.link) {
         (Some(space), None) => space,
         (None, Some(link)) if input.note.is_empty() && input.introduction.is_none() => {
-            let (progress, redemption) = super::link::join(link, endpoint, context).await?;
-            return crate::api::completed(OperationId::Join, join_view(progress, Some(redemption)));
+            let agreed = input.accept_disclosure;
+            let joined = super::link::join(link, agreed, endpoint, context).await?;
+            return crate::api::completed(
+                OperationId::Join,
+                rtk_api::dto::JoinView {
+                    next_step: joined.next_step(),
+                    ..join_view(joined.progress, Some(joined.redemption))
+                },
+            );
         }
         _ => {
             return Err(Error::malformed(
@@ -1182,18 +1189,7 @@ fn join_view(
         .unzip();
     let request = exchange_view(progress);
     rtk_api::dto::JoinView {
-        next_step: {
-            let step = rtk_api::dto::JoinView::next_step(&request.state);
-            if guest_of.is_some() {
-                Some(
-                    format!("{} {}", rtk_sdk::GUEST_ROUTE, step.unwrap_or_default())
-                        .trim_end()
-                        .to_owned(),
-                )
-            } else {
-                step
-            }
-        },
+        next_step: rtk_api::dto::JoinView::next_step(&request.state),
         space: request.space,
         request: request.request,
         state: request.state,
