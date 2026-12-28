@@ -1769,7 +1769,7 @@ async fn push_pings(env: Env) {
     let pings = push.pings();
     assert_eq!(pings.len(), 2, "rate-limited per device");
     for ping in pings {
-        assert_eq!(ping.device, member_id.device);
+        assert_eq!(ping.device, (member_id.principal, member_id.device));
         assert_eq!(ping.platform, PushPlatform::Apns);
         assert_eq!(
             ping.broker, broker.id,
@@ -2551,11 +2551,17 @@ async fn push_apns(env: Env) {
         serde_json::json!({"aps":{"content-available":1},"broker":data_encoding::HEXLOWER.encode(broker.id.as_bytes())})
     );
     let ping = rtk_broker::PushPing {
-        device: member_id.device,
+        device: (member_id.principal, member_id.device),
         platform: PushPlatform::Apns,
         broker: broker.id,
         at: now(),
     };
+    // Another owner registering and withdrawing the same local device ID
+    // must leave the member's real provider registration intact.
+    let other = (owner_id.principal, member_id.device);
+    push.register(other, PushPlatform::Apns, device_token.as_bytes())
+        .unwrap();
+    push.withdraw(other, PushPlatform::Apns);
     private_file(&path, &[b'x'; 8193]);
     let reader = push.clone();
     std::thread::spawn(move || {

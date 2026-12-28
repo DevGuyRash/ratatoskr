@@ -18,8 +18,11 @@ use rtk_proto::{
 use rtk_types::{DeviceId, Outcome, PrincipalId, Seq};
 
 on_both! {
+    a_legacy_duplicate_file_needs_operator_action => legacy_duplicates;
     a_peers_org_cannot_revoke_somebody_of_this_one => revoked_by_a_peer;
     a_peers_org_cannot_act_as_somebody_of_this_one => relayed_by_a_peer;
+    a_revocation_from_before_the_home_binding_stops_no_link => revoked_before_the_binding;
+    a_peers_device_with_a_borrowed_id_shuts_nobody_out => borrowed_device_id;
 }
 
 /// Alice, a person of the broker's own org, whose first device certified itself, and a scripted
@@ -247,4 +250,104 @@ async fn relayed_by_a_peer(env: Env) {
     drop(world.peer);
     world.other.stop().await;
     world.broker.stop().await;
+}
+
+/// A peer that enrolled people before IDs were tied to an organization still revokes them. Such an
+/// entry stays in its journal for good, so it must not end the link, and what follows it applies.
+async fn revoked_before_the_binding(env: Env) {
+    let mut world = world(&env).await;
+    let before = PrincipalId::from_bytes(random16());
+    let old = revocation(&world.peer, 1, &world.peer_org, before);
+    world.peer.send(&old).await;
+    let own = world.peer_org.identity().principal;
+    let later = revocation(&world.peer, 2, &world.peer_org, own);
+    world.peer.send(&later).await;
+    let authority = world.broker.running.authority();
+    tokio::time::timeout(WAIT, async {
+        while !authority
+            .revoked(RevocationTarget::Principal(own))
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the link outlives the old entry");
+    assert!(
+        !authority
+            .revoked(RevocationTarget::Principal(before))
+            .await
+            .unwrap()
+    );
+    drop(world.peer);
+    world.other.stop().await;
+    world.broker.stop().await;
+}
+
+/// A device ID is chosen by its holder and every member of a space sees it. One of the peer's own
+/// people presents Alice's: it may be refused, but her session goes on, and so does her next one.
+async fn borrowed_device_id(env: Env) {
+    let mut world = world(&env).await;
+    let mut alice = Client::connect(world.broker.addr, &env.ca, &world.alice).await;
+    let space = create_space(&mut alice).await;
+    let own = world.peer_org.identity();
+    let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let device = world.alice.device;
+    let origin = Origin {
+        certificate: certificate(own.principal, device, &key, Admitter::Device(device), &key),
+        credential: world
+            .peer_org
+            .credential(own.principal, PrincipalKind::Human),
+        probationary: false,
+        authorities: Vec::new(),
+    };
+    let read = CursorRead {
+        space,
+        after: Seq(0),
+        max: 16,
+    };
+    let request = PeerMessage::Request {
+        id: 7,
+        route: route(&world.peer, 1),
+        space,
+        session: SessionId::from_bytes(random16()),
+        origin: Box::new(origin),
+        frame: Frame::wrap(5, &read).unwrap(),
+    };
+    world.peer.send(&request).await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(PeerMessage::Response { id: 7, .. }) = world.peer.recv(WAIT).await {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the request is answered");
+    create_space(&mut alice).await;
+    alice.close().await;
+    let mut again = Client::connect(world.broker.addr, &env.ca, &world.alice).await;
+    create_space(&mut again).await;
+    again.close().await;
+    drop(world.peer);
+    world.other.stop().await;
+    world.broker.stop().await;
+}
+
+async fn legacy_duplicates(env: Env) {
+    let dir = env.path("state");
+    broker_directory(&dir);
+    let file = dir.join("device-duplicates");
+    // Two old IDs have exactly the length of one new entry.
+    let old = [random16(), random16()].concat();
+    std::fs::write(&file, &old).unwrap();
+    let Err(rtk_broker::BrokerError::Config(reason)) = env.try_start(Start::default()).await else {
+        panic!("legacy duplicate records must stop startup");
+    };
+    assert!(
+        reason.contains("device-duplicates") && reason.contains("revoke"),
+        "{reason}"
+    );
+    assert_eq!(std::fs::read(file).unwrap(), old);
 }

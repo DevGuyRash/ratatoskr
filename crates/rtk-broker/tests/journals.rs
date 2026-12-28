@@ -3032,3 +3032,157 @@ async fn listed_without_admission(env: Env) {
     let (fresh, _) = recovery(&mut env.org.device_of(principal), &first, &code);
     offered(&env, &mut session, fresh, true).await.unwrap();
 }
+
+/// §19. Recover on an empty primary, including the last removal in a long
+/// independently witnessed suffix. One cold walk takes over ten seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_broker_serves_after_a_slow_object_journal_catch_up() {
+    use rtk_proto::{AuthorityEvent, BrokerId, EntryHash};
+    use rtk_store::{AppendOutcome, JournalStore, ObjectJournalStore, ObjectKey, SequencerLease};
+    use std::sync::Arc;
+
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let pg = env.pg.as_ref().unwrap();
+    let stores = Stores::main(&env);
+    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 16))
+        .await
+        .unwrap();
+    let (endpoint, _, server, client) = rtk_testkit::s3::fake_s3().await;
+    let open = async |name: &str, slow: bool| {
+        let client = client.clone();
+        let transport = move |request: http::Request<Vec<u8>>| {
+            let client = client.clone();
+            async move {
+                if slow && request.method() == http::Method::GET {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
+                let signed = rtk_testkit::s3::sign_request(request.try_into().unwrap());
+                let received = client.execute(signed).await.unwrap();
+                let mut response = http::Response::builder().status(received.status());
+                *response.headers_mut().unwrap() = received.headers().clone();
+                Ok(response
+                    .body(received.bytes().await.unwrap().to_vec())
+                    .unwrap())
+            }
+        };
+        let resources = |name: &str| rtk_store::StoreResources {
+            storage: [format!("{name}-storage")].into(),
+            credentials: [format!("{name}-role")].into(),
+            backup_repositories: [format!("{name}-backup")].into(),
+        };
+        ObjectJournalStore::new_independent(
+            &format!("{endpoint}/{name}"),
+            transport,
+            ObjectKey::new(zeroize::Zeroizing::new([7; 32])),
+            rtk_store::ObjectJournalDeployment {
+                primary: resources("primary"),
+                journal: resources(name),
+                synchronous_ack_domains: ["region-a".into(), "region-b".into()].into(),
+                backup_retention_days: 30,
+                compliance_retention_days: 37,
+            },
+            Arc::new(rtk_env::SystemClock),
+        )
+        .await
+        .unwrap()
+    };
+    let journal = open("authority", false).await;
+    let owner = env.org.identity();
+    let removed = env.org.device_of(owner.principal);
+    let scope = Scope::Principal(owner.principal);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    // The original journal format for a revocation without supplementary records.
+    #[derive(serde::Serialize)]
+    struct Record {
+        event: AuthorityEvent,
+        data: Supplement,
+    }
+    #[derive(Default, serde::Serialize)]
+    struct Supplement {
+        card: Option<u8>,
+        credential: Option<u8>,
+        delivery: Option<u8>,
+    }
+    let mut previous = EntryHash::GENESIS;
+    for position in 1..=384 {
+        let device = if position == 384 {
+            removed.device
+        } else {
+            rtk_types::DeviceId::from_bytes(random16())
+        };
+        let event = AuthorityEvent::Revocation {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Device {
+                principal: owner.principal,
+                device,
+            },
+            compromised_since: None,
+            at: now(),
+        };
+        let key = event.dedup_key().unwrap();
+        let body = rtk_codec::to_vec(&Record {
+            event,
+            data: Supplement::default(),
+        })
+        .unwrap();
+        let AppendOutcome::Committed(head) = journal
+            .append_cas(scope, position, lease, previous, key, body)
+            .await
+            .unwrap()
+        else {
+            panic!("new entry")
+        };
+        previous = head.hash;
+    }
+    let head = journal.head(scope).await.unwrap();
+    drop(journal);
+    // The restored primary has no live recovery hints. Startup must discover
+    // this entire scope from the journal and its witness.
+    let index = Arc::new(rtk_store_pg::PostgresObjectIndex(
+        pg.pool(&stores.primary, 4),
+    ));
+    let broker = env
+        .run(
+            primary,
+            open("authority", true)
+                .await
+                .with_index(rtk_store::JournalKind::Authority, index.clone()),
+            open("evidence", false)
+                .await
+                .with_index(rtk_store::JournalKind::Evidence, index),
+            Start {
+                restored: true,
+                witnessed: Some(witnessed(&[head], &log_key(7))),
+                ..Start::default()
+            },
+            true,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        broker.mode,
+        ServingMode::Serving,
+        "{:?}",
+        broker.report.failures
+    );
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &removed, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied)
+    );
+    let live = Client::connect(broker.addr, &env.ca, &owner).await;
+    live.close().await;
+    broker.stop().await;
+    server.abort();
+    let _ = server.await;
+}

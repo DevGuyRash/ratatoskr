@@ -1210,7 +1210,14 @@ pub(crate) fn record_at(
         let judged = judged_at(&facts, now, at);
         crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, judged)?
     };
-    record_verified(tx, trust, now, &credential, held, facts)
+    record_verified(
+        tx,
+        trust,
+        (now, Some(at.min(now))),
+        &credential,
+        held,
+        facts,
+    )
 }
 
 /// Verify the credential of `held` for an item sequenced at `at`. It was checked when it was taken on.
@@ -1230,7 +1237,8 @@ pub(crate) fn verify_held(
 }
 
 /// Put `facts` in the place of what is held of their principal: the same credential and evidence with
-/// the history that was derived from the journal ([`crate::device_history`]), checked as a whole.
+/// the history that was derived from the journal ([`crate::device_history`]), checked as a whole. This
+/// admits nobody anew, so a proof of the principal in their log counts at its own date.
 pub(crate) fn record_derived(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
@@ -1238,7 +1246,7 @@ pub(crate) fn record_derived(
     facts: PrincipalFacts,
 ) -> Result<()> {
     let credential = verify_held(tx, trust, &facts, now, now)?;
-    record_verified(tx, trust, now, &credential, None, facts)
+    record_verified(tx, trust, (now, None), &credential, None, facts)
 }
 
 /// Record `facts` with a credential the org signed again when its root was replaced (§18.6), in the
@@ -1256,7 +1264,7 @@ pub(crate) fn record_reissued(
         .min(crate::trust::last_valid(&facts.authority));
     let credential =
         crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, last)?;
-    record_verified(tx, trust, now, &credential, held, facts)
+    record_verified(tx, trust, (now, Some(now)), &credential, held, facts)
 }
 
 /// Record the facts of somebody whose signature on a document of a space's state has to be checked
@@ -1272,13 +1280,13 @@ pub(crate) fn record_signer(
     let facts = facts.with_latest_credential(held.as_ref(), now);
     let credential =
         crate::trust::verify_departed(tx, trust, &facts.credential, &facts.authority, now)?;
-    record_verified(tx, trust, now, &credential, held, facts)
+    record_verified(tx, trust, (now, None), &credential, held, facts)
 }
 
 fn record_verified(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
-    now: Timestamp,
+    (now, at): (Timestamp, Option<Timestamp>),
     credential: &PrincipalCredential,
     old: Option<PrincipalFacts>,
     mut facts: PrincipalFacts,
@@ -1313,10 +1321,26 @@ fn record_verified(
     }
     if log.partner().is_some()
         && old.is_none()
-        && !facts
-            .kt
-            .iter()
-            .any(|proof| proof.of_principal() && proof.witnessed_at(&log.kt, now).is_some())
+        && !facts.kt.iter().any(|proof| {
+            if !proof.of_principal() {
+                return false;
+            }
+            if let Some(at) = at {
+                // An Add is judged at sequencing. A later fresh lookup also works.
+                return proof.witnessed_at(&log.kt, at).is_some()
+                    || (now != at && proof.witnessed_at(&log.kt, now).is_some());
+            }
+            // A Welcome's existing leaves and departed signers need a witnessed
+            // historical binding only. Verify the full pinned quorum at its own
+            // date. This never renews a proof for a present-day admission.
+            proof
+                .checkpoint
+                .signatures()
+                .iter()
+                .filter_map(|s| rtk_kt::Cosignature::from_note_signature(s).ok())
+                .map(|s| Timestamp::from_millis(s.timestamp.saturating_mul(1000)))
+                .any(|when| when <= now && proof.witnessed_at(&log.kt, when).is_some())
+        })
     {
         return Err(Outcome::PolicyInputStale.into());
     }

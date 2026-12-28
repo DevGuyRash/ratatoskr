@@ -1310,7 +1310,7 @@ where
 {
     shared.journals.require_not_fail_closed()?;
     let principal = principal_of(&submit.event)?;
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     // Everybody who shares a space with the principal reads its journal, and none of them may read
@@ -1498,6 +1498,7 @@ where
         }
         _ => None,
     };
+    let revoking = revokes.is_some();
     let outcome = shared
         .journals
         .commit_authority_data(
@@ -1507,20 +1508,18 @@ where
             crate::journal::AuthorityData {
                 sequenced_at: Some(now),
                 present,
-                credential: revokes.clone(),
+                credential: revokes,
                 ..Default::default()
             },
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
-    if let Some(credential) = revokes {
+    if revoking {
         if let Some(removal) = crate::journal::removal_in(event) {
             crate::authority::end_device(shared, principal, removal.statement.device);
         }
-        if let Some(federation) = &shared.federation
-            && let Some(revocation) = crate::journal::identity_revocation(event)?
-        {
-            federation.broadcast(&credential, &revocation);
+        if let Some(federation) = &shared.federation {
+            federation.revocations.notify_waiters();
         }
     }
     let (position, sequenced_at) = match outcome {
@@ -1669,7 +1668,7 @@ where
     let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
     let federation = shared.federation.clone().ok_or_else(unavailable)?;
     let org = read.org.ok_or_else(unavailable)?;
-    let home = federation.route_to_home(org).map_err(|_| unavailable())?;
+    use futures::StreamExt;
     if evidence.is_empty() {
         return Err(BrokerError::not_found());
     }
@@ -1683,9 +1682,35 @@ where
         }
         validation.check_home(org)?;
     }
-    federation
-        .journal_read(home, read.principal, read.after, space, reader, evidence)
-        .await
+    // A receipt is for its own signing home only. Do not reveal it to a
+    // different partner merely because both are pinned for this org.
+    let mut answers = futures::stream::FuturesUnordered::new();
+    for home in federation.homes(org) {
+        let key = federation.peer_key(home).ok_or_else(unavailable)?;
+        let theirs: Vec<_> = evidence
+            .iter()
+            .filter(|receipt| receipt.statement.validation.verify(&key).is_ok())
+            .cloned()
+            .collect();
+        if !theirs.is_empty() {
+            answers.push(federation.journal_read(
+                home,
+                read.principal,
+                read.after,
+                space,
+                reader,
+                theirs,
+            ));
+        }
+    }
+    let mut refusal = unavailable();
+    while let Some(result) = answers.next().await {
+        match result {
+            Ok(page) => return Ok(page),
+            Err(error) => refusal = error,
+        }
+    }
+    Err(refusal)
 }
 
 /// A home-signed historical validation and its named sequencer's completed admission

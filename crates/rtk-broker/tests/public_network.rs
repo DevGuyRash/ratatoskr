@@ -5,8 +5,18 @@ use common::*;
 #[cfg(any(not(feature = "acme"), not(feature = "ohttp")))]
 use rtk_types::{HasOutcome, Outcome};
 
-#[tokio::test]
-async fn proxy_tls_and_direct_device_code_enrollment_cannot_share_a_listener() {
+on_both! {
+    proxy_tls_and_direct_device_code_enrollment_cannot_share_a_listener => proxy_enrollment;
+    unbuilt_network_capabilities_are_typed_refusals_and_gateway_role_is_required => network_capabilities;
+    broker_rejects_insecure_private_files_before_serving => private_files;
+}
+
+#[cfg(feature = "ohttp")]
+on_both! {
+    gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_single_client_bucket => gateway_route;
+}
+
+async fn proxy_enrollment(env: Env) {
     use rtk_broker::{BrokerResult, DeviceCodeReply, DeviceCodeService, Listing, Pending};
 
     struct Unused;
@@ -15,7 +25,7 @@ async fn proxy_tls_and_direct_device_code_enrollment_cannot_share_a_listener() {
             &self,
             _: rtk_types::PrincipalId,
             _: rtk_types::DeviceId,
-        ) -> Pending<'_, BrokerResult<bool>> {
+        ) -> Pending<'_, BrokerResult<Option<bool>>> {
             panic!("a rejected listener must never check a session")
         }
         fn listing(
@@ -44,7 +54,6 @@ async fn proxy_tls_and_direct_device_code_enrollment_cannot_share_a_listener() {
         }
     }
 
-    let env = Env::new(Backend::Sqlite).await.unwrap();
     let state = env.path("proxy");
     let path = write_config(&env, &state, "");
     let mut config = rtk_broker::BrokerConfig::load(&path).unwrap();
@@ -126,11 +135,8 @@ fn encapsulate(
 }
 
 #[cfg(feature = "ohttp")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_single_client_bucket()
-{
+async fn gateway_route(env: Env) {
     use rtk_net::oblivious::{Gateway, GatewaySeed, UtcDay};
-    let env = Env::new(Backend::Sqlite).await.unwrap();
     let state = env.path("public-network");
     let path = write_config(&env, &state, "");
     let mut config = rtk_broker::BrokerConfig::load(&path).unwrap();
@@ -416,9 +422,7 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
     }
 }
 
-#[tokio::test]
-async fn unbuilt_network_capabilities_are_typed_refusals_and_gateway_role_is_required() {
-    let env = Env::new(Backend::Sqlite).await.unwrap();
+async fn network_capabilities(env: Env) {
     let state = env.path("network-config");
     let path = write_config(&env, &state, "");
     let text = std::fs::read_to_string(path).unwrap();
@@ -463,9 +467,7 @@ async fn unbuilt_network_capabilities_are_typed_refusals_and_gateway_role_is_req
     }
 }
 
-#[tokio::test]
-async fn broker_rejects_insecure_private_files_before_serving() {
-    let env = Env::new(Backend::Sqlite).await.unwrap();
+async fn private_files(env: Env) {
     let state = env.path("private-broker");
     let config = rtk_broker::BrokerConfig::load(&write_config(&env, &state, "")).unwrap();
     let path = state.join("key.pem");
