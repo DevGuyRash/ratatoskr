@@ -8117,20 +8117,44 @@ async fn a_gap_after_a_hole_that_closed_holds_nobody() {
 /// Bob's device `named`.
 async fn grants_andon(
     t: &Team,
+    by: (&Member, rtk_types::DeviceId, &rtk_policy::CapabilityIssuer),
+    dave: &Member,
+) -> Vec<u8> {
+    grants_andon_part(t, by, dave, None).await
+}
+
+/// The device key of `member`, which its endpoint drew from the member's seed.
+fn drawn_key(member: &Member) -> rtk_policy::PrivateKey {
+    use rtk_crypto::rand_core::RngCore;
+    let mut drawn = [0; 1024];
+    rtk_crypto::SeededRng::from_u64(member.seed).fill_bytes(&mut drawn);
+    let held = member.endpoint.device_key().to_bytes();
+    let mut keys = drawn.windows(32).map(|key| {
+        rtk_policy::PrivateKey::from_bytes(key, rtk_policy::Algorithm::Ed25519).unwrap()
+    });
+    keys.find(|key| key.public().to_bytes() == held).unwrap()
+}
+
+/// As [`grants_andon`], or the `part`-th that Dave made for himself of the capability `minted` then. These
+/// share their first identifier.
+async fn grants_andon_part(
+    t: &Team,
     (signer, named, key): (&Member, rtk_types::DeviceId, &rtk_policy::CapabilityIssuer),
     dave: &Member,
+    part: Option<(rtk_types::Timestamp, u64)>,
 ) -> Vec<u8> {
     use rtk_policy::{CapabilityClaims, GrantTarget, OperationRegistry, ScopedGrant};
     let (bob, space) = (&t.bob, t.space);
     let registry = OperationRegistry::core();
-    let now = bob.endpoint.now();
+    let now = part.map_or(bob.endpoint.now(), |(minted, _)| minted);
     let until = now.saturating_add(DurationMs::from_mins(30));
     let view = bob.endpoint.authority(space, bob.principal, None).await;
     let generation = view.unwrap().authority_generation;
+    let holder = dave.endpoint.device_key().to_bytes();
     let mut claims = CapabilityClaims::new(
         format!("device:{}", named.to_bare_string()),
         format!("space:{}", space.to_bare_string()),
-        dave.endpoint.device_key().to_bytes(),
+        holder,
         rights(&["andon"]),
         now,
         until,
@@ -8138,7 +8162,14 @@ async fn grants_andon(
     claims.scopes = [format!("space:{space}")].into();
     claims.authority_generation = generation;
     let mut rng = rtk_crypto::SeededRng::from_u64(9);
-    let token = key.mint(&registry, now, &claims, &mut rng).unwrap();
+    let mut token = key.mint(&registry, now, &claims, &mut rng).unwrap();
+    if let Some((_, part)) = part {
+        let less = rtk_policy::Attenuation::default();
+        let mut rng = rtk_crypto::SeededRng::from_u64(part);
+        let root = key.root().unwrap();
+        let own = drawn_key(dave);
+        token = (token.attenuate_to(root, &own, holder, &less, &mut rng)).unwrap();
+    }
     let right = Right::new("andon").unwrap();
     let target = GrantTarget::Space(space);
     let grant = ScopedGrant::new(
@@ -8970,4 +9001,114 @@ async fn what_the_creators_removed_phone_granted_ends_with_its_key() {
     t.confirmed(&carol).await;
     t.agree(&[&t.alice, &t.bob, &carol]).await;
     t.close(vec![c]).await;
+}
+
+/// The signed grant in the body that [`grants_andon`] makes.
+fn grant_in(body: &[u8]) -> Signed<rtk_sdk::GrantIssuance> {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Conferral {
+        statement: Signed<rtk_sdk::GrantIssuance>,
+        #[serde(rename = "postures")]
+        _postures: Vec<()>,
+    }
+    rtk_codec::from_slice::<Conferral>(body).unwrap().statement
+}
+
+/// Alice hands Carol a state in which a grant of hers stands beside its revocation. Both are signed, but
+/// no member holds both: Carol refuses the state, or Bob could lift a stop for her that stands for
+/// everybody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_state_with_a_grant_beside_its_revocation_is_refused() {
+    let t = team(13_911).await;
+    let until = t.bob.endpoint.now();
+    let grant = t.alice.endpoint.issue_grant(
+        t.space,
+        t.bob.principal,
+        t.bob.endpoint.device_key(),
+        rights(&["andon"]),
+        until.saturating_add(DurationMs::from_mins(30)),
+        None,
+    );
+    let capability = grant.await.unwrap();
+    let policy = async || t.alice.endpoint.managed_policy(t.space).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        policy().await.grants.len() == 1
+    })
+    .await;
+    let signed = policy().await.grants.remove(0);
+    let revoked = t.alice.endpoint.revoke_grant(t.space, capability).await;
+    revoked.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        policy().await.grants.is_empty()
+    })
+    .await;
+    let held = policy().await.revoked;
+    let mut ids = signed.statement.revocation.iter();
+    assert!(ids.all(|id| held.contains_key(id)));
+
+    let lie = FalseState {
+        grants: vec![signed],
+        ..Default::default()
+    };
+    t.alice.endpoint.falsify_state(t.space, lie).await.unwrap();
+    let (carol, c) = carol_of(&t, 13_913).await;
+    let invitation = t.invitation(&carol).await;
+    let (_, welcome) = t.welcome(&carol, invitation).await;
+    let taken = carol.endpoint.accept_welcome(welcome).await;
+    let refused = taken.map(drop).map_err(|error| error.outcome());
+    assert_eq!(refused, Err(Outcome::HeaderMismatch));
+    t.close(vec![c]).await;
+}
+
+/// A revocation is not lost because the grant it names comes after it, nor because it names one of two
+/// grants of the same capability. Everybody then holds the revocation and no such grant, so whoever comes
+/// later takes the state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_ends_what_comes_after_it_and_what_shares_its_capability() {
+    let t = team(13_921).await;
+    let (dave, d) = carol_of(&t, 13_923).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    let all = [&t.alice, &t.bob, &dave];
+    t.caught_up(&all).await;
+    common::confirm_growth(&t.bob, t.space).await;
+    let lead = write("lead", 0, &["grant:issue", "andon"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, lead, &all).await;
+    let key = rtk_policy::CapabilityIssuer::from_bytes(&[8; 32]);
+    let certificate = certificate_of(&t, &t.bob, &key);
+    let sent = t.bob_sends(CERTIFICATE, certificate, |_| (), |_| ()).await;
+    sent.unwrap();
+    let bob = (&t.bob, t.bob.device, &key);
+    let held = async |count: usize| {
+        t.caught_up(&all).await;
+        for member in all {
+            let policy = member.endpoint.managed_policy(t.space).await.unwrap();
+            assert_eq!(policy.grants.len(), count);
+        }
+    };
+
+    let minted = t.bob.endpoint.now();
+    let mut parts = Vec::new();
+    for part in [1, 2] {
+        let grant = grants_andon_part(&t, bob, &dave, Some((minted, part))).await;
+        parts.push(grant_in(&grant).statement.revocation);
+        let sent = t.bob_sends(GRANT, grant, |_| (), |_| ()).await;
+        sent.unwrap();
+    }
+    assert_eq!(parts[0][0], parts[1][0]);
+    assert_ne!(parts[0][1], parts[1][1]);
+    held(2).await;
+    t.bob_revokes(vec![parts[0][1].clone()]).await.unwrap();
+    held(0).await;
+
+    let grant = grants_andon(&t, bob, &dave).await;
+    let ids = grant_in(&grant).statement.revocation;
+    t.bob_revokes(ids).await.unwrap();
+    let _ = t.bob_sends(GRANT, grant, |_| (), |_| ()).await;
+    held(0).await;
+
+    let (erin, e) = person(&t, 13_924, &all).await;
+    t.admit(&erin).await;
+    t.confirmed(&erin).await;
+    t.close(vec![d, e]).await;
 }

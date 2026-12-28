@@ -1244,6 +1244,9 @@ pub struct FalseState {
     /// Whether the stops in force are left out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_stops: bool,
+    /// Grants put beside the held ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<Signed<crate::GrantIssuance>>,
     /// What it says that it went on without, in place of the truth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gaps: Option<BTreeSet<Seq>>,
@@ -1262,6 +1265,7 @@ fn falsified(ctx: &Ctx<'_>, space: SpaceId, mut state: State) -> Result<State> {
     if lie.without_stops {
         state.andons.clear();
     }
+    state.policy.grants.extend(lie.grants);
     for (name, role) in lie.roles {
         // It hands over the record of that very version, if it holds one.
         match crate::governance::audit(ctx.tx, &role.statement)? {

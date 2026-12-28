@@ -782,23 +782,38 @@ const LONGEST_TOKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(2
 /// ([`SpacePolicy::reserved`]): a tightening is never refused for a limit. That is all that is kept of
 /// a grant that ended because something else changed: where that change is undone, so is this. What
 /// somebody revoked is for the caller to remember, which gets the identifiers back.
+///
+/// What was made of one capability shares its first identifier. So all grants of it end together, and the
+/// space never holds a grant beside its own revocation ([`verify_held`]).
 fn retire(
     policy: &mut SpacePolicy,
     grants: Vec<Signed<GrantIssuance>>,
     at: Timestamp,
 ) -> Vec<(Vec<u8>, Timestamp)> {
     policy.forget_expired(at);
-    let ended: Vec<_> = grants
+    let ids: BTreeSet<_> = (grants.iter())
+        .flat_map(|grant| grant.statement.revocation.iter().cloned())
+        .collect();
+    let (shared, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut policy.grants)
         .into_iter()
+        .partition(|grant| grant.statement.revocation.iter().any(|id| ids.contains(id)));
+    policy.grants = kept;
+    let mut ended = BTreeMap::new();
+    for (id, expiry) in grants
+        .into_iter()
+        .chain(shared)
         .map(|grant| grant.statement)
         .flat_map(|grant| {
             let expiry = first_expiry(&grant);
             grant.revocation.into_iter().map(move |id| (id, expiry))
         })
         .filter(|(_, expiry)| *expiry > at)
-        .collect();
-    policy.revoked.extend(ended.iter().cloned());
-    ended
+    {
+        let until = ended.entry(id).or_insert(expiry);
+        *until = expiry.max(*until);
+    }
+    policy.revoked.extend(ended.clone());
+    ended.into_iter().collect()
 }
 
 /// Remember the identifiers that somebody revoked in the log of a space at a position, until no token they
@@ -1413,19 +1428,9 @@ pub(crate) fn apply_grant_issuance(
     // A grant that can never count again is not carried: expired at this sequenced position, or
     // revoked in this space already. Every member decides this from the same sequenced inputs.
     let at = ctx.now;
-    let revoked = &record.policy.revoked;
-    record.policy.grants.retain(|held| {
-        first_expiry(&held.statement) > at
-            && !held
-                .statement
-                .revocation
-                .iter()
-                .any(|id| revoked.contains_key(id))
-    });
-    if issuance
-        .revocation
-        .iter()
-        .any(|id| record.policy.revoked.contains_key(id))
+    let grants = &mut record.policy.grants;
+    grants.retain(|held| first_expiry(&held.statement) > at);
+    if record.policy.revokes(issuance)
         || first_expiry(issuance) <= at
         || record
             .policy
@@ -1510,6 +1515,10 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
     }
     for signed in &policy.grants {
         let issuance = &signed.statement;
+        // No member holds both: whichever came later ended the grant.
+        if policy.revokes(issuance) {
+            return Err(mismatch());
+        }
         if !signed_by(ctx, issuance.issuer, |key| {
             Ok(signed.verify(key).map(|_| ())?)
         })? {
@@ -1939,6 +1948,12 @@ impl SpacePolicy {
         self.revoked
             .iter()
             .chain(self.unsequenced.values().flatten())
+    }
+
+    /// Whether somebody revoked what `grant` carries, before it came or after.
+    fn revokes(&self, grant: &GrantIssuance) -> bool {
+        self.all_revoked()
+            .any(|(id, _)| grant.revocation.contains(id))
     }
 
     fn forget_expired(&mut self, at: Timestamp) {
