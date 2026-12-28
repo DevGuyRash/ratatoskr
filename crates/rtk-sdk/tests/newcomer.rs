@@ -5522,17 +5522,17 @@ async fn a_restore_does_not_give_back_what_was_forbidden_since_the_backup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_return_that_skipped_nothing_goes_on_with_what_was_asked() {
     let (t, agent, c, (work, _)) = asked(10_921).await;
+    let alice = &t.alice.endpoint;
+    let within = alice.publish_derivative_consent(t.space, rtk_proto::DerivativeValue::WithinSpace);
+    let within = within.await.unwrap();
+    t.a.wait_accepted(within, WAIT).await.unwrap();
+    t.caught_up(&[&t.alice, &t.bob, &agent]).await;
+    c.close().await;
+    let missing = loosens(&t, rtk_proto::DerivativeValue::Allow).await;
+    // Somebody joins, so no copy closes the gap any more.
     let (carol, carols) = person(&t, 10_924, &[&t.alice, &t.bob, &agent]).await;
     t.admit(&carol).await;
     t.confirmed(&carol).await;
-    t.caught_up(&[&t.alice, &t.bob, &agent, &carol]).await;
-    c.close().await;
-    let missing = harmless(&t, &carol).await;
-    // Somebody joins, so no copy closes the gap any more.
-    let known = [&t.alice, &t.bob, &agent, &carol];
-    let (dave, daves) = person(&t, 10_926, &known).await;
-    t.admit(&dave).await;
-    t.confirmed(&dave).await;
     deliver_altered(&t, &agent, &[missing], withhold).await;
     common::confirm_growth(&agent, t.space).await;
     let c = t.connect(&agent).await;
@@ -5548,7 +5548,7 @@ async fn a_return_that_skipped_nothing_goes_on_with_what_was_asked() {
         .authorize_tool(work, "send".into(), Vec::new());
     tool.await.unwrap();
     assert_eq!(t.bob.endpoint.denial(work).await.unwrap(), None);
-    t.close(vec![c, carols, daves]).await;
+    t.close(vec![c, carols]).await;
 }
 
 /// A device of an agent missed a stop for good, and Alice lets it in again without a word of the one
@@ -7713,8 +7713,9 @@ async fn whoever_missed_that_the_ceiling_was_lowered_follows_an_admission() {
     t.close(vec![c]).await;
 }
 
-/// Alice's controllers let others copy more of what she writes than she said last.
-async fn loosens(t: &Team, value: rtk_proto::DerivativeValue) {
+/// Alice's controllers let others copy more of what she writes than she said last. Returns where that was
+/// sequenced.
+async fn loosens(t: &Team, value: rtk_proto::DerivativeValue) -> Seq {
     let alice = &t.alice.endpoint;
     let widening = alice.derivative_widening(t.space, value).await;
     let statement = rtk_proto::ControllerStatement {
@@ -7726,7 +7727,7 @@ async fn loosens(t: &Team, value: rtk_proto::DerivativeValue) {
     let keys: Vec<_> = keys.iter().collect();
     let decision = rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys);
     let widened = alice.widen_derivative_consent(decision.unwrap()).await;
-    t.a.wait_accepted(widened.unwrap(), WAIT).await.unwrap();
+    t.a.wait_accepted(widened.unwrap(), WAIT).await.unwrap()
 }
 
 /// Alice let others copy what she writes, took that back, and lets them quote again. Bob missed that

@@ -2189,11 +2189,11 @@ async fn nobody_is_told_to_ask_for_an_effect_outside_again_whatever_a_recipient_
                 a.call::<ops::RequestGet>(&RequestRef { space, request })
                     .await,
             );
-            let explained = a.call::<ops::Explain>(&ExplainRequest {
+            let target = ExplainRequest {
                 target: ExplainTarget::Request(request),
                 diagram: true,
-            });
-            let explained = completed(explained.await);
+            };
+            let explained = completed(a.call::<ops::Explain>(&target).await);
             let read = match outside {
                 true => Outcome::OutcomeUnknown { reason: None },
                 false => Outcome::EpochStale,
