@@ -320,17 +320,28 @@ async fn journey(backend: Backend, partner_first: bool) {
             .iter()
             .any(|s| *s == home || *s == away)
     );
-    let change = rtk_identity::DeviceSetChange::Removed {
+    // The journal has that device first. A removal by one that it does not have counts for nobody.
+    let linked = lost.member.facts.chain.last().unwrap().clone();
+    assert_eq!(linked.certificate.statement.device, outside.member.device);
+    let linked = rtk_identity::DeviceSetChange::Admitted {
+        certificate: linked.certificate,
+        proof: linked.proof,
+        signer: linked.signer,
+    };
+    let removed_by_it = rtk_identity::DeviceSetChange::Removed {
         removal: signer.sign_device_removal(gone).await.unwrap(),
         signer: signer.device_key(),
     };
-    let event =
-        rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::DeviceSet(change));
-    let submit = IdentitySubmit {
-        event: event.to_authority().unwrap(),
-        authority: None,
-    };
-    let _: IdentityReceipt = outside.client.request(&submit, sdk::WAIT).await.unwrap();
+    for change in [linked, removed_by_it] {
+        let record = rtk_identity::IdentityRecord::DeviceSet(change);
+        let submit = IdentitySubmit {
+            event: rtk_identity::IdentityEvent::Record(record)
+                .to_authority()
+                .unwrap(),
+            authority: None,
+        };
+        let _: IdentityReceipt = outside.client.request(&submit, sdk::WAIT).await.unwrap();
+    }
     assert!(here.departures(home).await.unwrap().is_empty());
     assert!(there.departures(away).await.unwrap().is_empty());
 

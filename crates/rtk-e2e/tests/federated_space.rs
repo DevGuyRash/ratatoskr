@@ -777,8 +777,29 @@ async fn settled(seat: &Seat, request: rtk_types::RequestId) -> rtk_sdk::JoinSta
     }
 }
 
+/// The server never says that a ticket ended (§13.4). So `seat` goes on asking, reads after a few
+/// answers that the link may be gone, and its person gives up.
+async fn asks_in_vain(seat: &Seat, seen: &rtk_sdk::LinkRedemption) {
+    let (endpoint, request) = (&seat.member.endpoint, seen.request);
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        endpoint.drive_pending_joins(&seat.client).await.unwrap();
+        let progress = endpoint.join_progress(request).await.unwrap().unwrap();
+        assert_eq!(progress.status, rtk_sdk::JoinStatus::Pending);
+        let waiting = progress.waiting.unwrap_or_default();
+        if waiting.contains("again and again did not find the link") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{waiting:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let ended = endpoint.cancel_redemption(seen.space, request).await;
+    let ended = ended.unwrap().unwrap();
+    assert_eq!(ended.status, rtk_sdk::JoinStatus::NotAdmitted);
+}
+
 /// The issuer is away when the guest redeems, and comes back. A second device that opened the box
-/// before, and one whose link was revoked meanwhile, are refused by the issuer over the peer link.
+/// before, and one whose link was revoked meanwhile, hear over the peer link of no ticket.
 #[test]
 fn interrupted_redemption_resumes_once_and_used_and_revoked_tickets_are_refused() {
     on_stack(redemption_after_restart);
@@ -846,8 +867,7 @@ async fn redemption_after_restart() {
 
     alice.client.revoke_link(space, dead).await.unwrap();
     let (_, late) = other.redeem_join_ticket(third).await.unwrap();
-    let status = settled(&carol, late.request).await;
-    assert_eq!(status, rtk_sdk::JoinStatus::NotAdmitted);
+    asks_in_vain(&carol, &late).await;
 
     let (_, seen) = visitor.redeem_join_ticket(first).await.unwrap();
     let stopped = world.a.take().unwrap();
@@ -888,8 +908,7 @@ async fn redemption_after_restart() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let (_, taken) = other.redeem_join_ticket(second).await.unwrap();
-    let status = settled(&carol, taken.request).await;
-    assert_eq!(status, rtk_sdk::JoinStatus::NotAdmitted);
+    asks_in_vain(&carol, &taken).await;
     let waiting = alice.member.endpoint.link_redeemers(link).await.unwrap();
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].device, bob.member.device);
