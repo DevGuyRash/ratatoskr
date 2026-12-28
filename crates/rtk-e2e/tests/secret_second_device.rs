@@ -356,3 +356,51 @@ async fn a_laptop_whose_clock_is_behind_answers_and_uses_a_credential() {
     drop(laptop);
     desk.stop().await;
 }
+
+/// A removal from the desk's solo while the laptop was off does not revoke
+/// the laptop. It still needs cursor replay to learn which solo it can use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_laptop_removed_from_a_shared_solo_attaches_and_uses_its_own() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+    let mut laptop =
+        Daemon::resume_binary_with_failpoints(laptop_state(&desk), desk.binary.clone(), None).await;
+    joins(&desk, &mut laptop).await;
+    let up = ["up", "--broker", &desk.remote];
+    let before = own_devices::done(&laptop, &up).await;
+    let shared = desk.up.solo.space;
+    assert_eq!(before["solo"]["space"], json!(shared));
+    let device = serde_json::from_value(before["device"].clone()).unwrap();
+    drop(laptop.process.take());
+    let (runtime, client) = desk.offline().await;
+    let remove = runtime
+        .endpoint()
+        .remove_device(shared, device)
+        .await
+        .unwrap();
+    client.wait_accepted(remove, WAIT).await.unwrap();
+    desk.online(runtime, client).await;
+
+    let after = restarted(&desk, &mut laptop).await;
+    let ask = json!({"space":shared}).to_string();
+    eventually("the shared solo removal", async || {
+        let view = rtk(&laptop, &["space", "get", "--args", &ask]).await;
+        if view["result"]["removed"] == true {
+            Ok(())
+        } else {
+            Err(view)
+        }
+    })
+    .await;
+    let solo = after["solo"]["space"].as_str().unwrap();
+    assert_ne!(json!(solo), json!(shared));
+    let note = "a note after removal";
+    let sent = rtk(&laptop, &["send", "--space", solo, "--text", note]).await;
+    assert!(
+        sent["status"] == "completed" || sent["outcome"] == "durably-queued",
+        "{sent}"
+    );
+    received(&laptop, solo.parse().unwrap(), note).await;
+    drop(laptop);
+    desk.stop().await;
+}
