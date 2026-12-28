@@ -421,9 +421,12 @@ fn decided(
             || crate::identity_journal::unopposed(ctx, decision, next.published_at)?))
 }
 
-/// A projection of `sender` that was refused still took its generation (§12.9 "Rollback"): what this
-/// endpoint holds stays as it is and counts from there on. Otherwise a member that refused one, for
-/// want of a controller set it had not read yet, would take an older widening for the next decision.
+/// A projection of `sender` that was refused still took its generation (§12.9 "Rollback"), and if its
+/// header says that it takes something away, it does: that needs no signature and no right moment (§4.5).
+/// Without that word it takes nothing, because whoever has only the header could not know. What it opens
+/// does not count, and the rest of what this endpoint holds counts from there on. Otherwise a member that
+/// refused one, for want of a controller set it had not read yet, would take an older widening for the
+/// next decision.
 /// Run at the time the message was sequenced, as [`apply_consent`] is.
 pub(crate) fn generation_seen(
     ctx: &Ctx<'_>,
@@ -449,12 +452,17 @@ pub(crate) fn generation_seen(
         {
             let cg = refused.cg;
             let mut narrow = held;
+            if header.statement.op_class == rtk_types::OpClass::Control {
+                let kept = &refused.bridge_attachments;
+                narrow.bridge_attachments.retain(|held| kept.contains(held));
+                if breadth(refused.value) < breadth(narrow.value) {
+                    narrow.value = refused.value;
+                }
+            }
             if let Some(widening) = widening
                 && follows(&refused, &narrow, &widening.decision)
                 && refused.published_at <= ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
-                // What a header does not say is taken from nobody: who has only that could not know.
-                && (header.statement.op_class == rtk_types::OpClass::Control
-                    || refused.bridge_attachments == narrow.bridge_attachments)
+                && refused.bridge_attachments == narrow.bridge_attachments
             {
                 narrow = fallback(&narrow, &refused);
                 ctx.tx.put(
