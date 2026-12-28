@@ -235,7 +235,14 @@ fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
 /// Alice and Bob, each connected to the own broker. Bob is a person: an agent accepts no inviter of
 /// another org, whatever its manifest allows.
 async fn seated(world: &World) -> (Seat, Seat) {
-    let alice = sdk::Member::enroll_org_managed(&world.a_pki, 9101).await;
+    let alice = listed_member(
+        &world.a_pki,
+        world.alices(),
+        9101,
+        rtk_proto::PrincipalKind::Agent,
+        true,
+    )
+    .await;
     seated_with(world, alice).await
 }
 
@@ -245,8 +252,17 @@ async fn listed_member(
     broker: &common::TestBroker,
     seed: u64,
     kind: rtk_proto::PrincipalKind,
+    org_managed: bool,
 ) -> sdk::Member {
-    let member = sdk::Member::enroll_with_feeds(pki, seed, kind, pki.feeds_without_kt(1)).await;
+    let member = sdk::Member::enroll_mode(
+        pki,
+        seed,
+        kind,
+        pki.feeds_without_kt(1),
+        rtk_types::KeyCustody::PrincipalHeld,
+        org_managed,
+    )
+    .await;
     let identity = member.endpoint.identity().await.unwrap();
     broker
         .running
@@ -271,12 +287,14 @@ async fn seated_with(world: &World, alice: sdk::Member) -> (Seat, Seat) {
         world.bobs(),
         9102,
         rtk_proto::PrincipalKind::Human,
+        false,
     )
     .await;
     let alice_client = client(&world.env, &world.a_pki, &alice, world.alices().addr);
     let bob_client = client(&world.env, &world.b_pki, &bob, world.bobs().addr);
     alice_client.connected(sdk::WAIT).await.unwrap();
     bob_client.connected(sdk::WAIT).await.unwrap();
+    alice_client.refresh_authority().await.unwrap();
     bob_client.refresh_authority().await.unwrap();
     (
         Seat {
@@ -494,10 +512,10 @@ async fn host_independent_admission_needs_the_sequencers_statement() {
         world.alices(),
         9101,
         rtk_proto::PrincipalKind::Agent,
+        false,
     )
     .await;
     let seats = seated_with(&world, creator).await;
-    seats.0.client.refresh_authority().await.unwrap();
     let (alice, bob, space) = together_with(&world, false, seats).await;
     let endpoint = &bob.member.endpoint;
     let home = rtk_kt::sign_operator_statement(operator(), &world.b_pki.broker).unwrap();
