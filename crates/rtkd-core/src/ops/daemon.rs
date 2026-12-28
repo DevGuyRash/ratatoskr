@@ -389,7 +389,7 @@ async fn partner_organizations(
         Err(outcome) => {
             let remedy = match outcome {
                 Outcome::PolicyInputStale => {
-                    "the organization's root was declared stolen: pin the root that replaces it, then have the operator sign the list again with `rtkd org-root partners`"
+                    "check the root pin and both clocks. Sign a newer list with `rtkd org-root partners`. To clear an accepted future date, install a freshly signed empty list first. If the root was compromised, pin its replacement before signing"
                 }
                 Outcome::Malformed => {
                     "the list names this organization's own domain, or one domain twice: have the operator find out whose it is and sign a list without the other"

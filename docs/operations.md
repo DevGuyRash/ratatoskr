@@ -499,6 +499,10 @@ People of two organizations can share spaces once their servers peer and each or
 
 6. On every other machine of your organization, run `rtk install --partner-orgs partners.rce` and restart its daemon. Each replacement must have a later signing date. Keep the signing machine’s clock accurate. The installer verifies the list against the installed organization root, so update that pin first after a root change. For a system service, configure its broker first or in the same command. Install the list as root: `rtkd install --system --partner-orgs endpoint=partners.rce`.
 
+Signing, installation and startup reject a list dated more than five minutes ahead of the local clock. Check the signing machine against an independent clock before preparing the list. The signer checks again after confirmation, but cannot detect a clock that stays fast throughout.
+
+If an older installation accepted a future date, correct the clocks and discard the misdated file on every machine. Stop the daemons. Repeat step 4 with no connection files to sign an empty list. Install it within five minutes on every affected machine, including services, and restart each daemon with that empty list so the endpoint also records the removal. This removes all partner trust. Verify it with `rtk daemon status`. Then sign a later list of the intended partners and repeat steps 5 and 6. Deleting the installed file alone leaves the remembered date in place.
+
 The server of the person who creates a space sequences it. Its operator sees metadata for the entire space, including membership and who writes when. Each home or forwarding server sees headers for the traffic it handles, including sealed controls. Check the operator statements before agreeing to share a space.
 
 `rtk daemon status` then shows the partner. Your people write to somebody there by their handle or ID with `rtk dm`, and invite them with `rtk invite`. A person is always asked before they enter a space of another organization, and an agent enters none by itself.

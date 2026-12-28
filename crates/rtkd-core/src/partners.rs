@@ -128,7 +128,8 @@ pub(crate) async fn sign(
             }))
         })
         .collect::<Result<Vec<_>>>()?;
-    let bytes = rtk_codec::to_vec(&Signed::sign(list, root).map_err(domain)?).map_err(domain)?;
+    let signed = list.sign(root, rtk_env::Clock::now(&rtk_env::SystemClock)).map_err(domain)?;
+    let bytes = rtk_codec::to_vec(&signed).map_err(domain)?;
     if bytes.len() > MAX_LIST {
         return Err(Error::malformed(
             "size of the list of partner organizations",
@@ -236,14 +237,9 @@ fn check_install(
             "partner list signature under the installed organization root",
         )
     })?;
-    if let Some(bytes) = previous
-        && let Ok(old) = decode(bytes)
-    {
-        list.statement
-            .check_update(&old.statement)
-            .map_err(domain)?;
-    }
-    Ok(())
+    let old = previous.and_then(|bytes| decode(bytes).ok());
+    list.statement.check_update(old.as_ref().map(|l| &l.statement), rtk_env::Clock::now(&rtk_env::SystemClock))
+        .map_err(|error| Error::refused(error.outcome(), "check both clocks and sign a newer partner list. To clear an accepted future date, install a freshly signed empty list first"))
 }
 
 /// The list installed in `state`. One that cannot be read trusts nobody and is told in the log: the
@@ -284,6 +280,7 @@ pub(crate) fn verify_custodian_list(
     }
     let signed = list.verify(&root.key()).map_err(domain)?;
     signed.validate().map_err(domain)?;
+    signed.check_update(None, rtk_env::Clock::now(&rtk_env::SystemClock)).map_err(domain)?;
     for partner in &signed.partners {
         require_own_domain(partner, root.namespace(), &signed.partners)?;
     }

@@ -15,7 +15,7 @@
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_identity::OrgRoot;
 use rtk_proto::{Signed, Statement};
-use rtk_types::{OrgId, Outcome, PrincipalId, SpaceId};
+use rtk_types::{DurationMs, OrgId, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -46,10 +46,30 @@ impl Statement for PartnerList {
 }
 
 impl PartnerList {
-    /// An identical reinstall is harmless. Different lists require increasing dates.
-    pub fn check_update(&self, previous: &Self) -> Result<()> {
-        if self.org == previous.org && self.issued_at <= previous.issued_at && self != previous {
+    const SKEW: DurationMs = DurationMs::from_mins(5);
+
+    /// Check the date again after the operator confirms the prepared list.
+    pub fn sign(self, root: &rtk_crypto::SigningKey, now: Timestamp) -> Result<Signed<Self>> {
+        self.validate()?;
+        self.check_update(None, now)?;
+        Ok(Signed::sign(self, root)?)
+    }
+
+    /// Different lists require increasing dates. A fresh removal of all trust
+    /// can clear a future date left by a fast clock, never grant trust.
+    pub fn check_update(&self, previous: Option<&Self>, now: Timestamp) -> Result<()> {
+        let limit = now.saturating_add(Self::SKEW);
+        if self.issued_at > limit {
             return Err(Outcome::PolicyInputStale.into());
+        }
+        if let Some(old) = previous
+            && self.org == old.org && self != old && self.issued_at <= old.issued_at
+        {
+            let reset = old.issued_at > limit && self.partners.is_empty()
+                && self.issued_at.saturating_add(Self::SKEW) >= now;
+            if !reset {
+                return Err(Outcome::PolicyInputStale.into());
+            }
         }
         Ok(())
     }
@@ -360,9 +380,8 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let judged = match &list {
                 Some(list) => crate::receive::verdict(accept(ctx, list).and_then(|()| {
-                    if let Some(previous) = ctx.tx.get::<PartnerList>(kind::SINGLETON, LATEST)? {
-                        list.statement.check_update(&previous)?;
-                    }
+                    let previous = ctx.tx.get::<PartnerList>(kind::SINGLETON, LATEST)?;
+                    list.statement.check_update(previous.as_ref(), ctx.now)?;
                     ctx.tx.put(kind::SINGLETON, LATEST, &list.statement)?;
                     Ok(())
                 }))?,

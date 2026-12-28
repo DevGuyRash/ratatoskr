@@ -522,3 +522,14 @@ async fn a_future_partner_list_cannot_prevent_a_signed_removal() {
         Outcome::PolicyInputStale
     );
 }
+
+#[test]
+fn signing_rechecks_the_prepared_date_after_confirmation() {
+    let home = system_pki();
+    let now = home.now();
+    let mut list = home.partners(vec![]).statement;
+    list.issued_at = now.saturating_add(rtk_types::DurationMs::from_mins(5));
+    list.clone().sign(&home.root, now).unwrap();
+    list.issued_at = list.issued_at.saturating_add(rtk_types::DurationMs::from_millis(1));
+    assert_eq!(list.sign(&home.root, now).unwrap_err().outcome(), Outcome::PolicyInputStale);
+}
