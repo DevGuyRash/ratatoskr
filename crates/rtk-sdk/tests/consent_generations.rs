@@ -1157,11 +1157,6 @@ async fn a_single_key_waits_for_a_complete_unopposed_window() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_verifies_a_widening_by_an_external_controller_from_the_authors_journal() {
-    use rtk_proto::{
-        BindingRole, ControllerSetChange, ControllerSignature, ControllerStatement,
-        ControllerStatementBody as Body, KeyMaterial, RoleBinding, SignedControllerStatement,
-        Statement,
-    };
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     broker.serve_journal_pages(common::broker::JournalPage::Kept);
@@ -1178,64 +1173,12 @@ async fn a_member_verifies_a_widening_by_an_external_controller_from_the_authors
         .unwrap();
     a.wait_accepted(denied, WAIT).await.unwrap();
 
-    let [working, _] = common::controller_keys(author.principal);
-    let external =
-        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller);
-    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
-    let start = pki.now();
-    let expiry = start.saturating_add(rtk_types::DurationMs::from_days(1));
-    let evidence = rtk_identity::IdentityAttestation::sign_ed25519(
-        author.principal,
-        key.clone(),
-        start,
-        expiry,
-        &working,
-        &external,
-        None,
-    )
-    .unwrap()
-    .evidence(None, None);
-    let grant = common::consent::as_it_reads(
-        &author,
-        Body::RoleBinding(RoleBinding {
-            role: BindingRole::Controller,
-            key: key.clone(),
-            validity_start: start,
-            expiry,
-            status_sources: vec![],
-        }),
-    );
-    assert_eq!(
-        endpoint
-            .bind_external_key(&a, grant, evidence)
-            .await
-            .unwrap(),
-        rtk_sdk::ControllerWrite::Applied
-    );
-    let change = Body::ControllerChange {
-        base_version: 1,
-        change: ControllerSetChange::AddKey(key.clone()),
-        proposed_at: pki.now(),
-    };
-    common::consent::submits(&author, &a, common::consent::as_it_reads(&author, change)).await;
-    let statement = ControllerStatement {
-        principal: author.principal,
-        body: endpoint
-            .derivative_widening(space, DerivativeValue::Allow)
-            .await
-            .unwrap(),
-        signed_at: pki.now(),
-    };
-    let mut signed =
-        SignedControllerStatement::sign_ed25519(statement.clone(), &[&working]).unwrap();
-    signed.signatures.push((
-        key.id().unwrap(),
-        ControllerSignature::Ed25519(
-            external
-                .sign(statement.statement_class(), &statement)
-                .unwrap(),
-        ),
-    ));
+    let external = external_controller(&pki, &author, &a).await;
+    let body = endpoint
+        .derivative_widening(space, DerivativeValue::Allow)
+        .await
+        .unwrap();
+    let signed = with_external(&author, &external, body);
     let id = endpoint.widen_derivative_consent(signed).await.unwrap();
     let seq = a.wait_accepted(id, WAIT).await.unwrap();
     eventually(&reader.endpoint, || async {
@@ -1471,4 +1414,431 @@ async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
     );
     assert_eq!(author.endpoint.reply_state(allowed).await.unwrap(), visible);
     assert_eq!(author.endpoint.reply_state(early).await.unwrap(), hidden);
+}
+
+/// A key outside the software that the author binds and adds to their controllers. What it signs counts
+/// only for who read the author's journal.
+async fn external_controller(
+    pki: &common::Pki,
+    author: &Member,
+    client: &BrokerClient,
+) -> rtk_crypto::SigningKey {
+    use rtk_proto::{
+        BindingRole, ControllerSetChange, ControllerStatementBody as Body, KeyMaterial, RoleBinding,
+    };
+    let [working, _] = common::controller_keys(author.principal);
+    let external =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller);
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let start = pki.now();
+    let expiry = start.saturating_add(rtk_types::DurationMs::from_days(1));
+    let evidence = rtk_identity::IdentityAttestation::sign_ed25519(
+        author.principal,
+        key.clone(),
+        start,
+        expiry,
+        &working,
+        &external,
+        None,
+    )
+    .unwrap()
+    .evidence(None, None);
+    let grant = common::consent::as_it_reads(
+        author,
+        Body::RoleBinding(RoleBinding {
+            role: BindingRole::Controller,
+            key: key.clone(),
+            validity_start: start,
+            expiry,
+            status_sources: vec![],
+        }),
+    );
+    let bound = author.endpoint.bind_external_key(client, grant, evidence);
+    assert_eq!(bound.await.unwrap(), rtk_sdk::ControllerWrite::Applied);
+    let change = Body::ControllerChange {
+        base_version: 1,
+        change: ControllerSetChange::AddKey(key),
+        proposed_at: pki.now(),
+    };
+    common::consent::submits(author, client, common::consent::as_it_reads(author, change)).await;
+    external
+}
+
+/// `body` as the author's working key and that external one sign it.
+fn with_external(
+    author: &Member,
+    external: &rtk_crypto::SigningKey,
+    body: rtk_proto::ControllerStatementBody,
+) -> rtk_proto::SignedControllerStatement {
+    use rtk_proto::Statement;
+    let [working, _] = common::controller_keys(author.principal);
+    let statement = rtk_proto::ControllerStatement {
+        principal: author.principal,
+        body,
+        signed_at: author.endpoint.now(),
+    };
+    let signature = external
+        .sign(statement.statement_class(), &statement)
+        .unwrap();
+    let mut signed =
+        rtk_proto::SignedControllerStatement::sign_ed25519(statement, &[&working]).unwrap();
+    signed.signatures.push((
+        rtk_proto::KeyMaterial::ExternalEd25519(external.verifying_key())
+            .id()
+            .unwrap(),
+        rtk_proto::ControllerSignature::Ed25519(signature),
+    ));
+    signed
+}
+
+/// Bob refuses derivatives of what he writes and lets one bridge carry it. Alice read the journal of
+/// his controllers, so she can check what they sign as it arrives. The reader, where the bridge runs,
+/// has not.
+struct Unconfirmed {
+    pki: common::Pki,
+    broker: common::SqliteBroker,
+    bob: Member,
+    alice: Member,
+    reader: Member,
+    b: BrokerClient,
+    a: BrokerClient,
+    r: BrokerClient,
+    external: rtk_crypto::SigningKey,
+    /// Where Bob's controllers were before that key: all that who has not read his journal can judge.
+    posture: rtk_proto::Signed<rtk_sdk::MemberPosture>,
+    space: rtk_types::SpaceId,
+}
+
+impl Unconfirmed {
+    async fn new(seed: u64) -> Self {
+        let pki = common::system_pki();
+        let broker = pki.sqlite_broker();
+        broker.serve_journal_pages(common::broker::JournalPage::Kept);
+        let opts_in = rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::ViaBridge,
+            rtk_proto::ConsentAction::Derivatives,
+            rtk_proto::ConsentDecision::Allow,
+            None,
+            rtk_proto::ConsentScope::Global,
+            Some(
+                pki.now()
+                    .saturating_add(rtk_types::DurationMs::from_days(7)),
+            ),
+            false,
+            Some(rtk_proto::BridgeTarget::Attachment(BRIDGE)),
+            None,
+        );
+        let human = PrincipalKind::Human;
+        let bob = Member::enroll_with_rule(&pki, seed, human, opts_in.unwrap()).await;
+        let alice = Member::enroll(&pki, seed + 1, human).await;
+        let reader = Member::enroll(&pki, seed + 2, human).await;
+        common::introduce(&bob, &alice).await;
+        common::introduce(&bob, &reader).await;
+        common::introduce(&alice, &reader).await;
+        let b = common::consent::online(&broker, &bob).await;
+        let a = common::consent::online(&broker, &alice).await;
+        let r = common::consent::online(&broker, &reader).await;
+        // He shares no space yet, so his device tells nobody of it.
+        let external = external_controller(&pki, &bob, &b).await;
+        let before = bob.endpoint.posture(bob.device).await.unwrap().unwrap();
+        let class = rtk_types::EnforcementClass::X0;
+        let mut posture = pki.posture(&bob.endpoint, 2, class).await.statement;
+        posture.controllers.push(rtk_sdk::ControllerLocation {
+            key: rtk_proto::KeyMaterial::ExternalEd25519(external.verifying_key()),
+            separation: rtk_types::ControllerSeparation::Cc1,
+            on_agent_host: false,
+        });
+        let posture = rtk_proto::Signed::sign(posture, &pki.root).unwrap();
+        bob.endpoint.record_posture(posture).await.unwrap();
+        let template = pki.template(rtk_policy::SpaceTemplate::Team);
+        let created = bob.endpoint.create_space(template, SpaceKind::Group);
+        let space = created.await.unwrap();
+        join(&pki, &bob, &b, &alice, space).await;
+        join(&pki, &bob, &b, &reader, space).await;
+        accepts_everybody(&bob, space).await;
+        alice.endpoint.sync_member_identities(&a).await.unwrap();
+        let new = Unconfirmed {
+            pki,
+            broker,
+            bob,
+            alice,
+            reader,
+            b,
+            a,
+            r,
+            external,
+            posture: before,
+            space,
+        };
+        new.publishes(DerivativeValue::Deny).await;
+        new.opts_in(true).await;
+        for member in [&new.alice, &new.reader] {
+            assert_eq!(
+                new.holds(member).await,
+                (2, DerivativeValue::Deny, true),
+                "before anything is widened"
+            );
+        }
+        new
+    }
+
+    /// Everybody has read what Bob sent as `id`.
+    async fn arrives(&self, id: rtk_sdk::OutboxId) {
+        let seq = self.b.wait_accepted(id, WAIT).await.unwrap();
+        self.read_through(seq).await;
+    }
+
+    async fn read_through(&self, seq: rtk_types::Seq) {
+        for member in [&self.bob, &self.alice, &self.reader] {
+            eventually(&member.endpoint, || async {
+                let info = member.endpoint.space_info(self.space).await.unwrap();
+                info.cursor >= seq
+            })
+            .await;
+        }
+    }
+
+    async fn publishes(&self, value: DerivativeValue) {
+        let endpoint = &self.bob.endpoint;
+        let sent = endpoint.publish_derivative_consent(self.space, value).await;
+        self.arrives(sent.unwrap()).await;
+    }
+
+    /// Bob lets the bridge carry what he writes, or takes that back.
+    async fn opts_in(&self, opted: bool) {
+        let bridge = rtk_sdk::BridgeCandidate::new(BRIDGE, "slack".into(), "acme");
+        let named = Vec::from_iter(opted.then_some(bridge));
+        let sent = self.bob.endpoint.sync_bridge_consent(self.space, named);
+        self.arrives(sent.await.unwrap().expect("a change")).await;
+    }
+
+    async fn widens(&self, value: DerivativeValue) {
+        let endpoint = &self.bob.endpoint;
+        let body = endpoint.derivative_widening(self.space, value).await;
+        let signed = with_external(&self.bob, &self.external, body.unwrap());
+        let sent = endpoint.widen_derivative_consent(signed).await.unwrap();
+        self.arrives(sent).await;
+    }
+
+    async fn decision(&self, member: &Member) -> rtk_policy::ConsentProjection {
+        let author = self.bob.principal;
+        let endpoint = &member.endpoint;
+        let held = endpoint.consent_projections(self.space, [author].into());
+        let day = rtk_types::DurationMs::from_days(1);
+        let held = held.await.unwrap();
+        held.fresh(author, self.space, endpoint.now(), day)
+            .expect("a decision")
+            .clone()
+    }
+
+    /// The generation, the general decision, and whether a bridge may carry on what Bob writes: that
+    /// answer is the one a bridge asks for before it posts anything.
+    async fn holds(&self, member: &Member) -> (u64, DerivativeValue, bool) {
+        let held = self.decision(member).await;
+        let endpoint = &member.endpoint;
+        let policy = rtk_proto::DerivativePolicy {
+            bridge_platforms: ["slack".to_owned()].into(),
+            ..Default::default()
+        };
+        let author = self.bob.principal;
+        let projections = endpoint.consent_projections(self.space, [author].into());
+        let crosses = rtk_policy::evaluate_derivative_export_kind(
+            endpoint.now(),
+            author,
+            self.space,
+            &policy,
+            &projections.await.unwrap(),
+            rtk_policy::DerivativeKind::Bridge {
+                platform: "slack".into(),
+            },
+            Some(BRIDGE),
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        );
+        let crosses = crosses.unwrap() == rtk_policy::DerivativeExportDecision::Allowed;
+        (held.cg, held.value, crosses)
+    }
+
+    /// The reader reads the journal, and now holds what Alice does, who could check everything in order.
+    async fn agrees_once_read(&self, expected: (u64, DerivativeValue, bool)) {
+        let synced = self.reader.endpoint.sync_member_identities(&self.r).await;
+        synced.unwrap();
+        assert_eq!(self.holds(&self.alice).await, expected);
+        self.same_everywhere(&self.reader).await;
+    }
+
+    async fn same_everywhere(&self, other: &Member) {
+        let expected = self.decision(&self.alice).await;
+        assert_eq!(self.decision(&self.bob).await, expected);
+        assert_eq!(self.decision(other).await, expected);
+    }
+
+    /// Bob admits somebody. Everybody states what it holds at the new epoch, and nobody contradicts.
+    async fn admits(&self, seed: u64) -> (Member, BrokerClient) {
+        let newcomer = Member::enroll(&self.pki, seed, PrincipalKind::Human).await;
+        for member in [&self.alice, &self.reader] {
+            common::introduce(member, &newcomer).await;
+        }
+        let (bob, new) = (&self.bob.endpoint, &newcomer.endpoint);
+        new.record_principal(self.bob.facts.clone()).await.unwrap();
+        new.record_posture(self.posture.clone()).await.unwrap();
+        bob.record_principal(newcomer.facts.clone()).await.unwrap();
+        let posture = new.posture(newcomer.device).await.unwrap().unwrap();
+        bob.record_posture(posture).await.unwrap();
+        let n = common::consent::online(&self.broker, &newcomer).await;
+        join(&self.pki, &self.bob, &self.b, &newcomer, self.space).await;
+        accepts_everybody(&self.bob, self.space).await;
+        let thread = self.bob.endpoint.space_info(self.space).await.unwrap();
+        let text = self
+            .bob
+            .endpoint
+            .send_text(self.space, thread.main_thread, "welcome".into())
+            .await;
+        self.arrives(text.unwrap()).await;
+        for member in [&self.bob, &self.alice, &self.reader, &newcomer] {
+            eventually(&member.endpoint, || async {
+                let stands = member.endpoint.state_confirmation(self.space).await;
+                stands.unwrap() == rtk_sdk::StateConfirmation::Confirmed
+            })
+            .await;
+            let info = member.endpoint.space_info(self.space).await.unwrap();
+            assert_eq!(info.state, SpaceState::Active);
+        }
+        (newcomer, n)
+    }
+
+    async fn close(self) {
+        for client in [self.a, self.b, self.r] {
+            client.close().await;
+        }
+    }
+}
+
+/// Bob's controllers widen his decision, and he takes the bridge's permission back. Whoever cannot
+/// check the widening yet takes that back all the same, at once and for good (§4.5, §12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_is_withdrawn_where_the_widening_before_it_cannot_be_checked_yet() {
+    let t = Unconfirmed::new(5101).await;
+    t.widens(DerivativeValue::WithinSpace).await;
+    assert_eq!(t.holds(&t.reader).await, (3, DerivativeValue::Deny, true));
+    t.opts_in(false).await;
+    assert_eq!(t.holds(&t.reader).await, (4, DerivativeValue::Deny, false));
+    let (early, e) = t.admits(5104).await;
+    assert_eq!(t.holds(&t.reader).await, (4, DerivativeValue::Deny, false));
+    let expected = (4, DerivativeValue::WithinSpace, false);
+    t.agrees_once_read(expected).await;
+    let (late, l) = t.admits(5105).await;
+    assert_eq!(t.holds(&t.reader).await, expected);
+    for (newcomer, client) in [(early, e), (late, l)] {
+        assert!(!t.holds(&newcomer).await.2, "nor for who came later");
+        let synced = newcomer.endpoint.sync_member_identities(&client).await;
+        synced.unwrap();
+        t.same_everywhere(&newcomer).await;
+        client.close().await;
+    }
+    t.close().await;
+}
+
+/// He opts in again before the reader can check the widening: that belongs to the wider decision, so
+/// nothing crosses there until it is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_returns_only_with_the_decision_it_was_added_to() {
+    let t = Unconfirmed::new(5111).await;
+    t.widens(DerivativeValue::WithinSpace).await;
+    t.opts_in(false).await;
+    t.opts_in(true).await;
+    assert_eq!(t.holds(&t.reader).await, (5, DerivativeValue::Deny, false));
+    t.agrees_once_read((5, DerivativeValue::WithinSpace, true))
+        .await;
+    t.close().await;
+}
+
+/// The same decision published again has no signature of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_waits_for_the_widening_it_renews() {
+    let t = Unconfirmed::new(5121).await;
+    t.widens(DerivativeValue::Allow).await;
+    t.publishes(DerivativeValue::Allow).await;
+    assert_eq!(t.holds(&t.reader).await, (4, DerivativeValue::Deny, true));
+    let (_, n) = t.admits(5124).await;
+    t.agrees_once_read((4, DerivativeValue::Allow, true)).await;
+    // Whoever checked it keeps it through every further renewal.
+    t.publishes(DerivativeValue::Allow).await;
+    assert_eq!(t.holds(&t.reader).await, (5, DerivativeValue::Allow, true));
+    t.same_everywhere(&t.reader).await;
+    n.close().await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_widenings_and_a_withdrawn_bridge_end_alike_for_a_member_that_checks_them_later() {
+    let t = Unconfirmed::new(5131).await;
+    t.widens(DerivativeValue::WithinSpace).await;
+    t.widens(DerivativeValue::Allow).await;
+    assert_eq!(t.holds(&t.reader).await, (4, DerivativeValue::Deny, true));
+    t.opts_in(false).await;
+    assert_eq!(t.holds(&t.reader).await, (5, DerivativeValue::Deny, false));
+    let (_, n) = t.admits(5134).await;
+    t.agrees_once_read((5, DerivativeValue::Allow, false)).await;
+    n.close().await;
+    t.close().await;
+}
+
+/// Bob takes back part of what his controllers opened, then all of it. The reader never holds more than
+/// what is left, before it can check the widening and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unchecked_widening_never_outlives_a_withdrawal_of_the_general_decision() {
+    let t = Unconfirmed::new(5141).await;
+    t.widens(DerivativeValue::Allow).await;
+    t.publishes(DerivativeValue::WithinSpace).await;
+    assert_eq!(t.holds(&t.reader).await, (4, DerivativeValue::Deny, true));
+    t.agrees_once_read((4, DerivativeValue::WithinSpace, true))
+        .await;
+    t.close().await;
+
+    let t = Unconfirmed::new(5151).await;
+    t.widens(DerivativeValue::Allow).await;
+    t.publishes(DerivativeValue::Deny).await;
+    assert_eq!(t.holds(&t.reader).await, (4, DerivativeValue::Deny, true));
+    t.agrees_once_read((4, DerivativeValue::Deny, true)).await;
+    t.close().await;
+}
+
+/// A device of Bob's publishes a wider decision under a generation his controllers did not sign it for, and
+/// it names no bridge. The wider part counts nowhere, and the bridge is taken back everywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_publication_still_takes_a_bridge_away() {
+    let t = Unconfirmed::new(5161).await;
+    let endpoint = &t.bob.endpoint;
+    let allow = DerivativeValue::Allow;
+    let body = endpoint.derivative_widening(t.space, allow).await.unwrap();
+    let widening = Widening {
+        projection: rtk_policy::ConsentProjection {
+            principal: t.bob.principal,
+            space: t.space,
+            // It was signed for the third.
+            cg: 4,
+            value: allow,
+            bridge_attachments: Default::default(),
+            published_at: endpoint.now(),
+        },
+        decision: with_external(&t.bob, &t.external, body),
+    };
+    let thread = endpoint.space_info(t.space).await.unwrap().main_thread;
+    let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.derivative-widening".into(),
+        body: rtk_codec::to_vec(&widening).unwrap(),
+    });
+    let compose = rtk_sdk::Compose::new(t.space, thread, control);
+    let sent = endpoint.send(compose).await.unwrap();
+    let refused = t.b.wait_accepted(sent, WAIT).await.unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&refused),
+        rtk_types::Outcome::CasConflict
+    );
+    let text = endpoint.send_text(t.space, thread, "after it".into()).await;
+    t.arrives(text.unwrap()).await;
+    for member in [&t.bob, &t.alice, &t.reader] {
+        assert_eq!(t.holds(member).await, (4, DerivativeValue::Deny, false));
+    }
+    t.close().await;
 }
