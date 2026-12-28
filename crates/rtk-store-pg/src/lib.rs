@@ -26,8 +26,11 @@ struct TransactionClient(Option<Pooled>);
 impl TransactionClient {
     async fn begin(client: Pooled) -> StoreResult<Self> {
         let guard = Self(Some(client));
+        // A frozen broker cannot cancel its own transaction. Release row and
+        // revocation-index locks at the server even if its socket stays open.
+        // This limits idle time between statements, not total replay time.
         guard
-            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL idle_in_transaction_session_timeout = '10s'")
             .await
             .map_err(pg_error)?;
         Ok(guard)

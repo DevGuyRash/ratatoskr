@@ -1404,7 +1404,7 @@ where
 
 /// PRD §19 steps 3–4. A running node can inherit committed work without a
 /// new request. The hint is never a decision: compare actual primary progress,
-/// and go through the ordinary lease and replay path before acting.
+/// then replay under the primary lock. Only space actors need succession.
 pub(crate) async fn recover_pending<P, J>(
     shared: Arc<crate::context::Shared<P, J>>,
     kind: JournalKind,
@@ -1449,51 +1449,62 @@ where
     if page.is_empty() {
         return Ok(None);
     }
-    let available = shared
-        .leases
-        .available(page.iter().map(|row| row.0).collect())
-        .await?;
-    let mut done = Vec::new();
-    for &(scope, position) in &page {
-        if !available.contains(&scope) {
-            continue;
-        }
+    use futures::StreamExt;
+    use std::time::Duration;
+    // Keep a slow scope from occupying the only worker. Bound concurrency too:
+    // replay must leave primary connections available for ordinary traffic.
+    let next = if page.len() == PAGE { page.last().map(|row| row.0) } else { None };
+    let mut checks = futures::stream::iter(page).map(|(scope, position)| async move {
         let check = async {
             let position = match position {
                 Some(position) => position,
                 None => journal.head(scope).await?.position,
             };
             if journals.primary.applied_head(kind, scope).await?.position >= position {
-                done.push((scope, position));
-            } else if let Scope::Space(space) = scope {
-                // Only the actor can advance the space fences and reload its view.
-                // A busy actor need not stop unrelated repairs. Until application
-                // is observed on a later pass the scope remains in the index.
-                crate::space::handle(shared, space).submit(
-                    crate::space::Command::Repair,
-                    rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
-                )?;
-            } else if kind == JournalKind::Authority {
+                return Ok(Some(position));
+            }
+            if !matches!(scope, Scope::Space(_)) && kind == JournalKind::Authority {
+                // Exactly as at startup, replay cannot append and takes no generation.
+                // In particular another broker's KT scope determines its tenure.
                 let lock = shared.scope_lock(scope);
                 if let Ok(_guard) = lock.try_lock() {
-                    crate::authority::scope_lease(shared, scope).await?;
                     journals.repair(scope).await?;
                 }
             }
-            Ok::<_, BrokerError>(())
+            Ok::<_, BrokerError>(None)
         };
-        if let Err(error) = check.await {
-            tracing::warn!(%error, ?kind, ?scope, "journal application will be retried");
+        (scope, tokio::time::timeout(Duration::from_secs(15), check).await)
+    }).buffer_unordered(4);
+    let mut done = Vec::new();
+    let mut spaces = BTreeSet::new();
+    while let Some((scope, result)) = checks.next().await {
+        match result {
+            Ok(Ok(Some(position))) => done.push((scope, position)),
+            Ok(Ok(None)) => {
+                if matches!(scope, Scope::Space(_)) {
+                    spaces.insert(scope);
+                }
+            }
+            Ok(Err(error)) => tracing::warn!(%error, ?kind, ?scope, "journal application will be retried"),
+            Err(_) => tracing::warn!(?kind, ?scope, "journal application timed out and will be retried"),
         }
     }
     if !done.is_empty() {
         journal.acknowledge_applications(&done).await?;
     }
-    Ok(if page.len() == PAGE {
-        page.last().map(|row| row.0)
-    } else {
-        None
-    })
+    // Only a space actor can move the sequencer fences and reload its view.
+    // A busy actor leaves the hint for another pass.
+    if !spaces.is_empty() {
+        for scope in shared.leases.available(spaces).await? {
+            if let Scope::Space(space) = scope {
+                let _ = crate::space::handle(shared, space).submit(
+                    crate::space::Command::Repair,
+                    rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+                );
+            }
+        }
+    }
+    Ok(next)
 }
 
 fn journal_error(error: StoreError) -> BrokerError {
