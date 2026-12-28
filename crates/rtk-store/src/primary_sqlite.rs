@@ -155,6 +155,24 @@ impl PrimaryStore for SqlitePrimaryStore {
             })
             .await
     }
+    async fn generation(&self, space: SpaceId) -> StoreResult<Generation> {
+        self.database
+            .read(move |db| {
+                check_active_space(db, space)?;
+                let generation = db
+                    .query_row(
+                        "SELECT generation FROM sequencer WHERE space_id=?1",
+                        [space.as_bytes()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_error)?;
+                generation.map_or(Ok(Generation(0)), |found| {
+                    i64_u64(found, "generation").map(Generation)
+                })
+            })
+            .await
+    }
     async fn advance_generation(
         &self,
         space: SpaceId,

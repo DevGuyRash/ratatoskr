@@ -424,6 +424,10 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.ensure_space(space)
     }
 
+    fn generation(&self, space: SpaceId) -> impl Future<Output = StoreResult<Generation>> + Send {
+        self.inner.generation(space)
+    }
+
     async fn advance_generation(
         &self,
         space: SpaceId,

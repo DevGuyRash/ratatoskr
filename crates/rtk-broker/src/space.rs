@@ -7085,12 +7085,14 @@ where
 {
     let scope = Scope::Space(space);
     let journals = &shared.journals;
+    // The primary can know later leases than both journals, which a partner returned.
     let fenced = journals
         .authority
         .head(scope)
         .await?
         .generation
-        .max(journals.evidence.head(scope).await?.generation);
+        .max(journals.evidence.head(scope).await?.generation)
+        .max(journals.primary.generation(space).await?);
     let lease = shared.leases.acquire(scope, fenced).await?;
     let owned = SpaceLease {
         shared: shared.clone(),

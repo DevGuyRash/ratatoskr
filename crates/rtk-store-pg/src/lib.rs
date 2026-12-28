@@ -432,6 +432,19 @@ impl PrimaryStore for PostgresPrimaryStore {
     async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
         PostgresPrimaryStore::ensure_space(self, space).await
     }
+    async fn generation(&self, space: SpaceId) -> StoreResult<Generation> {
+        self.client()
+            .await?
+            .query_opt(
+                "SELECT generation FROM sequencer WHERE space_id=$1",
+                &[&space_bytes(space)],
+            )
+            .await
+            .map_err(pg_error)?
+            .map_or(Ok(Generation(0)), |row| {
+                i64_u64(row.get(0), "generation").map(Generation)
+            })
+    }
     async fn advance_generation(
         &self,
         space: SpaceId,

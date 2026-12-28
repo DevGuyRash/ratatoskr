@@ -338,6 +338,9 @@ pub trait PrimaryStore: Send + Sync {
 
     /// Ensures a space's fence row exists.
     fn ensure_space(&self, space: SpaceId) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The last generation that fenced this space here, or zero. A new lease must start above it
+    /// even when no journal has seen it (§19).
+    fn generation(&self, space: SpaceId) -> impl Future<Output = StoreResult<Generation>> + Send;
     /// Advances the generation/holder under the same lock as sequencing.
     fn advance_generation(
         &self,

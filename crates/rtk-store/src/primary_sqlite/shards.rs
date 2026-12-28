@@ -330,6 +330,10 @@ impl PrimaryStore for SqliteShardRouter {
         )
         .await
     }
+    async fn generation(&self, space: SpaceId) -> StoreResult<Generation> {
+        self.routed(space, |shard| async move { shard.generation(space).await })
+            .await
+    }
     async fn advance_generation(
         &self,
         space: SpaceId,
