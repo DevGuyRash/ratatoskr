@@ -97,6 +97,9 @@ pub enum SdkError {
     /// minute: `policy-input-stale`, and why. Asked again then, it is granted.
     #[error("policy-input-stale: {}", DATED_AHEAD)]
     DatedAhead,
+    /// A link could not be fetched from its server, or its ticket not be redeemed or used there.
+    #[error("link: {0}")]
+    Link(Box<rtk_links::Error>),
     /// No notices of a space may go to a platform (§17.6): `policy-denied`, and which rule says so.
     #[error("policy-denied: {0}")]
     NotifyRefused(NotifyRefused),
@@ -167,6 +170,12 @@ impl From<Outcome> for SdkError {
     }
 }
 
+impl From<rtk_links::Error> for SdkError {
+    fn from(error: rtk_links::Error) -> Self {
+        SdkError::Link(Box::new(error))
+    }
+}
+
 impl From<rtk_wake::WakeError> for SdkError {
     fn from(error: rtk_wake::WakeError) -> Self {
         SdkError::Wake(error)
@@ -217,6 +226,7 @@ impl HasOutcome for SdkError {
             SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
+            SdkError::Link(error) => error.outcome(),
             SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
         }
     }
@@ -235,9 +245,17 @@ impl HasOutcome for SdkError {
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::Store(error) => error.explanation(),
             SdkError::Codec(error) => error.explanation(),
+            SdkError::Link(error) => error.explanation(),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             SdkError::DatedAhead => Some(DATED_AHEAD.to_owned()),
             SdkError::NotifyRefused(why) => Some(why.to_string()),
+            _ => None,
+        }
+    }
+
+    fn retry_after(&self) -> Option<rtk_types::DurationMs> {
+        match self {
+            SdkError::Link(error) => error.retry_after(),
             _ => None,
         }
     }

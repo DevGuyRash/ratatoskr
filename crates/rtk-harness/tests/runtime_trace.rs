@@ -43,6 +43,13 @@ async fn wss_register_falls_back_without_recording_names_or_values() {
         writes.push(endpoint.sent_ref(id).await.unwrap());
     }
     endpoint.burn_local(writes[1]).await.unwrap();
+    // The burn ends the epoch (§8.1), and this device sends the commit for it by itself. Read only
+    // once the broker has that commit, so that its attempt has one place in the record.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while broker.records().len() < 4 {
+        assert!(tokio::time::Instant::now() < deadline, "the epoch's end");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     let fallback = endpoint
         .register(space, name.into())
         .await
@@ -61,7 +68,12 @@ async fn wss_register_falls_back_without_recording_names_or_values() {
     }
     check_runtime_trace(
         &remote,
-        &["runtime.wake.start", "runtime.sequence", "runtime.sequence"],
+        &[
+            "runtime.wake.start",
+            "runtime.sequence",
+            "runtime.sequence",
+            "runtime.sequence",
+        ],
     )
     .unwrap();
     let expected = [
@@ -71,6 +83,7 @@ async fn wss_register_falls_back_without_recording_names_or_values() {
         "runtime.retry",
         "runtime.register",
         "runtime.burn",
+        "runtime.retry",
         "runtime.register",
         "runtime.burn",
     ];
@@ -79,7 +92,7 @@ async fn wss_register_falls_back_without_recording_names_or_values() {
     assert!(matches!(
         check_runtime_trace(&records, &expected),
         Err(Error::Trace {
-            index: 7,
+            index: 8,
             kind: TraceFailure::Missing
         })
     ));

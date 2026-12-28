@@ -3536,7 +3536,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         let posted = self.posted_response(&receipt);
         let id = self
             .runner
-            .queue_completion(log, status.clone(), posted.body)
+            .queue_completion(log.claim_generation, log, status.clone(), posted.body)
             .await?;
         rtk_env::failpoint!("executor.pb5")?;
         self.client.wait_accepted(id, WAIT).await?;
@@ -3905,9 +3905,15 @@ impl Endpoint {
                     let mut candidates = Vec::new();
                     for record in of_effect {
                         let key = crate::evidence::outcome_key(id, record.statement.attempt_id);
+                        // The retry this endpoint just appended can be past the replay
+                        // head. Its acknowledged position still orders it after the
+                        // earlier attempt. A replay that reached and omitted it cannot.
+                        let attempt = record.statement.attempt_id;
                         if ctx.tx.exists("attempt-position", &key)?
                             && (!replayed
-                                || crate::evidence::holds(ctx, id, record.statement.attempt_id)?)
+                                || crate::evidence::holds(ctx, id, attempt)?
+                                || (own.contains(&attempt)
+                                    && !crate::evidence::omits(ctx, id, attempt)?))
                         {
                             ordered.push(record);
                         } else {

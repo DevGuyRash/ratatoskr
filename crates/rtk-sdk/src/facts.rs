@@ -1748,8 +1748,10 @@ pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<Princ
     if !owners.contains_key(&device) {
         return Ok(None);
     }
-    for (id, principal) in &owners {
-        tx.put(kind::DEVICE_PRINCIPAL, id.as_bytes(), principal)?;
+    if !tx.looking {
+        for (id, principal) in &owners {
+            tx.put(kind::DEVICE_PRINCIPAL, id.as_bytes(), principal)?;
+        }
     }
     Ok(owners.get(&device).copied())
 }
@@ -2187,7 +2189,7 @@ pub(crate) fn verify_tombstone_with(
     envelope.retention = rtk_retention::policy::live_retention(
         envelope.retention,
         statement.signed_header.statement.retention_class,
-    )?;
+    );
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
     // A later grant cannot authorize an earlier deletion.
     burners.extend(

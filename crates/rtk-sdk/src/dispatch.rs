@@ -781,10 +781,11 @@ pub(crate) fn retire_one(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -
     let held = receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message)
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    if !held.has_content() {
+    let key = seq_key(message.space, message.seq);
+    // A refused message can still have its opening here, kept for a report.
+    if !held.has_content() && !ctx.tx.exists(crate::reporting::EVIDENCE, &key)? {
         return Ok(false);
     }
-    let key = seq_key(message.space, message.seq);
     let me = ctx.principal()?;
     let header = &held.header.statement;
     let record = space::load(ctx.tx, message.space)?;

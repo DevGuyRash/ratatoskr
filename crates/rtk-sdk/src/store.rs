@@ -380,6 +380,7 @@ impl Db {
             match apply(&Tx {
                 tx,
                 lookup: &lookup,
+                looking: preview,
             }) {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -405,6 +406,8 @@ impl Db {
 pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     lookup: &'a RecordLookup<'a>,
+    /// This one only looks (§21.5): nothing may be saved in it, a cache included.
+    pub(crate) looking: bool,
 }
 
 type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;

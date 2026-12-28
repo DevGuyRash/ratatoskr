@@ -148,6 +148,28 @@ impl Team {
         b.connected(WAIT).await.unwrap();
         self.b = Some(b);
     }
+    /// Alice stays connected and sends nothing more, with everything she sent read back: an
+    /// item without its answer holds the ones behind it.
+    async fn alice_holds(&mut self) {
+        loop {
+            let holding =
+                BrokerClient::start_bootstrap(self.alice.endpoint.clone(), self.broker.connector());
+            std::mem::replace(&mut self.a, holding).close().await;
+            let sent = self.broker.log(self.space).await;
+            if self.info(&self.alice).await.cursor == sent.last().unwrap().annotation.statement.seq
+            {
+                return;
+            }
+            let sending = BrokerClient::start(self.alice.endpoint.clone(), self.broker.connector());
+            std::mem::replace(&mut self.a, sending).close().await;
+            self.a.connected(WAIT).await.unwrap();
+            eventually(&self.alice.endpoint, || async {
+                let read = self.info(&self.alice).await.cursor;
+                read >= sent.last().unwrap().annotation.statement.seq
+            })
+            .await;
+        }
+    }
     async fn require(&self, within: VerifiedWithin) -> OutboxId {
         self.alice
             .endpoint
@@ -254,9 +276,8 @@ async fn a_courier_can_deliver_the_original_link_after_verification_expires() {
     let mut t = Team::new(10_106, true).await;
     t.verified(&t.alice).await;
     t.verified(&t.bob).await;
-    let holding = BrokerClient::start_bootstrap(t.alice.endpoint.clone(), t.broker.connector());
-    std::mem::replace(&mut t.a, holding).close().await;
     t.away().await;
+    t.alice_holds().await;
 
     let sealed = t.say(&t.alice, "sealed in time").await;
     let (_, original) = t

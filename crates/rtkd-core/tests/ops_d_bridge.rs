@@ -298,7 +298,7 @@ async fn scenario() {
     assert_eq!(view.operator, OPERATOR);
     assert_eq!(view.infrastructure, "Acme Cloud");
     let id: RegistrationId = view.registration;
-    assert_eq!(view.state, Some(BridgeState::Waiting));
+    assert_eq!(view.state, BridgeState::Waiting);
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
     assert_eq!(listed, std::slice::from_ref(&view));
 
@@ -315,7 +315,7 @@ async fn scenario() {
     }
     daemon.worker_pass().await;
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
-    assert_ne!(listed[0].state, Some(BridgeState::Waiting));
+    assert_ne!(listed[0].state, BridgeState::Waiting);
     let state = listed[0].state;
     assert_eq!(listed, [BridgeView { state, ..view }]);
 
@@ -940,7 +940,7 @@ async fn void_attachment() {
 async fn withdrawn(base: &Base, daemon: &Daemon, view: &BridgeView, why: &str) {
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].state, Some(BridgeState::NotJoined));
+    assert_eq!(listed[0].state, BridgeState::NotJoined);
     let said = listed[0].withdrawn.as_deref().expect("it is over");
     assert!(said.contains(why), "{said}");
     held_by(&base.carol, base.space, &[]).await;
@@ -1042,14 +1042,37 @@ async fn unnamed_operator() {
     let attachment = rtk_codec::from_slice(&ask.request.args).unwrap();
     let (shown, _) = base.decide(&base.bob, &attachment).await;
     assert!(shown.contains("host"), "{shown}");
-    // Whether an operator is named or not, the preflight says only that people have to decide.
+    // The attachment needs a decision even when no operator is named.
     let foretold = PreflightRequest {
         action: PreflightAction::Bridge(request.clone()),
         cached_only: false,
     };
     let foretold = completed(daemon.call::<ops::Preflight>(&foretold).await);
-    let hindered = foretold.unavailable.into_iter().map(|what| what.outcome);
-    assert_eq!(hindered.collect::<Vec<_>>(), [Outcome::CeremonyRequired]);
+    // Three host-confidentiality capabilities and the admission capability
+    // depend on the unavailable witness bound, independently of the ceremony.
+    let mut witnesses = Vec::new();
+    let mut decisions = Vec::new();
+    for item in &foretold.unavailable {
+        match &item.outcome {
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::KtWitnessK,
+            } => {
+                witnesses.push(item.capability.as_str());
+            }
+            other => decisions.push(other.clone()),
+        }
+    }
+    witnesses.sort_unstable();
+    assert_eq!(
+        witnesses,
+        [
+            "core.admission-validation",
+            "core.admission-validation",
+            "core.security-bounds",
+            "core.signature-binding",
+        ]
+    );
+    assert_eq!(decisions, [Outcome::CeremonyRequired]);
     let view = sdk_until(&base, || async {
         match daemon.call::<ops::BridgeAttach>(&request).await.reply {
             Reply::Completed { result } => Some(result),
@@ -1149,11 +1172,11 @@ async fn how_far() {
     let state = async |daemon: &Daemon| {
         let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
         assert!(listed.len() < 2);
-        listed.first().and_then(|view| view.state)
+        listed.first().map(|view| view.state)
     };
     let (space, bridge) = (base.space, base.member.principal);
     let view = approved(&base, &daemon).await;
-    assert_eq!(view.state, Some(BridgeState::Waiting));
+    assert_eq!(view.state, BridgeState::Waiting);
     base.bridge.serve_handoffs(space).await.unwrap();
     assert_eq!(state(&daemon).await, Some(BridgeState::Waiting));
     assert_eq!(state(&bobs).await, None);
@@ -1462,10 +1485,10 @@ async fn stopped_before_the_announcement() {
     daemon.close().await;
 }
 
-/// Dora joined after the bridge, so her daemon cannot tell whether the attachment let it in. She
-/// detaches it as an administrator, and is not promised that it goes.
+/// Dora joined after the bridge. With Alice's daemon and the bridge service stopped,
+/// she can still finish the detach as the current administrator.
 #[test]
-fn an_administrator_who_joined_later_is_told_who_can_take_the_bridge_out() {
+fn an_administrator_who_joined_later_removes_the_bridge() {
     world::on_large_stack(joined_later);
 }
 async fn joined_later() {
@@ -1482,29 +1505,21 @@ async fn joined_later() {
     .await;
     let daemon = Daemon::start_for(&base, &dora, d.clone()).await;
     held_by(&dora, space, &[id]).await;
-    let said = detach(&daemon, id).await.still_member;
-    let said = said.expect("the bridge is still in");
-    let by_hand = format!("`rtk space remove {space} {bridge}`");
-    assert!(
-        said.contains("does not know whether this attachment let it in") && said.contains(&by_hand),
-        "{said}"
-    );
+    assert_eq!(detach(&daemon, id).await.still_member, None);
     let request = rtk_api::dto::SpaceRequest { space };
     let shown = completed(daemon.call::<ops::SpaceGet>(&request).await).leaving;
     assert!(shown.is_empty(), "{shown:?}");
-    assert!(is_member(&dora, space, bridge).await);
-    // Whoever was there when it came in does know.
-    held_by(&base.bob, space, &[]).await;
-    let leaving = base.bob.endpoint.departures(space).await.unwrap();
-    assert_eq!(leaving.len(), 1);
-    assert_eq!(leaving[0].principal, bridge);
+    assert!(!is_member(&dora, space, bridge).await);
+    sdk::eventually(&base.bob.endpoint, || async {
+        !is_member(&base.bob, space, bridge).await
+    })
+    .await;
     daemon.close().await;
 }
 
-/// Dora's daemon does not know how the bridge came in, and the bridge's service is on. She is told that
-/// it went.
+/// The service can race the administrator's Remove. Either may finish first.
 #[test]
-fn an_administrator_who_joined_later_sees_the_bridge_leave_by_itself() {
+fn an_administrator_who_joined_later_detaches_while_the_service_runs() {
     world::on_large_stack(leaves_by_itself);
 }
 async fn leaves_by_itself() {
@@ -1522,11 +1537,22 @@ async fn leaves_by_itself() {
     let daemon = Daemon::start_for(&base, &dora, d.clone()).await;
     held_by(&dora, space, &[id]).await;
     let service = async {
-        while !base.bridge.leave_where_ended(space).await.unwrap() {
+        loop {
+            let leave = base.bridge.leave_where_ended(space).await;
+            if base.member.endpoint.space_info(space).await.unwrap().state
+                == rtk_sdk::SpaceState::Removed
+                || leave.unwrap()
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     };
-    let (detached, ()) = tokio::join!(detach(&daemon, id), service);
+    let (detached, finished) = tokio::join!(
+        detach(&daemon, id),
+        tokio::time::timeout(sdk::WAIT, service)
+    );
+    finished.unwrap();
     assert_eq!(detached.still_member, None);
     assert!(!is_member(&dora, space, base.member.principal).await);
     daemon.close().await;
@@ -1647,7 +1673,7 @@ async fn invited_by_another(forgets: bool) {
 
 /// `member`'s device does not know any more how anybody came into its spaces.
 fn forgets_who_let_in(member: &sdk::Member) {
-    let held = "DELETE FROM sdk_records WHERE kind = 'member-device-let-in'";
+    let held = "DELETE FROM sdk_records WHERE kind IN ('member-device-let-in', 'bridge-admission')";
     forgets(&member.db, held);
 }
 fn forgets(database: &std::path::Path, what: &str) {
@@ -2013,6 +2039,8 @@ async fn expired_attachment() {
         world::seals_as_bridge(&s.member, &s.m, s.space, s.platform, text).await;
     };
     says("in time").await;
+    world::vouched_as(&s.bob, s.space, "in time", world::MEMBERS_WORD).await;
+    daemon.worker_pass().await;
     let bridges = world::bridges_word(s.platform);
     world::vouched_as(&s.bob, s.space, "in time", &bridges).await;
     for _ in 0..2 {

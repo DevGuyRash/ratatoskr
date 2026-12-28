@@ -759,10 +759,7 @@ where
         .submit(shared, space, cfg.device)
         .await?;
     session
-        .outbox
-        .lock()
-        .await
-        .subscribe(shared, session, rtk_proto::Cursor { space, after })
+        .subscribe(shared, rtk_proto::Cursor { space, after })
         .await?;
     let service = &shared.member_hooks;
     let network = service.network(shared.clock.clone())?;

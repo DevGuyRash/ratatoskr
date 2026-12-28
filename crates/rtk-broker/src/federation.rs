@@ -63,7 +63,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use crate::DeviceAddress;
@@ -96,8 +96,12 @@ pub const MAX_HOPS: u8 = 4;
 const MAX_PATH: usize = 8;
 /// How long a forwarded request or query waits for its answer.
 pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(30);
-/// How long a locate query waits for each peer.
-pub(crate) const LOCATE_WAIT: Duration = Duration::from_secs(5);
+/// How long a locate query on behalf of another broker waits for each peer, before halving.
+const LOCATE_WAIT: Duration = Duration::from_secs(5);
+/// Each level of a nested locate query waits half as long as the one that asked it.
+fn nested_wait(path: &[BrokerId]) -> Duration {
+    LOCATE_WAIT / 2u32.saturating_pow(path.len().min(8) as u32)
+}
 /// A link with nothing to say sends a ping this often; one silent for four times as long ends.
 const HEARTBEAT: Duration = Duration::from_secs(10);
 /// Messages queued on each of a link's lanes before senders wait.
@@ -588,8 +592,8 @@ pub(crate) struct Federation {
     proxied: Mutex<HashMap<DeviceAddress, Proxied>>,
     /// The home sessions of peers' devices, for as long as the link is up. At most [`RELAYS`] devices of each peer.
     homes: Mutex<HashMap<BrokerId, HashMap<DeviceAddress, Homes>>>,
-    /// Serializes proxied-session creation.
-    creating: tokio::sync::Mutex<()>,
+    /// Only requests for the same device wait for its proxy's standing checks.
+    creating: Mutex<HashMap<DeviceAddress, Weak<tokio::sync::Mutex<()>>>>,
     /// Wakes links following the applied revocation index.
     pub(crate) revocations: tokio::sync::Notify,
     /// Asks for the kept ones to be judged again.
@@ -770,7 +774,7 @@ impl Federation {
             relayed: Mutex::new(HashMap::new()),
             proxied: Mutex::new(HashMap::new()),
             homes: Mutex::new(HashMap::new()),
-            creating: tokio::sync::Mutex::new(()),
+            creating: Mutex::default(),
             revocations: tokio::sync::Notify::new(),
             keys_changed: tokio::sync::Notify::new(),
             forwarded: Mutex::new(HashMap::new()),
@@ -983,8 +987,12 @@ impl Federation {
 
     /// The peer through which this broker reaches `space`'s sequencer, asking every peer when it
     /// is not known. `target-unavailable` when none has it and one could not be asked: that one may.
-    pub(crate) async fn locate(&self, space: SpaceId) -> BrokerResult<Option<BrokerId>> {
-        match self.locate_from(space, &[]).await {
+    pub(crate) async fn locate(
+        &self,
+        space: SpaceId,
+        wait: Duration,
+    ) -> BrokerResult<Option<BrokerId>> {
+        match self.locate_from(space, &[], wait).await {
             (Some((peer, _)), _) => Ok(Some(peer)),
             (None, true) => Ok(None),
             (None, false) => Err(BrokerError::refused(Outcome::TargetUnavailable)),
@@ -993,13 +1001,13 @@ impl Federation {
 
     /// The next broker toward `space`'s sequencer and the forwarding brokers beyond it, for a
     /// question that already passed through `path`: never one of those brokers, and the answer
-    /// with the fewest forwarding brokers. Each level of a nested question waits half as long
-    /// as the one that asked it. With it, whether every peer asked has answered; one of the own
-    /// cluster need not.
+    /// with the fewest forwarding brokers. With it, whether every peer asked has answered within
+    /// `wait`; one of the own cluster need not.
     async fn locate_from(
         &self,
         space: SpaceId,
         path: &[BrokerId],
+        wait: Duration,
     ) -> (Option<(BrokerId, u8)>, bool) {
         let known = self
             .routes
@@ -1015,7 +1023,6 @@ impl Federation {
         }
         let mut asked = path.to_vec();
         asked.push(self.id);
-        let wait = LOCATE_WAIT / 2u32.saturating_pow(path.len().min(8) as u32);
         let queries = self
             .peers
             .keys()
@@ -2375,7 +2382,7 @@ where
                 } else if path.len() < usize::from(MAX_HOPS) {
                     // A request reaching here could still take another hop: look further.
                     federation
-                        .locate_from(space, &path)
+                        .locate_from(space, &path, nested_wait(&path))
                         .await
                         .0
                         .map(|(_, relays)| relays.saturating_add(1))
@@ -2778,7 +2785,7 @@ where
     let located = tokio::select! {
         biased;
         () = over.cancelled() => return refused(BrokerError::refused(Outcome::TargetUnavailable)),
-        located = federation.locate_from(space, &route.path) => located.0,
+        located = federation.locate_from(space, &route.path, nested_wait(&route.path)) => located.0,
     };
     let next = match located {
         Some((next, relays)) if u16::from(relays) + 2 <= u16::from(route.hops_left) => next,
@@ -2931,7 +2938,24 @@ where
 {
     let certificate = &origin.certificate.statement;
     let device = (certificate.principal, certificate.device);
-    let _creating = federation.creating.lock().await;
+    let gate = {
+        let mut creating = federation
+            .creating
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Only active creators and their waiters keep a gate alive. Reclaim
+        // dead entries before growing the table, including after cancellation.
+        if creating.len() == creating.capacity() {
+            creating.retain(|_, gate| gate.strong_count() != 0);
+        }
+        let slot = creating.entry(device).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let gate = Arc::new(tokio::sync::Mutex::new(()));
+            *slot = Arc::downgrade(&gate);
+            gate
+        })
+    };
+    let _creating = gate.lock().await;
     if over.is_cancelled() {
         return Err(BrokerError::refused(Outcome::TargetUnavailable));
     }
@@ -3102,7 +3126,7 @@ async fn pump<P, J>(
         tokio::select! {
             () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
             _ = delivery_changed.changed() => {}
-            live = session.next_live() => match live {
+            live = session.next_live(), if !pending => match live {
                 Some(live) => session.absorb(live).await,
                 None => break true,
             },

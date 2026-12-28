@@ -339,6 +339,20 @@ async fn a_removal_that_another_commit_overtook_is_made_again() {
     f.close().await;
 }
 
+/// Stop one publication without holding up commits or cursor reads.
+fn hold_publication() -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (entered, seen) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    failpoints::pause_once(Held::UNHEARD, async move {
+        let _ = entered.send(());
+        let _ = wait.await;
+    });
+    (seen, release)
+}
+
 /// Bob removes Alice, who has two devices in the space. While the removal of the first waits, he
 /// has not heard yet that the second was taken out and let in again. That is a newer decision than
 /// his, so the second stays, and he is told that somebody else changed the space.
@@ -354,8 +368,7 @@ async fn a_device_that_was_let_in_again_after_the_order_to_remove_it_stays() {
         info.devices.contains(&device)
     };
     until(async || has(bob, first.device()).await).await;
-    // Bob hears of two commits one after the other, and tries for five seconds.
-    let unheard = Held::until(Held::UNHEARD, 1500);
+    let (removed, publish) = hold_publication();
     removed_and_let_in_again(&f.members[0], first, f.space).await;
     assert!(has(bob, first.device()).await);
     let order = RemoveRequest {
@@ -363,9 +376,21 @@ async fn a_device_that_was_let_in_again_after_the_order_to_remove_it_stays() {
         principal: f.members[0].principal(),
         device: None,
     };
-    let removed = b.client.call::<ops::SpaceRemove>(&order, WAIT * 3).await;
-    reported(removed.unwrap(), Outcome::CasConflict);
-    drop(unheard);
+    tokio::time::timeout(WAIT, removed).await.unwrap().unwrap();
+    let ordered = async {
+        until(async || {
+            bob.removal_pending(f.space, vec![first.device()])
+                .await
+                .unwrap()
+        })
+        .await;
+        publish.send(()).unwrap();
+    };
+    let answer = b.client.call::<ops::SpaceRemove>(&order, WAIT * 3);
+    reported(
+        tokio::join!(answer, ordered).0.unwrap(),
+        Outcome::CasConflict,
+    );
     assert!(!has(bob, f.members[0].device()).await);
     assert!(has(bob, first.device()).await);
     b.close().await;
@@ -422,11 +447,30 @@ async fn whoever_was_let_in_again_unheard_is_not_said_to_be_out() {
         principal: carol.principal(),
         device: None,
     };
-    let unheard = Held::until(Held::UNHEARD, 1500);
+    let (removed, publish) = hold_publication();
     removed_and_let_in_again(bob, carol, f.space).await;
-    let answer = a.client.call::<ops::SpaceRemove>(&order, WAIT * 3).await;
-    reported(answer.unwrap(), Outcome::CasConflict);
-    drop(unheard);
+    tokio::time::timeout(WAIT, removed).await.unwrap().unwrap();
+    // Fan-out runs in sequence. Once the daemon has recorded Carol's original admission,
+    // publish the removal alone. Only a cursor read can reveal the later admission.
+    let (added, release) = hold_publication();
+    let ordered = async {
+        until(async || {
+            alice
+                .endpoint()
+                .removal_pending(f.space, vec![carol.device()])
+                .await
+                .unwrap()
+        })
+        .await;
+        publish.send(()).unwrap();
+        tokio::time::timeout(WAIT, added).await.unwrap().unwrap();
+    };
+    let answer = a.client.call::<ops::SpaceRemove>(&order, WAIT * 3);
+    reported(
+        tokio::join!(answer, ordered).0.unwrap(),
+        Outcome::CasConflict,
+    );
+    release.send(()).unwrap();
     // Now that she has heard of both, the order is about Carol's new membership.
     api::completed(a.call::<ops::SpaceRemove>(&order).await);
     let info = alice.endpoint().space_info(f.space).await.unwrap();
@@ -441,8 +485,9 @@ async fn whoever_was_let_in_again_unheard_is_not_said_to_be_out() {
             .contains(&order.principal)
     })
     .await;
-    let unheard = Held::until(Held::UNHEARD, 1500);
+    let (added, release) = hold_publication();
     let_in_again(bob, carol, f.space).await;
+    tokio::time::timeout(WAIT, added).await.unwrap().unwrap();
     assert!(
         !alice
             .endpoint()
@@ -454,7 +499,7 @@ async fn whoever_was_let_in_again_unheard_is_not_said_to_be_out() {
     );
     let answer = a.client.call::<ops::SpaceRemove>(&order, WAIT * 3).await;
     reported(answer.unwrap(), Outcome::CasConflict);
-    drop(unheard);
+    release.send(()).unwrap();
     assert!(
         alice
             .endpoint()

@@ -1861,6 +1861,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 }
             };
             report.expired_undelivered = expired;
+            if header.statement.kind == rtk_types::Kind::External {
+                crate::bridge_approval::note_external(ctx.tx, message)?;
+            }
             if ctx.unjudged.take() {
                 crate::newcomer::missed(ctx, message.space, message.seq)?;
                 crate::secret_word::unread(ctx, &header.statement)?;
@@ -1888,6 +1891,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
         }
         Sequenced::Accepted { id, annotation } => {
             if let Some(entry) = outbox::load(ctx.tx, id)? {
+                if entry.meta.kind == rtk_types::Kind::External {
+                    crate::bridge_approval::note_external(ctx.tx, message)?;
+                }
                 settle_own(ctx, entry, annotation)?;
             }
         }
@@ -2022,11 +2028,17 @@ fn process_delivery(
         expired_undelivered: false,
     };
     if header.statement.sender_device == ctx.inner.device {
-        own_delivery(ctx, &record, &annotation, &header)?;
+        own_delivery(ctx, &record, &annotation, &header, deliver.mls)?;
         return Ok(Processed::Done(quiet));
     }
+    // An Add before our removal needs its admission control even while leaving.
+    let possible_admission = record.state == SpaceState::Leaving
+        && header.statement.kind == rtk_types::Kind::Control
+        && header.statement.op_class == OpClass::Inform
+        && !deliver.mls.is_empty();
     if matches!(record.state, SpaceState::Leaving | SpaceState::Removed)
         && header.statement.op_class != OpClass::Membership
+        && !possible_admission
     {
         return Ok(Processed::Done(quiet));
     }
@@ -2176,6 +2188,7 @@ fn own_delivery(
     record: &SpaceRecord,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
+    mls: Vec<u8>,
 ) -> Result<()> {
     // Signed with this device's key then, which a rotation may have replaced since (§4.5).
     if !crate::device_rotation::own_keys(ctx)?
@@ -2187,6 +2200,7 @@ fn own_delivery(
     let id = outbox::OutboxId(header.statement.idempotency_key.0);
     match outbox::load(ctx.tx, id)? {
         Some(entry) if record.state != SpaceState::Rejoining => {
+            let entry = outbox::restore_sequenced(ctx, entry, header, mls)?;
             settle_own(ctx, entry, annotation.clone())?;
         }
         Some(_) => {}
@@ -2426,6 +2440,13 @@ pub(crate) fn accept_entry(
                 if let Some(outcome) = outcome {
                     let me = identity.certificate.statement.principal;
                     crate::derivation::generation_seen(ctx, entry.space, me, &body)?;
+                    // The same denied row as every other member keeps: no content.
+                    let key = seq_key(message.space, message.seq);
+                    if let Some(mut row) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)? {
+                        row.status = MessageStatus::Denied(outcome.clone());
+                        ctx.tx.put(kind::MESSAGE, &key, &row)?;
+                        ctx.tx.clear_secret(kind::MESSAGE, &key)?;
+                    }
                     return refuse_own(ctx, entry, statement.seq, &header, outcome);
                 }
             }
@@ -2435,10 +2456,7 @@ pub(crate) fn accept_entry(
     if let EntryKind::Commit(purpose) = &entry.kind
         && let space::CommitPurpose::Add { consent, .. } = &**purpose
     {
-        ctx.tx.delete(
-            "identity-join-permission",
-            &crate::native_broker::permission_key(consent)?,
-        )?;
+        space::release_admission(ctx.tx, consent)?;
     }
     entry.state = EntryState::Accepted {
         seq: statement.seq,
@@ -2761,6 +2779,38 @@ fn foreign_delivery(
             )?));
         }
     };
+    let waiting_control = matches!(&opened.body().payload,
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+            if name == space::ADMISSION_CONTROL);
+    if record.state == SpaceState::Leaving {
+        // Keep only the checked evidence for the following commit. Leave
+        // the control out of history, dispatch and receipts.
+        if waiting_control {
+            match at_time(ctx, at, |ctx| validate_opened(ctx, record, opened, &sender))? {
+                Ok(validated) => {
+                    if let Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) =
+                        &validated.body().payload
+                    {
+                        space::record_admission_data(
+                            ctx,
+                            space_id,
+                            sender.device,
+                            (seq, at),
+                            body,
+                        )?;
+                    }
+                }
+                Err(Outcome::PolicyInputStale) => return Ok(Processed::Wait),
+                Err(_) => {}
+            }
+        }
+        return Ok(Processed::Done(DeliveryReport {
+            message,
+            receipts: Vec::new(),
+            denial: None,
+            expired_undelivered: false,
+        }));
+    }
     let mut receipts = vec![device_receipt(
         ctx,
         ReceiptKind::DeliveredToEndpoint,
@@ -2831,9 +2881,6 @@ fn foreign_delivery(
             receipts,
         )?));
     }
-    let waiting_control = matches!(&opened.body().payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == space::ADMISSION_CONTROL);
     // A mismatched header cannot tell us whether the opening contains a timed key.
     let timed = opened.body().has_timed_attachments();
     let at = annotation.statement.delivered_at;
