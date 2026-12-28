@@ -252,26 +252,139 @@ async fn withdrawn_author_can_reopen_quoting_without_renewing_a_bridge() {
     };
     eventually(&alice.endpoint, || sees(DerivativeValue::Deny, true)).await;
     bob.withdraw_manifest(&pki).await;
-    let body = bob
-        .endpoint
-        .derivative_widening(space, DerivativeValue::WithinSpace)
-        .await
-        .unwrap();
-    let statement = rtk_proto::ControllerStatement {
-        principal: bob.principal,
-        body,
-        signed_at: bob.endpoint.now(),
-    };
-    let keys = common::controller_keys(bob.principal);
-    let keys: Vec<_> = keys.iter().collect();
-    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys).unwrap();
-    let id = bob.endpoint.widen_derivative_consent(signed).await.unwrap();
+    let id = widens(&bob, space).await;
     b.wait_accepted(id, WAIT).await.unwrap();
     eventually(&alice.endpoint, || {
         sees(DerivativeValue::WithinSpace, false)
     })
     .await;
     a.close().await;
+    b.close().await;
+}
+
+/// The controllers of `author`, who said `deny`, let its words be quoted in `space`.
+async fn widens(author: &Member, space: SpaceId) -> rtk_sdk::OutboxId {
+    let endpoint = &author.endpoint;
+    let widening = endpoint.derivative_widening(space, DerivativeValue::WithinSpace);
+    let statement = rtk_proto::ControllerStatement {
+        principal: author.principal,
+        body: widening.await.unwrap(),
+        signed_at: endpoint.now(),
+    };
+    let keys = common::controller_keys(author.principal);
+    let keys: Vec<_> = keys.iter().collect();
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys).unwrap();
+    endpoint.widen_derivative_consent(signed).await.unwrap()
+}
+
+/// Bob, who opted in to the bridge and then said `deny`, is in a space with the member whose device
+/// carries it.
+async fn mirrored(seed: u64) -> (common::Pki, common::SqliteBroker, Member, Member, SpaceId) {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(common::broker::JournalPage::Kept);
+    let (bob, space) = opted_in(&pki, &broker, seed).await;
+    let mirror = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    introduce(&bob, &mirror).await;
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let m = BrokerClient::start(mirror.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    m.connected(WAIT).await.unwrap();
+    join(&pki, &bob, &b, &mirror, space).await;
+    let deny = bob
+        .endpoint
+        .publish_derivative_consent(space, DerivativeValue::Deny)
+        .await
+        .unwrap();
+    b.wait_accepted(deny, WAIT).await.unwrap();
+    m.read_through(space, WAIT).await.unwrap();
+    b.close().await;
+    m.close().await;
+    (pki, broker, bob, mirror, space)
+}
+/// Whether the bridge may carry a message of `author` that names its platform (§17.6 G3), by what
+/// `mirror` holds.
+async fn crosses(mirror: &Member, author: &Member, space: SpaceId) -> bool {
+    let held = mirror
+        .endpoint
+        .consent_projections(space, [author.principal].into())
+        .await
+        .unwrap();
+    let policy = rtk_proto::DerivativePolicy {
+        cross_post: DerivativeValue::Allow,
+        bridge_platforms: ["slack".to_owned()].into(),
+        ..Default::default()
+    };
+    let decision = rtk_policy::evaluate_derivative_export_kind(
+        mirror.endpoint.now(),
+        author.principal,
+        space,
+        &policy,
+        &held,
+        rtk_policy::DerivativeKind::Bridge {
+            platform: "slack".into(),
+        },
+        Some(BRIDGE),
+        rtk_types::defaults::CONSENT_FRESHNESS,
+    );
+    decision == Ok(rtk_policy::DerivativeExportDecision::Allowed)
+}
+
+/// PRD §12.9, §3.6: a wider decision in general can take the permission from a bridge. The host kept
+/// one from the bridge's device, and the notice that the author's `consent.manifest` is withdrawn, which
+/// took the bridge's part. Its header says whether it took something, and then nothing leaves. One that
+/// took nothing holds nothing up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withheld_widening_stops_a_bridge_only_if_it_took_something() {
+    for (seed, drops) in [(9771, true), (9775, false)] {
+        let (pki, broker, bob, mirror, space) = mirrored(seed).await;
+        assert!(crosses(&mirror, &bob, space).await);
+        if drops {
+            bob.withdraw_manifest(&pki).await;
+        }
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        b.connected(WAIT).await.unwrap();
+        let widened = widens(&bob, space).await;
+        b.wait_accepted(widened, WAIT).await.unwrap();
+        let from = mirror.endpoint.space_info(space).await.unwrap().cursor;
+        for mut item in broker.log(space).await {
+            if item.annotation.statement.seq > from {
+                item.mls.clear();
+                mirror.endpoint.process_delivery(item).await.unwrap();
+            }
+        }
+        assert_eq!(crosses(&mirror, &bob, space).await, !drops);
+        b.close().await;
+    }
+}
+
+/// The same decision waits while the author's `consent.manifest` is withdrawn. It leaves without the
+/// bridge then, and its header has to say so, or the members would not take it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_widening_that_loses_its_bridge_still_counts() {
+    let (pki, broker, bob, mirror, space) = mirrored(9781).await;
+    let widened = widens(&bob, space).await;
+    bob.withdraw_manifest(&pki).await;
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let m = BrokerClient::start(mirror.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    m.connected(WAIT).await.unwrap();
+    let widened = b.wait_accepted(widened, WAIT).await.unwrap();
+    m.read_through(space, WAIT).await.unwrap();
+    let mut log = broker.log(space).await.into_iter();
+    let sent = log.find(|item| item.annotation.statement.seq == widened);
+    let class = sent.unwrap().header.statement.op_class;
+    assert_eq!(class, rtk_types::OpClass::Control);
+    let held = mirror
+        .endpoint
+        .consent_projections(space, [bob.principal].into())
+        .await
+        .unwrap();
+    let (now, day) = (mirror.endpoint.now(), DurationMs::from_days(1));
+    let held = held.fresh(bob.principal, space, now, day).unwrap();
+    assert_eq!(held.value, DerivativeValue::WithinSpace);
+    assert!(held.bridge_attachments.is_empty());
+    m.close().await;
     b.close().await;
 }
 

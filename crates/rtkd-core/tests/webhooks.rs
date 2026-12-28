@@ -193,6 +193,8 @@ impl Drop for Road {
 struct Running {
     base: Box<Base>,
     clock: OffsetClock,
+    /// Whose controls the broker keeps from Alice.
+    withheld: sdk::withheld::Withheld,
     sink: WebhookSink,
     road: Road,
     broker: Road,
@@ -228,9 +230,13 @@ impl Running {
         // Alice's daemon reaches its broker over a road that can be cut.
         let port = rtk_testkit::free_port();
         let broker = Road::to(base.world.port, port).await;
+        let withheld = sdk::withheld::Withheld::default();
         let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
             base.alice.endpoint.clone(),
-            base.world.connector_at(port),
+            sdk::withheld::Withholding {
+                inner: base.world.connector_at(port),
+                of: withheld.clone(),
+            },
         ));
         let direct = std::mem::replace(&mut base.a, client);
         Arc::into_inner(direct)
@@ -335,6 +341,7 @@ impl Running {
             _fresh: base.stay_fresh(),
             base,
             clock,
+            withheld,
             sink,
             road,
             broker,
@@ -350,11 +357,14 @@ impl Running {
     }
     /// Bob publishes that his words may leave as derivatives; his message still says which.
     async fn bob_allows(&self) {
+        self.bob_says(DerivativeValue::Allow).await;
+    }
+    async fn bob_says(&self, value: DerivativeValue) {
         let published = self
             .bob
             .call::<ops::DerivativeConsentPublish>(&DerivativeConsentRequest {
                 space: self.base.space,
-                value: DerivativeValue::Allow,
+                value,
             })
             .await
             .reply;
@@ -2592,6 +2602,75 @@ async fn withdraw_manifest_before_retry() {
     withdraw_capability(&r, "consent.manifest".parse().unwrap()).await;
     r.road.is(OPEN);
     r.base.pass_time(&r.clock, DurationMs::from_mins(2)).await;
+    r.start_worker();
+    let row = r
+        .becomes(id, message, WebhookUndeliveredState::Skipped)
+        .await;
+    assert_eq!(row.reason, Some(Outcome::PolicyDenied));
+    assert!(!r.keeps(words));
+    assert!(r.sink.deliveries().is_empty());
+    r.close().await;
+}
+
+#[test]
+fn a_permission_that_may_have_been_taken_back_unread_sends_nothing() {
+    world::on_large_stack(withdrawal_withheld);
+}
+
+/// Bob, who may only write, takes his permission back, and the broker keeps that from Alice's endpoint.
+/// A delivery made before waits. It ends once she has read what he said (PRD §12.9, §3.6).
+async fn withdrawal_withheld() {
+    let _serial = SERIAL.lock().await;
+    let (r, id) = repeatable().await;
+    r.road.is(CLOSED);
+    let words = "taken back before it left";
+    let message = r.says(words, |_| {}).await;
+    awaited("the frozen webhook", || async {
+        r.keeps(words)
+            && r.undelivered(id, message)
+                .await
+                .is_some_and(|row| row.reason.is_some())
+    })
+    .await;
+    r.stop_worker().await;
+    let (alice, bob) = (&r.base.alice.endpoint, &r.base.bob.endpoint);
+    let cursor = async |endpoint: &rtk_sdk::Endpoint| {
+        endpoint.space_info(r.base.space).await.unwrap().cursor
+    };
+    let before = cursor(bob).await;
+    *r.withheld.lock().unwrap() = Some(r.base.bob.device);
+    r.bob_says(DerivativeValue::Deny).await;
+    awaited("the withdrawal", || async { cursor(bob).await > before }).await;
+    let through = cursor(bob).await;
+    awaited("Alice to go on without it", || async {
+        cursor(alice).await >= through
+    })
+    .await;
+    r.road.is(OPEN);
+    r.base.pass_time(&r.clock, DurationMs::from_mins(2)).await;
+    r.start_worker();
+    awaited("the delivery to wait for what is missing", || async {
+        assert!(r.sink.deliveries().is_empty());
+        r.undelivered(id, message).await.is_some_and(|row| {
+            row.state == WebhookUndeliveredState::Retrying
+                && row.reason == Some(Outcome::PolicyStaleSyncRequired)
+        })
+    })
+    .await;
+    r.stop_worker().await;
+
+    *r.withheld.lock().unwrap() = None;
+    r.base.pass_time(&r.clock, DurationMs::from_mins(6)).await;
+    alice.request_state_confirmations().await.unwrap();
+    r.base.a.flush();
+    let taken_back = async || {
+        let held = alice.consent_projections(r.base.space, [r.base.bob.principal].into());
+        let held = held.await.unwrap();
+        let (now, day) = (alice.now(), DurationMs::from_days(1));
+        let held = held.fresh(r.base.bob.principal, r.base.space, now, day);
+        held.is_some_and(|held| held.value == DerivativeValue::Deny)
+    };
+    awaited("a copy of what was missing", taken_back).await;
     r.start_worker();
     let row = r
         .becomes(id, message, WebhookUndeliveredState::Skipped)

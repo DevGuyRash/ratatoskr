@@ -1155,28 +1155,55 @@ async fn a_single_key_waits_for_a_complete_unopposed_window() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_verifies_a_widening_by_an_external_controller_from_the_authors_journal() {
+/// An author, a reader and their space, where the author said `deny`, and an external controller
+/// of theirs, whom only the author's journal names, signed that they allow copies.
+async fn widened_by_an_external_controller(
+    pki: &common::Pki,
+    broker: &common::SqliteBroker,
+    seed: u64,
+    direct: bool,
+) -> (
+    [(Member, rtk_sdk::BrokerClient); 2],
+    rtk_types::SpaceId,
+    rtk_proto::SignedControllerStatement,
+) {
     use rtk_proto::{
         BindingRole, ControllerSetChange, ControllerSignature, ControllerStatement,
         ControllerStatementBody as Body, KeyMaterial, RoleBinding, SignedControllerStatement,
         Statement,
     };
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
     broker.serve_journal_pages(common::broker::JournalPage::Kept);
-    let author = Member::enroll(&pki, 5091, PrincipalKind::Human).await;
-    let reader = Member::enroll(&pki, 5092, PrincipalKind::Human).await;
+    let author = Member::enroll(pki, seed, PrincipalKind::Human).await;
+    let reader = Member::enroll(pki, seed + 1, PrincipalKind::Human).await;
     common::introduce(&author, &reader).await;
-    let a = common::consent::online(&broker, &author).await;
-    let b = common::consent::online(&broker, &reader).await;
-    let space = common::direct_space(&pki, &author, &a, &reader).await;
+    let a = common::consent::online(broker, &author).await;
+    let b = common::consent::online(broker, &reader).await;
     let endpoint = &author.endpoint;
-    let denied = endpoint
-        .publish_derivative_consent(space, DerivativeValue::Deny)
-        .await
-        .unwrap();
-    a.wait_accepted(denied, WAIT).await.unwrap();
+    let denies = async |space| {
+        let denied = endpoint.publish_derivative_consent(space, DerivativeValue::Deny);
+        a.wait_accepted(denied.await.unwrap(), WAIT).await.unwrap();
+        space
+    };
+    let space = if direct {
+        denies(common::direct_space(pki, &author, &a, &reader).await).await
+    } else {
+        let template = pki.template(rtk_policy::SpaceTemplate::Team);
+        let mut policy = template.policy.clone();
+        policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+        let options = rtk_sdk::space_management::CreationOptions {
+            name: "widened".into(),
+            policy: Some(policy),
+            confidentiality: rtk_types::Confidentiality::Sealed,
+            discoverability: rtk_types::Discoverability::Private,
+            retention: None,
+            group: Default::default(),
+            witness_k: None,
+            kt_max_staleness: None,
+            verified_within: None,
+        };
+        let created = endpoint.create_named_space(template, SpaceKind::Group, options);
+        created.await.unwrap()
+    };
 
     let [working, _] = common::controller_keys(author.principal);
     let external =
@@ -1218,6 +1245,11 @@ async fn a_member_verifies_a_widening_by_an_external_controller_from_the_authors
         proposed_at: pki.now(),
     };
     common::consent::submits(&author, &a, common::consent::as_it_reads(&author, change)).await;
+    if !direct {
+        // The author tells the members of a group of such a change, but not who comes later.
+        join(pki, &author, &a, &reader, space).await;
+        denies(space).await;
+    }
     let statement = ControllerStatement {
         principal: author.principal,
         body: endpoint
@@ -1236,6 +1268,16 @@ async fn a_member_verifies_a_widening_by_an_external_controller_from_the_authors
                 .unwrap(),
         ),
     ));
+    ([(author, a), (reader, b)], space, signed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_verifies_a_widening_by_an_external_controller_from_the_authors_journal() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let ([(author, a), (reader, b)], space, signed) =
+        widened_by_an_external_controller(&pki, &broker, 5091, true).await;
+    let endpoint = &author.endpoint;
     let id = endpoint.widen_derivative_consent(signed).await.unwrap();
     let seq = a.wait_accepted(id, WAIT).await.unwrap();
     eventually(&reader.endpoint, || async {
@@ -1257,6 +1299,65 @@ async fn a_member_verifies_a_widening_by_an_external_controller_from_the_authors
         )
         .unwrap();
     assert_eq!((held.cg, held.value), (2, DerivativeValue::Allow));
+    a.close().await;
+    b.close().await;
+}
+
+/// After such a widening the author stopped the agents and let them go on, which the host kept from the
+/// reader. They then read the author's journal, and after that what was missing. The state goes back to
+/// where that belongs, and the decision that was checked meanwhile still counts (PRD §12.9, §3.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checked_widening_outlasts_the_repair_of_a_later_gap() {
+    use rtk_proto::AndonControl;
+    use rtk_sdk::AndonScope;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let ([(author, a), (reader, b)], space, signed) =
+        widened_by_an_external_controller(&pki, &broker, 5095, false).await;
+    b.close().await;
+    let endpoint = &author.endpoint;
+    let id = endpoint.widen_derivative_consent(signed).await.unwrap();
+    let widened = a.wait_accepted(id, WAIT).await.unwrap();
+    for set in [true, false] {
+        let (scope, stop) = (AndonScope::Space, AndonControl::StopExecution);
+        let id = endpoint.andon(space, scope, stop, set).await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+    }
+    a.read_through(space, WAIT).await.unwrap();
+    let from = reader.endpoint.space_info(space).await.unwrap().cursor;
+    for mut item in broker.log(space).await {
+        let seq = item.annotation.statement.seq;
+        if seq > widened {
+            item.mls.clear();
+        }
+        if seq > from {
+            reader.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    let decision = async || {
+        let held = reader
+            .endpoint
+            .consent_projections(space, [author.principal].into())
+            .await
+            .unwrap();
+        let hour = rtk_types::DurationMs::from_hours(1);
+        let held = held.fresh(author.principal, space, pki.now(), hour);
+        held.map(|held| (held.cg, held.value))
+    };
+    assert_eq!(decision().await, Some((2, DerivativeValue::Deny)));
+    let b = common::consent::online(&broker, &reader).await;
+    reader.endpoint.sync_member_identities(&b).await.unwrap();
+    assert_eq!(decision().await, Some((2, DerivativeValue::Allow)));
+
+    let held = async || {
+        let info = reader.endpoint.space_info(space).await;
+        info.unwrap().agents_held
+    };
+    assert!(held().await, "the reader knows that something is missing");
+    let asked = reader.endpoint.request_state_confirmations().await.unwrap();
+    assert!(!asked.is_empty());
+    eventually(&reader.endpoint, || async { !held().await }).await;
+    assert_eq!(decision().await, Some((2, DerivativeValue::Allow)));
     a.close().await;
     b.close().await;
 }
