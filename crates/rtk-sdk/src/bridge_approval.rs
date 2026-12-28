@@ -1491,6 +1491,29 @@ enum Judgment {
     Record,
 }
 
+/// What the approver's org declared of the device that confirmed, as it came with the approval. Every
+/// member judges it alike.
+fn shown_posture(
+    ctx: &crate::endpoint::Ctx<'_>,
+    carried: &Carried,
+    principal: PrincipalId,
+    at: Timestamp,
+) -> Result<crate::MemberPosture> {
+    let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
+    let device = evidence.confirmation.statement.device;
+    let signed = carried
+        .posture
+        .as_ref()
+        .ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::presented(ctx, signed, (principal, device), at)?;
+    if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
+        return Err(Outcome::SeparationRequired.into());
+    }
+    Ok(posture)
+}
+
+/// The same, with what this endpoint itself knows of the approver's devices. Members know different
+/// things of them, so this decides nothing that the space's state follows from.
 fn verify_posture(
     ctx: &crate::endpoint::Ctx<'_>,
     carried: &Carried,
@@ -1500,14 +1523,12 @@ fn verify_posture(
 ) -> Result<()> {
     let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
     let device = evidence.confirmation.statement.device;
-    let signed = carried
-        .posture
-        .as_ref()
-        .ok_or(Outcome::SeparationRequired)?;
-    let posture = crate::posture::presented(ctx, signed, (principal, device), at)?;
+    let posture = shown_posture(ctx, carried, principal, at)?;
     // A chain supplied by the attacher cannot override a removal or
-    // rotation already known to this member.
-    if let Some(facts) = crate::facts::load(ctx.tx, principal)? {
+    // rotation already known to whoever acts on it.
+    if matches!(judgment, Judgment::Act)
+        && let Some(facts) = crate::facts::load(ctx.tx, principal)?
+    {
         let local = facts.device_set_with_trust(ctx.tx, at, &ctx.inner.trust)?;
         if let Some(known) = local.device(device)
             && (!known.is_active() || evidence.confirmation.verify(&known.current_key()).is_err())
@@ -1533,8 +1554,7 @@ fn verify_posture(
             &root,
             at,
         )?;
-        if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3
-            || named.kind != Some(rtk_proto::PrincipalKind::Human)
+        if named.kind != Some(rtk_proto::PrincipalKind::Human)
             || (named.principal, named.device) != (principal, device)
             || (named.at, named.expires) != (posture.at, posture.expires)
             || named.controller_set.as_ref() != Some(&issued.controller_set)
