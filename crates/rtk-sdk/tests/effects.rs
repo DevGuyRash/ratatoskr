@@ -4180,16 +4180,9 @@ async fn whoever_may_have_acted_outside_does_not_give_the_request_back() {
             .is_empty()
     })
     .await;
-    alice
-        .reconcile(
-            &t.a,
-            t.space,
-            lost,
-            Resolution::ConfirmedDone,
-            String::new(),
-        )
-        .await
-        .unwrap();
+    // The server shows no evidence here, so a person confirms what the reconciler says.
+    let settled = reconcile(&t.alice, &t.a, t.space, lost, Resolution::ConfirmedDone).await;
+    settled.unwrap();
     eventually(&t.bob.endpoint, || async {
         let run = bob.run(&t.b, t.space, lost, &system).await;
         matches!(run, Ok(EffectOutcome::Done { .. }))
