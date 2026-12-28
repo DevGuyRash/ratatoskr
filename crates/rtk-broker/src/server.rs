@@ -1611,6 +1611,11 @@ where
     let Ok(identifier) = decode_body::<LookupIdentifier>(&body) else {
         return not_found();
     };
+    // A prefix or malformed handle isn't an exact lookup. Only a failure
+    // to answer a valid query should report an unavailable log.
+    if identifier.alpha().is_err() {
+        return not_found();
+    }
     // A handle of a domain a peer hosts resolves through that peer's KT, by exact match
     // (§18.1); its answer passes through unchanged and the client verifies it.
     let content = "application/vnd.ratatoskr.kt-lookup";
