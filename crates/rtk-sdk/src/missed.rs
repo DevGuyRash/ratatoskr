@@ -85,7 +85,8 @@ const EVIDENCE_OWED: &str = "missed-control-evidence";
 /// How another device asked this one for copies, by space and device.
 const ASKERS: &str = "missed-control-askers";
 
-/// How many positions one question, anchor or handoff names: the oldest, and in a question holes first.
+/// How many positions one question, anchor or handoff names: the oldest, and in a question holes first
+/// and then in turn.
 pub(crate) const NAMED: usize = 256;
 /// How many copies a device hands to one other within [`PERIOD`]. Whoever got them asks for the next.
 const COPIES: u32 = 32;
@@ -162,6 +163,21 @@ struct Search {
     /// How often this device asked since the latest gap or copy, and when it last did.
     asked: u32,
     asked_at: Option<Timestamp>,
+    /// The last position it asked for among the holes, and among the others. The next question goes on
+    /// behind that: what nobody can answer must not keep the rest from ever being asked for.
+    #[serde(default)]
+    last: [Seq; 2],
+}
+/// There is something new to ask for, or a copy came: the next question need not wait.
+fn ask_anew(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    let Some(search) = tx.get::<Search>(SEARCH, space.as_bytes())? else {
+        return Ok(());
+    };
+    let search = Search {
+        last: search.last,
+        ..Search::default()
+    };
+    tx.put(SEARCH, space.as_bytes(), &search)
 }
 
 /// What a device asks: the positions it lacks.
@@ -516,8 +532,7 @@ pub(crate) fn note(
         ctx.tx.put(HOLE, space.as_bytes(), &seq)?;
     }
     if hole || !received {
-        // Something new to ask about.
-        ctx.tx.delete(SEARCH, space.as_bytes())?;
+        ask_anew(ctx.tx, space)?;
     }
     Ok(())
 }
@@ -531,7 +546,7 @@ fn restricts(record: &SpaceRecord, sender: Option<PrincipalId>, at: Timestamp) -
 /// The gap at `seq` is closed.
 fn close(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     tx.delete(MISSED, &seq_key(space, seq))?;
-    tx.delete(SEARCH, space.as_bytes())?;
+    ask_anew(tx, space)?;
     settle(tx, space)
 }
 /// Say of each gap of `space` whether it is a hole. One that was only because of a hole before it is none
@@ -734,7 +749,7 @@ pub(crate) fn due(
         return Ok(None);
     }
     // Those that may have been a stop go first: nobody can crowd one out with others.
-    let mut wanted = BTreeSet::new();
+    let mut wanted = [BTreeSet::new(), BTreeSet::new()];
     let mut first = Timestamp::from_millis(u64::MAX);
     for (seq, gap) in &mut gaps {
         if gap.agreed && !gap.takes_away {
@@ -755,7 +770,7 @@ pub(crate) fn due(
         if gap.overtaken || !gap.hole && gap.waited(ctx.now) {
             continue;
         }
-        wanted.insert((!gap.hole, *seq));
+        wanted[usize::from(!gap.hole)].insert(*seq);
         // Whatever opens for nobody is missed by everybody, and not all have to ask at once.
         let turn = if gap.by_sender && !gap.hole {
             let turn = u64::from(ctx.inner.device.as_bytes()[15]);
@@ -767,7 +782,10 @@ pub(crate) fn due(
     }
     let mut search: Search = ctx.tx.get(SEARCH, space.as_bytes())?.unwrap_or_default();
     let asked_at = search.asked_at.filter(|at| *at <= ctx.now);
-    if wanted.is_empty()
+    // Whoever answers counts the questions by the first position they name, so that one stays the same.
+    let oldest = wanted.iter().flatten().min().copied();
+    let mut lacks: BTreeSet<Seq> = oldest.into_iter().collect();
+    if lacks.is_empty()
         || ctx.now < first
         || asked_at.is_some_and(|at| ctx.now < at.saturating_add(patience(search.asked)))
     {
@@ -775,9 +793,18 @@ pub(crate) fn due(
     }
     search.asked = search.asked.saturating_add(1);
     search.asked_at = Some(ctx.now);
+    for (wanted, last) in wanted.iter().zip(&mut search.last) {
+        let next = Seq(last.0.saturating_add(1));
+        for seq in wanted.range(next..).chain(wanted.range(..next)) {
+            if lacks.len() == NAMED {
+                break;
+            }
+            if lacks.insert(*seq) {
+                *last = *seq;
+            }
+        }
+    }
     ctx.tx.put(SEARCH, space.as_bytes(), &search)?;
-    let lacks = wanted.into_iter().take(NAMED);
-    let lacks = lacks.map(|(_, seq)| seq).collect();
     let body = rtk_codec::to_vec(&Question { lacks })?;
     outbox::queue(ctx, control(record, QUESTION_CONTROL, body)).map(Some)
 }

@@ -6627,6 +6627,36 @@ async fn what_may_have_been_a_stop_is_asked_for_before_everything_else() {
     t.close(vec![m]).await;
 }
 
+/// An agent went without more controls of Bob's than one question names. Nobody answers for them,
+/// because they leave nothing behind. After them Bob, who may stop nobody, restricted what he had asked
+/// for. A later question asks for that as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_stands_behind_a_full_question_is_asked_for_with_a_later_one() {
+    let clock = clock_at(-3 * 60 * 60 * 1000);
+    let (t, agent, c, (_, request)) = asked_on(Pki::new(clock.clone()), 11_281).await;
+    c.close().await;
+    let from = t.info_cursor(&agent).await;
+    let b = t.b.as_ref().unwrap();
+    let mut last = None;
+    for _ in 0..257 {
+        last = Some(t.send_raw(&t.bob, "rtk-sdk.nothing/1", vec![]).await);
+    }
+    b.wait_accepted(last.unwrap(), WAIT * 4).await.unwrap();
+    let limit = rtk_policy::Constraint::NoExternalEffects;
+    let hidden = forbid(&t, (&t.bob, b), request, &limit).await;
+    let missed: Vec<_> = (from.0 + 1..=hidden.0).map(Seq).collect();
+    deliver_altered(&t, &agent, &missed, withhold).await;
+    assert!(!t.held(&agent).await, "he may restrict nobody else");
+    let known = async || {
+        let known = agent.endpoint.inherited_constraints(t.space, request).await;
+        known.unwrap().as_set().contains(&limit)
+    };
+    assert!(!known().await);
+    let c = t.connect(&agent).await;
+    t.works_it_out(&clock, &[&agent], known).await;
+    t.close(vec![c]).await;
+}
+
 /// Bob went without a restriction that Dave put on a request, which is nothing of the state. After a
 /// commit Mallory swears that it lacks nothing and holds another state. That may be a reason to be let
 /// in again. Dave's copy still tells Bob what they restricted.
