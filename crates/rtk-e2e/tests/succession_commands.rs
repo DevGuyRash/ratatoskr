@@ -1558,6 +1558,8 @@ async fn fresh_journey(env: Env, loss: Loss) {
             id,
             original["current"].as_str().unwrap(),
             next.as_str().unwrap(),
+            "cannot add a new device or replace a lost one",
+            "start another group on a working home service",
         ] {
             assert!(words.contains(required), "{words}");
         }
@@ -1571,7 +1573,8 @@ async fn fresh_journey(env: Env, loss: Loss) {
         }
         if let Some(principal) = omitted_person {
             assert!(
-                words.contains(&principal.to_string()) && words.contains("invited again"),
+                words.contains(&principal.to_string())
+                    && words.contains("cannot join the recovered group later"),
                 "{words}"
             );
         }
@@ -1909,12 +1912,17 @@ async fn fresh_journey(env: Env, loss: Loss) {
         answers.push((principal, returned["text"].clone()));
     }
     assert_eq!(answers.len(), letters.len());
-    if let Some(former) = &mut absent {
-        former.restart().await;
+    let excluded = if let Some(former) = &mut absent {
+        let key = provisioned::device_key(former).await;
         let left = recovery_step(former, agree).await;
         assert_eq!(left["outcome"], "not-admitted", "{left}");
-        assert!(left["reason"].as_str().unwrap().contains("invited again"));
-    }
+        let reason = left["reason"].as_str().unwrap();
+        assert!(reason.contains("cannot join the recovered group later"));
+        assert!(reason.contains("start another group on a working home service"));
+        Some(replacement::member(former, key))
+    } else {
+        None
+    };
     assert_eq!(renewed, recovery_step(&a, complete).await);
     let opening = json!({"step":"opening","space":next});
     let no = recovery_step(&b, opening.clone()).await;
@@ -1961,7 +1969,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
     assert_eq!(blocked["reply"]["status"], "reported", "{blocked}");
     drop(home);
     let elapsed = if delayed { SIX_MINUTES } else { 0 };
-    let (_new, _, mode) = Process::broker_at(
+    let (_new, addr, mode) = Process::broker_at(
         std::path::Path::new(config),
         &env.path("captures"),
         None,
@@ -2002,7 +2010,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
         assert_eq!(agent, bob.principal);
         drop(_new);
         drop(_returned);
-        let (next_server, _, _) = Process::broker_at(
+        let (next_server, bound, _) = Process::broker_at(
             std::path::Path::new(config),
             &env.path("captures"),
             None,
@@ -2010,6 +2018,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
             succession::THREE_DAYS,
         )
         .await;
+        assert_eq!(bound, addr);
         let organizer = founder.as_mut().unwrap();
         organizer.restart_at(succession::THREE_DAYS).await;
         a.restart_at(succession::THREE_DAYS).await;
@@ -2112,4 +2121,23 @@ async fn fresh_journey(env: Env, loss: Loss) {
         assert!(!rights.iter().any(|r| r.as_str() == "invite"));
         assert!(rights.iter().any(|r| r.as_str() == "space:admin"));
     }
+    // Once every agreed Add is complete, check the serving broker itself.
+    // Stop the original device so a duplicate session cannot explain a refusal.
+    drop(a.process.take());
+    let member = replacement::member(&a, ka);
+    if let Some(former) = excluded {
+        assert_eq!(Some(former.principal), omitted_person);
+        replacement::not_admitted(&env, addr, &former).await;
+    }
+    for device in [
+        member.device,
+        rtk_types::DeviceId::from_bytes(common::random16()),
+    ] {
+        let other = replacement::new_key(&member, device);
+        replacement::not_admitted(&env, addr, &other).await;
+    }
+    common::Client::connect(addr, &env.ca, &member)
+        .await
+        .close()
+        .await;
 }

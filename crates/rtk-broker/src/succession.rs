@@ -47,7 +47,7 @@ pub enum HistoryGap {
     )]
     Auditor,
     #[error(
-        "Guest access depends on an old link and its thread limits. Leave guests out and let a member invite them again with a new restricted link."
+        "Guest access depends on an old link and its thread limits. Leave guests out of this appointment. They cannot join the recovered group later. To include them, start another group on a working home service and invite them there."
     )]
     Guest,
     #[error(
@@ -59,7 +59,7 @@ pub enum HistoryGap {
     )]
     Prepared,
     #[error(
-        "The old quorum named the people continuing together. You are outside this appointment. You can be invited again after the new group starts."
+        "The quorum left you out of this appointment. You cannot join the recovered group later. To continue together, start another group on a working home service and invite the others there."
     )]
     LeftOut,
     #[error(
