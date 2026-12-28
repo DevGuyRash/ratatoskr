@@ -6198,7 +6198,15 @@ async fn an_honest_admitter_is_not_accused_by_those_who_lack_a_control() {
     t.sees_what_is_current(&[&t.alice, &t.bob, &dave, &carol])
         .await;
     for member in [&t.bob, &dave] {
-        member.endpoint.request_state_confirmations().await.unwrap();
+        // Three of the four others answer the first question, drawn by a digest, and Alice alone holds
+        // what is missing. The next question reaches them all.
+        t.works_it_out(&clock, &[member], async || {
+            let asked = member.endpoint.rejoin_request(t.space, t.alice.principal);
+            asked.await.is_ok()
+        })
+        .await;
+        t.sees_what_is_current(&[&t.alice, &t.bob, &dave, &carol])
+            .await;
         t.may_return(member, &t.alice).await;
         let welcome = returning(&t, member, (&t.alice, &t.a)).await;
         member.endpoint.accept_welcome(welcome).await.unwrap();
