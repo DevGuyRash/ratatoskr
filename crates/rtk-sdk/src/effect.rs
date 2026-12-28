@@ -4247,16 +4247,18 @@ pub(crate) enum Begun {
     /// The journal has to be read first.
     Unread,
 }
-/// See [`Begun`].
-pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
+/// Whether `held` asks for an effect outside, by its header or by what this device knows of its operation.
+fn acts_outside(ctx: &Ctx<'_>, held: &RequestRecord) -> bool {
+    let outside = |class| matches!(class, Some(EffectClass::E2 | EffectClass::E3));
+    outside(held.header.statement.effect_class)
+        || outside(Some(ctx.inner.registry.resolve(&held.op).effect_class))
+}
+/// Whether an attempt of `held` is known here that may have reached the outside, and that no reconciler
+/// found not to have.
+fn may_have_acted(ctx: &Ctx<'_>, held: &RequestRecord, log: Option<&AttemptLog>) -> Result<bool> {
     let (space, request) = (held.space, held.request_id());
-    let other = held.claim.filter(|claim| claim.device != ctx.inner.device);
-    if other.is_some_and(|claim| claim.expires() > ctx.now) {
-        return Ok(Begun::Perhaps);
-    }
-    let log = read_log(ctx, &log_key(space, request))?;
-    let mut attempts = attempts_of(ctx, space, request, log.as_ref())?;
-    if let Some(log) = &log {
+    let mut attempts = attempts_of(ctx, space, request, log)?;
+    if let Some(log) = log {
         attempts.retain(|attempt| {
             let own = log.record.as_ref();
             let own = own.is_some_and(|own| own.statement.attempt_id == *attempt);
@@ -4278,26 +4280,30 @@ pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
             Some((_, Resolution::ConfirmedNotDone))
         )
     });
-    if !attempts.is_empty() {
+    Ok(!attempts.is_empty())
+}
+/// See [`Begun`]. It decides what this device does itself. Whoever asked goes by [`asked_anew`].
+pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
+    let (space, request) = (held.space, held.request_id());
+    let other = held.claim.filter(|claim| claim.device != ctx.inner.device);
+    if other.is_some_and(|claim| claim.expires() > ctx.now) {
         return Ok(Begun::Perhaps);
     }
-    let outside = |class| matches!(class, Some(EffectClass::E2 | EffectClass::E3));
-    if log.is_none()
-        && !outside(held.header.statement.effect_class)
-        && !outside(Some(ctx.inner.registry.resolve(&held.op).effect_class))
-    {
+    let log = read_log(ctx, &log_key(space, request))?;
+    if may_have_acted(ctx, held, log.as_ref())? {
+        return Ok(Begun::Perhaps);
+    }
+    if log.is_none() && !acts_outside(ctx, held) {
         return Ok(Begun::Never);
     }
-    // Who read everything since the request was made, and of no claim, needs no journal to know.
-    if held.last_generation(ctx.tx)? == Generation(0)
-        && log.is_none()
-        && !crate::safety::asked_before(ctx, held.message())?
-    {
-        return Ok(Begun::Never);
-    }
-    let read = match held.claim.filter(|_| other.is_none()) {
-        Some(own) => crate::evidence::covers(ctx, space, request, own.generation)?,
-        None => crate::evidence::complete_since(ctx, space, held.free_since(ctx.tx)?)?,
+    let read = match held.claim {
+        Some(own) if other.is_none() => {
+            crate::evidence::covers(ctx, space, request, own.generation)?
+        }
+        claim => {
+            let since = claim.map_or(Timestamp::from_millis(0), |claim| claim.expires());
+            crate::evidence::complete_after(ctx, space, since)?
+        }
     };
     if crate::rejoin::resync_held(ctx.tx, space)? || !read {
         return Ok(Begun::Unread);
@@ -4305,6 +4311,53 @@ pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
     // The journal itself is in doubt, and a reconciler decides.
     let gap = log.is_some_and(|log| log.evidence_gap && log.resolutions.is_empty());
     Ok(if gap { Begun::Perhaps } else { Begun::Never })
+}
+/// What whoever asked for `held` reads where a recipient would have it asked again, or nothing where that
+/// changes nothing. The recipient speaks for itself alone, and this device may not have heard of a claim.
+/// So with an effect outside, only the end of the request says that nobody begins it any more, and the
+/// journal read after that, that nobody did.
+pub(crate) fn asked_anew(
+    ctx: &Ctx<'_>,
+    held: &RequestRecord,
+    lifecycle: &rtk_delivery::RequestLifecycle,
+) -> Result<Option<Outcome>> {
+    let refused = match &held.result {
+        Some((ResultStatus::Failed(outcome), _)) => Some(outcome.clone()),
+        Some(_) => None,
+        None => crate::client::denial(ctx.tx, held.message())?,
+    };
+    if held.requester != ctx.principal()? || refused != Some(Outcome::EpochStale) {
+        return Ok(None);
+    }
+    let expired = ctx.now >= held.deadline;
+    let open = lifecycle.state() == rtk_delivery::RequestState::Submitted;
+    let at_work = held.claim.is_some_and(|claim| claim.expires() > ctx.now);
+    if !acts_outside(ctx, held) {
+        return Ok((open && !expired && !at_work).then_some(Outcome::EpochStale));
+    }
+    let over = match lifecycle.close_reason() {
+        // A dead-lettered request can be taken up again until its deadline.
+        Some(rtk_delivery::CloseReason::Cancelled | rtk_delivery::CloseReason::Completed) => {
+            lifecycle.closed_at()
+        }
+        // An executor whose clock is late may begin a little after it.
+        _ if expired => Some(held.deadline.saturating_add(crate::governance::CLOCK_SKEW)),
+        _ if at_work => return Ok(None),
+        _ => None,
+    };
+    let unknown = Outcome::OutcomeUnknown { reason: None };
+    let Some(over) = over else {
+        return Ok(Some(unknown));
+    };
+    if crate::rejoin::resync_held(ctx.tx, held.space)?
+        || !crate::evidence::complete_after(ctx, held.space, over)?
+    {
+        crate::missed::owe_evidence(ctx.tx, held.space)?;
+        return Ok(Some(unknown));
+    }
+    let log = read_log(ctx, &log_key(held.space, held.request_id()))?;
+    let acted = may_have_acted(ctx, held, log.as_ref())?;
+    Ok(Some(if acted { unknown } else { Outcome::EpochStale }))
 }
 
 /// Conservatively retained unresolved attempts for an operator force-close (§14.4).

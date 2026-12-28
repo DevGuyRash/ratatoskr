@@ -198,10 +198,10 @@ pub(crate) fn complete(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
     Ok(proof.is_some_and(|head| !head.at.is_ahead_of(ctx.now)))
 }
-/// The same, no earlier than `since`.
-pub(crate) fn complete_since(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) -> Result<bool> {
+/// The same, and later than `since`: what came at that very moment may be missing.
+pub(crate) fn complete_after(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
-    Ok(proof.is_some_and(|head| !head.at.is_ahead_of(ctx.now) && head.at >= since))
+    Ok(proof.is_some_and(|head| !head.at.is_ahead_of(ctx.now) && head.at > since))
 }
 pub(crate) fn covers(
     ctx: &Ctx<'_>,

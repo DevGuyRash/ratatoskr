@@ -2183,25 +2183,7 @@ impl Endpoint {
                         .or(outcome);
                 }
             }
-            // One recipient would have it asked again. It says nothing of what another began, before or
-            // since, and asked again it is another effect outside.
-            let free = record.claim.is_none_or(|claim| claim.expires() <= ctx.now);
-            if free
-                && record.result.is_none()
-                && lifecycle.state() == rtk_delivery::RequestState::Submitted
-                && ctx.now < record.deadline
-                && record.requester == ctx.principal()?
-                && crate::client::denial(ctx.tx, record.message())? == Some(Outcome::EpochStale)
-            {
-                outcome = Some(match crate::effect::begun(ctx, &record)? {
-                    crate::effect::Begun::Never => Outcome::EpochStale,
-                    crate::effect::Begun::Perhaps => Outcome::OutcomeUnknown { reason: None },
-                    crate::effect::Begun::Unread => {
-                        crate::missed::owe_evidence(ctx.tx, space)?;
-                        Outcome::OutcomeUnknown { reason: None }
-                    }
-                });
-            }
+            outcome = crate::effect::asked_anew(ctx, &record, &lifecycle)?.or(outcome);
             Ok(Some(RequestSnapshot {
                 space: record.space,
                 message: record.message(),

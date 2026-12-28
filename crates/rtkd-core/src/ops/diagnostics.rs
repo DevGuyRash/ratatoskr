@@ -1169,8 +1169,8 @@ async fn explain_endpoint(
                 None => None,
             };
             meaning.push_str(match request.and_then(|request| request.outcome) {
-                Some(Outcome::EpochStale) => " Nobody began anything outside. Cancel the request, because somebody else may still take it, and submit it again with a new key.",
-                Some(Outcome::OutcomeUnknown { .. }) => " Somebody else may have begun. Do not submit it again before `rtk reconcile` shows what became of it.",
+                Some(Outcome::EpochStale) => " Nothing began outside. Submit the request again with a new key. If it is still open, cancel it first, because somebody else may take it.",
+                Some(Outcome::OutcomeUnknown { .. }) => " Whether somebody else began outside is not known yet. Cancel the request or wait for its deadline, and submit it again only once `rtk request get` says `epoch-stale`.",
                 _ => " `rtk request get` shows what became of the request.",
             });
         }
