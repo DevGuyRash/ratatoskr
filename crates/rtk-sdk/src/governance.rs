@@ -1997,7 +1997,8 @@ impl SpacePolicy {
 }
 
 /// Follow the roster after a commit that took out the leaves in `removes` (§12.2). A device whose
-/// leaf is gone certifies no key any more, and the grants it issued under that key end with it;
+/// leaf is gone certifies no key any more, and the grants it issued under that key end with it, also
+/// where its principal made the space: only what stands under the space's own key stays;
 /// one readmitted with a fresh leaf (§4.6) certifies a key anew. A principal that lost its last
 /// device leaves the table of members, the grants to it end, and what roles and an authority
 /// snapshot conferred on it by name lapses.
@@ -2023,14 +2024,13 @@ pub(crate) fn follow_roster(
         lapse(policy, *principal);
         policy.rights.remove(principal);
     }
-    let creator = policy.creator;
-    let issuers = &policy.issuers;
     let (kept, ended): (Vec<_>, Vec<_>) =
         std::mem::take(&mut policy.grants)
             .into_iter()
             .partition(|grant| {
                 let grant = &grant.statement;
-                (grant.issuer == creator || issuers.contains_key(&grant.device))
+                (policy.issuers.contains_key(&grant.device)
+                    || crate::capability::under_space(policy, grant))
                     && grant
                         .grantee()
                         .is_none_or(|grantee| !left.contains(&grantee))

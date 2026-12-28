@@ -8162,6 +8162,7 @@ async fn grants_andon(
     conferral(Signed::sign(grant, &device_key(signer)).unwrap())
 }
 const CERTIFICATE: &str = "rtk-sdk.capability-issuer/1";
+const GRANT: &str = "rtk-sdk.grant/2";
 /// `member` certifies `key` as the one it issues capabilities under.
 fn certificate_of(t: &Team, member: &Member, key: &rtk_policy::CapabilityIssuer) -> Vec<u8> {
     let certificate = rtk_sdk::IssuerKey {
@@ -8907,4 +8908,66 @@ async fn what_an_author_says_later_ends_only_what_it_takes_the_place_of() {
         assert!(!leaves(said[1]).await);
         t.close(vec![]).await;
     }
+}
+
+/// Alice made the space, so its own key is hers, and her phone grants under a key of its own. The phone is
+/// removed, and that key goes with it. What it granted Bob ends for everybody, because nobody who comes
+/// later could check it, and what stands under the space's key stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_creators_removed_phone_granted_ends_with_its_key() {
+    let mut t = team(13_901).await;
+    let phone = t.alice.link_device(&t.pki, 13_903).await;
+    introduce(&t.alice, &phone).await;
+    introduce(&t.bob, &phone).await;
+    let p = t.connect(&phone).await;
+    t.admit(&phone).await;
+    t.confirmed(&phone).await;
+    let all = [&t.alice, &t.bob, &phone];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let until = t.bob.endpoint.now();
+    let until = until.saturating_add(DurationMs::from_mins(30));
+    let bob = (t.bob.principal, t.bob.endpoint.device_key());
+    for (count, (issuer, right)) in [(&t.alice, "role:create"), (&phone, "andon")]
+        .into_iter()
+        .enumerate()
+    {
+        let grant =
+            (issuer.endpoint).issue_grant(t.space, bob.0, bob.1, rights(&[right]), until, None);
+        grant.await.unwrap();
+        for member in all {
+            eventually(&member.endpoint, || async {
+                let policy = member.endpoint.managed_policy(t.space).await.unwrap();
+                policy.grants.len() == count + 1
+            })
+            .await;
+        }
+    }
+    stop(&t, &t.bob, t.b.as_ref().unwrap()).await;
+    t.caught_up(&all).await;
+
+    p.close().await;
+    let removal = t.alice.endpoint.remove_device(t.space, phone.device).await;
+    t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    for member in [&t.alice, &t.bob] {
+        let policy = member.endpoint.managed_policy(t.space).await.unwrap();
+        let mut left = policy.grants.iter().map(|grant| &grant.statement);
+        assert_eq!(left.next().unwrap().device, t.alice.device);
+        assert_eq!(left.next(), None, "the phone's grant outlived its key");
+    }
+    let (all_agents, stops) = (AndonScope::Space, AndonControl::StopExecution);
+    let lift = t.bob.endpoint.andon(t.space, all_agents, stops, false);
+    assert_eq!(
+        lift.await.unwrap_err().outcome(),
+        Outcome::PolicyDenied,
+        "Bob lifts a stop by what the removed phone granted"
+    );
+    let (carol, c) = carol_of(&t, 13_904).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.agree(&[&t.alice, &t.bob, &carol]).await;
+    t.close(vec![c]).await;
 }
