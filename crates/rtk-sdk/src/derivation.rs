@@ -432,8 +432,9 @@ fn decided(
 }
 
 /// A projection of `sender` that was refused still took its generation (§12.9 "Rollback"), and what it
-/// takes back is taken back ([`Proof::advance`]). What applying it wrote was rolled back with the message.
-/// Run at the time the message was sequenced, as [`apply_consent`] is, so that both judge it alike.
+/// takes back is taken back ([`Proof::take_back`]). It does nothing else, whatever it was refused for:
+/// only [`apply_consent`] makes something count. What that wrote was rolled back with the message.
+/// Run at the time the message was sequenced, as [`apply_consent`] is.
 pub(crate) fn generation_seen(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -446,67 +447,71 @@ pub(crate) fn generation_seen(
     if name != CONSENT_CONTROL && name != WIDENING_CONTROL {
         return Ok(());
     }
-    match publication(name, body) {
-        // Where nothing is held yet there is nothing to take away.
-        Ok((refused, decision))
-            if (refused.principal, refused.space) == (sender, space)
-                && recorded_projection(ctx.tx, space, sender)?.is_some() =>
-        {
-            advance(ctx, &refused, decision, false).map(drop)
-        }
-        _ => Ok(()),
+    let Ok((refused, _)) = publication(name, body) else {
+        return Ok(());
+    };
+    if (refused.principal, refused.space) != (sender, space) {
+        return Ok(());
     }
+    // Where nothing is held yet there is nothing to take away.
+    if let Some(held) = recorded_projection(ctx.tx, space, sender)?
+        && refused.cg > held.cg
+    {
+        let mut proof = snapshot(ctx, held)?;
+        proof.take_back(&refused);
+        hold(ctx, &proof)?;
+    }
+    Ok(())
 }
 
+/// Take the publication in `bytes`, sequenced after what this endpoint holds of its author, and hold what
+/// follows from it. It is refused unless it counts, or will once a widening is confirmed: that follows
+/// from the publications alone, so every member says the same.
 pub(crate) fn apply_consent(
     ctx: &Ctx<'_>,
     space: SpaceId,
     sender: PrincipalId,
     name: &str,
     bytes: &[u8],
-    sent: bool,
 ) -> Result<()> {
     let (next, decision) = publication(name, bytes)?;
     if next.cg == 0 || next.principal != sender || next.space != space || !dated(ctx, &next) {
         return Err(Outcome::PolicyDenied.into());
     }
-    if !advance(ctx, &next, decision, sent)? {
+    let counts = match recorded_projection(ctx.tx, space, sender)? {
+        None if decision.is_none() => {
+            let key = rtk_codec::to_vec(&(space, sender))?;
+            ctx.tx.put(CONSENT, &key, &next)?;
+            true
+        }
+        None => false,
+        Some(held) => {
+            let later = next.cg > held.cg;
+            let mut proof = snapshot(ctx, held)?;
+            if later && proof.advance(&next, decision) {
+                hold(ctx, &proof)?;
+                true
+            } else {
+                *proof.widest() == next
+            }
+        }
+    };
+    if !counts {
         return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
     }
     Ok(())
 }
 
-fn dated(ctx: &Ctx<'_>, projection: &rtk_policy::ConsentProjection) -> bool {
-    projection.published_at <= ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+/// Whether the control `name` with `bytes`, which this device sent and just applied, is a widening that it
+/// cannot confirm itself. The others hold it until they can, and its sender hears of the conflict.
+pub(crate) fn waits_for_confirmation(ctx: &Ctx<'_>, name: &str, bytes: &[u8]) -> Result<bool> {
+    let (sent, decision) = publication(name, bytes)?;
+    Ok(decision.is_some()
+        && recorded_projection(ctx.tx, sent.space, sent.principal)?.as_ref() != Some(&sent))
 }
 
-/// Take `next`, the publication sequenced after what this endpoint holds of its author, and hold what
-/// follows from it. Returns whether it counts, or will once a widening before it or its own is confirmed.
-/// The device that `sent` a widening hears of a conflict if it cannot confirm that itself.
-fn advance(
-    ctx: &Ctx<'_>,
-    next: &rtk_policy::ConsentProjection,
-    decision: Option<SignedControllerStatement>,
-    sent: bool,
-) -> Result<bool> {
-    let Some(mut held) = recorded_projection(ctx.tx, next.space, next.principal)? else {
-        let first = decision.is_none() && dated(ctx, next);
-        if first {
-            let key = rtk_codec::to_vec(&(next.space, next.principal))?;
-            ctx.tx.put(CONSENT, &key, next)?;
-        }
-        return Ok(first);
-    };
-    let mut proof = snapshot(ctx, held.clone())?;
-    if next.cg > held.cg {
-        proof.advance(next, decision, dated(ctx, next));
-        held = hold(ctx, &proof)?;
-    }
-    Ok(held == *next
-        || proof
-            .wider
-            .iter()
-            .any(|wider| wider.held == *next && !(sent && wider.by.projection == *next)))
+fn dated(ctx: &Ctx<'_>, projection: &rtk_policy::ConsentProjection) -> bool {
+    projection.published_at <= ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
 }
 
 /// Refuse a decision that the author's own manifest does not cover (§12.9).
@@ -590,44 +595,56 @@ impl Proof {
         self.wider.last().map_or(&self.narrow, |wider| &wider.held)
     }
 
-    /// Follow `next`, a later publication, in each case by one rule. Where it widens nothing it takes the
-    /// place of what is held. Where it does, it is refused: it takes the generation and takes away what
-    /// it does not allow, and adds nothing. Nobody has to sign what only takes back (§4.5, §12.9). One
-    /// that is not `dated`, or signed for something else than what it follows, is refused in every case.
+    fn cases(&mut self) -> impl Iterator<Item = &mut rtk_policy::ConsentProjection> {
+        let wider = self.wider.iter_mut().map(|wider| &mut wider.held);
+        wider.chain([&mut self.narrow])
+    }
+
+    /// Follow `next`, a later publication, in each case by one rule: where it widens nothing it takes the
+    /// place of what is held, and where it does it only takes back ([`take_back`]). Returns whether it
+    /// counts anywhere; if not, or if it was signed for something else than what it follows, nothing changes.
     fn advance(
         &mut self,
         next: &rtk_policy::ConsentProjection,
         decision: Option<SignedControllerStatement>,
-        dated: bool,
-    ) {
-        let widest = self.widest();
-        let counts = dated
-            && decision
-                .as_ref()
-                .is_none_or(|decision| follows(next, widest, decision));
-        let cases = self.wider.iter_mut().map(|wider| &mut wider.held);
-        for held in cases.chain([&mut self.narrow]) {
-            if counts && !widens(next, held) {
-                *held = next.clone();
+    ) -> bool {
+        let counts = match &decision {
+            Some(decision) => follows(next, self.widest(), decision),
+            None => !widens(next, self.widest()),
+        };
+        if !counts {
+            return false;
+        }
+        for held in self.cases() {
+            if widens(next, held) {
+                take_back(held, next);
             } else {
-                held.cg = next.cg;
-                if breadth(next.value) < breadth(held.value) {
-                    held.value = next.value;
-                }
-                held.bridge_attachments
-                    .retain(|bridge| next.bridge_attachments.contains(bridge));
+                *held = next.clone();
             }
         }
-        let mut cases = std::mem::take(&mut self.wider);
-        cases.extend(decision.filter(|_| counts).map(|decision| Wider {
+        self.wider.extend(decision.map(|decision| Wider {
             held: next.clone(),
             by: Widening {
                 projection: next.clone(),
                 decision,
             },
         }));
-        // Of two that open equally much, the later decision stands for both.
-        for case in cases.into_iter().rev() {
+        self.settle();
+        true
+    }
+
+    /// Follow `refused`, a later publication that does not count.
+    fn take_back(&mut self, refused: &rtk_policy::ConsentProjection) {
+        for held in self.cases() {
+            take_back(held, refused);
+        }
+        self.settle();
+    }
+
+    /// Keep the cases that open more than the ones before them. Of two that open equally much, the later
+    /// decision stands for both.
+    fn settle(&mut self) {
+        for case in std::mem::take(&mut self.wider).into_iter().rev() {
             let below = self.wider.last().map(|wider| breadth(wider.held.value));
             let opens = breadth(case.held.value);
             if opens > breadth(self.narrow.value) && below.is_none_or(|below| opens < below) {
@@ -636,6 +653,17 @@ impl Proof {
         }
         self.wider.reverse();
     }
+}
+
+/// Take from `held` the generation of `next` and what that does not allow. Nobody has to sign what only
+/// takes back (§4.5, §12.9). It adds nothing, and what is held grows no younger.
+fn take_back(held: &mut rtk_policy::ConsentProjection, next: &rtk_policy::ConsentProjection) {
+    held.cg = next.cg;
+    if breadth(next.value) < breadth(held.value) {
+        held.value = next.value;
+    }
+    held.bridge_attachments
+        .retain(|bridge| next.bridge_attachments.contains(bridge));
 }
 
 pub(crate) fn snapshot(ctx: &Ctx<'_>, current: rtk_policy::ConsentProjection) -> Result<Proof> {
