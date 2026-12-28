@@ -57,6 +57,8 @@ const NOTICE_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_depth: 24,
     max_seq_len: 256,
 };
+// The broker allows thirty seconds for an admitted page, plus its lookup round.
+const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 /// How long an identity submission waits for the sequencer's receipt.
 const SUBMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// Identity-log pages one read of a journal takes at most, each of at most the broker's page of
@@ -2321,7 +2323,7 @@ impl Endpoint {
                         space: None,
                         org: None,
                     },
-                    SUBMIT_TIMEOUT,
+                    PAGE_TIMEOUT,
                 )
                 .await?;
             let done = self
@@ -2427,7 +2429,7 @@ impl Endpoint {
                         space: None,
                         org: None,
                     },
-                    SUBMIT_TIMEOUT,
+                    PAGE_TIMEOUT,
                 )
                 .await?;
             let done = at_head(&page, after);
@@ -2614,12 +2616,12 @@ impl Endpoint {
             tracing::info!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "the broker's peer directory was not read");
         }
         let mut turn = member_turns(&members, from);
-        let mut last = None;
         for _ in 0..MEMBER_READ_PAGES {
             let Some((principal, space)) = turn.pop_front() else {
                 break;
             };
-            last = Some(principal);
+            // A stop during a slow read must not starve the rest on every restart.
+            self.run(move |ctx| ctx.tx.put(kind::SINGLETON, MEMBER_NEXT, &principal)).await?;
             match self.read_member_page(client, principal, space).await {
                 Ok(true) => turn.push_back((principal, space)),
                 Ok(false) => {}
@@ -2627,10 +2629,6 @@ impl Endpoint {
                     tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
                 }
             }
-        }
-        if let Some(last) = last {
-            self.run(move |ctx| ctx.tx.put(kind::SINGLETON, MEMBER_NEXT, &last))
-                .await?;
         }
         Ok(())
     }
@@ -2678,7 +2676,7 @@ impl Endpoint {
                         space: (!own).then_some(space),
                         org: if own { None } else { org },
                     },
-                    SUBMIT_TIMEOUT,
+                    PAGE_TIMEOUT,
                 )
                 .await?;
             if !page.entries.is_empty() {
@@ -2749,7 +2747,7 @@ impl Endpoint {
                     space: Some(space),
                     org,
                 },
-                SUBMIT_TIMEOUT,
+                PAGE_TIMEOUT,
             )
             .await?;
         let more = !at_head(&page, after);

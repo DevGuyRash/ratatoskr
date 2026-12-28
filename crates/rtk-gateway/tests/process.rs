@@ -2140,6 +2140,34 @@ async fn scenario(mut env: Env) {
     config.custodian = Some(remote.config.clone());
     config.delegates.clear();
     json(&path("config.json"), &config);
+    if env.backend == Backend::Sqlite {
+        // Hold the journal round in this process. A later feed turn must
+        // still sweep an expired handoff, and operator stop must join it.
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, hold) = tokio::sync::oneshot::channel::<()>();
+        rtk_env::failpoints::pause_once("gateway.member_journals", async move {
+            let _ = entered.send(());
+            let _ = hold.await;
+        });
+        let exercise = async {
+            tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+            let marker = handoffs.join("journal-test.expires");
+            private(&marker, &rtk_codec::to_vec(&rtk_types::Timestamp::UNIX_EPOCH).unwrap());
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("journal read held up upkeep");
+            assert!(!release.is_closed());
+            let stop = rtk_sdk::services::api::Request::GatewayStop(rtk_sdk::services::api::dto::Empty {});
+            let answer = rtk_gateway::control::call(state.path(), &stop).await.unwrap();
+            assert_eq!(answer["reply"]["status"], "completed");
+            let mut release = release;
+            tokio::time::timeout(Duration::from_secs(5), release.closed()).await.expect("stop waited for the journal");
+        };
+        let (served, ()) = tokio::join!(Box::pin(rtk_gateway::launch::run(config.clone())), exercise);
+        served.unwrap();
+    }
     let pending = start_standalone(&path("config.json")).await;
     stop_standalone(state.path(), pending).await;
     broker

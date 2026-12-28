@@ -93,6 +93,7 @@ async fn a_peer_homed_members_receipts_verify_with_the_key_the_broker_names_for_
         orgs: vec![pki.org],
     }]);
     broker.sign_identity_logs_with(peer.clone());
+    broker.serve_journal_pages(JournalPage::SlowOnce);
     reader
         .endpoint
         .sync_member_identities(&client)

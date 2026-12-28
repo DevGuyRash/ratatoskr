@@ -468,6 +468,7 @@ async fn serve(
         let session = (joining.clone(), Some(kt.clone()));
         async move { Some(session) }
     });
+    tasks.spawn(identity_upkeep(gateway.clone(), shutdown.clone()));
     tasks.spawn(upkeep(
         gateway.clone(),
         config.state.join("delegate-handoffs"),
@@ -557,8 +558,29 @@ async fn stop_requested() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Journal reads can wait for a partner for every member in the round. Keep
+/// them off the feed timer and drop the outstanding wait when the service stops.
+/// Submitted changes are durable and the broker owns any admitted write.
+async fn identity_upkeep(gateway: Arc<Gateway>, stop: CancellationToken) -> Result<()> {
+    let mut failing = false;
+    loop {
+        let result = tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            result = session::identities(&gateway.endpoint, &gateway.broker) => result,
+        };
+        if !failing && let Err(error) = &result {
+            report("member identities were not refreshed", &error.outcome);
+        }
+        failing = result.is_err();
+        tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            () = tokio::time::sleep(LOG) => {}
+        }
+    }
+}
+
 /// Keep what every decision rests on current: revocations, burns, the transparency log, who
-/// operates the host and who the members are; tell members what changed about the gateway; and
+/// operates the host; tell members what changed about the gateway; and
 /// end the delegates of a space the gateway left. A step that fails is reported and tried again
 /// at its next turn. It never makes old inputs look fresh: the SDK's gates close first.
 async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToken) -> Result<()> {
@@ -581,10 +603,6 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
             }
         }
     };
-    note(
-        "member identities were not refreshed",
-        session::identities(&gateway.endpoint, &gateway.broker).await,
-    );
     loop {
         tokio::select! {
             () = stop.cancelled() => return Ok(()),
@@ -633,10 +651,6 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                 note(
                     "the organization's root was not read",
                     session::root(&gateway.endpoint, &gateway.broker).await,
-                );
-                note(
-                    "member identities were not refreshed",
-                    session::identities(&gateway.endpoint, &gateway.broker).await,
                 );
             }
         }
