@@ -112,9 +112,8 @@ impl Planted {
         let values = self.0.iter();
         CanaryScanner::new(values.map(|(_, value)| Canary::new(value.clone()).unwrap())).unwrap()
     }
-    fn assert_absent(&self, found: Vec<rtk_testkit::canary::Leak>, place: &str) {
-        let fields: BTreeSet<_> = found.iter().map(|leak| self.0[leak.canary.0].0).collect();
-        assert!(fields.is_empty(), "the host has {fields:?} in {place}");
+    fn fields(&self, found: Vec<rtk_testkit::canary::Leak>) -> BTreeSet<&'static str> {
+        found.iter().map(|leak| self.0[leak.canary.0].0).collect()
     }
 }
 
@@ -424,11 +423,13 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     let visible = CanaryScanner::new([Canary::new(space.to_string()).unwrap()]).unwrap();
     let received = received.lock().unwrap();
     let mut control = 0;
+    let mut leaked = BTreeSet::new();
     for frame in &received.frames {
-        planted.assert_absent(scanner.scan(frame), "a frame");
+        leaked.extend(planted.fields(scanner.scan(frame)));
         control += visible.scan(frame).len();
     }
     assert!(control > 0, "the recorder saw the public header");
+    assert!(leaked.is_empty(), "the host receives {leaked:?}");
     // A reply's target and a mention would be seen as such only in the message that carries them.
     let sent = |message: MessageRef| {
         let mut sent = received
@@ -466,14 +467,12 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     let mut control = 0;
     for root in roots {
         files(&root, &mut |file| {
-            planted.assert_absent(
-                scanner.scan_file(file).unwrap(),
-                &file.display().to_string(),
-            );
+            leaked.extend(planted.fields(scanner.scan_file(file).unwrap()));
             control += visible.scan_file(file).unwrap().len();
         });
     }
     assert!(control > 0, "the scan read the broker's stores");
+    assert!(leaked.is_empty(), "the host keeps {leaked:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
