@@ -2227,7 +2227,8 @@ where
     let hard_limit = tokio::time::Instant::now() + crate::federation::ANSWER_WAIT + PEER_FLOOR;
     let current = session.current(shared, read);
     let current = if query {
-        tokio::time::timeout_at(hard_limit, current).await
+        tokio::time::timeout_at(hard_limit, current)
+            .await
             .unwrap_or_else(|_| Err(BrokerError::refused(Outcome::TargetUnavailable)))
     } else {
         current.await
@@ -2259,7 +2260,10 @@ where
         ),
     };
     let handoff = frame.is::<wire::BridgeHandoffRead>();
-    let private_lookup = matches!(frame.op.as_str(), "endpoint.feeds" | "burn.sync" | wire::ops::BRIDGE_GET);
+    let private_lookup = matches!(
+        frame.op.as_str(),
+        "endpoint.feeds" | "burn.sync" | wire::ops::BRIDGE_GET
+    );
     let mut held = Held {
         visibility: &visibility,
         abroad: partners

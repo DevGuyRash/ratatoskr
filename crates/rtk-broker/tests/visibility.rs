@@ -76,27 +76,52 @@ async fn outlasts(
     let answer = client.call_frame(frame).await;
     let elapsed = started.elapsed();
     if roster.try_recv().is_err() || decided.try_recv().is_err() || elapsed < slow {
-        return Err(format!("{name} answered after {elapsed:?} with {:?}", refusal(&answer)));
+        return Err(format!(
+            "{name} answered after {elapsed:?} with {:?}",
+            refusal(&answer)
+        ));
     }
     let correct = match name {
-        "endpoint.feeds" => rtk_codec::from_slice::<Signed<rtk_broker::endpoint_feeds::FeedSnapshot>>(&answer.body)
-            .is_ok_and(|s| s.statement.spaces == [space] && s.statement.feeds.is_some()),
+        "endpoint.feeds" => {
+            rtk_codec::from_slice::<Signed<rtk_broker::endpoint_feeds::FeedSnapshot>>(&answer.body)
+                .is_ok_and(|s| s.statement.spaces == [space] && s.statement.feeds.is_some())
+        }
         "burn.sync" => rtk_codec::from_slice::<Signed<rtk_broker::burn_feed::Page>>(&answer.body)
             .is_ok_and(|s| s.statement.query.space == space),
-        "endpoint.evidence" => rtk_codec::from_slice::<rtk_broker::endpoint_evidence::EvidencePage>(&answer.body)
-            .is_ok_and(|p| p.head.statement.space == space),
-        "approval consumption" => answer.open::<wire::ApprovalConsumptionStatus>().is_ok_and(|s| !s.consumed),
+        "endpoint.evidence" => {
+            rtk_codec::from_slice::<rtk_broker::endpoint_evidence::EvidencePage>(&answer.body)
+                .is_ok_and(|p| p.head.statement.space == space)
+        }
+        "approval consumption" => answer
+            .open::<wire::ApprovalConsumptionStatus>()
+            .is_ok_and(|s| !s.consumed),
         "bridge" | "link diagnosis" => refusal(&answer) == Some(Outcome::NotFound),
-        "bridge handoffs" => answer.open::<wire::BridgeHandoffs>().is_ok_and(|h| h == Default::default()),
-        "authority heads" => answer.open::<wire::AuthorityHeads>().is_ok_and(|s| !s.heads.is_empty()),
-        "notify registration" | "webhook registration" => answer.open::<wire::NotifyStatus>().is_ok_and(|s| !s.removed),
-        "attachment" => answer.open::<rtk_broker::blob::BlobChunk>().is_ok_and(|b| b.index == 0 && !b.chunk.is_empty()),
-        "another member's journal" | "own journal" => answer.open::<wire::IdentityLog>()
-            .is_ok_and(|p| p.progress.is_some_and(|proof| proof.statement.through == p.through)),
-        "cursor" => answer.open::<rtk_proto::CursorEnd>().is_ok_and(|e| e.space == space && e.through > Seq(0)),
+        "bridge handoffs" => answer
+            .open::<wire::BridgeHandoffs>()
+            .is_ok_and(|h| h == Default::default()),
+        "authority heads" => answer
+            .open::<wire::AuthorityHeads>()
+            .is_ok_and(|s| !s.heads.is_empty()),
+        "notify registration" | "webhook registration" => answer
+            .open::<wire::NotifyStatus>()
+            .is_ok_and(|s| !s.removed),
+        "attachment" => answer
+            .open::<rtk_broker::blob::BlobChunk>()
+            .is_ok_and(|b| b.index == 0 && !b.chunk.is_empty()),
+        "another member's journal" | "own journal" => {
+            answer.open::<wire::IdentityLog>().is_ok_and(|p| {
+                p.progress
+                    .is_some_and(|proof| proof.statement.through == p.through)
+            })
+        }
+        "cursor" => answer
+            .open::<rtk_proto::CursorEnd>()
+            .is_ok_and(|e| e.space == space && e.through > Seq(0)),
         _ => false,
     };
-    correct.then_some(()).ok_or_else(|| format!("{name} got {} {:?}", answer.op, refusal(&answer)))
+    correct
+        .then_some(())
+        .ok_or_else(|| format!("{name} got {} {:?}", answer.op, refusal(&answer)))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -213,11 +238,11 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
     ask("authority heads", Box::new(wrapped(query)));
     #[cfg(feature = "gateway-links")]
     {
-    let query = wire::LinkDiagnosticRead {
-        space,
-        link: rtk_types::LinkId::from_bytes(random16()),
-    };
-    ask("link diagnosis", Box::new(wrapped(query)));
+        let query = wire::LinkDiagnosticRead {
+            space,
+            link: rtk_types::LinkId::from_bytes(random16()),
+        };
+        ask("link diagnosis", Box::new(wrapped(query)));
     }
     let query = wire::NotifyGet {
         space,
@@ -313,10 +338,17 @@ async fn a_read_that_hangs_gives_its_place_back() {
     let read = wire::AuthorityHeadsRead { space, after: 0 };
     for frame in [
         Frame::wrap(0, &read).unwrap(),
-        Frame::wrap(0, &wire::IdentityLogRead {
-            principal: alice.id.principal,
-            after: 0, authority: None, space: None, org: Some(env.org.id),
-        }).unwrap(),
+        Frame::wrap(
+            0,
+            &wire::IdentityLogRead {
+                principal: alice.id.principal,
+                after: 0,
+                authority: None,
+                space: None,
+                org: Some(env.org.id),
+            },
+        )
+        .unwrap(),
     ] {
         rtk_env::failpoints::pause_once(KNOWN, std::future::pending());
         let started = Instant::now();
@@ -344,20 +376,31 @@ async fn local_cursor_releases_its_lane_after_a_stalled_page() {
     let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let space = create_space(&mut alice).await;
     send_text(&mut alice, space, 0, b"the page").await;
-    let read = CursorRead { space, after: Seq(0), max: 1 };
+    let read = CursorRead {
+        space,
+        after: Seq(0),
+        max: 1,
+    };
     let (seen, release) = primary.hold_before_page(space, Seq(1));
     let frame = client_frame(&mut alice, &read);
     let corr = alice.send_frames(vec![frame]).await[0];
     tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
     let answer = tokio::time::timeout(
-        Duration::from_secs(40), alice.response_within(corr, 2 * WAIT),
-    ).await.ok().flatten();
+        Duration::from_secs(40),
+        alice.response_within(corr, 2 * WAIT),
+    )
+    .await
+    .ok()
+    .flatten();
     let cancelled = release.is_closed();
     let _ = release.send(());
     let outcome = answer.as_ref().and_then(refusal);
     alice.close().await;
     broker.stop().await;
-    assert_eq!((outcome, cancelled), (Some(Outcome::TargetUnavailable), true));
+    assert_eq!(
+        (outcome, cancelled),
+        (Some(Outcome::TargetUnavailable), true)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -369,7 +412,10 @@ async fn handoff_timeout_frees_the_actor_for_another_member() {
     let mut bob = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
     let next = wire::BridgeHandoffRead { space };
-    bob.call(&next).await.open::<wire::BridgeHandoffs>().unwrap();
+    bob.call(&next)
+        .await
+        .open::<wire::BridgeHandoffs>()
+        .unwrap();
     // Stop only the admitted read inside the space actor. Leave its store and other callers live.
     let (entered, seen) = tokio::sync::oneshot::channel();
     let (release, held) = tokio::sync::oneshot::channel::<()>();
@@ -387,6 +433,8 @@ async fn handoff_timeout_frees_the_actor_for_another_member() {
     alice.close().await;
     bob.close().await;
     broker.stop().await;
-    answer.expect("another member still waits for the actor")
-        .open::<wire::BridgeHandoffs>().unwrap();
+    answer
+        .expect("another member still waits for the actor")
+        .open::<wire::BridgeHandoffs>()
+        .unwrap();
 }

@@ -1352,13 +1352,15 @@ where
     let sequencer = shared.keys.verifying_key();
     let principal = read.principal;
     let evidence = crate::space::run_compute(shared, move || {
-        if !evidence.iter().any(|receipt| crate::identity_admission::permits(
-            receipt, &home_key, &sequencer, principal, space,
-        ).is_ok()) {
+        if !evidence.iter().any(|receipt| {
+            crate::identity_admission::permits(receipt, &home_key, &sequencer, principal, space)
+                .is_ok()
+        }) {
             return Err(BrokerError::not_found());
         }
         Ok(evidence.clone())
-    }).await?;
+    })
+    .await?;
     visibility.established().await;
     federation
         .journal_read(home, read.principal, read.after, space, reader, evidence)
@@ -1426,7 +1428,8 @@ where
                     if evidence.is_empty() {
                         return Err(BrokerError::not_found());
                     }
-                    return from_home(shared, &read, space, caller.principal, visibility, evidence).await;
+                    return from_home(shared, &read, space, caller.principal, visibility, evidence)
+                        .await;
                 }
                 if proof_required {
                     let key = shared.keys.verifying_key();

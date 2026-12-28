@@ -1417,7 +1417,15 @@ async fn room_beside_journals(env: Env) {
     let space = create_space(&mut alice).await;
     add_members(&mut alice, space, 0, &readers.iter().collect::<Vec<_>>()).await;
     for (epoch, some) in (1..).zip(read_about.chunks(16)) {
-        admit_at_peer(&mut alice, space, epoch, &some.iter().collect::<Vec<_>>(), site.id(), &mut fake).await;
+        admit_at_peer(
+            &mut alice,
+            space,
+            epoch,
+            &some.iter().collect::<Vec<_>>(),
+            site.id(),
+            &mut fake,
+        )
+        .await;
     }
     let missing = SpaceId::from_bytes(random16());
     let seen = tokio::sync::watch::Sender::new(0);
@@ -6821,13 +6829,22 @@ async fn silent_https(env: Env) {
     a.stop().await;
 }
 
-async fn admit_at_peer(alice: &mut Client, space: SpaceId, epoch: u64, members: &[&Identity], sequencer: rtk_proto::BrokerId, fake: &mut FakePeer) {
+async fn admit_at_peer(
+    alice: &mut Client,
+    space: SpaceId,
+    epoch: u64,
+    members: &[&Identity],
+    sequencer: rtk_proto::BrokerId,
+    fake: &mut FakePeer,
+) {
     let mut adding = commit(&alice.id, space, epoch, Generation(1), members, &[]);
     permit(&mut adding, members, space, sequencer);
     let frame = alice.corr_frame(Frame::wrap(0, &adding).unwrap());
     let sent = alice.send_frames(vec![frame]).await;
     for _ in members {
-        let question = tokio::time::timeout(WAIT, asked_about_an_addition(fake)).await.unwrap();
+        let question = tokio::time::timeout(WAIT, asked_about_an_addition(fake))
+            .await
+            .unwrap();
         let validation = vouched(&fake.key, question);
         fake.send(&validation).await;
     }
@@ -6851,7 +6868,8 @@ async fn slow_partner_journal(env: Env) {
         space: Some(space),
         org: Some(f_org.id),
     };
-    let reply = tokio::time::timeout(Duration::from_secs(3), alice.call(&incomplete)).await
+    let reply = tokio::time::timeout(Duration::from_secs(3), alice.call(&incomplete))
+        .await
         .expect("a pending admission waited for the partner");
     assert_eq!(refused(&reply), Outcome::NotFound);
     admit_at_peer(&mut alice, space, 1, &[&about], site.id(), &mut fake).await;
@@ -6870,19 +6888,32 @@ async fn slow_partner_journal(env: Env) {
     let answer = async {
         let id = tokio::time::timeout(WAIT, async {
             loop {
-                let message = fake.recv(WAIT).await.expect("peer ended before journal read");
+                let message = fake
+                    .recv(WAIT)
+                    .await
+                    .expect("peer ended before journal read");
                 if let PeerMessage::AdmittedJournalRead {
-                    id, admissions, principal, space: asked, ..
-                } = message {
+                    id,
+                    admissions,
+                    principal,
+                    space: asked,
+                    ..
+                } = message
+                {
                     assert_eq!((principal, asked), (about.principal, space));
                     assert_eq!(admissions.len(), 1);
                     let receipt = admissions[0].verify(&a.key).unwrap();
-                    let validated = receipt.validation.verify(&fake.key.verifying_key()).unwrap();
+                    let validated = receipt
+                        .validation
+                        .verify(&fake.key.verifying_key())
+                        .unwrap();
                     assert_eq!(validated.certificate, about.certificate);
                     break id;
                 }
             }
-        }).await.expect("sequencer never asked the partner");
+        })
+        .await
+        .expect("sequencer never asked the partner");
         tokio::time::sleep(Duration::from_millis(1200)).await;
         let journal = PeerMessage::Journal {
             id,

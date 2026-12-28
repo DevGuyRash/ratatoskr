@@ -120,7 +120,9 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
                 device: s.alice.device,
             };
             let start = tokio::time::Instant::now();
-            let answer = client.request::<_, rtk_broker::wire::BridgeStatus>(&query, sdk::WAIT).await;
+            let answer = client
+                .request::<_, rtk_broker::wire::BridgeStatus>(&query, sdk::WAIT)
+                .await;
             assert!(start.elapsed() >= std::time::Duration::from_millis(250));
             assert_eq!(answer.unwrap_err().outcome(), Outcome::NotFound);
         }
@@ -443,9 +445,23 @@ async fn a_space_without_an_invitation_is_no_fault_of_the_round() {
     let decided = bridge.consider_handoff(None, elsewhere, invited.await.unwrap());
     decided.await.unwrap();
     assert_eq!(bridge.airlock().await.unwrap().len(), 1, "the question");
-    let served = s.bridge.serve_handoffs(elsewhere).await.unwrap();
-    assert_eq!(served, rtk_bridges::bridge::Handoffs::default());
-    assert!(bridge.airlock().await.unwrap().is_empty());
+    let service = Service {
+        bridge: s.bridge.clone(),
+        source: Connection(Arc::new(Platform_::default())),
+        files: NoFiles,
+        spaces: vec![elsewhere, s.space],
+        pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+    };
+    let round = service.round().await;
+    assert_eq!(
+        round.handoffs[0].1.as_ref().unwrap(),
+        &rtk_bridges::bridge::Handoffs::default()
+    );
+    assert!(round.handoffs[1].1.is_ok());
+    assert!(round.adopted.is_ok() && round.media.is_ok());
+    let live = bridge.airlock().await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].space, s.space);
 }
 
 /// A slow handoff lookup must leave a controller's live question alone.
@@ -469,11 +485,18 @@ async fn a_late_invitation_is_still_waiting() {
     });
     let read = BridgeHandoffRead { space: s.space };
     let (owner, during) = tokio::join!(s.a.request::<_, BridgeHandoffs>(&read, sdk::WAIT), async {
-        tokio::time::timeout(sdk::WAIT, seen).await.unwrap().unwrap();
+        tokio::time::timeout(sdk::WAIT, seen)
+            .await
+            .unwrap()
+            .unwrap();
         let observed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            assert_eq!(s.bridge.serve_handoffs(s.space).await.unwrap_err().0, Outcome::TargetUnavailable);
+            assert_eq!(
+                s.bridge.serve_handoffs(s.space).await.unwrap_err().0,
+                Outcome::TargetUnavailable
+            );
             endpoint.airlock().await.unwrap()
-        }).await;
+        })
+        .await;
         let _ = release.send(());
         observed
     });

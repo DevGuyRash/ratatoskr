@@ -547,26 +547,26 @@ async fn feed_visibility_is_bounded_until_every_space_is_known() {
                     primary.hold_next_register_read(space),
                 ]
             });
-                let start = tokio::time::Instant::now();
-                let answer = tokio::time::timeout(WAIT, async {
-                    if burn {
-                        refused(&burn_page(client, space).await)
+            let start = tokio::time::Instant::now();
+            let answer = tokio::time::timeout(WAIT, async {
+                if burn {
+                    refused(&burn_page(client, space).await)
+                } else {
+                    let spaces = if member {
+                        vec![space]
                     } else {
-                        let spaces = if member {
-                            vec![space]
-                        } else {
-                            vec![first, space]
-                        };
-                        feeds(client, &broker.key, &spaces, &[])
-                            .await
-                            .err()
-                            .unwrap()
-                    }
-                })
-                .await
-                .unwrap();
-                assert!(start.elapsed() >= Duration::from_millis(250));
-                assert_eq!(answer, Outcome::NotFound);
+                        vec![first, space]
+                    };
+                    feeds(client, &broker.key, &spaces, &[])
+                        .await
+                        .err()
+                        .unwrap()
+                }
+            })
+            .await
+            .unwrap();
+            assert!(start.elapsed() >= Duration::from_millis(250));
+            assert_eq!(answer, Outcome::NotFound);
             if let Some(barriers) = barriers {
                 for (mut seen, release) in barriers {
                     seen.try_recv().unwrap();
