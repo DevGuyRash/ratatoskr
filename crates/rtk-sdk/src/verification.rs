@@ -426,10 +426,10 @@ fn compared_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState
 fn judged_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
     match ctx.tx.get::<Compared>(VIEW, space.as_bytes())? {
         Some(pair) => {
-            // Delisting a partner withdraws the log needed to judge a
-            // saved view. Keep the comparison, but don't block other spaces.
+            // A withdrawn or contradictory log cannot renew a saved comparison.
+            // The space keeps its separate stop and the signed evidence.
             let state = match compare(ctx, &pair, pair.at) {
-                Err(SdkError::Outcome(Outcome::NotAdmitted)) => VerificationState::Stale {
+                Err(SdkError::Outcome(Outcome::NotAdmitted) | SdkError::Kt(rtk_kt::KtError::Contradicted)) => VerificationState::Stale {
                     last_verified: None,
                 },
                 other => other?,

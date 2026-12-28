@@ -4159,8 +4159,8 @@ async fn warn_expiring(client: &SurfaceClient) {
         .filter(|partner| partner.contradicted)
     {
         eprintln!(
-            "The key-transparency log of the partner organization {} contradicted itself. Nobody of it is admitted any more: speak with its operator.",
-            partner.org
+            "Partner {} ({}) signed conflicting key histories. Affected spaces have stopped. Keep working in your other spaces and contact your administrator to compare the signed checkpoints with the partner before trusting it again.",
+            partner.domain.as_deref().unwrap_or("no domain"), partner.org
         );
     }
     for code in result.foreign_codes {

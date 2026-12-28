@@ -2001,7 +2001,10 @@ impl EndpointRuntime {
                 Err(error) if error.outcome() == Outcome::PolicyDenied => {
                     tracing::warn!(%space, "the broker knows a space this device is no member of");
                 }
-                published => published.map_err(domain)?,
+                Err(error) => {
+                    tracing::warn!(%space, outcome = %error.outcome(), "space publication failed, retry on next attach");
+                }
+                Ok(()) => {}
             }
         }
         Ok(())
@@ -2128,11 +2131,13 @@ impl EndpointRuntime {
             .await
             .map_err(|error| assembly(error, "solo space listing"))?
         {
-            let info = self
-                .endpoint
-                .space_info(space)
-                .await
-                .map_err(|error| assembly(error, "solo space read"))?;
+            let info = match self.endpoint.space_info(space).await {
+                Ok(info) => info,
+                Err(error) => {
+                    tracing::warn!(%space, outcome = %error.outcome(), "skipping unreadable space while finding the solo space");
+                    continue;
+                }
+            };
             // One this restored device can no longer write to, or left, is replaced (§4.6).
             if info.kind == SpaceKind::Solo
                 && !matches!(

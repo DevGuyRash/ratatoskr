@@ -515,6 +515,8 @@ The other organization's operator has to do the same on their side. Until then t
 
 In a space that your own server runs, the partner's people stay members until somebody removes them with `rtk space remove`. If you leave the link between the servers in place, they can read on there.
 
+If a partner signs conflicting key histories, spaces with its members stop sending and running automation. Other spaces remain available. Run `rtk daemon status` to identify the partner by domain and organization ID. Keep both signed checkpoints and ask your administrator to compare them with the partner through an independent channel. Removing the partner stops further admissions. It does not clear the contradiction or make the affected space safe again.
+
 While a partner is away, keep its pins and signed list in place if you expect it back. Its members cannot reach a space that your server sequences, and your members cannot reach a space it sequences. A local queue receipt tells you that the device has saved the message. Wait for delivery before assuming the other person has it. Once the partner’s checkpoint is an hour old, the broker needs a fresh witnessed checkpoint before it can use the route. On reconnect the brokers exchange outstanding revocations before resuming ordinary traffic.
 
 Renew the peer certificate with `rtkd server certificate` and restart the server. A renewal under the same authority leaves partner pins in place. Keep the same broker identity when moving the server. If a partner changes its root, witnesses or address, check its new fingerprint independently and repeat steps 3 to 6 with its new files. After a compromise obtain the replacement pin out of band before trusting new admissions.
