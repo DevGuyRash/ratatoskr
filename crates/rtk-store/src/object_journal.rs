@@ -11,8 +11,8 @@
 //! content names the hash before it. So an object that was changed, moved to another place or
 //! taken from another journal is refused as [`StoreError::Forged`].
 //!
-//! An older version put back in its own place still carries its MAC. So each version of the two
-//! objects that change, a scope's head and the list of scopes, is counted, and before a write is
+//! An older version put back in its own place still carries its MAC. So each version of the mutable
+//! objects (heads, scope registry and pending applications) is counted, and before a write is
 //! acknowledged its number is left in the store as an object of its own (`mark`). The writer's
 //! credential cannot take such a number away again: a locked version stays, and S3 says when it
 //! is hidden behind a delete marker. A version whose successor's number is there is refused
@@ -36,6 +36,15 @@ const PROBE: &str = "_rtk_";
 /// The list of scopes, and the numbers of its versions: it only grows, so its length counts them.
 const SCOPES: &str = "scopes";
 const SCOPES_SERIES: &str = "scopes-revision";
+const PENDING: &str = "pending";
+const PENDING_SERIES: &str = "pending-revision";
+
+#[derive(Default, Serialize, Deserialize)]
+struct Pending {
+    revision: u64,
+    positions: BTreeMap<Scope, u64>,
+}
+
 const MAC_BYTES: usize = 32;
 const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
 /// The secret a journal's objects are authenticated with. The authority and the evidence journal
@@ -745,6 +754,47 @@ where
         }
         Err(StoreError::Unavailable)
     }
+    // The hint is durable before the head CAS. A crash in between may leave
+    // an extra candidate until that position is used, never an invisible commit.
+    async fn pending(&self) -> StoreResult<(Pending, Option<String>)> {
+        for _ in 0..8 {
+            let object = self.request(Method::GET, PENDING, None, None).await?;
+            let pending = if object.status == StatusCode::NOT_FOUND {
+                Pending::default()
+            } else if object.status.is_success() && object.tag.is_some() {
+                decode(&object.body)?
+            } else {
+                return Err(StoreError::Unavailable);
+            };
+            if self.latest(PENDING_SERIES, pending.revision).await? {
+                return Ok((pending, object.tag));
+            }
+        }
+        Err(StoreError::Unavailable)
+    }
+
+    async fn update_pending(
+        &self,
+        change: impl Fn(&mut BTreeMap<Scope, u64>) -> bool + Send,
+    ) -> StoreResult<()> {
+        for _ in 0..16 {
+            let (mut pending, tag) = self.pending().await?;
+            if !change(&mut pending.positions) {
+                return Ok(());
+            }
+            pending.revision = pending.revision.checked_add(1).ok_or(StoreError::Unavailable)?;
+            let condition = tag.map(|t| ("if-match", t)).unwrap_or(("if-none-match", "*".into()));
+            let result = self.request(Method::PUT, PENDING, Some(encode(&pending)?), Some(condition)).await?;
+            if result.status.is_success() {
+                return self.mark(PENDING_SERIES, pending.revision).await;
+            }
+            if result.status != StatusCode::PRECONDITION_FAILED {
+                return Err(StoreError::Unavailable);
+            }
+        }
+        Err(StoreError::Unavailable)
+    }
+
     async fn register_scope(&self, scope: Scope) -> StoreResult<()> {
         if self.known().registered.contains(&scope) {
             return Ok(());
@@ -783,6 +833,31 @@ where
         let (scopes, _) = self.load_scopes().await?;
         Ok(scopes.into_iter().collect())
     }
+    async fn pending_applications(
+        &self,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> StoreResult<Vec<(Scope, Option<u64>)>> {
+        let (pending, _) = self.pending().await?;
+        Ok(pending.positions.into_iter()
+            .filter(|(scope, _)| after.is_none_or(|cursor| *scope > cursor))
+            .take(limit)
+            .map(|(scope, position)| (scope, Some(position)))
+            .collect())
+    }
+
+    async fn acknowledge_applications(&self, applied: &[(Scope, u64)]) -> StoreResult<()> {
+        self.update_pending(|positions| {
+            let before = positions.len();
+            for &(scope, position) in applied {
+                if positions.get(&scope).is_some_and(|&wanted| wanted <= position) {
+                    positions.remove(&scope);
+                }
+            }
+            positions.len() != before
+        }).await
+    }
+
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
         Ok(self.load_head(scope).await?.0.head)
     }
@@ -921,6 +996,14 @@ where
             return Err(StoreError::Unavailable);
         }
         rtk_env::failpoint!("object.after_entry_put").map_err(|_| StoreError::Unavailable)?;
+        self.update_pending(|positions| {
+            let wanted = positions.entry(scope).or_default();
+            if *wanted >= position {
+                return false;
+            }
+            *wanted = position;
+            true
+        }).await?;
         document.head = entry.head();
         match self.save_head(&document, tag).await {
             Ok(_) => Ok(AppendOutcome::Committed(entry.head())),
