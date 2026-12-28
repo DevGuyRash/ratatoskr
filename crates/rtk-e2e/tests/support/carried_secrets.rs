@@ -179,6 +179,8 @@ async fn journey() {
         let Some(given) = c.endpoint().secret_given(handle).await.unwrap() else {
             return false;
         };
+        // A member reads the feed when it wants to do something with a gift.
+        c.client.refresh_authority().await.unwrap();
         let standing = c.endpoint().secret_standing(given.gift).await.unwrap();
         matches!(standing, SecretStanding::Stands { .. })
     })
