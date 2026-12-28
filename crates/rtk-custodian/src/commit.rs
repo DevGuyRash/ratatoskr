@@ -545,6 +545,7 @@ impl crate::Custodian {
                 verifier,
                 Some(&mut write.head.certificate),
                 write.head.step.as_ref(),
+                false,
             )
             .await
     }

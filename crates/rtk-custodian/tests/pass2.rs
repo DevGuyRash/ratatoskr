@@ -6711,6 +6711,17 @@ async fn one_silent_verifier_and_the_heartbeat() {
         .expect("two votes must finish before the silent member times out");
     assert!(!fakes[1].seen().is_empty());
 
+    // A store that hangs under the commit lock is still noticed.
+    let writer = rusqlite::Connection::open(env.db()).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    tokio::join!(Cell::register(&c, env.now()), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        timeout(Duration::from_secs(2), c.wait_responsive())
+            .await
+            .expect_err("a hung store passed for a working custodian");
+        writer.execute_batch("ROLLBACK").unwrap();
+    });
+
     outage.store(true, Ordering::SeqCst);
     tokio::select! {
         _ = Cell::register(&c, env.now()) => panic!("commit without votes"),

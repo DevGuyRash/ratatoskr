@@ -668,18 +668,28 @@ impl Custodian {
         self.inner.durable.lock().await.halted.clone()
     }
 
-    /// The supervisor must reach the same lock as a caller. A growing
-    /// snapshot can also prove forward progress while holding that lock.
+    /// The supervisor must reach the same lock as a caller. While somebody
+    /// holds that lock, a growing snapshot or a vote under way also proves
+    /// forward progress. A store that hangs shows neither.
     pub async fn wait_responsive(&self) {
-        #[cfg(feature = "postgres")]
-        if let crate::store::Store::Postgres(_, progress) = &self.inner.store {
-            tokio::select! {
-                _ = progress.notified() => {},
-                _ = self.inner.durable.lock() => {},
+        let scanning = async {
+            #[cfg(feature = "postgres")]
+            if let crate::store::Store::Postgres(_, progress) = &self.inner.store {
+                return progress.notified().await;
             }
-            return;
+            std::future::pending().await
+        };
+        let voting = async {
+            match &self.inner.verifier {
+                Some(config) => config.client.voting().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = scanning => {},
+            () = voting => {},
+            _ = self.inner.durable.lock() => {},
         }
-        drop(self.inner.durable.lock().await);
     }
 
     /// Take over the anchored head from a previous holder: compare-and-set its fencing token to
@@ -913,6 +923,7 @@ impl Custodian {
                                 &mut verifier,
                                 Some(&mut Vec::new()),
                                 durable.step.as_ref(),
+                                false,
                             )
                             .await?;
                         verifier.redeem(&authorization, command, Some(&proof))?;

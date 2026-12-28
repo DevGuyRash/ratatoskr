@@ -94,6 +94,14 @@ impl VerifierConfig {
 pub struct VClient {
     endpoints: Vec<VerifierEndpoint>,
     compute: Arc<ComputePool>,
+    voting: tokio::sync::watch::Sender<bool>,
+}
+/// Marks a vote under way until it ends or is cancelled.
+struct Voting<'a>(&'a tokio::sync::watch::Sender<bool>);
+impl Drop for Voting<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 impl VClient {
     pub fn new(endpoints: Vec<VerifierEndpoint>, compute: Arc<ComputePool>) -> Result<Self> {
@@ -109,7 +117,11 @@ impl VClient {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        Ok(Self { endpoints, compute })
+        Ok(Self {
+            endpoints,
+            compute,
+            voting: Default::default(),
+        })
     }
     /// Call the configured quorum for an already signed request. State changes only after
     /// all evidence is checked; an offline V cannot produce an authorization or a commit.
@@ -118,15 +130,26 @@ impl VClient {
         request: Signed<AuthorizeRequest>,
         state: &mut VerifierState,
     ) -> Result<(Authorization, QuorumEvidence)> {
-        self.collect(request, state, None, None).await
+        self.collect(request, state, None, None, false).await
     }
 
+    /// Wait until a vote is under way. The custodian votes only while it holds its commit
+    /// lock, and each request of a vote has a deadline.
+    pub(crate) async fn voting(&self) {
+        // The sender lives as long as `self`.
+        let _ = self.voting.subscribe().wait_for(|voting| *voting).await;
+    }
+
+    /// The vote ends with its quorum, so that a silent member delays nothing. A member left
+    /// behind follows the next request by its certificate. `every` waits for all members, to
+    /// say how many answer.
     pub(crate) async fn collect(
         &self,
         request: Signed<AuthorizeRequest>,
         state: &mut VerifierState,
         certificate: Option<&mut Certificate>,
         step: Option<&Signed<AuthorizeRequest>>,
+        every: bool,
     ) -> Result<(Authorization, QuorumEvidence)> {
         if request.statement.epoch != state.epoch() {
             return Err(Outcome::EpochStale.into());
@@ -149,6 +172,8 @@ impl VClient {
             })?,
         };
         let expected = request.statement;
+        self.voting.send_replace(true);
+        let _voting = Voting(&self.voting);
         let mut tasks = JoinSet::new();
         for endpoint in self.endpoints.clone() {
             let (body, expected, compute) = (body.clone(), expected.clone(), self.compute.clone());
@@ -207,6 +232,9 @@ impl VClient {
             if let Ok(Ok(vote)) = result {
                 signers.insert(vote.statement.verifier);
                 votes.push(vote);
+                if !every && signers.len() >= state.threshold() {
+                    break;
+                }
             }
         }
         let proof = QuorumEvidence {
@@ -225,6 +253,42 @@ impl VClient {
 }
 
 impl crate::Custodian {
+    async fn ask_v(
+        &self,
+        state: &mut VerifierState,
+        command: [u8; 32],
+        release: Option<ReleaseId>,
+        anchor: Option<CommitProposal>,
+        step: Option<&Signed<AuthorizeRequest>>,
+        every: bool,
+    ) -> Result<(Authorization, QuorumEvidence)> {
+        let config = self.inner.verifier.as_ref().ok_or(Outcome::EpochStale)?;
+        let request = AuthorizeRequest {
+            custodian: self.identity().custodian_key,
+            id: AuthorizationId(self.random()),
+            epoch: state.epoch(),
+            command,
+            release,
+            anchor,
+            advance_to: None,
+        };
+        let keys = self.inner.keys.clone();
+        let request = self
+            .compute(move || Signed::sign(request, keys.device()))
+            .await??;
+        let mut certificate = Vec::new();
+        config
+            .client
+            .collect(
+                request,
+                state,
+                config.installed.then_some(&mut certificate),
+                step,
+                every,
+            )
+            .await
+    }
+
     pub(crate) async fn authorize_v(
         &self,
         state: &mut VerifierState,
@@ -234,29 +298,8 @@ impl crate::Custodian {
         step: Option<&Signed<AuthorizeRequest>>,
     ) -> Result<(Authorization, QuorumEvidence)> {
         match &self.inner.verifier {
-            Some(config) => {
-                let request = AuthorizeRequest {
-                    custodian: self.identity().custodian_key,
-                    id: AuthorizationId(self.random()),
-                    epoch: state.epoch(),
-                    command,
-                    release,
-                    anchor,
-                    advance_to: None,
-                };
-                let keys = self.inner.keys.clone();
-                let request = self
-                    .compute(move || Signed::sign(request, keys.device()))
-                    .await??;
-                let mut certificate = Vec::new();
-                config
-                    .client
-                    .collect(
-                        request,
-                        state,
-                        config.installed.then_some(&mut certificate),
-                        step,
-                    )
+            Some(_) => {
+                self.ask_v(state, command, release, anchor, step, false)
                     .await
             }
             None => crate::commit::authorize(
@@ -403,17 +446,12 @@ impl crate::Custodian {
         if let Some(outcome) = &durable.halted {
             return Err(outcome.clone().into());
         }
-        if self.inner.verifier.is_none() {
-            return Err(Outcome::EpochStale.into());
-        }
-        Ok((durable.verifier.epoch(), self.probe(&durable).await?))
-    }
-    async fn probe(&self, durable: &crate::commit::Durable) -> Result<usize> {
         let mut state = durable.verifier.clone();
+        let step = durable.step.as_ref();
         let (_, proof) = self
-            .authorize_v(&mut state, self.random(), None, None, durable.step.as_ref())
+            .ask_v(&mut state, self.random(), None, None, step, true)
             .await?;
-        Ok(proof.signers.len())
+        Ok((durable.verifier.epoch(), proof.signers.len()))
     }
 }
 
