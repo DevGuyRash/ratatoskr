@@ -759,6 +759,10 @@ pub(crate) fn accept(
         )? {
             return Err(Outcome::HeaderMismatch.into());
         }
+        if let Some((shared, _)) = &shared {
+            let known = (shared, &held.policy);
+            crate::governance::forget_bindings(ctx.tx, space, known, &state.policy)?;
+        }
         stops = crate::andon::known(ctx.tx, space)?;
         crate::approval::returned(ctx.tx, space, commit)?;
     }

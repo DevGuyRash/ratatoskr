@@ -1241,9 +1241,7 @@ pub(crate) fn marks(tx: &Tx<'_>) -> Result<Marks> {
     // A local grant revoke is an authority input immediately. It is also retained in the signed
     // revocation feed when one is available, so every endpoint-side boundary observes the revoke
     // without waiting for a feed round trip.
-    for (id, _) in tx.scan::<Timestamp>(kind::GRANT_REVOKED, &[])? {
-        marks.revoked.insert(id);
-    }
+    marks.revoked.extend(crate::governance::revoked_here(tx)?);
     Ok(marks)
 }
 

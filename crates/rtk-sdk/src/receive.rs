@@ -3219,6 +3219,8 @@ pub(crate) fn judge_again(
     let at = &annotation.statement;
     ctx.tx
         .delete(kind::TOOK_EFFECT, &seq_key(at.space, at.seq))?;
+    ctx.tx
+        .delete_prefix(kind::GRANT_REVOKED_AT, &seq_key(at.space, at.seq))?;
     ctx.tx.raw().execute_batch("SAVEPOINT judged_again")?;
     let judged = at_time(ctx, annotation.statement.delivered_at, |ctx| {
         crate::state_control::apply(ctx, annotation, header, body)

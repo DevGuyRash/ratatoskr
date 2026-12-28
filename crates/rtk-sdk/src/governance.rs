@@ -19,7 +19,7 @@
 use crate::endpoint::Ctx;
 use crate::space::{self, SpacePolicy, SpaceRecord};
 use crate::state_control::{Author, Effect};
-use crate::store::{Tx, kind};
+use crate::store::{Tx, kind, seq_key};
 use crate::{Endpoint, Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_policy::{Constraint, GrantTarget, OperationRegistry, Right, ScopedGrant};
@@ -496,7 +496,10 @@ impl Endpoint {
                 return Err(SdkError::Outcome(Outcome::Malformed));
             }
             let until = ctx.now.saturating_add(LONGEST_TOKEN);
-            remember_revoked(ctx, ids.iter().map(|id| (id.clone(), until)))?;
+            forget_expired_marks(ctx)?;
+            for id in &ids {
+                ctx.tx.put(kind::GRANT_REVOKED, id, &until)?;
+            }
             let signed = rtk_proto::Signed::sign(
                 GrantRevocation {
                     space,
@@ -715,6 +718,7 @@ pub(crate) fn apply_grant_revocation(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     author: &Author,
+    seq: Seq,
     bytes: &[u8],
 ) -> Result<()> {
     let at = ctx.now;
@@ -755,11 +759,11 @@ pub(crate) fn apply_grant_revocation(
         if own.len() > MAX_UNSEQUENCED {
             return Err(Outcome::Overloaded.into());
         }
-        remember_revoked(ctx, new.into_iter().map(|id| (id, until)))?;
+        remember_revoked(ctx, (space, seq), new.into_iter().map(|id| (id, until)))?;
         current.policy.unsequenced.retain(|_, own| !own.is_empty());
     } else {
         let ended = retire(&mut current.policy, named, at);
-        remember_revoked(ctx, ended.into_iter())?;
+        remember_revoked(ctx, (space, seq), ended.into_iter())?;
     }
     space::store(ctx.tx, &current)
 }
@@ -791,21 +795,39 @@ fn retire(
     ended
 }
 
-/// Remember identifiers that somebody revoked, this device or another in the log, until no token they
-/// name can be live. Every boundary reads them beside the authority's revocation feed.
-pub(crate) fn remember_revoked(
+/// Remember the identifiers that somebody revoked in the log of a space at a position, until no token they
+/// name can be live. Every boundary reads them beside the authority's revocation feed. What this device
+/// revoked itself is one of them once it is sequenced.
+fn remember_revoked(
     ctx: &Ctx<'_>,
+    (space, seq): (SpaceId, Seq),
     ids: impl Iterator<Item = (Vec<u8>, Timestamp)>,
 ) -> Result<()> {
-    for (id, until) in ctx.tx.scan::<Timestamp>(kind::GRANT_REVOKED, &[])? {
-        if until <= ctx.now {
-            ctx.tx.delete(kind::GRANT_REVOKED, &id)?;
-        }
-    }
+    forget_expired_marks(ctx)?;
     for (id, until) in ids {
-        ctx.tx.put(kind::GRANT_REVOKED, &id, &until)?;
+        let key = [seq_key(space, seq).as_slice(), &id].concat();
+        ctx.tx.put(kind::GRANT_REVOKED_AT, &key, &until)?;
+        ctx.tx.delete(kind::GRANT_REVOKED, &id)?;
     }
     Ok(())
+}
+fn forget_expired_marks(ctx: &Ctx<'_>) -> Result<()> {
+    for of in [kind::GRANT_REVOKED, kind::GRANT_REVOKED_AT] {
+        for (key, until) in ctx.tx.scan::<Timestamp>(of, &[])? {
+            if until <= ctx.now {
+                ctx.tx.delete(of, &key)?;
+            }
+        }
+    }
+    Ok(())
+}
+/// Every identifier revoked by this device, or by somebody in the log of a space it read.
+pub(crate) fn revoked_here(tx: &Tx<'_>) -> Result<BTreeSet<Vec<u8>>> {
+    let own = tx.scan::<Timestamp>(kind::GRANT_REVOKED, &[])?;
+    let read = tx.scan::<Timestamp>(kind::GRANT_REVOKED_AT, &[])?;
+    // Behind the space and the position.
+    let read = read.into_iter().map(|(key, _)| key[24..].to_vec());
+    Ok(own.into_iter().map(|(id, _)| id).chain(read).collect())
 }
 
 /// The capability of a live, unrevoked sequenced grant to `principal` in `record`'s space whose
@@ -896,6 +918,9 @@ fn audit_key(space: SpaceId, role: &str, version: Generation) -> Vec<u8> {
     .concat()
 }
 
+/// Where this device read each version of a role, by space, role and version.
+const ROLE_BINDING: &str = "role-binding-seq";
+
 /// The sequenced edit itself, where this member saw it rather than joining later.
 pub(crate) fn binding_seq(
     tx: &Tx<'_>,
@@ -903,7 +928,7 @@ pub(crate) fn binding_seq(
     name: &str,
     version: Generation,
 ) -> Result<Option<Seq>> {
-    tx.get("role-binding-seq", &audit_key(space, name, version))
+    tx.get(ROLE_BINDING, &audit_key(space, name, version))
 }
 
 /// A role's current version.
@@ -1150,7 +1175,7 @@ pub(crate) fn apply_role_edit(
     prune_grants(&mut record.policy, ctx.now);
     keep_audit(ctx.tx, edit, &audit)?;
     ctx.tx.put(
-        "role-binding-seq",
+        ROLE_BINDING,
         &audit_key(space, &edit.role, edit.version),
         &seq,
     )?;
@@ -1580,76 +1605,104 @@ pub(crate) fn continues(
     }
     // Snapshots are the creator's alone, and were checked to be. Whoever joined since has a
     // member's default rights until a document says otherwise.
-    let base = |of: &SpacePolicy| {
-        let mut of = of.clone();
-        of.authority = new.authority.clone();
-        for principal in new.rights.keys() {
-            arrived(&mut of, *principal, None);
-        }
-        of
-    };
-    let bases = [base(old), base(held)];
-    let mut known = bases[0].clone();
-    // One that is revoked here, whatever the state says, shows nothing.
-    let revoked = crate::facts::marks_in(ctx, statement.statement.space)?.revoked;
-    let live = new.grants.iter().filter(|grant| {
-        let grant = &grant.statement;
-        !grant.revocation.iter().any(|id| {
-            ended(id) || revoked.contains(id) || old.all_revoked().any(|(held, _)| held == id)
-        }) && grant
-            .grants
+    // What anybody revoked shows nothing, whether this device read it or the state says it.
+    let mut revoked = crate::facts::marks_in(ctx, statement.statement.space)?.revoked;
+    revoked.extend(
+        [old, new]
             .iter()
-            .all(|grant| grant.authority_generation >= new.authority_generation())
-    });
-    known.grants.extend(live.cloned());
-    let mut roles: Vec<_> = new
-        .roles
-        .iter()
-        .filter(|(name, role)| {
-            ![old, held]
-                .iter()
-                .any(|of| of.roles.get(*name) == Some(role))
-        })
-        .collect();
-    loop {
-        let before = roles.len();
-        roles.retain(|(name, role)| {
-            let edit = &role.statement;
-            // A later document may have ended the right this one was written under.
-            let right = edit.mutation.right();
-            let entitled = bases
-                .iter()
-                .chain([&known])
-                .any(|state| state.holds_at(edit.editor, right, at));
-            if entitled {
-                known.roles.insert((*name).clone(), (*role).clone());
-            }
-            !entitled
-        });
-        if roles.is_empty() {
-            break;
+            .flat_map(|of| of.all_revoked().map(|(id, _)| id.clone())),
+    );
+    let stands = |grant: &Signed<GrantIssuance>| {
+        let ids = &grant.statement.revocation;
+        !ids.iter().any(|id| revoked.contains(id))
+    };
+    let given = |grant: &&Signed<GrantIssuance>| {
+        let mut grants = grant.statement.grants.iter();
+        stands(grant)
+            && grants.all(|grant| grant.authority_generation >= new.authority_generation())
+    };
+    let candidate = |of: &SpacePolicy| -> Result<SpaceRecord> {
+        let mut record = space::load(ctx.tx, statement.statement.space)?;
+        record.policy = of.clone();
+        record.policy.authority = new.authority.clone();
+        for principal in new.rights.keys() {
+            arrived(&mut record.policy, *principal, None);
         }
-        if roles.len() == before {
+        record.policy.grants.retain(stands);
+        let grants = new.grants.iter().filter(given);
+        record.policy.grants.extend(grants.cloned());
+        Ok(record)
+    };
+    // Somebody may have been entitled by what counted before, or by what counts now: a later document may
+    // have ended the right an earlier one was written under.
+    let before = [candidate(old)?, candidate(held)?];
+    let mut known = before[0].clone();
+    let entitled = |known: &SpaceRecord, principal, right| -> Result<bool> {
+        let right = Right::new(right).map_err(|_| Outcome::Malformed)?;
+        for state in before.iter().chain([known]) {
+            if crate::authority::may(ctx, state, principal, &right)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    // What this device read of the new state is known before anything rests on it.
+    let (read_here, mut roles): (Vec<_>, Vec<_>) = new.roles.iter().partition(|(name, role)| {
+        [old, held]
+            .iter()
+            .any(|of| of.roles.get(*name) == Some(*role))
+    });
+    let read_here = read_here.into_iter();
+    let read_here = read_here.map(|(name, role)| (name.clone(), role.clone()));
+    known.policy.roles.extend(read_here);
+    while !roles.is_empty() {
+        let mut left = Vec::new();
+        for (name, role) in &roles {
+            let edit = &role.statement;
+            if entitled(&known, edit.editor, edit.mutation.right())? {
+                known.policy.roles.insert((*name).clone(), (*role).clone());
+            } else {
+                left.push((*name, *role));
+            }
+        }
+        if left.len() == roles.len() {
             return Ok(false);
         }
+        roles = left;
     }
-    known.departed = new.departed.clone();
+    known.policy.departed = new.departed.clone();
     if statement != last && statement != read {
         let device = statement.statement.creator_device;
-        let author = crate::facts::principal_of(ctx.tx, device)?;
         let later = statement.statement.generation > last.statement.generation;
-        if !later
-            || !author.is_some_and(|author| {
-                bases
-                    .iter()
-                    .chain([&known])
-                    .any(|state| state.holds_at(author, "space:admin", at))
-            })
-        {
+        let Some(author) = crate::facts::principal_of(ctx.tx, device)?.filter(|_| later) else {
             return Ok(false);
-        }
+        };
+        return entitled(&known, author, "space:admin");
     }
     Ok(true)
+}
+
+/// This device took `new` for what it `held`, and knew `shared` from before its first hole. Forget where
+/// it read each version of a role since that is another one now: it read an edit that lost.
+pub(crate) fn forget_bindings(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    (shared, held): (&SpacePolicy, &SpacePolicy),
+    new: &SpacePolicy,
+) -> Result<()> {
+    for (name, role) in &held.roles {
+        if new.roles.get(name) == Some(role) {
+            continue;
+        }
+        let from = shared
+            .roles
+            .get(name)
+            .map_or(0, |role| role.statement.version.0);
+        for version in from.saturating_add(1)..=role.statement.version.0 {
+            tx.delete(ROLE_BINDING, &audit_key(space, name, Generation(version)))?;
+        }
+    }
+    Ok(())
 }
 
 /// The audited record of a role version this endpoint applied or was given.

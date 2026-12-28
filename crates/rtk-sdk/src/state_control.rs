@@ -339,7 +339,7 @@ pub(crate) fn apply(
             Effect::Added
         }
         crate::governance::GRANT_REVOKE_CONTROL => {
-            crate::governance::apply_grant_revocation(ctx, space, &author, bytes)?;
+            crate::governance::apply_grant_revocation(ctx, space, &author, seq, bytes)?;
             Effect::Bounded
         }
         crate::space_management::CONTROL => {
