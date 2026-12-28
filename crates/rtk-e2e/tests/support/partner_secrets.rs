@@ -11,7 +11,10 @@ use rtk_crypto::{KeyStore, OsRng, X25519Secret};
 use rtk_custodian::Custodian;
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, PrincipalKind, Signed};
 use rtk_testkit::canary::{Canary, CanaryScanner};
-use rtk_types::{CustodianClass, DurationMs, EnforcementClass, HasOutcome, Outcome, RequestId};
+use rtk_types::{
+    CustodianClass, DurationMs, EnforcementClass, HasOutcome, HeaderDigest, MessageRef, Outcome,
+    RequestId, Seq,
+};
 use rtkd_core::{
     custody::{CustodianPeer, RemoteCustodian},
     process::ProcessRole,
@@ -228,15 +231,35 @@ async fn journey() {
         .unwrap()
         .unwrap()
         .message;
-    let forward = b
-        .daemon
-        .call::<ops::SecretForward>(&SecretForwardRequest {
+    // The source is looked at before its recipients: one that is not there, and one that is
+    // another message than the caller names.
+    let absent = MessageRef {
+        seq: Seq(message.seq.0 + 1000),
+        ..message
+    };
+    let other = MessageRef {
+        header_digest: HeaderDigest::from_bytes([0x5A; 32]),
+        ..message
+    };
+    let forward = async |message| {
+        let request = SecretForwardRequest {
             message,
             space,
             thread: None,
-        })
-        .await
-        .reply;
+        };
+        b.daemon.call::<ops::SecretForward>(&request).await.reply
+    };
+    for (source, expected) in [
+        (absent, Outcome::NotVisible),
+        (other, Outcome::TargetMismatch),
+    ] {
+        let refused = forward(source).await;
+        assert!(
+            matches!(&refused, Reply::Reported { outcome, .. } if *outcome == expected),
+            "{expected:?}: {refused:?}"
+        );
+    }
+    let forward = forward(message).await;
     assert!(
         matches!(&forward, Reply::Reported { outcome: Outcome::UnsupportedForRecipient, reason: Some(reason), .. } if reason.contains("revocation")),
         "{forward:?}"

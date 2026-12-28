@@ -266,7 +266,8 @@ impl OperationSpec {
             Confirm => result.extend(Profile::Secret.outcomes()),
             // The tool's use of a secret is a request that this endpoint's own rules can decline.
             Run => result.push(F::DeclinedByExecutor),
-            SecretForward => result.push(F::TargetBurned),
+            // The message it forwards can be gone, or another than the one named.
+            SecretForward => result.extend([F::TargetBurned, F::NotVisible, F::TargetMismatch]),
             HandleResolve => result.push(F::HandleRetired),
             // The request to decide on is itself a message that can burn before it is read.
             ApprovalAsk | ApprovalDecide => result.extend([
