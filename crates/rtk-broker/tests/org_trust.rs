@@ -396,7 +396,7 @@ async fn broken_succession(mut env: Env) {
 /// A device a code of `principal` admits, and its announcement.
 fn recovered(env: &Env, principal: PrincipalId) -> (Identity, IdentityRecord) {
     let [code, next] = [(); 2].map(|()| RecoveryCode::generate(&mut OsRng));
-    recovered_with(env, principal, &code, &next)
+    recovered_with(env, principal, &code, &next, now())
 }
 
 /// The device that `code` admits to `principal`, and its announcement, which brings `next`.
@@ -405,6 +405,7 @@ fn recovered_with(
     principal: PrincipalId,
     code: &RecoveryCode,
     next: &RecoveryCode,
+    issued_at: Timestamp,
 ) -> (Identity, IdentityRecord) {
     let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
     let certificate = DeviceCertificate {
@@ -414,7 +415,7 @@ fn recovered_with(
         client_class: ClientClass::Native,
         key_custody: KeyCustody::PrincipalHeld,
         admitted_by: Admitter::RecoverySigner(principal),
-        issued_at: now(),
+        issued_at,
     };
     let certificate = Signed {
         signature: code.sign(&certificate).unwrap(),
@@ -648,8 +649,12 @@ async fn announced_first(env: Env) {
     let two = || {
         let principal = principal();
         let codes = [(); 3].map(|()| RecoveryCode::generate(&mut OsRng));
-        let (silent, first) = recovered_with(&env, principal, &codes[0], &codes[1]);
-        let (open, second) = recovered_with(&env, principal, &codes[1], &codes[2]);
+        // Successive spends must advance the code's own clock, even when
+        // generating both certificates takes less than one millisecond.
+        let second_at = now();
+        let first_at = second_at.checked_sub(DurationMs::from_millis(1)).unwrap();
+        let (silent, first) = recovered_with(&env, principal, &codes[0], &codes[1], first_at);
+        let (open, second) = recovered_with(&env, principal, &codes[1], &codes[2], second_at);
         let entry = kt_entry_of(
             principal,
             &open.credential,
