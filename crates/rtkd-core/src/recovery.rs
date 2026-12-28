@@ -92,7 +92,7 @@ pub(crate) fn unconfirmed(code: &rtk_kt::MonitorAlert) -> String {
 }
 pub(crate) const DIFFERENT_CODE: &str = "Your organization's authority registered a different first code from the one in the identity journal. Neither code can recover this identity. Accepting an alert cannot change that registration. Keep this device and your backups. Ask your organization for a new invitation, enroll on a new device with `rtkd device enroll --invitation FILE`, and verify the new identity with your contacts before retiring this one.";
 
-pub(crate) const UNREGISTERED: &str = "This device cannot confirm that your organization's authority has registered the first recovery code. Do not rely on the code yet. Keep your first device, reconnect it to the server and run `rtk up`, then check again with `rtk enroll`.";
+pub(crate) const UNREGISTERED: &str = "This device cannot confirm that your organization's authority has registered the first recovery code. Do not rely on the code yet. Keep your first device, reconnect it to the server and run `rtk up` again. Check the recovery note before relying on your code.";
 
 /// What to tell the owner about a proposed or completed code handoff.
 pub(crate) async fn handoff_note(
