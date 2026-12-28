@@ -1505,28 +1505,14 @@ async fn fresh_journey(env: Env, loss: Loss) {
     drop(old);
     succession::separate_home(&env, &state).await;
     b.restart().await;
-    // A control can follow the last chat message before the voter stops.
-    // Read the saved cursor while the broker is gone. In the fork fixture
-    // both voters saw a different message immediately after the marker.
-    let last = if different {
+    if different {
         assert_eq!(
             dropbox::search(&b, space, "other ending").await[0]
                 .message
                 .seq,
             omitted
         );
-        marker
-    } else {
-        let saved = completed(
-            b.call::<ops::Checkpoint>(&rtk_api::dto::CheckpointRequest { space })
-                .await,
-        );
-        saved.checkpoint.decode().unwrap().statement.position
-    };
-    assert!(
-        marker <= last && last < omitted,
-        "{marker:?} {last:?} {omitted:?}"
-    );
+    }
     let (_, offer) = a
         .cli(
             &[
@@ -1550,6 +1536,27 @@ async fn fresh_journey(env: Env, loss: Loss) {
     }
     let first = &left["result"]["handovers"][0]["text"];
     let second = &right["result"]["handovers"][0]["text"];
+    // A control can follow the chat marker before the second voter stops.
+    // Check that voter's signed history before anyone proposes an anchor.
+    // In the fork fixture the two endings diverge just after the marker.
+    let last = if different {
+        marker
+    } else {
+        let bytes = data_encoding::BASE64
+            .decode(second.as_str().unwrap().as_bytes())
+            .unwrap();
+        let signed: rtk_proto::Signed<rtk_broker::succession::fresh::History> =
+            rtk_codec::from_slice(&bytes).unwrap();
+        let history = signed.verify(&kb.verifying_key()).unwrap();
+        assert_eq!(history.device, bob.device);
+        let tip = &history.records.last().unwrap().statement;
+        assert_eq!(tip.space, space);
+        tip.seq
+    };
+    assert!(
+        marker <= last && last < omitted,
+        "{marker:?} {last:?} {omitted:?}"
+    );
     let ask = |reports: Value| json!({"step":"appoint","offer":offer["offer"],"reports":reports,"members":survivors});
     for insufficient in [json!([first]), json!([first, first])] {
         let no = recovery_step(&a, ask(insufficient)).await;
