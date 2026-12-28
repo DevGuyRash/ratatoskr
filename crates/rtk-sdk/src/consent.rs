@@ -353,19 +353,33 @@ impl DecisionRules {
         world: &rtk_policy::ConsentWorld,
         own: bool,
     ) -> Result<ConsentResult> {
+        let kind = ctx.identity()?.credential.statement.kind;
         let result = rtk_policy::evaluate_private_consent(
             ctx.now,
             self.manifest.as_ref(),
             action,
             world,
-            ctx.identity()?.credential.statement.kind,
+            kind,
             self.policy.as_ref(),
-        );
-        // Defaults can grant permission too. Asking the recipient grants nothing.
-        if self.withdrawn && !own && result.is_allow() {
-            return Ok(ConsentResult::Deny {
-                revealed_rule: None,
-            });
+        )
+        .after_withdrawal(self.withdrawn, own);
+        if let Some(sink) = ctx.inner.consent_trace.get() {
+            use rtk_env::TraceSink;
+            let input = (
+                &self.manifest,
+                action,
+                world,
+                kind,
+                &self.policy,
+                self.withdrawn,
+                own,
+            );
+            sink.record(rtk_env::TraceRecord::new(
+                "runtime.consent.private",
+                rtk_codec::to_vec(&input).unwrap_or_default(),
+                rtk_codec::to_vec(&result).unwrap_or_default(),
+                ctx.now,
+            ));
         }
         Ok(result)
     }

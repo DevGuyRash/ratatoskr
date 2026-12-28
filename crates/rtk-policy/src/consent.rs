@@ -60,6 +60,17 @@ impl RuleRef {
 }
 
 impl ConsentResult {
+    /// Withdrawal blocks grants to others, including defaults, but preserves our own posture.
+    pub fn after_withdrawal(self, withdrawn: bool, own: bool) -> Self {
+        if withdrawn && !own && self.is_allow() {
+            Self::Deny {
+                revealed_rule: None,
+            }
+        } else {
+            self
+        }
+    }
+
     /// Whether the result permits an action.
     pub fn is_allow(&self) -> bool {
         matches!(self, Self::Allow { .. })
