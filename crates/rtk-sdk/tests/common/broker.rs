@@ -422,6 +422,11 @@ where
                 entries.push(entry);
             }
         }
+        self.show_journal(entries);
+    }
+
+    /// Show endpoints `entries` as the whole journal.
+    pub fn show_journal(&self, entries: Vec<rtk_proto::JournalEntry>) {
         *self.inner.shown_journal.lock().unwrap() = Some(entries);
     }
 

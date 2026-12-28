@@ -547,6 +547,7 @@ where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
+    broker.serve_evidence();
     let ca = TestCa::new();
     let fake = ExternalFake::start(
         &ca,
@@ -1115,7 +1116,8 @@ async fn takeover_at<P, J>(
     assert_eq!(fake.counts().performed, performed + u64::from(repeated));
     assert_eq!(fake.counts().duplicates, u64::from(repeated));
     if between.returns() {
-        assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+        let given = carol.endpoint.next_dispatch().await.unwrap();
+        assert!(given.is_none(), "{given:?}");
         assert_ne!(answer(&alice, space, request).await, STALE);
     }
     match op {
@@ -1201,10 +1203,11 @@ async fn takeover_at<P, J>(
             assert_eq!(outcome.status, rtk_proto::OutcomeStatus::Done);
         }
         _ => {
-            // E3 `at-most-once`: Bob's journaled attempt has no outcome, and his sealed copy is
-            // not the journal, so the step is `outcome-unknown: evidence-gap` for the
-            // reconciler; Carol never calls again.
-            let reason = Some(UnknownReason::EvidenceGap);
+            // E3 `at-most-once`: Bob's journaled attempt has no outcome, so the step is
+            // `outcome-unknown` for the reconciler; Carol never calls again. Where the server
+            // shows no journal, his sealed copy does not replace it: `evidence-gap`.
+            let shown = between.returns() || between == Between::RefusedFirst;
+            let reason = (!shown).then_some(UnknownReason::EvidenceGap);
             assert_eq!(outcome, EffectOutcome::OutcomeUnknown { reason });
             assert_eq!(fake.counts().requests, 1);
         }
@@ -2240,6 +2243,7 @@ where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
+    broker.serve_evidence();
     let ca = TestCa::new();
     let port = broker.listen_wss(&ca).await;
     for (kind, op) in [CHARGE_E2, NOTIFY_E3, PING_E3].into_iter().enumerate() {
@@ -2828,7 +2832,9 @@ async fn after_unrecorded_attempt(ambiguous: bool) {
     )
     .await
     .unwrap();
-    // Confirmed not done: one deliberate re-run under the next attempt epoch.
+    // Confirmed not done: one deliberate re-run under the next attempt epoch, once the journal
+    // shows that nothing else was decided meanwhile.
+    t.broker.serve_evidence();
     if ambiguous {
         fake.queue(Disposition::FailAfter(503));
     }
@@ -3700,55 +3706,53 @@ async fn a_second_interrupted_e2_call_cannot_renew_the_providers_window() {
         let (space, request) = (p.space, p.request);
         let endpoint = &p.bob.endpoint;
         let runner = EffectRunner::new(endpoint.clone());
+        p.broker.serve_evidence();
+        let mut dated = None;
         for count in 1..=2 {
             failpoints::set("executor.pb3", Action::Error);
             let interrupted = runner.run(&p.b, space, request, &system).await;
             failpoints::remove("executor.pb3");
             assert!(interrupted.is_err());
             assert_eq!(fake.counts().performed, count);
+            // The second call reads the journal, so that shows the earlier date from here on.
+            let mut entries = p.broker.evidence_entries(space).await;
+            assert_eq!(entries.len() as u64, count);
+            if count == 1 {
+                let EvidenceEvent::Attempt(first) =
+                    EvidenceEvent::from_body(entries[0].body()).unwrap()
+                else {
+                    panic!("missing first attempt")
+                };
+                let key = p.bob.keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap();
+                let mut first = first.record().statement.clone();
+                first.time = p.pki.now().checked_sub(DurationMs::from_secs(age)).unwrap();
+                let first = Signed::sign(first, &key.unwrap()).unwrap();
+                let earlier = EvidenceEvent::Attempt(Box::new(
+                    AttemptEvent::new(first, None, BTreeSet::new()).unwrap(),
+                ));
+                dated = Some(
+                    JournalEntry::after(
+                        &JournalHead::genesis(Scope::Space(space)),
+                        entries[0].generation(),
+                        earlier.dedup_key().unwrap(),
+                        earlier.to_body().unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            entries[0] = dated.clone().unwrap();
+            if let [first, second] = entries.as_mut_slice() {
+                *second = JournalEntry::after(
+                    &first.head(),
+                    second.generation(),
+                    second.dedup_key(),
+                    second.body().to_vec(),
+                )
+                .unwrap();
+            }
+            p.broker.show_journal(entries);
         }
-        let mut entries = p.broker.evidence_entries(space).await;
-        assert_eq!(entries.len(), 2);
-        let EvidenceEvent::Attempt(first) = EvidenceEvent::from_body(entries[0].body()).unwrap()
-        else {
-            panic!("missing first attempt")
-        };
-        let key = p
-            .bob
-            .keystore
-            .signing_key(rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap();
-        let mut first = first.record().statement.clone();
-        first.time = p.pki.now().checked_sub(DurationMs::from_secs(age)).unwrap();
-        let earlier = EvidenceEvent::Attempt(Box::new(
-            AttemptEvent::new(Signed::sign(first, &key).unwrap(), None, BTreeSet::new()).unwrap(),
-        ));
-        entries[0] = JournalEntry::after(
-            &JournalHead::genesis(Scope::Space(space)),
-            entries[0].generation(),
-            earlier.dedup_key().unwrap(),
-            earlier.to_body().unwrap(),
-        )
-        .unwrap();
-        entries[1] = JournalEntry::after(
-            &entries[0].head(),
-            entries[1].generation(),
-            entries[1].dedup_key(),
-            entries[1].body().to_vec(),
-        )
-        .unwrap();
-        let nonce = endpoint.begin_evidence_replay(space).await.unwrap();
-        let head = endpoint.replay_evidence(space, entries).await.unwrap();
-        let proof = p.broker.signs(rtk_sdk::EvidenceHead {
-            gaps: Default::default(),
-            space,
-            nonce,
-            head,
-            at: p.pki.now(),
-            claims: [(request, Generation(1))].into(),
-        });
-        endpoint.finish_evidence_replay(proof, None).await.unwrap();
+        p.b.synchronize_evidence(space).await.unwrap();
         let fresh = EffectRunner::new(endpoint.clone());
         if wait > 0 {
             let elapsed = clock.clone();
@@ -4421,6 +4425,7 @@ async fn an_effect_is_unreconciled_until_its_outcome_is_known_or_a_reconciler_se
         Resolution::ConfirmedNotDone
     );
     fake.queue(Disposition::FailAfter(503));
+    t.broker.serve_evidence();
     assert_eq!(
         runner.run(&t.b, space, rerun, &system).await.unwrap(),
         EffectOutcome::OutcomeUnknown { reason: None }
@@ -4798,7 +4803,7 @@ async fn whoever_may_have_acted_outside_does_not_give_the_request_back() {
     settled.unwrap();
     eventually(&t.bob.endpoint, || async {
         let run = bob.run(&t.b, t.space, lost, &system).await;
-        matches!(run, Ok(EffectOutcome::Done { .. }))
+        matches!(run, Ok(EffectOutcome::DoneWithoutAnswer { .. }))
     })
     .await;
     assert_eq!(fake.counts().performed, 2);
@@ -5781,7 +5786,7 @@ async fn a_request_taken_back_is_not_called_again_once_it_was_confirmed_done() {
     t.broker.replay_evidence(&t.bob.endpoint, t.space).await;
     assert!(matches!(
         bob.run(&t.b, t.space, request, &system).await.unwrap(),
-        EffectOutcome::Done { .. }
+        EffectOutcome::DoneWithoutAnswer { .. }
     ));
     assert_eq!(fake.counts().requests, 1, "the call is not made again");
     t.a.close().await;
@@ -6641,8 +6646,11 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
                     rtk_sdk::LookupAnswer::NotFound
                 );
                 use rtk_testkit::ExternalRequest::{Lookup, Send};
+                // Carol asked before she reserved it.
+                let requests = fake.requests();
                 assert!(
-                    matches!(fake.requests().as_slice(), [Send(Some(first)), Lookup(key)] if first == key)
+                    matches!(requests.as_slice(), [Send(Some(first)), Lookup(a), Lookup(b)] if first == a && a == b),
+                    "{requests:?}"
                 );
                 assert!(
                     third
@@ -7949,7 +7957,7 @@ async fn an_uncertain_answer_does_not_become_the_result() {
             status,
             lookup: extension.then(|| prefix.to_owned()),
         };
-        let request = effect_request(&t.alice, &[&t.alice], &t.a, space, op, tag).await;
+        let request = effect_request(&t.alice, &[&t.bob], &t.a, space, op, tag).await;
         alice
             .claim(&t.a, space, request, Generation(1))
             .await

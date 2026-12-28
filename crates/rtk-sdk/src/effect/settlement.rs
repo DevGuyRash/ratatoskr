@@ -1088,7 +1088,7 @@ fn may_confirm_lookup(
     {
         return Ok(false);
     }
-    Ok(!contradicts(ctx, space, request, attempt)?
+    Ok(!contradicts(ctx, space, request, attempt, None)?
         || recovered_decision(ctx, space, request, attempt)? == Some(Resolution::ConfirmedDone))
 }
 

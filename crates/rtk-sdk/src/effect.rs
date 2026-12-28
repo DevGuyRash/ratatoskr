@@ -2634,19 +2634,31 @@ fn needs_person(
     {
         return Ok(true);
     }
-    contradicts(ctx, space, request, attempt)
+    contradicts(ctx, space, request, attempt, None)
 }
 
+/// Whether deciding about `attempt` goes against what is on record here. Where the decision is
+/// known, `resolution` says it: one that says the same as the answer this device holds confirms it.
 fn contradicts(
     ctx: &Ctx<'_>,
     space: SpaceId,
     request: RequestId,
     attempt: AttemptId,
+    resolution: Option<Resolution>,
 ) -> Result<bool> {
     let definite =
         |outcome: &Signed<OutcomeRecord>| outcome.statement.status != OutcomeStatus::Unknown;
+    let confirmed = |outcome: &Signed<OutcomeRecord>| {
+        resolution.is_some()
+            && outcome.statement.attempt_id == attempt
+            && crate::evidence::outcome_decision(outcome.statement.status) == resolution
+    };
     if let Some(log) = read_log(ctx, &log_key(space, request))?
-        && (log.evidence_gap || log.outcome.as_ref().is_some_and(definite))
+        && (log.evidence_gap
+            || log
+                .outcome
+                .as_ref()
+                .is_some_and(|outcome| definite(outcome) && !confirmed(outcome)))
     {
         return Ok(true);
     }
@@ -2795,7 +2807,13 @@ pub(crate) fn apply_reconciliation(
             .as_ref()
             != Some(record)
         && (decision.attempt_id == NO_ATTEMPT
-            || contradicts(ctx, space, decision.request_id, decision.attempt_id)?)
+            || contradicts(
+                ctx,
+                space,
+                decision.request_id,
+                decision.attempt_id,
+                Some(decision.resolution),
+            )?)
     {
         return Err(Outcome::PolicyDenied.into());
     }
