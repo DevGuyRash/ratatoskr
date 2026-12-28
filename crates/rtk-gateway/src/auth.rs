@@ -80,6 +80,7 @@ impl DelegateRegistration {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
+    credential_expiry: Timestamp,
     registration: DelegateRegistration,
     revoked: bool,
     /// Operator revocation is permanent and must not be cleared by a later assistant
@@ -108,7 +109,7 @@ fn active_record(
     now: Timestamp,
 ) -> std::result::Result<Record, StoreError> {
     let record = get_record(tx, key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
-    if record.revoked
+    if record.revoked || record.credential_expiry <= now
         || record
             .registration
             .expires
@@ -503,6 +504,7 @@ impl AuthStore {
                 "delegate provisioning authority refused",
             ));
         }
+        let credential_expiry = delegated.credential_expiry(registration.space).await?;
         let mut takes_requests = false;
         for thread in &registration.threads {
             takes_requests |= delegated
@@ -561,6 +563,7 @@ impl AuthStore {
                         tx,
                         &key,
                         &Record {
+                            credential_expiry,
                             registration,
                             revoked: false,
                             operator_revoked: false,
