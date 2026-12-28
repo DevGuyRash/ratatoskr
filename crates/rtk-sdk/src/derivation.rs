@@ -32,6 +32,10 @@ const OPT_INS_QUEUED: &str = "derivative-opt-ins-queued";
 /// The projection this endpoint last queued for its own principal in a space, before it is
 /// sequenced and applied as `CONSENT`.
 const CONSENT_QUEUED: &str = "derivative-consent-queued";
+/// The highest generation of an author that was refused while nothing of theirs was held, by space and
+/// author. It permits nothing and nobody is shown it: only a later generation counts as their first
+/// decision (§12.9 "Rollback").
+const FLOORS: &str = "derivative-floors";
 const EXPORTED: &str = "derived-effect";
 const SOURCE: &str = "derived-source";
 /// The waiting texts that were made of a message, by that message.
@@ -96,6 +100,8 @@ fn latest_after(
 ) -> Result<Option<rtk_policy::ConsentProjection>> {
     let key = rtk_codec::to_vec(&(space, me))?;
     let queued: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT_QUEUED, &key)?;
+    let floor = floor(ctx, space, me)?;
+    let queued = queued.filter(|queued| queued.cg > floor);
     let widening: Option<u64> = ctx.tx.get(WIDENING_QUEUED, &key)?;
     let latest = match (applied, queued) {
         (Some(applied), Some(queued))
@@ -108,6 +114,80 @@ fn latest_after(
         (applied, queued) => applied.or(queued),
     };
     effective(ctx, latest)
+}
+
+/// The generation of what `me` publishes in `space` after `latest`, the one it follows if there is any.
+pub(crate) fn next_generation(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    me: PrincipalId,
+    latest: Option<&rtk_policy::ConsentProjection>,
+) -> Result<u64> {
+    latest
+        .map_or(0, |latest| latest.cg)
+        .max(floor(ctx, space, me)?)
+        .checked_add(1)
+        .ok_or(SdkError::Outcome(Outcome::Malformed))
+}
+
+fn floor_key(space: SpaceId, author: PrincipalId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), author.as_bytes()].concat()
+}
+
+fn floor(ctx: &Ctx<'_>, space: SpaceId, author: PrincipalId) -> Result<u64> {
+    let floor = ctx.tx.get(FLOORS, &floor_key(space, author))?;
+    Ok(floor.unwrap_or_default())
+}
+
+/// The refused generations in `space` of everybody who published nothing that counts.
+pub(crate) fn floors(ctx: &Ctx<'_>, space: SpaceId) -> Result<BTreeMap<PrincipalId, u64>> {
+    ctx.tx
+        .scan::<u64>(FLOORS, space.as_bytes())?
+        .into_iter()
+        .map(|(key, floor)| {
+            let author: [u8; 16] = crate::store::exact(&key[16..], "derivative floor key")?;
+            Ok((PrincipalId::from_bytes(author), floor))
+        })
+        .collect()
+}
+
+/// Hold `floors` in `space` and no other.
+pub(crate) fn restore_floors(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    floors: &BTreeMap<PrincipalId, u64>,
+) -> Result<()> {
+    ctx.tx.delete_prefix(FLOORS, space.as_bytes())?;
+    for (author, floor) in floors {
+        ctx.tx.put(FLOORS, &floor_key(space, *author), floor)?;
+    }
+    Ok(())
+}
+
+/// Take over the refused generations `handed` with the decisions `published`. Nobody's go back behind what
+/// this device knew of them, unless it `missed` a control and refused more than the others for that.
+pub(crate) fn inherit_floors(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    handed: &BTreeMap<PrincipalId, u64>,
+    published: &BTreeMap<PrincipalId, Proof>,
+    missed: bool,
+) -> Result<()> {
+    if handed
+        .iter()
+        .any(|(author, floor)| *floor == 0 || published.contains_key(author))
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    let me = ctx.principal()?;
+    for (author, known) in floors(ctx, space)? {
+        let decided = published.get(&author).map(|proof| proof.narrow.cg);
+        let now = decided.or(handed.get(&author).copied());
+        if now.is_none_or(|now| now < known) && !(missed && author != me) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
+    restore_floors(ctx, space, handed)
 }
 
 /// The projection of `me` that may be published again because it grows old: the last published one, and
@@ -282,9 +362,14 @@ pub(crate) fn carry_lost_tightening(
     if undecided(&lost) || widening.is_some_and(|widening| !widening.takes_back) {
         return Ok(false);
     }
-    let Some(held) = last_published(ctx, lost.space, lost.principal)? else {
-        return Ok(false);
-    };
+    // Below a refused generation it lost to nothing that counts. Then it narrows the default.
+    let held = last_published(ctx, lost.space, lost.principal)?.unwrap_or_else(|| {
+        rtk_policy::ConsentProjection {
+            value: DerivativeValue::default(),
+            bridge_attachments: BTreeSet::new(),
+            ..lost.clone()
+        }
+    });
     if !takes_back(&lost, &held) {
         return Ok(false);
     }
@@ -293,11 +378,9 @@ pub(crate) fn carry_lost_tightening(
     if (latest.as_ref()).is_some_and(|latest| latest.cg > lost.cg && !takes_back(&lost, latest)) {
         return Ok(true);
     }
-    let next = latest
-        .map_or(held.cg, |latest| latest.cg.max(held.cg))
-        .max(lost.cg)
-        .checked_add(1)
-        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    let latest = [&held, &lost].into_iter().chain(&latest);
+    let latest = latest.max_by_key(|latest| latest.cg);
+    let next = next_generation(ctx, lost.space, lost.principal, latest)?;
     // Compare the actual publications above, then carry only what still stands.
     let mut carried = held;
     take_back(&mut carried, &lost);
@@ -470,13 +553,18 @@ pub(crate) fn generation_seen(
     if (refused.principal, refused.space) != (sender, space) {
         return Ok(());
     }
-    // Where nothing is held yet there is nothing to take away.
-    if let Some(held) = recorded_projection(ctx.tx, space, sender)?
-        && refused.cg > held.cg
-    {
-        let mut proof = snapshot(ctx, held)?;
-        proof.take_back(&refused, says_so(header));
-        hold(ctx, &proof)?;
+    match recorded_projection(ctx.tx, space, sender)? {
+        Some(held) if refused.cg > held.cg => {
+            let mut proof = snapshot(ctx, held)?;
+            proof.take_back(&refused, says_so(header));
+            hold(ctx, &proof)?;
+        }
+        // Where nothing is held yet there is nothing to take away.
+        None if refused.cg > floor(ctx, space, sender)? => {
+            let key = floor_key(space, sender);
+            ctx.tx.put(FLOORS, &key, &refused.cg)?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -487,7 +575,7 @@ pub(crate) fn outrun(ctx: &Ctx<'_>, name: &str, bytes: &[u8]) -> Result<bool> {
     let (lost, _) = publication(name, bytes)?;
     let (space, author) = (lost.space, lost.principal);
     let held = recorded_projection(ctx.tx, space, author)?;
-    Ok(held.is_some_and(|held| lost.cg <= held.cg))
+    Ok(lost.cg <= held.map_or(floor(ctx, space, author)?, |held| held.cg))
 }
 
 /// Take the publication in `bytes`, sequenced after what this endpoint holds of its author, and hold what
@@ -506,9 +594,10 @@ pub(crate) fn apply_consent(
         return Err(Outcome::PolicyDenied.into());
     }
     let counts = match recorded_projection(ctx.tx, space, sender)? {
-        None if widening.is_none() => {
+        None if widening.is_none() && next.cg > floor(ctx, space, sender)? => {
             let key = rtk_codec::to_vec(&(space, sender))?;
             ctx.tx.put(CONSENT, &key, &next)?;
+            ctx.tx.delete(FLOORS, &floor_key(space, sender))?;
             true
         }
         None => false,
@@ -1156,11 +1245,7 @@ impl Endpoint {
             let projection = rtk_policy::ConsentProjection {
                 principal: me,
                 space,
-                cg: old
-                    .as_ref()
-                    .map_or(0, |p| p.cg)
-                    .checked_add(1)
-                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                cg: next_generation(ctx, space, me, old.as_ref())?,
                 value,
                 // The general decision is not a bridge decision: the attachments the author's
                 // manifest names stay named, and only their own sync changes them.

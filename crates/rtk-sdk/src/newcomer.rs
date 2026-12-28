@@ -173,6 +173,9 @@ struct State {
     /// Last sequenced derivative decisions, including withdrawals (§12.9).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     derivatives: BTreeMap<PrincipalId, crate::derivation::Proof>,
+    /// The highest refused generation of everybody who published no decision that counts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    derivative_floors: BTreeMap<PrincipalId, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     bridge_admissions: BTreeMap<DeviceId, crate::let_in::Binding>,
     /// The bridges attached to the space, and those whose attachment ended before its expiry.
@@ -326,6 +329,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         calls: None,
         admissions: admissions(ctx.tx, space)?,
         derivatives: crate::derivation::projections(ctx, space)?,
+        derivative_floors: crate::derivation::floors(ctx, space)?,
         bridge_admissions: crate::let_in::bindings(ctx.tx, space)?,
         bridges: crate::bridge_approval::held(ctx.tx, space)?,
         statement: record.policy_statement,
@@ -362,6 +366,7 @@ pub(crate) fn restore(ctx: &mut Ctx<'_>, space: SpaceId, cut: &Cut) -> Result<()
     crate::bridge_approval::restore(ctx.tx, space, &cut.state.bridges)?;
     crate::let_in::restore(ctx.tx, space, &cut.state.bridge_admissions)?;
     crate::derivation::restore(ctx, space, &cut.state.derivatives)?;
+    crate::derivation::restore_floors(ctx, space, &cut.state.derivative_floors)?;
     #[cfg(feature = "calls")]
     crate::calls::restore(ctx.tx, space, &cut.call)?;
     Ok(())
@@ -789,6 +794,8 @@ pub(crate) fn accept(
         }
         crate::derivation::inherit(ctx, proof)?;
     }
+    let floors = &state.derivative_floors;
+    crate::derivation::inherit_floors(ctx, space, floors, &state.derivatives, missed)?;
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     install(ctx, space, &state)?;
     crate::capability::handed(ctx.tx, &space::load(ctx.tx, space)?, commit)?;
