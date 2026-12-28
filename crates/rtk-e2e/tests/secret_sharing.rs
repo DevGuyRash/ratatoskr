@@ -1121,3 +1121,105 @@ async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() 
         .unwrap();
     assert_eq!(leftovers, 0);
 }
+
+/// A bridge is a service principal (§17.5). The credential its operator creates for it is sealed to
+/// its own device and is no gift, so the confirmation completes; nobody gives it one (§7.11).
+/// What refuses an activation is said by the confirmation that asked for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_holds_a_credential_of_its_own_and_is_given_none() {
+    let rtkd = support::binary("rtkd", "rtkd").await;
+    let world = deployment::Deployment::start().await;
+    let homes = [(); 2].map(|()| rtk_testkit::private_tempdir().unwrap());
+    let supervisors = homes.each_ref().map(|home| {
+        Supervisor::start_in(
+            SupervisorPlan::user(&rtkd),
+            RestartPolicy {
+                max_restarts: 0,
+                start_timeout: Duration::from_secs(180),
+                ..Default::default()
+            },
+            Arc::new(rtk_env::SystemClock),
+            home.path().to_owned(),
+        )
+        .unwrap()
+    });
+    let mut custodians = Vec::new();
+    for supervisor in &supervisors {
+        let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+        role.wait_running().await.unwrap();
+        custodians.push(CustodianPeer::Local(role));
+    }
+    let operated = KeyCustody::OperatedBy("bridge-operator".parse().unwrap());
+    let mut bridge = world.member(9401, PrincipalKind::Service, operated).await;
+    let phone = bridge.link_device(&world.pki, 9402).await;
+    let human = world.member(9403, PrincipalKind::Human, KeyCustody::PrincipalHeld);
+    let human = human.await;
+    let mut person = Party::start(&world, human, custodians.pop()).await;
+    let mut service = Party::start(&world, bridge, custodians.pop()).await;
+    sdk::introduce(&service.member, &person.member).await;
+    for party in [&service, &person] {
+        eventually("this device's custodian to be certified", || async {
+            let entry = party.endpoint().kt_entry(None, 1).await.unwrap();
+            entry.is_some_and(|entry| !entry.custodian_keys.is_empty())
+        })
+        .await;
+    }
+    let space = team(&world, &service, &[&person]).await;
+    publish(&world, &mut [&mut service, &mut person]).await;
+    let declared = phone.endpoint.posture(phone.device).await.unwrap();
+    let read = service.endpoint().record_posture(declared.unwrap());
+    read.await.unwrap();
+    let rights = ["secret:create", "secret:share", "secret:use"];
+    for party in [&service, &person] {
+        confer(&service, party, space, &rights).await;
+    }
+    let me = service.member.principal;
+
+    let own = || credential(space, VALUE_LEN, &[(me, 5)], &[]);
+    let canary = Canary::generate(&mut OsRng);
+    let plan = put(&service, own()).await.unwrap();
+    let handle = give(&service, &phone, plan, canary.value()).await;
+    // Its custodian runs as the same user here and takes it in with its first use.
+    let request = SecretRequest { handle };
+    let shown = service.daemon.call::<ops::SecretGet>(&request).await.reply;
+    assert!(matches!(shown, Reply::Completed { .. }), "{shown:?}");
+
+    // One taken back before the person confirmed it.
+    let plan = put(&service, own()).await.unwrap();
+    staged(&plan, Canary::generate(&mut OsRng).value()).await;
+    let asked = plan.proposal.unwrap();
+    let shown = service
+        .daemon
+        .call::<ops::ProposalGet>(&ProposalRequest { proposal: asked })
+        .await
+        .reply;
+    let Reply::Completed { result } = shown else {
+        panic!("the activation proposal: {shown:?}");
+    };
+    let policy = result.proposal.decode().unwrap().decision;
+    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&policy).unwrap();
+    revoke(&service, policy.handle).await;
+    let (_, refused) = confirm(&service, &phone, asked).await;
+    assert!(
+        matches!(
+            &refused,
+            Reply::Reported {
+                outcome: Outcome::SecretUseDenied { .. },
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+
+    assert_eq!(
+        put(&person, own()).await.err(),
+        Some(Outcome::UnsupportedForRecipient),
+        "a bridge is given nobody's credential"
+    );
+    for party in [service, person] {
+        party.stop().await;
+    }
+    for supervisor in supervisors {
+        supervisor.shutdown().await.unwrap();
+    }
+}

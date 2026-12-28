@@ -13474,7 +13474,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.confirm/4:request",
+      "$id": "urn:ratatoskr:cli.json.confirm/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a signed confirmation. The daemon verifies channel and signature, never a boolean flag.",
@@ -25381,7 +25381,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.list/3:request",
+      "$id": "urn:ratatoskr:cli.json.secret.list/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -32463,7 +32463,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.custodian.rotate/1:request",
+      "$id": "urn:ratatoskr:cli.json.custodian.rotate/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or rotate this endpoint's custodian key.",

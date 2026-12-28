@@ -154,6 +154,8 @@ impl Profile {
                 F::IssuanceAborted,
                 F::CasConflict,
                 F::DeclinedByRecipientPolicy,
+                // The generation, the custodian's key or its verifiers changed meanwhile.
+                F::EpochStale,
             ]),
             Self::Link => result.extend([
                 F::NotVisible,
@@ -258,6 +260,10 @@ impl OperationSpec {
                 F::BudgetUnboundable,
             ]),
             SecretRelay => result.push(F::DecryptFailed),
+            // A custodian that is changing its verifiers answers none of these.
+            SecretList | SecretGet | CustodianRotate => result.push(F::EpochStale),
+            // It activates or reveals a secret, and refuses with that secret's reason.
+            Confirm => result.extend(Profile::Secret.outcomes()),
             // The tool's use of a secret is a request that this endpoint's own rules can decline.
             Run => result.push(F::DeclinedByExecutor),
             SecretForward => result.push(F::TargetBurned),
@@ -905,7 +911,7 @@ catalogue! {
     Result: "result", 5, ResultRequest => RequestView, Request, false, "Return result.request, status and output under the generation from claim. Optional reply_to is a full same-space message reference. Requester acceptance is separate.";
     Accept: "accept", 4, AcceptRequest => RequestView, Request, false, "Accept a result with signed, referenced evidence.";
     Approve: "approve", 2, ApproveRequest => ProposalView, Write, false, "Check an existing proposal and report ceremony-required. Use approval.propose or approval.reject and confirm separately.";
-    Confirm: "confirm", 4, ConfirmRequest => Committed, Identity, false, "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.";
+    Confirm: "confirm", 5, ConfirmRequest => Committed, Identity, false, "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.";
     ProposalGet: "proposal.get", 2, ProposalRequest => ProposalView, Read, false, "Fetch typed fields for local ceremony rendering.";
     Reconcile: "reconcile", 5, ReconcileRequest => Committed, Request, false, "Resolve a request's uncertain effect, optionally naming its attempt; the endpoint signs confirmed-done, confirmed-not-done or abandoned.";
     DefectReport: "defect.report", 3, DefectReportRequest => SendResult, Send, false, "Send a structured defect report to the space's owner role.";
@@ -959,7 +965,7 @@ catalogue! {
     StateHistory: "state.history", 3, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
     StateWatch: "state.watch", 3, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";
     SecretPut: "secret.put", 10, SecretPutRequest => SecretPutResult, Secret, false, "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.";
-    SecretList: "secret.list", 3, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
+    SecretList: "secret.list", 4, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
     SecretGet: "secret.get", 4, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
     SecretUse: "secret.use", 4, SecretUseRequest => SecretUseResult, Secret, false, "Use a handle through an authorized bound or contained adapter.";
     SecretRelay: "secret.relay", 9, SecretRelayRequest => SecretView, Secret, false, "Relay a handle with policy intersection and budget transfer.";
@@ -1032,7 +1038,7 @@ catalogue! {
     KeyList: "key.list", 2, PrincipalPageRequest => Page<KeyView>, Read, false, "List public key material and role bindings.";
     KeyBind: "key.bind", 3, KeyBindRequest => Committed, Identity, false, "Bind an external key to a role with its two-way attestation through the required ceremony.";
     CustodianGet: "custodian.get", 1, CustodianKeyRequest => CustodianKeyView, Read, false, "Read this endpoint's custodian key.";
-    CustodianRotate: "custodian.rotate", 1, CustodianKeyRequest => CustodianKeyView, Identity, false, "Seal every held secret again to a new custodian key and destroy the old one.";
+    CustodianRotate: "custodian.rotate", 2, CustodianKeyRequest => CustodianKeyView, Identity, false, "Seal every held secret again to a new custodian key and destroy the old one.";
     OrgRootGet: "org-root.get", 1, OrgRootRequest => OrgRootView, Read, false, "Read an org's pinned root as this endpoint trusts it now.";
     OrgRootApply: "org-root.apply", 1, OrgRootApplyRequest => OrgRootView, Identity, false, "Follow a signed rotation or declared compromise of an org's root, and give it to the broker and this endpoint's spaces.";
     KeyRevoke: "key.revoke", 3, KeyRequest => Committed, Identity, false, "Revoke an external key's role binding in its exact authority scope.";

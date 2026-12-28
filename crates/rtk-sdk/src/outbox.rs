@@ -894,7 +894,9 @@ pub(crate) fn send_envelope(
 /// names one that has left since.
 pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
     if let Payload::Secret(secret) = &compose.payload {
-        for envelope in &secret.envelopes {
+        // What this device seals to itself is no gift: a bridge's own platform credential.
+        let given = secret.envelopes.iter();
+        for envelope in given.filter(|envelope| envelope.device != ctx.inner.device) {
             if let Some(recipient) = crate::facts::principal_of(ctx.tx, envelope.device)? {
                 crate::secret_consent::require_recipient(ctx, recipient)?;
             }

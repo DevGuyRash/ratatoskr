@@ -45250,7 +45250,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.confirm/4"
+                          "const": "cli.json.confirm/5"
                         }
                       }
                     }
@@ -45275,21 +45275,25 @@
         },
         "summary": "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.confirm/4",
+        "x-rtk-json-capability": "cli.json.confirm/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",
+          "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
           "durably-queued",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
           "handle-unavailable",
+          "imported, pending-activation",
+          "issuance-aborted",
           "journal-unavailable",
           "leave-pending",
           "malformed",
@@ -45301,11 +45305,18 @@
           "policy-input-stale",
           "policy-stale",
           "prohibited-combination",
+          "secret-budget-exhausted",
+          "secret-budget-unreachable",
+          "secret-budget-zero-veiled-refused",
+          "secret-use-denied",
           "separation-required",
           "signature-invalid",
           "target-unavailable",
           "timed-out (state unknown)",
+          "twin-not-distinct",
+          "twin-not-independent",
           "unsupported-for-reach-class",
+          "unsupported-for-recipient",
           "unsupported-requirement",
           "verification-stale"
         ],
@@ -48492,7 +48503,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.custodian.rotate/1"
+                          "const": "cli.json.custodian.rotate/2"
                         }
                       }
                     }
@@ -48517,7 +48528,7 @@
         },
         "summary": "Seal every held secret again to a new custodian key and destroy the old one.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.custodian.rotate/1",
+        "x-rtk-json-capability": "cli.json.custodian.rotate/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -48527,6 +48538,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -69271,6 +69283,7 @@
           "ceremony-required",
           "declined-by-executor",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -69759,6 +69772,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -69917,6 +69931,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -70072,6 +70087,7 @@
           "bound-violated",
           "capability-absent",
           "capability-withdrawn",
+          "epoch-stale",
           "failed",
           "malformed",
           "not-admitted",
@@ -70187,7 +70203,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.list/3"
+                          "const": "cli.json.secret.list/4"
                         }
                       }
                     }
@@ -70212,11 +70228,12 @@
         },
         "summary": "List canonical non-secret handles.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.list/3",
+        "x-rtk-json-capability": "cli.json.secret.list/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
           "capability-withdrawn",
+          "epoch-stale",
           "failed",
           "malformed",
           "not-admitted",
@@ -70365,6 +70382,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -70523,6 +70541,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -70682,6 +70701,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "decrypt-failed",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -70840,6 +70860,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -70998,6 +71019,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -71156,6 +71178,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -71315,6 +71338,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "durably-queued",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
@@ -71477,6 +71501,7 @@
           "declined-by-executor",
           "declined-by-recipient-policy",
           "decrypt-failed",
+          "epoch-stale",
           "failed",
           "fenced",
           "imported, pending-activation",
