@@ -192,21 +192,29 @@ impl Fixture {
     /// [`Fixture::new`] with a community space, whose holders of `admit` answer join requests.
     pub async fn community() -> Self {
         let template = rtk_policy::SpaceTemplate::Community;
-        Self::build(3, &[], Arc::new(SystemClock), |_, _| true, template).await
+        Self::build(3, &[], Arc::new(SystemClock), |_, _| true, template, false).await
     }
     /// [`Self::community`], where the first member is a person.
     pub async fn community_of_a_person() -> Self {
         let template = rtk_policy::SpaceTemplate::Community;
-        Self::build(3, &[0], Arc::new(SystemClock), |_, _| true, template).await
+        Self::build(3, &[0], Arc::new(SystemClock), |_, _| true, template, false).await
     }
     /// The fixture with `count` member daemons, those at `humans` enrolled as human principals.
     /// Every other member is an agent.
     pub async fn with_humans(count: usize, humans: &[usize]) -> Self {
-        Self::build(count, humans, Arc::new(SystemClock), |_, _| true, TEAM).await
+        Self::build(
+            count,
+            humans,
+            Arc::new(SystemClock),
+            |_, _| true,
+            TEAM,
+            false,
+        )
+        .await
     }
     /// The fixture with `count` member daemons whose broker reads `clock`.
     pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
-        Self::build(count, &[], clock, |_, _| true, TEAM).await
+        Self::build(count, &[], clock, |_, _| true, TEAM, false).await
     }
     /// The fixture whose last member the others never met: no identity facts of it are held
     /// anywhere but at itself, and it holds none of theirs.
@@ -217,6 +225,7 @@ impl Fixture {
             Arc::new(SystemClock),
             |i, j| (i == count - 1) == (j == count - 1),
             TEAM,
+            true,
         )
         .await
     }
@@ -228,6 +237,7 @@ impl Fixture {
             Arc::new(SystemClock),
             |i, j| i == j || (i / width == j / width && (i % width <= 1 || j % width <= 1)),
             TEAM,
+            false,
         )
         .await
     }
@@ -237,6 +247,7 @@ impl Fixture {
         clock: Arc<dyn Clock>,
         acquainted: impl Fn(usize, usize) -> bool,
         template: rtk_policy::SpaceTemplate,
+        live_log: bool,
     ) -> Self {
         // A failing test shows its members' log as `RUST_LOG` selects it.
         let _ = tracing_subscriber::fmt()
@@ -281,7 +292,18 @@ impl Fixture {
             rtk_codec::to_vec(&provision).unwrap(),
         )
         .unwrap();
-        static_kt::pin(dirs[0].path());
+        // Strangers must authenticate the lookup that the running broker serves.
+        // The other fixtures issue their own proofs against a separate test log.
+        let pin = |dir: &Path| {
+            if live_log {
+                let trust = rtk_sdk::local_broker::kt_trust(&directory).unwrap();
+                std::fs::write(dir.join("kt-trust.rce"), rtk_codec::to_vec(&trust).unwrap())
+                    .unwrap();
+            } else {
+                static_kt::pin(dir);
+            }
+        };
+        pin(dirs[0].path());
         let mut members = vec![Arc::new(open_runtime(dirs[0].path()).await)];
         for dir in &dirs[1..] {
             let store = keys(dir.path()).await;
@@ -295,7 +317,7 @@ impl Fixture {
                 rtk_codec::to_vec(&provision).unwrap(),
             )
             .unwrap();
-            static_kt::pin(dir.path());
+            pin(dir.path());
             drop(open_runtime(dir.path()).await);
             let store = keys(dir.path()).await;
             devices.push(store.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap());
@@ -339,7 +361,11 @@ impl Fixture {
         for member in &members {
             let identity = member.endpoint().identity().await.unwrap();
             let devices = vec![identity.certificate.statement.clone()];
-            let proof = shown(&mut log, member.principal(), devices);
+            let kt = if live_log {
+                Vec::new()
+            } else {
+                vec![shown(&mut log, member.principal(), devices)]
+            };
             facts.push(PrincipalFacts {
                 credential: identity.credential.clone(),
                 authority: identity.authority,
@@ -353,7 +379,7 @@ impl Fixture {
                 recovery_changes: vec![],
                 removals: vec![],
                 rotations: Vec::new(),
-                kt: vec![proof],
+                kt,
             });
             let set = identity
                 .credential
@@ -538,7 +564,7 @@ impl Fixture {
                 .unwrap();
         }
         let address = format!("wss://127.0.0.1:{}/v1/ws", broker.local_addr().port());
-        for (dir, member) in dirs.iter().zip(&members) {
+        for (index, (dir, member)) in dirs.iter().zip(&members).enumerate() {
             let mut provision = provision.clone();
             provision.endpoint = address.clone();
             std::fs::write(
@@ -546,7 +572,19 @@ impl Fixture {
                 rtk_codec::to_vec(&provision).unwrap(),
             )
             .unwrap();
-            connect(member, &address).await;
+            let source = attach(member, &address).await;
+            if live_log {
+                let source = source.expect("the running broker's log");
+                for (other, peer) in members.iter().enumerate() {
+                    if acquainted(index, other) {
+                        member
+                            .endpoint()
+                            .refresh_principal_kt(&source, peer.principal())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
         }
         let invitation = members[0]
             .endpoint()
@@ -700,6 +738,10 @@ fn shown(
 /// answer nobody, so each round in which the daemon asks them takes the freshness of the log away.
 /// It stops asking here, and reads what the broker says of the log once more.
 pub async fn connect(runtime: &EndpointRuntime, address: &str) {
+    attach(runtime, address).await;
+}
+
+async fn attach(runtime: &EndpointRuntime, address: &str) -> Option<rtk_sdk::KtSource> {
     // A bootstrap session can drop during initial space publication. Retry
     // attachment only, before the fixture hands a connected endpoint to the test.
     let started = std::time::Instant::now();
@@ -715,8 +757,10 @@ pub async fn connect(runtime: &EndpointRuntime, address: &str) {
             Err(error) => panic!("connecting the fixture to its broker: {error}"),
         }
     }
+    let source = runtime.kt_source().await;
     runtime.stop_monitoring().await;
     let _ = runtime.sequencer().await.unwrap().refresh_authority().await;
+    source
 }
 
 pub async fn synchronize(
