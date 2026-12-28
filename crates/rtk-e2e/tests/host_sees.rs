@@ -135,6 +135,11 @@ fn holds(bytes: &[u8], part: &[u8]) -> bool {
     bytes.windows(part.len()).any(|window| window == part)
 }
 
+/// Whether `bytes` name `id`, in the form that every record gives it.
+fn names(bytes: &[u8], id: &impl serde::Serialize) -> bool {
+    holds(bytes, &rtk_codec::to_vec(id).unwrap())
+}
+
 async fn the_host_never_sees_sealed_fields(backend: Backend) {
     let env = Env::new(backend).await.expect("PostgreSQL is required");
     let (pki, anchor) = pki::broker_pki(&env);
@@ -144,7 +149,7 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     let blocked = PrincipalId::from_bytes(common::random16());
     planted
         .0
-        .push(("a consent rule", blocked.as_bytes().to_vec()));
+        .push(("a consent rule", blocked.to_string().into_bytes()));
     let rule = ConsentRule::new(
         ConsentSubject::Principal(blocked),
         ConsentAction::Contact,
@@ -415,7 +420,7 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
 
     // What the broker got. The space ID shows that both looks would find something.
     let scanner = planted.scanner();
-    let visible = CanaryScanner::new([Canary::new(space.as_bytes().to_vec()).unwrap()]).unwrap();
+    let visible = CanaryScanner::new([Canary::new(space.to_string()).unwrap()]).unwrap();
     let received = received.lock().unwrap();
     let mut control = 0;
     for frame in &received.frames {
@@ -431,21 +436,22 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
             .filter(|sent| sent.header.digest().unwrap() == message.header_digest);
         rtk_codec::to_vec(sent.next().expect("the recorder saw this message")).unwrap()
     };
+    assert!(names(&sent(reply), &space) && names(&sent(mention), &space));
     assert!(
-        !holds(&sent(reply), first.header_digest.as_bytes()),
+        !names(&sent(reply), &first.header_digest),
         "the host sees what a reply answers"
     );
     assert!(
-        !holds(&sent(mention), bob.principal.as_bytes()),
+        !names(&sent(mention), &bob.principal),
         "the host sees whom a message mentions"
     );
     // The host reads the locator, and neither it nor the post around it says where it leads.
     let post = sent(post);
     assert!(holds(&post, locator.as_bytes()), "the host reads the post");
     let sealed = rtk_links::locator::parse(&locator).unwrap().sealed;
-    for target in [space.as_bytes().as_slice(), first.header_digest.as_bytes()] {
+    for bytes in [&post, &sealed] {
         assert!(
-            !holds(&post, target) && !holds(&sealed, target),
+            !names(bytes, &space) && !names(bytes, &first.header_digest),
             "the host sees where a locator leads"
         );
     }

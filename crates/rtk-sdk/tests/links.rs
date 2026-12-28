@@ -2926,7 +2926,7 @@ async fn strangers_complete_a_join_request() {
         let scanner = rtk_testkit::canary::CanaryScanner::new([canary]).unwrap();
         scanner.scan_dir(world._dir.path()).unwrap().len()
     };
-    assert!(host(carol.principal.as_bytes()) > 0);
+    assert!(host(carol.principal.to_string().as_bytes()) > 0);
     assert_eq!(host(note.as_bytes()), 0, "the host has the note");
     assert_eq!(
         alice.space_info(space).await.unwrap().members,

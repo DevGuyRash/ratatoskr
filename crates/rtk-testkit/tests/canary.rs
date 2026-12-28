@@ -19,6 +19,7 @@ fn scans_stored_bytes_logs_and_outputs_without_disclosing_the_canary() {
         (b"-_8gQS8_", Encoding::Base64),
         (b"fbff20412f3f", Encoding::Hex),
         (b"FBfF20412F3f", Encoding::Hex),
+        (b"\x18\xfb\x18\xff\x18 \x18A\x18/\x18?", Encoding::Numbers),
         (b"%Fb%fF%20A%2f%3F", Encoding::Url),
         (b"%fb%ff+A%2F%3f", Encoding::Url),
         (b"%FB%FF%20%41%2F%3F", Encoding::Url),

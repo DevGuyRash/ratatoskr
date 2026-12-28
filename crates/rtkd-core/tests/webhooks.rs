@@ -2196,10 +2196,19 @@ async fn egress() {
     assert_eq!(r.sink.deliveries().len(), 5);
     // The host knows the space, and neither what the sink received nor who runs it (§3.3).
     let host = r.base.world.dir.path();
-    assert!(holds(host, r.base.space.as_bytes()));
-    for sealed in ["the build is green", "Acme Operations", r.url.as_str()] {
-        assert!(!holds(host, sealed.as_bytes()), "the host has {sealed:?}");
-    }
+    let known = r.base.space.to_string();
+    let sealed = ["the build is green", "Acme Operations", r.url.as_str()];
+    let values = std::iter::once(known.as_str()).chain(sealed);
+    let canaries = values.map(|value| rtk_testkit::canary::Canary::new(value).unwrap());
+    let found = rtk_testkit::canary::CanaryScanner::new(canaries)
+        .unwrap()
+        .scan_dir(host)
+        .unwrap();
+    assert!(found.iter().any(|(_, leak)| leak.canary.0 == 0));
+    assert!(
+        found.iter().all(|(_, leak)| leak.canary.0 == 0),
+        "{found:?}"
+    );
     r.close().await;
 }
 
