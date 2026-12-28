@@ -71,9 +71,18 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     assert_eq!(first.handoffs[0].1.as_ref().unwrap().answered, [s.id]);
     assert!(first.attachments.is_empty(), "nothing is adopted yet");
     // The attacher admits it; the next round joins the space.
+    let attacher = Arc::new(rtk_env::MemorySink::new());
+    assert!(s.alice.endpoint.trace_decisions(attacher.clone()));
     attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, s.space)
         .await
         .unwrap();
+    assert!(
+        attacher
+            .take()
+            .iter()
+            .any(|row| row.machine == "runtime.bridge.live"
+                && row.decision == rtk_codec::to_vec(&true).unwrap())
+    );
     assert!(service.round().await.handoffs[0].1.as_ref().unwrap().joined);
     for human in [&s.bob, &s.carol] {
         world::acknowledge_growth(human, s.space, s.member.principal).await;

@@ -565,6 +565,7 @@ pub async fn admit_offers(
         let Ok(held) = Registration::open(store.clone(), registration).await else {
             continue;
         };
+        let held = held.for_endpoint(endpoint);
         if held.config().space != space || held.admitted().await? {
             continue;
         }
