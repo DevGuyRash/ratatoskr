@@ -508,25 +508,30 @@ impl Gateway {
                 let request =
                     bound::gateway_request(digest, registration.principal, space, args.request)?;
                 let runner = rtk_sdk::EffectRunner::new(self.endpoint.clone());
-                let begun = bound::begun(&runner, space, request).await;
-                match self.secret_use(auth, args, digest).await {
-                    // The ID belongs to another call. That one's record says nothing about this one.
-                    Err(error) if begun && error.outcome == Outcome::CasConflict => {
-                        Err(Error::new(
-                            Outcome::CasConflict,
-                            "this request ID was used for a call with other arguments",
-                        ))
-                    }
-                    // Whatever has changed since, a use that began is answered by its record.
-                    Err(error)
-                        if !matches!(error.outcome, Outcome::OutcomeUnknown { .. })
-                            && (begun || bound::begun(&runner, space, request).await) =>
-                    {
-                        let (outcome, reason) = bound::recorded(&runner, space, request).await;
-                        Err(Error::new(outcome, reason))
-                    }
-                    result => result,
+                let intent = bound::gateway_intent(&args)?;
+                self.endpoint.request_submission(space, request, intent).await?;
+                let error = match self.secret_use(auth, args, digest).await {
+                    Ok(output) => return Ok(output),
+                    Err(error) => error,
+                };
+                // A competing submission may have won since the first check. Never use
+                // its record without confirming that we asked for exactly that action.
+                if !bound::begun(&runner, space, request).await {
+                    return Err(error);
                 }
+                match self.endpoint.request_submission(space, request, intent).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Err(error),
+                    Err(e) if e.outcome() == Outcome::CasConflict => return Err(e.into()),
+                    Err(_) => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
+                }
+                let (outcome, reason) = bound::recorded(&runner, space, request).await;
+                if matches!(outcome, Outcome::OutcomeUnknown { reason: None })
+                    && matches!(error.outcome, Outcome::OutcomeUnknown { reason: Some(_) })
+                {
+                    return Err(Error::new(error.outcome, reason));
+                }
+                Err(Error::new(outcome, reason))
             }
             api::Request::Claim(args) => {
                 if args.space != registration.space {

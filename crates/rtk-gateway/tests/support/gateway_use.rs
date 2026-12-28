@@ -659,6 +659,8 @@ pub async fn journey(
     .await;
     let again = curl(config, &one, space, first, 5).await;
     assert_eq!(again["reply"]["outcome"], "outcome-unknown");
+    assert_eq!(again["reply"]["reason"], "the use began, and how it ended is not on record");
+    assert!(again["reply"]["result"].is_null());
     answers.push(again);
     assert_eq!(destination.seen.lock().unwrap().len(), calls + 1);
 
@@ -683,7 +685,13 @@ pub async fn journey(
     assert_eq!(lost["reply"]["outcome"], "outcome-unknown");
     let spent = curl(config, &late, space, second, 1).await;
     assert_eq!(spent["reply"]["outcome"], "secret-budget-exhausted");
+    assert_eq!(spent["reply"]["reason"], "the use ended in this definite failure");
     answers.push(spent);
+    assert_eq!(lost["reply"]["reason"], "the use was performed, and its output can no longer be released");
+    assert!(lost["reply"]["result"].is_null());
+    let mismatch = post(config, &late, "secret.use", cancel(space, second, 1, 43)).await;
+    assert_eq!(mismatch["reply"]["outcome"], "cas-conflict");
+    answers.push(mismatch);
     let fresh = curl(config, &one, space, first, 4).await;
     assert_eq!(fresh["reply"]["outcome"], "unsupported-for-recipient");
     answers.extend([lost, fresh]);

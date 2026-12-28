@@ -200,6 +200,15 @@ pub fn gateway_request(
     Ok(request)
 }
 
+/// Bind what the caller asked for before consulting a gift or doing any I/O.
+/// The caller can renew the wait, but cannot change the handle, operation or arguments.
+pub fn gateway_intent(input: &rtk_api::dto::SecretUseRequest) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.gateway.secret-intent/1",
+        &(input.handle, &input.use_name, crate::encode_json(&input.args)?),
+    )?)
+}
+
 /// How a use that began ended, by its record alone. Current checks no longer let its output out, or
 /// nobody can say how it ended. It never reads as a refusal of something that may have happened: only a
 /// definite failure on record keeps its own outcome.
@@ -208,6 +217,13 @@ pub async fn recorded(
     space: SpaceId,
     request: RequestId,
 ) -> (rtk_types::Outcome, &'static str) {
+    let completed = (
+        rtk_types::Outcome::OutcomeUnknown { reason: None },
+        "the use was performed, and its output can no longer be released",
+    );
+    if matches!(runner.standing(space, request).await, Ok(crate::EffectStanding::Done)) {
+        return completed;
+    }
     let last = runner
         .attempts(space, request)
         .await
@@ -231,10 +247,7 @@ pub async fn recorded(
                 "the use ended in this definite failure",
             )
         }
-        Some(rtk_proto::OutcomeStatus::Done) => (
-            rtk_types::Outcome::OutcomeUnknown { reason: None },
-            "the use was performed, and its output can no longer be released",
-        ),
+        Some(rtk_proto::OutcomeStatus::Done) => completed,
         _ => (
             rtk_types::Outcome::OutcomeUnknown { reason: None },
             "the use began, and how it ended is not on record",
@@ -286,10 +299,7 @@ pub fn released_projection(
                 Err(Outcome::OutcomeUnknown { reason: None })
             }
         },
-        EffectOutcome::FailedDefinite { response, .. } => Err(std::str::from_utf8(&response.body)
-            .ok()
-            .and_then(|s| s.parse::<Outcome>().ok())
-            .unwrap_or(Outcome::Failed)),
+        EffectOutcome::FailedDefinite { response, .. } => Err(refusal(&response)),
         EffectOutcome::Abandoned => Err(Outcome::Failed),
         EffectOutcome::OutcomeUnknown { reason } => Err(Outcome::OutcomeUnknown { reason }),
     }

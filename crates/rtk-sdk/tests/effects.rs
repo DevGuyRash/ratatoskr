@@ -6455,6 +6455,8 @@ where
             .is_none()
     );
     assert_eq!(fake.counts().requests, 1);
+    assert_eq!(bound::recorded(&runner, space, request).await.1,
+        "the use was performed, and its output can no longer be released");
     let recovered = runner.run(&a, space, request, &system).await.unwrap();
     assert!(matches!(
         bound::projection(recovered),

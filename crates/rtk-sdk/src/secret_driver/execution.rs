@@ -77,6 +77,9 @@ impl Endpoint {
         {
             return Err(Outcome::NotFound.into());
         }
+        let intent = bound::gateway_intent(&input)?;
+        let request = bound::gateway_request(credential, delegate, space, input.request)?;
+        let earlier = self.request_submission(space, request, intent).await?;
         broker.refresh_secret_authority(space).await?;
         self.require_secret_standing(gift).await?;
         let delivery = self.gateway_secret(space, handle).await?;
@@ -122,11 +125,6 @@ impl Endpoint {
         }
         bound::sign_content(&mut params, content.as_deref());
         let arguments = rtk_codec::to_vec(&(handle, &input.use_name, &params))?;
-        let intent = rtk_proto::tagged_digest(
-            "ratatoskr.gateway.secret-intent/1",
-            &(delegate, gift, &arguments),
-        )?;
-        let request = bound::gateway_request(credential, delegate, space, input.request)?;
         let deadline = input.deadline.min(gift.expires).min(scope.expires);
         let grant = delivery
             .grants
@@ -178,7 +176,6 @@ impl Endpoint {
         };
         let (output, attempt) = if external {
             let runner = EffectRunner::new(self.clone());
-            let earlier = self.request_submission(space, request, intent).await?;
             let begun = earlier.is_some() && bound::begun(&runner, space, request).await;
             if !begun {
                 if deadline <= self.now() {
