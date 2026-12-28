@@ -221,9 +221,16 @@ fn refused(outcome: Outcome, ledger: Option<Signed<UseLedgerEntry>>) -> UseAnswe
     }
 }
 
-fn transport_failure(error: Error, ledger: Signed<UseLedgerEntry>, bound: Option<Bound>) -> UseAnswer {
+fn transport_failure(
+    error: Error,
+    ledger: Signed<UseLedgerEntry>,
+    bound: Option<Bound>,
+) -> UseAnswer {
     let retry_ready = bound.is_some_and(|b| matches!(b.failed(&error), AttemptStage::RetryReady));
-    UseAnswer { retry_ready, ..refused(error.outcome, Some(ledger)) }
+    UseAnswer {
+        retry_ready,
+        ..refused(error.outcome, Some(ledger))
+    }
 }
 
 fn destination_label(destination: &Destination) -> String {
@@ -1396,7 +1403,6 @@ impl Custodian {
                     // nothing was sent for it.
                     Ok(Admitted::Answer(
                         Box::new(UseAnswer {
-                            retry_ready: false,
                             before_call: true,
                             ..refused(e.outcome, Some(signed))
                         }),

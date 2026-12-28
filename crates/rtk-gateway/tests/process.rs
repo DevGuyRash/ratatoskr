@@ -2152,20 +2152,31 @@ async fn scenario(mut env: Env) {
         let exercise = async {
             tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
             let marker = handoffs.join("journal-test.expires");
-            private(&marker, &rtk_codec::to_vec(&rtk_types::Timestamp::UNIX_EPOCH).unwrap());
+            private(
+                &marker,
+                &rtk_codec::to_vec(&rtk_types::Timestamp::UNIX_EPOCH).unwrap(),
+            );
             tokio::time::timeout(Duration::from_secs(15), async {
                 while marker.exists() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-            }).await.expect("journal read held up upkeep");
+            })
+            .await
+            .expect("journal read held up upkeep");
             assert!(!release.is_closed());
-            let stop = rtk_sdk::services::api::Request::GatewayStop(rtk_sdk::services::api::dto::Empty {});
-            let answer = rtk_gateway::control::call(state.path(), &stop).await.unwrap();
+            let stop =
+                rtk_sdk::services::api::Request::GatewayStop(rtk_sdk::services::api::dto::Empty {});
+            let answer = rtk_gateway::control::call(state.path(), &stop)
+                .await
+                .unwrap();
             assert_eq!(answer["reply"]["status"], "completed");
             let mut release = release;
-            tokio::time::timeout(Duration::from_secs(5), release.closed()).await.expect("stop waited for the journal");
+            tokio::time::timeout(Duration::from_secs(5), release.closed())
+                .await
+                .expect("stop waited for the journal");
         };
-        let (served, ()) = tokio::join!(Box::pin(rtk_gateway::launch::run(config.clone())), exercise);
+        let (served, ()) =
+            tokio::join!(Box::pin(rtk_gateway::launch::run(config.clone())), exercise);
         served.unwrap();
     }
     let pending = start_standalone(&path("config.json")).await;
@@ -2184,6 +2195,8 @@ async fn scenario(mut env: Env) {
     assert!(
         text.contains("operator holds the secret values")
             && text.contains("External tools remain X0")
+            && text.contains("secret_use")
+            && text.contains("outcome-unknown")
     );
     let scan = Box::pin(gateway_use::journey(
         &config,

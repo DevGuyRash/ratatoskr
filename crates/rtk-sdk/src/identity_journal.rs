@@ -2621,7 +2621,8 @@ impl Endpoint {
                 break;
             };
             // A stop during a slow read must not starve the rest on every restart.
-            self.run(move |ctx| ctx.tx.put(kind::SINGLETON, MEMBER_NEXT, &principal)).await?;
+            self.run(move |ctx| ctx.tx.put(kind::SINGLETON, MEMBER_NEXT, &principal))
+                .await?;
             match self.read_member_page(client, principal, space).await {
                 Ok(true) => turn.push_back((principal, space)),
                 Ok(false) => {}

@@ -58,11 +58,26 @@ async fn a_longer_registration_cannot_extend_the_credential() {
     .await
     .unwrap();
     let mut headers = http::HeaderMap::new();
-    headers.insert("authorization", format!("Bearer {}", data_encoding::BASE64URL_NOPAD.encode(&token.0)).parse().unwrap());
-    let enter = || auth.authenticate(http::Method::POST, "https://gateway.invalid/mcp".parse().unwrap(), headers.clone(), Zeroizing::new(Vec::new()));
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", data_encoding::BASE64URL_NOPAD.encode(&token.0))
+            .parse()
+            .unwrap(),
+    );
+    let enter = || {
+        auth.authenticate(
+            http::Method::POST,
+            "https://gateway.invalid/mcp".parse().unwrap(),
+            headers.clone(),
+            Zeroizing::new(Vec::new()),
+        )
+    };
     enter().await.unwrap();
     clock.advance(DurationMs::from_secs(1));
-    assert_eq!(enter().await.err().unwrap().outcome(), Outcome::PolicyDenied);
+    assert_eq!(
+        enter().await.err().unwrap().outcome(),
+        Outcome::PolicyDenied
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

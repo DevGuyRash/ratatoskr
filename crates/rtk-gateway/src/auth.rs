@@ -88,6 +88,16 @@ struct Record {
     operator_revoked: bool,
     revoked_at: Option<Timestamp>,
 }
+impl Record {
+    fn expired(&self, now: Timestamp) -> bool {
+        self.credential_expiry <= now
+            || self
+                .registration
+                .expires
+                .is_some_and(|expiry| expiry <= now)
+    }
+}
+
 fn decode_record(bytes: &[u8]) -> std::result::Result<Record, StoreError> {
     codec::from_slice(bytes).map_err(|e| StoreError::unreadable("delegate record", &e))
 }
@@ -109,12 +119,7 @@ fn active_record(
     now: Timestamp,
 ) -> std::result::Result<Record, StoreError> {
     let record = get_record(tx, key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
-    if record.revoked || record.credential_expiry <= now
-        || record
-            .registration
-            .expires
-            .is_some_and(|expiry| expiry <= now)
-    {
+    if record.revoked || record.expired(now) {
         return Err(StoreError::Refused(Outcome::PolicyDenied));
     }
     if let Some(assistant) = &record.registration.assistant
@@ -203,10 +208,7 @@ fn sweep_records(
     for (key, bytes) in records {
         let record = decode_record(&bytes)?;
         let pair = (record.registration.principal, record.registration.space);
-        let elapsed = record
-            .registration
-            .expires
-            .is_some_and(|expires| expires <= now);
+        let elapsed = record.expired(now);
         if !record.revoked && !elapsed {
             live.insert(pair);
             continue;
@@ -547,12 +549,7 @@ impl AuthStore {
                     let mut count = 0usize;
                     for bytes in rows {
                         let record = decode_record(&bytes.map_err(store_error)?)?;
-                        if !record.revoked
-                            && !record
-                                .registration
-                                .expires
-                                .is_some_and(|expires| expires <= now)
-                        {
+                        if !record.revoked && !record.expired(now) {
                             count += 1;
                         }
                     }

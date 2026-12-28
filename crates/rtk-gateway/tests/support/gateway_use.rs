@@ -109,7 +109,10 @@ impl Destination {
                         result=listener.accept()=>result.unwrap()
                     };
                     use std::sync::atomic::Ordering;
-                    if handshake_failures.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                    if handshake_failures
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                    {
                         drop(tcp);
                         continue;
                     }
@@ -395,7 +398,11 @@ async fn send(
             "--data-binary",
         ])
         .arg(body.to_string())
-        .arg(format!("{}/v1/operations/{operation}", config.origin))
+        .arg(if operation == "mcp" {
+            format!("{}/mcp", config.origin)
+        } else {
+            format!("{}/v1/operations/{operation}", config.origin)
+        })
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -564,7 +571,32 @@ pub async fn journey(
     assert_eq!(destination.handshake_failures.load(Ordering::SeqCst), 0);
     assert!(destination.seen.lock().unwrap().is_empty());
     answers.push(unsent);
-    let success = curl(config, &one, space, first, 1).await;
+    let listed = post(
+        config,
+        &one,
+        "mcp",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await;
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "secret_use")
+    );
+    let called = post(
+        config,
+        &one,
+        "mcp",
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"secret_use","arguments":cancel(space, first, 1, 42)}
+        }),
+    )
+    .await;
+    let success = called["result"]["structuredContent"].clone();
+    answers.extend([listed, called]);
     assert_eq!(
         success["reply"]["status"], "completed",
         "{}",
@@ -584,7 +616,12 @@ pub async fn journey(
     assert_ne!(uses[1].statement.attempt, uses[2].statement.attempt);
     assert!(uses[0].statement.outcome.is_some() && uses[1].statement.outcome.is_some());
     assert!(uses[2].statement.outcome.is_none());
-    assert_eq!(uses.iter().filter(|entry| entry.statement.stamp.is_some()).count(), 1);
+    assert_eq!(
+        uses.iter()
+            .filter(|entry| entry.statement.stamp.is_some())
+            .count(),
+        1
+    );
     assert_eq!(
         uses[0].statement.readers,
         [sender.principal, member.principal].into_iter().collect()
@@ -633,10 +670,35 @@ pub async fn journey(
         tokio::time::timeout(WAIT, destination.arrived.notified())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_secs(9)).await;
+        // Wait for this credential's actual cutoff, including the signed
+        // token's second precision. Never assume a fixed setup time.
+        let cutoff = async {
+            loop {
+                let ping = post(
+                    config,
+                    &short,
+                    "mcp",
+                    json!({"jsonrpc":"2.0","id":3,"method":"ping"}),
+                )
+                .await;
+                if ping["outcome"] == "policy-denied" {
+                    break;
+                }
+                assert_eq!(ping["result"], json!({}));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(9), cutoff)
+            .await
+            .unwrap();
         destination.release.notify_one();
     });
     assert_eq!(expired["reply"]["outcome"], "outcome-unknown");
+    assert!(expired["reply"]["result"].is_null());
+    assert_eq!(
+        expired["reply"]["reason"],
+        "the use was performed, and its output can no longer be released"
+    );
     let refused = curl(config, &short, space, second, 1).await;
     assert_eq!(refused["outcome"], "policy-denied");
     answers.extend([expired, refused]);
@@ -682,7 +744,10 @@ pub async fn journey(
     .await;
     let again = curl(config, &one, space, first, 5).await;
     assert_eq!(again["reply"]["outcome"], "outcome-unknown");
-    assert_eq!(again["reply"]["reason"], "the use began, and how it ended is not on record");
+    assert_eq!(
+        again["reply"]["reason"],
+        "the use began, and how it ended is not on record"
+    );
     assert!(again["reply"]["result"].is_null());
     answers.push(again);
     assert_eq!(destination.seen.lock().unwrap().len(), calls + 1);
@@ -708,9 +773,15 @@ pub async fn journey(
     assert_eq!(lost["reply"]["outcome"], "outcome-unknown");
     let spent = curl(config, &late, space, second, 1).await;
     assert_eq!(spent["reply"]["outcome"], "secret-budget-exhausted");
-    assert_eq!(spent["reply"]["reason"], "the use ended in this definite failure");
+    assert_eq!(
+        spent["reply"]["reason"],
+        "the use ended in this definite failure"
+    );
     answers.push(spent);
-    assert_eq!(lost["reply"]["reason"], "the use was performed, and its output can no longer be released");
+    assert_eq!(
+        lost["reply"]["reason"],
+        "the use was performed, and its output can no longer be released"
+    );
     assert!(lost["reply"]["result"].is_null());
     let mismatch = post(config, &late, "secret.use", cancel(space, second, 1, 43)).await;
     assert_eq!(mismatch["reply"]["outcome"], "cas-conflict");
@@ -863,7 +934,11 @@ pub async fn refresh(mut env: super::Env) {
         release.send(()).unwrap();
     });
     let _ = late;
-    assert_eq!(custody.class(), Sc3, "older evidence undid a newer withdrawal");
+    assert_eq!(
+        custody.class(),
+        Sc3,
+        "older evidence undid a newer withdrawal"
+    );
     unmark(false);
     custody.refresh(endpoint, &client).await.unwrap();
     assert_eq!(custody.class(), Sc1);

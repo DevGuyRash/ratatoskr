@@ -408,12 +408,15 @@ impl<G: Gate + Send> ExternalSystem for Use<'_, G> {
         }
         match answer {
             Ok(answer) if answer.retry_ready => {
-                self.attempted.store(false, std::sync::atomic::Ordering::Release);
+                self.attempted
+                    .store(false, std::sync::atomic::Ordering::Release);
                 CallResult::NotSent
             }
             Ok(answer) => match answer.result {
                 UseResult::Done { output, .. } => CallResult::Done(response(output.to_vec())),
-                UseResult::Refused(outcome) => CallResult::Refused(response(outcome.to_string().into_bytes())),
+                UseResult::Refused(outcome) => {
+                    CallResult::Refused(response(outcome.to_string().into_bytes()))
+                }
             },
             Err(error) if matches!(error.outcome(), Outcome::OutcomeUnknown { .. }) => {
                 CallResult::Ambiguous(response(Vec::new()))

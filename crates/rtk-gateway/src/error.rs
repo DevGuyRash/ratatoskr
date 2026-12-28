@@ -28,7 +28,9 @@ impl From<rtk_sdk::SdkError> for Error {
         };
         let reason = match &e {
             rtk_sdk::SdkError::ClocksApart => rtk_sdk::CLOCKS_APART,
-            _ if matches!(e.outcome(), Outcome::OutcomeUnknown { .. }) => "whether the operation took effect is unknown",
+            _ if matches!(e.outcome(), Outcome::OutcomeUnknown { .. }) => {
+                "whether the operation took effect is unknown"
+            }
             _ => "endpoint refused",
         };
         Self {

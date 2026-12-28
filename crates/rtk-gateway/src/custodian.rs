@@ -42,7 +42,12 @@ struct Publication {
 
 impl Publication {
     fn new(identity: custodian::protocol::CustodianIdentity) -> Self {
-        Self { identity, digest: None, issued: 0, applied: 0 }
+        Self {
+            identity,
+            digest: None,
+            issued: 0,
+            applied: 0,
+        }
     }
 
     fn begin(&mut self) -> (u64, Option<[u8; 32]>) {
@@ -76,7 +81,11 @@ impl Separate {
         &self,
         call: custodian::protocol::GateCall,
         digest: Option<[u8; 32]>,
-    ) -> Result<(custodian::protocol::GateAnswer, Option<[u8; 32]>, custodian::protocol::CustodianIdentity)> {
+    ) -> Result<(
+        custodian::protocol::GateAnswer,
+        Option<[u8; 32]>,
+        custodian::protocol::CustodianIdentity,
+    )> {
         match &self.client {
             Transport::Remote(client) => {
                 let (answer, seen) = client
@@ -174,7 +183,9 @@ impl CustodianClient {
         };
         let (observation, _) = remote.standing().begin();
         let checked = Self::publication(remote, observation, endpoint, broker).await;
-        remote.standing().update(observation, checked.as_ref().ok().copied().flatten());
+        remote
+            .standing()
+            .update(observation, checked.as_ref().ok().copied().flatten());
         checked.map(drop)
     }
 
@@ -196,7 +207,8 @@ impl CustodianClient {
             }
             let pinned = &standing.identity;
             if identity.statement_key != pinned.statement_key
-                || (identity.custodian_key != pinned.custodian_key && !identity.earlier.contains(&pinned.custodian_key))
+                || (identity.custodian_key != pinned.custodian_key
+                    && !identity.earlier.contains(&pinned.custodian_key))
             {
                 return Err(Outcome::Fenced.into());
             }

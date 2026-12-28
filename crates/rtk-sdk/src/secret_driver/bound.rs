@@ -205,7 +205,11 @@ pub fn gateway_request(
 pub fn gateway_intent(input: &rtk_api::dto::SecretUseRequest) -> Result<[u8; 32]> {
     Ok(rtk_proto::tagged_digest(
         "ratatoskr.gateway.secret-intent/1",
-        &(input.handle, &input.use_name, crate::encode_json(&input.args)?),
+        &(
+            input.handle,
+            &input.use_name,
+            crate::encode_json(&input.args)?,
+        ),
     )?)
 }
 
@@ -221,7 +225,10 @@ pub async fn recorded(
         rtk_types::Outcome::OutcomeUnknown { reason: None },
         "the use was performed, and its output can no longer be released",
     );
-    if matches!(runner.standing(space, request).await, Ok(crate::EffectStanding::Done)) {
+    if matches!(
+        runner.standing(space, request).await,
+        Ok(crate::EffectStanding::Done)
+    ) {
         return completed;
     }
     let last = runner

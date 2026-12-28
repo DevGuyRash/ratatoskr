@@ -458,11 +458,17 @@ pub fn capability_constraints(
 }
 
 /// Effective signed lifetime including attenuation. This grants no rights.
-pub fn capability_expiry(token: &CapabilityToken, root: CapabilityRoot) -> Result<Timestamp, PolicyError> {
+pub fn capability_expiry(
+    token: &CapabilityToken,
+    root: CapabilityRoot,
+) -> Result<Timestamp, PolicyError> {
     Ok(passive_claims(token, root)?.expires)
 }
 
-fn passive_claims(token: &CapabilityToken, root: CapabilityRoot) -> Result<CapabilityClaims, PolicyError> {
+fn passive_claims(
+    token: &CapabilityToken,
+    root: CapabilityRoot,
+) -> Result<CapabilityClaims, PolicyError> {
     let biscuit = token.parse(root)?;
     let mut authorizer = AuthorizerBuilder::new()
         .set_limits(limits())

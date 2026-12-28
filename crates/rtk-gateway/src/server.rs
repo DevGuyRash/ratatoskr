@@ -258,6 +258,7 @@ impl Gateway {
             .render();
             let mut text = String::from_utf8_lossy(page.body()).into_owned();
             text.push_str("\nGateway API: POST /v1/operations/message.read with {\"message\": <MessageRef>}; POST /v1/operations/message.send with space, thread, text and idempotency_key. Claim and return work with /v1/operations/claim and /v1/operations/result. Poll /v1/operations/inbox, stream /v1/operations/inbox.watch, or use MCP at /mcp. Pass next_cursor back unchanged with the same filters, even on empty pages. A `withheld.` prefix means some mail awaits permission. Renewed mail can arrive after newer mail. Obtain a scoped credential from the operator; put it only in Authorization: Bearer. See /openapi.json for exact JSON schemas. R0 receives no content. No gateway delegate is woken. External tools remain X0.\n");
+            text.push_str("\nFor a granted handle, use MCP secret_use or POST /v1/operations/secret.use. Keep the same credential, request ID and arguments on retry. A new ID can repeat an action. Treat outcome-unknown as possibly completed and ask the operator to reconcile it. A policy denial on replay says nothing about the earlier action.\n");
             text.push_str(&format!("\nOperator: {}. Infrastructure: {}. The gateway operator holds the secret values used for delegates. The gateway operator, your fetch/model services and their logs can read responses. These services are outside Ratatoskr's control.\n",self.declaration.operator,self.declaration.infrastructure));
             return Ok(response(
                 200,
@@ -509,7 +510,9 @@ impl Gateway {
                     bound::gateway_request(digest, registration.principal, space, args.request)?;
                 let runner = rtk_sdk::EffectRunner::new(self.endpoint.clone());
                 let intent = bound::gateway_intent(&args)?;
-                self.endpoint.request_submission(space, request, intent).await?;
+                self.endpoint
+                    .request_submission(space, request, intent)
+                    .await?;
                 let error = match self.secret_use(auth, args, digest).await {
                     Ok(output) => return Ok(output),
                     Err(error) => error,
@@ -519,7 +522,11 @@ impl Gateway {
                 if !bound::begun(&runner, space, request).await {
                     return Err(error);
                 }
-                match self.endpoint.request_submission(space, request, intent).await {
+                match self
+                    .endpoint
+                    .request_submission(space, request, intent)
+                    .await
+                {
                     Ok(Some(_)) => {}
                     Ok(None) => return Err(error),
                     Err(e) if e.outcome() == Outcome::CasConflict => return Err(e.into()),
@@ -929,7 +936,11 @@ impl Gateway {
                 return Ok(response(202, "application/json", Vec::new()));
             }
             Some("tools/list") => {
-                let offered: Vec<_> = OPERATIONS.iter().map(|id| id.spec().mcp_name()).collect();
+                let mut offered: Vec<_> =
+                    OPERATIONS.iter().map(|id| id.spec().mcp_name()).collect();
+                if !auth.registration.gifts.is_empty() {
+                    offered.push(OperationId::SecretUse.spec().mcp_name());
+                }
                 let tools: Vec<_> = api::mcp_tools()
                     .into_iter()
                     .filter(|tool| offered.contains(&tool.name))
