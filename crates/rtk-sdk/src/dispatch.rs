@@ -310,13 +310,18 @@ pub(crate) fn enqueue(
     let mentioned = !history_only && mention_flag(ctx, record, sender, validated)?;
     let replied_to = match body.reply_to {
         Some(target) if target.space == record.space && !history_only => {
+            // A tombstone still identifies the author for this reply's notification
+            // (§6.7), but neither local flag may outlive the original (§11.9).
             let mine = receive::message(ctx.tx, target.space, target.seq)?
-                .is_some_and(|held| held.reference() == target && held.sender == me);
-            if mine && sender != me {
+                .filter(|held| held.reference() == target && held.sender == me);
+            let live = mine
+                .as_ref()
+                .is_some_and(receive::MessageRecord::has_content);
+            if live && sender != me {
                 let key = seq_key(target.space, target.seq);
                 ctx.tx.put(kind::ANSWERED, &key, &message)?;
             }
-            let consented = mine
+            let consented = mine.is_some()
                 && notification_consent(
                     ctx,
                     record,
@@ -326,7 +331,7 @@ pub(crate) fn enqueue(
                 )?
                 .is_allow()
                 && reply_flag(ctx, sender, target)?;
-            if consented {
+            if live && consented {
                 ctx.tx.put(
                     kind::REPLIED_TO,
                     &seq_key(target.space, target.seq),

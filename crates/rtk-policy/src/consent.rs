@@ -790,7 +790,8 @@ pub fn default_consent(
     }
 }
 
-fn rule_live(rule: &ConsentRule, now: Timestamp) -> bool {
+/// Whether the rule is in force at the decision time, including its final instant.
+pub fn rule_live(rule: &ConsentRule, now: Timestamp) -> bool {
     match rule.expiry() {
         Some(expiry) => now <= expiry,
         None => rule.decision() != ConsentDecision::Allow,

@@ -183,6 +183,10 @@ pub struct ControllerTrace {
     pub controller_set: Rce<rtk_proto::ControllerSet>,
     #[schemars(with = "Vec<Via<ProposalId>>")]
     pub pending: Vec<ProposalId>,
+    /// Consent changes in force whose text this device cannot read yet.
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<ProposalId>>")]
+    pub unread_consent: Vec<ProposalId>,
     #[schemars(
         description = "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
     )]
@@ -223,6 +227,9 @@ pub struct PreflightRequest {
 /// Advisory, side-effect-free assessment of a named snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PreflightResult {
+    /// In the proposed action's space, by guarantee and condition. Null means unobserved.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub conditions: rtk_labels::guarantees::GuaranteeStates,
     /// Observations missing from this answer. Empty histories do not establish absence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown: Vec<String>,

@@ -60,6 +60,10 @@ pub struct HoldingTransport<T> {
 }
 /// The space `frame` tells of something sequenced in.
 fn sequenced_in(frame: &rtk_proto::Frame) -> Option<rtk_types::SpaceId> {
+    // The end of a cursor page cannot overtake its withheld deliveries.
+    if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
+        return Some(end.space);
+    }
     let accepted = frame.open::<rtk_proto::SendAccepted>();
     let annotation = accepted.map(|accepted| accepted.annotation).or_else(|_| {
         frame

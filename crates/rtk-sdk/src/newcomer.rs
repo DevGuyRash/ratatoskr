@@ -172,7 +172,7 @@ struct State {
     admissions: BTreeMap<DeviceId, Admission>,
     /// Last sequenced derivative decisions, including withdrawals (§12.9).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    derivatives: BTreeMap<PrincipalId, rtk_policy::ConsentProjection>,
+    derivatives: BTreeMap<PrincipalId, crate::derivation::Proof>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     bridge_admissions: BTreeMap<DeviceId, crate::let_in::Binding>,
     /// The bridges attached to the space, and those whose attachment ended before its expiry.
@@ -325,7 +325,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         #[cfg(not(feature = "calls"))]
         calls: None,
         admissions: admissions(ctx.tx, space)?,
-        derivatives: crate::derivation::projections(ctx.tx, space)?,
+        derivatives: crate::derivation::projections(ctx, space)?,
         bridge_admissions: crate::let_in::bindings(ctx.tx, space)?,
         bridges: crate::bridge_approval::held(ctx.tx, space)?,
         statement: record.policy_statement,
@@ -361,7 +361,7 @@ pub(crate) fn restore(ctx: &mut Ctx<'_>, space: SpaceId, cut: &Cut) -> Result<()
     install(ctx, space, &cut.state)?;
     crate::bridge_approval::restore(ctx.tx, space, &cut.state.bridges)?;
     crate::let_in::restore(ctx.tx, space, &cut.state.bridge_admissions)?;
-    crate::derivation::restore(ctx.tx, space, &cut.state.derivatives)?;
+    crate::derivation::restore(ctx, space, &cut.state.derivatives)?;
     #[cfg(feature = "calls")]
     crate::calls::restore(ctx.tx, space, &cut.call)?;
     Ok(())
@@ -519,7 +519,7 @@ pub(crate) fn epoch_started(
     crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;
     crate::bridge_approval::follow(ctx, space, &group.members, (seq, at))?;
-    crate::permission::follow_roster(ctx, space, own, &group.members, removes)?;
+    crate::permission::follow_roster(ctx, space, own, &group.members, removes, at)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members, removes)?;
     let digest = capture(ctx, space)?.digest()?;
@@ -601,9 +601,10 @@ pub(crate) fn projected_size(
     let mut state = capture(ctx, space)?;
     let candidate = &admission.certificate.statement;
     if let Some(id) = admission.bridge {
-        state
-            .bridge_admissions
-            .insert(candidate.device, crate::let_in::Binding::new(id));
+        state.bridge_admissions.insert(
+            candidate.device,
+            crate::let_in::Binding::at_add(ctx.tx, space, candidate.device, id)?,
+        );
     }
     let mut roster = space::roster(ctx, space)?;
     roster.retain(|member| member.device != candidate.device);
@@ -762,23 +763,23 @@ pub(crate) fn accept(
     // decision with the time of the Welcome. A device that missed a control can have refused a
     // decision for want of it, and then holds an older value under that decision's generation.
     let missed = missed::any(ctx.tx, space)?;
-    for (author, projection) in &state.derivatives {
+    for (author, proof) in &state.derivatives {
+        let projection = &proof.narrow;
         if (projection.space, projection.principal) != (space, *author)
             || projection.cg == 0
             || projection.published_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
         {
             return Err(Outcome::HeaderMismatch.into());
         }
-        let key = rtk_codec::to_vec(&(space, *author))?;
-        if let Some(old) = crate::derivation::projection(ctx.tx, space, *author)?
+        if let Some(old) = crate::derivation::recorded_projection(ctx.tx, space, *author)?
             && (old.cg > projection.cg
                 || (old.cg == projection.cg
-                    && old != *projection
+                    && crate::derivation::snapshot(ctx, old)? != *proof
                     && !(missed && *author != ctx.principal()?)))
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        ctx.tx.put(crate::derivation::CONSENT, &key, projection)?;
+        crate::derivation::inherit(ctx, proof)?;
     }
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     install(ctx, space, &state)?;

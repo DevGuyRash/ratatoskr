@@ -234,11 +234,12 @@ pub(crate) fn record(
 /// A sequenced claim-related state change on a request (`claim`, `renew`, `decline`): the
 /// broker fenced it, so the sequence order decides which claim is current.
 pub(crate) fn apply_claim(
-    tx: &Tx<'_>,
+    ctx: &crate::endpoint::Ctx<'_>,
     header: &PublicHeader,
     principal: PrincipalId,
     at: Timestamp,
 ) -> Result<()> {
+    let tx = ctx.tx;
     let Some(change) = header.claimed_state_change else {
         return Ok(());
     };
@@ -261,6 +262,12 @@ pub(crate) fn apply_claim(
                     expires_at: Some(expires()?),
                 });
                 crate::delegate::claimed(tx, header)?;
+                crate::quorum::observe(
+                    ctx,
+                    header.space,
+                    crate::QuorumTarget::Request(header.request_id),
+                    principal,
+                )?;
             }
         }
         StateChange::Renew | StateChange::RenewFor(_) => {

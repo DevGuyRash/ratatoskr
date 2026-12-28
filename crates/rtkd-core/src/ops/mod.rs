@@ -465,6 +465,7 @@ async fn dispatch_scoped(
                         | OperationId::BridgeProposals
                         | OperationId::ApprovalList
                         | OperationId::NotifyList
+                        | OperationId::StateList
                         | OperationId::NoticeList
                         | OperationId::SubscriptionList
                         | OperationId::QuorumList
@@ -499,6 +500,7 @@ async fn dispatch_scoped(
         context
     };
     use OperationId::*;
+    withdrawal::local(&context, &request).await?;
     if matches!(operation, ProposalGet | Confirm)
         && let Some(answer) = secret::ceremony(operation, &request, context.clone()).await?
     {
@@ -759,8 +761,8 @@ async fn dispatch_scoped(
             apart(move || transfer::dispatch(operation, request, context))
         }
         SecurityAnswer => apart(move || security::dispatch(operation, request, context)),
-        StateRead | StateWrite | StateWriters | StateHistory | StateWatch | Evidence | Explain
-        | Preflight | Rehearse | Pair => {
+        StateList | StateRead | StateWrite | StateWriters | StateHistory | StateWatch
+        | Evidence | Explain | Preflight | Rehearse | Pair => {
             apart(move || diagnostics::dispatch(operation, request, context))
         }
     };
@@ -883,6 +885,10 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        member_classes: info.member_classes.iter().map(|row| rtk_api::dto::MemberClassView {
+            principal: row.principal, device: row.device, endpoint_reach: row.endpoint_reach,
+            declared_enforcement: row.declared_enforcement, declared_wake_tier: row.declared_wake_tier,
+        }).collect(),
         template_policy: Some(info.template_policy.clone()),
         label_text: info.label_text.clone(),
         space: info.space,

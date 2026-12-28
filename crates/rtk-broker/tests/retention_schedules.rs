@@ -1191,6 +1191,7 @@ where
     owner.close().await;
     seed.stop().await;
 
+    common::carry_tenure(&env.path(&setup.state), &env.path("scanner"));
     let primary = Counting::new(primary);
     let scanner = env
         .run(
@@ -1205,6 +1206,7 @@ where
         )
         .await
         .unwrap();
+    common::carry_tenure(&env.path("scanner"), &env.path(&Stores::main(env).state));
     let other = env
         .start(Start {
             clock: Some(Arc::new(ManualClock::new(start))),

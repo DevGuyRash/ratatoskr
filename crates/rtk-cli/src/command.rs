@@ -1113,6 +1113,12 @@ simple_group!(AuthorityCommand { Get => AuthorityGet, Set => AuthoritySet });
 simple_group!(CapabilityCommand { Withdraw => CapabilityWithdraw });
 #[derive(Subcommand, Debug)]
 pub enum ConsentCommand {
+    /// Start consent anew without standing allowances. Read the proposed rules,
+    /// then repeat with the displayed code to sign them.
+    Reset {
+        #[arg(long)]
+        code: Option<String>,
+    },
     /// Show what this agent accepts, and approve it for another 90 days with the printed code.
     Review {
         #[arg(long)]
@@ -1160,7 +1166,7 @@ impl From<WidenTo> for rtk_proto::DerivativeValue {
 impl ConsentCommand {
     fn operation(&self) -> OperationId {
         match self {
-            Self::Review { .. } => OperationId::ConsentReplace,
+            Self::Review { .. } | Self::Reset { .. } => OperationId::ConsentReplace,
             Self::Block { .. } => OperationId::ConsentNarrow,
             Self::Widen { .. } | Self::AllowPull { .. } => OperationId::ConsentLoosen,
             Self::Operation(command) => command.request().0,
@@ -1169,7 +1175,7 @@ impl ConsentCommand {
 }
 simple_group!(ConsentOperation { BrokerFilter => ConsentBrokerFilter, List ("ls") => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, Publish => ConsentPublish, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
-simple_group!(StateCommand { Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
+simple_group!(StateCommand { List => StateList, Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
 simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
 #[derive(Subcommand, Debug)]
@@ -3567,6 +3573,10 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Authority { command } => generic(operation, command.request().1).map(Some),
         Command::Capability { command } => generic(operation, command.request().1).map(Some),
         Command::Consent { command } => match command {
+            ConsentCommand::Reset { code } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Reset { code },
+            ))),
             ConsentCommand::Review { code } => Ok(Some(consent_step(
                 operation,
                 rtkd_core::consent::Step::Review { code },
@@ -4249,6 +4259,14 @@ async fn warn_expiring(client: &SurfaceClient) {
 fn emit_line(value: impl AsRef<str>) {
     let mut stdout = io::stdout().lock();
     let _ = writeln!(stdout, "{}", value.as_ref());
+}
+
+fn malformed_arguments(operation: OperationId, bytes: &[u8]) -> String {
+    let help = expected_arguments(operation);
+    match operation.spec().invalid_argument_path(bytes) {
+        Some(path) => format!("Check the argument at {path:?} (JSON Pointer). {help}"),
+        None => help,
+    }
 }
 
 /// What `--args` of an operation takes, for somebody whose arguments the daemon refused.
@@ -5215,7 +5233,7 @@ where
         if let Err(error) = result {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
             let reason = match error {
-                SurfaceError::Malformed => expected_arguments(operation),
+                SurfaceError::Malformed => malformed_arguments(operation, &invocation.arguments),
                 _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&reason));
@@ -5341,7 +5359,9 @@ where
                     format!("The paste was not confirmed in time. {PASTE_UNFINISHED}")
                 }
                 _ if paste => format!("{error}. {PASTE_UNFINISHED}"),
-                (SurfaceError::Malformed, _) => expected_arguments(operation),
+                (SurfaceError::Malformed, _) => {
+                    malformed_arguments(operation, &invocation.arguments)
+                }
                 (SurfaceError::DaemonDied, _) => error.to_string(),
                 (_, OperationId::Up) => format!(
                     "{error}. The installation is not finished: `rtk up` goes on where it stopped"

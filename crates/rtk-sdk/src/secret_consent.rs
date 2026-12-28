@@ -137,22 +137,15 @@ fn consents(
     let mut world = crate::consent::world(ctx, record, sender, thread)?;
     world.secret_class = Some(if sealed_to_me { "S2" } else { "S1" }.to_owned());
     world.secret_contained = sealed_to_me && uses.iter().any(|(_, class)| contained(*class));
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
-    let mut policy = policy.unwrap_or_default();
+    let mut rules = crate::consent::for_decision(ctx)?;
+    let policy = rules.policy.get_or_insert_with(Default::default);
     policy.own_org = policy.own_org.or(Some(identity.credential.statement.org));
     if own {
         // Another device of this principal sealing to this one is the principal's own act: only
         // its own rule against that refuses it.
         policy.contained_secret_principals.insert(sender);
     }
-    let result = rtk_policy::evaluate_private_consent(
-        ctx.now,
-        manifest.as_ref(),
-        ConsentAction::Secrets,
-        &world,
-        identity.credential.statement.kind,
-        Some(&policy),
-    );
+    let result = rules.evaluate(ctx, ConsentAction::Secrets, &world, own)?;
     if result.is_allow() || own && matches!(result, rtk_policy::ConsentResult::Ask) {
         Ok(())
     } else {

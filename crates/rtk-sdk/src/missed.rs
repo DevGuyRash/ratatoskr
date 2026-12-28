@@ -15,8 +15,8 @@
 //! * **A control it read and cannot judge counts as one it lacks.** That is a grant where it may lack
 //!   an earlier certificate of the issuing device ([`lacks_key_of`]): one from before that member could
 //!   restrict anybody is no hole. Everything else that rights follow from is one. A wider consent to
-//!   derivatives counts as lacking too, where the controllers known here did not sign it: the members
-//!   may have read of others, and its author's last consent is of the state. So as long as there
+//!   derivatives that the controllers known here did not sign is no gap: the state holds the decision
+//!   with what counts until it is verified, the same for everybody. So as long as there
 //!   is no hole, this device knows everybody's rights as the members do, but for the two cases that the
 //!   notes name under *Limits*. What somebody without a right sends is void whatever is missing, and
 //!   holds up nobody.

@@ -1389,13 +1389,22 @@ async fn shared_wake_budget(env: Env) {
             .await
             .unwrap()
         };
-        let mut client = Client::connect(broker.addr, &env.ca, device).await;
-        send_text(&mut client, space, 1, b"load actor").await;
+        let client = Client::connect(broker.addr, &env.ca, device).await;
         (broker, client)
     };
-    // Neither contender should reuse the setup broker’s older tenure marker.
-    let ((a, mut first), (b, mut second)) =
-        tokio::join!(load("first-state", &owner), load("other-state", &sibling));
+    // Transfer the journal tenure in order. The two space actors still race at the
+    // barrier before either can advance the space generation.
+    common::carry_tenure(
+        &env.path(&Stores::main(&env).state),
+        &env.path("first-state"),
+    );
+    let (a, mut first) = load("first-state", &owner).await;
+    common::carry_tenure(&env.path("first-state"), &env.path("other-state"));
+    let (b, mut second) = load("other-state", &sibling).await;
+    tokio::join!(
+        send_text(&mut first, space, 1, b"load actor"),
+        send_text(&mut second, space, 1, b"load actor")
+    );
 
     // Reverse the winner in the next budget window to exercise both caches.
     for (via_first, elapsed_ms, granted) in [
@@ -1440,6 +1449,10 @@ async fn another_broker(env: Env) {
         state: "other-state".into(),
         ..Stores::main(&env)
     };
+    common::carry_tenure(
+        &env.path(&Stores::main(&env).state),
+        &env.path(&stores.state),
+    );
     let telling = env.start_with(&stores, env.seed, start(), None).await;
     let owner_id = env.org.identity();
     let member_id = env.org.identity();

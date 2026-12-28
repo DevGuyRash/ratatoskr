@@ -539,6 +539,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     vectors.push(("legacy-identity-log", legacy));
     let progress = Signed::sign(
         IdentityLogProgress {
+            read_at: None, // The original signed shape must still round-trip.
             principal: s.principal,
             after: 5,
             through: 9,

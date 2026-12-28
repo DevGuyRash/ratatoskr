@@ -112,6 +112,18 @@ pub struct UnreadPage {
     pub fresh: bool,
 }
 
+/// A bounded request briefing with counts for the rest (§11.7).
+#[derive(Default)]
+pub struct OpenRequestPage {
+    pub items: Vec<OpenRequest>,
+    /// Eligible requests beyond the limit with readable constraints.
+    pub omitted: usize,
+    /// Restrictions counted once per omitted request they apply to.
+    pub omitted_constraints: usize,
+    /// Additional omitted requests whose constraints are unknown.
+    pub unreadable: usize,
+}
+
 /// A request this principal is asked to execute that has not ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenRequest {
@@ -230,6 +242,16 @@ pub(crate) fn joined(
     else {
         return Ok(None);
     };
+    // The message remains unread. A withdrawn optional join gives it
+    // no extra wake authority, even when it arrived before withdrawal.
+    if crate::receive::verdict(crate::withdrawal::require_named(
+        tx,
+        rtk_types::capabilities::WAKE_JOIN,
+    ))?
+    .is_err()
+    {
+        return Ok(None);
+    }
     let waits = at_arrival == taken(tx, message.space)?
         && tx.get::<Option<WakeTier>>(UNREAD, &key)? == Some(None)
         && !load(tx)?.is_some_and(|run| run.shown.contains(&message));
@@ -403,6 +425,22 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         let member = roster.iter().find(|member| member.device == device);
         if issued_by_member(ctx, *message, device, member, &receipt)? {
             ctx.tx.put(RECEIPT_SEEN, &row, &receipt)?;
+            if matches!(
+                receipt.statement.kind(),
+                ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon
+            ) && let Some(principal) = member
+                .map(|m| m.principal)
+                .or(crate::facts::principal_of(ctx.tx, device)?)
+                && receive::message(ctx.tx, message.space, message.seq)?
+                    .is_some_and(|held| held.has_content())
+            {
+                crate::quorum::observe(
+                    ctx,
+                    message.space,
+                    crate::QuorumTarget::Message(*message),
+                    principal,
+                )?;
+            }
             crate::contact::heard(ctx, message.space, device, message.seq)?;
         } else {
             tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
@@ -845,13 +883,15 @@ impl Endpoint {
 
     /// Requests addressed to this principal whose handling has not ended, at most `limit`.
     pub async fn open_requests(&self, limit: usize) -> Result<Vec<OpenRequest>> {
+        Ok(self.open_request_page(limit).await?.items)
+    }
+
+    /// The bounded briefing rows and the number of eligible rows left out.
+    pub async fn open_request_page(&self, limit: usize) -> Result<OpenRequestPage> {
         self.run(move |ctx| {
             let me = ctx.principal()?;
-            let mut open = Vec::new();
+            let mut page = OpenRequestPage::default();
             for (space, request) in crate::handling::unfinished(ctx)? {
-                if open.len() >= limit {
-                    break;
-                }
                 let Some(held) = crate::request::load(ctx.tx, space, request)? else {
                     continue;
                 };
@@ -867,7 +907,19 @@ impl Endpoint {
                 {
                     continue;
                 }
-                open.push(OpenRequest {
+                if page.items.len() >= limit {
+                    match receive::verdict(crate::safety::constraints(ctx, space, request))? {
+                        Ok(inherited) => {
+                            page.omitted += 1;
+                            page.omitted_constraints = page
+                                .omitted_constraints
+                                .saturating_add(inherited.as_set().len());
+                        }
+                        Err(_) => page.unreadable += 1,
+                    }
+                    continue;
+                }
+                page.items.push(OpenRequest {
                     space,
                     request,
                     message: held.message(),
@@ -879,7 +931,7 @@ impl Endpoint {
                     }),
                 });
             }
-            Ok(open)
+            Ok(page)
         })
         .await
     }
@@ -887,14 +939,33 @@ impl Endpoint {
     /// Current values of the registers written in threads this principal follows, at most
     /// `limit` (§6.13, §11.7).
     pub async fn followed_registers(&self, limit: usize) -> Result<Vec<FollowedRegister>> {
+        Ok(self.followed_register_page(limit).await?.0)
+    }
+
+    /// The bounded briefing rows and the number of eligible rows left out.
+    pub async fn followed_register_page(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<FollowedRegister>, usize)> {
+        self.followed_register_slice(None, 0, limit).await
+    }
+
+    /// The same followed rows as the briefing, starting at a caller's page offset.
+    pub async fn followed_register_slice(
+        &self,
+        space: Option<SpaceId>,
+        mut offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<FollowedRegister>, usize)> {
         self.run_changed(move |ctx| {
             let me = ctx.principal()?;
+            let mut omitted = 0;
             let mut followed = Vec::new();
             for record in briefed_spaces(ctx)? {
+                if space.is_some_and(|id| id != record.space) {
+                    continue;
+                }
                 for register in crate::ops::register_names(ctx.tx, record.space)? {
-                    if followed.len() >= limit {
-                        return Ok(followed);
-                    }
                     let Ok(Some(current)) =
                         crate::ops::current_register(ctx, record.space, &register)?
                     else {
@@ -905,6 +976,14 @@ impl Endpoint {
                     };
                     let thread = held.header.statement.thread;
                     if crate::ops::subscribed(ctx.tx, record.space, thread, me)? {
+                        if offset > 0 {
+                            offset -= 1;
+                            continue;
+                        }
+                        if followed.len() >= limit {
+                            omitted += 1;
+                            continue;
+                        }
                         followed.push(FollowedRegister {
                             space: record.space,
                             thread,
@@ -915,7 +994,7 @@ impl Endpoint {
                     }
                 }
             }
-            Ok(followed)
+            Ok((followed, omitted))
         })
         .await
     }
