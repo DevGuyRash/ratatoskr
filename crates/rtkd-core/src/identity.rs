@@ -178,6 +178,16 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     {
         tracing::warn!(target: "rtk_service", %error, "the organization did not declare this device");
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if custodian_published
+        && let Some(peer) = runtime.installed_custodian()
+        && peer.checks_keys()
+        && let Err(error) = crate::custody::CustodianPeer::Service(peer.clone())
+            .provision(runtime)
+            .await
+    {
+        tracing::debug!(%error, "custodian rotation awaits the certifying device's declaration");
+    }
     if !own_authority {
         register_recovery(runtime).await;
     }
@@ -2038,9 +2048,17 @@ pub(crate) async fn enroll_link(
             };
             let (handover, note) = if own_device {
                 let (handover, note) = crate::recovery::admitted(runtime, &approval).await?;
-                (Some(handover), format!("{ANNOUNCED} {note}"))
+                (
+                    Some(handover),
+                    format!("{ANNOUNCED} {} {note}", crate::recovery::BLOCKS_GONE),
+                )
             } else {
-                (None, ANNOUNCED.to_owned())
+                (
+                    None,
+                    format!(
+                        "{ANNOUNCED} Tell the person recovering this account that if they have neither another device nor a backup, their blocks are gone. People they blocked can reach them again. They can restore a backup or block those people again with `rtk consent block`."
+                    ),
+                )
             };
             completed(
                 operation,

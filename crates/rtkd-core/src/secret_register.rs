@@ -34,20 +34,21 @@ pub(crate) async fn win(
     space: SpaceId,
     passport: &rtk_proto::Signed<rtk_proto::UseRequest>,
 ) -> Result<()> {
-    struct Transport<'a, G>(&'a G);
-    impl<G: crate::bound_use::UseGate> rtk_sdk::secret_driver::Gate for Transport<'_, G> {
-        async fn ask(
-            &self,
-            call: rtk_custodian::protocol::GateCall,
-        ) -> rtk_sdk::Result<rtk_custodian::protocol::GateAnswer> {
-            use rtk_types::HasOutcome;
-            self.0
-                .ask(call)
-                .await
-                .map_err(|error| error.outcome().into())
-        }
-    }
     register::win(endpoint, client, &Transport(gate), space, passport)
         .await
         .map_err(domain)
+}
+
+pub(crate) struct Transport<'a, G>(pub(crate) &'a G);
+impl<G: crate::bound_use::UseGate> rtk_sdk::secret_driver::Gate for Transport<'_, G> {
+    async fn ask(
+        &self,
+        call: rtk_custodian::protocol::GateCall,
+    ) -> rtk_sdk::Result<rtk_custodian::protocol::GateAnswer> {
+        use rtk_types::HasOutcome;
+        self.0
+            .ask(call)
+            .await
+            .map_err(|error| error.outcome().into())
+    }
 }

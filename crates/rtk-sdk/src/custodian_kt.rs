@@ -113,7 +113,15 @@ impl Endpoint {
         conformance: [u8; 32],
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            if own(ctx)?.is_some_and(|held| {
+            let last = own(ctx)?;
+            if last.as_ref().is_some_and(|held| {
+                held.statement_key == statement_key && held.earlier.contains(&custodian_key)
+            }) {
+                return Err(crate::SdkError::outcome_error(
+                    rtk_types::Outcome::PolicyInputStale,
+                ));
+            }
+            if last.is_some_and(|held| {
                 held.conformance == conformance
                     && held.statement_key == statement_key
                     && held.earlier == earlier

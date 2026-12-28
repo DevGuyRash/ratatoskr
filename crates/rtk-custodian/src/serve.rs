@@ -268,6 +268,10 @@ async fn serve_gate(
 pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
+        // Remote maintenance requires the separate transport's class and publication checks.
+        GateCall::BackupCustody { .. } | GateCall::RotateCustodian { .. } => {
+            GateAnswer::Refused(Outcome::CapabilityAbsent)
+        }
         GateCall::CancelGeneration { attempt, ext_key } => {
             if custodian.inner.generations.interrupt(attempt, ext_key) {
                 GateAnswer::Done
@@ -275,6 +279,30 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                 GateAnswer::Refused(Outcome::NotFound)
             }
         }
+        GateCall::Feed { handle } => custodian
+            .feed_query(handle, false)
+            .await
+            .unwrap_or_else(refused),
+        GateCall::RefreshFeed { handle } => custodian
+            .feed_query(handle, true)
+            .await
+            .unwrap_or_else(refused),
+        GateCall::ApplyFeed {
+            handle,
+            snapshot,
+            admission,
+        } => custodian
+            .apply_feed(handle, snapshot, admission)
+            .await
+            .unwrap_or_else(refused),
+        GateCall::Redeliver { id, next, proof } => custodian
+            .redeliver(id, next, proof.as_deref())
+            .await
+            .map_or_else(refused, GateAnswer::Redelivered),
+        GateCall::Delivered { receipt, proof } => custodian
+            .delivered(&receipt, proof.as_deref())
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::PreflightReserve(call) => custodian
             .preflight_reserve(*call)
             .await
@@ -323,6 +351,14 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Use(call) => GateAnswer::Use(custodian.use_secret(*call).await),
+        GateCall::ActivatedGrants {
+            space,
+            policy,
+            grants,
+        } => custodian
+            .record_activation(space, &policy, &grants)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::RecordGrant(call) => custodian
             .record_controller_grant(*call)
             .await
@@ -348,7 +384,7 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                 .await
                 .map_or_else(refused, |(child, transferred, ledger)| {
                     GateAnswer::Relayed {
-                        child,
+                        child: Box::new(child),
                         transferred,
                         ledger,
                     }
@@ -371,12 +407,20 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .burn(handle)
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::FinishImport { handle, generation } => custodian
+            .finish_import(handle, generation)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Retire { handle, generation } => custodian
             .retire(handle, generation)
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Explain { handle } => custodian
-            .explain(handle)
+            .explain_page(handle, None)
+            .await
+            .map_or_else(refused, GateAnswer::Explained),
+        GateCall::ExplainPage { handle, after } => custodian
+            .explain_page(handle, Some(after))
             .await
             .map_or_else(refused, GateAnswer::Explained),
         GateCall::AdapterClasses { operations } => {
@@ -409,14 +453,75 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                     .collect(),
             )
         }
+        GateCall::RelayCopy { principal, lookup } => custodian
+            .read(|state, _| {
+                let saved = &state.issuance.relays;
+                let copy = match lookup {
+                    crate::protocol::RelayLookup::Request(id) => saved.get(&(principal, id)),
+                    crate::protocol::RelayLookup::Entry(seq) => saved
+                        .iter()
+                        .find(|((owner, _), item)| *owner == principal && item.seq == seq)
+                        .map(|(_, item)| item),
+                };
+                Ok(GateAnswer::RelayCopy(copy.cloned().map(Box::new)))
+            })
+            .await
+            .unwrap_or_else(refused),
+        GateCall::Unposted { principal, after } => {
+            if after == 0
+                && let Err(error) = custodian.prune_deliveries().await
+            {
+                return refused(error);
+            }
+            custodian
+                .read(|state, _| {
+                    crate::lifecycle::ledger_page(
+                        state
+                            .unposted
+                            .range(after..)
+                            .filter(|(_, owner)| **owner == principal)
+                            .filter_map(|(seq, _)| state.ledger.get(seq)),
+                    )
+                })
+                .await
+                .map_or_else(refused, GateAnswer::Ledger)
+        }
+        GateCall::Queued {
+            principal,
+            sequences,
+        } => custodian
+            .transact(|txn, _| {
+                for seq in &sequences {
+                    if txn.unposted(seq) == Some(&principal) {
+                        txn.remove_unposted(*seq);
+                        // Ledger publication says nothing about delivery of
+                        // the separate relay message. Keep its retry payload.
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Ledger { handle, after } => custodian
             .ledger(handle, after)
             .await
             .map_or_else(refused, GateAnswer::Ledger),
+        GateCall::RetireExchange {
+            principal,
+            handle,
+            ext_key,
+        } => custodian
+            .retire_exchange(principal, handle, ext_key)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Attempted { principal, ext_key } => custodian
             .attempt_report(principal, ext_key)
             .await
             .map_or_else(refused, GateAnswer::Attempted),
+        GateCall::VQuorum => custodian
+            .v_quorum()
+            .await
+            .map_or_else(refused, GateAnswer::VQuorum),
         GateCall::Conformance => custodian
             .statement()
             .map_or_else(refused, GateAnswer::Conformance),

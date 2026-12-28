@@ -227,8 +227,8 @@ pub struct LinkView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
     pub enroll_problem: Option<rtk_types::Outcome>,
-    /// For a ticket link of this endpoint's: this endpoint ended it by itself, because more devices
-    /// had to be turned away than a link can keep out. Its URL is with people it was not meant for.
+    /// This endpoint recorded an automatic revocation because the link could not bar another
+    /// device. Reaching the limit does not prove that the URL leaked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leaked: bool,
 }
@@ -478,6 +478,16 @@ pub struct SecretBackupView {
     pub backup: Rce<rtk_proto::CustodyBackup>,
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub secrets: Vec<SecretHandleId>,
+    /// Principals with at least one secret in this backup.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub included_principals: Vec<PrincipalId>,
+    /// Principals with at least one secret left out, even if others were included.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub omitted_principals: Vec<PrincipalId>,
+    /// Handles left out, including unreadable records and partitioned slices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<SecretHandleId>>")]
+    pub omitted_secrets: Vec<SecretHandleId>,
 }
 
 /// Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,

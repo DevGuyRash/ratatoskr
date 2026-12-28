@@ -379,6 +379,9 @@ pub(crate) fn authority_registry(ctx: &Ctx<'_>, op: &str) -> Result<rtk_policy::
 
 pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()> {
     let delegate = ctx.delegate.as_ref().ok_or(Outcome::PolicyDenied)?;
+    if delegate.bearer {
+        crate::withdrawal::require_named(ctx.tx, "reach.r1")?;
+    }
     if delegate.bearer && delegate.holder != ctx.inner.keys().verifying_key() {
         return Err(Outcome::PolicyDenied.into());
     }

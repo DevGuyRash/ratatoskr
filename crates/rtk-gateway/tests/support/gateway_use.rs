@@ -221,6 +221,7 @@ async fn give(
             production: false,
         },
         recipients: vec![Recipient {
+            device: Some(recipient.device),
             principal: recipient.principal,
             agent: false,
             custodian: key.into(),
@@ -271,6 +272,25 @@ async fn give(
     .unwrap()
     .token()
     .to_bytes();
+    let deciding = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let approval = custodian::ingest::CreationApproval {
+        confirmation: rtk_proto::Signed::sign(
+            rtk_proto::CeremonyConfirmation {
+                proposal: rtk_types::ProposalId::from_bytes([id; 16]),
+                class: rtk_proto::CeremonyClass::SecretActivation,
+                decision: rtk_proto::CeremonyDecision::Confirm,
+                rendered: custodian::ingest::activation_grant_digest(&policy, &[]),
+                channel: rtk_proto::CeremonyChannel::SeparateDevice,
+                device: rtk_types::DeviceId::from_bytes([id; 16]),
+                confirmed_at: now,
+            },
+            &deciding,
+        )
+        .unwrap(),
+        device_key: deciding.verifying_key(),
+        grants: vec![],
+        delivery: Default::default(),
+    };
     let request = IngestRequest {
         space,
         display_name: "CI runner".into(),
@@ -278,6 +298,7 @@ async fn give(
         origin: IngestOrigin::Generate,
         declared_entropy_bits: Some(256),
         policy: custodian::PolicyBundle {
+            pair: None,
             policy,
             root: None,
             relays: vec![],
@@ -297,7 +318,12 @@ async fn give(
     };
     let IngestAnswer::Sealed { mut payload, .. } = remote
         .creator
-        .generate(&context, request, GenerateSpec::Token { bytes: 32 })
+        .generate_confirmed(
+            &context,
+            request,
+            GenerateSpec::Token { bytes: 32 },
+            Some(&approval),
+        )
         .await
     else {
         panic!("member could not seal gift")
@@ -536,6 +562,10 @@ pub async fn journey(
         .filter(|entry| entry.statement.event == custodian::LedgerEvent::Use)
         .collect();
     assert_eq!(uses.len(), 1);
+    assert_eq!(
+        uses[0].statement.readers,
+        [sender.principal, member.principal].into_iter().collect()
+    );
     assert_eq!(uses[0].statement.on_behalf_of, Some(a));
     assert!(uses[0].statement.attempt.is_some());
     assert_eq!(

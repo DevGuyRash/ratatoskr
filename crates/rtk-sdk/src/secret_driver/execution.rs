@@ -1,7 +1,7 @@
 //! Gateway bound uses through the endpoint effect runner (§7.11, §10.2, §17.4).
-use super::{Delivery, Gate, bound, domain, queue_record, register};
+use super::{Delivery, Gate, bound, domain, queue_ledger, register};
 use crate::{
-    BrokerClient, CallResult, DelegateScope, EffectOutcome, EffectPermit, EffectRunner, Endpoint,
+    BrokerClient, CallResult, DelegateScope, EffectPermit, EffectRunner, Endpoint,
     ExternalDeclaration, ExternalResponse, ExternalSystem, KtSource, LookupAnswer, Result,
     SdkError, SecretGift,
 };
@@ -77,7 +77,7 @@ impl Endpoint {
         {
             return Err(Outcome::NotFound.into());
         }
-        broker.refresh_authority().await?;
+        broker.refresh_secret_authority(space).await?;
         self.require_secret_standing(gift).await?;
         let delivery = self.gateway_secret(space, handle).await?;
         if delivery.gift != gift {
@@ -204,6 +204,9 @@ impl Endpoint {
                 broker
                     .wait_accepted(outbox, Duration::from_secs(30))
                     .await?;
+                if !bound::approved(self, broker, space, request).await? {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 let claimed = runner.claim(broker, space, request, Generation(1)).await;
                 if earlier.is_none() {
                     claimed?;
@@ -218,16 +221,7 @@ impl Endpoint {
                         e
                     }
                 })?;
-            let output = match ended {
-                EffectOutcome::Done { response, .. } => response.body,
-                EffectOutcome::FailedDefinite { response, .. } => {
-                    return Err(bound::refusal(&response).into());
-                }
-                EffectOutcome::OutcomeUnknown { reason } => {
-                    return Err(Outcome::OutcomeUnknown { reason }.into());
-                }
-                _ => return Err(unknown()),
-            };
+            let output = bound::projection(ended)?;
             (
                 output,
                 runner
@@ -257,6 +251,10 @@ impl Endpoint {
 
 impl<G: Gate + Send> Use<'_, G> {
     async fn perform(&self, effect: UseEffect) -> Result<Vec<u8>> {
+        super::carry_feed(self.gate, self.delivery.gift.handle, |query| {
+            self.broker.custodian_feed(query)
+        })
+        .await?;
         let gift = self.delivery.gift;
         let now = self.endpoint.now();
         if self.deadline <= now {
@@ -284,8 +282,7 @@ impl<G: Gate + Send> Use<'_, G> {
         let _ = self.gate.ask(GateCall::DestroyCell { cell }).await;
         let answer = answer?;
         if let Some(ledger) = &answer.ledger {
-            let body = rtk_codec::to_vec(ledger).map_err(|_| unknown())?;
-            let id = queue_record(self.endpoint, gift.space, "rtk.secret.use-ledger/1", body)
+            let id = queue_ledger(self.endpoint, gift.space, ledger)
                 .await
                 .map_err(|_| unknown())?;
             self.broker
@@ -328,7 +325,7 @@ impl<G: Gate + Send> Use<'_, G> {
         };
         let revoked = self
             .endpoint
-            .revoked_among(vec![(gift.creator, Some(gift.device))], Some(self.source))
+            .revoked_among(self.delivery.sources.clone(), Some(self.source))
             .await?;
         let state = self.endpoint.secret_use_state(gift).await?;
         let token = bound::received_token(

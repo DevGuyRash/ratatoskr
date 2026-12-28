@@ -520,6 +520,10 @@ pub async fn journey(report: &mut Report) {
     assert!(!notice.to_string().contains("swordfish"), "{notice}");
     report.step("`rtkd run`, installed, notices its principal at the platform with a credential the operator created and only the installed custodian holds");
 
+    // Use a fresh disposable value. Neither platform credential permits reveal.
+    reveal_on_phone(&endpoint, &platform.fake.url());
+    report.step("the installed custodian seals a reveal only after the person's decision, and the separately enrolled device opens it");
+
     // ---- `rtkd bridge slack` mirrors the space ----
     let token = platform.bot_token("bridge-slack", &["send", "upload", "download"]);
     let credentials = format!("[credentials]\nslack = \"{token}\"\n");
@@ -601,17 +605,47 @@ pub async fn journey(report: &mut Report) {
         "durably-queued",
     );
     let mut said = 0;
-    eventually("the mirrored message at the platform", || {
-        said += 1;
-        friend.say(&space, &format!("hello from the other side {said}"));
-        std::thread::sleep(Duration::from_secs(5));
-        let posts = platform.mirrored();
-        posts
-            .iter()
-            .any(|text| text.starts_with("hello from the other side"))
-            .then_some(())
-            .ok_or_else(|| format!("{posts:?}"))
-    });
+    eventually_with_diagnostics(
+        "the mirrored message at the platform",
+        || {
+            said += 1;
+            friend.say(&space, &format!("hello from the other side {said}"));
+            std::thread::sleep(Duration::from_secs(5));
+            let posts = platform.mirrored();
+            posts
+                .iter()
+                .any(|text| text.starts_with("hello from the other side"))
+                .then_some(())
+                .ok_or_else(|| format!("{posts:?}"))
+        },
+        || {
+            let mut details = String::new();
+            for (name, device) in [
+                ("friend", &friend),
+                ("endpoint", &endpoint),
+                ("bridge", &bridge),
+            ] {
+                let status = device.ask(&["daemon", "status"]);
+                let inbox = device.ask(&["inbox"]);
+                let received = inbox["reply"]["result"]["messages"]
+                    .as_array()
+                    .map(|messages| {
+                        messages
+                            .iter()
+                            .filter(|message| {
+                                message["text"].as_str().is_some_and(|text| {
+                                    text.starts_with("hello from the other side")
+                                })
+                            })
+                            .count()
+                    });
+                details.push_str(&format!("\n{name} daemon status (including reported outbox or delivery holds) {status}, matching inbox messages {received:?}"));
+            }
+            let (_, journal, error) =
+                run(Command::new("/usr/bin/journalctl").args(["-o", "cat", "-u", &slack.unit()]));
+            format!("{details}\nSlack bridge journal\n{journal}{error}")
+        },
+    );
     report.step("`rtkd bridge slack`, installed, mirrors a friend's message after they opted in, with a credential the operator created and only the installed custodian holds");
 
     // ---- What is said at the platform reaches the space ----
@@ -638,16 +672,21 @@ pub async fn journey(report: &mut Report) {
             .ok_or_else(|| inbox.to_string())
     };
     let hears = |text: &str| eventually(text, || heard(text));
-    let message = hears("hello from the channel");
-    assert_eq!(message["author"], principal, "{message}");
-    assert_eq!(
-        message["provenance"],
-        format!(
-            "asserted by its bridge: \"U0ANN\" on \"slack/{}\"",
-            known::TEAM
-        ),
-        "{message}"
+    // Inbox delivery can precede the daemon's checks of the registration and
+    // attacher's identity journals (docs/notes/newcomer-state.md).
+    let expected = format!(
+        "asserted by its bridge: \"U0ANN\" on \"slack/{}\"",
+        known::TEAM
     );
+    let message = eventually("the checked bridge attribution", || {
+        let message = heard("hello from the channel")?;
+        if message["provenance"] != expected {
+            return Err(message.to_string());
+        }
+        Ok(message)
+    });
+    assert_eq!(message["message"]["space"], space, "{message}");
+    assert_eq!(message["author"], principal, "{message}");
     // Slack ends a connection after some hours, and the next one is at another host.
     platform.fake.disconnect(false);
     // What is said before that can still come over the old connection.
@@ -665,9 +704,18 @@ pub async fn journey(report: &mut Report) {
     // ---- Somebody at the platform starts a conversation ----
     // The installed bridge finds the name in the log by itself. Until it has, it says so.
     let told = |text: &str| {
-        let posts = platform.fake.posts().into_iter();
-        let mut direct = posts.filter(|post| post.to != known::SLACK_CHANNEL && post.to != "C-ops");
-        direct.any(|post| post.text.contains(text))
+        // The Slack fake opens D0ANN for messages addressed to U0ANN.
+        let mut count = 0;
+        for post in platform
+            .fake
+            .posts()
+            .into_iter()
+            .filter(|post| post.text.contains(text))
+        {
+            assert_eq!(post.to, "D0ANN", "{post:?}");
+            count += 1;
+        }
+        count
     };
     let mut asks = 0;
     eventually("the bridge says what it is about to create", || {
@@ -675,29 +723,65 @@ pub async fn journey(report: &mut Report) {
         let ask = format!("talk friend@example.org{}", " ".repeat(asks));
         platform.fake.slack_says("U0ANN", &ask, true);
         std::thread::sleep(Duration::from_secs(15));
-        told("Bridged conversation")
+        (told("Bridged conversation") > 0)
             .then_some(())
             .ok_or_else(|| format!("{:?}", platform.fake.posts()))
     });
+    let invitations = || {
+        let list = result(friend.ask(&["airlock", "list"]));
+        list["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["proposal"] != invited)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     let asked = eventually("the friend is asked about the conversation", || {
-        let list = friend.ask(&["airlock", "list"]);
-        let held = list["reply"]["result"]["held"].as_array();
-        held.and_then(|held| held.iter().find(|held| held["proposal"] != invited))
-            .map(|invitation| invitation["proposal"].clone())
-            .filter(Value::is_string)
-            .ok_or_else(|| list.to_string())
+        let held = invitations();
+        (held.len() == 1)
+            .then(|| held[0].clone())
+            .ok_or_else(|| format!("{held:?}"))
     });
-    let read = friend.decide(&asked);
-    assert!(read.contains("U0ANN"), "{read}");
-    eventually("the one who asked hears that the friend came", || {
-        told("friend@example.org has joined")
-            .then_some(())
-            .ok_or_else(|| format!("{:?}", platform.fake.posts()))
-    });
+    let pair = &asked["space"];
+    assert!(pair.is_string() && *pair != space, "{asked}");
+    let before = told("Bridged conversation");
     platform
         .fake
-        .slack_says("U0ANN", "is this the friend?", true);
-    hears("is this the friend?");
+        .slack_says("U0ANN", "talk friend@example.org", true);
+    eventually("a repeat request names the same conversation", || {
+        (told("Bridged conversation") > before)
+            .then_some(())
+            .ok_or_else(|| format!("{:?}", platform.fake.posts()))
+    });
+    assert_eq!(invitations(), std::slice::from_ref(&asked));
+    let read = friend.decide(&asked["proposal"]);
+    assert!(read.contains("U0ANN"), "{read}");
+    eventually("the one who asked hears that the friend came", || {
+        (told("friend@example.org has joined") == 1)
+            .then_some(())
+            .ok_or_else(|| format!("{:?}", platform.fake.posts()))
+    });
+    let private = "is this the friend?";
+    platform.fake.slack_says("U0ANN", private, true);
+    eventually("one private message in the accepted pair alone", || {
+        let inbox = result(friend.ask(&["inbox"]));
+        assert!(inbox["next_cursor"].is_null(), "{inbox}");
+        let destinations: Vec<_> = inbox["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["text"] == private)
+            .map(|item| &item["message"]["space"])
+            .collect();
+        if destinations.is_empty() {
+            return Err(inbox.to_string());
+        }
+        assert_eq!(destinations, [pair], "{inbox}");
+        Ok(())
+    });
+    assert!(invitations().is_empty());
+    assert_eq!(told("friend@example.org has joined"), 1);
     report.step("somebody at the platform asks the installed bridge for a member by the name the organization gave them; the member is asked first, and then hears them in a conversation of their own");
 
     // ---- Only root says which spaces the bridge serves ----
@@ -777,4 +861,80 @@ pub async fn journey(report: &mut Report) {
         }
     }
     report.step("neither credential's value is on a disk outside the custodian's sealed store");
+}
+
+/// §7.11, §17.5, §20.1. Keep one device session alive from the fresh public key to
+/// display. The operator relays the proposal and the sealed reply over the CLI.
+fn reveal_on_phone(endpoint: &Someone, origin: &str) {
+    use std::io::BufRead;
+    let mut bytes = [0; 32];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+    let value = hex(&bytes);
+    let up = result(endpoint.ask(&["up"]));
+    let handle = create_with("endpoint", &up, &value, |policy| {
+        policy["reveal"] = "controller".into();
+        policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
+        policy["contained_uses"] = json!([{
+            "form": {"kind": "http-header", "name": "authorization"},
+            "destination": {"kind": "origin", "origin": origin, "method": "GET", "path_prefix": "/resource"},
+            "rate": {"uses": 1, "per": 60_000},
+        }]);
+    });
+    let mut child = endpoint
+        .device
+        .command(
+            &program("rtkd"),
+            &[
+                "device",
+                "reveal",
+                "--state-dir",
+                endpoint.device.state.to_str().unwrap(),
+            ],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut read = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    let phone = read();
+    let request =
+        json!({"handle": handle, "recipient": up["principal"], "reveal_key": phone["reveal_key"]});
+    let ask = || {
+        let reply = endpoint.args(&["secret", "reveal"], &request);
+        assert!(!reply.to_string().contains(&value));
+        reply
+    };
+    let proposed = eventually("the authority has named the deciding device", || {
+        let reply = ask();
+        (reply["reply"]["status"] == "completed")
+            .then_some(reply.clone())
+            .ok_or_else(|| reply.to_string())
+    });
+    let proposal = result(proposed);
+    assert!(proposal["sealed"].is_null());
+    writeln!(input, "{proposal}").unwrap();
+    let shown = read();
+    let text = shown["rendered"].as_str().unwrap();
+    assert!(text.contains(&handle.to_string()));
+    assert!(text.contains(phone["reveal_key"].as_str().unwrap()));
+    assert!(text.contains("rotate the credential at its source"));
+    assert!(!text.contains(&value));
+    writeln!(input, "CONFIRM {}", shown["code"].as_str().unwrap()).unwrap();
+    let confirmation = read();
+    assert!(!confirmation["secret_grants"].as_array().unwrap().is_empty());
+    let waiting = result(ask());
+    assert_eq!(waiting["proposal"], proposal["proposal"]);
+    assert!(waiting["sealed"].is_null());
+    let reply = endpoint.args(&["confirm"], &confirmation);
+    assert!(!reply.to_string().contains(&value));
+    assert!(result(reply)["seq"].as_u64().unwrap() > 0);
+    let sealed = result(ask());
+    assert_eq!(sealed["proposal"], proposal["proposal"]);
+    assert!(sealed["sealed"].is_string());
+    writeln!(input, "{sealed}").unwrap();
+    assert!(read()["value"].as_str() == Some(value.as_str()));
+    assert!(child.wait().unwrap().success());
+    assert!(!holds(&Service::Endpoint.state(), value.as_bytes()));
 }

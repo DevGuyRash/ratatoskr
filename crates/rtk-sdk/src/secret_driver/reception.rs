@@ -57,12 +57,22 @@ impl Endpoint {
         &self,
         gate: &impl Gate,
         identity: CustodianIdentity,
-        given: crate::GivenSecret,
+        given: &crate::GivenSecret,
         source: &KtSource,
     ) -> Result<()> {
+        let current = identity.custodian_key;
         let mut delivery = verify(self, identity, given.gift, given.message, Some(source)).await?;
         let gift = delivery.gift;
         self.require_secret_standing(gift).await?;
+        if delivery
+            .payload
+            .envelopes
+            .iter()
+            .any(|e| e.custodian_key != current)
+        {
+            self.request_secret_delivery(given.message, current).await?;
+            return Err(Outcome::PolicyInputStale.into());
+        }
         delivery.facts.recipient_root = Some(self.recipient_issuer(gift.handle).await?.root()?);
         delivery.facts.held_before = self
             .run(move |ctx| {
@@ -121,12 +131,27 @@ impl Endpoint {
         }
         for given in self.received_secrets().await? {
             let message = given.message;
-            // An invalid envelope must never retire another creator’s handle.
-            if let Err(error) = self.admit_gift(gate, identity.clone(), given, source).await
-                && (waits(&error.outcome()) || error.outcome() == Outcome::UnsupportedForRecipient)
+            let gift = given.gift;
+            match self
+                .admit_gift(gate, identity.clone(), &given, source)
+                .await
             {
-                continue;
+                Ok(()) => {
+                    if let Err(error) = self.secret_accepted(given).await {
+                        tracing::warn!(target:"rtk_sdk", %error, "gateway secret receipt waits");
+                    }
+                    continue;
+                }
+                Err(error)
+                    if waits(&error.outcome())
+                        || (message.space == gift.space
+                            && error.outcome() == Outcome::UnsupportedForRecipient) =>
+                {
+                    continue;
+                }
+                Err(error) => self.record_secret_refusal(message, error.outcome()).await?,
             }
+            // An invalid envelope must never retire another creator’s handle.
             self.secret_handed_over(message).await?;
         }
         refused.map_or(Ok(()), Err)

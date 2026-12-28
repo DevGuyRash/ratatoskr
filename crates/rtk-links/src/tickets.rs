@@ -771,8 +771,8 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     /// asking when there is nothing to free, is answered alike. A creator that suspects the URL
     /// leaked revokes the link instead (§13.8).
     ///
-    /// `false` if the ticket turned away as many devices as it can. It changed nothing then: the
-    /// device keeps its place until the creator ended the link, so no other one comes in by it.
+    /// `false` if the ticket cannot bar another device. Nothing changes in that case.
+    /// Any outstanding reservation still expires at its ordinary deadline.
     pub async fn refuse_ticket(&self, refuse: &TicketRefuse, device: DeviceId) -> Result<bool> {
         let mut tx = self.current().await?;
         let id = refuse.redemption.link;

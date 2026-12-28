@@ -2593,3 +2593,14 @@ fn contact_through_a_bridge_asks_a_person_and_is_denied_for_an_agent() {
         ConsentResult::Deny { .. }
     ));
 }
+
+#[test]
+fn an_external_secret_use_requires_the_e3_policy_even_for_a_replay_safe_method() {
+    let descriptor = OperationRegistry::core().resolve("secret.use");
+    assert_eq!(descriptor.effect_class, EffectClass::E3);
+    assert_eq!(descriptor.e3_stance, rtk_types::E3Stance::AtMostOnce);
+    assert_eq!(
+        descriptor.required_rights,
+        BTreeSet::from([right("secret:use")])
+    );
+}

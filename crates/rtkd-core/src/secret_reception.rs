@@ -7,8 +7,9 @@
 //! verifies every signature those keys made and opens the envelope; no value reaches this
 //! process. The recipient's own token issuer is made here and pinned with the acceptance.
 //!
-//! Only the creator's own message brings a secret in, while nothing is handed onward
-//! ([`crate::secret_sharing`]). Whether it still stands is [`rtk_sdk::SecretStanding`]'s to say, here and at every use; how its end reaches the
+//! A delivery keeps the creator's message as its root. The relayer's
+//! signed transfer accounts for the child slice. [`rtk_sdk::SecretStanding`]
+//! decides whether it still stands here and at every use. How its end reaches the
 //! custodian is in [`crate::secret_ends`]. The same round keeps this device's word on what it gave
 //! itself ([`rtk_sdk::Endpoint::vouch_for_secrets`]).
 use crate::custody::CustodianPeer;
@@ -16,6 +17,7 @@ use crate::endpoint::EndpointRuntime;
 use crate::ops::{DispatchContext, domain};
 use crate::secret_state::{self, Received};
 use crate::{Error, Result};
+use futures::StreamExt;
 use rtk_custodian::protocol::{GateAnswer, GateCall};
 use rtk_sdk::SecretGift;
 use rtk_types::{CustodianClass, HasOutcome, MessageRef, Outcome, PrincipalId, SecretHandleId};
@@ -33,6 +35,20 @@ impl DispatchContext {
     pub async fn run_secret_reception(self: Arc<Self>) {
         let stop = self.lifecycle.shutdown.clone();
         let mut agents = tokio::task::JoinSet::new();
+        if self.lifecycle.custody_failure().is_some()
+            && let (Some(peer), Some(endpoint)) = (self.custodian.clone(), self.endpoint.clone())
+        {
+            let lifecycle = self.lifecycle.clone();
+            agents.spawn(async move {
+                while lifecycle.custody_failure().is_some() {
+                    tokio::select! {
+                        () = lifecycle.shutdown.cancelled() => break,
+                        () = tokio::time::sleep(NEW_AGENTS) => {}
+                    }
+                    lifecycle.prepare_custody(&peer, &endpoint).await;
+                }
+            });
+        }
         agents.spawn(self.clone().keep_secrets());
         let mut kept = std::collections::BTreeSet::new();
         while !stop.is_cancelled() {
@@ -61,43 +77,117 @@ impl DispatchContext {
         else {
             return;
         };
-        let mut changes = endpoint.endpoint().changes();
-        let mut certified = false;
-        let mut refreshed: Option<tokio::time::Instant> = None;
-        let mut told = crate::secret_ends::Told::new();
-        while !stop.is_cancelled() {
-            // The custodian's key and class can change while it runs.
-            let round = refreshed.is_none_or(|at| at.elapsed() >= ROUND);
-            if !certified || round {
-                certified = state_custodian(&self, &endpoint, &custodian).await;
-            }
-            if let Err(error) = receive(&self, &endpoint, &custodian).await {
-                tracing::warn!(target: "rtk_service", %error, "received secrets wait");
-            }
-            // Revocation reaches the custodian on its own within the feed's freshness bound (§3.9),
-            // not only when something here is next used.
-            if round {
-                refreshed = Some(tokio::time::Instant::now());
+        // One refresh pass per endpoint at a time. The broker can take
+        // as long as it needs without delaying a locally known end.
+        let feeds = async {
+            loop {
                 if let Err(error) = refresh(&self, &endpoint).await {
                     tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
                 }
-                crate::secret_ends::next_round(&mut told);
+                refresh_held(&self, &endpoint, &custodian).await;
+                tokio::time::sleep(ROUND).await;
             }
-            if let Err(error) =
-                crate::secret_ends::settle(&self, &endpoint, &custodian, &mut told).await
-            {
-                tracing::warn!(target: "rtk_service", %error, "ended secrets wait");
+        };
+        // Delivery repair and acceptance can also wait on a remote
+        // authority. Keep their wakeups independent of local retirement.
+        let receiving = async {
+            let mut changes = endpoint.endpoint().changes();
+            let mut certified = false;
+            let mut refreshed: Option<tokio::time::Instant> = None;
+            while !stop.is_cancelled() {
+                // The custodian's key and class can change while it runs.
+                let round = refreshed.is_none_or(|at| at.elapsed() >= ROUND);
+                if !certified || round {
+                    certified = state_custodian(&self, &endpoint, &custodian).await;
+                }
+                if round {
+                    refreshed = Some(tokio::time::Instant::now());
+                }
+                let (repair, receipt) = tokio::join!(
+                    repair_deliveries(&endpoint, &custodian, round),
+                    receive(&self, &endpoint, &custodian)
+                );
+                if let Err(error) = repair {
+                    tracing::warn!(target:"rtk_service",%error,"delivery repair waits");
+                }
+                if let Err(error) = receipt {
+                    tracing::warn!(target: "rtk_service", %error, "received secrets wait");
+                }
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    changed = changes.changed() => if changed.is_err() { break; },
+                    () = tokio::time::sleep(ROUND) => {}
+                }
             }
-            // After that, so that it vouches for nothing this daemon knows to be over.
-            if let Err(error) = endpoint.endpoint().vouch_for_secrets().await {
-                tracing::warn!(target: "rtk_service", %error, "the word on given secrets waits");
+        };
+        let keeping = async {
+            let mut changes = endpoint.endpoint().changes();
+            let mut told = crate::secret_ends::Told::new();
+            let mut child = None;
+            let mut refreshed: Option<tokio::time::Instant> = None;
+            while !stop.is_cancelled() {
+                let current = match &custodian {
+                    crate::custody::CustodianPeer::Local(role) => Some(role.state()),
+                    #[allow(unreachable_patterns)]
+                    _ => None,
+                };
+                if current != child || refreshed.is_none_or(|at| at.elapsed() >= ROUND) {
+                    refreshed = Some(tokio::time::Instant::now());
+                    crate::secret_ends::next_round(
+                        &mut told,
+                        current == child
+                            && matches!(
+                                current,
+                                Some(crate::supervisor::RoleState::Running { .. })
+                            ),
+                    );
+                    child = current;
+                }
+                if let Err(error) =
+                    crate::secret_ends::settle(&self, &endpoint, &custodian, &mut told).await
+                {
+                    tracing::warn!(target: "rtk_service", %error, "ended secrets wait");
+                }
+                if let Err(error) = drain_uses(&endpoint, &custodian).await {
+                    tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "use ledger publication waits");
+                }
+                // After that, so that it vouches for nothing this daemon knows to be over.
+                if let Err(error) = endpoint.endpoint().vouch_for_secrets().await {
+                    tracing::warn!(target: "rtk_service", %error, "the word on given secrets waits");
+                }
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    changed = changes.changed() => if changed.is_err() { break; },
+                    () = tokio::time::sleep(ROUND) => {}
+                }
             }
-            tokio::select! {
-                () = stop.cancelled() => break,
-                changed = changes.changed() => if changed.is_err() { break; },
-                () = tokio::time::sleep(ROUND) => {}
-            }
+        };
+        // Dropping the read loop leaves each custodian-owned cursor at
+        // its last committed page. The next pass resumes from there.
+        tokio::select! {
+            _ = async { tokio::join!(keeping, Box::pin(receiving)) } => {},
+            () = feeds => {},
         }
+    }
+}
+
+/// A lost reply leaves the same duty as a crash before enqueue. The signed
+/// scope survives revocation. Queueing is idempotent across a lost acknowledgment.
+pub(crate) async fn drain_uses(runtime: &EndpointRuntime, custodian: &CustodianPeer) -> Result<()> {
+    let identity = custodian.describe().await?.identity;
+    rtk_sdk::secret_driver::drain_uses(
+        runtime.endpoint(),
+        custodian,
+        runtime.principal(),
+        identity.statement_key,
+    )
+    .await
+    .map_err(domain)
+}
+
+impl rtk_sdk::secret_driver::Gate for CustodianPeer {
+    async fn ask(&self, call: GateCall) -> rtk_sdk::Result<GateAnswer> {
+        self.gate(call).await.map_err(|e| e.outcome().into())
     }
 }
 
@@ -148,6 +238,164 @@ async fn withheld(context: &DispatchContext, custodian: &CustodianPeer) -> bool 
         && context.current_classes().await.custodian == CustodianClass::Sc3
 }
 
+/// Maintain order within a space without serializing independent partners.
+/// These futures are owned by the reception loop and dropped on shutdown.
+async fn by_space<T, F, Fut>(items: impl IntoIterator<Item = (rtk_types::SpaceId, T)>, work: F)
+where
+    F: Fn(T) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut groups = std::collections::BTreeMap::<_, Vec<T>>::new();
+    for (space, item) in items {
+        groups.entry(space).or_default().push(item);
+    }
+    futures::stream::iter(groups)
+        .for_each_concurrent(8, |(space, items)| {
+            let work = &work;
+            async move {
+                for item in items {
+                    if let Err(error) = work(item).await {
+                        tracing::warn!(target:"rtk_service", %space, %error, "secret upkeep waits");
+                    }
+                }
+            }
+        })
+        .await;
+}
+
+/// Requests survive a restart. A missing original is an answer, while
+/// refreshing the device's certificate or the feed can be retried.
+async fn repair_deliveries(
+    endpoint: &EndpointRuntime,
+    peer: &CustodianPeer,
+    round: bool,
+) -> Result<()> {
+    let sdk = endpoint.endpoint();
+    let requests = sdk.secret_delivery_requests().await.map_err(domain)?;
+    // The identity journal and feed can still predate the new key.
+    // Rate-limit refresh independently of wakes from our own writes.
+    if round
+        && requests.iter().any(|r| r.next.is_some())
+        && let Ok(client) = endpoint.sequencer().await
+    {
+        let _ = client.refresh_authority().await;
+        let _ = sdk.sync_member_identities(&client).await;
+    }
+    by_space(requests.into_iter().map(|r| (r.gift.space, r)), |request| {
+        repair_one(endpoint, peer, request)
+    })
+    .await;
+    Ok(())
+}
+
+async fn repair_one(
+    endpoint: &EndpointRuntime,
+    peer: &CustodianPeer,
+    request: rtk_sdk::SecretDeliveryRequest,
+) -> Result<()> {
+    let sdk = endpoint.endpoint();
+    super::ops::secret::require_native(endpoint)?;
+    let id = request.id;
+    let Some(next) = request.next else {
+        let Some(receipt) = request.receipt else {
+            return Ok(());
+        };
+        let proof = if peer.stands_apart() {
+            let Ok(proof) = crate::ops::secret::recipients::evidence(
+                endpoint,
+                request.recipient,
+                request.device,
+            )
+            .await
+            else {
+                return Ok(());
+            };
+            Some(Box::new(proof))
+        } else {
+            None
+        };
+        if crate::secret_ends::tell(peer, GateCall::Delivered { receipt, proof })
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        sdk.forget_secret_delivery(id).await.map_err(domain)?;
+        return Ok(());
+    };
+    let replacement = async {
+        let payload = match sdk.outgoing_secret(&request).await {
+            Ok(payload) => payload,
+            Err(error) if error.outcome() == Outcome::NotFound => return Ok(None),
+            Err(error) => return Err(domain(error)),
+        };
+        if matches!(
+            sdk.secret_standing(request.gift).await.map_err(domain)?,
+            rtk_sdk::SecretStanding::Ended(_)
+        ) {
+            return Ok(None);
+        }
+        sdk.require_secret_standing(request.gift)
+            .await
+            .map_err(domain)?;
+        let source = endpoint.kt_reader().await.ok();
+        let recipient = sdk
+            .delivery_recipient(&request, source.as_ref())
+            .await
+            .map_err(domain)?;
+        if recipient.custodian_key != next
+            || sdk
+                .custodian_statement_key(request.recipient, request.previous, source.as_ref())
+                .await
+                .map_err(domain)?
+                != recipient.statement_key
+        {
+            return Err(Error::refused(
+                Outcome::PolicyInputStale,
+                "the new custodian certificate is not current",
+            ));
+        }
+        if request.recipient != request.gift.creator {
+            let bundle = rtk_custodian::PolicyBundle::decode(&payload.policy).map_err(domain)?;
+            crate::ops::secret::recipients::floor(&bundle.policy, &recipient)?;
+        }
+        let proof = if peer.stands_apart() {
+            Some(Box::new(
+                crate::ops::secret::recipients::evidence(
+                    endpoint,
+                    request.recipient,
+                    request.device,
+                )
+                .await?,
+            ))
+        } else {
+            None
+        };
+        match peer.gate(GateCall::Redeliver { id, next, proof }).await? {
+            GateAnswer::Redelivered(envelope) => Ok(Some(envelope)),
+            GateAnswer::Refused(Outcome::NotFound) => Ok(None),
+            GateAnswer::Refused(outcome) => {
+                Err(Error::refused(outcome, "repairing a secret envelope"))
+            }
+            _ => Err(Error::malformed("custodian redelivery reply")),
+        }
+    }
+    .await;
+    let envelope = match replacement {
+        Ok(envelope) => envelope,
+        // Even NotFound during identity or evidence lookup says nothing
+        // about the saved copy. A negative reply is irreversible.
+        Err(error) => {
+            tracing::warn!(target:"rtk_service", handle=%request.gift.handle, device=%request.device, outcome=%error.outcome(), %error, "sealing a gift again waits");
+            return Ok(());
+        }
+    };
+    if let Err(error) = sdk.answer_secret_delivery(request, envelope).await {
+        tracing::warn!(target:"rtk_service",%error,"answer to a late delivery waits");
+    }
+    Ok(())
+}
+
 async fn receive(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
@@ -161,43 +409,84 @@ async fn receive(
     if waiting.is_empty() || withheld(context, custodian).await {
         return Ok(());
     }
-    for given in waiting {
-        let message = given.message;
-        match accept(context, endpoint, custodian, given.gift, message).await {
-            Ok(held) => {
-                tracing::info!(target: "rtk_service", handle = %held, "a received secret is in custody");
-            }
-            // Evidence or a peer that is not there now may be there at the next round.
-            Err(error) if waits(&error.outcome()) => {
-                tracing::info!(target: "rtk_service", %error, "a received secret waits");
-                continue;
-            }
-            Err(error) => {
-                // The class can go while the secret is handed over, as when the custodian started
-                // again with another build: that says nothing of the secret either.
-                if error.outcome() == Outcome::UnsupportedForRecipient
-                    && withheld(context, custodian).await
-                {
-                    tracing::info!(target: "rtk_service", %error, "a received secret waits for its custodian");
-                    return Ok(());
-                }
-                tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
-                // An acceptance that was cut off may have left it in custody.
-                let (handle, generation) = (given.gift.handle, given.gift.generation);
-                if let Err(error) =
-                    crate::secret_ends::tell(custodian, GateCall::Retire { handle, generation })
-                        .await
-                {
-                    tracing::info!(target: "rtk_service", %error, "a refused secret waits");
-                    continue;
-                }
-            }
+    by_space(waiting.into_iter().map(|g| (g.gift.space, g)), |given| {
+        receive_one(context, endpoint, custodian, given)
+    })
+    .await;
+    Ok(())
+}
+
+async fn receive_one(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+    given: rtk_sdk::GivenSecret,
+) -> Result<()> {
+    let sdk = endpoint.endpoint();
+    let message = given.message;
+    // A confined cell accepts this gift on first use. Keep its receipt
+    // pending until that acceptance is recorded.
+    let unused = || -> Result<bool> {
+        Ok(at_first_use(endpoint, custodian, given.gift.creator)
+            && secret_state::load_received(&context.state_dir, given.gift.handle)?
+                .is_some_and(|r| r.accepted && r.message == message && !r.facts.held_before))
+    };
+    // Decide from local state alone: refreshing the feeds reports a change of
+    // the endpoint, which would start this round again at once.
+    if unused()? {
+        let standing = sdk.secret_standing(given.gift).await.map_err(domain)?;
+        if matches!(standing, rtk_sdk::SecretStanding::Ended(_)) {
+            sdk.secret_handed_over(message).await.map_err(domain)?;
         }
-        sdk.secret_handed_over(message).await.map_err(domain)?;
-        context
-            .changes
-            .send_modify(|value| *value = value.wrapping_add(1));
+        return Ok(());
     }
+    match accept(context, endpoint, custodian, given.gift, message).await {
+        Ok(held) => {
+            if unused()? {
+                return Ok(());
+            }
+            sdk.secret_accepted(given).await.map_err(domain)?;
+            tracing::info!(target: "rtk_service", handle = %held, "a received secret is in custody");
+        }
+        // Evidence or a peer that is not there now may be there at the next round.
+        Err(error) if waits(&error.outcome()) => {
+            tracing::info!(target: "rtk_service", %error, "a received secret waits");
+            return Ok(());
+        }
+        Err(error) => {
+            // The class can go while the secret is handed over, as when the custodian started
+            // again with another build: that says nothing of the secret either.
+            if error.outcome() == Outcome::UnsupportedForRecipient
+                && withheld(context, custodian).await
+            {
+                tracing::info!(target: "rtk_service", %error, "a received secret waits for its custodian");
+                return Ok(());
+            }
+            tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
+            sdk.record_secret_refusal(message, error.outcome())
+                .await
+                .map_err(domain)?;
+            // A refused copy must never retire a handle already in use.
+            // Only clean up the exact interrupted handover.
+            if !secret_state::load_received(&context.state_dir, given.gift.handle)?
+                .is_some_and(|r| !r.accepted && r.message == message)
+            {
+                sdk.secret_handed_over(message).await.map_err(domain)?;
+                return Ok(());
+            }
+            let (handle, generation) = (given.gift.handle, given.gift.generation);
+            if let Err(error) =
+                crate::secret_ends::tell(custodian, GateCall::Retire { handle, generation }).await
+            {
+                tracing::info!(target: "rtk_service", %error, "a refused secret waits");
+                return Ok(());
+            }
+            sdk.secret_handed_over(message).await.map_err(domain)?;
+        }
+    }
+    context
+        .changes
+        .send_modify(|value| *value = value.wrapping_add(1));
     Ok(())
 }
 
@@ -210,13 +499,14 @@ async fn accept(
     given: SecretGift,
     message: MessageRef,
 ) -> Result<SecretHandleId> {
+    super::ops::secret::require_native(endpoint)?;
     let sdk = endpoint.endpoint();
     endpoint
         .sequencer()
         .await?
-        .refresh_authority()
+        .refresh_secret_authority(given.space)
         .await
-        .map_err(domain)?;
+        .map_err(crate::secret_reception::feed_error)?;
     let identity = custodian.describe().await?.identity;
     let source = endpoint.kt_reader().await.ok();
     let rtk_sdk::secret_driver::Delivery {
@@ -225,22 +515,57 @@ async fn accept(
         payload,
         mut facts,
         grants,
-    } = rtk_sdk::secret_driver::verify(sdk, identity, given, message, source.as_ref())
+        sources,
+    } = rtk_sdk::secret_driver::verify(sdk, identity.clone(), given, message, source.as_ref())
         .await
         .map_err(domain)?;
+    #[cfg(feature = "test-support")]
+    if message.space == gift.space && policy.depth > 0 {
+        rtk_env::failpoint!("secret.relay.before_accept")
+            .map_err(|_| Error::refused(Outcome::PolicyDenied, "relay acceptance"))?;
+    }
     let handle = gift.handle;
     let _write = secret_state::lock(handle).await;
     secret_state::require_not_ended(&context.state_dir, handle)?;
-    crate::secret_ends::require_standing(endpoint, gift).await?;
-    let keys = endpoint.policy_keys(true).await?;
     let held = secret_state::load_received(&context.state_dir, handle)?;
     // The same message again, or an older generation, changes nothing.
     if let Some(held) = &held
         && held.accepted
         && gift.generation <= held.gift.generation
     {
+        if gift.generation == held.gift.generation && held.policy != policy {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "already holding a different share of this generation",
+            ));
+        }
         return Ok(handle);
     }
+    if payload
+        .envelopes
+        .iter()
+        .any(|e| e.custodian_key != identity.custodian_key)
+    {
+        if matches!(
+            sdk.secret_standing(gift).await.map_err(domain)?,
+            rtk_sdk::SecretStanding::Ended(_)
+        ) {
+            return Err(Error::refused(
+                Outcome::SecretUseDenied { reason: None },
+                "this gift ended before delivery",
+            ));
+        }
+        sdk.request_secret_delivery(message, identity.custodian_key)
+            .await
+            .map_err(domain)?;
+        tracing::warn!(target:"rtk_service",%handle,"this gift reached a retired key. Its sender was asked to seal it again");
+        return Err(Error::refused(
+            Outcome::PolicyInputStale,
+            "waiting for the same gift at the new key",
+        ));
+    }
+    crate::secret_ends::require_standing(endpoint, gift).await?;
+    let keys = endpoint.policy_keys(true).await?;
     // A rotation keeps the issuer this recipient already uses for the handle, and an acceptance
     // that was cut off the one the custodian may have pinned.
     let (issuer, root) = match &held {
@@ -252,6 +577,8 @@ async fn accept(
     };
     facts.recipient_root = root;
     let mut received = Received {
+        sources,
+        disclosure: Default::default(),
         gift,
         message,
         accepted: false,
@@ -268,6 +595,14 @@ async fn accept(
     if !at_first_use(endpoint, custodian, gift.creator) {
         match custodian.gate(GateCall::Accept { payload, facts }).await? {
             GateAnswer::Accepted(_) => {}
+            GateAnswer::Refused(Outcome::DecryptFailed)
+                if custodian.describe().await?.identity.custodian_key != identity.custodian_key =>
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyInputStale,
+                    "the receiving key changed during handover",
+                ));
+            }
             GateAnswer::Refused(outcome) => {
                 // An issuer kept from before may be the one the custodian has pinned.
                 if new && !waits(&outcome) {
@@ -297,12 +632,94 @@ pub(crate) fn at_first_use(
     creator == endpoint.principal() && matches!(custodian, CustodianPeer::Local(_))
 }
 
+// Reuse the SDK's verified page loop. Only its request for a challenge
+// differs during maintenance, where the custodian can defer a fresh one.
+struct Scheduled<'a>(&'a CustodianPeer);
+impl crate::bound_use::UseGate for Scheduled<'_> {
+    async fn ask(&self, call: GateCall) -> Result<GateAnswer> {
+        self.0
+            .gate(match call {
+                GateCall::Feed { handle } => GateCall::RefreshFeed { handle },
+                call => call,
+            })
+            .await
+    }
+}
+
+async fn refresh_held(context: &DispatchContext, endpoint: &EndpointRuntime, peer: &CustodianPeer) {
+    let dir = &context.state_dir;
+    let created = secret_state::created(dir).map(|id| -> Result<_> {
+        let handle = id?;
+        Ok(Some((secret_state::load(dir, handle)?.space, handle)))
+    });
+    let received = secret_state::received(dir).map(|id| {
+        let handle = id?;
+        Ok(secret_state::load_received(dir, handle)?.map(|r| (r.gift.space, handle)))
+    });
+    let mut held = Vec::new();
+    for item in created.chain(received) {
+        match item {
+            Ok(Some(pair)) => held.push(pair),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error,"cannot read a secret awaiting a feed"),
+        }
+    }
+    held.sort_unstable();
+    held.dedup();
+    by_space(held, |handle| async move {
+        if let Err(error) = carry_feed(endpoint, &Scheduled(peer), handle).await
+            && error.outcome() != Outcome::NotFound
+        {
+            tracing::info!(target:"rtk_service",outcome=%error.outcome(),"a custodian journal page waits");
+        }
+        Ok(())
+    }).await;
+}
+
+/// Neither an endpoint's own cursors nor its observation of an empty feed
+/// count for the custodian. It supplies every continuation, including after
+/// a lost response or a restart. A racing reader may have won that page.
+pub(crate) async fn carry_feed(
+    endpoint: &EndpointRuntime,
+    peer: &impl crate::bound_use::UseGate,
+    handle: SecretHandleId,
+) -> Result<()> {
+    rtk_sdk::secret_driver::carry_feed(
+        &crate::secret_register::Transport(peer),
+        handle,
+        |query| async move {
+            let broker = endpoint
+                .sequencer()
+                .await
+                .map_err(|e| rtk_sdk::SdkError::from(e.outcome()))?;
+            broker.custodian_feed(query).await
+        },
+    )
+    .await
+    .map_err(feed_error)
+}
+
+pub(crate) fn feed_error(error: rtk_sdk::SdkError) -> Error {
+    if error.explanation().is_some() {
+        return domain(error);
+    }
+    match error.outcome() {
+        Outcome::PolicyInputStale => Error::refused(
+            Outcome::PolicyInputStale,
+            "the secret's revocation list could not be confirmed. Check the space server, the link to its partner and both clocks, then retry",
+        ),
+        Outcome::NotAdmitted => Error::refused(
+            Outcome::NotAdmitted,
+            "check space membership and the signed partner lists installed on this device and its custodian",
+        ),
+        _ => domain(error),
+    }
+}
+
 /// Read the revocation feed, where a received secret still counts on it, or this device's word on one
 /// it gave.
 async fn refresh(context: &DispatchContext, endpoint: &EndpointRuntime) -> Result<()> {
-    if secret_state::all_received(&context.state_dir)?
-        .iter()
-        .all(|received| received.payload.is_none())
+    if !secret_state::has_received_payload(&context.state_dir)?
         && !endpoint.endpoint().vouching_waits().await.map_err(domain)?
     {
         return Ok(());

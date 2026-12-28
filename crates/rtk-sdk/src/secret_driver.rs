@@ -13,6 +13,7 @@ fn domain(error: impl HasOutcome) -> SdkError {
 /// Authenticated policy and sealed envelope. Only the custodian can open the value.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Delivery {
+    pub sources: Vec<(PrincipalId, Option<rtk_types::DeviceId>)>,
     pub gift: SecretGift,
     pub policy: rtk_secrets::policy::UsePolicy,
     pub payload: rtk_proto::SecretPayload,
@@ -27,6 +28,18 @@ pub async fn verify(
     message: MessageRef,
     source: Option<&crate::KtSource>,
 ) -> Result<Delivery> {
+    // The endpoint can check a carried gift's signed standing, but the
+    // custodian needs its own reader in the space bound into the seal.
+    if message.space != given.space
+        && !sdk
+            .run(move |ctx| {
+                Ok(crate::space::find(ctx.tx, given.space)?
+                    .is_some_and(|record| record.is_followed()))
+            })
+            .await?
+    {
+        return Err(Outcome::UnsupportedForRecipient.into());
+    }
     // One sealed before this custodian rotated its key is still its own (§4.5).
 
     let mut own = vec![identity.custodian_key];
@@ -38,7 +51,9 @@ pub async fn verify(
             break;
         }
     }
-    let payload = found?.into_payload();
+    let verified = found?;
+    let sender = verified.sender();
+    let payload = verified.into_payload();
     let bundle = PolicyBundle::decode(&payload.policy).map_err(domain)?;
     let policy = bundle.policy.clone();
 
@@ -52,8 +67,8 @@ pub async fn verify(
     if gift.handle != policy.handle
         || gift.creator != policy.creator
         || gift.generation != policy.generation
-        || bundle.root.is_some()
-        || !bundle.relays.is_empty()
+        || bundle.root.is_some() == bundle.relays.is_empty()
+        || (!bundle.relays.is_empty() && (stated.onward.is_none() || message.space != gift.space))
         || gift
             != (SecretGift {
                 expires: policy.expires,
@@ -80,6 +95,18 @@ pub async fn verify(
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     sdk.check_secret_authority(authority, source).await?;
+    if bundle.relays.is_empty()
+        && !sdk.original_secret_message(message).await?
+        && (!stated
+            .onward
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&sdk.device()))
+            || !policy.relayable_to(&rtk_proto::RelayTarget::Principal(
+                sdk.identity().await?.certificate.statement.principal,
+            )))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let uses = policy
         .uses
         .iter()
@@ -88,7 +115,59 @@ pub async fn verify(
     sdk.secret_consented(message, uses).await?;
     // Fellow recipients sign the reservations of a sequenced budget.
     let mut relay_signers = Vec::new();
+    if let Some(delivery) = &bundle.pair {
+        let key = delivery.proof.statement.source;
+        let signer = sdk
+            .custodian_statement_key(gift.creator, key, source)
+            .await?;
+        delivery
+            .proof
+            .verify(&signer)
+            .map_err(|_| SdkError::Outcome(Outcome::SignatureInvalid))?;
+        relay_signers.push((key, signer));
+    }
+    let mut sources = vec![(gift.creator, Some(gift.device))];
+    if let Some(root) = &bundle.root {
+        let mut parent = root;
+        let mut after = gift.after;
+        for transfer in &bundle.relays {
+            let cert = &transfer.statement;
+            let invalid = || SdkError::Outcome(Outcome::SignatureInvalid);
+            let from = parent
+                .recipients
+                .iter()
+                .find(|r| r.custodian == cert.source)
+                .ok_or_else(invalid)?;
+            let device = from.device.ok_or_else(invalid)?;
+            if cert.after < after
+                || cert.after >= message.seq
+                || !sdk
+                    .secret_relayer_stayed(gift.space, device, cert.after)
+                    .await?
+            {
+                return Err(invalid());
+            }
+            let key = rtk_crypto::X25519Public::from_bytes(from.custodian.0);
+            let signer = sdk
+                .custodian_statement_key(from.principal, key, source)
+                .await?;
+            transfer.verify(&signer).map_err(|_| invalid())?;
+            relay_signers.push((key, signer));
+            sources.push((from.principal, Some(device)));
+            parent = &cert.child;
+            after = cert.after;
+        }
+        if parent != &policy || sources.last().and_then(|p| p.1) != Some(sender) {
+            return Err(SdkError::Outcome(Outcome::SignatureInvalid));
+        }
+        if !sdk.revoked_among(sources.clone(), source).await?.is_empty() {
+            return Err(SdkError::Outcome(Outcome::PolicyDenied));
+        }
+    }
     if policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
+        if message.space != gift.space {
+            return Err(Outcome::SecretBudgetUnreachable.into());
+        }
         for named in &policy.recipients {
             let named_key = rtk_crypto::X25519Public::from_bytes(named.custodian.0);
             if own.contains(&named_key) {
@@ -113,6 +192,7 @@ pub async fn verify(
         held_before: false,
     };
     Ok(Delivery {
+        sources,
         gift,
         policy,
         payload,
@@ -261,31 +341,202 @@ pub mod installed;
 mod reception;
 pub mod register;
 
+/// Carry the custodian's challenge verbatim. Neither carrier supplies its cursors or time.
+pub async fn carry_feed<F, Fut>(
+    gate: &impl Gate,
+    handle: rtk_types::SecretHandleId,
+    fetch: F,
+) -> Result<()>
+where
+    F: Fn(rtk_proto::endpoint_feeds::FeedQuery) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::secret_gate::CustodianPage>>,
+{
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let mut call = GateCall::Feed { handle };
+    let mut raced = false;
+    for _ in 0..=64 {
+        match gate.ask(call).await? {
+            GateAnswer::Done => return Ok(()),
+            GateAnswer::Feed(query) => {
+                let page = fetch(query).await?;
+                call = GateCall::ApplyFeed {
+                    admission: page.admission,
+                    handle,
+                    snapshot: page.snapshot,
+                }
+            }
+            GateAnswer::Refused(Outcome::PolicyInputStale) if !raced => {
+                raced = true;
+                call = GateCall::Feed { handle };
+            }
+            GateAnswer::Refused(outcome) => return Err(outcome.into()),
+            _ => return Err(Outcome::Malformed.into()),
+        }
+    }
+    Err(Outcome::PolicyInputStale.into())
+}
+
+/// Recovery and the original caller race safely on the same outbox binding.
+pub async fn queue_copy(
+    sdk: &crate::Endpoint,
+    space: rtk_types::SpaceId,
+    copy: &rtk_custodian::protocol::RelayCopy,
+) -> Result<Option<crate::OutboxId>> {
+    let (request, intent) = (copy.request, copy.intent);
+    if let Some(id) = sdk
+        .inspect(move |ctx| crate::outbox::submission(ctx, space, request, intent, true))
+        .await?
+    {
+        return Ok(Some(id));
+    }
+    let Some(payload) = copy
+        .payload
+        .as_ref()
+        .filter(|p| p.handle.expiry() > sdk.now())
+    else {
+        return Ok(None);
+    };
+    let info = sdk.space_info(space).await?;
+    let mut compose = crate::Compose::new(
+        space,
+        info.main_thread,
+        rtk_proto::Payload::Secret(payload.clone()),
+    );
+    compose.burn = Some(sdk.secret_burn(space, payload.handle.expiry()).await?);
+    sdk.requeue_relay(compose, request, intent).await.map(Some)
+}
+
+/// Retry signed posts left by a lost use reply. Acknowledge only durable outbox entries.
+pub async fn drain_uses(
+    endpoint: &Endpoint,
+    gate: &impl Gate,
+    principal: PrincipalId,
+    statement_key: rtk_crypto::VerifyingKey,
+) -> Result<()> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let mut after = 0;
+    let mut failed = Ok(());
+    loop {
+        let entries = match gate.ask(GateCall::Unposted { principal, after }).await? {
+            GateAnswer::Ledger(entries) => entries,
+            GateAnswer::Refused(outcome) => {
+                return Err(SdkError::Outcome(outcome));
+            }
+            _ => return Err(SdkError::Outcome(Outcome::Malformed)),
+        };
+        if entries.is_empty() {
+            return failed;
+        }
+        let mut sequences = Vec::new();
+        for entry in entries {
+            let scope = entry
+                .verify(&statement_key)
+                .map_err(domain)?
+                .scope
+                .filter(|s| s.principal == principal && entry.statement.seq >= after)
+                .ok_or(Outcome::Malformed)?;
+            after = entry
+                .statement
+                .seq
+                .checked_add(1)
+                .ok_or(Outcome::Malformed)?;
+            if matches!(
+                entry.statement.event,
+                rtk_custodian::LedgerEvent::Relay { .. }
+            ) {
+                match gate
+                    .ask(GateCall::RelayCopy {
+                        principal,
+                        lookup: rtk_custodian::protocol::RelayLookup::Entry(entry.statement.seq),
+                    })
+                    .await?
+                {
+                    GateAnswer::RelayCopy(Some(copy)) => {
+                        if let Err(error) = queue_copy(endpoint, scope.space, &copy).await {
+                            failed = Err(error);
+                            continue;
+                        }
+                    }
+                    GateAnswer::RelayCopy(None) => {}
+                    GateAnswer::Refused(outcome) => return Err(outcome.into()),
+                    _ => return Err(Outcome::Malformed.into()),
+                }
+            }
+            match queue_ledger(endpoint, scope.space, &entry).await {
+                Ok(_) => sequences.push(entry.statement.seq),
+                Err(error) => failed = Err(error),
+            }
+        }
+        if !sequences.is_empty() {
+            match gate
+                .ask(GateCall::Queued {
+                    principal,
+                    sequences,
+                })
+                .await?
+            {
+                GateAnswer::Done | GateAnswer::Refused(Outcome::NotFound) => {}
+                GateAnswer::Refused(outcome) => return Err(outcome.into()),
+                _ => return Err(Outcome::Malformed.into()),
+            }
+        }
+    }
+}
+/// Publish only to the audience signed for this generation, including on gateway use.
+pub async fn queue_ledger(
+    endpoint: &Endpoint,
+    space: rtk_types::SpaceId,
+    ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+) -> Result<crate::OutboxId> {
+    if ledger.statement.event == rtk_custodian::LedgerEvent::Use {
+        rtk_env::failpoint!("secret.use.before_queue")
+            .map_err(|_| SdkError::Outcome(Outcome::Failed))?;
+    }
+    let body = rtk_codec::to_vec(ledger).map_err(domain)?;
+    if ledger
+        .statement
+        .scope
+        .is_some_and(|scope| scope.space != space)
+    {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    queue_record(
+        endpoint,
+        space,
+        &ledger.statement.readers,
+        "rtk.secret.use-ledger/1",
+        body,
+    )
+    .await
+}
 /// Queue a sealed, idempotent record in the secret's space (§7.11).
 pub async fn queue_record(
     endpoint: &crate::Endpoint,
     space: rtk_types::SpaceId,
+    readers: &std::collections::BTreeSet<PrincipalId>,
     name: &str,
     body: Vec<u8>,
 ) -> Result<crate::OutboxId> {
+    if readers.is_empty() {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let position = endpoint.space_position(space).await.map_err(domain)?;
-    let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
-        .map_err(domain)?;
+    let intent =
+        rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, readers, &body))
+            .map_err(domain)?;
     let key =
         rtk_types::RequestId::from_bytes(intent[..16].try_into().map_err(|_| Outcome::Malformed)?);
+    let mut compose = crate::Compose::new(
+        space,
+        position.main_thread,
+        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: name.into(),
+            body,
+        }),
+    );
+    compose.audience = rtk_proto::Audience::Principals(readers.clone());
     endpoint
-        .send_idempotent(
-            crate::Compose::new(
-                space,
-                position.main_thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: name.into(),
-                    body,
-                }),
-            ),
-            key,
-            intent,
-        )
+        .send_idempotent(compose, key, intent)
         .await
         .map_err(domain)
 }
@@ -302,6 +553,7 @@ mod tests {
         let [current, earlier, foreign] =
             [3, 4, 5].map(|key| rtk_crypto::X25519Public::from_bytes([key; 32]));
         let row = |principal, key: rtk_crypto::X25519Public| Recipient {
+            device: None,
             principal,
             agent: false,
             custodian: CustodianId::from(key),

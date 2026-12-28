@@ -392,7 +392,7 @@ impl StandingApproval {
             .map(|carried| carried.approval.digest())
             .collect::<std::result::Result<_, _>>()?)
     }
-    fn approvers(&self) -> BTreeSet<PrincipalId> {
+    pub(crate) fn approvers(&self) -> BTreeSet<PrincipalId> {
         self.approvals
             .iter()
             .map(|carried| carried.approval.statement.approver_principal)
@@ -1174,6 +1174,16 @@ pub(crate) fn replace(
             tx.put(PAST, &row_key(space, registration), &row)?;
         }
     }
+    restore(tx, space, rows)
+}
+
+/// Go back to `rows`, the attachments this device held in `space` before it judges the controls since
+/// once more.
+pub(crate) fn restore(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    rows: &BTreeMap<RegistrationId, HeldAttachment>,
+) -> Result<()> {
     tx.delete_prefix(ANNOUNCED, space.as_bytes())?;
     for (registration, row) in rows {
         tx.put(ANNOUNCED, &row_key(space, *registration), row)?;

@@ -597,6 +597,7 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                     gateway.broker.refresh_authority().await.map_err(Error::from),
                 );
                 if let Some(identity) = gateway.custodian.identity() {
+                    note("gateway ledger publication failed",rtk_sdk::secret_driver::drain_uses(&gateway.endpoint,&gateway.custodian,gateway.principal,identity.statement_key).await.map_err(Error::from));
                     note("gateway secret reception failed", gateway.endpoint.receive_gateway_secrets(&gateway.custodian, identity, &gateway.observer).await.map_err(Error::from));
                 }
                 let placement = gateway.declaration.placement();

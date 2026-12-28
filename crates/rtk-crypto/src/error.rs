@@ -14,6 +14,9 @@ pub enum CryptoError {
     /// A signature, MAC, commitment opening or franking tag did not verify.
     #[error("verification failed")]
     VerificationFailed,
+    /// A short digest could hide a primary key's revocation or tighter binding.
+    #[error("The OpenPGP signature digest is too short for the primary key's ECDSA curve.")]
+    OpenPgpDigestTooShort,
     /// Authenticated decryption failed: wrong key, wrong associated data, or tampered input.
     #[error("decryption failed")]
     DecryptionFailed,
@@ -73,7 +76,9 @@ impl HasOutcome for CryptoError {
     /// - whatever the RCE error maps to, for an encoding error.
     fn outcome(&self) -> Outcome {
         match self {
-            CryptoError::VerificationFailed => Outcome::SignatureInvalid,
+            CryptoError::VerificationFailed | CryptoError::OpenPgpDigestTooShort => {
+                Outcome::SignatureInvalid
+            }
             CryptoError::DecryptionFailed => Outcome::DecryptFailed,
             CryptoError::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,

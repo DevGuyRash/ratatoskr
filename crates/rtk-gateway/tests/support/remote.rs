@@ -66,6 +66,7 @@ impl Remote {
         })
         .await
         .unwrap();
+        peer.pin_feed(pki.broker.verifying_key()).unwrap();
         let identity = peer.identity();
         let digest = peer.statement().unwrap().statement.digest().unwrap();
         endpoint
@@ -90,6 +91,24 @@ impl Remote {
             endpoint: format!("https://{addr}"),
             addresses: vec![addr.ip()],
             ca: files.path().join("ca.der"),
+            ownership: Some(
+                custodian::Ownership::sign(
+                    custodian::Placement::at(
+                        SpkiPin::from_certificate(&client.chain()[0]).unwrap().0,
+                        identity.statement_key,
+                        |id| HostMark::new(id, Some(b"second machine"), None),
+                    )
+                    .unwrap(),
+                    ["fixture-a".into(), "fixture-b".into()],
+                    &rtk_crypto::SigningKey::generate(
+                        &mut rtk_crypto::OsRng,
+                        rtk_crypto::KeyClass::OrgRoot,
+                    ),
+                )
+                .unwrap()
+                .encode()
+                .unwrap(),
+            ),
             client_certificate: files.path().join("client.der"),
             client_key: files.path().join("client.key"),
             spki: vec![hex.encode(&pin.0), hex.encode(&[17; 32])],
