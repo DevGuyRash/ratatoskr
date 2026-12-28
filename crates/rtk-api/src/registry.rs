@@ -762,7 +762,7 @@ catalogue! {
     ArchiveRotate: "archive.rotate", 1, SpaceRequest => ArchiveEpochView, Write, false, "Rotate this endpoint's archive epoch: re-wrap the surviving message keys and destroy the old epoch key.";
     BackupCreate: "backup.create", 2, BackupCreateRequest => BackupView, Write, false, "Back up contacts, consent, verification state and opted-in history, sealed to the recovery key; never MLS state or a secret.";
     BackupRestore: "backup.restore", 2, BackupRestoreRequest => BackupRestoreView, Identity, false, "Restore a backup of this principal; its spaces are rejoined, never restored.";
-    BackupRead: "backup.read", 6, BackupReadRequest => BackupHistoryView, Read, false, "Read the history restored from a backup until the backup expires.";
+    BackupRead: "backup.read", 5, BackupReadRequest => BackupHistoryView, Read, false, "Read the history restored from a backup until the backup expires.";
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 5, JoinRequest => JoinView, Identity, false, "Ask for admission or redeem a link. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.";
     JoinApprove: "join.approve", 4, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
