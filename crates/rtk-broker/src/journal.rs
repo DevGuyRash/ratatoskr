@@ -1171,7 +1171,7 @@ where
         noted: bool,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
-    ) -> BrokerResult<(RestoreReport, Option<BTreeMap<SpaceId, Vec<RequestId>>>)> {
+    ) -> BrokerResult<(RestoreReport, Option<Unjournaled>)> {
         use crate::partner_return::{self, Step};
         // The note names the positions that a partly filled journal has to reach. Without it only a
         // return that filled both journals can go on (§19 step 4).
@@ -1381,7 +1381,7 @@ where
         // Report the outstanding marks, including those replayed from another
         // server and those made on an earlier, less complete inspection.
         let mut evidence_gaps = Vec::new();
-        let mut pending = BTreeMap::<SpaceId, Vec<RequestId>>::new();
+        let mut pending = Unjournaled::new();
         for space in spaces {
             for (request, source) in rtk_store::evidence_marks(&self.primary, space).await? {
                 evidence_gaps.push((space, EvidenceGap::new(request)));
@@ -1550,6 +1550,9 @@ where
         Ok(())
     }
 }
+
+/// The marks of a return that only the primary has.
+pub(crate) type Unjournaled = BTreeMap<SpaceId, Vec<RequestId>>;
 
 /// A broker-only evidence entry (§19 step 4). Its predecessor distinguishes
 /// a new gap after reconciliation from a retry of an interrupted append.

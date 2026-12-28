@@ -1050,7 +1050,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
 async fn restore<J: rtk_store::JournalStore>(
     keys: &BrokerKeys,
     heads: &WitnessedHeads,
-    source: Reader,
+    mut source: Reader,
     journals: [J; 2],
 ) -> BrokerResult<()> {
     use crate::partner_return::{self, Step};
@@ -1101,20 +1101,21 @@ async fn restore<J: rtk_store::JournalStore>(
         }
     }
     if evidence.head(Scope::Deployment).await?.position < returns.1.position {
-        fill(keys, &source, evidence, returns).await?;
+        fill(keys, &mut source, evidence, returns).await?;
     }
     partner_return::record(evidence, holder, partner_return::begun(heads)?).await?;
     boundary("begun")?;
     for (kind, end) in entries() {
-        fill(keys, &source, &journals[usize::from(kind)], (kind, end)).await?;
+        fill(keys, &mut source, &journals[usize::from(kind)], (kind, end)).await?;
     }
     partner_return::record(evidence, holder, Step::Filled).await
 }
 
-/// Extend one scope of `db` with the verified entries of `source` through `end`.
+/// Extend one scope of `db` with the verified entries of `source` through `end`. The reader is
+/// borrowed mutably because its connection cannot be shared between threads.
 async fn fill<J: rtk_store::JournalStore>(
     keys: &BrokerKeys,
-    source: &Reader,
+    source: &mut Reader,
     db: &J,
     (kind, end): (bool, JournalHead),
 ) -> BrokerResult<()> {
