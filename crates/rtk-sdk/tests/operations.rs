@@ -1600,12 +1600,32 @@ async fn automatic_replies_stop_at_the_depth_cap() {
         .await
         .unwrap();
     assert_eq!(p.alice.endpoint.reply_review().await.unwrap(), Some(target));
+    let root = p.text(&p.alice, &p.bob, "another").await;
+    let id = auto_reply(&p.bob.endpoint, root, p.thread, "second")
+        .await
+        .unwrap();
+    let mid = p.delivered(&p.bob, id, &p.alice).await;
+    let id = auto_reply(&p.alice.endpoint, mid, p.thread, "third")
+        .await
+        .unwrap();
+    let other = p.delivered(&p.alice, id, &p.bob).await;
+    for _ in 0..2 {
+        auto_reply(&p.alice.endpoint, other, p.thread, "stop")
+            .await
+            .unwrap_err();
+    }
+    assert_eq!(
+        p.alice.endpoint.reply_reviews().await.unwrap(),
+        [target, other]
+    );
     // A human reply is still possible.
     p.alice
         .endpoint
         .reply(target, p.thread, "enough".into(), None)
         .await
         .unwrap();
+    assert_eq!(p.alice.endpoint.reply_reviews().await.unwrap(), [other]);
+    p.alice.endpoint.burn_local(other).await.unwrap();
     assert_eq!(p.alice.endpoint.reply_review().await.unwrap(), None);
     p.close().await;
 }

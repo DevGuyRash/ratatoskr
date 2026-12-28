@@ -426,16 +426,47 @@ impl Endpoint {
     ) -> Result<TransparencyStatus> {
         let result: Result<TransparencyStatus> = async {
             let (trust, expected, old) = self.monitoring_inputs().await?;
-            let checkpoint = CheckpointNote::from_note(
-                fetch(network, &format!("{broker}/v1/kt/checkpoint"), Vec::new()).await?,
-            )?;
-            let consistency = match old {
+            let mut checkpoint = fetch_checkpoint(network, broker).await?;
+            let mut consistency = match &old {
                 Some(old) if old.head() != checkpoint.head() => {
                     fetch_consistency(network, broker, old.head()).await?
                 }
                 _ => Vec::new(),
             };
             let lookup = fetch_lookup(network, broker, expected.principal).await?;
+            // The POST can see an append after the GET. Keep that exact proof and
+            // follow it once. Replays and same-size conflicts go through the
+            // ordinary monitor below, including its persistent fork handling.
+            if lookup.head.size > checkpoint.head().size
+                && old.as_ref().is_none_or(|known| {
+                    known.head() == checkpoint.head() || known.head().size < checkpoint.head().size
+                })
+            {
+                if checkpoint.head().origin != trust.origin
+                    || lookup.head.origin != trust.origin
+                    || lookup.identifier != rtk_kt::LookupIdentifier::Principal(expected.principal)
+                {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                checkpoint.verify_log_signature(&trust.log_key)?;
+                rtk_kt::verify_lookup(&lookup, trust.vrf)?;
+                // The first proof may already end at the lookup head. Verify the
+                // checkpoint against that head here and the stored head against
+                // it in monitor_transparency_with_prefixes below.
+                let extension = fetch_consistency(network, broker, checkpoint.head()).await?;
+                rtk_kt::verify_consistency(checkpoint.head(), &lookup.head, &extension)
+                    .map_err(|_| SdkError::Outcome(Outcome::PolicyInputStale))?;
+                let newer = fetch_checkpoint(network, broker).await?;
+                if newer.head() != &lookup.head {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                consistency = match &old {
+                    None => Vec::new(),
+                    Some(known) if known.head() == checkpoint.head() => extension,
+                    Some(known) => fetch_consistency(network, broker, known.head()).await?,
+                };
+                checkpoint = newer;
+            }
             let hash = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(trust.origin.as_bytes()));
             use futures::{StreamExt, stream};
             // A member-operated log has no witness to reach: its broker dated the checkpoint.
@@ -1150,6 +1181,16 @@ async fn fetch_consistency(
     fetch(network, &url, Vec::new()).await
 }
 
+async fn fetch_checkpoint(network: &rtk_net::Network, broker: &str) -> Result<CheckpointNote> {
+    let bytes = fetch(
+        network,
+        &format!("{broker}{KT_CHECKPOINT_PATH}"),
+        Vec::new(),
+    )
+    .await?;
+    Ok(CheckpointNote::from_note(bytes)?)
+}
+
 async fn fetch_lookup(
     network: &rtk_net::Network,
     broker: &str,
@@ -1157,6 +1198,22 @@ async fn fetch_lookup(
 ) -> Result<rtk_kt::LookupResponse> {
     let url = format!("{broker}{KT_LOOKUP_PATH}");
     decode_lookup(&fetch(network, &url, kt_lookup_request(principal)?).await?)
+}
+
+pub(crate) fn check_lookup_limit(response: &rtk_net::HttpResponse) -> Result<()> {
+    if response.status == http::StatusCode::TOO_MANY_REQUESTS {
+        let reason = match response.body.as_slice() {
+            rtk_net::fetch::KT_RELAY_LIMIT => {
+                "The declared relay has reached its shared KT lookup limit."
+            }
+            rtk_net::fetch::KT_ADDRESS_LIMIT => {
+                "The source address has reached its KT lookup limit."
+            }
+            _ => "The KT lookup rate limit was reached.",
+        };
+        return Err(SdkError::LookupLimited(reason));
+    }
+    Ok(())
 }
 
 async fn fetch(network: &rtk_net::Network, url: &str, body: Vec<u8>) -> Result<Vec<u8>> {
@@ -1193,6 +1250,9 @@ async fn fetch_held(
             rtk_net::SendProgress::default(),
         )
         .await?;
+    if url.ends_with(KT_LOOKUP_PATH) {
+        check_lookup_limit(&response)?;
+    }
     match response.status {
         http::StatusCode::OK => Ok(Some(response.body.to_vec())),
         http::StatusCode::NOT_FOUND => Ok(None),

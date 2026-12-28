@@ -229,7 +229,12 @@ impl Machine {
         let proposal = asked["reply"]["proposal_id"].as_str().unwrap();
         let shown = self.rtk(&["confirm", proposal]);
         let decision = shown["reply"]["reason"].as_str().unwrap();
-        assert!(decision.contains(member), "{decision}");
+        let (hints, signed) = decision
+            .split_once("\nDecision covered by the code:\n")
+            .unwrap();
+        assert!(hints.starts_with("Local hints only (not covered by the code)"));
+        assert!(hints.contains(member), "{hints}");
+        assert!(signed.contains(member), "{signed}");
         let (_, code) = decision.rsplit_once("Code: ").unwrap();
         let confirmed = self.rtk(&["confirm", proposal, "--code", code]);
         assert_eq!(

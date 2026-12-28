@@ -201,6 +201,7 @@ fn all_seventeen_explain_targets_are_available_through_the_same_dto() {
 #[test]
 fn preflight_reports_unknown_consent_and_full_template_policy() {
     let result = PreflightResult {
+        conditions: Default::default(),
         unknown: vec![],
         snapshot: PolicySnapshotId([1; 32]),
         cached_only: true,

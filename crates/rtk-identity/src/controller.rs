@@ -96,7 +96,9 @@ pub fn statement_risk(statement: &rtk_proto::ControllerStatement) -> StatementRi
         ControllerStatementBody::ConsentNarrow(_)
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. } => StatementRisk::Routine,
-        ControllerStatementBody::ConsentLoosen(_)
+        ControllerStatementBody::ConsentSealed(_)
+        | ControllerStatementBody::ConsentReset { .. }
+        | ControllerStatementBody::ConsentLoosen(_)
         | ControllerStatementBody::ConsentReplace(_)
         | ControllerStatementBody::ControllerChange { .. }
         | ControllerStatementBody::DerivativeRelax { .. }
@@ -252,7 +254,7 @@ fn verify_controller_signature(
         signature,
         statement.statement.principal,
         statement.statement.statement_class(),
-        &statement.statement,
+        &*statement.statement.closed(),
         bindings,
         now,
         sequenced,

@@ -1487,9 +1487,43 @@ pub struct SpacePosition {
     pub cursor: Seq,
 }
 
+/// The MLS endpoint and what was declared for this particular device (§17.1, §17.4).
+/// Membership establishes reach at the endpoint, never at a gateway delegate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberClasses {
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    pub endpoint_reach: rtk_types::ReachClass,
+    pub declared_enforcement: Option<rtk_types::EnforcementClass>,
+    pub declared_wake_tier: Option<rtk_types::WakeTier>,
+}
+
+fn member_classes(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<MemberClasses> {
+    let declaration = crate::posture::declared(ctx.tx, &ctx.inner.trust, member.device, ctx.clock)?
+        .filter(|posture| posture.principal == member.principal)
+        .and_then(|posture| match posture.issued {
+            Some(issued) => issued
+                .device_classes(member.device, &member.device_key)
+                .map(|classes| (classes.enforcement, classes.wake_tier)),
+            None => Some((
+                posture.declaration.enforcement,
+                posture.declaration.wake_tier,
+            )),
+        });
+    Ok(MemberClasses {
+        principal: member.principal,
+        device: member.device,
+        endpoint_reach: rtk_types::ReachClass::R3,
+        declared_enforcement: declaration.map(|d| d.0),
+        declared_wake_tier: declaration.map(|d| d.1),
+    })
+}
+
 /// A space as this endpoint sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceInfo {
+    /// One row per MLS device, including members with no current declarations.
+    pub member_classes: Vec<MemberClasses>,
     /// Persisted member-visible name.
     pub name: String,
     /// The space.
@@ -2362,10 +2396,17 @@ pub(crate) fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCert
 /// broker yet may read (§5.1), so this does not wait for the startup comparison. Nothing may be
 /// sent, signed or changed on it.
 pub(crate) fn shown_roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
+    Ok(shown_membership(ctx, space)?.1)
+}
+
+pub(crate) fn shown_membership(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+) -> Result<(u64, Vec<DeviceCertificate>)> {
     crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space)
             .info(p, v)
-            .map(|snapshot| snapshot.members)
+            .map(|snapshot| (snapshot.epoch, snapshot.members))
             .unwrap_or_default())
     })
 }
@@ -2897,6 +2938,10 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let size_buckets = record.policy.padding().to_vec();
     let removal = crate::removal::of(ctx.tx, &record)?;
     Ok(SpaceInfo {
+        member_classes: roster
+            .iter()
+            .map(|member| member_classes(ctx, member))
+            .collect::<Result<_>>()?,
         name: record.shown_name(),
         space,
         kind: record.policy.kind,
@@ -3576,7 +3621,9 @@ fn admission_consent_at(
     if invitation.link.is_some() {
         world.sender_rights.extend(rights(&["invite"]));
     }
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+    let crate::consent::DecisionRules {
+        manifest, policy, ..
+    } = crate::consent::for_decision(ctx)?;
     if let Some(held) = &manifest
         && linked_refusal(ctx, &invitation.policy, held, &world, ctx.now)?
     {
@@ -5424,12 +5471,9 @@ pub(crate) fn commit_accepted(
             if let Some(id) = data.bridge
                 && replaces.is_none()
             {
-                crate::let_in::bind(
-                    ctx.tx,
-                    space,
-                    data.certificate.statement.device,
-                    crate::let_in::Binding::new(id),
-                )?;
+                let device = data.certificate.statement.device;
+                let binding = crate::let_in::Binding::at_add(ctx.tx, space, device, id)?;
+                crate::let_in::bind(ctx.tx, space, device, binding)?;
             }
             if let Some(redemption) = &data.redemption {
                 crate::link_join::admitted(ctx, &redemption.statement)?;
@@ -5707,12 +5751,9 @@ pub(crate) fn record_commit(
             if let Some(id) = data.bridge
                 && !readmitted.contains(&added.certificate.device)
             {
-                crate::let_in::bind(
-                    ctx.tx,
-                    space,
-                    added.certificate.device,
-                    crate::let_in::Binding::new(id),
-                )?;
+                let device = added.certificate.device;
+                let binding = crate::let_in::Binding::at_add(ctx.tx, space, device, id)?;
+                crate::let_in::bind(ctx.tx, space, device, binding)?;
             }
             crate::governance::arrived(
                 &mut record.policy,

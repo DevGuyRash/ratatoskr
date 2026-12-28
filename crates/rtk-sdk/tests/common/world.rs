@@ -99,6 +99,16 @@ pub async fn start<P: PrimaryStore + JournalApplier + Clone + 'static>(
     ca: &TestCa,
     clock: Arc<dyn rtk_env::Clock>,
 ) -> rtk_broker::Broker<P, SqliteJournalStore> {
+    builder(pki, dir, primary, ca, clock).start().await.unwrap()
+}
+
+pub fn builder<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    pki: &crate::common::Pki,
+    dir: &tempfile::TempDir,
+    primary: P,
+    ca: &TestCa,
+    clock: Arc<dyn rtk_env::Clock>,
+) -> BrokerBuilder<P, SqliteJournalStore> {
     let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
     let leases = Leases::single(keys.broker_id());
     BrokerBuilder::new(
@@ -142,9 +152,6 @@ pub async fn start<P: PrimaryStore + JournalApplier + Clone + 'static>(
         generation: 0,
         signers: None,
     }])
-    .start()
-    .await
-    .unwrap()
 }
 
 pub async fn with_primary<P: PrimaryStore + JournalApplier + Clone + 'static>(
@@ -156,6 +163,17 @@ pub async fn with_primary<P: PrimaryStore + JournalApplier + Clone + 'static>(
 ) -> World<P> {
     let ca = TestCa::new();
     let broker = start(&pki, &dir, primary.clone(), &ca, clock).await;
+    attach(pki, alice, dir, primary, ca, broker).await
+}
+
+pub async fn attach<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    pki: crate::common::Pki,
+    alice: Member,
+    dir: tempfile::TempDir,
+    primary: P,
+    ca: TestCa,
+    broker: rtk_broker::Broker<P, SqliteJournalStore>,
+) -> World<P> {
     let identity = alice.endpoint.identity().await.unwrap();
     broker
         .kt_append(
@@ -309,4 +327,27 @@ pub async fn give_role(world: &World, space: SpaceId, member: &Member, rights: &
         .await
         .unwrap();
     world.client.wait_accepted(id, WAIT).await.unwrap();
+}
+
+/// A session of `other`, which is another device of `member`'s.
+pub async fn second_session(world: &World, member: &Member, other: &Member) -> BrokerClient {
+    let mut devices = Vec::new();
+    for endpoint in [&member.endpoint, &other.endpoint] {
+        devices.push(endpoint.identity().await.unwrap().certificate.statement);
+    }
+    let credential = &member.facts.credential.statement;
+    let entry = rtk_kt::KtEntry {
+        principal: member.principal,
+        devices,
+        custodian_keys: Vec::new(),
+        credentials: vec![credential.clone()],
+        controller_set: credential.controller_set.clone(),
+        attributes: Vec::new(),
+    };
+    let of = rtk_kt::LookupIdentifier::Principal(member.principal);
+    let listed = world.broker.kt_append(of, entry, world.pki.now()).await;
+    listed.unwrap();
+    let client = connect(world, other);
+    client.connected(WAIT).await.unwrap();
+    client
 }

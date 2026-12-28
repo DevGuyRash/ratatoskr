@@ -524,8 +524,13 @@ where
         *self.inner.kept_journal.lock().unwrap() = entries.collect();
     }
 
+    /// What it holds of that journal, as it serves it to everybody.
+    pub fn journal(&self) -> Vec<rtk_broker::wire::IdentityLogEntry> {
+        self.inner.kept_journal.lock().unwrap().clone()
+    }
+
     /// Journal `event` behind what it holds. The same event again gets its first receipt.
-    fn keep_event(
+    pub fn keep_event(
         &self,
         event: rtk_proto::AuthorityEvent,
     ) -> Option<Signed<rtk_broker::wire::IdentitySequenced>> {
@@ -582,6 +587,7 @@ where
             .map_or(after, |last| last.receipt.statement.position);
         let progress = Signed::sign(
             rtk_broker::wire::IdentityLogProgress {
+                read_at: Some(self.inner.clock.now()),
                 principal,
                 after,
                 through,
@@ -780,6 +786,10 @@ where
     /// lease does.
     pub fn fence_next(&self, count: u64) {
         self.inner.fence_next.store(count, Ordering::SeqCst);
+    }
+
+    pub fn remaining_quorum_answers(&self) -> usize {
+        self.inner.quorum_answers.lock().unwrap().len()
     }
 
     pub fn answer_quorums(
@@ -1682,6 +1692,11 @@ where
                     let reply: rtk_broker::wire::OrgRoots = rtk_codec::from_slice(&body).ok()?;
                     Frame::wrap(frame.corr, &reply).ok()?
                 }
+                Ok(body) if frame.is::<rtk_broker::wire::OwnPings>() => Frame {
+                    body,
+                    op: rtk_broker::wire::ops::OWN_PINGS_RESULT.into(),
+                    ..frame
+                },
                 Ok(body) => Frame { body, ..frame },
                 Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }).ok()?,
             }]);
@@ -2155,6 +2170,7 @@ where
             let progress = |through: u64, signer: &SigningKey| {
                 Signed::sign(
                     rtk_broker::wire::IdentityLogProgress {
+                        read_at: Some(self.inner.clock.now()),
                         principal: read.principal,
                         after: read.after,
                         through,

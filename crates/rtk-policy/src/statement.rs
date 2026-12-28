@@ -152,12 +152,38 @@ fn manifest(verb: &str, manifest: &ConsentManifest) -> String {
 
 /// `statement` in fixed words made from its typed fields alone. Free text in it is quoted, so
 /// that no name can pass for a sentence of its own. A statement whose subject cannot be shown from
-/// it is refused.
+/// it is refused, and so is a sealed consent without its opening.
 pub fn render_statement(statement: &ControllerStatement) -> Result<String, PolicyError> {
-    let body = match &statement.body {
+    let body = render_statement_body(&statement.body)?;
+    Ok(format!(
+        "Controller statement for principal {}, dated {}.\n{body}",
+        statement.principal,
+        statement.signed_at.rfc3339()
+    ))
+}
+
+/// Render the decision before it is dated and signed. The caller shows
+/// the principal separately and binds both to its confirmation code.
+pub fn render_statement_body(body: &ControllerStatementBody) -> Result<String, PolicyError> {
+    let body = match body.opened() {
         ControllerStatementBody::ConsentNarrow(next) => manifest("Narrow", next),
         ControllerStatementBody::ConsentLoosen(next) => manifest("Loosen", next),
         ControllerStatementBody::ConsentReplace(next) => manifest("Replace", next),
+        ControllerStatementBody::ConsentReset { follows, manifest } => {
+            let last = follows.map_or_else(
+                || "nothing was decided there before".into(),
+                |last| format!("the last such statement there is {}", hex(&last)),
+            );
+            let mut text = format!(
+                "Start the consent rules of principal {} anew. Every rule that its controllers decided until now ends, whether or not a device of it still knows that rule: whoever they blocked is not blocked any more, unless a rule below or a device's own block says so. It counts only while nothing else about consent is in the principal's journal: {last}. These are all of its {} rules:\n",
+                manifest.principal,
+                manifest.rules.len()
+            );
+            for held in &manifest.rules {
+                let _ = writeln!(text, "- {}.", rule(held));
+            }
+            text
+        }
         ControllerStatementBody::ControllerChange {
             base_version,
             change,
@@ -225,6 +251,8 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             expiry.rfc3339(),
             files_note(target)
         ),
+        // This one does not say what it is about at all.
+        ControllerStatementBody::ConsentSealed(_) => return Err(PolicyError::PolicyDenied),
         // These name what they are about by an ID alone, and an ID tells a person nothing. Each is
         // decided where its subject can be shown: an answer on its own proposal, a veto by any
         // device of the principal, a reveal on the device that generates its key.
@@ -247,9 +275,5 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             )
         }
     };
-    Ok(format!(
-        "Controller statement for principal {}, dated {}.\n{body}",
-        statement.principal,
-        statement.signed_at.rfc3339()
-    ))
+    Ok(body)
 }

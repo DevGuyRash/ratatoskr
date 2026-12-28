@@ -28,7 +28,7 @@ pub(super) const ENTRIES: &[CapabilityDef] = &[
     CapabilityDef {
         id: SPACE_CONTROLS,
         kind: SpaceRequired,
-        semantics: "Shared space controls require invite for restored device readmission, distinguish checkpoints across proven returns, and include proof of a foreign principal's home organization, admission-bound bridge departures, signed authority departures scoped to a principal or one device, and the signed deployment declaration for replay of human reconciliation decisions, with call controls conditional on call.sframe (§4.6, §7.7, §23.4).",
+        semantics: "Shared space controls require invite for restored device readmission, distinguish checkpoints across proven returns, and include proof of a foreign principal's home organization, admission-bound bridge departures, bridge sender positions at admission, signed authority departures scoped to a principal or one device, and the signed deployment declaration for replay of human reconciliation decisions, with call controls conditional on call.sframe (§4.6, §7.7, §23.4).",
         bounds: &[],
         withdrawn: false,
     },

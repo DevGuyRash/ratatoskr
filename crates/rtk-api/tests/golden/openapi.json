@@ -80,7 +80,7 @@
             "$ref": "#/components/schemas/MessageRef"
           },
           "preserve_for_report": {
-            "description": "Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).",
+            "description": "Keep a moderator-only copy of each reportable message this acknowledgment may burn, including the displaced register value (§9.4).",
             "type": [
               "boolean",
               "null"
@@ -651,6 +651,11 @@
           "rendered": {
             "description": "What it would do, from its typed arguments: for a bridge, which one, on which platform, who\noperates it and what it keeps.",
             "type": "string"
+          },
+          "reply_review": {
+            "default": false,
+            "description": "A local controller question. Resolve by directed reply, never by signing an approval.",
+            "type": "boolean"
           },
           "requester": {
             "$ref": "#/components/schemas/PrincipalId"
@@ -4653,6 +4658,16 @@
             "$ref": "#/components/schemas/Rce",
             "description": "Canonical RCE artifact: Signed<ConsentManifest>. Signatures and authority are verified by the executor."
           },
+          "mention_pulls": {
+            "description": "Active on this device. Absent from a published projection.",
+            "items": {
+              "$ref": "#/components/schemas/MentionPullAllowance"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "version": {
             "description": "The version in force, which a narrowing or a withdrawal names as its `base_version`.",
             "format": "uint64",
@@ -5275,6 +5290,14 @@
             },
             "type": "array"
           },
+          "unread_consent": {
+            "default": [],
+            "description": "Consent changes in force whose text this device cannot read yet.",
+            "items": {
+              "$ref": "#/components/schemas/ProposalId"
+            },
+            "type": "array"
+          },
           "vetoes": {
             "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor.",
             "items": {
@@ -5307,6 +5330,14 @@
             "type": "array"
           },
           "pending": {
+            "items": {
+              "$ref": "#/components/schemas/ProposalId"
+            },
+            "type": "array"
+          },
+          "unread_consent": {
+            "default": [],
+            "description": "Consent changes in force whose text this device cannot read yet.",
             "items": {
               "$ref": "#/components/schemas/ProposalId"
             },
@@ -9141,6 +9172,22 @@
         ],
         "type": "object"
       },
+      "FollowedRegisterRef": {
+        "description": "A followed register to read with state.read (§6.13, §11.7).",
+        "properties": {
+          "register": {
+            "type": "string"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "register"
+        ],
+        "type": "object"
+      },
       "ForeignRecoveryCode": {
         "description": "A first recovery code that this installation did not make for its identity `principal`.",
         "properties": {
@@ -9541,6 +9588,16 @@
               "string",
               "null"
             ]
+          },
+          "conditions": {
+            "additionalProperties": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "default": {},
+            "type": "object"
           },
           "evidence": {
             "type": "string"
@@ -11940,6 +11997,47 @@
         },
         "type": "object"
       },
+      "MemberClassView": {
+        "description": "One device of a member. Null declarations are unknown. Signatures authenticate\nthe declaration and do not establish the remote platform or its current availability.",
+        "properties": {
+          "declared_enforcement": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnforcementClass"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "declared_wake_tier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WakeTier"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "device": {
+            "$ref": "#/components/schemas/DeviceId"
+          },
+          "endpoint_reach": {
+            "$ref": "#/components/schemas/ReachClass",
+            "description": "Established by MLS membership for this endpoint alone, never for its delegates."
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          }
+        },
+        "required": [
+          "principal",
+          "device",
+          "endpoint_reach"
+        ],
+        "type": "object"
+      },
       "MemberRequest": {
         "additionalProperties": false,
         "description": "Scope membership decisions to one principal in a space.",
@@ -12058,6 +12156,29 @@
           "target",
           "start",
           "end"
+        ],
+        "type": "object"
+      },
+      "MentionPullAllowance": {
+        "properties": {
+          "device": {
+            "$ref": "#/components/schemas/DeviceId"
+          },
+          "expiry": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "sender": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "sender",
+          "device",
+          "expiry"
         ],
         "type": "object"
       },
@@ -13004,6 +13125,26 @@
           "idempotency_key"
         ],
         "type": "object"
+      },
+      "MessageSendResult": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SendResult"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "idempotency_key": {
+                "$ref": "#/components/schemas/RequestId"
+              }
+            },
+            "required": [
+              "idempotency_key"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A message.send retry can be identified before it has a sequenced reference."
       },
       "MessageStateView": {
         "description": "What this endpoint established about the message.",
@@ -13968,6 +14109,26 @@
           "items": {
             "items": {
               "$ref": "#/components/schemas/DeviceView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "Page_FollowedRegisterRef": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FollowedRegisterRef"
             },
             "type": "array"
           },
@@ -14958,6 +15119,19 @@
           "ceremony_required": {
             "type": "boolean"
           },
+          "conditions": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": "object"
+            },
+            "description": "In the proposed action's space, by guarantee and condition. Null means unobserved.",
+            "type": "object"
+          },
           "destinations": {
             "items": {
               "type": "string"
@@ -15434,6 +15608,11 @@
             },
             "type": "array"
           },
+          "private": {
+            "default": false,
+            "description": "Evaluate locally without telling the broker the condition.",
+            "type": "boolean"
+          },
           "quorum": {
             "$ref": "#/components/schemas/RequestId",
             "description": "Chosen by the caller. Arranging the same one again reads how it stands."
@@ -15548,6 +15727,11 @@
               "$ref": "#/components/schemas/PrincipalId"
             },
             "type": "array"
+          },
+          "private": {
+            "default": false,
+            "description": "Evaluate locally without telling the broker the condition.",
+            "type": "boolean"
           },
           "quorum": {
             "$ref": "#/components/schemas/RequestId"
@@ -21606,6 +21790,79 @@
           }
         ]
       },
+      "Reply_MessageSendResult": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/MessageSendResult"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MessageSendResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_MessageView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -22380,6 +22637,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Page_DeviceView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_Page_FollowedRegisterRef": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/Page_FollowedRegisterRef"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Page_FollowedRegisterRef"
                   },
                   {
                     "type": "null"
@@ -28483,6 +28813,26 @@
         ],
         "type": "object"
       },
+      "Response_MessageSendResult": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_MessageSendResult"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_MessageView": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -28691,6 +29041,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_Page_DeviceView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_Page_FollowedRegisterRef": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_Page_FollowedRegisterRef"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -33302,6 +33672,13 @@
             },
             "type": "array"
           },
+          "member_classes": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/MemberClassView"
+            },
+            "type": "array"
+          },
           "name": {
             "type": "string"
           },
@@ -35664,7 +36041,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.ack/4"
+                          "const": "cli.json.ack/5"
                         }
                       }
                     }
@@ -35689,7 +36066,7 @@
         },
         "summary": "Record a member acknowledgment.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.ack/4",
+        "x-rtk-json-capability": "cli.json.ack/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -37198,7 +37575,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.approval.list/1"
+                          "const": "cli.json.approval.list/2"
                         }
                       }
                     }
@@ -37221,9 +37598,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "List pending human approval ceremonies. For other questions read the approval-request message and use approval.decide.",
+        "summary": "List pending human approval ceremonies and controller reply reviews. For other questions read the approval-request message and use approval.decide.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.approval.list/1",
+        "x-rtk-json-capability": "cli.json.approval.list/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -45613,7 +45990,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.list/3"
+                          "const": "cli.json.consent.list/4"
                         }
                       }
                     }
@@ -45638,7 +46015,7 @@
         },
         "summary": "Read a visible signed consent manifest; for the caller's own, list every standing allowance and flag those older than 30 days or that grow with membership.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.list/3",
+        "x-rtk-json-capability": "cli.json.consent.list/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -47160,7 +47537,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.get/3"
+                          "const": "cli.json.controller.get/4"
                         }
                       }
                     }
@@ -47185,7 +47562,7 @@
         },
         "summary": "Read public controller keys, thresholds and pending proposals.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.get/3",
+        "x-rtk-json-capability": "cli.json.controller.get/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -51094,7 +51471,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.dm/9"
+                          "const": "cli.json.dm/10"
                         }
                       }
                     }
@@ -51119,7 +51496,7 @@
         },
         "summary": "Open a direct space with contact consent using a target or a linked bridged pair; the invitation reaches the peer's airlock sealed to its devices.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.dm/9",
+        "x-rtk-json-capability": "cli.json.dm/10",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -52146,7 +52523,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.explain/7"
+                          "const": "cli.json.explain/8"
                         }
                       }
                     }
@@ -52171,7 +52548,7 @@
         },
         "summary": "Explain an authorized item and optionally render Mermaid locally.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.explain/7",
+        "x-rtk-json-capability": "cli.json.explain/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -59252,7 +59629,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.locator.resolve/7"
+                          "const": "cli.json.locator.resolve/8"
                         }
                       }
                     }
@@ -59277,7 +59654,7 @@
         },
         "summary": "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.locator.resolve/7",
+        "x-rtk-json-capability": "cli.json.locator.resolve/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -61068,7 +61445,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_SendResult"
+                      "$ref": "#/components/schemas/Response_MessageSendResult"
                     },
                     {
                       "properties": {
@@ -61140,7 +61517,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.send/9"
+                          "const": "cli.json.message.send/10"
                         }
                       }
                     }
@@ -61165,7 +61542,7 @@
         },
         "summary": "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.send/9",
+        "x-rtk-json-capability": "cli.json.message.send/10",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -62963,7 +63340,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/16"
+                          "const": "cli.json.preflight/17"
                         }
                       }
                     }
@@ -62988,7 +63365,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/16",
+        "x-rtk-json-capability": "cli.json.preflight/17",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -63469,7 +63846,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.quorum.arrange/1"
+                          "const": "cli.json.quorum.arrange/2"
                         }
                       }
                     }
@@ -63492,9 +63869,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Send a message that wakes its targets once k of n members have acknowledged a message or claimed a request; the broker evaluates the condition and learns it.",
+        "summary": "Send a message that wakes its targets once k of n members have acknowledged a message or claimed a request; set private to evaluate on this endpoint alone. Otherwise the broker learns the condition.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.quorum.arrange/1",
+        "x-rtk-json-capability": "cli.json.quorum.arrange/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -63655,7 +64032,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.quorum.list/1"
+                          "const": "cli.json.quorum.list/2"
                         }
                       }
                     }
@@ -63680,7 +64057,7 @@
         },
         "summary": "List the quorum wakes arranged here with who has been counted and whether each fired or expired unmet.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.quorum.list/1",
+        "x-rtk-json-capability": "cli.json.quorum.list/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -71195,7 +71572,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.security.answer/3"
+                          "const": "cli.json.security.answer/4"
                         }
                       }
                     }
@@ -71220,7 +71597,7 @@
         },
         "summary": "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.security.answer/3",
+        "x-rtk-json-capability": "cli.json.security.answer/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -71341,7 +71718,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.auto_admit/3"
+                          "const": "cli.json.space.auto_admit/4"
                         }
                       }
                     }
@@ -71366,7 +71743,7 @@
         },
         "summary": "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.auto_admit/3",
+        "x-rtk-json-capability": "cli.json.space.auto_admit/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -71649,7 +72026,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.create/8"
+                          "const": "cli.json.space.create/9"
                         }
                       }
                     }
@@ -71674,7 +72051,7 @@
         },
         "summary": "Create a space from a template and explicit policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.create/8",
+        "x-rtk-json-capability": "cli.json.space.create/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -71802,7 +72179,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.fork/9"
+                          "const": "cli.json.space.fork/10"
                         }
                       }
                     }
@@ -71827,7 +72204,7 @@
         },
         "summary": "Create a derived space with re-encrypted, attributed history.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.fork/9",
+        "x-rtk-json-capability": "cli.json.space.fork/10",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -71975,7 +72352,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.get/7"
+                          "const": "cli.json.space.get/8"
                         }
                       }
                     }
@@ -71998,9 +72375,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Read space policy and label. For your effective rights use authority_get with space and your principal, then preflight the action.",
+        "summary": "Read space policy, label and member endpoint classes. Null declarations are unknown. For your effective rights use authority_get with space and your principal, then preflight the action.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.get/7",
+        "x-rtk-json-capability": "cli.json.space.get/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -73031,7 +73408,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.list/7"
+                          "const": "cli.json.space.list/8"
                         }
                       }
                     }
@@ -73056,7 +73433,7 @@
         },
         "summary": "List spaces visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.list/7",
+        "x-rtk-json-capability": "cli.json.space.list/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -74233,7 +74610,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.update/9"
+                          "const": "cli.json.space.update/10"
                         }
                       }
                     }
@@ -74258,7 +74635,7 @@
         },
         "summary": "Sequence a space policy change under its generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.update/9",
+        "x-rtk-json-capability": "cli.json.space.update/10",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -74413,6 +74790,150 @@
         "summary": "Read retained register history.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.state.history/3",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/state.list": {
+      "post": {
+        "operationId": "state.list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Page_FollowedRegisterRef"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "state.list"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.state.list/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "List followed registers in briefing order. Pass each space and register to state.read.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.state.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -75608,7 +76129,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.template.apply/8"
+                          "const": "cli.json.template.apply/9"
                         }
                       }
                     }
@@ -75633,7 +76154,7 @@
         },
         "summary": "Instantiate a space template after policy checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.template.apply/8",
+        "x-rtk-json-capability": "cli.json.template.apply/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -76642,7 +77163,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.up/7"
+                          "const": "cli.json.up/8"
                         }
                       }
                     }
@@ -76667,7 +77188,7 @@
         },
         "summary": "Bootstrap identity, recovery ceremony and a solo space.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.up/7",
+        "x-rtk-json-capability": "cli.json.up/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
