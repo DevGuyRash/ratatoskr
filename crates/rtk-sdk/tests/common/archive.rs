@@ -71,6 +71,7 @@ where
     let mut alice = Member::enroll(pki, 6201, PrincipalKind::Human).await;
     let bob = Member::enroll(pki, 6202, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
+    broker.serve_evidence();
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();

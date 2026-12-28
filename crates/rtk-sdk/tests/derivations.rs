@@ -76,6 +76,7 @@ async fn derivatives<P, J>(
     let carol = Member::enroll(pki, 6103, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     introduce(&alice, &carol).await;
+    broker.serve_evidence();
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());

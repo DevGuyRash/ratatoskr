@@ -25,6 +25,7 @@ async fn backups<P, J>(
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
     let mut alice = Member::enroll(pki, 6301, PrincipalKind::Human).await;
+    broker.serve_evidence();
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     let space = alice
