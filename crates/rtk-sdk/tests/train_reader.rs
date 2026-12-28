@@ -695,3 +695,66 @@ async fn a_decision_that_is_void_by_its_header_changes_nothing() {
         b.close().await;
     }
 }
+
+/// A withdrawal carries an effect key, which no control may. The members refuse it for its form before they
+/// look at what it says, and its author's device, which refuses it later, holds the same afterwards. So
+/// whoever is admitted next is told one state by both.
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_that_is_refused_for_its_form_changes_nothing_for_its_author_either() {
+    let (pki, broker, bob, mirror, space) = mirrored(9821).await;
+    let carol = Member::enroll(&pki, 9823, PrincipalKind::Human).await;
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let m = BrokerClient::start(mirror.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    m.connected(WAIT).await.unwrap();
+    let endpoint = &bob.endpoint;
+    let held = async |member: &Member| {
+        let held = member
+            .endpoint
+            .consent_projections(space, [bob.principal].into());
+        let day = DurationMs::from_days(1);
+        let held = held.await.unwrap();
+        held.fresh(bob.principal, space, endpoint.now(), day)
+            .cloned()
+    };
+    let before = held(&mirror).await.unwrap();
+    let mut said = before.clone();
+    said.cg += 1;
+    said.bridge_attachments.clear();
+    let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.derivative-consent".into(),
+        body: rtk_codec::to_vec(&said).unwrap(),
+    });
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let compose = rtk_sdk::Compose::new(space, thread, control);
+    let sent = endpoint.send_altered(compose, |body| {
+        body.effect_key = Some(rtk_crypto::EffectKey::from_bytes([3; 32]));
+    });
+    let refused = b.wait_accepted(sent.await.unwrap(), WAIT).await;
+    let refused = refused.unwrap_err().outcome();
+    assert_eq!(refused, rtk_types::Outcome::HeaderMismatch);
+    m.read_through(space, WAIT).await.unwrap();
+    for member in [&mirror, &bob] {
+        assert_eq!(held(member).await.as_ref(), Some(&before));
+    }
+
+    for member in [&bob, &mirror] {
+        introduce(member, &carol).await;
+    }
+    join(&pki, &bob, &b, &carol, space).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    c.connected(WAIT).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        let info = carol.endpoint.space_info(space).await.unwrap();
+        info.confirmation == rtk_sdk::StateConfirmation::Confirmed
+    })
+    .await;
+    assert_eq!(held(&carol).await.as_ref(), Some(&before));
+    for member in [&bob, &mirror, &carol] {
+        assert!(crosses(member, &bob, space).await);
+    }
+    for client in [b, m, c] {
+        client.close().await;
+    }
+}
