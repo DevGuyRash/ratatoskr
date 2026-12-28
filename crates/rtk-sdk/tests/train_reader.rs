@@ -382,6 +382,16 @@ async fn crosses(mirror: &Member, author: &Member, space: SpaceId) -> bool {
     decision == Ok(rtk_policy::DerivativeExportDecision::Allowed)
 }
 
+/// What `author` permits in general, by what `member` holds.
+async fn says(member: &Member, author: &Member, space: SpaceId) -> DerivativeValue {
+    let endpoint = &member.endpoint;
+    let held = endpoint.consent_projections(space, [author.principal].into());
+    let held = held.await.unwrap();
+    let day = DurationMs::from_days(1);
+    let held = held.fresh(author.principal, space, endpoint.now(), day);
+    held.unwrap().value
+}
+
 /// PRD §12.9, §3.6: a wider decision in general can take the permission from a bridge. The host kept
 /// one from the bridge's device, and the notice that the author's `consent.manifest` is withdrawn, which
 /// took the bridge's part. Its header says whether it took something, and then nothing leaves. One that
@@ -537,10 +547,11 @@ async fn a_widening_that_hides_that_it_takes_a_bridge_takes_it_from_nobody() {
     }
 }
 
-/// A widening that takes the bridge is dated so far ahead that nobody takes it. Later that time has come,
-/// and a member that lacked something before it judges it again. It still counts for nobody.
+/// A widening says that it takes the bridge and is dated too far ahead. Taking back needs no right moment,
+/// so the bridge is gone for whoever read it. What it opens counts for nobody, also once that time has come
+/// and a member that lacked something before it judges it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_was_refused_for_its_date_does_not_count_once_that_time_has_come() {
+async fn what_is_dated_too_far_ahead_takes_away_and_never_opens() {
     let clock = common::OffClock::default();
     let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
     let (_pki, broker, bob, mirror, space) = mirrored_by(pki, 9793).await;
@@ -575,7 +586,50 @@ async fn what_was_refused_for_its_date_does_not_count_once_that_time_has_come() 
     let asked = mirror.endpoint.request_state_confirmations().await.unwrap();
     assert!(!asked.is_empty());
     eventually(&mirror.endpoint, || async { !lacking().await }).await;
-    assert!(crosses(&mirror, &bob, space).await);
+    for member in [&mirror, &bob] {
+        assert!(!crosses(member, &bob, space).await);
+        assert_eq!(says(member, &bob, space).await, DerivativeValue::Deny);
+    }
+    b.close().await;
+    m.close().await;
+}
+
+/// The same of a decision for the space in general: Bob, whose words may go anywhere, says `deny` under a
+/// date too far ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_dated_too_far_ahead_still_refuses() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let (bob, space) = opted_in(&pki, &broker, 9797).await;
+    let mirror = Member::enroll(&pki, 9798, PrincipalKind::Human).await;
+    introduce(&bob, &mirror).await;
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let m = BrokerClient::start(mirror.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    m.connected(WAIT).await.unwrap();
+    join(&pki, &bob, &b, &mirror, space).await;
+    assert_eq!(says(&mirror, &bob, space).await, DerivativeValue::Allow);
+    let endpoint = &bob.endpoint;
+    let held = endpoint.consent_projections(space, [bob.principal].into());
+    let day = DurationMs::from_days(1);
+    let held = held.await.unwrap();
+    let held = held.fresh(bob.principal, space, endpoint.now(), day);
+    let mut refusal = held.unwrap().clone();
+    refusal.cg += 1;
+    refusal.value = DerivativeValue::Deny;
+    refusal.published_at = endpoint.now().saturating_add(DurationMs::from_mins(10));
+    let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.derivative-consent".into(),
+        body: rtk_codec::to_vec(&refusal).unwrap(),
+    });
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let compose = rtk_sdk::Compose::new(space, thread, control);
+    let sent = endpoint.send(compose).await.unwrap();
+    b.wait_accepted(sent, WAIT).await.unwrap_err();
+    m.read_through(space, WAIT).await.unwrap();
+    for member in [&mirror, &bob] {
+        assert_eq!(says(member, &bob, space).await, DerivativeValue::Deny);
+    }
     b.close().await;
     m.close().await;
 }
