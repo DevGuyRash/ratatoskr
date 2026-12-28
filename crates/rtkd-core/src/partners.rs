@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 pub const FILE: &str = "partner-orgs.rce";
 /// The largest list read: what a system installation keeps of one file.
 const MAX_LIST: usize = 1024 * 1024;
+/// How often a custodian looks whether its clock got to the date of the installed list.
+const CLOCK_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "list of partner organizations")
@@ -314,4 +316,46 @@ pub fn pin_custodian(
     custodian
         .pin_partners(home.anchor.org, pins)
         .map_err(domain)
+}
+
+/// [`pin_custodian`] with the list installed when the custodian starts. One dated ahead of this
+/// machine's clock does not count until the clock got there: the own organization's secrets are
+/// served without it, and its partners come in then, unless `stop` ends the custodian before.
+pub fn pin_at_start(
+    custodian: &rtk_custodian::Custodian,
+    home: &crate::endpoint::RemoteBrokerProvision,
+    list: Signed<PartnerList>,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let ahead = {
+        let list = list.clone();
+        move || {
+            list.statement
+                .dated_ahead(rtk_env::Clock::now(&rtk_env::SystemClock))
+        }
+    };
+    match pin_custodian(custodian, home, list.clone()) {
+        Err(error) if error.outcome() == Outcome::PolicyInputStale && ahead() => {}
+        pinned => return pinned,
+    }
+    custodian.pin_feed(home.broker).map_err(domain)?;
+    tracing::warn!(target: "rtk_service", "the installed list of partner organizations is dated ahead of this machine's clock: until the clock is right, this custodian serves nobody of another organization. If the clock is right, sign and install the list again");
+    let (custodian, home) = (custodian.clone(), home.clone());
+    tokio::spawn(async move {
+        while ahead() {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(CLOCK_RETRY) => {}
+            }
+        }
+        match pin_custodian(&custodian, &home, list) {
+            Ok(()) => {
+                tracing::info!(target: "rtk_service", "the installed list of partner organizations counts now");
+            }
+            Err(error) => {
+                tracing::warn!(target: "rtk_service", %error, "the installed list of partner organizations does not count");
+            }
+        }
+    });
+    Ok(())
 }

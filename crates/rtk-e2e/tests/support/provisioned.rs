@@ -25,7 +25,7 @@ const ORG_KEYS: [&str; 3] = [
 ];
 
 /// The key store of the daemon in `state`, once whoever held it has let go of it.
-async fn keys(state: &Path) -> FileKeyStore {
+pub async fn keys(state: &Path) -> FileKeyStore {
     let directory = state.join("endpoint");
     rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();
     let machine = rtk_crypto::MachineId::detect().unwrap();

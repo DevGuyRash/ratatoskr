@@ -2287,7 +2287,12 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         Some(provision) => {
             custodian.pin_feed(provision.broker).map_err(domain)?;
             if let Some(list) = crate::partners::installed(&state) {
-                crate::partners::pin_custodian(&custodian, &provision, list)?;
+                crate::partners::pin_at_start(
+                    &custodian,
+                    &provision,
+                    list,
+                    context.cancellation.clone(),
+                )?;
             }
         }
         None => custodian

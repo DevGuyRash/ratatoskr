@@ -777,6 +777,52 @@ async fn asks_to_join(org: &Org, space: SpaceId) -> Value {
     .await
 }
 
+/// The machine started with a clock before the date of its good list. What is the organization's own
+/// works, the custodian included, and once the clock is right the partners count without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_dated_ahead_stops_only_the_partners_and_only_until_the_clock_is_right() {
+    let (mut alice, bob) = orgs().await;
+    drop(alice.daemon.process.take());
+    let signed = std::fs::read(alice.signs(&[&bob.connection_file()])).unwrap();
+    let mut list = rtk_codec::from_slice::<rtk_proto::Signed<rtk_sdk::PartnerList>>(&signed)
+        .unwrap()
+        .statement;
+    list.issued_at = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_mins(6));
+    let state = alice.daemon.state.path().to_owned();
+    let root = provisioned::keys(&state)
+        .await
+        .signing_key("daemon-org-root");
+    let list = rtk_proto::Signed::sign(list, &root.unwrap().unwrap()).unwrap();
+    std::fs::write(
+        state.join(rtkd_core::partners::FILE),
+        rtk_codec::to_vec(&list).unwrap(),
+    )
+    .unwrap();
+    alice.start_daemon().await;
+    let custodian = |status: &Value| {
+        let running = status["running"].as_array().unwrap();
+        assert!(running.contains(&json!("custodian")), "{status}");
+    };
+    let status = alice.done(&["daemon", "status"]).await;
+    custodian(&status);
+    assert_eq!(
+        status["partners_refused"]["outcome"], "policy-input-stale",
+        "{status}"
+    );
+    alice
+        .says(&alice.solo.to_string(), "a note meanwhile")
+        .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let status = eventually("the partners count again", || async {
+        let status = alice.done(&["daemon", "status"]).await;
+        status["partners_refused"].is_null().then_some(status)
+    })
+    .await;
+    assert_eq!(status["partners"][0]["org"], bob.org.as_str(), "{status}");
+    custodian(&status);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_organization_that_is_not_listed_stays_a_stranger() {
     let (alice, mut bob) = orgs().await;

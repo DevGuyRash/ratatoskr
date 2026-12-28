@@ -639,7 +639,7 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
         custodian.pin_feed(pins.broker.broker).map_err(domain)?;
         custodian.pin_keys(crate::connection::recipient_pins(&pins.broker, pins.kt)?);
         if let Some(list) = crate::partners::installed(&files) {
-            crate::partners::pin_custodian(&custodian, &pins.broker, list)?;
+            crate::partners::pin_at_start(&custodian, &pins.broker, list, cancellation.clone())?;
         }
     }
     let key = files.join("backup-key.rce");

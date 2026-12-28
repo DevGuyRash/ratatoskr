@@ -55,11 +55,16 @@ impl PartnerList {
         Ok(Signed::sign(self, root)?)
     }
 
+    /// Whether the list is dated clearly after `now`: whoever signed it had a clock that was ahead,
+    /// or this one is behind.
+    pub fn dated_ahead(&self, now: Timestamp) -> bool {
+        self.issued_at > now.saturating_add(Self::SKEW)
+    }
+
     /// Different lists require increasing dates. A fresh removal of all trust
     /// can clear a future date left by a fast clock, never grant trust.
     pub fn check_update(&self, previous: Option<&Self>, now: Timestamp) -> Result<()> {
-        let limit = now.saturating_add(Self::SKEW);
-        if self.issued_at > limit {
+        if self.dated_ahead(now) {
             return Err(Outcome::PolicyInputStale.into());
         }
         if let Some(old) = previous
@@ -67,7 +72,7 @@ impl PartnerList {
             && self != old
             && self.issued_at <= old.issued_at
         {
-            let reset = old.issued_at > limit
+            let reset = old.dated_ahead(now)
                 && self.partners.is_empty()
                 && self.issued_at.saturating_add(Self::SKEW) >= now;
             if !reset {

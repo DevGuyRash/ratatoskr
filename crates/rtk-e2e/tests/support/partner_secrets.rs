@@ -120,7 +120,24 @@ async fn journey() {
     assert!(rtkd_core::partners::pin_custodian(&holder, &home.broker, other_list).is_err());
     let unsigned_change = Signed::sign(list.statement.clone(), &world.a_pki.root).unwrap();
     assert!(rtkd_core::partners::pin_custodian(&holder, &home.broker, unsigned_change).is_err());
-    rtkd_core::partners::pin_custodian(&holder, &home.broker, list).unwrap();
+    // Its clock is behind when it starts: the partners come in once that is over.
+    let mut ahead = list.statement.clone();
+    ahead.issued_at = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_secs(5 * 60 + 5));
+    let ahead = Signed::sign(ahead, &world.b_pki.root).unwrap();
+    let refused = rtkd_core::partners::pin_custodian(&holder, &home.broker, ahead.clone());
+    assert_eq!(
+        refused.unwrap_err().outcome(),
+        rtk_types::Outcome::PolicyInputStale
+    );
+    rtkd_core::partners::pin_at_start(
+        &holder,
+        &home.broker,
+        ahead,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(12)).await;
     final_holder
         .pin_feed(world.a_pki.broker.verifying_key())
         .unwrap();
