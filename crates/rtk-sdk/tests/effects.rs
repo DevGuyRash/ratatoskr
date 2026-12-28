@@ -900,7 +900,7 @@ async fn takeover_at<P, J>(
     introduce(&alice, &bob).await;
     introduce(&alice, &carol).await;
     introduce(&bob, &carol).await;
-    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let mut a = BrokerClient::start(alice.endpoint.clone(), connector());
     let b = BrokerClient::start(bob.endpoint.clone(), connector());
     let mut c = BrokerClient::start(carol.endpoint.clone(), connector());
     for client in [&a, &b, &c] {
@@ -932,12 +932,31 @@ async fn takeover_at<P, J>(
         c = BrokerClient::start(carol.endpoint.clone(), connector());
         c.connected(WAIT).await.unwrap();
         let_in_again((&alice, &a), &carol, space).await;
-        // Nobody took it yet, so nothing of it can have begun.
-        eventually(&alice.endpoint, || async {
-            assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
-            outcome_of(&alice, space, request).await == Some(Outcome::EpochStale)
-        })
-        .await;
+        // Carol speaks for herself. While somebody may still take a request, nobody can say that nothing
+        // of it began.
+        for refused in [request, other] {
+            eventually(&alice.endpoint, || async {
+                assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+                asked_again(&alice, space, refused).await == Some(true)
+            })
+            .await;
+            assert_eq!(outcome_of(&alice, space, refused).await, UNKNOWN);
+        }
+        // Nobody takes the other one any more once it is cancelled, and the journal says that nobody had.
+        let cancel = rtk_delivery::SafetyCommand::Cancel {
+            request: other,
+            cleanup: Vec::new(),
+            reason: "asked again".into(),
+        };
+        let cancel = alice.endpoint.safety_control(space, cancel).await.unwrap();
+        a.wait_accepted(cancel, WAIT).await.unwrap();
+        assert_eq!(outcome_of(&alice, space, other).await, UNKNOWN);
+        clock.advance(DurationMs::from_secs(1));
+        broker.replay_evidence(&alice.endpoint, space).await;
+        assert_eq!(
+            outcome_of(&alice, space, other).await,
+            Some(Outcome::EpochStale)
+        );
         let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
         eventually(&bob.endpoint, || async {
             bob.endpoint.space_info(space).await.unwrap().epoch == epoch
@@ -945,6 +964,13 @@ async fn takeover_at<P, J>(
         .await;
         let growth = bob.endpoint.acknowledge_membership(space, None);
         growth.await.unwrap();
+    }
+    if between == Between::RefusedFirst {
+        // Alice hears nothing of what Bob does.
+        a.close().await;
+        let nowhere = rtk_net::Destination::parse("wss://127.0.0.1:9/").unwrap();
+        let nowhere = rtk_sdk::WssConnector::new(network.clone(), nowhere, Limits::default());
+        a = BrokerClient::start(alice.endpoint.clone(), nowhere);
     }
 
     // Bob claims and runs; he dies after the call and before recording its outcome.
@@ -1002,12 +1028,20 @@ async fn takeover_at<P, J>(
     clock.advance(DurationMs::from_mins(11));
     carol.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
     if between == Between::RefusedFirst {
-        // Carol's refusal is older than Bob's claim and says nothing of it. Alice cannot know what he did
-        // before she reads the journal, and there she finds that he began.
-        let unknown = Some(Outcome::OutcomeUnknown { reason: None });
-        assert_eq!(outcome_of(&alice, space, request).await, unknown);
+        // Carol's refusal is older than Bob's claim and says nothing of it, and Alice has not heard of the
+        // claim. Nor is she told to ask again once she has, and has read what he began.
+        assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
+        a.close().await;
+        a = BrokerClient::start(alice.endpoint.clone(), connector());
+        a.connected(WAIT).await.unwrap();
+        eventually(&alice.endpoint, || async {
+            let seen = alice.endpoint.request_snapshot(space, request).await;
+            seen.unwrap().unwrap().claim.is_some()
+        })
+        .await;
+        assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
         broker.replay_evidence(&alice.endpoint, space).await;
-        assert_eq!(outcome_of(&alice, space, request).await, unknown);
+        assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
     }
     replacement
         .claim(&c, space, request, Generation(2))
@@ -1059,6 +1093,14 @@ async fn takeover_at<P, J>(
                 asked_again(&alice, space, request).await == Some(true)
             })
             .await;
+            // The answer closed the request. What the journal says from then on is certain.
+            assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
+            clock.advance(DurationMs::from_secs(1));
+            broker.replay_evidence(&alice.endpoint, space).await;
+            assert_eq!(
+                outcome_of(&alice, space, request).await,
+                Some(Outcome::EpochStale)
+            );
             let refused = replacement.run(&c, space, request, &system).await;
             assert!(!matches!(refused, Ok(EffectOutcome::Done { .. })));
             assert_eq!(fake.counts().requests, 0);
@@ -1098,6 +1140,7 @@ async fn takeover_at<P, J>(
     c.close().await;
 }
 
+const UNKNOWN: Option<Outcome> = Some(Outcome::OutcomeUnknown { reason: None });
 /// What `alice` reads of her `request`.
 async fn outcome_of(alice: &Member, space: SpaceId, request: RequestId) -> Option<Outcome> {
     let seen = alice.endpoint.request_snapshot(space, request).await;
