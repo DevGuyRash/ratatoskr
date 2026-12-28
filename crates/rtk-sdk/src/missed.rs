@@ -334,35 +334,38 @@ pub(crate) fn may_have_taken_back(
     principal: PrincipalId,
     given: Seq,
 ) -> Result<bool> {
-    took_back(tx, space, given, |sender| {
-        sender.is_none_or(|sender| sender == principal)
-    })
+    Ok(gaps(tx, space)?.iter().any(|(seq, gap)| {
+        *seq > given && gap.takes_away && gap.sender.is_none_or(|sender| sender == principal)
+    }))
 }
-/// Whether `author` may have forbidden copies of its messages in `space` after `said`, its last word
-/// about them that this device read. Whose a header is that nobody signed, no member can tell, and no
-/// later word of anybody ends that. So it holds back only a copy that `leaves` the space: a host could
-/// otherwise end quoting for everybody.
+/// Whether `author` may have forbidden copies of its messages in `space` without this device having
+/// read it, and has not said since what counts ([`crate::governance::said_anew`]). Whose a header is
+/// that nobody signed, no member can tell, and no later word of anybody ends that. So it holds back
+/// only a copy that `leaves` the space: a host could otherwise end quoting for everybody.
 pub(crate) fn may_have_forbidden_copies(
     tx: &Tx<'_>,
     space: SpaceId,
     author: PrincipalId,
-    said: Seq,
     leaves: bool,
 ) -> Result<bool> {
-    took_back(tx, space, said, |sender| {
-        sender.map_or(leaves, |sender| sender == author)
-    })
-}
-/// Whether something that takes away is missing after `given`, from a sender that `counts`.
-fn took_back(
-    tx: &Tx<'_>,
-    space: SpaceId,
-    given: Seq,
-    counts: impl Fn(Option<PrincipalId>) -> bool,
-) -> Result<bool> {
-    Ok(gaps(tx, space)?
-        .iter()
-        .any(|(seq, gap)| *seq > given && gap.takes_away && counts(gap.sender)))
+    for (seq, gap) in gaps(tx, space)? {
+        let counts = match gap.sender {
+            _ if !gap.takes_away => false,
+            None => leaves,
+            Some(sender) if sender == author => match receive::message(tx, space, seq)? {
+                Some(held) => {
+                    let device = held.header.statement.sender_device;
+                    !crate::governance::said_anew(tx, space, author, device, seq)?
+                }
+                None => true,
+            },
+            Some(_) => false,
+        };
+        if counts {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Refuse a commit of this device that rests on a right while it may have lost that right without

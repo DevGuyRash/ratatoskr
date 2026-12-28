@@ -779,16 +779,14 @@ pub(crate) fn apply_sequenced(
                 }
             }
             crate::governance::NARROWING_CONTROL if !history_only => {
-                if let Err(error) = crate::governance::apply_narrowing(
-                    ctx,
-                    record.space,
-                    sender,
-                    header.statement.sender_device,
-                    bytes,
-                ) {
+                let device = header.statement.sender_device;
+                if let Err(error) =
+                    crate::governance::apply_narrowing(ctx, message, sender, device, bytes)
+                {
                     return Ok(Some(void(error)?));
                 }
-                crate::governance::consent_said(ctx, message, sender)?;
+                let said = crate::governance::Said::Narrowing;
+                crate::governance::consent_said(ctx.tx, message, sender, device, said)?;
             }
             crate::identity_journal::IDENTITY_CONTROL if !history_only && !own => {
                 if let Err(error) =

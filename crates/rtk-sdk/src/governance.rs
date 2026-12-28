@@ -2266,7 +2266,7 @@ pub(crate) fn highest_narrowing(ctx: &Ctx<'_>, principal: PrincipalId) -> Result
 }
 pub(crate) fn apply_narrowing(
     ctx: &Ctx<'_>,
-    space: SpaceId,
+    at: rtk_types::MessageRef,
     sender: PrincipalId,
     device: DeviceId,
     bytes: &[u8],
@@ -2274,6 +2274,7 @@ pub(crate) fn apply_narrowing(
     let projection: rtk_proto::Signed<ConsentManifest> = rtk_codec::from_slice(bytes)?;
     crate::facts::sent(ctx, sender, device, &projection)?;
     let manifest = &projection.statement;
+    let space = at.space;
     if manifest.principal != sender || manifest.rules != derivative_rules(manifest, space) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -2293,6 +2294,14 @@ pub(crate) fn apply_narrowing(
         }
         if prior == projection {
             return Ok(());
+        }
+        // A copy that came after a later narrowing. If that one was made of this, it says all of it.
+        // If not, the others refused it, and what counts for them cannot be told from the two.
+        if last_said(ctx.tx, space, sender, Said::Narrowing)? > at.seq {
+            let mut later = prior.statement.clone();
+            later.base_version = Some(manifest.version);
+            let made_of_it = rtk_policy::validate_narrowing(manifest, &later);
+            return Ok(made_of_it.inspect_err(|_| ctx.unjudged.set(true))?);
         }
         let mut next = manifest.clone();
         next.base_version = Some(prior.statement.version);
@@ -2329,18 +2338,58 @@ impl Endpoint {
         .await
     }
 }
-/// Where the newest statement of an author about derivatives was sequenced that this device read, by
-/// space and author.
-const CONSENT_SAID: &str = "derivative-consent-said";
+/// What an author says about derivatives of its messages: what holds for the space in general, or the
+/// rules that narrow it, for a thread for example. Neither takes the place of the other.
+#[derive(Clone, Copy)]
+pub(crate) enum Said {
+    Decision,
+    Narrowing,
+}
+/// Where the newest statement of each kind was sequenced that this device read, by space, author, kind
+/// and the author's device.
+const CONSENT_SAID: &str = "derivative-consent-said-by";
+fn said_key(space: SpaceId, author: PrincipalId, said: Said) -> Vec<u8> {
+    let mut key = space.as_bytes().to_vec();
+    key.extend_from_slice(author.as_bytes());
+    key.push(said as u8);
+    key
+}
 pub(crate) fn consent_said(
-    ctx: &Ctx<'_>,
+    tx: &Tx<'_>,
     at: rtk_types::MessageRef,
     author: PrincipalId,
+    device: DeviceId,
+    said: Said,
 ) -> Result<()> {
-    let key = rtk_codec::to_vec(&(at.space, author))?;
-    let before: Option<Seq> = ctx.tx.get(CONSENT_SAID, &key)?;
+    let mut key = said_key(at.space, author, said);
+    key.extend_from_slice(device.as_bytes());
+    let before: Option<Seq> = tx.get(CONSENT_SAID, &key)?;
     let newest = before.map_or(at.seq, |before| before.max(at.seq));
-    ctx.tx.put(CONSENT_SAID, &key, &newest)
+    tx.put(CONSENT_SAID, &key, &newest)
+}
+fn last_said(tx: &Tx<'_>, space: SpaceId, author: PrincipalId, said: Said) -> Result<Seq> {
+    let of_all = tx.scan::<Seq>(CONSENT_SAID, &said_key(space, author, said))?;
+    Ok(of_all.into_iter().map(|(_, at)| at).max().unwrap_or(Seq(0)))
+}
+/// Whether `author` said both anew after `missed`, a control of its `device` that this one never read.
+/// It cannot tell which of the two that was. Only the device that sent it is sure to have known it: the
+/// author's others may have spoken before they read it, or renewed a permission by themselves.
+pub(crate) fn said_anew(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    author: PrincipalId,
+    device: DeviceId,
+    missed: Seq,
+) -> Result<bool> {
+    for said in [Said::Decision, Said::Narrowing] {
+        let mut key = said_key(space, author, said);
+        key.extend_from_slice(device.as_bytes());
+        let at: Option<Seq> = tx.get(CONSENT_SAID, &key)?;
+        if at.is_none_or(|at| at < missed) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 /// Whether the narrowing `author` published allows a copy of a message in `thread`, which `leaves` the
 /// space or stays in it.
@@ -2351,13 +2400,8 @@ pub(crate) fn derivative_narrowing_gate(
     thread: rtk_types::ThreadId,
     leaves: bool,
 ) -> Result<()> {
-    // The author may have narrowed it, and this device never read that. A later statement of theirs
-    // says what counts since.
-    let said: Option<Seq> = ctx
-        .tx
-        .get(CONSENT_SAID, &rtk_codec::to_vec(&(record.space, author))?)?;
-    let said = said.unwrap_or(Seq(0));
-    if crate::missed::may_have_forbidden_copies(ctx.tx, record.space, author, said, leaves)? {
+    // The author may have narrowed it, and this device never read that.
+    if crate::missed::may_have_forbidden_copies(ctx.tx, record.space, author, leaves)? {
         return Err(Outcome::PolicyInputStale.into());
     }
     if let Some(projection) = ctx.tx.get::<rtk_proto::Signed<ConsentManifest>>(

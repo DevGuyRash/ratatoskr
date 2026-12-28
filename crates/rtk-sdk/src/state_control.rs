@@ -367,7 +367,9 @@ pub(crate) fn apply(
         crate::derivation::CONSENT_CONTROL | crate::derivation::WIDENING_CONTROL => {
             crate::derivation::apply_consent(ctx, space, author.principal, name, bytes)?;
             let message = annotation.statement.message_ref();
-            crate::governance::consent_said(ctx, message, author.principal)?;
+            let device = header.statement.sender_device;
+            let said = crate::governance::Said::Decision;
+            crate::governance::consent_said(ctx.tx, message, author.principal, device, said)?;
             Effect::Bounded
         }
         _ => return Err(Outcome::Malformed.into()),

@@ -20,7 +20,7 @@ use rtk_sdk::{
     StateConfirmation, Welcome,
 };
 use rtk_types::{
-    DurationMs, Generation, HasOutcome, Outcome, PrincipalId, Seq, SpaceId, Timestamp,
+    DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, Seq, SpaceId, Timestamp,
 };
 
 const ANCHOR: &str = "rtk-sdk.state-anchor/1";
@@ -5043,7 +5043,8 @@ async fn an_invalid_commit_behind_an_unreadable_control_leads_nobody_away() {
 
 /// Bob may stop nobody. Two things he took back never reached Carol's agent: what it may do for a
 /// request of his, and that his words may be quoted. It does not start on that request, and goes on
-/// with everything else (§12.1). What he says about his words later, counts (§12.9).
+/// with everything else (§12.1). What he says about his words in general later does not tell what else he
+/// took back (§12.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_an_ordinary_member_took_back_holds_what_it_gave_before() {
     let t = team(10_801).await;
@@ -5131,7 +5132,7 @@ async fn what_an_ordinary_member_took_back_holds_what_it_gave_before() {
     decides(rtk_proto::DerivativeValue::WithinSpace).await;
     t.caught_up(&[&t.bob]).await;
     deliver_altered(&t, &agent, &[], withhold).await;
-    assert_eq!(quotes(said).await, Ok(()));
+    assert_eq!(quotes(said).await, Err(Outcome::PolicyInputStale));
     agent.endpoint.dispatch(narrowed).await.unwrap_err();
     t.close(vec![]).await;
 }
@@ -7341,4 +7342,138 @@ async fn a_return_after_a_missed_withdrawal_takes_the_last_consent() {
     let last = Some(rtk_proto::DerivativeValue::WithinSpace);
     assert_eq!(decision_of_alice(&t, &t.bob).await, last);
     t.close(vec![c]).await;
+}
+
+/// Nobody may copy from `thread` any more, says Alice; where that was sequenced.
+async fn closes(t: &Team, thread: rtk_types::ThreadId) -> Seq {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let alice = &t.alice.endpoint;
+    let held = alice.consent_manifest(t.alice.principal).await.unwrap();
+    let mut next = held.unwrap().statement;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    let (action, scope) = (
+        ConsentAction::Derivatives,
+        ConsentScope::Thread(t.space, thread),
+    );
+    let deny = ConsentDecision::Deny;
+    let rule = ConsentRule::new(
+        ConsentSubject::Anyone,
+        action,
+        deny,
+        None,
+        scope,
+        None,
+        false,
+        None,
+        None,
+    );
+    next.rules.push(rule.unwrap());
+    let before = t.broker.log(t.space).await.len();
+    alice.narrow_consent(next).await.unwrap();
+    eventually(alice, || async {
+        t.broker.log(t.space).await.len() > before
+    })
+    .await;
+    t.caught_up(&[&t.alice]).await;
+    t.info_cursor(&t.alice).await
+}
+
+/// Bob missed something that Alice said about copies of her words. What she says of the other kind
+/// later leaves that open, also where her device only says the same again: he copies nothing of hers. It
+/// ends once he has the missed one, or once she said both anew (§12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_author_says_later_ends_only_what_it_takes_the_place_of() {
+    use rtk_proto::DerivativeValue::{Allow, WithinSpace};
+    for (seed, missed_thread, by_copy) in [
+        (14_051, true, true),
+        (14_061, true, false),
+        (14_071, false, false),
+    ] {
+        let mut t = team(seed).await;
+        let both = [&t.alice, &t.bob];
+        for member in both {
+            common::confirm_growth(member, t.space).await;
+        }
+        let alice = &t.alice.endpoint;
+        decides_on_copies(&t, Allow).await;
+        let main = alice.space_info(t.space).await.unwrap().main_thread;
+        let aside = alice.create_thread(t.space, "aside".into()).await.unwrap();
+        let other = alice.create_thread(t.space, "other".into()).await.unwrap();
+        let words = |text: &str| {
+            Payload::Text(rtk_proto::TextPayload {
+                text: text.into(),
+                supersedes: None,
+            })
+        };
+        let mut said = Vec::new();
+        for thread in [main, aside] {
+            let mut open = Compose::new(t.space, thread, words("said by Alice"));
+            open.derivative_policy.snapshot = Allow;
+            let sent = alice.send(open).await.unwrap();
+            t.a.wait_accepted(sent, WAIT).await.unwrap();
+            said.push((thread, alice.sent_ref(sent).await.unwrap()));
+        }
+        t.caught_up(&both).await;
+        let bob = t.bob.endpoint.clone();
+        let space = t.space;
+        let quotes = async |(thread, message): (rtk_types::ThreadId, MessageRef)| {
+            let excerpt = rtk_proto::Excerpt::Text("said".into());
+            let mut compose = Compose::new(space, thread, words("as you said"));
+            compose.reply_to = Some(message);
+            compose.quote = Some(rtk_proto::Quote {
+                excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+                excerpt,
+            });
+            let sent = bob.send(compose).await;
+            sent.map(drop).map_err(|error| error.outcome())
+        };
+        let leaves = async |(_, message): (rtk_types::ThreadId, MessageRef)| {
+            let link = rtk_policy::LinkRequest::default();
+            let looked = bob.preflight_link_inputs(space, vec![message], link).await;
+            looked.unwrap().author_allows
+        };
+        for message in &said {
+            assert_eq!(quotes(*message).await, Ok(()));
+            assert!(leaves(*message).await);
+        }
+
+        t.away().await;
+        let missed = if missed_thread {
+            let missed = closes(&t, aside).await;
+            decides_on_copies(&t, Allow).await;
+            missed
+        } else {
+            decides_on_copies(&t, WithinSpace).await;
+            let missed = t.info_cursor(&t.alice).await;
+            closes(&t, aside).await;
+            missed
+        };
+        t.caught_up(&[&t.alice]).await;
+        deliver_altered(&t, &t.bob, &[missed], withhold).await;
+        for message in &said {
+            assert_eq!(quotes(*message).await, Err(Outcome::PolicyInputStale));
+            assert!(!leaves(*message).await);
+        }
+
+        if by_copy {
+            t.back().await;
+            t.ask(&[(&t.bob, t.b.as_ref().unwrap())]).await;
+            t.released(&t.bob).await;
+        } else {
+            if missed_thread {
+                closes(&t, other).await;
+            } else {
+                decides_on_copies(&t, WithinSpace).await;
+            }
+            t.caught_up(&[&t.alice]).await;
+            deliver_altered(&t, &t.bob, &[], withhold).await;
+        }
+        assert_eq!(quotes(said[0]).await, Ok(()));
+        assert_eq!(leaves(said[0]).await, missed_thread);
+        let refused = Err(Outcome::DeclinedByRecipientPolicy);
+        assert_eq!(quotes(said[1]).await, refused);
+        assert!(!leaves(said[1]).await);
+        t.close(vec![]).await;
+    }
 }
