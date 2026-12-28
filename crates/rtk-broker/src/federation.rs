@@ -964,13 +964,19 @@ impl Federation {
             federation: self,
             id,
         };
-        match tokio::time::timeout_at(until, self.send(peer, question)).await {
-            Ok(true) => {}
+        // Only the link that accepted this question can cancel it. A replaced
+        // link may still be cleaning up after the next link is installed.
+        let link = self.link(peer).ok_or(Silence::NotAsked)?;
+        match tokio::time::timeout_at(until, link.normal.send(question)).await {
+            Ok(Ok(())) => {}
             _ => return Err(Silence::NotAsked),
         }
-        match tokio::time::timeout_at(until, answer).await {
-            Ok(Ok(answer)) => Ok(answer),
-            _ => Err(Silence::NoAnswer),
+        tokio::select! {
+            result = tokio::time::timeout_at(until, answer) => match result {
+                Ok(Ok(answer)) => Ok(answer),
+                _ => Err(Silence::NoAnswer),
+            },
+            () = link.reset.cancelled() => Err(Silence::NoAnswer),
         }
     }
 
@@ -1529,14 +1535,14 @@ impl Wire {
     }
 
     /// The next message; `None` when the link ended.
-    async fn recv(&mut self) -> Option<PeerMessage> {
+    async fn recv(&mut self) -> Option<(PeerMessage, usize)> {
         loop {
             let message = match self {
                 Wire::Out(ws) => ws.receive().await.ok().flatten(),
                 Wire::In(ws) => ws.next().await.and_then(Result::ok),
             }?;
             match message {
-                Message::Binary(bytes) => return PeerMessage::decode(&bytes).ok(),
+                Message::Binary(bytes) => return Some((PeerMessage::decode(&bytes).ok()?, bytes.len())),
                 Message::Close(_) => return None,
                 _ => {}
             }
@@ -1738,7 +1744,7 @@ where
     .await;
     let mut wire = Wire::In(Box::new(ws));
     let hello = within(cancel, deadline, "peer hello deadline", wire.recv()).await?;
-    let Some(PeerMessage::Hello(hello)) = hello else {
+    let Some((PeerMessage::Hello(hello), _)) = hello else {
         return Err(BrokerError::refused(Outcome::SignatureInvalid));
     };
     let peer = hello.statement.from;
@@ -1845,7 +1851,7 @@ where
             ))
             .await
             .ok()?;
-            let Some(PeerMessage::Hello(hello)) = wire.recv().await else {
+            let Some((PeerMessage::Hello(hello), _)) = wire.recv().await else {
                 return None;
             };
             (hello.statement.from == peer).then_some(())?;
@@ -1876,6 +1882,23 @@ enum ForeignEvent {
     Change(ForeignRevocation),
     Synced,
     Position(BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>),
+}
+
+/// Charge the complete received frame, including checkpoints. The permit
+/// travels with the queued event and is released on dequeue or link reset.
+struct AuthorityQueue {
+    events: mpsc::Sender<(ForeignEvent, tokio::sync::OwnedSemaphorePermit)>,
+    bytes: Arc<Semaphore>,
+}
+
+impl AuthorityQueue {
+    async fn enqueue(&self, event: ForeignEvent, size: usize) -> bool {
+        // Wire::recv has already enforced MAX_MESSAGE.
+        let Ok(permit) = self.bytes.clone().acquire_many_owned(size as u32).await else {
+            return false;
+        };
+        self.events.send((event, permit)).await.is_ok()
+    }
 }
 
 /// Judge a peer's revocation, without applying it. An error is a passing one.
@@ -2036,7 +2059,8 @@ where
         }
     });
     // Checkpoints and changes from this peer are processed in wire order.
-    let (authority, mut authority_rx) = mpsc::channel::<ForeignEvent>(LANE);
+    let (events, mut authority_rx) = mpsc::channel(LANE);
+    let authority = AuthorityQueue { events, bytes: Arc::new(Semaphore::new(MAX_MESSAGE)) };
     let worker = shared.clone();
     let worker_federation = federation.clone();
     let worker_reset = reset.clone();
@@ -2044,7 +2068,7 @@ where
     shared.tracker.spawn(async move {
         loop {
             let next = tokio::select! {
-                next = authority_rx.recv() => next,
+                next = authority_rx.recv() => next.map(|(event, _permit)| event),
                 () = worker_reset.cancelled() => None,
             };
             let entry = match next {
@@ -2133,7 +2157,7 @@ where
                 if !send_or_reset(&mut wire, &message, &reset).await { break }
             }
             message = wire.recv() => {
-                let Some(message) = message else { break };
+                let Some((message, size)) = message else { break };
                 if federation.require_trust(peer).is_err() { break; }
                 last_heard = tokio::time::Instant::now();
                 if let PeerMessage::AuthorityResume { positions } = message {
@@ -2142,7 +2166,7 @@ where
                     continue;
                 }
                 let handled = tokio::select! {
-                    result = handle(&shared, &federation, peer, message, &budget, &authority, &ready) => result,
+                    result = handle(&shared, &federation, peer, (message, size), &budget, &authority, &ready) => result,
                     () = reset.cancelled() => break,
                     // A full inbound queue can hide a disconnected socket
                     // from the heartbeat loop. Limit only a single stalled send.
@@ -2166,11 +2190,6 @@ where
     // The link is gone: forget it (unless a newer one replaced it), end the proxied sessions it
     // carried, and end the home sessions whose devices used it; those devices resume from their
     // cursors.
-    federation
-        .pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, (asked, _)| *asked != peer);
     let homes = federation
         .homes
         .lock()
@@ -2230,9 +2249,9 @@ async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
-    message: PeerMessage,
+    (message, size): (PeerMessage, usize),
     budget: &Arc<Semaphore>,
-    authority: &mpsc::Sender<ForeignEvent>,
+    authority: &AuthorityQueue,
     ready: &Arc<LinkReady>,
 ) -> bool
 where
@@ -2255,12 +2274,9 @@ where
     match message {
         PeerMessage::AuthorityResume { .. } => return false,
         PeerMessage::AuthorityPosition { positions } => {
-            return authority
-                .send(ForeignEvent::Position(positions))
-                .await
-                .is_ok();
+            return authority.enqueue(ForeignEvent::Position(positions), size).await;
         }
-        PeerMessage::AuthoritySynced => return authority.send(ForeignEvent::Synced).await.is_ok(),
+        PeerMessage::AuthoritySynced => return authority.enqueue(ForeignEvent::Synced, size).await,
         PeerMessage::AuthorityReady => {
             ready.outgoing.store(true, Ordering::Release);
             if let Some(publisher) = shared.publisher.clone() {
@@ -2626,12 +2642,7 @@ where
                 return true;
             }
             return authority
-                .send(ForeignEvent::Change(ForeignRevocation {
-                    credential,
-                    event,
-                }))
-                .await
-                .is_ok();
+                .enqueue(ForeignEvent::Change(ForeignRevocation { credential, event }), size).await;
         }
         // Legacy consents are transferable invitations, never completed-admission proof.
         PeerMessage::JournalRead { id, .. } => {

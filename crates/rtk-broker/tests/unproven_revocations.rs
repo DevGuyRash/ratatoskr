@@ -2106,3 +2106,48 @@ async fn a_frozen_writer_cannot_block_another_gap_or_its_own_recovery() {
     drop((first, last, client_a, client_b, hold_b));
     other.stop().await;
 }
+
+/// A small question behind a single large event can pass the stalled
+/// worker. Two large events must backpressure this link in wire order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_incoming_authority_queue_charges_bytes_before_the_checkpoint() {
+    let Some(env) = Env::new(Backend::Sqlite).await else { return };
+    let partner = Partner::new(&env);
+    let settings = FederationSettings {
+        listen: partner.site.address(),
+        identity: partner.site.cert.identity(),
+        peers: vec![partner.pin.clone()],
+    };
+    let options = partner.options(&env, partner.complete_anchor());
+    let (broker, _, journal) = counting::start_with(&env, options, Some(settings)).await;
+    let mut peer = partner.replay(&broker, &[]).await;
+    let held = partner.proven();
+    let (paused, release) = journal.hold_after_append(Scope::Principal(held.principal));
+    peer.send(&held.message).await;
+    reached(paused, "the receiver is processing the preceding event").await;
+    let mut known = partner.org.identity().credential.statement;
+    known.controller_set = Some(rtk_proto::ControllerSet::new(
+        1, vec![rtk_proto::KeyMaterial::Ssh("x".repeat(4 << 20))], 1, 1,
+    ).unwrap());
+    let large = Signed::sign(known, &partner.unknown).unwrap();
+    let [one, two] = partner.device_and_person(&large, &large);
+    let query = |id| PeerMessage::JournalRead {
+        id,
+        principal: held.principal,
+        after: 0,
+        space: rtk_types::SpaceId::from_bytes(random16()),
+        reader: held.principal,
+        evidence: Vec::new(),
+    };
+    peer.send(&one.message).await;
+    peer.send(&query(1)).await;
+    assert!(matches!(peer.recv(WAIT).await, Some(PeerMessage::Journal { id: 1, .. })));
+    peer.send(&two.message).await;
+    peer.send(&query(2)).await;
+    assert!(peer.recv(Duration::from_secs(2)).await.is_none());
+    release.send(()).unwrap();
+    assert!(matches!(peer.recv(WAIT).await, Some(PeerMessage::Journal { id: 2, .. })));
+    wait_revoked(&broker, &two).await;
+    drop(peer);
+    broker.stop().await;
+}
