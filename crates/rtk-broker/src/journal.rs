@@ -1176,7 +1176,7 @@ where
         // The note names the positions that a partly filled journal has to reach. Without it only a
         // return that filled both journals can go on (§19 step 4).
         let step = partner_return::last(&self.evidence).await;
-        if let Ok(Some(begun @ Step::Begun(_))) = step {
+        if let Ok(Some((begun @ Step::Begun(_), _))) = step {
             let known = match witnessed {
                 Some(heads) if noted => partner_return::begun(heads)? == begun,
                 _ => false,
@@ -1185,7 +1185,19 @@ where
                 return Err(partner_return::unfinished());
             }
         }
-        let partner_return = noted || matches!(step, Ok(Some(Step::Filled)));
+        // A primary that has not applied the closing record is another backup than the one whose
+        // marks were journaled, so its own uncertain requests are marked as well.
+        let applied = self
+            .primary
+            .applied_head(JournalKind::Evidence, Scope::Deployment)
+            .await?
+            .position;
+        let partner_return = noted
+            || match step {
+                Ok(Some((Step::Filled, _))) => true,
+                Ok(Some((Step::Closed, position))) => applied < position,
+                _ => false,
+            };
         let registry = self.registry().await?;
         let mut failures = Vec::new();
         let mut healths = Vec::new();
@@ -1237,6 +1249,7 @@ where
                 }
             }
             for scope in scopes {
+                let records = (kind, scope) == (JournalKind::Evidence, Scope::Deployment);
                 let health = match heads.get(&scope) {
                     // Witness evidence that does not verify cannot show completeness.
                     Some(None) => {
@@ -1247,10 +1260,14 @@ where
                         }
                         continue;
                     }
+                    // The primary applies them once its marks are journaled. A start that stops
+                    // before that finds the return open again.
+                    head if records && partner_return => {
+                        inspect_journal(journal, scope, applied, head.copied().flatten()).await
+                    }
                     Some(Some(head)) => self.repair_scope(kind, scope, Some(*head)).await,
                     None => {
                         // The records of returns are this server's own notes to itself.
-                        let records = (kind, scope) == (JournalKind::Evidence, Scope::Deployment);
                         if anchors_required && !records {
                             unwitnessed.push((kind, scope));
                         }

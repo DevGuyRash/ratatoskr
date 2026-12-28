@@ -21,7 +21,8 @@ pub(crate) enum Step {
     Begun([u8; 32]),
     /// Both journals are whole through the partner's heads. Requests without a mark may remain.
     Filled,
-    /// Every mark is in the journal.
+    /// Every request that the primary of this return left uncertain is marked in the journal. That
+    /// holds for primaries that applied this record. Another backup can know further requests.
     Closed,
 }
 
@@ -51,8 +52,8 @@ pub(crate) fn step_of(entry: &JournalEntry) -> BrokerResult<Option<Step>> {
     Ok(Some(record.partner_return))
 }
 
-/// The last step that the evidence journal records.
-pub(crate) async fn last<J: JournalStore>(evidence: &J) -> BrokerResult<Option<Step>> {
+/// The last step that the evidence journal records, and its position.
+pub(crate) async fn last<J: JournalStore>(evidence: &J) -> BrokerResult<Option<(Step, u64)>> {
     let head = evidence.head(Scope::Deployment).await?;
     if head.position == 0 {
         return Ok(None);
@@ -61,7 +62,9 @@ pub(crate) async fn last<J: JournalStore>(evidence: &J) -> BrokerResult<Option<S
         .read_from(Scope::Deployment, head.position, 1)
         .await?;
     match entries.first() {
-        Some(entry) if entry.head().hash == head.hash => step_of(entry),
+        Some(entry) if entry.head().hash == head.hash => {
+            Ok(step_of(entry)?.map(|step| (step, head.position)))
+        }
         _ => Err(BrokerError::refused(Outcome::JournalUnavailable)),
     }
 }
@@ -75,7 +78,10 @@ pub(crate) async fn record<J: JournalStore>(
 ) -> BrokerResult<()> {
     const ATTEMPTS: usize = 8;
     for _ in 0..ATTEMPTS {
-        if last(evidence).await? == Some(step) {
+        if last(evidence)
+            .await?
+            .is_some_and(|(recorded, _)| recorded == step)
+        {
             return Ok(());
         }
         match append(evidence, holder, step).await {

@@ -631,7 +631,7 @@ where
             use crate::partner_return::Step;
             let holder = shared.broker_id();
             let returned = pending_gaps.filter(|_| report.mode == ServingMode::Serving);
-            if returned.is_some() {
+            if noted && returned.is_some() {
                 // From here on every directory with these stores can finish the return.
                 shared.journals.record_return(holder, Step::Filled).await?;
             }

@@ -1068,7 +1068,7 @@ async fn restore<J: rtk_store::JournalStore>(
     // An unfinished return leaves records that no partner has.
     let open = matches!(
         partner_return::last(evidence).await?,
-        Some(Step::Begun(_) | Step::Filled)
+        Some((Step::Begun(_) | Step::Filled, _))
     );
     let entries = || streams(heads).filter(move |(kind, end)| (*kind, end.scope) != own);
     // Check every scope before the first write, so that a store of another history stays as it is.
