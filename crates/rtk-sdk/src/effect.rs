@@ -1302,9 +1302,15 @@ impl EffectRunner {
             }
             for record in records {
                 let attempt = record.statement.attempt_id;
+                let own = log.record.clone();
                 let outcome: Option<Signed<OutcomeRecord>> = self
                     .endpoint
                     .run(move |ctx| {
+                        // Only how the latest attempt ended says how the effect did. An earlier one
+                        // may have been closed and deliberately followed by another (§10.2).
+                        if !is_latest(ctx, space, request, attempt, own.as_ref())? {
+                            return Ok(None);
+                        }
                         let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
                             crate::evidence::OUTCOME,
                             &crate::evidence::outcome_key(space, attempt),
@@ -2892,8 +2898,24 @@ fn covered(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
     Ok(true)
 }
 
-/// Let `log` go on from the latest attempt of its effect if that is another one than its own, and
-/// this log has no outcome. A resolution that names it then decides. Without one nothing here says
+/// Whether the journal, and `own`, which it may not have yet, hold no later attempt of the effect.
+fn is_latest(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+    own: Option<&Signed<AttemptRecord>>,
+) -> Result<bool> {
+    let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
+    let journaled = ctx
+        .tx
+        .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?;
+    let known = journaled.iter().map(|(_, record)| record).chain(own);
+    Ok(latest_of(ctx, space, request, known)?.is_some_and(|r| r.statement.attempt_id == attempt))
+}
+
+/// Let `log` go on from the latest attempt of its effect if that is another one than its own. Where
+/// this log has an outcome, only the journal can show that there is a later one. A resolution that names it then decides. Without one nothing here says
 /// whether its call was made, so it is treated as after a crash behind the call (§10.3). Whether it
 /// did.
 fn take_over_latest(
@@ -2907,10 +2929,13 @@ fn take_over_latest(
         .is_some_and(|outcome| outcome.statement.status != OutcomeStatus::Unknown);
     let own = log.record.clone();
     let latest = latest_of(ctx, log.space, log.request, known.iter().chain(&own))?.cloned();
-    let Some(latest) = latest.filter(|_| !ended) else {
+    let Some(latest) = latest else {
         return Ok(false);
     };
     let attempt = latest.statement.attempt_id;
+    if ended && attempt_position(ctx, log.space, attempt)?.is_none() {
+        return Ok(false);
+    }
     if own.is_some_and(|own| own.statement.attempt_id == attempt) {
         return Ok(false);
     }

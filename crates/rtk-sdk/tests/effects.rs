@@ -1727,6 +1727,111 @@ async fn an_ambiguous_at_least_once_e3_effect_is_retried_and_the_duplicate_count
     p.b.close().await;
 }
 
+/// §10.2, §10.4. How the first attempt ended says nothing about the second, which a person allowed
+/// and which stopped right behind its call. Nobody makes a third, whenever the first one's outcome
+/// came into the journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_outcome_does_not_repeat_or_settle_the_latest_attempt() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::OutcomeStatus;
+    let _serial = FAILPOINTS.lock().await;
+    let late = [OutcomeStatus::FailedDefinite, OutcomeStatus::Done];
+    for (seed, late) in (3361..)
+        .step_by(10)
+        .zip([None].into_iter().chain(late.map(Some)))
+    {
+        let t = team(seed, PrincipalKind::Agent).await;
+        t.broker.serve_evidence();
+        let ca = TestCa::new();
+        let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+        let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+        let space = t.space;
+        let request =
+            effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, NOTIFY_E3, 7).await;
+        let bob = EffectRunner::new(t.bob.endpoint.clone());
+        bob.claim(&t.b, space, request, Generation(1))
+            .await
+            .unwrap();
+        fake.queue(Disposition::FailBefore(422));
+        let boundary = if late.is_none() {
+            "executor.pb4"
+        } else {
+            "executor.pb3"
+        };
+        failpoints::set(boundary, Action::Error);
+        let first = bob.run(&t.b, space, request, &system).await;
+        failpoints::remove(boundary);
+        assert!(first.is_err(), "{first:?}");
+        let attempt = bob
+            .journaled_attempt(space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .statement;
+        t.a.synchronize_evidence(space).await.unwrap();
+        reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedNotDone)
+            .await
+            .unwrap();
+        t.b.synchronize_evidence(space).await.unwrap();
+        failpoints::set("executor.pb3", Action::Error);
+        let second = bob.run(&t.b, space, request, &system).await;
+        failpoints::remove("executor.pb3");
+        assert!(second.is_err(), "{second:?}");
+        assert_eq!((fake.counts().requests, fake.counts().performed), (2, 1));
+        if let Some(status) = late {
+            let key = t
+                .bob
+                .keystore
+                .signing_key(rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap();
+            let outcome = rtk_proto::OutcomeRecord {
+                attempt_id: attempt.attempt_id,
+                effect_id: attempt.effect_id,
+                request_id: request,
+                claim_generation: attempt.claim_generation,
+                executor: attempt.executor,
+                time: t.clock.now(),
+                status,
+                details_seq: None,
+                disclosure_state: None,
+            };
+            let outcome = rtk_proto::Signed::sign(outcome, &key).unwrap();
+            t.broker
+                .journal_evidence(space, rtk_proto::EvidenceEvent::Outcome(outcome))
+                .await;
+        }
+        t.b.synchronize_evidence(space).await.unwrap();
+        let again = bob.run(&t.b, space, request, &system).await.unwrap();
+        assert_eq!(
+            fake.counts().requests,
+            2,
+            "{late:?}: its own device {again:?}"
+        );
+        assert!(
+            matches!(again, EffectOutcome::OutcomeUnknown { .. }),
+            "{late:?}: {again:?}"
+        );
+        t.clock.advance(DurationMs::from_mins(11));
+        t.carol.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+        let carol = EffectRunner::new(t.carol.endpoint.clone());
+        carol
+            .claim(&t.c, space, request, Generation(2))
+            .await
+            .unwrap();
+        let taken_over = carol.run(&t.c, space, request, &system).await.unwrap();
+        assert_eq!(fake.counts().requests, 2, "{late:?}: {taken_over:?}");
+        assert!(
+            matches!(taken_over, EffectOutcome::OutcomeUnknown { .. }),
+            "{late:?}: {taken_over:?}"
+        );
+        t.a.close().await;
+        t.b.close().await;
+        t.c.close().await;
+    }
+}
+
 struct CrashBeforeRetry(HttpSystem, bool);
 impl rtk_sdk::ExternalSystem for CrashBeforeRetry {
     fn declaration(&self) -> ExternalDeclaration {
