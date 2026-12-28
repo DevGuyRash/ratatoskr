@@ -569,6 +569,8 @@ fn follows(
     old.cg.checked_add(1) == Some(next.cg)
         // A signed change of the general decision may drop opt-ins, never add them.
         && next.bridge_attachments.is_subset(&old.bridge_attachments)
+        // The signature is for opening. Whoever wants less publishes that without one.
+        && breadth(next.value) >= breadth(old.value)
         && names(decision, next)
 }
 
@@ -615,7 +617,11 @@ impl Proof {
         decision: Option<SignedControllerStatement>,
     ) -> bool {
         let counts = match &decision {
-            Some(decision) => follows(next, self.widest(), decision),
+            // It may open as much as one before it, which perhaps nobody can ever confirm.
+            Some(decision) => {
+                follows(next, self.widest(), decision)
+                    && breadth(next.value) > breadth(self.narrow.value)
+            }
             None => !widens(next, self.widest()),
         };
         if !counts {

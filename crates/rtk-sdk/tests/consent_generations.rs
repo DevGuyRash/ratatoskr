@@ -2176,3 +2176,27 @@ async fn a_signed_publication_that_widens_nothing_renews_nothing() {
         t.close().await;
     }
 }
+
+/// A signature is for opening. A decision that is signed for less than there is, is refused by everybody: it
+/// takes away what it does not allow and renews nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_publication_that_opens_less_is_refused() {
+    let t = Unconfirmed::new(5261).await;
+    t.widens(DerivativeValue::Allow).await;
+    let said = t.decision(&t.alice).await.published_at;
+    let body = rtk_proto::ControllerStatementBody::DerivativeLoosen {
+        space: t.space,
+        base: 3,
+        value: DerivativeValue::WithinSpace,
+    };
+    let decision = with_external(&t.bob, &t.external, body);
+    let outcome = t
+        .is_refused(4, DerivativeValue::WithinSpace, true, decision)
+        .await;
+    assert_eq!(outcome, rtk_types::Outcome::CasConflict);
+    assert_eq!(t.holds(&t.reader).await, (4, DerivativeValue::Deny, true));
+    t.agrees_once_read((4, DerivativeValue::WithinSpace, true))
+        .await;
+    assert_eq!(t.decision(&t.alice).await.published_at, said);
+    t.close().await;
+}
