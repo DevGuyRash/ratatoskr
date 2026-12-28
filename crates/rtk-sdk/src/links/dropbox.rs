@@ -71,6 +71,9 @@ enum Stage {
     /// Nothing was or will be redeemed for this secret deposit; what the custodian may hold of
     /// it has to go.
     Abandoned,
+    /// The custodian holds a secret deposit, and the broker is asked to redeem the link. `open`
+    /// counts the requests whose answer is not known: without one, nothing was redeemed.
+    Asking { open: u32 },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -87,13 +90,16 @@ struct Taking {
 }
 
 impl Taking {
-    /// Once acceptance can have reached the broker, only its verdict settles
+    /// While an answer to its acceptance is missing, only the broker's verdict settles
     /// whether the receiver owes a notice. The poster need never return.
     fn may_be_redeemed(&self) -> bool {
         self.secret
             && matches!(
                 self.stage,
-                Stage::Accepting | Stage::Redeemed { .. } | Stage::Sending(_)
+                Stage::Accepting
+                    | Stage::Asking { open: 1.. }
+                    | Stage::Redeemed { .. }
+                    | Stage::Sending(_)
             )
     }
 }
@@ -342,7 +348,7 @@ fn put(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking, stage: Stage) -> Result<()>
 }
 
 /// Whether a deposit has no space to reach. Removal can be temporary, so a secret
-/// whose acceptance may have left waits for readmission. Closure is terminal. In a contradicted space a
+/// whose link may be redeemed waits for readmission. Closure is terminal. In a contradicted space a
 /// deposit waits there, but no longer than its link lives.
 fn stranded(ctx: &Ctx<'_>, taking: &Taking) -> Result<bool> {
     let space: Option<crate::space::SpaceRecord> = ctx
@@ -618,7 +624,7 @@ impl BrokerClient {
         for (id, taking) in self.taking().await? {
             let result = match taking.stage {
                 Stage::Importing | Stage::Abandoned => continue,
-                Stage::Accepting => self.redeem(id, &taking).await,
+                Stage::Accepting | Stage::Asking { .. } => self.redeem(id, &taking).await,
                 Stage::Redeemed { retry } => self.send_redeemed(id, &taking, retry).await,
                 Stage::Sending(outbox) => self
                     .report_landing(id, &taking, outbox)
@@ -669,10 +675,14 @@ impl BrokerClient {
     /// committed it. Nothing is asked for while the message could not be sent.
     async fn redeem(&self, id: [u8; 32], taking: &Taking) -> Result<Option<crate::OutboxId>> {
         let (space, link) = (taking.space, taking.link);
-        let current = taking.clone();
+        // Without a session nothing would be sent, and no answer be missing.
+        let in_session = self.status().borrow().in_session();
         let hold = self
             .endpoint
             .run(move |ctx| {
+                let Some(current) = ctx.tx.get::<Taking>(TAKING, &id)? else {
+                    return Ok(true);
+                };
                 if current.may_be_redeemed()
                     && crate::space::load(ctx.tx, space)?.state == crate::SpaceState::Removed
                 {
@@ -685,13 +695,20 @@ impl BrokerClient {
                 let over = link_over(ctx, link)?;
                 // The end of a link is asked about all the same: the broker says that nothing was
                 // or will be redeemed.
-                Ok(!over && !deliverable(ctx, space)?)
+                if !in_session || !over && !deliverable(ctx, space)? {
+                    return Ok(true);
+                }
+                if let Stage::Asking { open } = current.stage {
+                    let open = open.saturating_add(1);
+                    put(ctx, id, &current, Stage::Asking { open })?;
+                }
+                Ok(false)
             })
             .await?;
         if hold {
             return Ok(None);
         }
-        let frame = self
+        let answer = self
             .domain_request(
                 capability(taking.level)?,
                 deposits::ACCEPT.into(),
@@ -702,17 +719,30 @@ impl BrokerClient {
                     acceptance: taking.acceptance.clone(),
                 },
             )
-            .await?;
+            .await;
+        // Who is no member is told so before anything is redeemed.
+        if let Err(error) = &answer
+            && matches!(error.outcome(), Outcome::NotFound | Outcome::NotAdmitted)
+        {
+            self.endpoint
+                .run(move |ctx| match ctx.tx.get::<Taking>(TAKING, &id)? {
+                    Some(taking) if let Stage::Asking { open } = taking.stage => {
+                        let open = open.saturating_sub(1);
+                        put(ctx, id, &taking, Stage::Asking { open })
+                    }
+                    _ => Ok(()),
+                })
+                .await?;
+        }
+        let frame = answer?;
         let result: DepositResult = rtk_codec::from_slice(&frame.body)?;
         rtk_env::failpoint!("endpoint.deposit.redeemed")?;
         self.endpoint
             .run(move |ctx| {
                 // Another pass may have been told the same meanwhile, and gone on.
-                let Some(taking) = ctx
-                    .tx
-                    .get::<Taking>(TAKING, &id)?
-                    .filter(|taking| taking.stage == Stage::Accepting)
-                else {
+                let Some(taking) = ctx.tx.get::<Taking>(TAKING, &id)?.filter(|taking| {
+                    matches!(taking.stage, Stage::Accepting | Stage::Asking { .. })
+                }) else {
                     return Ok(None);
                 };
                 let DepositResult::Redeemed { receipt, .. } = result else {
@@ -901,7 +931,11 @@ impl BrokerClient {
             .await?
             .iter()
             .filter(|(_, taking)| {
-                taking.link == d.link && matches!(taking.stage, Stage::Importing | Stage::Accepting)
+                taking.link == d.link
+                    && matches!(
+                        taking.stage,
+                        Stage::Importing | Stage::Accepting | Stage::Asking { .. }
+                    )
             })
             .count();
         let info = self.link_info(d.space, d.link).await?;
@@ -968,7 +1002,7 @@ impl BrokerClient {
                     certificate.principal
                 );
                 keep_content(ctx, &task, text.into_bytes())?;
-                put(ctx, task.id, &taking, Stage::Accepting)
+                put(ctx, task.id, &taking, Stage::Asking { open: 0 })
             })
             .await?;
         self.advance_deposits().await
@@ -991,7 +1025,10 @@ impl BrokerClient {
                     .fetch_deposit((taking.space, taking.link, taking.level), id)
                     .await
                     .is_err_and(|error| error.outcome() == Outcome::NotFound),
-                Stage::Accepting | Stage::Redeemed { .. } | Stage::Sending(_) => false,
+                Stage::Accepting
+                | Stage::Asking { .. }
+                | Stage::Redeemed { .. }
+                | Stage::Sending(_) => false,
             };
             if gone {
                 abandoned.push(DepositRef {
@@ -1012,7 +1049,9 @@ impl BrokerClient {
             .taking()
             .await?
             .into_iter()
-            .filter(|(_, taking)| taking.may_be_redeemed())
+            .filter(|(_, taking)| {
+                taking.may_be_redeemed() || matches!(taking.stage, Stage::Asking { .. })
+            })
             .map(|(id, taking)| DepositRef {
                 id,
                 link: taking.link,
