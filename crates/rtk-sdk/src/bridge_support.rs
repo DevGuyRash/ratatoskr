@@ -202,7 +202,7 @@ impl Endpoint {
             .await
     }
 
-    /// The consent projections the named authors published in `space`, as this endpoint holds
+    /// The consent projections the named authors published in `space`, as this endpoint may use
     /// them. Staleness is judged by the policy evaluator, never here.
     pub async fn consent_projections(
         &self,
@@ -212,10 +212,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let mut store = ProjectionStore::default();
             for author in authors {
-                if let Some(projection) = ctx.tx.get::<rtk_policy::ConsentProjection>(
-                    "derivative-consent",
-                    &rtk_codec::to_vec(&(space, author))?,
-                )? {
+                if let Some(projection) = crate::derivation::projection(ctx, space, author)? {
                     store.accept(projection)?;
                 }
             }
@@ -770,7 +767,11 @@ fn opted_in(
     space: SpaceId,
     candidates: Vec<BridgeCandidate>,
 ) -> Result<Vec<BridgeCandidate>> {
-    let rules = crate::consent::for_decision(ctx)?
+    let decision = crate::consent::for_decision(ctx)?;
+    if decision.withdrawn {
+        return Ok(Vec::new());
+    }
+    let rules = decision
         .manifest
         .map_or_else(Vec::new, |manifest| manifest.rules);
     let accepted = pair_of(ctx, space)?

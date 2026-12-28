@@ -76,7 +76,7 @@ pub(crate) fn latest_own_projection(
     let applied: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
     let queued: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT_QUEUED, &key)?;
     let widening: Option<u64> = ctx.tx.get(WIDENING_QUEUED, &key)?;
-    Ok(match (applied, queued) {
+    let latest = match (applied, queued) {
         (Some(applied), Some(queued))
             if queued.cg > applied.cg
                 && (!widens(&queued, &applied) || widening == Some(queued.cg))
@@ -85,7 +85,8 @@ pub(crate) fn latest_own_projection(
             Some(queued)
         }
         (applied, queued) => applied.or(queued),
-    })
+    };
+    effective(ctx, latest)
 }
 
 /// The projection of `me` that may be published again because it grows old: the applied one, and
@@ -97,8 +98,7 @@ pub(crate) fn renewable_projection(
     space: SpaceId,
     me: PrincipalId,
 ) -> Result<Option<rtk_policy::ConsentProjection>> {
-    let applied: Option<rtk_policy::ConsentProjection> =
-        ctx.tx.get(CONSENT, &rtk_codec::to_vec(&(space, me))?)?;
+    let applied = projection(ctx, space, me)?;
     let latest = latest_own_projection(ctx, space, me)?;
     Ok(applied.filter(|applied| latest.as_ref() == Some(applied)))
 }
@@ -336,6 +336,16 @@ struct Widening {
     decision: SignedControllerStatement,
 }
 
+/// A queued publication can grant access even at the same breadth as before:
+/// its fresh timestamp extends the permission. Tightenings can still leave.
+pub(crate) fn grants_consent(name: &str, bytes: &[u8]) -> Result<bool> {
+    if !matches!(name, CONSENT_CONTROL | WIDENING_CONTROL) {
+        return Ok(false);
+    }
+    let (p, _) = publication(name, bytes)?;
+    Ok(p.value == DerivativeValue::Allow || !p.bridge_attachments.is_empty())
+}
+
 /// The projection a control of this module publishes, and the decision that lets it be wider.
 fn publication(
     name: &str,
@@ -489,6 +499,9 @@ fn covered(
     me: PrincipalId,
     value: DerivativeValue,
 ) -> Result<()> {
+    if value == DerivativeValue::Allow {
+        crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
+    }
     let action = rtk_proto::ConsentAction::Derivatives;
     if value != DerivativeValue::Deny
         && !crate::consent::decide(ctx, action, record, me, None)?.is_allow()
@@ -588,7 +601,7 @@ pub(crate) fn reconsider(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
     for (key, row) in ctx.tx.scan::<Proof>(PROOFS, principal.as_bytes())? {
         let Some(widening) = row.proof else { continue };
         let next = widening.projection;
-        let Some(held) = projection(ctx.tx, next.space, principal)? else {
+        let Some(held) = recorded_projection(ctx.tx, next.space, principal)? else {
             continue;
         };
         if held.cg != next.cg {
@@ -643,7 +656,7 @@ fn queue_decision(
     }
     let id = match *decision.statement.body.opened() {
         ControllerStatementBody::DerivativeLoosen { space, base, .. } => {
-            if projection(ctx.tx, space, ctx.principal()?)?.is_some_and(|p| p.cg > base) {
+            if recorded_projection(ctx.tx, space, ctx.principal()?)?.is_some_and(|p| p.cg > base) {
                 ctx.tx.delete(SCHEDULED, &digest)?;
                 return Ok(None);
             }
@@ -1821,8 +1834,30 @@ pub(crate) fn record(
     attribute(ctx, reference, reference, &content.manifest)
 }
 
-/// What `author` last published in `space` about derivatives of its messages.
+/// The signed history must stay intact for sequencing and replication. Only
+/// decisions use this view, including decisions based on a queued publication.
+fn effective(
+    ctx: &Ctx<'_>,
+    mut held: Option<rtk_policy::ConsentProjection>,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    if let Some(p) = &mut held
+        && !crate::consent::usable(ctx)?
+    {
+        p.value = p.value.min(DerivativeValue::WithinSpace);
+        p.bridge_attachments.clear();
+    }
+    Ok(held)
+}
+
 pub(crate) fn projection(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    author: PrincipalId,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    effective(ctx, recorded_projection(ctx.tx, space, author)?)
+}
+
+pub(crate) fn recorded_projection(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
     author: PrincipalId,
@@ -2458,10 +2493,7 @@ fn author_consent_at(
         held.header.statement.thread,
     )?;
     let mut projections = rtk_policy::ProjectionStore::default();
-    if let Some(projection) = ctx
-        .tx
-        .get(CONSENT, &rtk_codec::to_vec(&(reference.space, author))?)?
-    {
+    if let Some(projection) = projection(ctx, reference.space, author)? {
         projections.accept(projection)?;
     }
     let exception = relaxed(ctx, reference, author, None)?;
@@ -2520,10 +2552,7 @@ pub(crate) fn quote_consent(
         author,
         held.header.statement.thread,
     )?;
-    if let Some(projection) = ctx.tx.get::<rtk_policy::ConsentProjection>(
-        CONSENT,
-        &rtk_codec::to_vec(&(reference.space, author))?,
-    )? {
+    if let Some(projection) = projection(ctx, reference.space, author)? {
         if !projection.is_fresh(ctx.now, rtk_types::defaults::CONSENT_FRESHNESS) {
             return Err(Outcome::PolicyStaleSyncRequired.into());
         }

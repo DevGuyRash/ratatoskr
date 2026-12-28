@@ -142,7 +142,7 @@ fn author_allows(
     let record = space::load(ctx.tx, header.space)?;
     crate::governance::derivative_narrowing_gate(ctx, &record, sender, header.thread)?;
     // A tightening stands however old it is. Without one the author's default applies.
-    let published = crate::derivation::projection(ctx.tx, header.space, sender)?
+    let published = crate::derivation::projection(ctx, header.space, sender)?
         .map_or(DerivativeValue::WithinSpace, |projection| projection.value);
     if rtk_policy::evaluate_within_space_derivative(
         exception

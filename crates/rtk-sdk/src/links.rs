@@ -839,12 +839,7 @@ fn source_consent(
         author,
         held.header.statement.thread,
     )?;
-    if ctx
-        .tx
-        .get::<rtk_policy::ConsentProjection>(
-            "derivative-consent",
-            &rtk_codec::to_vec(&(reference.space, author))?,
-        )?
+    if crate::derivation::projection(ctx, reference.space, author)?
         .is_some_and(|projection| projection.value != rtk_proto::DerivativeValue::Allow)
     {
         return Err(Outcome::DeclinedByRecipientPolicy.into());

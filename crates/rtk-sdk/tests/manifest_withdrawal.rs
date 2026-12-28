@@ -237,3 +237,47 @@ async fn control_introduction_waits() {
 async fn withdrawn_introduction_waits() {
     introduction_waits(true, 9651).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawal_clears_standing_permissions_but_a_lapsed_ceiling_still_asks() {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let clock = rtk_env::ManualClock::new(rtk_types::Timestamp::from_millis(1_900_000_000_000));
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let rule = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Derivatives,
+        ConsentDecision::Allow,
+        Some(rtk_types::WakeLevel::None),
+        ConsentScope::Global,
+        Some(pki.now().saturating_add(DurationMs::from_mins(1))),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let member = Member::enroll_with_rule(&pki, 9661, PrincipalKind::Human, rule).await;
+    let endpoint = &member.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_mins(2));
+    assert!(!endpoint.standing_allowances().await.unwrap().is_empty());
+    let publish = async || {
+        endpoint
+            .publish_derivative_consent(space, DerivativeValue::WithinSpace)
+            .await
+            .unwrap_err()
+            .outcome()
+    };
+    assert_eq!(
+        publish().await,
+        rtk_types::Outcome::DeclinedByRecipientPolicy
+    );
+    member.withdraw_manifest(&pki).await;
+    assert!(endpoint.standing_allowances().await.unwrap().is_empty());
+    assert_eq!(
+        publish().await,
+        rtk_types::Outcome::DeclinedByRecipientPolicy
+    );
+}

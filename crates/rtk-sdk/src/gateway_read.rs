@@ -189,10 +189,7 @@ impl crate::Endpoint {
             }
             let body = crate::receive::held_body(ctx.tx, &held)?;
             let author = crate::reshare::decides(&body, held.sender)?;
-            let decided: Option<rtk_policy::ConsentProjection> = ctx.tx.get(
-                crate::derivation::CONSENT,
-                &rtk_codec::to_vec(&(message.space, author))?,
-            )?;
+            let decided = crate::derivation::projection(ctx, message.space, author)?;
             let Some(decided) = decided else {
                 return Ok(None);
             };

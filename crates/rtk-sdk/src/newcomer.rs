@@ -734,7 +734,7 @@ pub(crate) fn accept(
         {
             return Err(Outcome::HeaderMismatch.into());
         }
-        if let Some(old) = crate::derivation::projection(ctx.tx, space, *author)?
+        if let Some(old) = crate::derivation::recorded_projection(ctx.tx, space, *author)?
             && (old.cg > projection.cg
                 || (old.cg == projection.cg && crate::derivation::snapshot(ctx, old)? != *proof))
         {
