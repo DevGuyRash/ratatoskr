@@ -997,8 +997,9 @@ impl Endpoint {
     /// Publish again what this author decided about derivatives of their messages, before others
     /// stop counting it (§3.9, §12.9): the decision stands until they change it. Only `allow`
     /// needs that, because whoever holds no fresh decision assumes `within-space`. One that the
-    /// author's manifest no longer covers is left to lapse. A device that is not connected, or has
-    /// not read the space to its end, renews nothing: another may have withdrawn the decision.
+    /// author's manifest no longer covers, including any bridge opt-in, is left to lapse.
+    /// A disconnected device or one that has yet to read the entire space renews nothing.
+    /// Another device may have withdrawn the decision.
     /// Returns whether anything was queued.
     pub async fn renew_derivative_consent(&self, client: &BrokerClient) -> Result<bool> {
         fn due(
@@ -1018,7 +1019,8 @@ impl Endpoint {
                 return Ok(None);
             }
             let action = rtk_proto::ConsentAction::Derivatives;
-            let covered = crate::consent::decide(ctx, action, &record, me, None)?.is_allow();
+            let covered = crate::consent::decide(ctx, action, &record, me, None)?.is_allow()
+                && crate::bridge_support::can_renew(ctx, space, &held.bridge_attachments)?;
             Ok(covered.then_some((record.main_thread, held)))
         }
         let mut renewed = self.publish_derivative_decisions().await?;

@@ -1546,6 +1546,14 @@ impl Unconfirmed {
     }
 
     async fn undecided_by(pki: common::Pki, seed: u64) -> Self {
+        Self::with_bridge_rule(pki, seed, rtk_types::DurationMs::from_days(7)).await
+    }
+
+    async fn with_bridge_rule(
+        pki: common::Pki,
+        seed: u64,
+        lifetime: rtk_types::DurationMs,
+    ) -> Self {
         let broker = pki.sqlite_broker();
         broker.serve_journal_pages(common::broker::JournalPage::Kept);
         let opts_in = rtk_proto::ConsentRule::new(
@@ -1554,10 +1562,7 @@ impl Unconfirmed {
             rtk_proto::ConsentDecision::Allow,
             None,
             rtk_proto::ConsentScope::Global,
-            Some(
-                pki.now()
-                    .saturating_add(rtk_types::DurationMs::from_days(7)),
-            ),
+            Some(pki.now().saturating_add(lifetime)),
             false,
             Some(rtk_proto::BridgeTarget::Attachment(BRIDGE)),
             None,
@@ -2082,9 +2087,48 @@ async fn a_phone_that_cannot_check_a_widening_takes_back_the_bridge_and_nothing_
     }
 }
 
-/// Bob takes the bridge's permission back while his laptop is away, and what he does on his phone meanwhile
-/// takes that number. Each of his devices publishes the withdrawal again, and the phone does so without
-/// taking the widening back that it cannot check.
+/// The phone runs its renewal round before bridge sync. Neither the expired opt-in on the
+/// laptop nor the phone's general consent can reopen the bridge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_without_an_opt_in_cannot_renew_an_expired_bridge() {
+    let clock = common::OffClock::default();
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let mut t =
+        Unconfirmed::with_bridge_rule(pki, 5301, rtk_types::DurationMs::from_mins(20)).await;
+    t.publishes(DerivativeValue::Deny).await;
+    t.opts_in(true).await;
+    let (phone, p) = t.links(5304).await;
+    t.widens(DerivativeValue::Allow).await;
+    t.phone_read(&phone).await;
+    assert_eq!(t.holds(&phone).await, (3, DerivativeValue::Deny, true));
+    assert_eq!(t.holds(&t.alice).await, (3, DerivativeValue::Allow, true));
+    t.b.close().await;
+    clock.advance(rtk_types::DurationMs::from_mins(65));
+    let renewed = phone.endpoint.renew_derivative_consent(&p).await.unwrap();
+    // Wait for a later message from the same device before checking what the bridge can send.
+    let thread = phone
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let after = phone
+        .endpoint
+        .send_text(t.space, thread, "after renewal".into())
+        .await
+        .unwrap();
+    let seq = p.wait_accepted(after, WAIT).await.unwrap();
+    t.b = common::consent::online(&t.broker, &t.bob).await;
+    t.read_through(seq).await;
+    assert_eq!(t.holds(&t.alice).await, (3, DerivativeValue::Allow, false));
+    assert!(!renewed);
+    assert!(!t.bob.endpoint.renew_derivative_consent(&t.b).await.unwrap());
+    p.close().await;
+    t.close().await;
+}
+
+/// While the phone is away, the laptop renews with its live opt-in. The phone carries its
+/// lost withdrawal without taking back the widening it cannot check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_phone_that_cannot_check_a_widening_carries_only_the_lost_withdrawal() {
     let clock = common::OffClock::default();
@@ -2095,22 +2139,19 @@ async fn a_phone_that_cannot_check_a_widening_carries_only_the_lost_withdrawal()
     let (phone, p) = t.links(5214).await;
     t.widens(DerivativeValue::Allow).await;
     t.phone_read(&phone).await;
-    t.b.close().await;
-    let lost = t.bob.endpoint.sync_bridge_consent(t.space, vec![]);
+    p.close().await;
+    let lost = phone.endpoint.sync_bridge_consent(t.space, vec![]);
     lost.await.unwrap().expect("a withdrawal");
-    // Automatic renewal follows what was published even where it has yet to be confirmed.
     clock.advance(rtk_types::DurationMs::from_mins(31));
-    eventually(&phone.endpoint, || async {
-        phone.endpoint.renew_derivative_consent(&p).await.unwrap()
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.renew_derivative_consent(&t.b).await.unwrap()
     })
     .await;
     eventually(&t.alice.endpoint, || async {
-        t.alice.endpoint.space_info(t.space).await.unwrap().cursor
-            > t.bob.endpoint.space_info(t.space).await.unwrap().cursor
+        t.holds(&t.alice).await == (4, DerivativeValue::Allow, true)
     })
     .await;
-    let b = common::consent::online(&t.broker, &t.bob).await;
-    let t = Unconfirmed { b, ..t };
+    let p = common::consent::online(&t.broker, &phone).await;
     eventually(&t.alice.endpoint, || async { !t.holds(&t.alice).await.2 }).await;
     // Whatever the two publish again has its place once each of them has said something after it.
     for (member, client) in [(&t.bob, &t.b), (&phone, &p)] {
