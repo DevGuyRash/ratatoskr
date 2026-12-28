@@ -1721,6 +1721,7 @@ async fn idle_space_journals_outlast_their_writer() {
         space: new,
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(creator.id.principal),
+        retention: None,
     };
     let (created, _a) = authority.hold_after_append(Scope::Space(new));
     let (attempted, _e) = evidence.hold_after_append(Scope::Space(busy));

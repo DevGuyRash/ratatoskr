@@ -434,7 +434,12 @@ pub(crate) fn backup_key_name(key: &X25519Public) -> String {
 }
 
 /// What [`backup_key`] printed, in a file.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    feature = "remote-custodian",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+))]
 pub(crate) fn printed_backup_key(text: &[u8]) -> Result<Signed<BackupKeyBinding>> {
     printed(text, "recovery_key", "backup key")
 }
@@ -494,6 +499,14 @@ fn carried_backup(path: &Path) -> Result<Carried> {
         Err(_) => {
             printed(&bytes, "backup", what).map(|custody| Carried::Custody(Box::new(custody)))
         }
+    }
+}
+
+#[cfg(feature = "remote-custodian")]
+pub(crate) fn custody_file(path: &Path) -> Result<rtk_proto::CustodyBackup> {
+    match carried_backup(path)? {
+        Carried::Custody(backup) => Ok(*backup),
+        Carried::Endpoint(_) => Err(Error::malformed("expected custody backup")),
     }
 }
 

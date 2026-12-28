@@ -84,6 +84,10 @@ pub enum SdkError {
     /// `policy-denied`, so that the agent knows before it writes for everyone. The next one goes.
     #[error("policy-denied: the space is public now")]
     SpaceIsPublic,
+    /// A change of the members or the policy waits, because this device may have lost the right to it
+    /// without hearing of it (§4.3, §7.7): `policy-input-stale`.
+    #[error("policy-input-stale: {}", MAY_BE_BEHIND)]
+    MayBeBehind,
     /// No publisher-to-controller binding is available for §6.15.
     #[error("This build cannot check an organization's template yet.")]
     OrganizationTemplateUnavailable,
@@ -118,6 +122,8 @@ pub enum SdkError {
     #[error("policy-denied: {0}")]
     NotifyRefused(NotifyRefused),
 }
+
+const MAY_BE_BEHIND: &str = "This device missed something in the space that may have changed what it may do there. It asks the other members for a copy, or to let it in again. Try again when one who read it has been online. After a week it no longer waits for that.";
 
 /// Which rule keeps notices of a space from a platform (§12.9, §17.6), as the principal whose own
 /// notices they are reads it.
@@ -283,6 +289,7 @@ impl HasOutcome for SdkError {
             | SdkError::OrganizationTemplateUnavailable => Outcome::PolicyDenied,
             SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
+            SdkError::MayBeBehind => Outcome::PolicyInputStale,
             SdkError::Consent(why) => why.outcome(),
             SdkError::LookupLimited(_) => Outcome::Overloaded,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
@@ -304,6 +311,7 @@ impl HasOutcome for SdkError {
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
             Self::HistoryFull(limit) => Some(limit.explanation()),
             SdkError::Withheld(why) => Some(why.to_string()),
+            SdkError::MayBeBehind => Some(MAY_BE_BEHIND.to_owned()),
             SdkError::Consent(why) => Some(why.to_string()),
             SdkError::Store(error) => error.explanation(),
             SdkError::Codec(error) => error.explanation(),

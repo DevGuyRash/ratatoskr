@@ -1786,6 +1786,14 @@ async fn removal_before_the_deadline_reaches_the_creator_after_it() {
     withdrawn(Withdrawal::Removal).await;
 }
 
+/// The host kept the withdrawal from the creator, whose device let the exchange go since. Once a member
+/// handed it over, it counts from when it was sequenced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withheld_withdrawal_bars_the_guest_once_a_member_hands_it_over() {
+    let _turn = turn().await;
+    withdrawn(Withdrawal::Withheld).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn end_invitations_bars_a_lapsed_guest_still_being_told() {
     let _turn = turn().await;
@@ -1796,13 +1804,15 @@ enum Withdrawal {
     Here,
     HereAfterRestart,
     Elsewhere,
+    Withheld,
     Removal,
     AfterLapse,
 }
 
 async fn withdrawn(when: Withdrawal) {
     let away = !matches!(when, Withdrawal::Here);
-    let elsewhere = matches!(when, Withdrawal::Elsewhere | Withdrawal::Removal);
+    let withheld = matches!(when, Withdrawal::Withheld);
+    let elsewhere = withheld || matches!(when, Withdrawal::Elsewhere | Withdrawal::Removal);
     let clock = common::OffClock::new(if away { -90_000_000 } else { 0 });
     let mut world = clocked_world(&clock).await;
     let (space, thread, bob, bob_client) = open_room(&world).await;
@@ -1888,7 +1898,14 @@ async fn withdrawn(when: Withdrawal) {
         if matches!(when, Withdrawal::AfterLapse) {
             alice.end_invitations(space, guest.principal).await.unwrap();
         }
-        world.client = connect(&world, &world.alice);
+        let of = common::withheld::Withheld::default();
+        *of.lock().unwrap() = withheld.then_some(bob.device);
+        let inner = connector(&world);
+        let connector = common::withheld::Withholding {
+            inner,
+            of: of.clone(),
+        };
+        world.client = connect_by(connector, &world.alice);
         client = connect(&world, &guest);
         world.client.connected(WAIT).await.unwrap();
         client.connected(WAIT).await.unwrap();
@@ -1910,8 +1927,31 @@ async fn withdrawn(when: Withdrawal) {
             || async { status(alice, &first).await == JoinStatus::NotAdmitted },
         )
         .await;
+        if withheld {
+            let held = async || alice.space_info(space).await.unwrap().agents_held;
+            assert!(held().await, "she knows that something is missing");
+            // She has read past the end of the invitation, and only the withdrawal is not there.
+            let later = bob.endpoint.send(text(space, thread, "a day later"));
+            let later = later.await.unwrap();
+            let later = bob_client.wait_accepted(later, WAIT).await.unwrap();
+            common::eventually(alice, || async {
+                alice.space_info(space).await.unwrap().cursor >= later
+            })
+            .await;
+            for _ in 0..3 {
+                alice.drive_pending_joins(&world.client).await.unwrap();
+            }
+            *of.lock().unwrap() = None;
+            let asked = alice.request_state_confirmations().await.unwrap();
+            assert!(!asked.is_empty());
+            common::eventually(alice, || async { !held().await }).await;
+        }
+    }
+    if away && !withheld {
         stays_out(&world, link, &url, (&guest, &client)).await;
     } else {
+        // Here the server had let the device go already, so its next redemption reaches the creator.
+        let alice = &world.alice.endpoint;
         let next = redeem(&world, &guest, &url).await.unwrap();
         assert_ne!(first.request, next.request);
         guest.endpoint.drive_pending_joins(&client).await.unwrap();

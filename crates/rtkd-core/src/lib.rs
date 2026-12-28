@@ -107,7 +107,6 @@ pub(crate) mod secret_register;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]
-mod secret_sharing;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
 #[cfg(all(any(unix, windows), feature = "notify"))]

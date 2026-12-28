@@ -396,7 +396,7 @@ async fn secret(
         .chain(&panel.advice)
         .cloned()
         .collect();
-    let echoed = panel.ledger.iter().any(|e| e.statement.echo_detected);
+    let echoed = panel.echoed;
     let answer = SecurityAnswer::secret(ux::SecretAnswer {
         handle,
         mode: kebab(&panel.mode)?,
@@ -783,21 +783,14 @@ pub(super) async fn revocation_observations(
             });
             match diagnostics::secret_panel(context, *handle).await {
                 Ok(panel) => {
-                    let used = panel
-                        .ledger
-                        .iter()
-                        .filter(|entry| {
-                            matches!(entry.statement.event, rtk_custodian::LedgerEvent::Use)
-                                && entry.statement.outcome.is_none()
-                        })
-                        .count();
+                    let used = panel.performed;
                     if used > 0 {
                         escaped.push(format!("{used} uses already performed with it here"));
                     }
                     let contained = panel.handle.uses().iter().any(|entry| {
                         entry.class == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
                     });
-                    let echoed = panel.ledger.iter().any(|e| e.statement.echo_detected);
+                    let echoed = panel.echoed;
                     if contained || echoed {
                         rotate.push(*handle);
                     }

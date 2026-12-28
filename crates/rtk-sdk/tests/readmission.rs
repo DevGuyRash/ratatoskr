@@ -978,6 +978,353 @@ async fn a_device_removed_since_its_backup_can_give_the_space_up() {
     }
 }
 
+/// A change of Carol's rights is missing when a membership commit overtakes it.
+/// Bob rejoins with fresh state. The other space remains usable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
+    comes_back_by_itself(false).await;
+}
+
+/// The same while he is away, after he asked: he reads what was written until then all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_is_let_in_while_it_is_away_reads_what_was_written_before() {
+    comes_back_by_itself(true).await;
+}
+
+/// Bob went without a change of Carol's rights that a commit has overtaken since. He goes on, and asks
+/// to be let in again.
+struct Behind {
+    world: Deployment,
+    alice: Member,
+    a: Arc<BrokerClient>,
+    bob: Member,
+    /// Nothing while he is away.
+    b: Option<Arc<BrokerClient>>,
+    carol: Member,
+    c: Arc<BrokerClient>,
+    d: Arc<BrokerClient>,
+    dave: Member,
+    /// The space where that happened, and one that Bob shares with Alice alone.
+    group: SpaceId,
+    other: SpaceId,
+}
+
+async fn behind(seed: u64) -> Behind {
+    let world = Deployment::start().await;
+    let alice = member(&world, seed).await;
+    let bob = member(&world, seed + 1).await;
+    let carol = member(&world, seed + 2).await;
+    let dave = member(&world, seed + 3).await;
+    for (one, other) in [
+        (&alice, &bob),
+        (&alice, &carol),
+        (&bob, &carol),
+        (&alice, &dave),
+        (&bob, &dave),
+        (&carol, &dave),
+    ] {
+        introduce(one, other).await;
+    }
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let c = world.client(&carol).await;
+    let other = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    let group = space(&world, &alice, &a, &[(&bob, &b), (&carol, &c)], true).await;
+    judged(&alice, &a, group).await;
+    let before = alice.endpoint.space_info(group).await.unwrap().cursor;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(group).await.unwrap().cursor >= before
+    })
+    .await;
+    close_broker_client(b).await;
+
+    let rights = ["read", "send", "invite", "burn"].map(|right| Right::new(right).unwrap());
+    let rules = AuthorityRules {
+        rights: Some(rights.into()),
+        ..Default::default()
+    };
+    let changed = alice
+        .endpoint
+        .publish_authority(group, carol.principal, rules);
+    let changed = a.wait_accepted(changed.await.unwrap(), WAIT).await.unwrap();
+    let bundles = alice
+        .endpoint
+        .export_bundle_with_options(group, before, 1 << 20, 100, false)
+        .await
+        .unwrap();
+    for bytes in bundles {
+        let bundle = rtk_proto::UnverifiedBundle::decode(&bytes)
+            .unwrap()
+            .verify(&alice.endpoint.device_key())
+            .unwrap();
+        for item in bundle.into_items() {
+            if let rtk_proto::BundleItem::Sequenced(mut delivery) = item {
+                if delivery.annotation.statement.seq == changed {
+                    delivery.mls.clear();
+                }
+                bob.endpoint.process_delivery(delivery).await.unwrap();
+            }
+        }
+    }
+    let info = bob.endpoint.space_info(group).await.unwrap();
+    assert_eq!(info.cursor, changed, "nothing else was sequenced meanwhile");
+    assert!(info.agents_held);
+
+    let d = resumed(&world, &dave).await;
+    world.join(&alice, &a, &dave, group).await;
+    let epoch = alice.endpoint.space_info(group).await.unwrap().epoch;
+    let b = resumed(&world, &bob).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(group).await.unwrap().epoch >= epoch
+    })
+    .await;
+    // He goes on until somebody lets him in.
+    for of in [group, other] {
+        assert_eq!(state(&bob, of).await, SpaceState::Active);
+    }
+    judged(&bob, &b, group).await;
+    let awaited = bob.endpoint.awaited_readmissions().await.unwrap();
+    assert!(
+        awaited.is_empty(),
+        "it holds up no work elsewhere: {awaited:?}"
+    );
+
+    Behind {
+        world,
+        alice,
+        a,
+        bob,
+        b: Some(b),
+        carol,
+        c,
+        d,
+        dave,
+        group,
+        other,
+    }
+}
+
+impl Behind {
+    /// Alice writes, and lets Bob in, who asked and is not there. Returns what she wrote.
+    async fn lets_him_in(&self) -> rtk_types::MessageRef {
+        let (alice, group) = (&self.alice.endpoint, self.group);
+        let info = alice.space_info(group).await.unwrap();
+        let text = alice.send_text(group, info.main_thread, "before".into());
+        let text = text.await.unwrap();
+        self.a.wait_accepted(text, WAIT).await.unwrap();
+        eventually(alice, || async {
+            for (member, client) in [(&self.alice, &self.a), (&self.carol, &self.c)] {
+                let _ = member.endpoint.drive_readmissions(client).await;
+            }
+            alice.space_info(group).await.unwrap().epoch > info.epoch
+        })
+        .await;
+        judged(&self.alice, &self.a, group).await;
+        alice.sent_ref(text).await.unwrap()
+    }
+    /// Bob asks Alice, and she lets him in, but does not hand him the Welcome.
+    async fn lets_him_in_by_hand(&self, id: u8) -> rtk_sdk::PendingAdmission {
+        let request = self
+            .bob
+            .endpoint
+            .rejoin_request(self.group, self.alice.principal);
+        let request = request.await.unwrap();
+        submit(self.b(), id, request.clone()).await.unwrap();
+        let pending = self.alice.endpoint.readmit(request).await.unwrap();
+        self.a.wait_accepted(pending.commit, WAIT).await.unwrap();
+        judged(&self.alice, &self.a, self.group).await;
+        pending
+    }
+    async fn close(self) {
+        for client in [self.a, self.c, self.d].into_iter().chain(self.b) {
+            close_broker_client(client).await;
+        }
+    }
+    /// He asks for whatever he still has to ask for, and goes away.
+    async fn away(&mut self) {
+        let b = self.b.take().unwrap();
+        self.bob.endpoint.drive_rejoin(&b).await.unwrap();
+        close_broker_client(b).await;
+    }
+    async fn back(&mut self) {
+        self.b = Some(resumed(&self.world, &self.bob).await);
+    }
+    fn b(&self) -> &BrokerClient {
+        self.b.as_ref().unwrap()
+    }
+    /// Bob's program starts again, and compares its spaces with the server before anything else (§4.6).
+    async fn starts_again(&mut self) {
+        let store = rtk_store::EndpointStore::open(&self.bob.db).unwrap();
+        let config = self
+            .world
+            .pki
+            .config(self.bob.keystore.clone(), self.bob.seed + 5000);
+        self.bob.endpoint = rtk_sdk::Endpoint::open(store, config).await.unwrap();
+        let first =
+            BrokerClient::start_bootstrap(self.bob.endpoint.clone(), self.world.connector());
+        first.connected(WAIT).await.unwrap();
+        first.synchronize_endpoint().await.unwrap();
+        first.close().await;
+    }
+    /// Take passes until Bob is back, his agents may work, and somebody confirmed what he holds.
+    async fn comes_back(&self) {
+        let (bob, group) = (&self.bob.endpoint, self.group);
+        let back = async {
+            while bob.space_info(group).await.unwrap().agents_held {
+                // A pass that meets a step in progress is taken again.
+                let _ = bob.drive_rejoin(self.b()).await;
+                for (member, client) in [(&self.alice, &self.a), (&self.carol, &self.c)] {
+                    let _ = member.endpoint.drive_readmissions(client).await;
+                }
+                bob.request_state_confirmations().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(WAIT * 10, back)
+            .await
+            .expect("somebody lets him in");
+    }
+}
+
+async fn comes_back_by_itself(away: bool) {
+    let mut t = behind(7201).await;
+    if away {
+        t.away().await;
+        let unread = t.lets_him_in().await;
+        t.back().await;
+        t.comes_back().await;
+        t.bob.endpoint.body(unread).await.expect("he reads it");
+    } else {
+        t.comes_back().await;
+    }
+    let bob = &t.bob.endpoint;
+    let view = bob.authority_view(t.group, t.carol.principal).await;
+    assert!(view.unwrap().rights.contains(&Right::new("burn").unwrap()));
+    eventually(bob, || async {
+        let sure = bob.state_confirmation(t.group).await.unwrap();
+        sure == rtk_sdk::StateConfirmation::Confirmed
+    })
+    .await;
+    assert!(!bob.space_info(t.group).await.unwrap().agents_held);
+    judged(&t.bob, t.b(), t.group).await;
+    judged(&t.alice, &t.a, t.group).await;
+    for member in [&t.alice, &t.carol] {
+        assert_eq!(state(member, t.group).await, SpaceState::Active);
+    }
+    t.close().await;
+}
+
+/// Alice lets Bob in while he is away and removes him before he is back. He reads what was written
+/// before the first of the two, and then learns of both. If his program started again meanwhile, it
+/// takes none of the commits he has not read for a sign that his disk is an old copy, which would cost
+/// him every other space (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_is_let_in_and_removed_while_it_is_away_learns_of_both() {
+    for (seed, restarted) in [(7301, false), (7311, true)] {
+        let mut t = behind(seed).await;
+        t.away().await;
+        let unread = t.lets_him_in().await;
+        let removal = t.alice.endpoint.remove_device(t.group, t.bob.device).await;
+        t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+        if restarted {
+            t.starts_again().await;
+        }
+        t.back().await;
+        eventually(&t.bob.endpoint, || async {
+            let _ = t.bob.endpoint.drive_rejoin(t.b()).await;
+            state(&t.bob, t.group).await == SpaceState::Removed
+        })
+        .await;
+        t.bob.endpoint.body(unread).await.expect("he reads it");
+        assert_eq!(state(&t.bob, t.other).await, SpaceState::Active);
+        judged(&t.bob, t.b(), t.other).await;
+        t.close().await;
+    }
+}
+
+/// Bob was let in while he was away, and his program starts again before he reads that. Then he is
+/// back, and has read nothing in his new stay but commits when it starts once more, after another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_was_let_in_again_is_no_old_copy_of_itself() {
+    let mut t = behind(7321).await;
+    t.away().await;
+    let unread = t.lets_him_in().await;
+    t.starts_again().await;
+    t.back().await;
+    t.comes_back().await;
+    t.bob.endpoint.body(unread).await.expect("he reads it");
+    t.away().await;
+
+    let removal = t.alice.endpoint.remove_device(t.group, t.dave.device).await;
+    t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+    t.starts_again().await;
+    for space in [t.group, t.other] {
+        assert_eq!(state(&t.bob, space).await, SpaceState::Active);
+    }
+    t.back().await;
+    let epoch = t.alice.endpoint.space_info(t.group).await.unwrap().epoch;
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.group).await.unwrap().epoch == epoch
+    })
+    .await;
+    t.close().await;
+}
+
+/// Alice's commit let Bob in, and she was gone before she could hand him the Welcome, until his
+/// consent had lapsed. She still owes it to him: he comes back by that commit, and needs no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_welcome_is_handed_over_after_the_consent_behind_it_lapsed() {
+    let ago = DurationMs::from_mins(61);
+    let start = SystemClock.now().as_millis() - ago.as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let world = Deployment::start_on(clock.clone()).await;
+    let alice = member(&world, 7331).await;
+    let mut bob = member(&world, 7332).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let group = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    let b = restore(&world, &mut bob, b, group).await;
+    bob.endpoint.drive_rejoin(&b).await.unwrap();
+    // She has read what he asked.
+    judged(&alice, &a, group).await;
+    // Her connection ends before the commit leaves, and with it this pass.
+    let epoch = alice.endpoint.space_info(group).await.unwrap().epoch;
+    close_broker_client(a).await;
+    let nowhere = BrokerClient::start(alice.endpoint.clone(), world.connector_at(1));
+    alice
+        .endpoint
+        .drive_readmissions(&nowhere)
+        .await
+        .expect_err("nobody accepted the commit yet");
+    nowhere.close().await;
+    let a = resumed(&world, &alice).await;
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(group).await.unwrap().epoch == epoch + 1
+    })
+    .await;
+
+    clock.advance(ago);
+    refresh_kt(&world, &[&alice, &bob]).await;
+    eventually(&alice.endpoint, || async {
+        a.refresh_authority().await.is_ok()
+    })
+    .await;
+    eventually(&bob.endpoint, || async {
+        let _ = alice.endpoint.drive_readmissions(&a).await;
+        let _ = bob.endpoint.drive_rejoin(&b).await;
+        state(&bob, group).await == SpaceState::Active
+    })
+    .await;
+    for member in [&alice, &bob] {
+        let info = member.endpoint.space_info(group).await.unwrap();
+        assert_eq!(info.epoch, epoch + 1, "no second commit");
+    }
+    for client in [a, b] {
+        close_broker_client(client).await;
+    }
+}
+
 /// Holds the client's questions about the authority feeds back while `held`, as a slow line does.
 struct Slow {
     inner: rtk_sdk::WssConnector,
@@ -1112,4 +1459,133 @@ async fn a_hold_ends_only_when_what_ended_before_the_return_is_known() {
     );
     close_broker_client(a).await;
     close_broker_client(b).await;
+}
+
+/// Alice lets Bob in whenever he asks, and no Welcome reaches him, so he reads none of those stays. The
+/// server remembers the oldest, so many and no more, and the latest. Then he takes a Welcome and is
+/// back. If Alice removed him before that, he only knows that he waits, and his controller can end that.
+/// The Welcome of his last stay tells him that he was removed. His other space goes on all the time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_let_in_more_often_than_a_server_remembers_learns_where_it_stands() {
+    for (seed, removed) in [(7401, false), (7411, true)] {
+        let mut t = behind(seed).await;
+        for id in 1..70 {
+            t.lets_him_in_by_hand(id).await;
+        }
+        let pending = t.lets_him_in_by_hand(70).await;
+        let mut welcome = t.alice.endpoint.welcome(pending).await.unwrap();
+        close_broker_client(t.b.take().unwrap()).await;
+        if removed {
+            let removal = t.alice.endpoint.remove_device(t.group, t.bob.device).await;
+            t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+        }
+        t.starts_again().await;
+        t.back().await;
+        judged(&t.bob, t.b(), t.other).await;
+        assert_eq!(state(&t.bob, t.group).await, SpaceState::Contradicted);
+        if removed {
+            let asked = t.bob.endpoint.drive_rejoin(t.b()).await;
+            assert_eq!(asked.unwrap_err().outcome(), Outcome::NotFound);
+            assert!(t.bob.endpoint.awaits_return(t.group).await.unwrap());
+        } else {
+            let pending = t.lets_him_in_by_hand(71).await;
+            welcome = t.alice.endpoint.welcome(pending).await.unwrap();
+        }
+        t.bob.endpoint.accept_welcome(welcome).await.unwrap();
+        if removed {
+            eventually(&t.bob.endpoint, || async {
+                state(&t.bob, t.group).await == SpaceState::Removed
+            })
+            .await;
+        } else {
+            judged(&t.bob, t.b(), t.group).await;
+            assert_eq!(state(&t.bob, t.group).await, SpaceState::Active);
+        }
+        assert_eq!(state(&t.bob, t.other).await, SpaceState::Active);
+        judged(&t.bob, t.b(), t.other).await;
+        t.close().await;
+    }
+}
+
+/// Alice lets Bob in whenever he asks, more often than the server keeps his stays apart, and no Welcome
+/// reaches him. Then one comes that began a stay in the middle. His program starts again before he read
+/// any of it. That is no old copy of him: his other space goes on, and he reads what was said in that stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_welcome_of_a_stay_in_the_middle_costs_no_other_space() {
+    let mut t = behind(7421).await;
+    for id in 1..64 {
+        t.lets_him_in_by_hand(id).await;
+    }
+    let pending = t.lets_him_in_by_hand(64).await;
+    let middle = t.alice.endpoint.welcome(pending).await.unwrap();
+    let thread = t.alice.endpoint.space_info(t.group).await.unwrap();
+    let text = t
+        .alice
+        .endpoint
+        .send_text(t.group, thread.main_thread, "for that stay".into());
+    let text = text.await.unwrap();
+    t.a.wait_accepted(text, WAIT).await.unwrap();
+    let said = t.alice.endpoint.sent_ref(text).await.unwrap();
+    for id in 65..=66 {
+        t.lets_him_in_by_hand(id).await;
+    }
+    close_broker_client(t.b.take().unwrap()).await;
+    t.bob.endpoint.accept_welcome(middle).await.unwrap();
+    assert_eq!(state(&t.bob, t.group).await, SpaceState::Active);
+    t.starts_again().await;
+    assert_eq!(state(&t.bob, t.other).await, SpaceState::Active);
+    t.back().await;
+    judged(&t.bob, t.b(), t.other).await;
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.body(said).await.is_ok()
+    })
+    .await;
+    t.close().await;
+}
+
+/// Bob is let in again `times` times and no Welcome reaches him. Then he is removed and invited anew, let in
+/// again once, and removed. The Welcome of the new invitation reaches him late, and his program starts
+/// again. His other space has nothing to do with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_invitation_after_many_returns_costs_no_other_space() {
+    for (seed, times) in [(7801, 5u8), (7811, 63)] {
+        let mut t = behind(seed).await;
+        for id in 1..=times {
+            t.lets_him_in_by_hand(id).await;
+        }
+        let removes = async || {
+            let removal = t.alice.endpoint.remove_device(t.group, t.bob.device).await;
+            t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+            judged(&t.alice, &t.a, t.group).await;
+        };
+        removes().await;
+        let invitation = t.alice.endpoint.invite(t.group, t.bob.principal).await;
+        let decided = t
+            .bob
+            .endpoint
+            .consider_invitation(invitation.unwrap())
+            .await;
+        let offer = match decided.unwrap() {
+            rtk_sdk::JoinDecision::Offer(offer) => *offer,
+            rtk_sdk::JoinDecision::Held { .. } => sdk::accept_from_airlock(&t.bob, t.group).await,
+            other => panic!("{other:?}"),
+        };
+        let pending = t.alice.endpoint.admit(offer).await.unwrap();
+        t.a.wait_accepted(pending.commit, WAIT).await.unwrap();
+        judged(&t.alice, &t.a, t.group).await;
+        let late = t.alice.endpoint.welcome(pending).await.unwrap();
+        t.lets_him_in_by_hand(times + 1).await;
+        removes().await;
+        close_broker_client(t.b.take().unwrap()).await;
+        t.bob.endpoint.accept_welcome(late).await.unwrap();
+        t.starts_again().await;
+        assert_eq!(
+            state(&t.bob, t.other).await,
+            SpaceState::Active,
+            "{times} returns"
+        );
+        t.back().await;
+        judged(&t.bob, t.b(), t.other).await;
+        t.close().await;
+    }
 }

@@ -2370,7 +2370,7 @@ pub(crate) fn own_org(state: &Path) -> Result<Option<OrgId>> {
     load_org(&founded).map(Some)
 }
 
-fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {
+pub(crate) fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {
     let path = state_dir.join("remote-broker.rce");
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -2533,7 +2533,7 @@ async fn open_endpoint(
     })
 }
 
-fn signing_key(store: &dyn KeyStore, name: &str, class: KeyClass) -> Result<SigningKey> {
+pub(crate) fn signing_key(store: &dyn KeyStore, name: &str, class: KeyClass) -> Result<SigningKey> {
     if let Some(key) = store.signing_key(name).map_err(opening(KEY_STORE))? {
         return Ok(key);
     }

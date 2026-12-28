@@ -35,7 +35,7 @@ use rtk_proto::{
     Signed, caps, ops as core_ops,
 };
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::context::{Caller, Shared};
@@ -1298,7 +1298,11 @@ impl Session {
     /// Revalidate durable authority at the action boundary, even if a post-commit close was
     /// interrupted. Raw recovery cursor reads may proceed while authority is unavailable,
     /// but a known revocation always ends the session.
-    async fn current<P, J>(&self, shared: &Shared<P, J>, recovery_read: bool) -> BrokerResult<()>
+    pub(crate) async fn current<P, J>(
+        &self,
+        shared: &Shared<P, J>,
+        recovery_read: bool,
+    ) -> BrokerResult<()>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
@@ -1337,7 +1341,7 @@ impl Session {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        // A device that was removed and added again subscribes anew.
+        // A device that was removed and added again, or readmitted, subscribes anew.
         let mut outbox = self.outbox.lock().await;
         if outbox.follows(cursor.space) {
             return Ok(());
@@ -1670,7 +1674,7 @@ pub(crate) struct Outbox {
     ready: VecDeque<Ready>,
 }
 
-fn wake_joins(selection: &CapabilitySelection) -> bool {
+pub(crate) fn wake_joins(selection: &CapabilitySelection) -> bool {
     selection
         .ids
         .iter()
@@ -1758,7 +1762,7 @@ impl Outbox {
                     });
                 }
                 sub.delivered = item.seq;
-                if removes(&item.record, sub.recipient.device) {
+                if ends_stay(&item.record, item.seq, sub.recipient) {
                     sub.subscriber = None;
                 }
             }
@@ -2164,7 +2168,7 @@ impl Outbox {
             .collect();
         let removed_at = wanted
             .iter()
-            .find(|(_, _, record, _)| removes(record, recipient.device))
+            .find(|(seq, _, record, _)| ends_stay(record, *seq, recipient))
             .map(|(seq, ..)| *seq);
         // What follows the removal in the same page is not for it.
         if let Some(removal) = removed_at {
@@ -2319,11 +2323,11 @@ fn after(seq: Seq) -> Seq {
     Seq(seq.0.saturating_add(1))
 }
 
-/// Whether `record` removes `device` from the space.
-fn removes(record: &LogRecord, device: DeviceId) -> bool {
-    // A readmission replaces the device's leaf: it stays a member (§4.6).
-    matches!(record, LogRecord::Commit(c) if c.removes.contains(&device)
-        && !c.adds.iter().any(|cert| cert.statement.device == device))
+/// Whether `record` at `seq` ends the stay `recipient` follows. A readmission ends one too, and begins
+/// the next, which the device subscribes to once it took its Welcome (§4.6).
+fn ends_stay(record: &LogRecord, seq: Seq, recipient: Recipient) -> bool {
+    seq > recipient.joined_at
+        && matches!(record, LogRecord::Commit(c) if c.removes.contains(&recipient.device))
 }
 
 /// The response to a request frame: the frames to send back (each carrying the request's
@@ -2668,7 +2672,7 @@ where
     }
 }
 
-async fn delivery_allowed<P, J>(
+pub(crate) async fn delivery_allowed<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     seqs: Vec<Seq>,
@@ -5048,7 +5052,7 @@ where
         return Err(BrokerError::refused(Outcome::TargetUnavailable));
     }
     let recipient = current;
-    let end = recipient.until.map_or(end, |until| until.min(end));
+    let mut end = recipient.until.map_or(end, |until| until.min(end));
     // Fewer than it asked for: there is nothing more to read.
     let mut whole = items.len() < max;
     let recovery_burns = if shared.journals.mode() == crate::journal::ServingMode::FailClosed
@@ -5085,14 +5089,16 @@ where
         last_read = Some(item.seq);
         let record = LogRecord::decode(&item.ciphertext)?;
         let class = classify(&record, item.seq, recipient).negotiated(joins);
-        if class != ViewClass::Skip {
-            if recovery_burns
-                .as_ref()
-                .is_some_and(|burns| burns.contains(&item.seq))
-            {
-                continue;
-            }
+        let last = ends_stay(&record, item.seq, recipient);
+        let burned = recovery_burns
+            .as_ref()
+            .is_some_and(|burns| burns.contains(&item.seq));
+        if class != ViewClass::Skip && !burned {
             wanted.push((item.seq, item.generation, record, class));
+        }
+        if last {
+            (whole, end) = (true, item.seq);
+            break;
         }
     }
     let through = if whole {

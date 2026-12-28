@@ -45,7 +45,8 @@ pub(crate) async fn relay(
 }
 
 fn check_budget() -> std::time::Duration {
-    crate::supervisor::RestartPolicy::default().call_timeout
+    // Standing and journal lookups do not wait for a custodian exchange.
+    std::time::Duration::from_secs(10)
 }
 
 async fn bounded_call(call: impl Future<Output = DaemonResult<Secret>>) -> DaemonResult<Secret> {

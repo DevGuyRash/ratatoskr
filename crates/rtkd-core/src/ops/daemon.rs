@@ -4,31 +4,98 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Shutdown of the endpoint supervisor is owned by `rtkd run`, never by a detached task.
 #[derive(Clone)]
 pub struct Lifecycle {
+    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+    pub(crate) approvals: crate::secret_run::implementation::PendingApprovals,
     endpoint_running: Arc<AtomicBool>,
+    veiled_available: Arc<AtomicBool>,
+    custody_failure: Arc<std::sync::Mutex<Option<String>>>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub(super) reminders: Arc<tokio::sync::Notify>,
     /// What each local agent's adapter is doing.
     pub(crate) adapters: Arc<crate::agent::Adapters>,
     /// Asks for an introduction pass now, by whoever waits for one to finish.
     pub(super) introductions: Arc<tokio::sync::Notify>,
-    /// The execution cell of `secret.use`, kept between its calls.
-    #[cfg(feature = "notify")]
-    pub(crate) bound_uses: Arc<crate::bound_use::BoundUses>,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
+            #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+            approvals: Default::default(),
             endpoint_running: Arc::new(AtomicBool::new(true)),
+            veiled_available: Default::default(),
+            custody_failure: Default::default(),
             shutdown: Default::default(),
             reminders: Default::default(),
             adapters: Default::default(),
             introductions: Default::default(),
-            #[cfg(feature = "notify")]
-            bound_uses: Default::default(),
         }
     }
 }
 impl Lifecycle {
+    pub(crate) fn custody_failure(&self) -> Option<String> {
+        self.custody_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn veiled_unavailable(&self) -> bool {
+        !self.veiled_available.load(Ordering::Acquire)
+    }
+
+    /// Whether veiled use is unavailable. Only the installation's own
+    /// device provisions its local custodian. It can repeat this after a
+    /// lost answer without creating a second device.
+    pub async fn prepare_custody(&self, peer: &CustodianPeer, endpoint: &EndpointRuntime) -> bool {
+        let check = async {
+            if let CustodianPeer::Local(role) = peer {
+                role.clone().first_start().await?;
+                peer.provision(endpoint).await?;
+            }
+            peer.describe().await
+        };
+        let result = tokio::time::timeout(
+            crate::supervisor::RestartPolicy::default().call_timeout,
+            check,
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::refused(
+                Outcome::TimedOut,
+                "custodian startup deadline",
+            ))
+        });
+        let mut failure = self
+            .custody_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unavailable = match result {
+            Ok(info) => {
+                if failure.take().is_some() {
+                    tracing::info!(target: "rtk_service", "custodian available again");
+                }
+                if let Some(reason) = info.veiled_unavailable() {
+                    tracing::warn!(%reason, "veiled use is unavailable");
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(error) => {
+                let reason = format!(
+                    "The custodian is unavailable ({error}). Messages still work. The daemon will retry."
+                );
+                if failure.as_ref() != Some(&reason) {
+                    tracing::warn!(target: "rtk_service", %reason, "secrets unavailable");
+                    *failure = Some(reason);
+                }
+                true
+            }
+        };
+        self.veiled_available.store(!unavailable, Ordering::Release);
+        unavailable
+    }
+
     pub(super) fn require_endpoint(&self) -> Result<()> {
         if !self.endpoint_running.load(Ordering::Acquire) {
             return Err(Error::refused(
@@ -138,6 +205,7 @@ pub(super) async fn dispatch(
 }
 async fn status(operation: OperationId, context: &DispatchContext) -> Result<Value> {
     let mut running = context.running.clone();
+    let mut secrets_unavailable = context.lifecycle.custody_failure();
     if context.lifecycle.require_endpoint().is_err() {
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Endpoint);
     }
@@ -152,6 +220,11 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             running.retain(|candidate| candidate != &role);
             if peer.check().is_ok() {
                 running.push(role);
+            } else if role == rtk_api::dto::DaemonRole::Custodian && secrets_unavailable.is_none() {
+                secrets_unavailable = Some(format!(
+                    "The custodian is not running ({:?}). Messages still work.",
+                    peer.state()
+                ));
             }
         }
     }
@@ -159,8 +232,12 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Some(peer @ crate::custody::CustodianPeer::Service(_)) = &context.custodian {
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Custodian);
-        if peer.describe().await.is_ok() {
-            running.push(rtk_api::dto::DaemonRole::Custodian);
+        match peer.describe().await {
+            Ok(_) => running.push(rtk_api::dto::DaemonRole::Custodian),
+            Err(error) => {
+                secrets_unavailable =
+                    Some(format!("The installed custodian is unavailable ({error})."))
+            }
         }
     }
     if !context
@@ -336,6 +413,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 .is_some_and(|e| e.endpoint().disclosure_retirement_overdue())
                 || context.agents.disclosure_retirement_overdue().await,
             running,
+            secrets_unavailable,
             classes: context.current_classes().await,
             held,
             expiring,
