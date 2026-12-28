@@ -5137,6 +5137,95 @@ async fn what_an_ordinary_member_took_back_holds_what_it_gave_before() {
     t.close(vec![]).await;
 }
 
+/// An agent is away. Bob, who may stop nobody, asked it for something before that, and now forbids it.
+struct Forbidden {
+    t: Team,
+    agent: Member,
+    /// What Bob forbade, and what he asked for after that.
+    forbidden: MessageRef,
+    later: MessageRef,
+    request: rtk_types::RequestId,
+    limit: rtk_policy::Constraint,
+    /// Where he said so.
+    missing: Seq,
+}
+impl Forbidden {
+    async fn start(seed: u64) -> Self {
+        let t = team(seed).await;
+        let agent = Member::enroll(&t.pki, seed + 2, PrincipalKind::Agent).await;
+        for member in [&t.alice, &t.bob] {
+            introduce(member, &agent).await;
+        }
+        let c = t.connect(&agent).await;
+        t.admit(&agent).await;
+        t.confirmed(&agent).await;
+        let all = [&t.alice, &t.bob, &agent];
+        t.caught_up(&all).await;
+        for member in all {
+            common::confirm_growth(member, t.space).await;
+        }
+        let b = t.b.as_ref().unwrap();
+        let (forbidden, request) = request_of(&t, &t.bob, b).await;
+        t.caught_up(&all).await;
+        c.close().await;
+        let limit = rtk_policy::Constraint::Named("not any more".into());
+        let bob = &t.bob.endpoint;
+        let less = bob.add_request_constraints(t.space, request, [limit.clone()].into());
+        let missing = b.wait_accepted(less.await.unwrap(), WAIT).await.unwrap();
+        let (later, _) = request_of(&t, &t.bob, b).await;
+        t.caught_up(&[&t.alice, &t.bob]).await;
+        Self {
+            t,
+            agent,
+            forbidden,
+            later,
+            request,
+            limit,
+            missing,
+        }
+    }
+    /// Alice lets Carol in, and Bob, who lacks nothing, states the state from then on.
+    async fn members_agree(&self, seed: u64) -> BrokerClient {
+        let others = [&self.t.alice, &self.t.bob, &self.agent];
+        let (carol, c) = person(&self.t, seed, &others).await;
+        self.t.admit(&carol).await;
+        self.t.confirmed(&carol).await;
+        c
+    }
+    async fn starts(&self, work: MessageRef) -> Result<(), Outcome> {
+        let started = self.agent.endpoint.dispatch(work).await;
+        started.map(drop).map_err(|error| error.outcome())
+    }
+    async fn knows_the_limit(&self) -> bool {
+        let agent = &self.agent.endpoint;
+        let known = agent.inherited_constraints(self.t.space, self.request);
+        known.await.unwrap().as_set().contains(&self.limit)
+    }
+}
+
+/// What Bob forbade is nothing of the space's state, so that the members hold the same one does not show
+/// that the agent lacks nothing of it. It waits until it has read what he said (§12.1, §14.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn that_members_hold_one_state_does_not_show_what_one_took_back() {
+    let w = Forbidden::start(10_841).await;
+    let (t, agent) = (&w.t, &w.agent);
+    deliver_altered(t, agent, &[w.missing], withhold).await;
+    assert_eq!(w.starts(w.forbidden).await, Err(Outcome::NotVisible));
+
+    let carol = w.members_agree(10_844).await;
+    deliver_altered(t, agent, &[], withhold).await;
+    common::confirm_growth(agent, t.space).await;
+    assert!(!w.knows_the_limit().await);
+    assert_eq!(w.starts(w.forbidden).await, Err(Outcome::NotVisible));
+    w.starts(w.later).await.unwrap();
+
+    let c = t.connect(agent).await;
+    t.ask(&[(agent, &c)]).await;
+    eventually(&agent.endpoint, || w.knows_the_limit()).await;
+    assert_eq!(w.starts(w.forbidden).await, Err(Outcome::PolicyDenied));
+    w.t.close(vec![c, carol]).await;
+}
+
 /// A device of an agent missed a stop for good, and Alice lets it in again without a word of the one
 /// it did read. It keeps to that one, and hands nothing out through a link (§12.1, §14.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6595,45 +6684,34 @@ async fn whoever_lets_a_device_in_again_cannot_hand_itself_a_role() {
     t.close(vec![c, d]).await;
 }
 
-async fn running_request(t: &Team) -> rtk_types::MessageRef {
-    let space = t.space;
-    let thread = t
-        .alice
-        .endpoint
-        .space_info(space)
-        .await
-        .unwrap()
-        .main_thread;
+async fn running_request(t: &Team) -> MessageRef {
+    request_of(t, &t.alice, &t.a).await.0
+}
+/// `member` asks the whole space for something.
+async fn request_of(
+    t: &Team,
+    member: &Member,
+    client: &BrokerClient,
+) -> (MessageRef, rtk_types::RequestId) {
+    let (space, endpoint) = (t.space, &member.endpoint);
     let op = "send".to_owned();
     let valid = DurationMs::from_mins(30);
-    let capability = t
-        .alice
-        .endpoint
-        .request_capability(space, op.clone(), valid);
-    let capability = capability.await.unwrap();
-    let (id, _) = t
-        .alice
-        .endpoint
-        .request(rtk_sdk::RequestSpec {
-            space,
-            thread,
-            op,
-            args: Vec::new(),
-            capability,
-            deadline: t
-                .alice
-                .endpoint
-                .now()
-                .saturating_add(DurationMs::from_hours(1)),
-            parent: None,
-            audience: rtk_proto::Audience::ThreadSubscribers,
-            wake: rtk_types::WakeLevel::None,
-            wake_targets: Default::default(),
-        })
-        .await
-        .unwrap();
-    t.a.wait_accepted(id, WAIT).await.unwrap();
-    t.alice.endpoint.sent_ref(id).await.unwrap()
+    let capability = endpoint.request_capability(space, op.clone(), valid);
+    let spec = rtk_sdk::RequestSpec {
+        space,
+        thread: endpoint.space_info(space).await.unwrap().main_thread,
+        op,
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: endpoint.now().saturating_add(DurationMs::from_hours(1)),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    let (id, request) = endpoint.request(spec).await.unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    (endpoint.sent_ref(id).await.unwrap(), request)
 }
 
 /// Carol missed that Bob granted Dave something. Bob has lost the right to grant since, which she
