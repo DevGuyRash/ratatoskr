@@ -209,11 +209,13 @@ async fn carry(revoke: bool) {
     );
     gifts::vouched((&creator, &creators)).await;
     gifts::read((&carrier, &carriers), &creator, handoff).await;
-    let forwarded = carrier
+    // The first forward asks the maker, who did not know of this carrier. The gift waits there.
+    let (forwarded, confirmed) = carrier
         .endpoint
         .forward_sealed_secret(source, delivery, thread)
         .await
         .unwrap();
+    assert!(!confirmed);
     carriers.wait_accepted(forwarded, WAIT).await.unwrap();
     let forwarded = carrier.endpoint.sent_ref(forwarded).await.unwrap();
     assert_eq!(forwarded.space, delivery);
@@ -259,8 +261,21 @@ async fn carry(revoke: bool) {
             .iter()
             .any(|row| row.gift == gift && row.message == forwarded)
     );
-    // The carrier queues the signed standing after the envelope. Its
-    // acceptance can still be pending when the recipient first reads.
+    assert!(user.endpoint.carried_proof(gift).await.is_err());
+    for word in carrier.endpoint.vouch_for_secrets().await.unwrap() {
+        carriers.wait_accepted(word, WAIT).await.unwrap();
+    }
+    gifts::read((&creator, &creators), &carrier, handoff).await;
+    eventually(&creator.endpoint, || async {
+        gifts::vouched((&creator, &creators)).await > 0
+    })
+    .await;
+    gifts::read((&carrier, &carriers), &creator, handoff).await;
+    eventually(&carrier.endpoint, || async {
+        gifts::vouched((&carrier, &carriers)).await > 0
+    })
+    .await;
+    gifts::read((&user, &users), &carrier, delivery).await;
     eventually(&user.endpoint, || async {
         matches!(
             gifts::standing(&user, gift).await,
