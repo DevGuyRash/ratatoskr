@@ -71,7 +71,8 @@ const RETURNS: &str = "missed-control-returns";
 const BACK: &str = "missed-control-back";
 /// When this device last handed a copy to another, by space, position and device.
 const GIVEN: &str = "missed-control-given";
-/// Whether the state this device was handed lacks more than it could be told, by space.
+/// Whether the state this device was handed lacks more than it could be told, by space, and whether a
+/// holder that lacks nothing stated the same state since.
 const MORE: &str = "missed-control-more";
 /// How another device asked this one for copies, by space and device.
 const ASKERS: &str = "missed-control-askers";
@@ -255,7 +256,7 @@ pub(crate) fn lacks_key_of(
     (issuer, known): (DeviceId, bool),
     seq: Seq,
 ) -> Result<bool> {
-    if !known && tx.exists(MORE, space.as_bytes())? {
+    if !known && tx.get(MORE, space.as_bytes())? == Some(false) {
         return Ok(true);
     }
     for (at, gap) in gaps(tx, space)?.range(..seq) {
@@ -279,7 +280,10 @@ pub(crate) fn agreed(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
             tx.put(MISSED, &seq_key(space, seq), &gap)?;
         }
     }
-    tx.delete(MORE, space.as_bytes())
+    if tx.exists(MORE, space.as_bytes())? {
+        tx.put(MORE, space.as_bytes(), &true)?;
+    }
+    Ok(())
 }
 
 /// A holder that lacks nothing stated another state for the start of `epoch` than this device held.
@@ -562,11 +566,26 @@ pub(crate) fn stated(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<Missed> 
     let named = before.by_ref().take(NAMED).collect();
     Ok(Missed {
         named,
-        more: before.next().is_some() || tx.exists(MORE, space.as_bytes())?,
+        more: before.next().is_some() || tx.get(MORE, space.as_bytes())? == Some(false),
+    })
+}
+/// What this device lacks although its state is the members' ([`agreed`]), and what may still be a word
+/// of an author about its own, which no digest covers. Where a handover named it, nobody said whose it
+/// is.
+pub(crate) fn settled(tx: &Tx<'_>, space: SpaceId) -> Result<Missed> {
+    let gaps = gaps(tx, space)?;
+    let mut own = gaps
+        .into_iter()
+        .filter(|(_, gap)| gap.agreed && (gap.takes_away || gap.epoch == 0))
+        .map(|(seq, _)| seq);
+    let named = own.by_ref().take(NAMED).collect();
+    Ok(Missed {
+        named,
+        more: own.next().is_some() || tx.get(MORE, space.as_bytes())? == Some(true),
     })
 }
 /// This device takes the state its committer handed it at `commit`, and what is `handed` as missing in
-/// it, a `hole` among that if the committer had one: its newcomer may lack the same stop. What it went
+/// it, with what the committer lacks although that is [`settled`], a `hole` among that if the committer had one: its newcomer may lack the same stop. What it went
 /// on without in an earlier stay ends, but for what an author took back that this committer lacks as
 /// well, or that its word about an author in `unsettled` does not settle: copies stay held back for
 /// that. `back` says whether it came back because of what it lacked.
@@ -574,7 +593,7 @@ pub(crate) fn replace(
     ctx: &Ctx<'_>,
     space: SpaceId,
     commit: Seq,
-    (handed, hole): (&Missed, Option<Seq>),
+    (handed, settled, hole): (&Missed, &Missed, Option<Seq>),
     unsettled: &BTreeSet<PrincipalId>,
     back: bool,
 ) -> Result<()> {
@@ -587,7 +606,9 @@ pub(crate) fn replace(
     };
     let mut lacked = gaps(ctx.tx, space)?;
     lacked.retain(|seq, gap| {
-        let named = handed.named.contains(seq) || handed.more;
+        let named = [handed, settled]
+            .iter()
+            .any(|of| of.more || of.named.contains(seq));
         gap.takes_away
             && gap
                 .sender
@@ -599,13 +620,15 @@ pub(crate) fn replace(
     for of in [HOLE, BEFORE, SEARCH, BACK] {
         ctx.tx.delete(of, space.as_bytes())?;
     }
-    match handed.more {
-        true => ctx.tx.put(MORE, space.as_bytes(), &())?,
+    match handed.more || settled.more {
+        true => ctx.tx.put(MORE, space.as_bytes(), &!handed.more)?,
         false => ctx.tx.delete(MORE, space.as_bytes())?,
     }
     let mut named: BTreeSet<Seq> = handed.named.iter().take(NAMED).copied().collect();
     named.extend(hole);
     named.extend(lacked.keys());
+    let open = named.clone();
+    named.extend(settled.named.iter().take(NAMED));
     for seq in named.into_iter().filter(|seq| *seq < commit) {
         let hole = hole == Some(seq);
         // The header of one that this device lacked itself says whose it is.
@@ -619,7 +642,7 @@ pub(crate) fn replace(
             by_sender: true,
             since: ctx.now,
             overtaken: hole || own.is_none(),
-            agreed: false,
+            agreed: !open.contains(&seq),
             differs: false,
         };
         ctx.tx.put(MISSED, &seq_key(space, seq), &gap)?;

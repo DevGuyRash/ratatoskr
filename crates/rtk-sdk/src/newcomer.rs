@@ -206,6 +206,9 @@ struct Handoff {
     /// The first of them that may have been a stop, or have taken a right from somebody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hole: Option<Seq>,
+    /// What the committer lacks as well, although its state is the members' ([`missed::settled`]).
+    #[serde(default, skip_serializing_if = "missed::Missed::is_empty")]
+    settled: missed::Missed,
     /// How authors narrowed what may be copied of their messages, for a thread for example (§12.9).
     /// Each is signed by its author. No digest covers them, because an author holds its own at once.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -593,6 +596,7 @@ fn mandatory(
         roots,
         missed: missed::stated(ctx.tx, space, u64::MAX)?,
         hole: missed::hole(ctx.tx, space)?,
+        settled: missed::settled(ctx.tx, space)?,
         narrowings,
     })
 }
@@ -677,6 +681,7 @@ pub(crate) fn handoff(
         }) => Handoff {
             missed: missed::Missed::naming(gaps),
             hole: None,
+            settled: missed::Missed::default(),
             ..handoff
         },
         _ => handoff,
@@ -808,7 +813,7 @@ pub(crate) fn accept(
     for of in [EVIDENCE, DOUBT] {
         ctx.tx.delete(of, space.as_bytes())?;
     }
-    let handed = (&handoff.missed, handoff.hole);
+    let handed = (&handoff.missed, &handoff.settled, handoff.hole);
     missed::replace(ctx, space, commit, handed, &unsettled, held.is_some())?;
     crate::verification::joined(ctx.tx, space)?;
     put_admissions(ctx, space, &state.admissions)?;
