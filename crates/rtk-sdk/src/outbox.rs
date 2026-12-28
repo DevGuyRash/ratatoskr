@@ -641,7 +641,8 @@ fn drop_sealed_excerpt(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 
 /// What is made of a message waits while a burn of it is ahead of the log, for up to a day
 /// ([`source_hidden`]). Whatever this device wrote after it and does not depend on it goes ahead,
-/// in its order. Once one of them was handed on, its place in the chain may be taken, so all wait.
+/// in its order, up to a control that ends its own sending there ([`ends_sending`]). Once one of them
+/// was handed on, its place in the chain may be taken, so all wait.
 fn pass_hidden(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if !crate::burn_sync::any_waiting(ctx.tx)?
         || crate::transparent::went_public(ctx, space)?
@@ -662,7 +663,8 @@ fn pass_hidden(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         {
             return Ok(());
         }
-        if open && !hidden && !depends_on(ctx.tx, &entry, &behind)? {
+        let ends = ends_sending(ctx.tx, &entry)?;
+        if open && !hidden && !ends && !depends_on(ctx.tx, &entry, &behind)? {
             ahead.push(entry);
         } else {
             // The place of anything else, such as a register write, decides what it does.
@@ -695,6 +697,24 @@ fn pass_hidden(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         }
     }
     rearrange(ctx.tx, queued)
+}
+
+/// Whether nothing more of this device's is taken in the space once `entry` is: it closes the space or
+/// asks to leave it. It goes after everything written before it, and nothing goes before it that was
+/// written after.
+fn ends_sending(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    if entry.meta.kind != Kind::Control {
+        return Ok(false);
+    }
+    let Some(bytes) = body(tx, entry)? else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        crate::store::stored_body(&bytes)?.payload,
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+            if name == crate::space_close::CONTROL
+                || name == crate::space_management::LEAVE_CONTROL
+    ))
 }
 
 /// Whether `entry` has to stay behind one of `earlier`: it is about the same request, is another

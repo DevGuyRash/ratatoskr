@@ -2379,3 +2379,54 @@ async fn nothing_passes_a_hidden_message_that_left_already() {
     assert!(sent.is_empty());
     ahead.a.close().await;
 }
+
+/// Bob quotes a message and then closes the space, while a burn of that message is ahead of the log. The
+/// close takes effect after what he wrote before, so it waits too, with what he wrote after it. Once the
+/// log shows the burn, the reply leaves without the quote, and then the close.
+async fn a_close_follows_what_waits(seed: u64, in_a_file: bool) {
+    let ahead = Ahead::new(seed).await;
+    let (endpoint, space) = (&ahead.bob.endpoint, ahead.space);
+    let reply = endpoint.reply(
+        ahead.target,
+        ahead.thread,
+        "I agree".into(),
+        Some("one day".into()),
+    );
+    let reply = reply.await.unwrap();
+    ahead.burn().await;
+    let close = endpoint.close_space(space).await.unwrap();
+    let too_late = endpoint.send_text(space, ahead.thread, "too late".into());
+    too_late.await.unwrap();
+    if in_a_file {
+        assert!(
+            common::exported_messages(&ahead.bob, space)
+                .await
+                .is_empty()
+        );
+    } else {
+        assert!(endpoint.outbox_batch(16).await.unwrap().is_empty());
+    }
+    let alice = &ahead.alice.endpoint;
+    let words = alice.send_text(space, ahead.thread, "go on".into()).await;
+    ahead.a.wait_accepted(words.unwrap(), WAIT).await.unwrap();
+    let b = BrokerClient::start(endpoint.clone(), ahead.broker.connector());
+    let replied = b.wait_accepted(reply, WAIT).await.unwrap();
+    let closed = b.wait_accepted(close, WAIT).await.unwrap();
+    assert!(replied < closed);
+    let reply = endpoint.sent_ref(reply).await.unwrap();
+    eventually(alice, || async { alice.body(reply).await.is_ok() }).await;
+    let came = alice.body(reply).await.unwrap();
+    assert!(matches!(came.payload, rtk_proto::Payload::Text(t) if t.text == "I agree"));
+    b.close().await;
+    ahead.a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_does_not_pass_a_hidden_reply() {
+    a_close_follows_what_waits(228, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_does_not_pass_a_hidden_reply_in_a_file() {
+    a_close_follows_what_waits(230, true).await;
+}

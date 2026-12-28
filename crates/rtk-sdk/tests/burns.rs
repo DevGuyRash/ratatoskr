@@ -7,6 +7,8 @@
 mod common;
 #[path = "common/damage.rs"]
 mod damage;
+#[path = "common/retry.rs"]
+mod retry;
 
 #[tokio::test]
 async fn legacy_stored_thread_titles_survive_restart() {
@@ -1408,6 +1410,67 @@ async fn an_unanswered_text_is_not_tried_again_after_its_source_burned() {
         // was not among it.
         let since = read.broker.send_attempts() - tried;
         assert!(since <= u64::from(taken), "tried again: {since}");
+        b.close().await;
+        read.a.close().await;
+    }
+}
+
+/// The broker did not answer the first budget of tries, nor the one that the next session gave the text.
+/// Then its source burned, and Bob emptied his outbox. A session that reads the space to its end still
+/// finds out that the broker does not have it, also after a restart, unless a file took a copy along
+/// (§8.5, §10.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_whose_new_tries_went_unanswered_is_settled_by_reading() {
+    for (seed, in_a_file) in [(4701, false), (4711, true)] {
+        let mut read = Read::new(seed).await;
+        let space = read.source.space;
+        let one_try = rtk_delivery::RetryPolicy {
+            base: DurationMs::from_millis(10),
+            cap: DurationMs::from_millis(10),
+            horizon: DurationMs::from_hours(1),
+            max_attempts: 1,
+            poison_after: 2,
+        };
+        retry::set_retry_policy(&read.bob, one_try);
+        let made = read.made().await;
+        let before = read.broker.send_attempts();
+        read.broker.overload_sends(100, true);
+        for tries in [1, 2] {
+            let b = read.connect_bob();
+            eventually(&read.bob.endpoint, || async {
+                read.broker.send_attempts() == before + tries
+            })
+            .await;
+            b.close().await;
+        }
+        if in_a_file {
+            let given = common::exported_messages(&read.bob, space).await;
+            let given = given.iter().map(|sent| &sent.header.statement);
+            let given: Vec<_> = given.map(|header| header.idempotency_key).collect();
+            assert_eq!(given, [rtk_proto::IdempotencyKey(made.0)]);
+        }
+        read.burn().await;
+        let left = read.bob.endpoint.outbox_batch(16).await.unwrap();
+        assert!(left.is_empty());
+        assert_eq!(read.bob_says(made).await, UNKNOWN);
+
+        read.bob.reopen(&read.pki).await;
+        assert_eq!(read.bob_says(made).await, UNKNOWN);
+        let epoch = async || read.bob.endpoint.space_info(space).await.unwrap().epoch;
+        let epoch_before = epoch().await;
+        read.broker.overload_sends(0, false);
+        let b = read.connect_bob();
+        b.read_through(space, WAIT).await.unwrap();
+        let (within, known) = if in_a_file {
+            (std::time::Duration::from_secs(2), UNKNOWN)
+        } else {
+            (WAIT, OutboxStatus::Failed(Outcome::TargetBurned))
+        };
+        b.wait_accepted(made, within).await.unwrap_err();
+        assert_eq!(read.bob_says(made).await, known, "in a file: {in_a_file}");
+        // No later commit had to settle it, and none did.
+        assert_eq!(epoch().await, epoch_before);
+        assert_eq!(read.broker.send_attempts(), before + 2);
         b.close().await;
         read.a.close().await;
     }
