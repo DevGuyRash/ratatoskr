@@ -1542,7 +1542,9 @@ impl Wire {
                 Wire::In(ws) => ws.next().await.and_then(Result::ok),
             }?;
             match message {
-                Message::Binary(bytes) => return Some((PeerMessage::decode(&bytes).ok()?, bytes.len())),
+                Message::Binary(bytes) => {
+                    return Some((PeerMessage::decode(&bytes).ok()?, bytes.len()));
+                }
                 Message::Close(_) => return None,
                 _ => {}
             }
@@ -2060,7 +2062,10 @@ where
     });
     // Checkpoints and changes from this peer are processed in wire order.
     let (events, mut authority_rx) = mpsc::channel(LANE);
-    let authority = AuthorityQueue { events, bytes: Arc::new(Semaphore::new(MAX_MESSAGE)) };
+    let authority = AuthorityQueue {
+        events,
+        bytes: Arc::new(Semaphore::new(MAX_MESSAGE)),
+    };
     let worker = shared.clone();
     let worker_federation = federation.clone();
     let worker_reset = reset.clone();
@@ -2274,7 +2279,9 @@ where
     match message {
         PeerMessage::AuthorityResume { .. } => return false,
         PeerMessage::AuthorityPosition { positions } => {
-            return authority.enqueue(ForeignEvent::Position(positions), size).await;
+            return authority
+                .enqueue(ForeignEvent::Position(positions), size)
+                .await;
         }
         PeerMessage::AuthoritySynced => return authority.enqueue(ForeignEvent::Synced, size).await,
         PeerMessage::AuthorityReady => {
@@ -2642,7 +2649,11 @@ where
                 return true;
             }
             return authority
-                .enqueue(ForeignEvent::Change(ForeignRevocation { credential, event }), size).await;
+                .enqueue(
+                    ForeignEvent::Change(ForeignRevocation { credential, event }),
+                    size,
+                )
+                .await;
         }
         // Legacy consents are transferable invitations, never completed-admission proof.
         PeerMessage::JournalRead { id, .. } => {

@@ -1645,7 +1645,9 @@ async fn registration_overlapping_an_applied_page_cannot_miss_it() {
     let local = env.org.identity();
     let spare = env.org.device_of(local.principal);
     let mut client = Client::connect(owner.addr, &env.ca, &local).await;
-    let (checked, publish) = primary.hold_standing(Scope::Principal(local.principal));
+    // Pause as the idle node claims its first device, after the entire standing
+    // check (including any concurrent repair retries) has returned.
+    let (checked, publish) = primary.hold_next_apply(Scope::Deployment);
     let revoke = rtk_broker::wire::RevokeSubmit {
         id: RevocationId::from_bytes(random16()),
         target: RevocationTarget::Device {
@@ -1656,22 +1658,20 @@ async fn registration_overlapping_an_applied_page_cannot_miss_it() {
         requested_at: now(),
     };
     let mut idle = Https::new(other.addr, &env.ca);
-    let (admission, ()) = tokio::join!(
-        idle.establish(&spare),
-        async {
-            reached(checked, "standing read before the removal").await;
-            open_or_refusal::<AuthorityAck>(&client.call(&revoke).await).unwrap();
-            let polls = primary.revocation_reads().0;
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while primary.revocation_reads().0 < polls + 2 {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("the watcher advanced beyond the removal");
-            publish.send(()).unwrap();
-        }
-    );
+    let (admission, ()) = tokio::join!(idle.establish(&spare), async {
+        reached(checked, "device claim before the removal").await;
+        assert!(primary.standing_reads(Scope::Principal(local.principal)) > 0);
+        open_or_refusal::<AuthorityAck>(&client.call(&revoke).await).unwrap();
+        let polls = primary.revocation_reads().0;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while primary.revocation_reads().0 < polls + 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the watcher advanced beyond the removal");
+        publish.send(()).unwrap();
+    });
     admission.expect("the initial check preceded the removal");
     // No delivery task and no further action on this HTTPS session. Wait for
     // another two cursor reads, then test whether the session itself is gone.
@@ -1680,7 +1680,9 @@ async fn registration_overlapping_an_applied_page_cannot_miss_it() {
         while primary.revocation_reads().0 < polls + 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.expect("the watcher revisited overlapping registrations");
+    })
+    .await
+    .expect("the watcher revisited overlapping registrations");
     let body = rtk_codec::to_vec(&Vec::<rtk_proto::Frame>::new()).unwrap();
     assert_eq!(idle.authed("POST", "/v1/frames", body).await.status, 401);
     client.close().await;
@@ -1921,15 +1923,19 @@ async fn a_log_writer_restarts_beside_the_survivor_and_publishes_again() {
         ..partner.options(&env, partner.org.anchor.clone())
     };
     let peers = vec![partner.pin.clone()];
-    let ((owner, _, authority), crash) = isolated_writer(
-        counting::start_site(&env, &partner.site, peers.clone(), options.clone()),
-    );
+    let ((owner, _, authority), crash) = isolated_writer(counting::start_site(
+        &env,
+        &partner.site,
+        peers.clone(),
+        options.clone(),
+    ));
     let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &owner.kt_log).unwrap();
     let id: [u8; 16] = digest[..16].try_into().unwrap();
     let scope = Scope::Org(rtk_types::OrgId::from_bytes(id));
     let (alice, bob) = (env.org.identity(), env.org.identity());
     list(&owner, &alice).await;
-    let (other, primary, _) = counting::start_site(&env, &second, peers.clone(), options.clone()).await;
+    let (other, primary, _) =
+        counting::start_site(&env, &second, peers.clone(), options.clone()).await;
     let (appended, release) = authority.hold_after_append(scope);
     {
         let call = list(&owner, &bob);
@@ -1945,7 +1951,10 @@ async fn a_log_writer_restarts_beside_the_survivor_and_publishes_again() {
     // Leave the survivor running past expiry, even if it repaired immediately.
     tokio::time::sleep(Duration::from_secs(13)).await;
     let after = env.journal_head(Db::Authority, scope).await;
-    let applied = primary.applied_head(JournalKind::Authority, scope).await.unwrap();
+    let applied = primary
+        .applied_head(JournalKind::Authority, scope)
+        .await
+        .unwrap();
     let again = partner.site.start(&env, peers, options).await;
     list(&again, &env.org.identity()).await;
     let published = env.journal_head(Db::Authority, scope).await;
@@ -2046,9 +2055,12 @@ async fn a_frozen_writer_cannot_block_another_gap_or_its_own_recovery() {
             options.clone(),
         ),
     );
-    let ((last, _, last_journal), crash) = isolated_writer(
-        counting::start_site(&env, &third, vec![partner.pin.clone()], options.clone()),
-    );
+    let ((last, _, last_journal), crash) = isolated_writer(counting::start_site(
+        &env,
+        &third,
+        vec![partner.pin.clone()],
+        options.clone(),
+    ));
     let (other, primary, _) =
         counting::start_site(&env, &second, vec![partner.pin.clone()], options).await;
     let mut people = [env.org.identity(), env.org.identity()];
@@ -2088,19 +2100,31 @@ async fn a_frozen_writer_cannot_block_another_gap_or_its_own_recovery() {
         while applied(&b).await == 0 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    }).await.expect("a later scope progresses while the earlier one is locked");
+    })
+    .await
+    .expect("a later scope progresses while the earlier one is locked");
     tokio::time::timeout(Duration::from_secs(18), async {
         while applied(&a).await == 0 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    }).await.expect("the database releases the frozen transaction");
+    })
+    .await
+    .expect("the database releases the frozen transaction");
     hold_a.send(()).unwrap();
     // Drive the original runtime again. Its obsolete transaction cannot apply twice.
-    on(&frozen, async { tokio::time::sleep(Duration::from_secs(2)).await });
+    on(&frozen, async {
+        tokio::time::sleep(Duration::from_secs(2)).await
+    });
     let changes = primary.revocations(Some(0), 10).await.unwrap();
-    for who in [&a,&b] {
+    for who in [&a, &b] {
         assert_eq!(applied(who).await, 1);
-        assert_eq!(changes.iter().filter(|(_,scope,_)| *scope == Scope::Principal(who.principal)).count(), 1);
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|(_, scope, _)| *scope == Scope::Principal(who.principal))
+                .count(),
+            1
+        );
     }
     frozen.shutdown_background();
     drop((first, last, client_a, client_b, hold_b));
@@ -2110,8 +2134,10 @@ async fn a_frozen_writer_cannot_block_another_gap_or_its_own_recovery() {
 /// A small question behind a single large event can pass the stalled
 /// worker. Two large events must backpressure this link in wire order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_incoming_authority_queue_charges_bytes_before_the_checkpoint() {
-    let Some(env) = Env::new(Backend::Sqlite).await else { return };
+async fn the_incoming_authority_queue_charges_bytes_before_reading_more() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
     let partner = Partner::new(&env);
     let settings = FederationSettings {
         listen: partner.site.address(),
@@ -2126,9 +2152,15 @@ async fn the_incoming_authority_queue_charges_bytes_before_the_checkpoint() {
     peer.send(&held.message).await;
     reached(paused, "the receiver is processing the preceding event").await;
     let mut known = partner.org.identity().credential.statement;
-    known.controller_set = Some(rtk_proto::ControllerSet::new(
-        1, vec![rtk_proto::KeyMaterial::Ssh("x".repeat(4 << 20))], 1, 1,
-    ).unwrap());
+    known.controller_set = Some(
+        rtk_proto::ControllerSet::new(
+            1,
+            vec![rtk_proto::KeyMaterial::Ssh("x".repeat(4 << 20))],
+            1,
+            1,
+        )
+        .unwrap(),
+    );
     let large = Signed::sign(known, &partner.unknown).unwrap();
     let [one, two] = partner.device_and_person(&large, &large);
     let query = |id| PeerMessage::JournalRead {
@@ -2141,12 +2173,18 @@ async fn the_incoming_authority_queue_charges_bytes_before_the_checkpoint() {
     };
     peer.send(&one.message).await;
     peer.send(&query(1)).await;
-    assert!(matches!(peer.recv(WAIT).await, Some(PeerMessage::Journal { id: 1, .. })));
+    assert!(matches!(
+        peer.recv(WAIT).await,
+        Some(PeerMessage::Journal { id: 1, .. })
+    ));
     peer.send(&two.message).await;
     peer.send(&query(2)).await;
     assert!(peer.recv(Duration::from_secs(2)).await.is_none());
     release.send(()).unwrap();
-    assert!(matches!(peer.recv(WAIT).await, Some(PeerMessage::Journal { id: 2, .. })));
+    assert!(matches!(
+        peer.recv(WAIT).await,
+        Some(PeerMessage::Journal { id: 2, .. })
+    ));
     wait_revoked(&broker, &two).await;
     drop(peer);
     broker.stop().await;

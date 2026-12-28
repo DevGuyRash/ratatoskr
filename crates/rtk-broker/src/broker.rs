@@ -460,7 +460,12 @@ where
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
         // Before any session can start its admission check, establish the
         // boundary between standing at admission and subsequent applications.
-        let watch_from = journals.primary.revocations(None, 1).await?.first().map_or(0, |row| row.0);
+        let watch_from = journals
+            .primary
+            .revocations(None, 1)
+            .await?
+            .first()
+            .map_or(0, |row| row.0);
         let sessions = Arc::new(Sessions::new(self.limits.max_connections));
         let routes = self.router;
         #[cfg(feature = "gateway-links")]
@@ -656,17 +661,19 @@ where
             statement,
             inclusion,
         });
-            for kind in [
-                rtk_store::JournalKind::Authority,
-                rtk_store::JournalKind::Evidence,
-            ] {
-                shared
-                    .tracker
-                    .spawn(crate::journal::recover_pending(shared.clone(), kind));
-            }
+        for kind in [
+            rtk_store::JournalKind::Authority,
+            rtk_store::JournalKind::Evidence,
+        ] {
             shared
                 .tracker
-                .spawn(sessions.clone().watch_revocations(shared.clone(), watch_from));
+                .spawn(crate::journal::recover_pending(shared.clone(), kind));
+        }
+        shared.tracker.spawn(
+            sessions
+                .clone()
+                .watch_revocations(shared.clone(), watch_from),
+        );
         if shared.enrollment.is_some() {
             shared
                 .tracker

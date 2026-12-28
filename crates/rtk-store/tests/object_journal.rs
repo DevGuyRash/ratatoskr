@@ -1155,23 +1155,70 @@ async fn only_changed_objects_need_replay_and_an_old_ack_cannot_hide_a_new_appen
     use std::sync::atomic::Ordering::SeqCst;
     let _serial = SERIAL.lock().await;
     let (endpoint, state, task, client) = fake_s3().await;
-    let writer = ObjectJournalStore::new(&endpoint, client.clone(), server::key()).await.unwrap();
-    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1;32]));
+    let writer = ObjectJournalStore::new(&endpoint, client.clone(), server::key())
+        .await
+        .unwrap();
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
     let scope = Scope::Deployment;
     for id in 0..32 {
-        writer.advance_generation(Scope::Space(SpaceId::from_bytes([id; 16])), lease.generation, lease.holder).await.unwrap();
+        writer
+            .advance_generation(
+                Scope::Space(SpaceId::from_bytes([id; 16])),
+                lease.generation,
+                lease.holder,
+            )
+            .await
+            .unwrap();
     }
-    writer.advance_generation(scope, lease.generation, lease.holder).await.unwrap();
-    let first = writer.append_cas(scope, 1, lease, EntryHash::GENESIS, DedupKey([1;32]), vec![1]).await.unwrap();
-    let AppendOutcome::Committed(first) = first else { panic!("new entry") };
-    let reader = ObjectJournalStore::new(&endpoint, client, server::key()).await.unwrap();
-    assert_eq!(reader.pending_applications(None, 128).await.unwrap(), vec![(scope, Some(1))]);
-    writer.append_cas(scope, 2, lease, first.hash, DedupKey([2;32]), vec![2]).await.unwrap();
-    reader.acknowledge_applications(&[(scope,1)]).await.unwrap();
-    assert_eq!(reader.pending_applications(None, 128).await.unwrap(), vec![(scope, Some(2))]);
-    reader.acknowledge_applications(&[(scope,2)]).await.unwrap();
+    writer
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let first = writer
+        .append_cas(
+            scope,
+            1,
+            lease,
+            EntryHash::GENESIS,
+            DedupKey([1; 32]),
+            vec![1],
+        )
+        .await
+        .unwrap();
+    let AppendOutcome::Committed(first) = first else {
+        panic!("new entry")
+    };
+    let reader = ObjectJournalStore::new(&endpoint, client, server::key())
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.pending_applications(None, 128).await.unwrap(),
+        vec![(scope, Some(1))]
+    );
+    writer
+        .append_cas(scope, 2, lease, first.hash, DedupKey([2; 32]), vec![2])
+        .await
+        .unwrap();
+    reader
+        .acknowledge_applications(&[(scope, 1)])
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.pending_applications(None, 128).await.unwrap(),
+        vec![(scope, Some(2))]
+    );
+    reader
+        .acknowledge_applications(&[(scope, 2)])
+        .await
+        .unwrap();
     state.requests.store(0, SeqCst);
-    assert!(reader.pending_applications(None, 128).await.unwrap().is_empty());
+    assert!(
+        reader
+            .pending_applications(None, 128)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(state.requests.load(SeqCst) <= 2);
     task.abort();
     let _ = task.await;

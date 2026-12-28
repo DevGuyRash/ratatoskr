@@ -157,7 +157,12 @@ impl<S> Counting<S> {
     pub fn revocation_reads(&self) -> (usize, usize) {
         (
             *self.index_reads.lock().unwrap(),
-            self.standing_reads.lock().unwrap().values().map(|reads| reads.count).sum(),
+            self.standing_reads
+                .lock()
+                .unwrap()
+                .values()
+                .map(|reads| reads.count)
+                .sum(),
         )
     }
 
@@ -331,7 +336,14 @@ impl<S> Counting<S> {
     }
 
     /// Hold the transaction of this task after it starts.
-    pub fn hold_begun(&self, scope: Scope, task: tokio::task::Id) -> (tokio::sync::oneshot::Receiver<()>,tokio::sync::oneshot::Sender<()>) {
+    pub fn hold_begun(
+        &self,
+        scope: Scope,
+        task: tokio::task::Id,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let stall = Mutex::default();
         let held = hold_scope(&stall, scope);
         let stall = stall.into_inner().unwrap();
@@ -869,7 +881,10 @@ impl<S: JournalStore> JournalStore for Counting<S> {
             .take_if(|pending| pending.scope == scope);
         if let Some(stall) = stall {
             let _ = stall.observed.send(());
-            stall.released.await.map_err(|_| StoreError::CommitUnknown)?;
+            stall
+                .released
+                .await
+                .map_err(|_| StoreError::CommitUnknown)?;
         }
         Ok(outcome)
     }

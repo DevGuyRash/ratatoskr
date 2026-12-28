@@ -782,9 +782,21 @@ where
             if !change(&mut pending.positions) {
                 return Ok(());
             }
-            pending.revision = pending.revision.checked_add(1).ok_or(StoreError::Unavailable)?;
-            let condition = tag.map(|t| ("if-match", t)).unwrap_or(("if-none-match", "*".into()));
-            let result = self.request(Method::PUT, PENDING, Some(encode(&pending)?), Some(condition)).await?;
+            pending.revision = pending
+                .revision
+                .checked_add(1)
+                .ok_or(StoreError::Unavailable)?;
+            let condition = tag
+                .map(|t| ("if-match", t))
+                .unwrap_or(("if-none-match", "*".into()));
+            let result = self
+                .request(
+                    Method::PUT,
+                    PENDING,
+                    Some(encode(&pending)?),
+                    Some(condition),
+                )
+                .await?;
             if result.status.is_success() {
                 return self.mark(PENDING_SERIES, pending.revision).await;
             }
@@ -839,7 +851,9 @@ where
         limit: usize,
     ) -> StoreResult<Vec<(Scope, Option<u64>)>> {
         let (pending, _) = self.pending().await?;
-        Ok(pending.positions.into_iter()
+        Ok(pending
+            .positions
+            .into_iter()
             .filter(|(scope, _)| after.is_none_or(|cursor| *scope > cursor))
             .take(limit)
             .map(|(scope, position)| (scope, Some(position)))
@@ -850,12 +864,16 @@ where
         self.update_pending(|positions| {
             let before = positions.len();
             for &(scope, position) in applied {
-                if positions.get(&scope).is_some_and(|&wanted| wanted <= position) {
+                if positions
+                    .get(&scope)
+                    .is_some_and(|&wanted| wanted <= position)
+                {
                     positions.remove(&scope);
                 }
             }
             positions.len() != before
-        }).await
+        })
+        .await
     }
 
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
@@ -1003,7 +1021,8 @@ where
             }
             *wanted = position;
             true
-        }).await?;
+        })
+        .await?;
         document.head = entry.head();
         match self.save_head(&document, tag).await {
             Ok(_) => Ok(AppendOutcome::Committed(entry.head())),
