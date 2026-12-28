@@ -2031,10 +2031,9 @@ async fn a_refused_publication_still_narrows_the_general_decision() {
     t.close().await;
 }
 
-/// Bob takes the bridge's permission back on his laptop. His phone, which cannot check the widening before
-/// it, follows that like anybody else, and what it publishes next takes the widening from nobody.
+/// A phone can still take back the widening it cannot confirm.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_phone_that_cannot_check_a_widening_follows_it_and_leaves_it_standing() {
+async fn a_phone_can_take_back_an_unconfirmed_widening() {
     let mut t = Unconfirmed::new(5181).await;
     let (phone, p) = t.links(5184).await;
     t.widens(DerivativeValue::WithinSpace).await;
@@ -2042,20 +2041,10 @@ async fn a_phone_that_cannot_check_a_widening_follows_it_and_leaves_it_standing(
     t.phone_read(&phone).await;
     assert_eq!(t.holds(&phone).await, (4, DerivativeValue::Deny, false));
     let endpoint = &phone.endpoint;
-    let again = endpoint.publish_derivative_consent(t.space, DerivativeValue::WithinSpace);
-    t.phone_sent(&phone, &p, again.await.unwrap()).await;
-    for member in [&t.alice, &t.bob] {
-        assert_eq!(
-            t.holds(member).await,
-            (5, DerivativeValue::WithinSpace, false)
-        );
-    }
-    assert_eq!(t.holds(&phone).await, (5, DerivativeValue::Deny, false));
-    // It still takes back what Bob says no to there.
     let closed = endpoint.publish_derivative_consent(t.space, DerivativeValue::Deny);
     t.phone_sent(&phone, &p, closed.await.unwrap()).await;
     for member in [&t.alice, &t.bob, &phone] {
-        assert_eq!(t.holds(member).await, (6, DerivativeValue::Deny, false));
+        assert_eq!(t.holds(member).await, (5, DerivativeValue::Deny, false));
     }
     p.close().await;
     t.close().await;
@@ -2098,17 +2087,28 @@ async fn a_phone_that_cannot_check_a_widening_takes_back_the_bridge_and_nothing_
 /// taking the widening back that it cannot check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_phone_that_cannot_check_a_widening_carries_only_the_lost_withdrawal() {
-    let mut t = Unconfirmed::new(5211).await;
+    let clock = common::OffClock::default();
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let mut t = Unconfirmed::undecided_by(pki, 5211).await;
+    t.publishes(DerivativeValue::Deny).await;
+    t.opts_in(true).await;
     let (phone, p) = t.links(5214).await;
     t.widens(DerivativeValue::Allow).await;
     t.phone_read(&phone).await;
     t.b.close().await;
     let lost = t.bob.endpoint.sync_bridge_consent(t.space, vec![]);
     lost.await.unwrap().expect("a withdrawal");
-    let first = phone
-        .endpoint
-        .publish_derivative_consent(t.space, DerivativeValue::Allow);
-    p.wait_accepted(first.await.unwrap(), WAIT).await.unwrap();
+    // Automatic renewal follows what was published even where it has yet to be confirmed.
+    clock.advance(rtk_types::DurationMs::from_mins(31));
+    eventually(&phone.endpoint, || async {
+        phone.endpoint.renew_derivative_consent(&p).await.unwrap()
+    })
+    .await;
+    eventually(&t.alice.endpoint, || async {
+        t.alice.endpoint.space_info(t.space).await.unwrap().cursor
+            > t.bob.endpoint.space_info(t.space).await.unwrap().cursor
+    })
+    .await;
     let b = common::consent::online(&t.broker, &t.bob).await;
     let t = Unconfirmed { b, ..t };
     eventually(&t.alice.endpoint, || async { !t.holds(&t.alice).await.2 }).await;

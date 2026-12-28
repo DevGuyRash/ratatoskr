@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 pub(crate) const CONSENT_CONTROL: &str = "rtk-sdk.derivative-consent";
 /// A signed exception for one message, readable only in its space.
 pub(crate) const RELAX_CONTROL: &str = "rtk-sdk.derivative-relax";
-/// A projection that is wider than the one before it, with its author's signed decision.
+/// A signed decision that opens more than the unconfirmed baseline.
 pub(crate) const WIDENING_CONTROL: &str = "rtk-sdk.derivative-widening";
 pub(crate) const CONSENT: &str = "derivative-consent";
 /// The generation of the widening this endpoint last queued for its own principal in a space.
@@ -108,7 +108,7 @@ fn latest_after(
     effective(ctx, latest)
 }
 
-/// The projection of `me` that may be published again because it grows old: the applied one, and
+/// The projection of `me` that may be published again because it grows old: the last published one, and
 /// only while no other of this device waits. The renewal then has the generation right after what
 /// it renews, so it is refused wherever another device's decision was sequenced in between. A
 /// renewal of one that waits would skip that generation and undo the other's withdrawal.
@@ -121,7 +121,7 @@ pub(crate) fn renewable_projection(
     if latest_to_follow(ctx, space, me)? != last {
         return Ok(None);
     }
-    projection(ctx, space, me)
+    Ok(last)
 }
 
 /// Whether `next` is wider than the decision `held` of the same author. No device can publish that
@@ -244,6 +244,12 @@ fn breadth(value: DerivativeValue) -> u8 {
     }
 }
 
+/// Whether `next` takes anything away from [`last_published`], even if it also grants something.
+fn takes_back(next: &rtk_policy::ConsentProjection, last: &rtk_policy::ConsentProjection) -> bool {
+    breadth(next.value) < breadth(last.value)
+        || !last.bridge_attachments.is_subset(&next.bridge_attachments)
+}
+
 /// Whether the projection in `bytes` only takes back something of what this principal has published in
 /// `space`: somebody who says no is heard at once, whoever joined meanwhile.
 pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<bool> {
@@ -252,9 +258,7 @@ pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<b
         return Ok(false);
     };
     let attached = next.bridge_attachments.is_subset(&held.bridge_attachments);
-    Ok(attached
-        && breadth(next.value) <= breadth(held.value)
-        && (next.bridge_attachments != held.bridge_attachments || next.value != held.value))
+    Ok(attached && breadth(next.value) <= breadth(held.value) && takes_back(&next, &held))
 }
 
 /// The projection `lost` of this principal, from this device or another of theirs, was sequenced
@@ -276,17 +280,7 @@ pub(crate) fn carry_lost_tightening(
     let Some(held) = last_published(ctx, lost.space, lost.principal)? else {
         return Ok(false);
     };
-    let value = if breadth(lost.value) < breadth(held.value) {
-        lost.value
-    } else {
-        held.value
-    };
-    let bridge_attachments: BTreeSet<_> = held
-        .bridge_attachments
-        .intersection(&lost.bridge_attachments)
-        .copied()
-        .collect();
-    if value == held.value && bridge_attachments == held.bridge_attachments {
+    if !takes_back(&lost, &held) {
         return Ok(false);
     }
     let next = latest_to_follow(ctx, lost.space, lost.principal)?
@@ -295,14 +289,10 @@ pub(crate) fn carry_lost_tightening(
         .checked_add(1)
         .ok_or(SdkError::Outcome(Outcome::Malformed))?;
     // Compare the actual publications above, then carry only what still stands.
-    let mut carried = rtk_policy::ConsentProjection {
-        principal: lost.principal,
-        space: lost.space,
-        cg: next,
-        value,
-        bridge_attachments,
-        published_at: ctx.now,
-    };
+    let mut carried = held;
+    take_back(&mut carried, &lost);
+    carried.cg = next;
+    carried.published_at = ctx.now;
     if !crate::consent::usable(ctx)? {
         withdraw_grants(&mut carried);
     }
@@ -550,7 +540,13 @@ fn widenable(
     let me = ctx.principal()?;
     covered(ctx, &record, me, value)?;
     match renewable_projection(ctx, space, me)? {
-        Some(held) if breadth(value) > breadth(held.value) => Ok(held),
+        // Compare with what counts here, but carry the attachments that the author published.
+        Some(last)
+            if projection(ctx, space, me)?
+                .is_some_and(|held| breadth(value) > breadth(held.value)) =>
+        {
+            Ok(last)
+        }
         None if latest_to_follow(ctx, space, me)?.is_some() => Err(Outcome::CasConflict.into()),
         _ => Err(Outcome::NotFound.into()),
     }
@@ -569,8 +565,6 @@ fn follows(
     old.cg.checked_add(1) == Some(next.cg)
         // A signed change of the general decision may drop opt-ins, never add them.
         && next.bridge_attachments.is_subset(&old.bridge_attachments)
-        // The signature is for opening. Whoever wants less publishes that without one.
-        && breadth(next.value) >= breadth(old.value)
         && names(decision, next)
 }
 
@@ -617,7 +611,7 @@ impl Proof {
         decision: Option<SignedControllerStatement>,
     ) -> bool {
         let counts = match &decision {
-            // It may open as much as one before it, which perhaps nobody can ever confirm.
+            // An earlier, broader decision may be impossible to confirm.
             Some(decision) => {
                 follows(next, self.widest(), decision)
                     && breadth(next.value) > breadth(self.narrow.value)
@@ -1103,9 +1097,11 @@ impl Endpoint {
             let me = ctx.principal()?;
             covered(ctx, &record, me, value)?;
             let old = latest_to_follow(ctx, space, me)?;
-            if old
-                .as_ref()
-                .is_some_and(|old| breadth(value) > breadth(old.value))
+            // Neither an unconfirmed publication nor a pending withdrawal authorizes a grant.
+            if projection(ctx, space, me)?
+                .iter()
+                .chain(&old)
+                .any(|held| breadth(value) > breadth(held.value))
             {
                 return Err(Outcome::CeremonyRequired.into());
             }
@@ -2510,11 +2506,8 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
         let Some(held) = held.filter(|held| next.cg > held.cg) else {
             return Ok(());
         };
-        if widens(&next, &held) {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        if restores(ctx, &next, &held)? {
-            // What else it takes back still goes out, without the bridge.
+        if widens(&next, &held) || restores(ctx, &next, &held)? {
+            // Carry any withdrawal without restoring the value or a bridge.
             let thread = crate::space::load(ctx.tx, next.space)?.main_thread;
             carry_lost_tightening(ctx, thread, body)?;
             return Err(Outcome::PolicyDenied.into());
