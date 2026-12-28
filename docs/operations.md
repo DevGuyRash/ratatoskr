@@ -140,6 +140,12 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**, once. Write it down and keep it apart from the computer. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
 
+### When the consent rules are lost
+
+If `rtk consent review` reports a change this device cannot read, bring another device online in the same note-to-self or give this one the original signed statement. The controller report and diagnostics list the affected changes under `unread_consent`.
+
+If no copy survives, run `rtk consent reset` to preview a new list. It keeps known denials, asks about first contact and admission, and denies the other actions. A block known only to a lost device cannot be reconstructed. Review the proposed rules and the devices that will miss them. Repeat with `--code CODE` to sign on this machine or follow the instructions for signing on a separate device. A single controller signature starts the objection window. Check the resulting rules with `rtk consent ls`.
+
 ### By a link instead
 
 With a link nothing is carried back and forth: you compare a short code with whoever used it, and say yes. It needs a second device of yours that your agents cannot reach, and a team space in which you may invite.
@@ -148,7 +154,7 @@ With a link nothing is carried back and forth: you compare a short code with who
 rtk --state-dir /srv/ratatoskr/server/operator invite SPACE --link --enroll agent    # or: person
 ```
 
-It prints the link, what the other side runs, and how you say yes. The link works once, for 24 hours at most, and makes somebody of your organization who is in no space yet.
+It prints the link, what the other side runs, and how you say yes. The link works once and makes somebody of your organization who is in no space yet. It lasts 24 hours by default. Use `--expires` for up to seven days.
 
 ### Give people names
 
@@ -355,6 +361,8 @@ rtk confirm PROPOSAL                                                         # s
 ```
 
 **A space in which anything was written after the backup cannot go on, also when no person wrote.** The devices of its members compare the log of keys in it by themselves, by default about every half hour while they are online. So only a backup that is minutes old keeps most conversations. The server would give the next message a position under which some members already hold another one, and to them it would look like a server that tells people different things. Nor can members give the server back what it lost: it takes a message only from its sender and at the end of the record. They keep what they hold and go on in a new space, with `rtk dm PRINCIPAL` or `rtk space create`, and say again what the others missed. A space that was made after the backup is lost in the same way.
+
+**When upgrading a server without a `generation` file**, normal startup works only at journal generation zero. If the journal has advanced, check that no other server is using it. Only once the original is stopped, start the intended successor once with `rtk-broker --restore` or `rtkd broker --restored`. The same applies if the file was lost.
 
 **If the old machine turns up again,** its server refuses to start and says that the journals went on without it. If it still runs somewhere, it stops accepting anything within about ten seconds, and what it accepted in that time is lost. It learns this from the object store: one that cannot reach the store does not notice. So `--original-is-gone` remains your word. Switch the old machine off if you can.
 

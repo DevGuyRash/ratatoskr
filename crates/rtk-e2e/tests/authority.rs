@@ -752,7 +752,7 @@ async fn check_approval_service(
     assert_eq!(saved.verify(authority).unwrap(), &receipt.statement);
     let statement = ControllerStatement {
         principal: agent,
-        body,
+        body: body.sealed(&mut rtk_crypto::OsRng).unwrap(),
         signed_at: SystemClock.now(),
     };
     let working = &operator.controllers[0];

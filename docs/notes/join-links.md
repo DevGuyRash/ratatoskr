@@ -58,7 +58,7 @@ One reservation has a record at each of three places. The **broker** holds `tick
 |---|---|---|---|
 | Redeem | reserved until T, if the link stands, a place is free and the device is not barred. Otherwise no record, and not-found | asks → waits until T. A not-found changes nothing | undecided until T, or yes at once where the link asks for no approval |
 | The same request again | reserved: the same answer with the same T. Consumed: "consumed", until the link's end. Over: not-found, and nothing changes | as before | nothing |
-| The device redeems anew, with another KeyPackage | the earlier one, if reserved → over, and the new one is reserved, if a place is free. Consumed stays. From now on the new one is the latest of this device, also where it got no place | possible only when its earlier one is over | undecided, yes, use asked → over, without a bar |
+| The device redeems anew, with another KeyPackage | the earlier one, if reserved → over, and the new one is reserved, if a place is free. Consumed stays. From now on the new one is the latest of this device, also where it got no place | possible only when its earlier one is over | undecided, yes, use asked → over, without a bar. If the Add is unsettled, see below |
 | An earlier request of the device arrives after a later one, whether the broker ever saw it or not | not-found, for good. No record, and nothing moves: the later one keeps its place. One that was consumed answers as above | nothing: its earlier one is over | hears nothing of it |
 | Consume | reserved, before T, link and right stand → consumed. Otherwise → over, and the creator hears `not-admitted` | nothing | use asked → admits it: the Add, then the Welcome. Otherwise → over |
 | Consume again | consumed: yes again. Over: `not-admitted` again | nothing | as before |
@@ -74,7 +74,13 @@ One reservation has a record at each of three places. The **broker** holds `tick
 | Restart, at any point | everything is stored | goes on from its stored step | goes on from its stored step |
 | The answer is lost, or the look-up took too long | the same request gets the same answer | asks again | asks for the use, and says its yes or its no, again |
 
-A withdrawal by another device counts at the time the space sequenced it, even if the creator catches up after T. If the Add was accepted first, the guest stays in and a local attempt to take back the invitation returns `cas-conflict`. Restoring the creator's device can discard a pending invitation, in which case the guest may try again unless somebody recorded a no.
+A withdrawal or a removal by another member counts when the space sequenced it, even if the creator catches up after T. While the creator is still telling the redeemer that an invitation lapsed, both `decide_redemption(false)` and `end_invitations` can turn that lapse into a no. Once the exchange ends, the lapse alone bars nobody.
+
+Withdrawing an ordinary invitation made by `invite` or `invite_member` also ends this device’s open invitations by link to that person in the same space. When no other device would heed the withdrawal, the caller hears `Here`. Each device whose link invitation was withdrawn is barred from using that link again.
+
+An accepted Add stands. A local attempt to take back that admission returns `cas-conflict`. An ordinary invitation to the same guest, even one made before the guest joined, can still be withdrawn. If another device of the inviter or, for an administrator, any other member device can act, `withdraw_invitation` returns `OnItsWay` even when this device found nothing open. An administrator can also decline an approved request from another device of that guest. The guest stays in.
+
+Restoring an older copy of the creator’s data can discard a pending invitation or a local decision. If the copy predates acceptance of the Add, `decide_redemption(false)` can report success even though the guest is already in. Only removal takes the guest out.
 
 Before T, a look of the redeemer that overlaps the consume which takes its use never hears that its reservation is over. The broker can judge a consume just before T and store it just after. A look between the two, at T or later, still finds the use reserved and hears that it is over: the redeemer stops, and the place is spent. No Add undoes that. It says until when the yes in it holds, which is T at the latest (`CommitBasis::until`), and the broker refuses it from then on by its own clock, the one that told the redeemer. So a creator whose clock is behind adds nobody after T.
 
@@ -88,6 +94,10 @@ One place can know more than another for a while. These four states are reached 
 | **Invited, and not accepted.** The redeemer holds the invitation until its person or a rule of theirs decides | acceptance sends the offer. Meanwhile the redeemer looks whether the exchange is over | the redeemer hears it at the next look, and the invitation is gone | redeemer → over, and the invitation is gone |
 
 A link with several uses counts them together and judges each for itself: one that was consumed stays consumed whatever becomes of another device's reservation.
+
+A link admits a principal once. If the same device redeems again while the creator still has an unsettled Add and no recorded refusal, the creator leaves the new reservation at the broker and goes on with the other reservations and the old Add. Each poll checks again. An accepted Add or a recorded no rules out the retry. A lapse lets it proceed. Waiting never extends the new reservation beyond its own T, at most a day. If it runs out first, the device may try again.
+
+If another device of that principal redeems while the first invitation is pending, the creator releases the second reservation without a bar. The first invitation keeps its deadline. Once that deadline passes, the second device may try again even before the creator comes back. If the first Add is still unsettled, the new reservation waits under its own deadline as above.
 
 Of two redemptions of one device the later one counts, in whatever order they arrive. The device signs into each when it made it (`Redemption::made_at`), later than in the one before even where its clock was set back, and the broker keeps the latest it had for each link and device as long as the link's record. The creator orders overlapping collections the same way, by `(made_at, exchange)`, then by reservation turn for a repeated enrollment.
 

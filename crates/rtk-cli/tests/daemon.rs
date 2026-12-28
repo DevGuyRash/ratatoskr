@@ -257,7 +257,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(output.status.code(), Some(0), "{value}");
             assert_eq!(value["operation"], "locator.resolve");
-            assert_eq!(value["schema"], "cli.json.locator.resolve/7");
+            assert_eq!(value["schema"], "cli.json.locator.resolve/8");
             let result = &value["reply"]["result"];
             match kind {
                 LocatorKind::Message => {
@@ -306,7 +306,7 @@ async fn bridged_dm_uses_the_source_lock_without_a_separate_target() {
         .await
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["schema"], "cli.json.dm/9");
+    assert_eq!(value["schema"], "cli.json.dm/10");
     assert_eq!(value["reply"]["outcome"], "not-admitted");
     daemon.stop();
 }
@@ -673,7 +673,7 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
     use rtk_api::dto::{RegisterInput, StateReadRequest, StateWriteRequest, ValueView};
     use rtk_harness::{
         secrets::Canary,
-        trace::{RuntimeInput, check_runtime_trace},
+        trace::{Acceptance, RuntimeInput, SequencerDecision, check_runtime_trace},
     };
     let mut daemon = support::Daemon::start_traced().await;
     let space = daemon.up().await.solo.space;
@@ -751,21 +751,40 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
                 (target == space).then_some(next.0)
             };
             observed.retain(|record| place(record).is_some());
+            let accepted = |record: &rtk_env::TraceRecord| {
+                let RuntimeInput::Sequence {
+                    next,
+                    generation,
+                    request,
+                    ..
+                } = rtk_codec::from_slice(&record.input).unwrap()
+                else {
+                    unreachable!()
+                };
+                let fresh = SequencerDecision::Accepted(Acceptance {
+                    seq: next,
+                    generation,
+                    header_digest: request.header_digest,
+                    accepted_at: record.at,
+                });
+                record.decision == rtk_codec::to_vec(&Ok::<_, rtk_types::Outcome>(fresh)).unwrap()
+            };
             let covers = |records: &[rtk_env::TraceRecord], through: u64| {
                 let mut position = 1;
                 for record in records {
+                    if check_runtime_trace(std::slice::from_ref(record), &[machine]).is_err() {
+                        return false;
+                    }
                     let next = place(record).unwrap();
                     if next > through {
                         continue;
                     }
-                    if next < 2
-                        || next < position
-                        || next > position + 1
-                        || check_runtime_trace(std::slice::from_ref(record), &[machine]).is_err()
-                    {
+                    if next < 2 || next < position || next > position + 1 {
                         return false;
                     }
-                    position = next;
+                    if accepted(record) {
+                        position = next;
+                    }
                 }
                 position == through && through > 1
             };
@@ -796,6 +815,35 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
             if result.seq.0 > 2 {
                 assert!(covers(&observed, result.seq.0 - 1), "later work");
             }
+            // A valid refusal can name the final place without assigning it.
+            let last = observed
+                .iter()
+                .position(|record| place(record) == Some(result.seq.0) && accepted(record))
+                .unwrap();
+            let mut input: RuntimeInput = rtk_codec::from_slice(&observed[last].input).unwrap();
+            let RuntimeInput::Sequence { config, rows, .. } = &mut input else {
+                unreachable!()
+            };
+            let queue_depth = rows.iter().filter(|row| row.scheduled).count();
+            config.queue_limit = queue_depth;
+            let overload = SequencerDecision::Overloaded {
+                retry_after: config.retry_after,
+                queue_depth,
+            };
+            let refused = rtk_env::TraceRecord::new(
+                machine,
+                rtk_codec::to_vec(&input).unwrap(),
+                rtk_codec::to_vec(&Ok::<_, rtk_types::Outcome>(overload)).unwrap(),
+                observed[last].at,
+            );
+            check_runtime_trace(std::slice::from_ref(&refused), &[machine]).unwrap();
+            observed.insert(last, refused);
+            assert!(covers(&observed, result.seq.0));
+            observed.retain(|record| place(record) != Some(result.seq.0) || !accepted(record));
+            assert!(
+                !covers(&observed, result.seq.0),
+                "a refusal assigned no place"
+            );
             observed.retain(|record| place(record) != Some(result.seq.0));
             assert!(!covers(&observed, result.seq.0), "missing last place");
             continue;

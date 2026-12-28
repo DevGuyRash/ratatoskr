@@ -467,6 +467,7 @@ pub(crate) async fn use_secret(
         endpoint.endpoint(),
         record.space,
         &clause,
+        record.policy.budget.mode,
         context.classes.enforcement,
     )
     .await?;
