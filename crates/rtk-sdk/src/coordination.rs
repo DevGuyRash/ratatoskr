@@ -220,8 +220,11 @@ pub(crate) fn apply(
             }
             let mut graph = workflow(ctx, space, id)?;
             let held = crate::request::require(ctx.tx, space, request)?;
+            if device == ctx.inner.device && crate::safety::asked_before(ctx, held.message())? {
+                return Err(Outcome::EpochStale.into());
+            }
             let authority = if resume {
-                crate::dispatch::revalidate_execution(ctx, &record, held.message())
+                crate::dispatch::revalidate_work(ctx, &record, held.message())
             } else {
                 crate::dispatch::revalidated(ctx, &record, held.message())
             }?

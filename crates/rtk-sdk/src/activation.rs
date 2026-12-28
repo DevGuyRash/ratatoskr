@@ -862,6 +862,7 @@ impl Endpoint {
                     || held.requester == me
                     || held.result.is_some()
                     || held.deadline <= ctx.now
+                    || crate::safety::asked_before(ctx, held.message())?
                     || !crate::ops::addressed(ctx.tx, &record, &held.header.statement, me)?
                 {
                     continue;

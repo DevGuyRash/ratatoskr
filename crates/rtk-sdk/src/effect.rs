@@ -2931,6 +2931,25 @@ impl<S: ExternalSystem> Run<'_, S> {
     ) -> Result<RunStep> {
         let space = log.space;
         let request = log.request;
+        let message = self.held.message();
+        let (old, open) = self
+            .endpoint()
+            .run(move |ctx| {
+                let old = crate::safety::asked_before(ctx, message)?;
+                Ok((
+                    old,
+                    old && !unresolved_attempts(ctx, space, request)?.is_empty(),
+                ))
+            })
+            .await?;
+        if open {
+            // Nothing is tried again for a request that has to be asked again. An earlier attempt of it
+            // is somebody's to settle, before anybody is told to ask.
+            return Box::pin(self.recovered(log, machine, RecoveryAction::Reconcile)).await;
+        }
+        if old {
+            return Err(Outcome::EpochStale.into());
+        }
         // Stale authority (or a restore not yet resynchronized) starts no new E2/E3 attempt.
         let held = self.held.clone();
         let approvals = self
@@ -4187,14 +4206,16 @@ pub(crate) fn receive_disclosure(
     record_disclosure(ctx, &intent)
 }
 
-/// Conservatively retained unresolved attempts for an operator force-close (§14.4).
-pub(crate) fn unresolved_attempts(
+/// Every attempt of the request's effect that is known here: from the journal, by the copies of other
+/// executors, and in this device's `local` log once the broker took it.
+fn attempts_of(
     ctx: &Ctx<'_>,
     space: SpaceId,
     request: RequestId,
+    local: Option<&AttemptLog>,
 ) -> Result<BTreeSet<AttemptId>> {
     let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
-    let mut attempts = std::collections::BTreeMap::new();
+    let mut attempts = BTreeSet::new();
     for (kind, prefix) in [
         (crate::evidence::ATTEMPT, effect.as_bytes().as_slice()),
         (crate::evidence::ATTEMPT, space.as_bytes().as_slice()),
@@ -4203,18 +4224,89 @@ pub(crate) fn unresolved_attempts(
         for (_, record) in ctx.tx.scan::<Signed<AttemptRecord>>(kind, prefix)? {
             verify_stored_attempt(ctx, &record)?;
             if record.statement.request_id == request && record.statement.effect_id == effect {
-                attempts.insert(record.statement.attempt_id, record);
+                attempts.insert(record.statement.attempt_id);
             }
         }
     }
-    let local = read_log(ctx, &log_key(space, request))?;
-    if let Some(record) = local
-        .as_ref()
-        .filter(|log| log.record_acked)
-        .and_then(|log| log.record.clone())
-    {
-        attempts.insert(record.statement.attempt_id, record);
+    attempts.extend(
+        local
+            .filter(|log| log.record_acked)
+            .and_then(|log| log.record.as_ref())
+            .map(|record| record.statement.attempt_id),
+    );
+    Ok(attempts)
+}
+
+/// What is known of the outside effect of a request that is only taken up when it is asked again.
+/// Asked again, it is another effect with another key (§10.3), which no outside system recognizes.
+pub(crate) enum Begun {
+    /// Nothing went out, and nothing goes out any more.
+    Never,
+    /// Something may have. It is settled first, or somebody else is at it.
+    Perhaps,
+    /// The journal has to be read first.
+    Unread,
+}
+/// See [`Begun`].
+pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
+    let (space, request) = (held.space, held.request_id());
+    let other = held.claim.filter(|claim| claim.device != ctx.inner.device);
+    if other.is_some_and(|claim| claim.expires() > ctx.now) {
+        return Ok(Begun::Perhaps);
     }
+    let log = read_log(ctx, &log_key(space, request))?;
+    let mut attempts = attempts_of(ctx, space, request, log.as_ref())?;
+    if let Some(log) = &log {
+        attempts.retain(|attempt| {
+            let own = log.record.as_ref();
+            let own = own.is_some_and(|own| own.statement.attempt_id == *attempt);
+            // A call waits until the broker took its attempt.
+            log.not_sent != Some(*attempt) && (log.record_acked || !own)
+        });
+    }
+    let mut decided = BTreeMap::new();
+    for resolution in resolutions(ctx, space, request)? {
+        let at = (resolution.time, resolution.resolution);
+        let last = decided.entry(resolution.attempt_id).or_insert(at);
+        if last.0 <= at.0 {
+            *last = at;
+        }
+    }
+    attempts.retain(|attempt| {
+        !matches!(
+            decided.get(attempt),
+            Some((_, Resolution::ConfirmedNotDone))
+        )
+    });
+    if !attempts.is_empty() {
+        return Ok(Begun::Perhaps);
+    }
+    let outside = |class| matches!(class, Some(EffectClass::E2 | EffectClass::E3));
+    if log.is_none()
+        && !outside(held.header.statement.effect_class)
+        && !outside(Some(ctx.inner.registry.resolve(&held.op).effect_class))
+    {
+        return Ok(Begun::Never);
+    }
+    let since = other.map_or(Timestamp::from_millis(0), |claim| claim.expires());
+    if crate::rejoin::resync_held(ctx.tx, space)?
+        || !crate::evidence::complete_since(ctx, space, since)?
+    {
+        return Ok(Begun::Unread);
+    }
+    // The journal itself is in doubt, and a reconciler decides.
+    let gap = log.is_some_and(|log| log.evidence_gap && log.resolutions.is_empty());
+    Ok(if gap { Begun::Perhaps } else { Begun::Never })
+}
+
+/// Conservatively retained unresolved attempts for an operator force-close (§14.4).
+pub(crate) fn unresolved_attempts(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<BTreeSet<AttemptId>> {
+    let local = read_log(ctx, &log_key(space, request))?;
+    let attempts = attempts_of(ctx, space, request, local.as_ref())?;
     let mut reconciled = BTreeSet::new();
     for (_, record) in ctx
         .tx
@@ -4238,7 +4330,7 @@ pub(crate) fn unresolved_attempts(
         }
     }
     let mut unresolved = BTreeSet::new();
-    for (attempt, _) in attempts {
+    for attempt in attempts {
         if reconciled.contains(&attempt) {
             continue;
         }

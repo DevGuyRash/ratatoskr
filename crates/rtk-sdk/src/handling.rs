@@ -512,6 +512,9 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let held = crate::request::require(ctx.tx, space, request)?;
+            if crate::dispatch::is_agent(ctx)? {
+                crate::dispatch::require_asked_since(ctx, &held)?;
+            }
             if !begin(ctx, held.message())? {
                 if in_handling(ctx, held.message())? {
                     return Err(SdkError::HandlingBegun);

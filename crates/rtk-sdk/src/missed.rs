@@ -28,6 +28,9 @@
 //!   fresh leaf ([`crate::rejoin`]). It asks for one after such a commit, once nobody may hold a copy
 //!   any more, and after [`UNTIL`], and it stops only when the commit that lets it in is sequenced.
 //!   For a gap that is no hole it does so once it is shown that its state differs by it.
+//! * **What was asked before that is asked again.** The state it was handed does not say which request
+//!   somebody restricted or withdrew. So its agents start and continue nothing that was asked before the
+//!   last thing it may have missed, and say so to whoever asked ([`asked_before`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -73,6 +76,12 @@ const BACK: &str = "missed-control-back";
 const GIVEN: &str = "missed-control-given";
 /// Whether the state this device was handed lacks more than it could be told, by space.
 const MORE: &str = "missed-control-more";
+/// Before which position a request has to be asked again, by space. It only grows, and outlasts what
+/// was missing: a return ends the gaps and tells this device nothing of what they said.
+const ANEW: &str = "missed-control-anew";
+/// Present while the execution evidence of a space has to be read before this device can say of an old
+/// request that nothing of it was begun outside, by space.
+const EVIDENCE_OWED: &str = "missed-control-evidence";
 /// How another device asked this one for copies, by space and device.
 const ASKERS: &str = "missed-control-askers";
 
@@ -326,6 +335,56 @@ pub(crate) fn let_in_again(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()
 pub(crate) fn came_back(tx: &Tx<'_>, space: SpaceId) -> Result<Option<bool>> {
     let returns: Option<Returns> = tx.get(RETURNS, space.as_bytes())?;
     Ok(returns.map(|of| of.held))
+}
+/// This device passes over what stands at `seq` in `space`: it stopped there, or an older copy of its
+/// state came back. A request may have been restricted or withdrawn in it.
+pub(crate) fn passed_over(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
+    let before: Option<Seq> = tx.get(ANEW, space.as_bytes())?;
+    if before.is_none_or(|before| before <= seq) {
+        // What stands there is asked anew as well.
+        tx.put(ANEW, space.as_bytes(), &Seq(seq.0.saturating_add(1)))?;
+    }
+    Ok(())
+}
+/// The commit at `commit` lets the device in again that read `record`'s space up to its cursor. What it
+/// skipped, and each control it went on without that may have taken something away, may have concerned
+/// a request from before it, also where the members' states agreed: what somebody took back from their
+/// own request is no part of them. One that was away and missed nothing has nothing to ask again.
+pub(crate) fn comes_back(tx: &Tx<'_>, record: &SpaceRecord, commit: Seq) -> Result<()> {
+    let space = record.space;
+    let skipped = record.cursor.0.saturating_add(1) < commit.0;
+    let last = match skipped {
+        true => Some(Seq(commit.0 - 1)),
+        false => gaps(tx, space)?
+            .into_iter()
+            .rfind(|(_, gap)| gap.takes_away)
+            .map(|(seq, _)| seq),
+    };
+    if let Some(last) = last {
+        passed_over(tx, space, last)?;
+    }
+    if tx.exists(ANEW, space.as_bytes())? {
+        // What was read of the evidence before says nothing of the time since.
+        crate::evidence::resume_in(tx, space)?;
+    }
+    Ok(())
+}
+/// Whether what was asked in `space` at `seq` has to be asked again.
+pub(crate) fn asked_before(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
+    let anew: Option<Seq> = tx.get(ANEW, space.as_bytes())?;
+    Ok(anew.is_some_and(|anew| seq < anew))
+}
+/// An old request of `space` waits until the execution evidence is read.
+pub(crate) fn owe_evidence(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.put(EVIDENCE_OWED, space.as_bytes(), &())
+}
+/// Whether one does.
+pub(crate) fn evidence_owed(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.exists(EVIDENCE_OWED, space.as_bytes())
+}
+/// The execution evidence of `space` was read to its end.
+pub(crate) fn evidence_read(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.delete(EVIDENCE_OWED, space.as_bytes())
 }
 /// Whether `principal` may have taken back in `space` what it gave there itself at `given` (an
 /// approval, the reach of its request) without this device having read it.

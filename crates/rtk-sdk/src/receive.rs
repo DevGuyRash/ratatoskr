@@ -2054,10 +2054,12 @@ fn process_delivery(
         && header.statement.op_class != OpClass::Membership
         && !possible_admission
     {
+        crate::missed::passed_over(ctx.tx, statement.space, statement.seq)?;
         return Ok(Processed::Done(quiet));
     }
     if record.state == SpaceState::Rejoining {
         // MLS state was discarded: nothing can be decrypted until this device rejoins.
+        crate::missed::passed_over(ctx.tx, statement.space, statement.seq)?;
         return Ok(Processed::Done(quiet));
     }
     // Only here is the preceding policy in force and the header bound to
@@ -2208,7 +2210,9 @@ fn own_delivery(
         return Err(Outcome::SignatureInvalid.into());
     }
     let id = outbox::OutboxId(header.statement.idempotency_key.0);
-    match outbox::load(ctx.tx, id)? {
+    let entry = outbox::load(ctx.tx, id)?;
+    let known = entry.is_some();
+    match entry {
         Some(entry) if record.state != SpaceState::Rejoining => {
             let entry = outbox::restore_sequenced(ctx, entry, header, mls)?;
             settle_own(ctx, entry, annotation.clone())?;
@@ -2219,6 +2223,10 @@ fn own_delivery(
             crate::rejoin::restored_by_evidence(ctx)?;
         }
         None => {}
+    }
+    if !known {
+        // What this device did there itself, the older copy of its state does not say either.
+        crate::missed::passed_over(ctx.tx, record.space, annotation.statement.seq)?;
     }
     let mut record = space::load(ctx.tx, record.space)?;
     if header.statement.prev_link == record.chain_link {

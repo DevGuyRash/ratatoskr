@@ -246,6 +246,9 @@ fn plainly(outcome: &Outcome) -> &'static str {
         Outcome::CasConflict => {
             "this was changed since you read it: read it again, and repeat this with what it says now"
         }
+        Outcome::EpochStale => {
+            "this was sent before a change that the device it reached has not read, so nothing was done on it. Submit a request again with a new key, and it is judged by what holds now"
+        }
         Outcome::TimedOut | Outcome::OutcomeUnknown { .. } => {
             "The effect may have happened. Check `rtk request get` with space and request and inspect `rtk reconcile` including not_established. Never repeat an unresolved external effect."
         }

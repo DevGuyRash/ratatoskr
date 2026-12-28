@@ -1155,14 +1155,17 @@ async fn explain_endpoint(
     if entry.status == HistoryStatus::Own
         && let Some(outcome) = endpoint.denial(message).await.map_err(domain)?
     {
+        let mut meaning = String::from(
+            "The server says that a recipient's device refused this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names.",
+        );
+        if outcome == Outcome::EpochStale {
+            meaning.push_str(" That device was let into the space again and may have missed that somebody restricted or withdrew what was asked before, so it did not begin. Submit the request again with a new key.");
+        }
         denials.push(rtk_api::dto::DenialTrace {
-                retry_after: None,
+            retry_after: None,
             outcome,
             published_reason: None,
-            meaning: Some(
-                "The server says that a recipient's device refused this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names."
-                    .into(),
-            ),
+            meaning: Some(meaning),
         });
     }
     let receipts = endpoint.receipts(message).await.map_err(domain)?;

@@ -2183,6 +2183,13 @@ impl Endpoint {
                         .or(outcome);
                 }
             }
+            // Whoever had taken it says so too where it only goes on once it is asked again.
+            let lapsed = record.claim.is_some_and(|claim| claim.expires() <= ctx.now);
+            if lapsed && record.result.is_none() && record.requester == ctx.principal()? {
+                outcome = crate::client::denial(ctx.tx, record.message())?
+                    .filter(|denied| *denied == Outcome::EpochStale)
+                    .or(outcome);
+            }
             Ok(Some(RequestSnapshot {
                 space: record.space,
                 message: record.message(),
@@ -2669,6 +2676,9 @@ impl Endpoint {
             let held = crate::request::require(ctx.tx, space, request)?;
             if held.history_only {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
+            }
+            if change.is_claim() && crate::dispatch::is_agent(ctx)? {
+                crate::dispatch::require_asked_since(ctx, &held)?;
             }
             let andon = crate::andon::on_own_work(ctx, space)?;
             if change.lease().is_some_and(|lease| {

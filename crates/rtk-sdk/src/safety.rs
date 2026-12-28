@@ -335,6 +335,30 @@ pub(crate) fn may_be_constrained(ctx: &Ctx<'_>, message: MessageRef) -> Result<b
     }
     Ok(false)
 }
+/// Whether the request in `message`, or one it comes from, was asked before something this device may
+/// have missed for good when it was let in again. Then it may have been restricted or withdrawn, no copy
+/// will say so, and it has to be asked again ([`crate::missed`]).
+pub(crate) fn asked_before(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    let mut seq = message.seq;
+    for _ in 0..=crate::receive::MAX_HOPS {
+        if crate::missed::asked_before(ctx.tx, message.space, seq)? {
+            return Ok(true);
+        }
+        let parent = crate::receive::message(ctx.tx, message.space, seq)?
+            .and_then(|held| held.header.statement.parent_request);
+        let Some(parent) = parent else {
+            return Ok(false);
+        };
+        let Some(reference) = ctx
+            .tx
+            .get::<MessageRef>(HEADER_INDEX, &crate::request::key(message.space, parent))?
+        else {
+            return Ok(false);
+        };
+        seq = reference.seq;
+    }
+    Ok(false)
+}
 pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
     if crate::request::load(ctx.tx, space, request)?.is_some()
         || ctx

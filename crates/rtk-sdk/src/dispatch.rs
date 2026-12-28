@@ -597,6 +597,18 @@ pub(crate) fn revalidate_execution(
     record: &SpaceRecord,
     message: MessageRef,
 ) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
+    if crate::safety::asked_before(ctx, message)? {
+        return Ok(Err(Outcome::EpochStale));
+    }
+    revalidate_work(ctx, record, message)
+}
+/// The same of work that may be another device's. Whether that one missed something, this one cannot
+/// tell.
+pub(crate) fn revalidate_work(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    message: MessageRef,
+) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
     if let Err(outcome) = receive::verdict(crate::withdrawal::require_mandatory(ctx.tx))? {
         return Ok(Err(outcome));
     }
@@ -608,6 +620,115 @@ pub(crate) fn revalidate_execution(
         return Ok(Err(Outcome::PolicyInputStale));
     }
     revalidate_at(ctx, record, message, true)
+}
+/// Refuse to begin `held` where it has to be asked again and nothing of it was begun outside. What was
+/// begun is settled first (§10.3), and somebody may have to take the request over for that.
+pub(crate) fn require_asked_since(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<()> {
+    if crate::safety::asked_before(ctx, held.message())?
+        && matches!(
+            crate::effect::begun(ctx, held)?,
+            crate::effect::Begun::Never
+        )
+    {
+        return Err(Outcome::EpochStale.into());
+    }
+    Ok(())
+}
+/// Whether this endpoint is an agent's, which works on requests by itself.
+pub(crate) fn is_agent(ctx: &Ctx<'_>) -> Result<bool> {
+    Ok(ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human)
+}
+/// What becomes of `entry` where it is a request that has to be asked again, or nothing where it is
+/// none, or over. Whoever asked is told once, by the end of this agent's claim if it holds one. A
+/// request of which something may have been begun outside waits until that is settled.
+fn ask_again(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Option<InboxState>> {
+    let message = entry.message;
+    let Some(held) = to_ask_again(ctx, entry)? else {
+        return Ok(None);
+    };
+    let request = held.request_id();
+    match crate::effect::begun(ctx, &held)? {
+        crate::effect::Begun::Never => {}
+        crate::effect::Begun::Perhaps => return Ok(Some(InboxState::Pending)),
+        crate::effect::Begun::Unread => {
+            crate::missed::owe_evidence(ctx.tx, message.space)?;
+            return Ok(Some(InboxState::Pending));
+        }
+    }
+    let outcome = Outcome::EpochStale;
+    let own = held
+        .claim
+        .filter(|claim| claim.device == ctx.inner.device && claim.expires() > ctx.now);
+    let ended = match own {
+        Some(claim) => {
+            let result = rtk_proto::ResultPayload {
+                request,
+                status: rtk_proto::ResultStatus::Failed(outcome.clone()),
+                output: Vec::new(),
+                possible_duplicates: 0,
+            };
+            let thread = held.header.statement.thread;
+            let space = message.space;
+            receive::verdict(crate::ops::queue_result(
+                ctx,
+                space,
+                thread,
+                result,
+                Some(claim.generation),
+                None,
+            ))?
+            .is_ok()
+        }
+        None => false,
+    };
+    if !ended {
+        receive::queue_denial(ctx.tx, message, outcome.clone())?;
+    }
+    Ok(Some(InboxState::Held(outcome)))
+}
+/// The request in `entry` where it has to be asked again and something could still come of it.
+fn to_ask_again(
+    ctx: &Ctx<'_>,
+    entry: &InboxEntry,
+) -> Result<Option<crate::request::RequestRecord>> {
+    let message = entry.message;
+    if entry.kind != Kind::Request || entry.bundled || !crate::safety::asked_before(ctx, message)? {
+        return Ok(None);
+    }
+    let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
+        return Ok(None);
+    };
+    let request = held.header.statement.request_id;
+    let Some(held) = crate::request::load(ctx.tx, message.space, request)? else {
+        return Ok(None);
+    };
+    let open = held.result.is_none()
+        && !held.history_only
+        && ctx.now < held.deadline
+        && crate::request_lifecycle::load(ctx, &held)?.state()
+            == rtk_delivery::RequestState::Submitted;
+    Ok(open.then_some(held))
+}
+/// This device was let into `space` again. The gate answers for each open request there that has to be
+/// asked again, also one its agent had already: nobody waits for what does not go on.
+pub(crate) fn returned(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if !is_agent(ctx)? {
+        return Ok(());
+    }
+    for (_, mut entry) in ctx.tx.scan::<InboxEntry>(kind::INBOX, space.as_bytes())? {
+        if matches!(
+            entry.state,
+            InboxState::InboxOnly | InboxState::Dispatched(_)
+        ) && to_ask_again(ctx, &entry)?.is_some()
+        {
+            entry.state = InboxState::Pending;
+            store_entry(ctx.tx, &entry)?;
+        }
+    }
+    Ok(())
 }
 fn revalidate_at(
     ctx: &mut Ctx<'_>,
@@ -1017,6 +1138,12 @@ fn gate(
 ) -> Result<Gate> {
     if entry.bundled && !explicit {
         return Ok(Gate::Settled(InboxState::InboxOnly));
+    }
+    // People may still read what they were asked, and decide.
+    if is_agent(ctx)?
+        && let Some(state) = ask_again(ctx, entry)?
+    {
+        return Ok(Gate::Settled(state));
     }
     if !explicit {
         if !crate::handling::dispatch_ready(ctx, entry.message)? {
@@ -1623,8 +1750,7 @@ pub(crate) fn component(
     let mut entry = inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     // An agent reading a message is automation: a warning in the space pauses it
     // (§20), and nothing is consumed meanwhile.
-    let agent = ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human;
-    if agent
+    if is_agent(ctx)?
         && let Some(record) = space::find(ctx.tx, message.space)?
         && (automation_paused(ctx.tx, ctx.now, &record)?
             || crate::andon::on_own_work(ctx, record.space)?.engaged())
