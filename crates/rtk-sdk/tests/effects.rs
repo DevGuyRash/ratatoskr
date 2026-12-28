@@ -926,7 +926,6 @@ async fn takeover_at<P, J>(
     let request = effect_request(&alice, &[&bob, &carol], &a, space, op, 7).await;
 
     if between == Between::RefusedFirst {
-        broker.serve_evidence();
         let mut others = Vec::new();
         for amount in 8..11 {
             others.push(effect_request(&alice, &[&bob, &carol], &a, space, op, amount).await);
@@ -936,6 +935,7 @@ async fn takeover_at<P, J>(
         c = BrokerClient::start(carol.endpoint.clone(), connector());
         c.connected(WAIT).await.unwrap();
         let_in_again((&alice, &a), &carol, space).await;
+        released(&carol, space).await;
         // Carol speaks for herself. While somebody may still take a request, nobody can say that nothing
         // of it began.
         for refused in others.iter().copied().chain([request]) {
@@ -1037,6 +1037,10 @@ async fn takeover_at<P, J>(
         c = BrokerClient::start(carol.endpoint.clone(), connector());
         c.connected(WAIT).await.unwrap();
         let_in_again((&alice, &a), &carol, space).await;
+        // Bob is back for a moment and says what the state is, but does not go on with his work.
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        released(&carol, space).await;
+        b.close().await;
     }
 
     // Bob's lease runs out; Carol takes the claim at the next fencing generation.
@@ -1111,7 +1115,6 @@ async fn takeover_at<P, J>(
             // The answer closed the request. What the journal says from then on is certain.
             assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
             clock.advance(DurationMs::from_secs(1));
-            broker.serve_evidence();
             alice.endpoint.drive_rejoin(&a).await.unwrap();
             assert_eq!(
                 outcome_of(&alice, space, request).await,
@@ -1189,6 +1192,7 @@ async fn miss_a_limit<P, J>(
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
+    broker.serve_evidence();
     let limits = [rtk_policy::Constraint::Named("not any more".into())].into();
     let less = alice
         .endpoint
@@ -1235,6 +1239,14 @@ async fn let_in_again((alice, a): (&Member, &BrokerClient), device: &Member, spa
     device.endpoint.accept_welcome(welcome).await.unwrap();
     let growth = device.endpoint.acknowledge_membership(space, None);
     growth.await.unwrap();
+}
+
+/// Somebody who lacks nothing agreed with the state `device` was handed, and it works again.
+async fn released(device: &Member, space: SpaceId) {
+    eventually(&device.endpoint, || async {
+        !device.endpoint.space_info(space).await.unwrap().agents_held
+    })
+    .await;
 }
 
 const KEEPS_KEYS: ExternalMode = ExternalMode::Conforming {
@@ -4520,8 +4532,15 @@ async fn a_second_restore_at_the_same_time_repeats_no_call_either() {
     p.b.wait_accepted(sent, WAIT).await.unwrap();
 
     p = restored(p, &snapshot).await;
+    // What was asked before that has to be asked again.
+    for member in [&p.alice, &p.bob] {
+        common::confirm_growth(member, p.space).await;
+    }
+    p.request = effect_request(&p.alice, &[&p.bob], &p.a, p.space, NOTIFY_E3, 10).await;
 
     let runner = EffectRunner::new(p.bob.endpoint.clone());
+    let claimed = runner.claim(&p.b, p.space, p.request, Generation(1));
+    claimed.await.unwrap();
     failpoints::set("executor.pb1", Action::Error);
     let logged = runner.run(&p.b, p.space, p.request, &system).await;
     failpoints::remove("executor.pb1");
