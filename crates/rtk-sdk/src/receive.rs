@@ -2407,7 +2407,9 @@ pub(crate) fn accept_entry(
                 })?;
                 if let Some(outcome) = outcome {
                     let me = identity.certificate.statement.principal;
-                    crate::derivation::generation_seen(ctx, entry.space, me, &body)?;
+                    at_sequenced_time(ctx, &annotation, &body, |ctx| {
+                        crate::derivation::generation_seen(ctx, entry.space, me, &body)
+                    })?;
                     // The same denied row as every other member keeps: no content.
                     let key = seq_key(message.space, message.seq);
                     if let Some(mut row) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)? {
@@ -3005,7 +3007,14 @@ fn foreign_delivery(
         ctx.tx
             .raw()
             .execute_batch("ROLLBACK TO received_apply; RELEASE received_apply")?;
-        crate::derivation::generation_seen(ctx, record.space, sender.principal, validated.body())?;
+        at_sequenced_time(ctx, &annotation, validated.body(), |ctx| {
+            crate::derivation::generation_seen(
+                ctx,
+                record.space,
+                sender.principal,
+                validated.body(),
+            )
+        })?;
         return Ok(Processed::Done(deny(
             ctx,
             &annotation,

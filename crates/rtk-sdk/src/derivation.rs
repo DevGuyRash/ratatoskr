@@ -414,9 +414,9 @@ fn decided(
             || crate::identity_journal::unopposed(ctx, decision, next.published_at)?))
 }
 
-/// A projection of `sender` that was refused still took its generation (§12.9 "Rollback"): what this
-/// endpoint holds stays as it is and counts from there on. Otherwise a member that refused one, for
-/// want of a controller set it had not read yet, would take an older widening for the next decision.
+/// A projection of `sender` that was refused still took its generation (§12.9 "Rollback"), and what it
+/// takes back is taken back ([`Proof::advance`]). What applying it wrote was rolled back with the message.
+/// Run at the time the message was sequenced, as [`apply_consent`] is, so that both judge it alike.
 pub(crate) fn generation_seen(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -429,36 +429,9 @@ pub(crate) fn generation_seen(
     if name != CONSENT_CONTROL && name != WIDENING_CONTROL {
         return Ok(());
     }
-    let Ok((refused, decision)) = publication(name, body) else {
-        return Ok(());
-    };
-    let key = rtk_codec::to_vec(&(space, sender))?;
-    let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
-    match held {
-        Some(held)
-            if (refused.principal, refused.space) == (sender, space) && refused.cg > held.cg =>
-        {
-            let cg = refused.cg;
-            let mut narrow = held;
-            if let Some(decision) = decision
-                && follows(&refused, &narrow, &decision)
-                && refused.published_at <= ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
-            {
-                narrow = fallback(&narrow, &refused);
-                ctx.tx.put(
-                    PROOFS,
-                    &proof_key(sender, space),
-                    &Proof {
-                        narrow: narrow.clone(),
-                        proof: Some(Widening {
-                            projection: refused,
-                            decision,
-                        }),
-                    },
-                )?;
-            }
-            narrow.cg = cg;
-            ctx.tx.put(CONSENT, &key, &narrow)
+    match publication(name, body) {
+        Ok((refused, decision)) if (refused.principal, refused.space) == (sender, space) => {
+            advance(ctx, &refused, decision).map(drop)
         }
         _ => Ok(()),
     }
@@ -471,52 +444,45 @@ pub(crate) fn apply_consent(
     name: &str,
     bytes: &[u8],
 ) -> Result<()> {
-    let (value, decision) = publication(name, bytes)?;
-    if value.cg == 0
-        || value.principal != sender
-        || value.space != space
-        || value.published_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
-    {
+    let (next, decision) = publication(name, bytes)?;
+    if next.cg == 0 || next.principal != sender || next.space != space || !dated(ctx, &next) {
         return Err(Outcome::PolicyDenied.into());
     }
-    let key = rtk_codec::to_vec(&(space, sender))?;
-    let mut store = rtk_policy::ProjectionStore::default();
-    let old: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
-    match (&decision, &old) {
-        (Some(decision), Some(held)) if follows(&value, held, decision) => {
-            let confirmed = decided(ctx, &value, decision)?;
-            let narrow = fallback(held, &value);
-            let proof = Widening {
-                projection: value.clone(),
-                decision: decision.clone(),
-            };
-            ctx.tx.put(
-                PROOFS,
-                &proof_key(sender, space),
-                &Proof {
-                    narrow: narrow.clone(),
-                    proof: Some(proof),
-                },
-            )?;
-            if !confirmed {
-                if sender == ctx.principal()? {
-                    return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
-                }
-                return ctx.tx.put(CONSENT, &key, &narrow);
-            }
+    if !advance(ctx, &next, decision)? {
+        return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
+    }
+    Ok(())
+}
+
+fn dated(ctx: &Ctx<'_>, projection: &rtk_policy::ConsentProjection) -> bool {
+    projection.published_at <= ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+}
+
+/// Take `next`, the publication sequenced after what this endpoint holds of its author, and hold what
+/// follows from it. Returns whether it counts, or will once a widening before it or its own is confirmed.
+/// The author's own devices take only what counts now: the one that sent it hears of the conflict.
+fn advance(
+    ctx: &Ctx<'_>,
+    next: &rtk_policy::ConsentProjection,
+    decision: Option<SignedControllerStatement>,
+) -> Result<bool> {
+    let Some(mut held) = recorded_projection(ctx.tx, next.space, next.principal)? else {
+        let first = decision.is_none() && dated(ctx, next);
+        if first {
+            let key = rtk_codec::to_vec(&(next.space, next.principal))?;
+            ctx.tx.put(CONSENT, &key, next)?;
         }
-        (None, Some(held)) if !widens(&value, held) => {}
-        (None, None) => {}
-        _ => return Err(rtk_policy::PolicyError::ProjectionRegressed.into()),
+        return Ok(first);
+    };
+    let mut proof = snapshot(ctx, held.clone())?;
+    if next.cg > held.cg {
+        let confirmed = proof.confirmed(&held);
+        proof.advance(next, decision, dated(ctx, next));
+        held = hold(ctx, &proof, confirmed)?;
     }
-    if let Some(old) = &old {
-        store.accept(old.clone())?;
-    }
-    store.accept(value.clone())?;
-    if decision.is_none() && old.as_ref() != Some(&value) {
-        ctx.tx.delete(PROOFS, &proof_key(sender, space))?;
-    }
-    ctx.tx.put(CONSENT, &key, &value)
+    Ok(held == *next
+        || (next.principal != ctx.principal()?
+            && proof.wider.iter().any(|wider| wider.held == *next)))
 }
 
 /// Refuse a decision that the author's own manifest does not cover (§12.9).
@@ -572,63 +538,134 @@ fn follows(
         && next.principal == decision.statement.principal
 }
 
-/// Dropping a bridge needs no controller approval. Keep that part even
-/// while the general widening awaits verification.
-fn fallback(
-    old: &rtk_policy::ConsentProjection,
-    next: &rtk_policy::ConsentProjection,
-) -> rtk_policy::ConsentProjection {
-    rtk_policy::ConsentProjection {
-        cg: next.cg,
-        bridge_attachments: next.bridge_attachments.clone(),
-        ..old.clone()
-    }
-}
-
-/// Members can read the same controller journal at different times.
-/// Anchor the decision and its fallback, never a local verification result.
+/// What an author published last, as it holds whatever this endpoint can confirm. Members read the same
+/// controller journal at different times, so this follows from the publications alone and is the same for
+/// everybody who read them; what a device could confirm is never part of it.
+///
+/// `narrow` is what holds while no widening is confirmed. Each of `wider` holds instead once its own
+/// decision is, the widest confirmed one first. All of them follow every publication
+/// ([`Proof::advance`]), so a confirmation that comes late opens only what was not taken back since.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Proof {
     pub(crate) narrow: rtk_policy::ConsentProjection,
-    proof: Option<Widening>,
+    /// From narrow to wide, so never more than there are wider values.
+    wider: Vec<Wider>,
+}
+
+/// What holds once the controllers' decision in `by` is confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Wider {
+    held: rtk_policy::ConsentProjection,
+    by: Widening,
+}
+
+impl Proof {
+    /// Follow `next`, a later publication, in each case by one rule: whoever holds something as wide
+    /// or wider takes it, and for everybody else it is a widening, which changes the generation and
+    /// takes away the bridges it does not name. Nobody has to sign what only takes back (§4.5, §12.9).
+    /// One that is not `dated` counts for nobody and takes away the same.
+    fn advance(
+        &mut self,
+        next: &rtk_policy::ConsentProjection,
+        decision: Option<SignedControllerStatement>,
+        dated: bool,
+    ) {
+        let widest = self.wider.last().map_or(&self.narrow, |wider| &wider.held);
+        let signed = decision.filter(|decision| dated && follows(next, widest, decision));
+        let cases = self.wider.iter_mut().map(|wider| &mut wider.held);
+        for held in cases.chain([&mut self.narrow]) {
+            if dated && !widens(next, held) {
+                *held = next.clone();
+            } else {
+                held.cg = next.cg;
+                held.bridge_attachments
+                    .retain(|bridge| next.bridge_attachments.contains(bridge));
+            }
+        }
+        let mut cases = std::mem::take(&mut self.wider);
+        cases.extend(signed.map(|decision| Wider {
+            held: next.clone(),
+            by: Widening {
+                projection: next.clone(),
+                decision,
+            },
+        }));
+        // Of two that open equally much, the later decision stands for both.
+        for case in cases.into_iter().rev() {
+            let below = self.wider.last().map(|wider| breadth(wider.held.value));
+            let opens = breadth(case.held.value);
+            if opens > breadth(self.narrow.value) && below.is_none_or(|below| opens < below) {
+                self.wider.push(case);
+            }
+        }
+        self.wider.reverse();
+    }
+
+    /// The generation of the widening by which this endpoint holds `held`. What it confirmed once stays
+    /// confirmed for it, also after the author's controllers changed.
+    fn confirmed(&self, held: &rtk_policy::ConsentProjection) -> Option<u64> {
+        let by = self.wider.iter().find(|wider| wider.held == *held)?;
+        Some(by.by.projection.cg)
+    }
 }
 
 pub(crate) fn snapshot(ctx: &Ctx<'_>, current: rtk_policy::ConsentProjection) -> Result<Proof> {
     Ok(ctx
         .tx
         .get::<Proof>(PROOFS, &proof_key(current.principal, current.space))?
-        .filter(|p| p.narrow.cg == current.cg)
         .unwrap_or(Proof {
             narrow: current,
-            proof: None,
+            wider: Vec::new(),
         }))
 }
 
-pub(crate) fn inherit(ctx: &Ctx<'_>, row: &Proof) -> Result<()> {
-    let narrow = &row.narrow;
-    let key = proof_key(narrow.principal, narrow.space);
+/// Keep `proof` and hold what counts of it now, given the widening this endpoint `confirmed` before.
+fn hold(
+    ctx: &Ctx<'_>,
+    proof: &Proof,
+    confirmed: Option<u64>,
+) -> Result<rtk_policy::ConsentProjection> {
+    let narrow = &proof.narrow;
     let mut current = narrow;
-    if let Some(p) = &row.proof {
-        let candidate = &p.projection;
-        if (candidate.space, candidate.principal, candidate.cg)
-            != (narrow.space, narrow.principal, narrow.cg)
-            || candidate.bridge_attachments != narrow.bridge_attachments
-            || candidate.published_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+    for Wider { held, by } in proof.wider.iter().rev() {
+        if confirmed == Some(by.projection.cg) || decided(ctx, &by.projection, &by.decision)? {
+            current = held;
+            break;
+        }
+    }
+    let key = proof_key(narrow.principal, narrow.space);
+    if proof.wider.is_empty() {
+        ctx.tx.delete(PROOFS, &key)?;
+    } else {
+        ctx.tx.put(PROOFS, &key, proof)?;
+    }
+    let key = rtk_codec::to_vec(&(narrow.space, narrow.principal))?;
+    ctx.tx.put(CONSENT, &key, current)?;
+    Ok(current.clone())
+}
+
+/// Take over what another member hands to this one, and confirm it here.
+pub(crate) fn inherit(ctx: &Ctx<'_>, proof: &Proof) -> Result<()> {
+    let narrow = &proof.narrow;
+    let mut below = narrow;
+    for Wider { held, by } in &proof.wider {
+        let signed = &by.projection;
+        if (held.space, held.principal, held.cg) != (narrow.space, narrow.principal, narrow.cg)
+            || (signed.space, signed.principal) != (narrow.space, narrow.principal)
+            || signed.cg > held.cg
+            || breadth(held.value) > breadth(signed.value)
+            || breadth(held.value) <= breadth(below.value)
+            || !below.bridge_attachments.is_subset(&held.bridge_attachments)
+            || !dated(ctx, held)
+            || !dated(ctx, signed)
         {
             return Err(Outcome::HeaderMismatch.into());
         }
-        ctx.tx.put(PROOFS, &key, row)?;
-        if decided(ctx, candidate, &p.decision)? {
-            current = candidate;
-        }
-    } else {
-        ctx.tx.delete(PROOFS, &key)?;
+        below = held;
     }
-    ctx.tx.put(
-        CONSENT,
-        &rtk_codec::to_vec(&(narrow.space, narrow.principal))?,
-        current,
-    )
+    let held = recorded_projection(ctx.tx, narrow.space, narrow.principal)?;
+    let confirmed = held.and_then(|held| proof.confirmed(&held));
+    hold(ctx, proof, confirmed).map(drop)
 }
 const RELAXED: &str = "relaxed-messages";
 
@@ -636,25 +673,12 @@ fn proof_key(sender: PrincipalId, space: SpaceId) -> Vec<u8> {
     [sender.as_bytes().as_slice(), space.as_bytes()].concat()
 }
 
-/// A decision can reach the space before this member reads the controller
-/// journal. Recheck only the exact generation reserved on its arrival.
+/// A decision can reach the space before this member reads the controller journal. Look again at what
+/// waits for that.
 pub(crate) fn reconsider(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
-    for (key, row) in ctx.tx.scan::<Proof>(PROOFS, principal.as_bytes())? {
-        let Some(widening) = row.proof else { continue };
-        let next = widening.projection;
-        let Some(held) = recorded_projection(ctx.tx, next.space, principal)? else {
-            continue;
-        };
-        if held.cg != next.cg {
-            ctx.tx.delete(PROOFS, &key)?;
-            continue;
-        }
-        if held != next && decided(ctx, &next, &widening.decision)? {
-            ctx.tx.put(
-                CONSENT,
-                &rtk_codec::to_vec(&(next.space, principal))?,
-                &next,
-            )?;
+    for (_, proof) in ctx.tx.scan::<Proof>(PROOFS, principal.as_bytes())? {
+        if let Some(held) = recorded_projection(ctx.tx, proof.narrow.space, principal)? {
+            hold(ctx, &proof, proof.confirmed(&held))?;
         }
     }
     Ok(())
