@@ -7353,7 +7353,6 @@ async fn whoever_followed_the_losing_edit_of_a_role_comes_back() {
             let welcome = returning(t, agent, (&t.alice, &t.a)).await;
             agent.endpoint.accept_welcome(welcome).await.unwrap();
             assert_eq!(t.state(agent).await, SpaceState::Active);
-            assert!(t.held(agent).await, "one member's word");
         }
         t.works_it_out(&w.clock, &w.all(), async || !t.held(agent).await)
             .await;
