@@ -128,7 +128,9 @@ pub(crate) async fn sign(
             }))
         })
         .collect::<Result<Vec<_>>>()?;
-    let signed = list.sign(root, rtk_env::Clock::now(&rtk_env::SystemClock)).map_err(domain)?;
+    let signed = list
+        .sign(root, rtk_env::Clock::now(&rtk_env::SystemClock))
+        .map_err(domain)?;
     let bytes = rtk_codec::to_vec(&signed).map_err(domain)?;
     if bytes.len() > MAX_LIST {
         return Err(Error::malformed(
@@ -280,7 +282,9 @@ pub(crate) fn verify_custodian_list(
     }
     let signed = list.verify(&root.key()).map_err(domain)?;
     signed.validate().map_err(domain)?;
-    signed.check_update(None, rtk_env::Clock::now(&rtk_env::SystemClock)).map_err(domain)?;
+    signed
+        .check_update(None, rtk_env::Clock::now(&rtk_env::SystemClock))
+        .map_err(domain)?;
     for partner in &signed.partners {
         require_own_domain(partner, root.namespace(), &signed.partners)?;
     }

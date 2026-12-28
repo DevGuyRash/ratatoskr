@@ -63,9 +63,12 @@ impl PartnerList {
             return Err(Outcome::PolicyInputStale.into());
         }
         if let Some(old) = previous
-            && self.org == old.org && self != old && self.issued_at <= old.issued_at
+            && self.org == old.org
+            && self != old
+            && self.issued_at <= old.issued_at
         {
-            let reset = old.issued_at > limit && self.partners.is_empty()
+            let reset = old.issued_at > limit
+                && self.partners.is_empty()
                 && self.issued_at.saturating_add(Self::SKEW) >= now;
             if !reset {
                 return Err(Outcome::PolicyInputStale.into());

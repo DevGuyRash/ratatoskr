@@ -565,6 +565,9 @@ pub struct LinkCreateArgs {
 /// a request body.
 #[derive(Args, Debug)]
 pub struct JoinLinkArgs {
+    /// Agree to the partner link disclosure without an interactive prompt. Required with --json for links.
+    #[arg(long)]
+    pub accept_disclosure: bool,
     /// The join link's whole URL, with its fragment; `@FILE` reads it.
     #[arg(conflicts_with = "args")]
     pub url: Option<String>,
@@ -2540,6 +2543,14 @@ fn redeemed_link(
     Ok((link, uploads))
 }
 
+fn confirm_join() -> bool {
+    use std::io::BufRead;
+    eprintln!("Send the join request? Type yes to continue.");
+    let mut answer = String::new();
+    io::stdin().lock().take(16).read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("yes")
+}
+
 /// `rtk join <URL>` (§13.5).
 fn join_link_invocation(
     url: &str,
@@ -3403,6 +3414,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 JoinLinkArgs {
                     url: Some(url),
                     passphrase_file,
+                    ..
                 },
             ..
         } => join_link_invocation(&url, passphrase_file.as_deref()).map(Some),
@@ -4160,7 +4172,8 @@ async fn warn_expiring(client: &SurfaceClient) {
     {
         eprintln!(
             "Partner {} ({}) signed conflicting key histories. Affected spaces have stopped. Keep working in your other spaces and contact your administrator to compare the signed checkpoints with the partner before trusting it again.",
-            partner.domain.as_deref().unwrap_or("no domain"), partner.org
+            partner.domain.as_deref().unwrap_or("no domain"),
+            partner.org
         );
     }
     for code in result.foreign_codes {
@@ -4849,6 +4862,7 @@ where
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
     };
+    let agreed = matches!(&cli.command, Command::Join { link, .. } if link.accept_disclosure);
     let mut invocation = match invocation(cli.command) {
         Ok(Some(invocation)) => invocation,
         Ok(None) => return 0,
@@ -4863,6 +4877,20 @@ where
         }
     };
     let operation = invocation.operation;
+    // Ask before connecting or staging the URL, including a link passed via --args.
+    if operation == OperationId::Join
+        && serde_json::from_slice::<JoinRequest>(&invocation.arguments)
+            .is_ok_and(|join| join.link.is_some())
+    {
+        let notice = rtk_sdk::GUEST_ROUTE;
+        eprintln!("{notice}");
+        if !agreed && (cli.json || !confirm_join()) {
+            let reason = format!("{notice} To agree, run rtk join again with --accept-disclosure.");
+            let value = reported(operation, Outcome::CeremonyRequired, Some(&reason));
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    }
     let installed = match cli.service.as_deref().map(installed_service).transpose() {
         Ok(installed) => installed,
         Err(error) => {
@@ -5190,12 +5218,6 @@ where
         .and_then(crate::invite_link::Told::warning)
     {
         eprintln!("{warning}");
-    }
-    if operation == OperationId::Join
-        && serde_json::from_slice::<JoinRequest>(&invocation.arguments)
-            .is_ok_and(|join| join.link.is_some())
-    {
-        eprintln!("{}", rtk_sdk::GUEST_ROUTE);
     }
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
     // command-line or JSON value, and is removed again once the call has been answered.

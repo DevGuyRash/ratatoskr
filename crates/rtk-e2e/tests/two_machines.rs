@@ -1477,7 +1477,7 @@ fn a_link_brings_an_agent_a_person_and_a_guest_onto_a_server() {
     let (made, url) = link(&[]);
     std::fs::write(ada.invitation(), url).unwrap();
     let at = format!("@{}", ada.invitation().display());
-    let joining = ada.done(&["join", &at]);
+    let joining = ada.done(&["join", "--accept-disclosure", &at]);
     assert_eq!(joining["guest_of"]["space_name"], "Team", "{joining}");
     say_yes(
         &made,
@@ -1723,7 +1723,7 @@ fn partner_guest(
     let redeem = |user: &Machine| {
         std::fs::write(user.invitation(), made["share_url"].as_str().unwrap()).unwrap();
         let at = format!("@{}", user.invitation().display());
-        user.rtk(&["join", &at])["reply"].take()
+        user.rtk(&["join", "--accept-disclosure", &at])["reply"].take()
     };
     let (unlisted, daemon, _, _) = other.enroll_person();
     assert_eq!(redeem(&unlisted)["outcome"], "target-mismatch");

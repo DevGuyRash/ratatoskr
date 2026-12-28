@@ -71,12 +71,21 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
     assert_eq!(credential.statement.principal_id, runtime.principal());
     assert_eq!(enrolled.device, runtime.device());
     // An unreadable group must neither hide the solo space nor abort publication of the rest.
-    let group = runtime.endpoint().create_space(
-        runtime.release_template(rtk_policy::SpaceTemplate::Team).unwrap(),
-        rtk_sdk::SpaceKind::Group,
-    ).await.unwrap();
+    let group = runtime
+        .endpoint()
+        .create_space(
+            runtime
+                .release_template(rtk_policy::SpaceTemplate::Team)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
     let (solo, _) = runtime.ensure_solo().await.unwrap();
-    rtk_env::failpoints::set("endpoint.describe_group", rtk_env::failpoints::Action::Error);
+    rtk_env::failpoints::set(
+        "endpoint.describe_group",
+        rtk_env::failpoints::Action::Error,
+    );
     assert!(runtime.endpoint().space_info(group).await.is_err());
     let up = api::completed(
         server
