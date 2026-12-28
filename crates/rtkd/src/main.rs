@@ -1807,6 +1807,8 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
     )?;
     let config = daemon_config(&state)?;
     let seed = rtkd_core::service::credential("api")?;
+    #[cfg(target_os = "macos")]
+    rtkd_core::service::await_custodian(service)?;
     let custodian = Arc::new(rtkd_core::custody::ServicePeer::open(service)?);
     runtime()?.block_on(run(
         state,
@@ -2229,6 +2231,9 @@ async fn run(
                     unreachable!("an installed custodian")
                 };
                 let peer = rtkd_core::custody::CustodianPeer::Service(peer.clone());
+                // Its unit started first. Without it, or with somebody else on its socket, an
+                // installed service does not serve (§17.5): the service manager starts it again.
+                peer.describe().await?;
                 (peer, Vec::new())
             }
             None => {
