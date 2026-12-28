@@ -423,7 +423,7 @@
   },
   {
     "name": "ext_invoke",
-    "description": "Execute a held extension request in the isolated extension process under separately verified grants.",
+    "description": "Execute a held extension request in the isolated extension process under separately verified grants. `answer_unavailable` says that its call took effect and that what the call returned is not known here.",
     "inputSchema": {
       "$defs": {
         "ExtensionInvokeRequest": {
@@ -571,7 +571,7 @@
   },
   {
     "name": "ext_remove",
-    "description": "Stop an extension in a space and take back what it declared; its module stays in the operator's catalog.",
+    "description": "Stop an extension in a space and take back what it declared; its module stays in the operator's catalog. Names the calls left open, which another device with the extension may still finish.",
     "inputSchema": {
       "$defs": {
         "ExtensionRemoveRequest": {

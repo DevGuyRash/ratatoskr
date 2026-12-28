@@ -8868,6 +8868,10 @@
       },
       "ExtensionInvocation": {
         "properties": {
+          "answer_unavailable": {
+            "description": "The extension's call took effect, and what it returned is not available here. The request is\nclosed. The extension had no answer to work with, so nothing it returned is passed on.",
+            "type": "boolean"
+          },
           "completion": {
             "anyOf": [
               {
@@ -8889,15 +8893,19 @@
             "$ref": "#/components/schemas/RequestId"
           },
           "value": {
+            "description": "What the extension returned. Absent where the answer to its call is not available.",
             "format": "int32",
             "maximum": 2147483647,
             "minimum": -2147483648,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
           "request",
-          "value",
+          "answer_unavailable",
           "output"
         ],
         "type": "object"
@@ -8985,10 +8993,25 @@
         "properties": {
           "instance": {
             "$ref": "#/components/schemas/RegistrationId"
+          },
+          "open_effects": {
+            "description": "Requests whose external call this device began and whose outcome it does not know. Another\ndevice with the extension installed may still finish them.",
+            "items": {
+              "$ref": "#/components/schemas/RequestId"
+            },
+            "type": "array"
+          },
+          "warning": {
+            "description": "What to know about them. Absent where none is open.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "instance"
+          "instance",
+          "open_effects"
         ],
         "type": "object"
       },
@@ -9942,6 +9965,14 @@
             "type": "object"
           }
         ]
+      },
+      "HeldAnswer": {
+        "description": "How the call of an attempt ended, as the device that made it knows.",
+        "enum": [
+          "done",
+          "refused"
+        ],
+        "type": "string"
       },
       "HeldRoleView": {
         "description": "A named role a member holds and the version in force.",
@@ -12423,6 +12454,10 @@
               "output": {
                 "$ref": "#/components/schemas/ValueView"
               },
+              "output_unavailable": {
+                "description": "It was done, and what it returned is not available where the request was closed.\n`output` then says nothing: it is not an empty answer, and not a failure.",
+                "type": "boolean"
+              },
               "possible_duplicates": {
                 "description": "Retries that may have repeated an earlier effect (§10.2).",
                 "format": "uint64",
@@ -12442,6 +12477,7 @@
               "request",
               "status",
               "possible_duplicates",
+              "output_unavailable",
               "output"
             ],
             "type": "object"
@@ -34909,6 +34945,17 @@
               "null"
             ]
           },
+          "held_answer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HeldAnswer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What this device was answered where the journal did not take it: only this device knows.\n`null` says nothing about another executor, which may hold such an answer and shows it when\nit is asked itself."
+          },
           "may_reconcile": {
             "description": "Whether the reader holds `reconcile` in the space.",
             "type": "boolean"
@@ -53315,7 +53362,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Execute a held extension request in the isolated extension process under separately verified grants.",
+        "summary": "Execute a held extension request in the isolated extension process under separately verified grants. `answer_unavailable` says that its call took effect and that what the call returned is not known here.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.ext.invoke/3",
         "x-rtk-outcome-families": [
@@ -53501,7 +53548,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Stop an extension in a space and take back what it declared; its module stays in the operator's catalog.",
+        "summary": "Stop an extension in a space and take back what it declared; its module stays in the operator's catalog. Names the calls left open, which another device with the extension may still finish.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.ext.remove/2",
         "x-rtk-outcome-families": [
