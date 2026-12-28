@@ -38601,7 +38601,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.archive.read/5"
+                          "const": "cli.json.archive.read/7"
                         }
                       }
                     }
@@ -38626,7 +38626,7 @@
         },
         "summary": "Read this endpoint's archive of a space whose history policy is archive.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.archive.read/5",
+        "x-rtk-json-capability": "cli.json.archive.read/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -39789,7 +39789,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.backup.read/5"
+                          "const": "cli.json.backup.read/7"
                         }
                       }
                     }
@@ -39814,7 +39814,7 @@
         },
         "summary": "Read the history restored from a backup until the backup expires.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.backup.read/5",
+        "x-rtk-json-capability": "cli.json.backup.read/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -52956,7 +52956,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.ext.grant/3"
+                          "const": "cli.json.ext.grant/4"
                         }
                       }
                     }
@@ -52981,7 +52981,7 @@
         },
         "summary": "Send one signed grant of a single extension capability, bound to an instance generation, space, principal and operation. With network access, the request’s audience (all thread subscribers if the request names nobody) can read the address and content of outgoing calls saved for retry while the outcome is open. These can contain more than the request.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.ext.grant/3",
+        "x-rtk-json-capability": "cli.json.ext.grant/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -53292,7 +53292,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.ext.invoke/1"
+                          "const": "cli.json.ext.invoke/3"
                         }
                       }
                     }
@@ -53317,7 +53317,7 @@
         },
         "summary": "Execute a held extension request in the isolated extension process under separately verified grants.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.ext.invoke/1",
+        "x-rtk-json-capability": "cli.json.ext.invoke/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -53478,7 +53478,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.ext.remove/1"
+                          "const": "cli.json.ext.remove/2"
                         }
                       }
                     }
@@ -53503,7 +53503,7 @@
         },
         "summary": "Stop an extension in a space and take back what it declared; its module stays in the operator's catalog.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.ext.remove/1",
+        "x-rtk-json-capability": "cli.json.ext.remove/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -56279,7 +56279,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.inbox/7"
+                          "const": "cli.json.inbox/9"
                         }
                       }
                     }
@@ -56304,7 +56304,7 @@
         },
         "summary": "Read validated messages. wait is milliseconds and a nonempty page returns immediately. Deduplicate message references and match reply_to and thread. Limited views omit content until message_read.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.inbox/7",
+        "x-rtk-json-capability": "cli.json.inbox/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -56728,7 +56728,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.inbox.watch/7"
+                          "const": "cli.json.inbox.watch/9"
                         }
                       }
                     }
@@ -56757,7 +56757,7 @@
         },
         "summary": "Watch inbox pages for prose replies. Match reply_to and thread and deduplicate references. Follow typed work with request_get.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.inbox.watch/7",
+        "x-rtk-json-capability": "cli.json.inbox.watch/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -59003,7 +59003,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.open/8"
+                          "const": "cli.json.link.open/10"
                         }
                       }
                     }
@@ -59028,7 +59028,7 @@
         },
         "summary": "Open a link using an existing scoped credential reference.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.open/8",
+        "x-rtk-json-capability": "cli.json.link.open/10",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -59311,7 +59311,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.redeem/8"
+                          "const": "cli.json.link.redeem/10"
                         }
                       }
                     }
@@ -59336,7 +59336,7 @@
         },
         "summary": "Explicitly redeem a once-mode link; GET never consumes it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.redeem/8",
+        "x-rtk-json-capability": "cli.json.link.redeem/10",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -59763,7 +59763,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.locator.resolve/8"
+                          "const": "cli.json.locator.resolve/10"
                         }
                       }
                     }
@@ -59788,7 +59788,7 @@
         },
         "summary": "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.locator.resolve/8",
+        "x-rtk-json-capability": "cli.json.locator.resolve/10",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -61182,7 +61182,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.read/7"
+                          "const": "cli.json.message.read/9"
                         }
                       }
                     }
@@ -61207,7 +61207,7 @@
         },
         "summary": "Read authorized message content after burn gates. For a view-once or after-n-reads message this takes one of its views; acknowledge it with ack.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.read/7",
+        "x-rtk-json-capability": "cli.json.message.read/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -61503,7 +61503,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.search/7"
+                          "const": "cli.json.message.search/9"
                         }
                       }
                     }
@@ -61528,7 +61528,7 @@
         },
         "summary": "Search the authorized local message index.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.search/7",
+        "x-rtk-json-capability": "cli.json.message.search/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -61995,7 +61995,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notice.list/7"
+                          "const": "cli.json.notice.list/9"
                         }
                       }
                     }
@@ -62020,7 +62020,7 @@
         },
         "summary": "Read active notices for a briefing.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notice.list/7",
+        "x-rtk-json-capability": "cli.json.notice.list/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -66063,7 +66063,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.report.read/4"
+                          "const": "cli.json.report.read/6"
                         }
                       }
                     }
@@ -66088,7 +66088,7 @@
         },
         "summary": "Open a received report and verify every message in it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.report.read/4",
+        "x-rtk-json-capability": "cli.json.report.read/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -67699,7 +67699,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.get/6"
+                          "const": "cli.json.request.get/8"
                         }
                       }
                     }
@@ -67724,7 +67724,7 @@
         },
         "summary": "Follow work or admission by space and request. Inspect status.waiting, outcome and accepted. Check claim.device, generation and expires before resuming. Read result.message.content.output and accept separately with evidence.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.get/6",
+        "x-rtk-json-capability": "cli.json.request.get/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -71706,7 +71706,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.security.answer/4"
+                          "const": "cli.json.security.answer/5"
                         }
                       }
                     }
@@ -71731,7 +71731,7 @@
         },
         "summary": "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.security.answer/4",
+        "x-rtk-json-capability": "cli.json.security.answer/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -77933,7 +77933,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.get/7"
+                          "const": "cli.json.webhook.get/8"
                         }
                       }
                     }
@@ -77958,7 +77958,7 @@
         },
         "summary": "Read a webhook declaration and verification state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.get/7",
+        "x-rtk-json-capability": "cli.json.webhook.get/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -78077,7 +78077,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.list/7"
+                          "const": "cli.json.webhook.list/8"
                         }
                       }
                     }
@@ -78102,7 +78102,7 @@
         },
         "summary": "List visible webhook registrations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.list/7",
+        "x-rtk-json-capability": "cli.json.webhook.list/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -78373,7 +78373,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.register/7"
+                          "const": "cli.json.webhook.register/8"
                         }
                       }
                     }
@@ -78398,7 +78398,7 @@
         },
         "summary": "Register a webhook with its origin, effect stance and approval.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.register/7",
+        "x-rtk-json-capability": "cli.json.webhook.register/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -78674,7 +78674,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.rotate/8"
+                          "const": "cli.json.webhook.rotate/9"
                         }
                       }
                     }
@@ -78699,7 +78699,7 @@
         },
         "summary": "Rotate signing material with queued-event overlap and origin revalidation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.rotate/8",
+        "x-rtk-json-capability": "cli.json.webhook.rotate/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -78825,7 +78825,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.verify/7"
+                          "const": "cli.json.webhook.verify/8"
                         }
                       }
                     }
@@ -78850,7 +78850,7 @@
         },
         "summary": "Reverify sink control at its origin under network policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.verify/7",
+        "x-rtk-json-capability": "cli.json.webhook.verify/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",

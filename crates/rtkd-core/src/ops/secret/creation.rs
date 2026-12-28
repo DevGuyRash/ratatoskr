@@ -403,7 +403,10 @@ async fn recorded(
         .await
         .is_ok_and(|inbox| {
             !inbox.effects.iter().any(|effect| {
-                effect.request == permit.request && effect.may_reconcile && !effect.evidence_gap
+                effect.request == permit.request
+                    && effect.may_reconcile
+                    && !effect.evidence_gap
+                    && effect.held_answer.is_none()
             })
         })
 }

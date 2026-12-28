@@ -4160,6 +4160,30 @@ enum Standing {
     Unknown {
         gap: bool,
     },
+    /// This device was answered, and the journal did not take the answer: nobody else knows it.
+    Answered,
+}
+
+/// The answer to this device's call that the journal has not taken.
+fn held_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<rtk_labels::ux::HeldAnswer>> {
+    use rtk_labels::ux::HeldAnswer;
+    let Some(outcome) = log.outcome.as_ref().filter(|_| !log.outcome_acked) else {
+        return Ok(None);
+    };
+    let answer = match outcome.statement.status {
+        OutcomeStatus::Done => HeldAnswer::Done,
+        OutcomeStatus::FailedDefinite => HeldAnswer::Refused,
+        OutcomeStatus::Unknown => return Ok(None),
+    };
+    // It may have been taken without this device learning so, or its request closed otherwise.
+    let journaled: Option<Signed<OutcomeRecord>> = ctx.tx.get(
+        crate::evidence::OUTCOME,
+        &crate::evidence::outcome_key(log.space, outcome.statement.attempt_id),
+    )?;
+    let settled = journaled.is_some_and(|o| o.statement.status != OutcomeStatus::Unknown)
+        || crate::request::load(ctx.tx, log.space, log.request)?
+            .is_some_and(|held| held.result.is_some());
+    Ok((!settled).then_some(answer))
 }
 
 /// Where this device's own attempt stands. A process killed between the call and its record
@@ -4185,6 +4209,13 @@ fn local_standing(ctx: &Ctx<'_>, log: &AttemptLog, running: bool) -> Result<Stan
         return Ok(Standing::Settled);
     };
     let attempt = record.statement.attempt_id;
+    if held_answer(ctx, log)?.is_some() {
+        return Ok(if running {
+            Standing::Running
+        } else {
+            Standing::Answered
+        });
+    }
     if log.result.is_some() || log.outcome.is_some() || log.not_sent == Some(attempt) {
         return Ok(Standing::Settled);
     }
@@ -4338,6 +4369,7 @@ impl Endpoint {
                         attempted_at: attempt.map(|r| r.time),
                         evidence_gap: true,
                         call_started: None,
+                        held_answer: None,
                         may_reconcile,
                     });
                 }
@@ -4360,7 +4392,7 @@ impl Endpoint {
                         .and_then(Weak::upgrade)
                         .is_some_and(|lock| lock.try_lock().is_err());
                     let gap = match local_standing(ctx, &log, running)? {
-                        Standing::Settled
+                        Standing::Settled | Standing::Answered
                             if include_missing_results
                                 && !running
                                 && log.extension.is_some()
@@ -4379,6 +4411,8 @@ impl Endpoint {
                             continue;
                         }
                         Standing::Unknown { gap } => gap,
+                        Standing::Answered if include_missing_results => continue,
+                        Standing::Answered => false,
                     };
                     let attempt = log.record.as_ref().map(|record| &record.statement);
                     inbox.effects.push(rtk_labels::ux::UnknownEffect {
@@ -4401,6 +4435,7 @@ impl Endpoint {
                         call_started: attempt
                             .filter(|attempt| attempt.executor == ctx.inner.device)
                             .map(|attempt| log.call_started == Some(attempt.attempt_id)),
+                        held_answer: held_answer(ctx, &log)?,
                         may_reconcile,
                     });
                 }
@@ -4488,6 +4523,7 @@ impl Endpoint {
                             attempted_at: Some(attempt.time),
                             evidence_gap: gap,
                             call_started: None,
+                            held_answer: None,
                             may_reconcile,
                         });
                     }

@@ -153,6 +153,7 @@ async fn in_custody(
         if !IN_CUSTODY.contains(&effect.operation.as_str())
             || effect.executor != Some(endpoint.device())
             || effect.evidence_gap
+            || effect.held_answer.is_some()
             || !effect.may_reconcile
             || !waits.due(effect.request)
         {

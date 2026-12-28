@@ -1313,13 +1313,17 @@ impl Extensions {
     /// Whoever runs this endpoint may stop what runs on it: no right in the space is asked for,
     /// and the process has ended before `client`, the broker session, is waited for. Without a
     /// session what it declared stands until this is asked again.
+    ///
+    /// Returns with the instance the requests whose calls it leaves open. Its removal ends only
+    /// what this endpoint may still send for them: another one with the extension installed learns
+    /// nothing of it, and may go on under its own claim (§10.4).
     pub async fn remove(
         &self,
         endpoint: &Endpoint,
         client: impl Future<Output = Result<Arc<BrokerClient>>>,
         space: SpaceId,
         namespace: &str,
-    ) -> Result<RegistrationId> {
+    ) -> Result<(RegistrationId, Vec<RequestId>)> {
         let id = Self::instance_id(endpoint.device(), space, namespace)?;
         let key = (space, namespace.to_owned());
         let instances = self.instances.lock().await;
@@ -1328,6 +1332,7 @@ impl Extensions {
             if held.module_hash.is_none() && held.declared.is_empty() {
                 return Err(Error::refused(Outcome::NotFound, "extension installation"));
             }
+            let open = Self::left_open(endpoint, space, &held).await?;
             // Nothing of it runs. It is forgotten before the map is free for a first
             // installation, which writes its own record; the broker is waited for after that.
             self.forget(endpoint, space, id).await?;
@@ -1342,13 +1347,18 @@ impl Extensions {
                 self.settle_declared(endpoint, &client, space, id, &[])
                     .await
             };
-            return taken_back.await.map_err(still_declared).map(|()| id);
+            return taken_back
+                .await
+                .map_err(still_declared)
+                .map(|()| (id, open));
         };
         drop(instances);
         let lifecycle = instance.lifecycle.lock().await;
         let resume = self.quiesce(&instance).await;
         instance.role.clone().stop().await?;
         *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let open =
+            Self::left_open(endpoint, space, &Self::state(endpoint, space, id).await?).await?;
         self.forget(endpoint, space, id).await?;
         let taken_back = async { self.settle(endpoint, &*client.await?, space, id, &[]).await };
         taken_back.await.map_err(still_declared)?;
@@ -1358,7 +1368,28 @@ impl Extensions {
             let _ = supervisor.shutdown().await;
         }
         drop((resume, lifecycle));
-        Ok(id)
+        Ok((id, open))
+    }
+
+    /// The requests of `state` whose external effect has no known end.
+    async fn left_open(
+        endpoint: &Endpoint,
+        space: SpaceId,
+        state: &State,
+    ) -> Result<Vec<RequestId>> {
+        let runner = EffectRunner::new(endpoint.clone());
+        let mut open = Vec::new();
+        for entry in &state.outstanding {
+            if runner
+                .unreconciled_attempt(space, entry.request)
+                .await
+                .map_err(domain)?
+                .is_some()
+            {
+                open.push(entry.request);
+            }
+        }
+        Ok(open)
     }
 
     /// Forget an instance that no longer runs, so that no start of the daemon installs it again.

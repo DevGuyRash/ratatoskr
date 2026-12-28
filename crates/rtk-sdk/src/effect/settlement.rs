@@ -537,7 +537,7 @@ impl EffectRunner {
         let Some(attempt) = self.latest_attempt(space, request).await? else {
             return Ok(None);
         };
-        let Some((record, destination, generation)) = self
+        let Some((record, destinations, generation)) = self
             .endpoint
             .run(move |ctx| {
                 if !holds_reconcile(ctx, space)?
@@ -584,52 +584,55 @@ impl EffectRunner {
                         &target_key(space, a.executor, a.attempt_id),
                     )
                 };
-                let mut destination = own.or(target(r)?);
-                if destination.is_none() {
-                    // The holder may have stopped between the append and the
-                    // control. Borrow only the destination, never a send budget.
-                    for (_, prior) in ctx.tx.scan::<Signed<AttemptRecord>>(
-                        crate::evidence::ATTEMPT,
-                        effect.as_bytes(),
-                    )? {
-                        let a = &prior.statement;
-                        if a.request_id == request
-                            && a.effect_id == effect
-                            && a.effect_class == r.effect_class
-                            && a.args_commitment == r.args_commitment
-                            && crate::evidence::holds(ctx, space, a.attempt_id)?
-                            && let Some(found) = target(a)?
-                        {
-                            verify_stored_attempt(ctx, &prior)?;
-                            destination = Some(found);
-                            break;
-                        }
+                // The holder may have stopped between the append and the control, and any of
+                // them may have named a wrong one. The commitment below picks the right one.
+                // Borrow only the destination, never a send budget.
+                let mut destinations: Vec<_> = own.into_iter().chain(target(r)?).collect();
+                for (_, prior) in ctx
+                    .tx
+                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
+                {
+                    let a = &prior.statement;
+                    if a.request_id == request
+                        && a.effect_id == effect
+                        && a.effect_class == r.effect_class
+                        && a.args_commitment == r.args_commitment
+                        && crate::evidence::holds(ctx, space, a.attempt_id)?
+                        && let Some(found) = target(a)?
+                    {
+                        verify_stored_attempt(ctx, &prior)?;
+                        destinations.push(found);
                     }
                 }
-                let Some(destination) = destination else {
+                if destinations.is_empty() {
                     return Ok(None);
-                };
+                }
                 let generation =
                     crate::request::require(ctx.tx, space, request)?.last_generation(ctx.tx)?;
-                Ok(Some((record, destination, generation)))
+                Ok(Some((record, destinations, generation)))
             })
             .await?
         else {
             return Ok(None);
         };
-        let contract = ExtensionLookup::new(prefix, retention, destination);
         let key = self.effect_key(space, request).await?;
         let args = self.args(space, request).await?;
-        let expected = rtk_crypto::args_commitment(
-            &key,
-            &held.op,
-            args.as_slice(),
-            contract.target().as_str(),
-            &record.statement.effect_id,
-        )?;
-        if expected != record.statement.args_commitment.0 {
-            return Err(Outcome::PolicyDenied.into());
+        let mut matching = None;
+        for destination in destinations {
+            let contract = ExtensionLookup::new(prefix, retention, destination);
+            let commitment = rtk_crypto::args_commitment(
+                &key,
+                &held.op,
+                args.as_slice(),
+                contract.target().as_str(),
+                &record.statement.effect_id,
+            )?;
+            if commitment == record.statement.args_commitment.0 {
+                matching = Some(contract);
+                break;
+            }
         }
+        let contract = matching.ok_or(Outcome::PolicyDenied)?;
         if held
             .claim
             .is_none_or(|c| c.expires() <= self.endpoint.now())

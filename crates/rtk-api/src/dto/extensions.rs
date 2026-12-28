@@ -60,6 +60,12 @@ pub struct ExtensionRemoveRequest {
 pub struct ExtensionRemoval {
     #[schemars(with = "Via<RegistrationId>")]
     pub instance: RegistrationId,
+    /// Requests whose external call this device began and whose outcome it does not know. Another
+    /// device with the extension installed may still finish them.
+    #[schemars(with = "Vec<Via<RequestId>>")]
+    pub open_effects: Vec<RequestId>,
+    /// What to know about them. Absent where none is open.
+    pub warning: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

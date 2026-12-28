@@ -63,10 +63,20 @@ async fn run(
     let extensions = runtime.extensions()?;
     // Stopping one's own extension waits for nobody.
     if let Request::ExtRemove(input) = &request {
-        let instance = extensions
+        let (instance, open_effects) = extensions
             .remove(endpoint, runtime.sequencer(), input.space, &input.namespace)
             .await?;
-        return crate::api::completed(operation, dto::ExtensionRemoval { instance });
+        let warning = (!open_effects.is_empty()).then(|| {
+            "Calls of this extension are still open: nobody knows whether they took effect. This device sends nothing more for them. Another device that has the extension installed is not told of the removal and may still finish them. To prevent that, remove it there too.".to_owned()
+        });
+        return crate::api::completed(
+            operation,
+            dto::ExtensionRemoval {
+                instance,
+                open_effects,
+                warning,
+            },
+        );
     }
     let client = runtime.sequencer().await?;
     match request {
