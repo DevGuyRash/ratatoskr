@@ -502,10 +502,12 @@ async fn a_space_the_server_refuses_for_good_waits_alone_and_is_shown() {
         let other = EndpointRuntime::open_agent(&directory, owner, None);
         let other = other.await.unwrap();
         other.attach_with(owner).await.unwrap();
-        let template = owner.release_template(rtk_policy::SpaceTemplate::Team);
+        let template = owner.release_template(rtk_policy::SpaceTemplate::Direct);
+        let peer = rtk_types::PrincipalId::from_bytes([97; 16]);
+        let kind = rtk_sdk::SpaceKind::Direct { peer };
         let refused = owner
             .endpoint()
-            .create_space(template.unwrap(), rtk_sdk::SpaceKind::Group)
+            .create_space(template.unwrap(), kind)
             .await
             .unwrap();
         // Another identity has a space of this name there already.

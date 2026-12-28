@@ -5449,8 +5449,7 @@ where
         // Only the daemon knows whose link it is. It has sent nothing yet (§18.7).
         if operation == OperationId::Join
             && let Ok(body) = &result
-            && let Ok(mut value) = serde_json::from_slice::<Value>(body)
-            && value["reply"]["outcome"] == Outcome::CeremonyRequired.to_string()
+            && let Ok(value) = serde_json::from_slice::<Value>(body)
             && value["reply"]["reason"] == rtk_sdk::GUEST_ROUTE
         {
             if !cli.json {
@@ -5468,10 +5467,11 @@ where
                     }
                 }
             }
-            value["reply"]["reason"] = Value::from(format!(
+            let reason = format!(
                 "{} To agree, run rtk join again with --accept-disclosure.",
                 rtk_sdk::GUEST_ROUTE
-            ));
+            );
+            let value = reported(operation, Outcome::CeremonyRequired, Some(&reason));
             break Ok(vec![value.to_string().into_bytes()]);
         }
         break result.map(|body| vec![body]);

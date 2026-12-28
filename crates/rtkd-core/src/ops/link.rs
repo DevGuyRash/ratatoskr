@@ -463,10 +463,7 @@ pub(super) async fn join(
                 )
             })?;
         if !agreed {
-            return Err(Error::refused(
-                Outcome::CeremonyRequired,
-                rtk_sdk::GUEST_ROUTE,
-            ));
+            return Err(Error::refused(Outcome::PolicyDenied, rtk_sdk::GUEST_ROUTE));
         }
         crate::endpoint::pinned_network(parsed.destination(), broker.ca, broker.addresses, None)?
     };
