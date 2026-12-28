@@ -1106,7 +1106,7 @@ impl Endpoint {
             else {
                 return Ok(Err(Outcome::PolicyDenied));
             };
-            let mut marks = facts::marks(ctx.tx)?;
+            let mut marks = facts::stored_marks(ctx.tx)?;
             marks.kt = Some(rtk_proto::KtTreeHead {
                 tree_size: head.head().size,
                 root_hash: head.head().root,

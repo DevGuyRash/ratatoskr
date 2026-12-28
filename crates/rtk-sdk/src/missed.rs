@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_mls::Group;
-use rtk_proto::{Audience, ControlPayload, Payload, SignedHeader};
+use rtk_proto::{Audience, ControlPayload, Payload, Signed, SignedHeader};
 use rtk_types::{
     DeviceId, DurationMs, Kind, OpClass, Outcome, PrincipalId, RetentionClass, Seq, SpaceId,
     Timestamp,
@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use crate::endpoint::{Ctx, with_mls_read};
 use crate::outbox;
 use crate::receive::{self, MessageRecord, MessageStatus};
-use crate::space::{self, SpaceRecord, SpaceState};
+use crate::space::{self, PolicyStatement, SpacePolicy, SpaceRecord, SpaceState};
 use crate::state_control;
 use crate::store::{Tx, kind, seq_key};
 use crate::{Compose, Result, SdkError};
@@ -65,6 +65,8 @@ const MISSED: &str = "missed-control";
 const HOLE: &str = "missed-control-hole";
 /// The state as it was before the first of them that no commit followed yet, by space.
 const BEFORE: &str = "missed-control-before";
+/// The policy and its statement as they were before the first hole, by space, with where that hole is.
+const SHARED: &str = "missed-control-shared";
 /// When this device asked for copies, by space.
 const SEARCH: &str = "missed-control-search";
 /// How often this device was let in again here, and when it last was, by space.
@@ -257,6 +259,36 @@ fn gaps(tx: &Tx<'_>, space: SpaceId) -> Result<Gaps> {
 /// `unchecked` (§7.7) and its agents start nothing.
 pub(crate) fn hole(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Seq>> {
     tx.get(HOLE, space.as_bytes())
+}
+/// The last policy of `space` that this device shares with the others, with its statement, if it has a
+/// hole: what it holds since may rest on a change that lost against the missing one. A gap that is no
+/// hole changes nothing of that, because its sender could change nobody's rights. A device that was
+/// handed the hole knows of no such state.
+pub(crate) fn shared(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<Option<(SpacePolicy, Signed<PolicyStatement>)>> {
+    let shared: Option<Shared> = tx.get(SHARED, space.as_bytes())?;
+    Ok(shared.map(|(_, policy, statement)| (policy, statement)))
+}
+type Shared = (Seq, SpacePolicy, Signed<PolicyStatement>);
+/// `record` is the state right before the hole at `seq`. Nothing is kept where an earlier hole has one.
+fn share(tx: &Tx<'_>, record: &SpaceRecord, seq: Seq) -> Result<()> {
+    let key = record.space.as_bytes();
+    if tx.exists(SHARED, key)? {
+        return Ok(());
+    }
+    let shared: Shared = (seq, record.policy.clone(), record.policy_statement.clone());
+    tx.put(SHARED, key, &shared)
+}
+/// What the others hold is known here for longer now: forget the state from before a hole at `seq` or
+/// later, because the first hole that is left has another one before it ([`judge_again`]).
+fn shared_from(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
+    let shared: Option<Shared> = tx.get(SHARED, space.as_bytes())?;
+    match shared {
+        Some((at, ..)) if at >= seq => tx.delete(SHARED, space.as_bytes()),
+        _ => Ok(()),
+    }
 }
 /// Whether this device went on without a control of `space` that may have changed its state: what
 /// others do may rest on it, so nobody is accused. What somebody took back is no part of that state:
@@ -539,6 +571,7 @@ pub(crate) fn note(
     }
     ctx.tx.put(MISSED, &seq_key(space, seq), &gap)?;
     if hole && !behind {
+        share(ctx.tx, &record, seq)?;
         ctx.tx.put(HOLE, space.as_bytes(), &seq)?;
     }
     if hole || !received {
@@ -579,7 +612,10 @@ fn settle(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     }
     match first {
         Some(seq) => tx.put(HOLE, space.as_bytes(), &seq),
-        None => tx.delete(HOLE, space.as_bytes()),
+        None => {
+            tx.delete(SHARED, space.as_bytes())?;
+            tx.delete(HOLE, space.as_bytes())
+        }
     }
 }
 
@@ -678,7 +714,7 @@ pub(crate) fn replace(
     for of in [MISSED, GIVEN, ASKERS] {
         ctx.tx.delete_prefix(of, space.as_bytes())?;
     }
-    for of in [HOLE, BEFORE, SEARCH, BACK] {
+    for of in [HOLE, BEFORE, SHARED, SEARCH, BACK] {
         ctx.tx.delete(of, space.as_bytes())?;
     }
     match handed.more {
@@ -987,6 +1023,7 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
             return ctx.tx.put(MISSED, &key, &gap);
         };
         crate::newcomer::restore(ctx, space, &cut)?;
+        shared_from(ctx.tx, space, from)?;
         judge_again(ctx, space, from.0..seq.0)?;
         if !receive::take_copy(ctx, copy)? {
             // This device cannot judge it now either. What was there stays.
@@ -1020,6 +1057,9 @@ fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64
             let at = held.annotation.statement.delivered_at;
             gap.restricts = restricts(&record, gap.sender, at);
             ctx.tx.put(MISSED, &key, &gap)?;
+            if gap.takes_away && gap.restricts {
+                share(ctx.tx, &record, Seq(position))?;
+            }
         }
         if held.header.statement.kind != Kind::Control
             || matches!(held.status, MessageStatus::Commit | MessageStatus::Burned)
@@ -1045,7 +1085,10 @@ fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64
             (true, true) if judged.is_err() => continue,
             (true, true) => {}
             (true, false) if judged.is_err() => return Err(Outcome::PolicyInputStale.into()),
-            (false, true) => close(ctx.tx, space, Seq(position))?,
+            (false, true) => {
+                close(ctx.tx, space, Seq(position))?;
+                shared_from(ctx.tx, space, Seq(position))?;
+            }
             (_, false) => {}
         }
         let own = held.header.statement.sender_device == ctx.inner.device;

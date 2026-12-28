@@ -758,7 +758,8 @@ pub(crate) fn apply_grant_revocation(
         remember_revoked(ctx, new.into_iter().map(|id| (id, until)))?;
         current.policy.unsequenced.retain(|_, own| !own.is_empty());
     } else {
-        retire(ctx, &mut current.policy, named, at)?;
+        let ended = retire(&mut current.policy, named, at);
+        remember_revoked(ctx, ended.into_iter())?;
     }
     space::store(ctx.tx, &current)
 }
@@ -768,13 +769,14 @@ const LONGEST_TOKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(2
 
 /// End `grants` at `at`: their identifiers stay revoked in the space until no token they name can be
 /// live. There is always room, because they were reserved when the grant was sequenced
-/// ([`SpacePolicy::reserved`]): a tightening is never refused for a limit.
+/// ([`SpacePolicy::reserved`]): a tightening is never refused for a limit. That is all that is kept of
+/// a grant that ended because something else changed: where that change is undone, so is this. What
+/// somebody revoked is for the caller to remember, which gets the identifiers back.
 fn retire(
-    ctx: &Ctx<'_>,
     policy: &mut SpacePolicy,
     grants: Vec<Signed<GrantIssuance>>,
     at: Timestamp,
-) -> Result<()> {
+) -> Vec<(Vec<u8>, Timestamp)> {
     policy.forget_expired(at);
     let ended: Vec<_> = grants
         .into_iter()
@@ -785,13 +787,12 @@ fn retire(
         })
         .filter(|(_, expiry)| *expiry > at)
         .collect();
-    remember_revoked(ctx, ended.iter().cloned())?;
-    policy.revoked.extend(ended);
-    Ok(())
+    policy.revoked.extend(ended.iter().cloned());
+    ended
 }
 
-/// Remember revoked identifiers at this endpoint, where every boundary reads them beside the
-/// authority's revocation feed, until no token they name can be live.
+/// Remember identifiers that somebody revoked, this device or another in the log, until no token they
+/// name can be live. Every boundary reads them beside the authority's revocation feed.
 pub(crate) fn remember_revoked(
     ctx: &Ctx<'_>,
     ids: impl Iterator<Item = (Vec<u8>, Timestamp)>,
@@ -1146,7 +1147,7 @@ pub(crate) fn apply_role_edit(
     let roster = space::roster(ctx, space)?;
     let audit = check_role_edit(ctx, &record, &roster, edit, prior.as_ref(), &postures)?;
     // What an issuer stopped holding before this position (a role that expired) is cut first.
-    prune_grants(ctx, &mut record.policy, ctx.now)?;
+    prune_grants(&mut record.policy, ctx.now);
     keep_audit(ctx.tx, edit, &audit)?;
     ctx.tx.put(
         "role-binding-seq",
@@ -1171,7 +1172,7 @@ pub(crate) fn apply_role_edit(
     crate::mention::keep_holders(ctx.tx, space, &record.policy, &role)?;
     record.policy.departed.roles.remove(&role);
     record.policy.roles.insert(role, signed);
-    prune_grants(ctx, &mut record.policy, ctx.now)?;
+    prune_grants(&mut record.policy, ctx.now);
     space::store(ctx.tx, &record)?;
     Ok(match audit.kind() {
         rtk_policy::RoleEditKind::Tightening | rtk_policy::RoleEditKind::Noop => Effect::Bounded,
@@ -1183,7 +1184,7 @@ pub(crate) fn apply_role_edit(
 /// longer holds `grant:issue` and every right it granted at `at` is dropped, and its capability
 /// revoked, at this sequenced position at every member. A later loosening does not restore it;
 /// only a grant issued afterward has the loosened authority.
-pub(crate) fn prune_grants(ctx: &Ctx<'_>, policy: &mut SpacePolicy, at: Timestamp) -> Result<()> {
+pub(crate) fn prune_grants(policy: &mut SpacePolicy, at: Timestamp) {
     let mut kept = Vec::with_capacity(policy.grants.len());
     let mut ended = Vec::new();
     for signed in std::mem::take(&mut policy.grants) {
@@ -1197,7 +1198,7 @@ pub(crate) fn prune_grants(ctx: &Ctx<'_>, policy: &mut SpacePolicy, at: Timestam
         }
     }
     policy.grants = kept;
-    retire(ctx, policy, ended, at)
+    retire(policy, ended, at);
 }
 
 /// Every check a grant issuance must pass, at its issuer before it is queued and at every member
@@ -1498,11 +1499,18 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
     crate::join_link::verify_held(ctx, space, policy)
 }
 
-/// Whether the state `now` can have come from `last`, the one this device held in the same space
-/// when it stopped: nothing in it is older, and whoever signed a role or a policy new to this device
-/// held the right to, in `last` or by documents already accepted here. Grants are not asked for that:
-/// the members keep one whose issuer's right ran out, and it counts only while its issuer could give
-/// it ([`SpacePolicy::stands_behind`]).
+/// Whether the state `now` can have come from what this device knew of the same space when it stopped:
+/// nothing in it is older, and whoever signed a role or a policy new to this device held the right to,
+/// in a state it knew or by documents already accepted here. Grants are not asked for that: the members
+/// keep one whose issuer's right ran out, and it counts only while its issuer could give it
+/// ([`SpacePolicy::stands_behind`]). By the same rule a grant in `now` shows that whoever got it was
+/// entitled, if it is for the whole space and nobody took it back.
+///
+/// That is the state it `held`. Where it had a hole, it may have taken a change for valid that lost
+/// against the missing one, and what followed from that: a new authority generation, or that somebody's
+/// grants ended. So then what followed is compared with the last state it `shared` with the others
+/// ([`crate::missed::shared`]), and only what it read counts as held: a role, a snapshot or a policy may
+/// say something else under the number held here, and none may have a lower one.
 ///
 /// A device that returns to a space takes its state from one member. What the log would have shown
 /// it, who was entitled to each change, it cannot see any more, so this member could hand itself a
@@ -1510,10 +1518,26 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
 /// its holder) is refused as well: then the device stays stopped.
 pub(crate) fn continues(
     ctx: &Ctx<'_>,
-    (old, last): (&SpacePolicy, &Signed<space::PolicyStatement>),
+    shared: Option<(&SpacePolicy, &Signed<space::PolicyStatement>)>,
+    (held, read): (&SpacePolicy, &Signed<space::PolicyStatement>),
     (new, statement): (&SpacePolicy, &Signed<space::PolicyStatement>),
 ) -> Result<bool> {
     let at = ctx.now;
+    let (old, last) = shared.unwrap_or((held, read));
+    if new.generation < held.generation
+        || held.roles.iter().any(|(name, role)| {
+            new.roles
+                .get(name)
+                .is_none_or(|new| new.statement.version < role.statement.version)
+        })
+        || held.authority.iter().any(|(principal, snapshot)| {
+            new.authority
+                .get(principal)
+                .is_none_or(|new| new.statement.generation < snapshot.statement.generation)
+        })
+    {
+        return Ok(false);
+    }
     let newer = |old: Generation, new: Generation, same: bool| new > old || new == old && same;
     let ended = |id: &Vec<u8>| new.all_revoked().any(|(held, _)| held == id);
     if new.creator != old.creator
@@ -1541,29 +1565,51 @@ pub(crate) fn continues(
         return Ok(false);
     }
     // Nor may a departure be forgotten: what a member that left held by name would count again.
-    let gone = &old.departed;
-    if !gone.snapshots.iter().all(|principal| {
-        new.departed.snapshots.contains(principal)
-            || new.authority.get(principal) != old.authority.get(principal)
-    }) || !gone.roles.iter().all(|(role, left)| {
-        let kept = new.departed.roles.get(role);
-        new.roles.get(role) != old.roles.get(role)
-            || kept.is_some_and(|kept| kept.is_superset(left))
-    }) {
+    let remembers = |old: &SpacePolicy| {
+        old.departed.snapshots.iter().all(|principal| {
+            new.departed.snapshots.contains(principal)
+                || new.authority.get(principal) != old.authority.get(principal)
+        }) && old.departed.roles.iter().all(|(role, left)| {
+            let kept = new.departed.roles.get(role);
+            new.roles.get(role) != old.roles.get(role)
+                || kept.is_some_and(|kept| kept.is_superset(left))
+        })
+    };
+    if !remembers(old) || !remembers(held) {
         return Ok(false);
     }
     // Snapshots are the creator's alone, and were checked to be. Whoever joined since has a
     // member's default rights until a document says otherwise.
-    let mut known = old.clone();
-    known.authority = new.authority.clone();
-    for principal in new.rights.keys() {
-        arrived(&mut known, *principal, None);
-    }
-    let base = known.clone();
+    let base = |of: &SpacePolicy| {
+        let mut of = of.clone();
+        of.authority = new.authority.clone();
+        for principal in new.rights.keys() {
+            arrived(&mut of, *principal, None);
+        }
+        of
+    };
+    let bases = [base(old), base(held)];
+    let mut known = bases[0].clone();
+    // One that is revoked here, whatever the state says, shows nothing.
+    let revoked = crate::facts::marks_in(ctx, statement.statement.space)?.revoked;
+    let live = new.grants.iter().filter(|grant| {
+        let grant = &grant.statement;
+        !grant.revocation.iter().any(|id| {
+            ended(id) || revoked.contains(id) || old.all_revoked().any(|(held, _)| held == id)
+        }) && grant
+            .grants
+            .iter()
+            .all(|grant| grant.authority_generation >= new.authority_generation())
+    });
+    known.grants.extend(live.cloned());
     let mut roles: Vec<_> = new
         .roles
         .iter()
-        .filter(|(name, role)| old.roles.get(*name) != Some(role))
+        .filter(|(name, role)| {
+            ![old, held]
+                .iter()
+                .any(|of| of.roles.get(*name) == Some(role))
+        })
         .collect();
     loop {
         let before = roles.len();
@@ -1571,8 +1617,9 @@ pub(crate) fn continues(
             let edit = &role.statement;
             // A later document may have ended the right this one was written under.
             let right = edit.mutation.right();
-            let entitled = [&base, &known]
+            let entitled = bases
                 .iter()
+                .chain([&known])
                 .any(|state| state.holds_at(edit.editor, right, at));
             if entitled {
                 known.roles.insert((*name).clone(), (*role).clone());
@@ -1587,14 +1634,15 @@ pub(crate) fn continues(
         }
     }
     known.departed = new.departed.clone();
-    if statement != last {
+    if statement != last && statement != read {
         let device = statement.statement.creator_device;
         let author = crate::facts::principal_of(ctx.tx, device)?;
         let later = statement.statement.generation > last.statement.generation;
         if !later
             || !author.is_some_and(|author| {
-                [&base, &known]
+                bases
                     .iter()
+                    .chain([&known])
                     .any(|state| state.holds_at(author, "space:admin", at))
             })
         {
@@ -1877,12 +1925,11 @@ impl SpacePolicy {
 /// device leaves the table of members, the grants to it end, and what roles and an authority
 /// snapshot conferred on it by name lapses.
 pub(crate) fn follow_roster(
-    ctx: &Ctx<'_>,
     policy: &mut SpacePolicy,
     roster: &[DeviceCertificate],
     removes: &[DeviceCertificate],
     at: Timestamp,
-) -> Result<()> {
+) {
     policy.issuers.retain(|device, _| {
         roster.iter().any(|member| member.device == *device)
             && removes.iter().all(|removed| removed.device != *device)
@@ -1912,7 +1959,7 @@ pub(crate) fn follow_roster(
                         .is_none_or(|grantee| !left.contains(&grantee))
             });
     policy.grants = kept;
-    retire(ctx, policy, ended, at)
+    retire(policy, ended, at);
 }
 
 /// `principal` joins, with the rights a member has by default unless it is one already. With a

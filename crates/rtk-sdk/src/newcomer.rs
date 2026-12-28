@@ -516,7 +516,7 @@ pub(crate) fn epoch_started(
     {
         ctx.tx.delete(DOUBT, space.as_bytes())?;
     }
-    crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
+    crate::governance::follow_roster(&mut record.policy, &group.members, removes, at);
     space::store(ctx.tx, &record)?;
     crate::bridge_approval::follow(ctx, space, &group.members, (seq, at))?;
     crate::permission::follow_roster(ctx, space, own, &group.members, removes, at)?;
@@ -748,8 +748,12 @@ pub(crate) fn accept(
     // the log shows it, this device goes on keeping to the stops it knew.
     let mut stops = BTreeMap::new();
     if let Some(held) = held {
+        let shared = missed::shared(ctx.tx, space)?;
         if !crate::governance::continues(
             ctx,
+            shared
+                .as_ref()
+                .map(|(policy, statement)| (policy, statement)),
             (&held.policy, &held.policy_statement),
             (&state.policy, &state.statement),
         )? {
@@ -791,8 +795,6 @@ pub(crate) fn accept(
         }
         crate::let_in::bind(ctx.tx, space, device, binding)?;
     }
-    let revoked = state.policy.all_revoked();
-    crate::governance::remember_revoked(ctx, revoked.map(|(id, until)| (id.clone(), *until)))?;
     #[cfg(feature = "calls")]
     crate::calls::snapshot::install(ctx, space, state.calls.as_deref(), &group)?;
     for of in [ADMISSION, ASKERS, WAITING] {
@@ -1254,7 +1256,11 @@ fn falsified(ctx: &Ctx<'_>, space: SpaceId, mut state: State) -> Result<State> {
         state.andons.clear();
     }
     for (name, role) in lie.roles {
-        state.audits.remove(&name);
+        // It hands over the record of that very version, if it holds one.
+        match crate::governance::audit(ctx.tx, &role.statement)? {
+            Some(audit) => state.audits.insert(name.clone(), audit),
+            None => state.audits.remove(&name),
+        };
         state.policy.roles.insert(name, role);
     }
     #[cfg(feature = "calls")]
