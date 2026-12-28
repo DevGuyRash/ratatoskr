@@ -7446,14 +7446,17 @@ async fn a_grant_in_the_handed_state_shows_who_was_entitled() {
 /// Whoever could create roles cannot hand Carol one that they gave themself after somebody took
 /// that back: Alice took them out of the role that let them, denied them the right, revoked the grant, or
 /// replaced the authority it was given under, and Carol read it. That she missed something before that is no
-/// matter. Of a replacement she did not read, the role itself says that it is newer than the grant.
+/// matter, nor that they say something else about the place of the replacement, or that the role was changed
+/// once more. Of a replacement she did not read, the role itself says that it is newer than the grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_taken_back_entitles_nobody() {
     // Under which generation of the space's authority they give it to themself.
     for (seed, how, generation) in [
         (12_421, "replaced", 2),
         (12_431, "replaced", 1),
+        (12_461, "replaced elsewhere", 1),
         (12_441, "replaced unheard", 2),
+        (12_471, "role changed again", 1),
         (12_411, "role", 1),
         (12_381, "denied", 1),
         (12_371, "revoked", 1),
@@ -7469,7 +7472,7 @@ async fn what_was_taken_back_entitles_nobody() {
         common::confirm_growth(&t.bob, t.space).await;
         let makers = |version, holders: &[_]| write("makers", version, &["role:create"], holders);
         let mut grant = None;
-        if how == "role" {
+        if how.starts_with("role") {
             let makers = makers(0, &[t.bob.principal]);
             t.role(RoleMutation::Create, makers, &all).await;
         } else {
@@ -7479,17 +7482,22 @@ async fn what_was_taken_back_entitles_nobody() {
         c.close().await;
         let unheard = write("unheard", 0, &["send"], &[t.alice.principal]);
         t.role(RoleMutation::Create, unheard, &all).await;
-        let mut missing = t.info_cursor(&t.alice).await;
+        let mut missing = vec![t.info_cursor(&t.alice).await];
         if how.starts_with("replaced") {
             let hire = write("hire", 1, &["invite"], &[t.bob.principal]);
             t.role(RoleMutation::ReplaceAuthority, hire, &all).await;
             if how == "replaced unheard" {
                 let next = write("unheard", 1, &["send"], &[t.alice.principal]);
-                missing = t.info_cursor(&t.alice).await;
+                missing = vec![t.info_cursor(&t.alice).await];
                 t.role(RoleMutation::Edit, next, &all).await;
             }
-        } else if how == "role" {
+        } else if how.starts_with("role") {
             t.role(RoleMutation::Edit, makers(1, &[]), &all).await;
+            if how == "role changed again" {
+                let alice = makers(2, &[t.alice.principal]);
+                t.role(RoleMutation::Edit, alice, &all).await;
+                missing.push(t.info_cursor(&t.alice).await);
+            }
         } else if how == "revoked" {
             let endpoint = &t.alice.endpoint;
             endpoint
@@ -7508,10 +7516,10 @@ async fn what_was_taken_back_entitles_nobody() {
                 .unwrap();
         }
         eventually(&t.alice.endpoint, || async {
-            t.info_cursor(&t.alice).await > missing
+            t.info_cursor(&t.alice).await > missing[0]
         })
         .await;
-        deliver_altered(&t, &carol, &[missing], withhold).await;
+        deliver_altered(&t, &carol, &missing, withhold).await;
         let (dave, d) = person(&t, seed + 3, &[&t.alice, &t.bob, &carol]).await;
         t.admit(&dave).await;
         let c = t.connect(&carol).await;
@@ -7520,7 +7528,8 @@ async fn what_was_taken_back_entitles_nobody() {
         let mut own = role_edit(&t, "own", &t.bob, &t.bob);
         own.authority_generation = Generation(generation);
         let own = Signed::sign(own, &device_key(&t.bob)).unwrap();
-        let lie = false_roles(BTreeMap::from([("own".to_owned(), own)]));
+        let mut lie = false_roles(BTreeMap::from([("own".to_owned(), own)]));
+        lie.replaced_at = (how == "replaced elsewhere").then_some(Seq(1));
         t.bob.endpoint.falsify_state(t.space, lie).await.unwrap();
         let welcome = returning(&t, &carol, (&t.bob, t.b.as_ref().unwrap())).await;
         let refused = carol.endpoint.accept_welcome(welcome).await.unwrap_err();

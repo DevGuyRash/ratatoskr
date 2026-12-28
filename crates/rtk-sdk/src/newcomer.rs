@@ -1247,6 +1247,9 @@ pub struct FalseState {
     /// What it says that it went on without, in place of the truth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gaps: Option<BTreeSet<Seq>>,
+    /// Where it says that the authority in force was replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_at: Option<Seq>,
     /// A speaking policy put in place of the held one.
     #[cfg(feature = "calls")]
     pub speaking: Option<crate::calls::SpeakingPolicy>,
@@ -1266,6 +1269,9 @@ fn falsified(ctx: &Ctx<'_>, space: SpaceId, mut state: State) -> Result<State> {
             None => state.audits.remove(&name),
         };
         state.policy.roles.insert(name, role);
+    }
+    if let (Some(at), Some(replaced)) = (lie.replaced_at, &mut state.policy.replacement) {
+        replaced.since = at;
     }
     #[cfg(feature = "calls")]
     if let Some(policy) = lie.speaking {

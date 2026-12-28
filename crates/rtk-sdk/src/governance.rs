@@ -1537,9 +1537,9 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
 ///
 /// That is the state it `held`. Where it had a hole, it may have taken a change for valid that lost
 /// against the missing one, and what followed from that: a new authority generation, or that somebody's
-/// grants ended. So then what followed is compared with the last state it `shared` with the others
-/// ([`crate::missed::shared`]), and only what it read counts as held: a role, a snapshot or a policy may
-/// say something else under the number held here, and none may have a lower one.
+/// grants ended. So `now` may refute what is held, by other content under the same number, though never by
+/// a lower one. Then the last state that the device `shared` with the others counts in its place
+/// ([`crate::missed::shared`]).
 ///
 /// A device that returns to a space takes its state from one member. What the log would have shown
 /// it, who was entitled to each change, it cannot see any more, so this member could hand itself a
@@ -1625,41 +1625,40 @@ pub(crate) fn continues(
         stands(grant)
             && grants.all(|grant| grant.authority_generation >= new.authority_generation())
     };
-    // What this device read of the new state counts in each candidate: a right that it read somebody lose
-    // entitles them to nothing, and one that it read somebody get may explain what it missed.
-    let (read_here, mut roles): (Vec<_>, Vec<_>) = new.roles.iter().partition(|(name, role)| {
-        [old, held]
-            .iter()
-            .any(|of| of.roles.get(*name) == Some(*role))
-    });
-    let candidate = |of: &SpacePolicy| -> Result<SpaceRecord> {
-        let mut record = space::load(ctx.tx, statement.statement.space)?;
-        record.policy = of.clone();
-        record.policy.authority = new.authority.clone();
-        for principal in new.rights.keys() {
-            arrived(&mut record.policy, *principal, None);
+    // What this device holds counts, unless the new state refutes it: a role of the same version with other
+    // content was an edit that lost. Then the shared one counts. A grant that such an edit ended here needs
+    // no such step, because the new state still has it.
+    let mut base = space::load(ctx.tx, statement.statement.space)?;
+    base.policy = held.clone();
+    for (name, role) in &held.roles {
+        let new = new.roles.get(name);
+        if new == Some(role) || new.is_none_or(|new| new.statement.version > role.statement.version)
+        {
+            continue;
         }
-        for (name, role) in &read_here {
-            record.policy.roles.insert((*name).clone(), (*role).clone());
+        base.policy.roles.remove(name);
+        if let Some(role) = old.roles.get(name) {
+            base.policy.roles.insert(name.clone(), role.clone());
+            let left = old.departed.roles.get(name).into_iter().flatten();
+            let known = base.policy.departed.roles.entry(name.clone()).or_default();
+            known.extend(left);
         }
-        record.policy.grants.retain(stands);
-        let grants = new.grants.iter().filter(given);
-        record.policy.grants.extend(grants.cloned());
-        Ok(record)
-    };
-    // The authority generation that this device read of the new state. No older grant counts any more.
-    let replaced = [old, held]
-        .iter()
-        .any(|of| of.replacement == new.replacement);
-    let current = if replaced {
-        new.authority_generation()
-    } else {
-        old.authority_generation()
-    };
+    }
+    base.policy.authority = new.authority.clone();
+    for principal in new.rights.keys() {
+        arrived(&mut base.policy, *principal, None);
+    }
+    base.policy.grants.retain(stands);
+    let grants = new.grants.iter().filter(given);
+    base.policy.grants.extend(grants.cloned());
+    // No older grant counts any more.
+    let current = held.authority_generation().min(new.authority_generation());
     // Somebody may have been entitled by what counted before, or by what counts now: a later document may
-    // have ended the right an earlier one was written under. The last of these is what is shown so far.
-    let mut states = [candidate(old)?, candidate(held)?, candidate(old)?];
-    let entitled = |states: &mut [SpaceRecord; 3], principal, right, under: Generation| {
+    // have ended the right an earlier one was written under. The second of these is what is shown so far.
+    let mut states = [base.clone(), base];
+    let mut roles: Vec<_> = new.roles.iter().collect();
+    roles.retain(|(name, role)| held.roles.get(*name) != Some(*role));
+    let entitled = |states: &mut [SpaceRecord; 2], principal, right, under: Generation| {
         let right = Right::new(right).map_err(|_| Outcome::Malformed)?;
         for state in states {
             state.policy.replacement = Some(Replacement {
@@ -1684,7 +1683,7 @@ pub(crate) fn continues(
                 under = Generation(under.0.saturating_sub(1));
             }
             if entitled(&mut states, edit.editor, edit.mutation.right(), under)? {
-                let shown = &mut states[2].policy.roles;
+                let shown = &mut states[1].policy.roles;
                 shown.insert((*name).clone(), (*role).clone());
             } else {
                 left.push((*name, *role));
@@ -1695,7 +1694,7 @@ pub(crate) fn continues(
         }
         roles = left;
     }
-    states[2].policy.departed = new.departed.clone();
+    states[1].policy.departed = new.departed.clone();
     if statement != last && statement != read {
         let device = statement.statement.creator_device;
         let later = statement.statement.generation > last.statement.generation;
