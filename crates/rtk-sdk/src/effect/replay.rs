@@ -336,7 +336,7 @@ fn purge(ctx: &Ctx<'_>, request: &[u8]) -> Result<()> {
             if !window.ended(ctx)? {
                 continue;
             }
-            crate::outbox::burn_derived_draft(ctx, id)?;
+            crate::outbox::burn_draft(ctx, id)?;
             crate::outbox::forget_body(ctx.tx, id.key())?;
             if let Some(mut entry) = crate::outbox::load(ctx.tx, id)?
                 && let crate::outbox::EntryState::Prepared { mls, .. } = &mut entry.state

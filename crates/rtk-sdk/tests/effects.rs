@@ -2073,7 +2073,8 @@ async fn an_older_outcome_does_not_repeat_or_settle_the_latest_attempt() {
                 executor: attempt.executor,
                 time: t.clock.now(),
                 status,
-                details_seq: None,
+                // Its sealed details have not come here.
+                details_seq: Some(rtk_types::Seq(999)),
                 disclosure_state: None,
             };
             let outcome = rtk_proto::Signed::sign(outcome, &key).unwrap();
@@ -8052,7 +8053,8 @@ async fn a_late_success_of_an_earlier_attempt_is_not_reported_as_a_failure() {
         executor: first.executor,
         time: t.clock.now(),
         status: rtk_proto::OutcomeStatus::Done,
-        details_seq: None,
+        // Its sealed details have not come here.
+        details_seq: Some(rtk_types::Seq(999)),
         disclosure_state: None,
     };
     let outcome = rtk_proto::Signed::sign(outcome, &key).unwrap();

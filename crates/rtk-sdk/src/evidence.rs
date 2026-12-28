@@ -3,7 +3,7 @@ use crate::endpoint::{Ctx, Endpoint};
 use crate::{Result, SdkError};
 pub use rtk_broker::endpoint_evidence::EvidenceHead;
 use rtk_proto::{EvidenceEvent, JournalEntry, JournalHead, Scope, Signed};
-use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SpaceId, UnknownReason};
+use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp, UnknownReason};
 
 pub(crate) type ReplayLocks = crate::endpoint::SharedLocks<SpaceId>;
 
