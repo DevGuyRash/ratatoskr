@@ -114,7 +114,7 @@ The PRD left these open, or a choice had to be made before the owner could be as
 
 ## Not proven yet
 
-- **Agent journeys (§17.4).** The [standing suite](../crates/rtk-e2e/README.md#scripted-agent-qualification) publishes the tested list and missing cases. A complete CI pass remains unverified. R1 needs the successful gateway handle journey in addition to the local refusal. No hosted tool has qualified. [First use](../crates/rtk-e2e/tests/first_use.rs) exercises shared-account confirmation on a Unix pseudo-terminal. These process tests run separately from `rtk rehearse`, whose scope notice goes to stderr with `--json`. The full native takeover and restore matrix remains unproven.
+- **Agent journeys (§17.4).** The [standing suite](../crates/rtk-e2e/README.md#scripted-agent-qualification) publishes the tested list and missing cases. A complete CI pass remains unverified. R1 remains unproven until the installed gateway brings the missing `standalone_gateway_with_handle::sqlite` test. No hosted tool has qualified. [First use](../crates/rtk-e2e/tests/first_use.rs) exercises shared-account confirmation on a Unix pseudo-terminal. These process tests run separately from `rtk rehearse`, whose scope notice goes to stderr with `--json`. The full native takeover and restore matrix remains unproven.
 - **Guarantees without runtime observations (§3.9, §21.1, §21.5).** The [shared observations](../crates/rtk-sdk/src/security_answers.rs) supply no live condition or bound measurements for `confidentiality`, `authenticity`, `completeness`, `secrets-containment`, `secrets-opacity-mediated-bearer-read-twin-gated`, `secrets-opacity-mediated-bearer-write-or-twinless-read`, `secrets-opacity-pass-through`, `secrets-shared-basis`, `locators`, `non-discoverability`, `effects`, `authority-journal`, `receipts`, `budgets-cost-14-3`, `exposure`, `human-ceremonies`, `wake` or `metadata`. Tests inject failures for these promises. “Not established” means evidence is missing. An empty list of observed violations does not show that the promises hold.
 
 
@@ -533,6 +533,8 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 ## Webhooks
 
 - **Delivery to a real destination** has not been tried. The [journeys](../crates/rtkd-core/tests/webhooks.rs) use receivers on the same machine.
+- **W6 p99 comparison.** With 1,200 loaded and 2,400 idle sends, even unchanged latency may rarely yield a ratio interval wholly within 0.95–1.05. Check precision against measured variation on the reference host.
+
 - **W6 sequencing under ping load remains unmeasured.** The [workload](../crates/rtk-e2e/README.md#w6-evidence-cost-by-inspection) registers and verifies real broker pings. Each attempt journals twice while holding primary storage during each commit. Measure acceptance under that contention on the reference host.
 - **Shared secrets need a separated custodian** (PRD §17.3, §7.11). A `compat-hmac` secret and a symmetric or GitHub ingest secret are S2 uses, which an ordinary install refuses. Such an install can use `ed25519` or a ping. A provider that issues its secret itself and takes none cannot use ingest that ends at the host; it uses I-1.
 - **During a long outage of the broker** (PRD §3.9) events of a provider that shares a secret are answered `503`, because the custodian uses no secret on old revocations. GitHub does not repeat a failed delivery by itself. *By hand:* redeliver it in the webhook's settings.
