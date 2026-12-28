@@ -1,5 +1,4 @@
-//! What a withdrawn `consent.manifest` still leaves (PRD §12.9, §23.4). Each case also runs
-//! without the withdrawal, as a control.
+//! Own posture and derivative decisions after withdrawal of `consent.manifest` (PRD §12.9, §23.4).
 mod common;
 use common::{Member, WAIT, eventually, introduce, join, system_pki};
 use rtk_policy::SpaceTemplate;
@@ -51,6 +50,12 @@ async fn agent_in_a_forum(withdraw: bool, seed: u64) {
         .unwrap();
     join(&pki, &alice, &a, &agent, space).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    // The first attempt tells an agent the forum is public (§6.2).
+    let warning = agent
+        .endpoint
+        .send_text(space, thread, "first attempt".into())
+        .await;
+    assert!(matches!(warning, Err(rtk_sdk::SdkError::SpaceIsPublic)));
     let id = agent
         .endpoint
         .send_text(space, thread, "before".into())
@@ -186,6 +191,20 @@ async fn queued_refusal(withdraw: bool, seed: u64) {
         (sent.map(drop).map_err(|error| error.outcome()), value),
         (Ok(()), Some(DerivativeValue::Deny))
     );
+    // A reader that has not heard of the withdrawal sees the actual publication.
+    let records = endpoint
+        .control_records(
+            space,
+            "rtk-sdk.derivative-consent".into(),
+            rtk_types::Seq(0),
+            8,
+        )
+        .await
+        .unwrap();
+    let sent: rtk_policy::ConsentProjection =
+        rtk_codec::from_slice(&records.last().unwrap().body).unwrap();
+    assert_eq!(sent.value, DerivativeValue::Deny);
+    assert_eq!(sent.bridge_attachments.contains(&BRIDGE), !withdraw);
     client.close().await;
 }
 
