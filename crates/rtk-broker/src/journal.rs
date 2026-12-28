@@ -1261,8 +1261,9 @@ where
                         continue;
                     }
                     // The primary applies them once its marks are journaled. A start that stops
-                    // before that finds the return open again.
-                    head if records && partner_return => {
+                    // before that finds the return open again. While nobody knows how far the
+                    // return came, applying them could close it without its marks.
+                    head if records && (partner_return || step.is_err()) => {
                         inspect_journal(journal, scope, applied, head.copied().flatten()).await
                     }
                     Some(Some(head)) => self.repair_scope(kind, scope, Some(*head)).await,
