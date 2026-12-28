@@ -1448,7 +1448,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
     }
     succession::send_after_growth(&a, &ka, alice.device, name, "agreed stretch").await;
     receives(&b, "agreed stretch").await;
-    let last = dropbox::search(&b, space, "agreed stretch").await[0]
+    let marker = dropbox::search(&b, space, "agreed stretch").await[0]
         .message
         .seq;
     if let Some(member) = &mut absent {
@@ -1467,7 +1467,15 @@ async fn fresh_journey(env: Env, loss: Loss) {
     if different {
         drop(a.process.take());
         drop(old);
-        old = earlier_ending(&env, &remote, absent.as_mut().unwrap(), &mut b, space, last).await;
+        old = earlier_ending(
+            &env,
+            &remote,
+            absent.as_mut().unwrap(),
+            &mut b,
+            space,
+            marker,
+        )
+        .await;
         a.restart().await;
     }
     if !team {
@@ -1490,21 +1498,35 @@ async fn fresh_journey(env: Env, loss: Loss) {
     let omitted = dropbox::search(&a, space, "missing end").await[0]
         .message
         .seq;
-    assert!(omitted > last);
+    assert!(omitted > marker);
     succession::wait_for_audit(&state, space).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
     succession::separate_home(&env, &state).await;
     b.restart().await;
-    if different {
+    // A control can follow the last chat message before the voter stops.
+    // Read the saved cursor while the broker is gone. In the fork fixture
+    // both voters saw a different message immediately after the marker.
+    let last = if different {
         assert_eq!(
             dropbox::search(&b, space, "other ending").await[0]
                 .message
                 .seq,
             omitted
         );
-    }
+        marker
+    } else {
+        let saved = completed(
+            b.call::<ops::Checkpoint>(&rtk_api::dto::CheckpointRequest { space })
+                .await,
+        );
+        saved.checkpoint.decode().unwrap().statement.position
+    };
+    assert!(
+        marker <= last && last < omitted,
+        "{marker:?} {last:?} {omitted:?}"
+    );
     let (_, offer) = a
         .cli(
             &[
@@ -1518,6 +1540,8 @@ async fn fresh_journey(env: Env, loss: Loss) {
             None,
         )
         .await;
+    let end = offer["through"].as_u64().unwrap();
+    assert!(end >= omitted.0);
     let observe = json!({"step":"history","offer":offer["offer"]});
     let left = recovery_step(&a, observe.clone()).await;
     let right = recovery_step(&b, observe).await;
@@ -1578,9 +1602,15 @@ async fn fresh_journey(env: Env, loss: Loss) {
                 "{words}"
             );
         }
-        assert!(words.contains(&format!("through {}", last.0)), "{words}");
         assert!(
-            words.contains(&format!("{} through {}", last.0 + 1, omitted.0)),
+            words.contains(&format!("common history through {}", last.0)),
+            "{words}"
+        );
+        assert!(
+            words.contains(&format!(
+                "Leave out positions {} through {end}.",
+                last.0 + 1
+            )),
             "{words}"
         );
         person.restart().await;
@@ -1636,6 +1666,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
             .await;
         assert_eq!(verified["destination"], next, "{verified}");
         assert_eq!(verified["through"], last.0);
+        assert_eq!(verified["end"], end);
         assert_eq!(verified["installed"], false);
         assert_eq!(
             verified["fork"],
@@ -1797,7 +1828,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
         )
         .await;
         assert_eq!(common["items"][0]["message"]["space"], name, "{common}");
-        assert_eq!(common["items"][0]["message"]["seq"], last.0);
+        assert_eq!(common["items"][0]["message"]["seq"], marker.0);
         for omitted in ["missing end", "other ending"] {
             let found = done(person, &["message", "search", "--args", &search(omitted)]).await;
             assert_eq!(found["items"], json!([]), "{found}");
@@ -1833,7 +1864,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
         assert_eq!(history["source"], name);
         assert_eq!(history["agreed"], last.0);
         let refs = history["carried"].as_array().unwrap();
-        assert!(refs.iter().any(|r| r["seq"] == last.0));
+        assert!(refs.iter().any(|r| r["seq"] == marker.0));
         assert!(
             refs.iter()
                 .all(|r| r["space"] == name && r["seq"].as_u64().unwrap() <= last.0)

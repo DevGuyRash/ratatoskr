@@ -3210,6 +3210,19 @@ async fn a_fresh_appointment_with_a_missing_outside_receipt_cannot_justify_repea
     .await;
 }
 
+// A live preflight waits for the receiver to apply the sequencer's
+// current head. Only the read may repeat, never the grant or the effect.
+async fn catch_up(executor: &Endpoint) {
+    let preview = PreflightRequest {
+        action: PreflightAction::Request(send_request(executor.space, executor.thread, 77)),
+        cached_only: false,
+    };
+    succession::until("the executor has the current group history", async || {
+        !completed(executor.daemon.call::<ops::Preflight>(&preview).await).cached_only
+    })
+    .await;
+}
+
 async fn interrupted_extension(
     backend: common::Backend,
     fresh: bool,
@@ -3263,16 +3276,7 @@ async fn interrupted_extension(
         daemon,
     };
     // Creation can finish before the receiver applies the founding policy.
-    // A live preflight waits for this group's cursor. Retry only the read,
-    // never the authority change or the outside action.
-    let preview = PreflightRequest {
-        action: PreflightAction::Request(send_request(space, e.thread, 10)),
-        cached_only: false,
-    };
-    succession::until("the creator has the current group policy", async || {
-        !completed(e.daemon.call::<ops::Preflight>(&preview).await).cached_only
-    })
-    .await;
+    catch_up(&e).await;
     e.authorize(&[
         "test:run",
         "ext:install",
@@ -3327,6 +3331,10 @@ async fn interrupted_extension(
                 if let Some((signer, device)) = &last_writer {
                     succession::send_after_growth(&people[0], signer, *device, &name, "call in progress").await;
                     succession::receives(&k.e.daemon, "call in progress").await;
+                } else {
+                    // The broker accepted the attempt controls before the call,
+                    // but this sole voter also needs to have read them all.
+                    catch_up(&k.e).await;
                 }
                 k.e.daemon.process.as_ref().unwrap().signal(nix::sys::signal::Signal::SIGKILL);
             } => {}
