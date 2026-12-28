@@ -658,7 +658,12 @@ fn ask_again(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Option<InboxState>
             return Ok(Some(InboxState::Pending));
         }
     }
-    let outcome = Outcome::EpochStale;
+    // Asked again, an effect outside is another one with another key, and this device cannot say what others
+    // did. So nobody is told to ask for one again (§10.3).
+    let outcome = match crate::effect::acts_outside(ctx, &held) {
+        true => Outcome::OutcomeUnknown { reason: None },
+        false => Outcome::EpochStale,
+    };
     let own = held
         .claim
         .filter(|claim| claim.device == ctx.inner.device && claim.expires() > ctx.now);
@@ -685,9 +690,9 @@ fn ask_again(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Option<InboxState>
         None => false,
     };
     if !ended {
-        receive::queue_denial(ctx.tx, message, outcome.clone())?;
+        receive::queue_denial(ctx.tx, message, outcome)?;
     }
-    Ok(Some(InboxState::Held(outcome)))
+    Ok(Some(InboxState::Held(Outcome::EpochStale)))
 }
 /// The request in `entry` where it has to be asked again and something could still come of it.
 fn to_ask_again(

@@ -124,10 +124,6 @@ impl RequestLifecycle {
     pub const fn closed_at(&self) -> Option<Timestamp> {
         self.closed_at
     }
-    /// Why it closed, unless it was redriven since.
-    pub const fn close_reason(&self) -> Option<CloseReason> {
-        self.close_reason
-    }
     pub const fn accepted(&self) -> bool {
         self.acceptance.is_some()
     }

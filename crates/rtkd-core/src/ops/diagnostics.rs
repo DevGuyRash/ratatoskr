@@ -1158,22 +1158,11 @@ async fn explain_endpoint(
         let mut meaning = String::from(
             "The server says that a recipient's device refused this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names.",
         );
-        if outcome == Outcome::EpochStale {
-            meaning.push_str(" That device was let into the space again and may have missed that somebody restricted or withdrew what was asked before, so it does not begin. It cannot speak for others.");
-            // The refusal alone does not say whether somebody else began.
-            let request = match request_target {
-                Some(request) => endpoint
-                    .request_snapshot(message.space, request)
-                    .await
-                    .map_err(domain)?,
-                None => None,
-            };
-            meaning.push_str(match request.and_then(|request| request.outcome) {
-                Some(Outcome::EpochStale) => " Nothing began outside. Submit the request again with a new key. If it is still open, cancel it first, because somebody else may take it.",
-                Some(Outcome::OutcomeUnknown { .. }) => " Whether somebody else began outside is not known yet. Cancel the request or wait for its deadline, and submit it again only once `rtk request get` says `epoch-stale`.",
-                _ => " `rtk request get` shows what became of the request.",
-            });
-        }
+        meaning.push_str(match outcome {
+            Outcome::EpochStale => " That device was let into the space again and may have missed that somebody restricted or withdrew what was asked before, so it does not begin. Cancel the request, because somebody else may still take it, and submit it again with a new key.",
+            Outcome::OutcomeUnknown { .. } => " That device does not take the request up, for example because it was let into the space again, and whether anybody acted on it is not known. Do not submit it again: cancel it or wait for its deadline, and have a person confirm with `rtk reconcile` whether it was done.",
+            _ => "",
+        });
         denials.push(rtk_api::dto::DenialTrace {
             retry_after: None,
             outcome,

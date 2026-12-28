@@ -2167,12 +2167,13 @@ impl Endpoint {
             let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
             lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
             crate::safety::retire(ctx, space, &lifecycle)?;
-            // Until somebody takes the request, an executor's refusal is what became of it.
-            let open = record.claim.is_none() && record.result.is_none();
+            // While nobody has the request, an executor's refusal is what became of it.
+            let taken = record.claim.is_some_and(|claim| claim.expires() > ctx.now);
+            let open = !taken && record.result.is_none();
             let last_generation = record.last_generation(ctx.tx)?;
             let mut outcome = lifecycle.outcome_at(ctx.now);
             if open && outcome == Some(Outcome::DurablyQueued) {
-                if last_generation != Generation(0) {
+                if record.claim.is_none() && last_generation != Generation(0) {
                     outcome = Some(Outcome::DeclinedByExecutor);
                 }
                 if record.requester == ctx.principal()? {
@@ -2180,10 +2181,16 @@ impl Endpoint {
                     // Only the ordered history establishes closure and authorizes erasure.
                     outcome = crate::client::denial(ctx.tx, record.message())?
                         .filter(|o| *o != Outcome::NoWillingExecutor)
+                        // Of those that came before somebody took it, only that of a device that was let
+                        // in again still counts: it asks whoever asked to do something.
+                        .filter(|o| {
+                            let returned =
+                                matches!(o, Outcome::EpochStale | Outcome::OutcomeUnknown { .. });
+                            record.claim.is_none() || returned
+                        })
                         .or(outcome);
                 }
             }
-            outcome = crate::effect::asked_anew(ctx, &record, &lifecycle)?.or(outcome);
             Ok(Some(RequestSnapshot {
                 space: record.space,
                 message: record.message(),
