@@ -528,6 +528,49 @@ async fn a_once_link_is_redeemed_by_exactly_one_post_and_never_by_a_get() {
     shutdown(world).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_link_can_still_be_ended() {
+    let world = world().await;
+    let made = made(
+        &world,
+        LinkLevel::L1,
+        rtk_links::RetrievalMode::Repeatable,
+        None,
+    )
+    .await;
+    let endpoint = &world.alice.endpoint;
+    let id: rtk_types::CapabilityId = "link.l1".parse().unwrap();
+    endpoint
+        .withdraw_capability(
+            rtk_proto::Signed::sign(
+                rtk_policy::CapabilityWithdrawal {
+                    capability: id.clone(),
+                    withdrawn_at: world.pki.now(),
+                    reason: "withdrawn".into(),
+                },
+                &world.pki.release,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(endpoint.link_credential(made.prepared.link).await, Err(error)
+        if error.outcome() == Outcome::CapabilityWithdrawn { id })
+    );
+    // A new session no longer offers L1. Revocation still checks the owner.
+    world.client.stop().await.unwrap();
+    let client = connect(&world, &world.alice);
+    client.connected(WAIT).await.unwrap();
+    client
+        .revoke_link(made.space, made.prepared.link)
+        .await
+        .unwrap();
+    assert!(!world.serving(&made).await);
+    client.close().await;
+    shutdown(world).await;
+}
+
 /// L2 (§13.4): the passphrase layer is inside the identity layer and the passphrase never
 /// leaves the client, so without it the fragment key alone opens nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3779,6 +3822,26 @@ async fn community_only_lists_after_the_signed_join_key_is_available() {
         cards
     );
     shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_a_first_policy_is_not_a_queued_handle() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    // A local space whose publication has not reached the broker.
+    let space = endpoint
+        .create_space(world.pki.template(SpaceTemplate::Paste), SpaceKind::Group)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(40),
+        world.client.ensure_admission_key(space),
+    )
+    .await
+    .expect("bounded wait");
+    let outcome = result.unwrap_err().outcome();
+    shutdown(world).await;
+    assert_eq!(outcome, Outcome::TimedOut);
 }
 
 /// §13.9: the daemon looks after admission keys every other second, whatever else goes on. Wherever

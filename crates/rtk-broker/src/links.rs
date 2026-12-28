@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
-/// not negotiate a level cannot create or manage links of it.
+/// not negotiate a level can only end serving of links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
 const OPS: [&str; 11] = [
     endpoint::CREATE,
@@ -862,6 +862,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    rtk_env::failpoint!("broker.link_facts")
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
     shared.journals.settle(Scope::Space(d.space)).await?;
     let mut tx = shared
         .journals

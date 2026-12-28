@@ -392,7 +392,7 @@ impl StandingApproval {
             .map(|carried| carried.approval.digest())
             .collect::<std::result::Result<_, _>>()?)
     }
-    fn approvers(&self) -> BTreeSet<PrincipalId> {
+    pub(crate) fn approvers(&self) -> BTreeSet<PrincipalId> {
         self.approvals
             .iter()
             .map(|carried| carried.approval.statement.approver_principal)

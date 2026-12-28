@@ -1229,6 +1229,8 @@ impl Session {
             .insert(cursor.space, Arc::downgrade(&subscriber));
         drop(outbox);
         let (reply, response) = oneshot::channel();
+        rtk_env::failpoint!("broker.before_subscribe")
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
         handle(shared, cursor.space).submit(
             Command::Subscribe {
                 caller: self.caller.clone(),
@@ -2272,7 +2274,7 @@ where
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
-            stranger = overdue(shared, session.caller.device, asked, started, started + budget),
+            stranger = overdue(shared, &session.caller, asked, started, started + budget),
                 if lookup && (partners || !cursor) =>
             {
                 // A space that does not exist is found missing before its slow part is reached.
@@ -2336,14 +2338,14 @@ where
     frames
 }
 
-/// Wait until a look-up about `spaces` has taken too long: until `deadline`, or for good if `device`
+/// Wait until a look-up about `spaces` has taken too long: until `deadline`, or for good if the caller
 /// turns out before it to be a member of them all. How long an answer takes tells a member nothing it
 /// may not know, and a long page, a cold space or a slow store must not keep it from its answer.
-/// Says whether `device` was found to be no member of one of them, which holds alike for a space
+/// Says whether the caller was found to be no member of one of them, which holds alike for a space
 /// that does not exist.
 async fn overdue<P, J>(
     shared: &Shared<P, J>,
-    device: DeviceId,
+    caller: &Caller,
     spaces: Vec<SpaceId>,
     started: tokio::time::Instant,
     deadline: tokio::time::Instant,
@@ -2355,7 +2357,7 @@ where
     // Most answers are there before this is worth asking.
     tokio::time::sleep_until(started + NOT_FOUND_FLOOR).await;
     let mut asked = futures::stream::iter(spaces)
-        .map(|space| crate::endpoint_feeds::is_member(shared, space, device))
+        .map(|space| crate::endpoint_feeds::is_member(shared, space, caller))
         .buffer_unordered(RESUMES);
     let member = async {
         let mut unknown = false;
@@ -3319,6 +3321,10 @@ where
             let selected = rtk_types::capabilities::lookup(&cap)
                 .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
                 || session.selection.contains(&frame.cap);
+            // A client no longer offers a withdrawn level. The authenticated
+            // owner can still ask to end serving, including after reconnect.
+            #[cfg(feature = "gateway-links")]
+            let selected = selected || rtk_links::endpoint::ends_serving(&cap, &op);
             let service = router.route(&frame.cap, &op);
             match service {
                 Some(service) if selected => {
@@ -3409,6 +3415,12 @@ where
             }
             let status = crate::member_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
+        }
+        wire::ops::OWN_PINGS => {
+            let input: wire::OwnPings = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            let result = crate::ping_hook::own_pings(shared, &caller, input.space).await?;
+            Ok(vec![Frame::wrap(0, &result)?])
         }
         wire::ops::PING_HOOK => {
             let input: wire::PingHook = frame.open()?;
@@ -4436,6 +4448,7 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             frame.open::<wire::ApprovalConsumptionQuery>().ok()?.space
         }
         (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => frame.open::<wire::MemberHook>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::OWN_PINGS) => frame.open::<wire::OwnPings>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::PING_HOOK) => frame.open::<wire::PingHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => frame.open::<wire::IngestHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::WEBHOOK_GET) => frame.open::<wire::WebhookGet>().ok()?.space,

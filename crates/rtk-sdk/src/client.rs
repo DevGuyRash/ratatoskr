@@ -208,6 +208,25 @@ pub enum ClientStatus {
     Closed,
 }
 
+/// Authority frames name the journal, not the optional mechanism. Check
+/// after dequeue so a waiting registration cannot outlive its permission.
+async fn control_allowed(endpoint: &Endpoint, frame: &Frame) -> Result<()> {
+    if frame.is::<rtk_broker::wire::NotifyDeclare>() {
+        endpoint.require_mechanism("bridge.notify.fixed").await?;
+    }
+    // Ping uses the authority envelope. Owners can still inspect, list and remove
+    // their registrations after withdrawal.
+    if frame.is::<rtk_broker::wire::PingHook>()
+        && !matches!(
+            frame.open::<rtk_broker::wire::PingHook>()?.action,
+            rtk_broker::wire::PingHookAction::Inspect(_)
+        )
+    {
+        endpoint.require_mechanism("webhook.ping").await?;
+    }
+    Ok(())
+}
+
 /// The space in which the broker would sequence what `frame` asks for. The outbox holds messages in
 /// a space whose record is short (§19); these take a position there without passing through it.
 fn sequenced_in(frame: &Frame) -> Result<Option<SpaceId>> {
@@ -1417,7 +1436,9 @@ where
     if op.is_empty() || op.len() > 128 || op.starts_with("session.") {
         return Err(Outcome::Malformed.into());
     }
-    crate::withdrawal::require_usable(ctx.tx, [&cap])?;
+    if !rtk_links::endpoint::ends_serving(cap.as_str(), &op) {
+        crate::withdrawal::require_usable(ctx.tx, [&cap])?;
+    }
     let signed = Signed::sign(request, ctx.inner.keys().signing())?;
     let body = rtk_codec::to_vec(&signed)?;
     if body.len() > 1024 * 1024 {
@@ -2122,6 +2143,10 @@ async fn run_session<T: FrameTransport>(
                 Some(Command::Control { mut frame, reply }) => {
                     inflight.control.retain(|_, waiting| !waiting.reply.is_closed());
                     if reply.is_closed() { continue; }
+                    if let Err(error) = control_allowed(endpoint, &frame).await {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
                     if inflight.control.len() >= COMMAND_CAPACITY {
                         let _ = reply.send(Err(Outcome::Overloaded.into()));
                     } else {
@@ -2484,7 +2509,7 @@ async fn read_quorums<T: FrameTransport>(
     let mut frames = Vec::new();
     // Each is asked about anew, so an answer that never came is not waited for.
     inflight.quorums.clear();
-    for watch in endpoint.run(crate::quorum::due).await? {
+    for watch in endpoint.run_changed(crate::quorum::due).await? {
         let corr = session.corr();
         inflight.quorums.insert(corr, watch.id);
         frames.push(Frame::wrap(corr, &watch)?);

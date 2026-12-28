@@ -182,23 +182,44 @@ async fn a_delivery_and_a_request_that_both_renew_the_session_go_on() {
     primary.refuse_standing(standing);
     let before = primary.standing_reads(standing);
     send_text(&mut sender, space, 1, b"waits").await;
+    // The sender subscribes too. Finish its delivery before either lease can expire.
+    assert_eq!(
+        items(&mut sender, 1, WAIT).await[0].body().unwrap(),
+        b"waits"
+    );
     let deadline = tokio::time::Instant::now() + WAIT;
-    while primary.standing_reads(standing) == before {
+    let delivery = loop {
+        let last = primary.standing(standing);
+        if last.count > before {
+            break last.task.expect("the delivery's task");
+        }
         assert!(tokio::time::Instant::now() < deadline, "the delivery");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    // The broker's own round, which is rarer, may renew the place first. So one try is not enough.
-    for _ in 0..8 {
-        let (begun, release) = primary.hold_begun(rtk_proto::Scope::Deployment);
+    };
+    let writer = rtk_proto::Scope::Deployment;
+    // The broker's own round, which is rarer, may renew the place first, also for a time that has
+    // only just come. Then the delivery has nothing to renew until the clock moves again.
+    let (mut begun, release) = primary.hold_begun(writer, delivery);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
         clock.advance(DurationMs::from_secs(6));
-        tokio::time::timeout(WAIT, begun).await.unwrap().unwrap();
-        // The connection answers this one itself.
-        let request = owner.frame(&SessionResume { cursors: vec![] });
-        let request = owner.send_frames(vec![request]).await[0];
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        release.send(()).unwrap();
-        owner.response(request).await.expect("an answer");
+        let next = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        if let Ok(held) = tokio::time::timeout_at(next, &mut begun).await {
+            break held.unwrap();
+        }
+        assert!(next < deadline, "the delivery never renews the session");
     }
+    // The connection answers this one itself. The delivery has the writer and the round waits for it
+    // at most once, so of two that wait one is this request.
+    let request = owner.frame(&SessionResume { cursors: vec![] });
+    let request = owner.send_frames(vec![request]).await[0];
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while primary.begin_waiters(writer) < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "the request waits");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    release.send(()).unwrap();
+    owner.response(request).await.expect("an answer");
     primary.allow_standing();
     let got = items(&mut owner, 1, WAIT).await;
     assert_eq!(got[0].body().unwrap(), b"waits");

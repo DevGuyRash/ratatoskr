@@ -2166,7 +2166,7 @@ pub(crate) fn verify_tombstone_with(
     envelope.retention = rtk_retention::policy::live_retention(
         envelope.retention,
         statement.signed_header.statement.retention_class,
-    )?;
+    );
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
     // A later grant cannot authorize an earlier deletion.
     burners.extend(

@@ -19,6 +19,7 @@
 
 pub mod ci;
 pub mod claims;
+pub mod contracts;
 pub mod deps;
 pub mod evidence;
 pub mod forbid_unsafe;

@@ -524,6 +524,8 @@ impl Saved {
 enum EndedBy {
     Revoked,
     Invalidated,
+    /// It turned away as many devices as a link can keep out.
+    Leaked,
 }
 
 pub(crate) fn mapped(error: impl HasOutcome) -> SdkError {
@@ -748,6 +750,7 @@ fn authorize_creation(
     capability: &rtk_proto::CapabilityRef,
 ) -> Result<BTreeSet<rtk_policy::Right>> {
     crate::recovery_evidence::require_ready(ctx)?;
+    require_level(ctx.tx, declaration.level)?;
     crate::facts::require_fresh_in(ctx, declaration.space)?;
     let record = crate::space::load(ctx.tx, declaration.space)?;
     // A link an agent makes is an effect of its own, and it makes none while this device may have
@@ -836,12 +839,7 @@ fn source_consent(
         author,
         held.header.statement.thread,
     )?;
-    if ctx
-        .tx
-        .get::<rtk_policy::ConsentProjection>(
-            "derivative-consent",
-            &rtk_codec::to_vec(&(reference.space, author))?,
-        )?
+    if crate::derivation::projection(ctx, reference.space, author)?
         .is_some_and(|projection| projection.value != rtk_proto::DerivativeValue::Allow)
     {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
@@ -1238,6 +1236,15 @@ pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<
 }
 
 impl Endpoint {
+    /// Whether this endpoint recorded a confirmed automatic revocation at the refusal limit.
+    pub async fn link_leaked(&self, link: LinkId) -> Result<bool> {
+        self.run(move |ctx| {
+            let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
+            Ok(saved.is_some_and(|saved| saved.ended == Some(EndedBy::Leaked)))
+        })
+        .await
+    }
+
     /// The space of a link this endpoint created, imported, listed or saw declared, so that
     /// an administrator can inspect and revoke another member's link (§13.8).
     pub async fn link_scope(&self, link: LinkId) -> Result<Option<SpaceId>> {
@@ -1266,7 +1273,13 @@ impl Endpoint {
 
     /// The private holder factor of a link this endpoint created, for its creator's handoff.
     pub async fn link_credential(&self, link: LinkId) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        self.run(move |ctx| private_get(ctx, SECRET, link)).await
+        self.run(move |ctx| {
+            if let Some(state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
+                require_level(ctx.tx, state.draft.level)?;
+            }
+            private_get(ctx, SECRET, link)
+        })
+        .await
     }
 
     /// A handle exists only while its space is Unlisted or Listed (§13.9).
@@ -1305,6 +1318,7 @@ impl Endpoint {
     pub async fn gateway_handoff(&self, link: LinkId) -> Result<GatewayHandoff> {
         self.run(move |ctx| {
             let state = saved(ctx, link)?;
+            require_level(ctx.tx, state.draft.level)?;
             let secret = private_get(ctx, SECRET, link)?.ok_or(Outcome::NotFound)?;
             let mut lines = std::str::from_utf8(&secret)
                 .map_err(|_| SdkError::from(Outcome::Malformed))?
@@ -1338,7 +1352,7 @@ impl Endpoint {
             None
         };
         self.run_changed(move |ctx| {
-            crate::withdrawal::require_usable(ctx.tx, [&capability(input.level)?])?;
+            require_level(ctx.tx, input.level)?;
             if input.messages.len() > 256
                 || input.rights.len() > 64
                 || input
@@ -1829,6 +1843,19 @@ impl CreationSystem<'_> {
     }
 }
 
+/// The level and the corresponding reader mechanism selected for this link (§17.4).
+pub(crate) fn require_level(tx: &crate::store::Tx<'_>, level: LinkLevel) -> Result<()> {
+    crate::withdrawal::require_named(tx, wire::capability(level))?;
+    crate::withdrawal::require_named(
+        tx,
+        match level {
+            LinkLevel::L0 => "reach.r0",
+            LinkLevel::L1 | LinkLevel::L2 => "reach.r2",
+            LinkLevel::L3 => "reach.r1",
+        },
+    )
+}
+
 pub(crate) fn capability(level: LinkLevel) -> Result<CapabilityId> {
     wire::capability(level)
         .parse()
@@ -1927,16 +1954,27 @@ impl BrokerClient {
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(200), read).await;
             }
         };
-        tokio::time::timeout(WAIT, steps)
-            .await
-            .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)))?;
+        // A queued control is only a prerequisite. There is no link yet.
+        match tokio::time::timeout(WAIT, steps).await {
+            Err(_) | Ok(Err(SdkError::Outcome(Outcome::DurablyQueued))) => {
+                return Err(Outcome::TimedOut.into());
+            }
+            Ok(result) => result?,
+        }
         self.endpoint.admission_public_key(space).await.map(drop)
     }
 
     /// Create a prepared link: wait for its typed request to be accepted, claim and run it
     /// under the EffectRunner, and return the live link with its private factor.
     pub async fn create_link(&self, link: LinkId) -> Result<LinkCreated> {
-        let state = self.endpoint.run(move |ctx| saved(ctx, link)).await?;
+        let state = self
+            .endpoint
+            .run(move |ctx| {
+                let state = saved(ctx, link)?;
+                require_level(ctx.tx, state.input.level)?;
+                Ok(state)
+            })
+            .await?;
         let space = state.input.space;
         if state.input.level == LinkLevel::L0 {
             return self.create_handle(link, state).await;
@@ -2267,10 +2305,19 @@ impl BrokerClient {
     async fn link_level(&self, space: SpaceId, link: LinkId) -> Result<LinkLevel> {
         let known = self
             .endpoint
-            .run(move |ctx| ctx.tx.get::<Saved>(RECORD, link.as_bytes()))
+            .run(move |ctx| {
+                if let Some(saved) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
+                    return Ok(Some(saved.draft.level));
+                }
+                Ok(ctx
+                    .tx
+                    .get::<Declared>(DECLARED, link.as_bytes())?
+                    .filter(|row| row.space == space)
+                    .map(|row| row.level))
+            })
             .await?;
-        if let Some(saved) = known {
-            return Ok(saved.draft.level);
+        if let Some(level) = known {
+            return Ok(level);
         }
         // A link of someone else's: each level answers only for its own links.
         for level in [LinkLevel::L1, LinkLevel::L2, LinkLevel::L3, LinkLevel::L0] {
@@ -2291,6 +2338,31 @@ impl BrokerClient {
     /// Revoke future serving of a link, journal-first (§13.8). The receipt is kept, so a
     /// retry after a lost reply returns it; nothing already fetched is recalled.
     pub async fn revoke_link(&self, space: SpaceId, link: LinkId) -> Result<wire::LinkRevoked> {
+        self.revoke_for(space, link, EndedBy::Revoked).await
+    }
+
+    /// End this endpoint's own link, which too many strangers redeemed to keep them out one by one.
+    pub(crate) async fn end_leaked(&self, space: SpaceId, link: LinkId) -> Result<()> {
+        match self.revoke_for(space, link, EndedBy::Leaked).await {
+            // It ended already. Expiry and other revocations give the same answer.
+            Err(error) if error.outcome() == Outcome::NotFound => {
+                self.endpoint
+                    .run_changed(move |ctx| {
+                        announce_ended(ctx, space, link)?;
+                        record_revoked(ctx, space, link)
+                    })
+                    .await
+            }
+            ended => ended.map(|_| ()),
+        }
+    }
+
+    async fn revoke_for(
+        &self,
+        space: SpaceId,
+        link: LinkId,
+        cause: EndedBy,
+    ) -> Result<wire::LinkRevoked> {
         let prior = self
             .endpoint
             .run(move |ctx| {
@@ -2331,7 +2403,7 @@ impl BrokerClient {
                 ctx.tx
                     .put(REVOCATION, link.as_bytes(), &(space, retained))?;
                 announce_ended(ctx, space, link)?;
-                record_ended(ctx, space, link, EndedBy::Revoked)
+                record_ended(ctx, space, link, cause)
             })
             .await
             .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;

@@ -154,8 +154,6 @@ pub(crate) mod kind {
     /// Capability-token identifiers revoked in a space this endpoint is in, with the time from
     /// which no token they name can be live.
     pub const GRANT_REVOKED: &str = "grant-revoked-until";
-    /// Controller-approved derivative relaxations.
-    pub const DERIVATIVE_RELAX: &str = "derivative-relax";
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";
     pub const APPROVAL_CONSUMED: &str = "approval-consumed";
     pub const APPROVAL_REVOKED: &str = "approval-revoked";
