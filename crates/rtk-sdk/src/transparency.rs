@@ -840,12 +840,12 @@ impl Endpoint {
                     let mut members = std::collections::BTreeSet::new();
                     for space in spaces {
                         // This endpoint may not be in one of them yet. That holds up no other.
-                        match crate::space::roster(ctx, space) {
+                        match crate::receive::verdict(crate::space::roster(ctx, space))? {
                             Ok(roster) => {
-                                members.extend(roster.into_iter().map(|one| one.principal))
+                                members.extend(roster.into_iter().map(|one| one.principal));
                             }
-                            Err(error) => {
-                                tracing::debug!(%space, %error, "members' names not read again");
+                            Err(outcome) => {
+                                tracing::debug!(%space, %outcome, "members' names not read again");
                             }
                         }
                     }
@@ -860,15 +860,19 @@ impl Endpoint {
                             continue;
                         };
                         let trust = &ctx.inner.trust;
-                        let current = facts.log_current(ctx.tx, now, trust)?;
-                        let is_due = match grown {
-                            false => !current,
-                            true => {
-                                current
-                                    && !facts.log_seen(ctx.tx, trust)?
-                                    && !gives_way(ctx, facts.credential.statement.org)?
+                        let judge = || {
+                            let current = facts.log_current(ctx.tx, now, trust)?;
+                            if !grown || !current {
+                                return Ok(!grown && !current);
                             }
+                            let org = facts.credential.statement.org;
+                            Ok(!facts.log_seen(ctx.tx, trust)? && !gives_way(ctx, org)?)
                         };
+                        // One that cannot be checked any more holds up no other.
+                        let is_due = crate::receive::verdict(judge())?.unwrap_or_else(|outcome| {
+                            tracing::debug!(%member, %outcome, "a member's lookup is not read again");
+                            false
+                        });
                         if is_due {
                             due.push((asked, member));
                         }

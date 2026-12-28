@@ -4,7 +4,6 @@
 //! left to those who cannot wait.
 #[path = "support/platform.rs"]
 mod platform;
-#[allow(dead_code)]
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 use platform::HttpsFake;
@@ -134,6 +133,7 @@ async fn members_of_all_spaces_take_turns_while_the_log_keeps_growing() {
         for pair in turns.windows(2) {
             assert!(pair[1] - pair[0] <= 2, "{turns:?}");
         }
+        assert!(turns.last().unwrap() + 2 >= 5, "{turns:?}");
     }
     // Every question counts, also where the answer is of no use.
     grows();
@@ -199,4 +199,100 @@ async fn a_broker_that_refuses_is_the_only_one_left_alone() {
         assert_eq!(asked(&refuses).get(&bob.principal), Some(&1));
         assert_eq!(asked(&own_log).get(&carol.principal), Some(&1));
     }
+}
+
+/// A member whose devices cannot be checked any more, because the org that certified them changed its
+/// root, says nothing of the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_cannot_be_checked_holds_up_no_other() {
+    let clock = ManualClock::new(SystemClock.now());
+    let home = Pki::new(Arc::new(clock.clone()));
+    let (partner, renewed) = (home.separate_org(9), home.separate_org(11));
+    let ca = TestCa::new();
+    let serve = async |org: &Pki| {
+        let answers = org.kt_answers();
+        let answer = move |seen: &platform::Seen, _| answers(&seen.path, &seen.body);
+        HttpsFake::with(&ca, Arc::new(answer)).await
+    };
+    let (own_log, partners_log) = (serve(&home).await, serve(&partner).await);
+
+    let broker = home.sqlite_broker();
+    let bridge = Member::enroll(&home, 7300, PrincipalKind::Service).await;
+    let client = BrokerClient::start(bridge.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let carol = Member::enroll(&home, 7301, PrincipalKind::Human).await;
+    let dan = Member::enroll(&home, 7302, PrincipalKind::Human).await;
+    let agent = Member::enroll_org_managed(&partner, 7303).await;
+    let takes_part = rtk_policy::AgentConsentPolicy {
+        own_org: Some(home.org),
+        ..Default::default()
+    };
+    let agents = &agent.endpoint;
+    agents
+        .configure_consent(None, Some(takes_part))
+        .await
+        .unwrap();
+    let file = |org: &Pki, log: &HttpsFake| {
+        let at = std::net::SocketAddr::from(([127, 0, 0, 1], log.port));
+        org.connection(at, ca.cert_der().to_vec())
+    };
+    let trusts = async |list| bridge.endpoint.trust_partners(Some(list)).await.unwrap();
+    trusts(home.partners(vec![file(&partner, &partners_log)])).await;
+    let listed = partner.partners(vec![file(&home, &own_log)]);
+    agent.endpoint.trust_partners(Some(listed)).await.unwrap();
+    let mut spaces = Vec::new();
+    for members in [[&agent, &carol], [&carol, &dan]] {
+        let template = home.template(rtk_policy::SpaceTemplate::Team);
+        let made = bridge.endpoint.create_space(template, SpaceKind::Group);
+        let space = made.await.unwrap();
+        for member in members {
+            admits(&bridge, &client, member, space).await;
+        }
+        spaces.push(space);
+    }
+
+    // Only Dan's lookup is old. The partner keeps its log and changes its root and authority.
+    clock.advance(DurationMs::from_mins(31));
+    let source = source(&own_log, &ca, &home);
+    for member in [&agent, &carol] {
+        let read = bridge
+            .endpoint
+            .refresh_principal_kt(&source, member.principal);
+        read.await.unwrap();
+    }
+    let mut changed = file(&partner, &partners_log);
+    let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+        partner.org,
+        renewed.authority.verifying_key(),
+        home.now(),
+        home.now().saturating_add(DurationMs::from_days(30)),
+        &renewed.root,
+    );
+    changed.broker.anchor.root = renewed.root.verifying_key();
+    changed.broker.anchor.authorities = vec![authority.unwrap()];
+    changed.broker.anchor.signers = Some(renewed.signers());
+    trusts(home.partners(vec![changed])).await;
+    let identity = carol.endpoint.identity().await.unwrap();
+    home.kt_named(
+        identity.certificate.statement,
+        "new@test.example",
+        rtk_kt::HandleStatus::Active,
+    );
+
+    asked(&own_log);
+    a_minute(&bridge, &source, &spaces).await;
+    let mut asked = asked(&own_log);
+    asked.remove(&bridge.principal);
+    assert_eq!(
+        asked,
+        BTreeMap::from([(carol.principal, 1), (dan.principal, 1)])
+    );
+    let named = async |space, name: &str| {
+        let named = bridge.endpoint.members_named(space, name.to_owned()).await;
+        let named = named.unwrap();
+        (named.holders, named.complete)
+    };
+    let new = "new@test.example";
+    assert_eq!(named(spaces[1], new).await, (vec![carol.principal], true));
+    assert_eq!(named(spaces[0], new).await, (vec![carol.principal], false));
 }
