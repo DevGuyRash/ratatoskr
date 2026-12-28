@@ -2432,6 +2432,8 @@ pub(crate) fn accept_entry(
             // From here the history holds the only plaintext copy.
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
             if body.is_none() {
+                let made_of = outbox::made_of(ctx.tx, entry.id)?;
+                crate::derivation::copy_without_words(ctx, entry.id, message, made_of)?;
                 // As with any copy here whose source burned (§8.5, §8.8).
                 crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Source)?;
             }

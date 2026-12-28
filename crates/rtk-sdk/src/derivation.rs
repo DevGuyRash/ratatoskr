@@ -1047,9 +1047,7 @@ pub(crate) fn tell_members(ctx: &mut Ctx<'_>, copy: MessageRef, body: &SealedBod
     compose.inherit(burn);
     compose.retention = Some(retention);
     let id = crate::outbox::queue(ctx, compose)?;
-    let mut key = seq_key(copy.space, copy.seq);
-    key.extend_from_slice(&id.0);
-    ctx.tx.put(SOURCE, &key, &id)
+    track_draft(ctx, id, copy)
 }
 
 /// Take what a member says, in `note`, about the source of its copy. A copy that burned has no
@@ -1094,14 +1092,24 @@ fn attribute(
     arrival: MessageRef,
     manifest: &Signed<ProjectionManifest>,
 ) -> Result<()> {
-    let sources = &manifest.statement.selection.sources;
+    if attribute_sources(ctx, reference, &manifest.statement.selection.sources)? {
+        ctx.tx
+            .put(LATE, &seq_key(arrival.space, arrival.seq), &reference)?;
+    }
+    ctx.tx
+        .put(MANIFEST, &seq_key(reference.space, reference.seq), manifest)
+}
+
+/// Record the messages in `sources` that the copy at `reference`, in another space, was made from.
+/// Whether one of them burned for everybody already; then the burn of the copy is asked for.
+fn attribute_sources(ctx: &Ctx<'_>, reference: MessageRef, sources: &[MessageRef]) -> Result<bool> {
+    let mut burned = false;
     for source in sources {
         record_copy(ctx, *source, reference)?;
         // The source's space may have caught up first.
         if crate::facts::proven(ctx.tx, *source)? {
-            ctx.tx
-                .put(LATE, &seq_key(arrival.space, arrival.seq), &reference)?;
             ask_burn(ctx, reference)?;
+            burned = true;
         }
     }
     if let Some(first) = sources.first() {
@@ -1115,12 +1123,40 @@ fn attribute(
             &key,
             &ProjectionCopy {
                 message: reference,
-                sources: sources.clone(),
+                sources: sources.to_vec(),
             },
         )?;
     }
-    ctx.tx
-        .put(MANIFEST, &seq_key(reference.space, reference.seq), manifest)
+    Ok(burned)
+}
+
+/// The managed copy that this device queued as `id` was sequenced as `copy` after its content went
+/// with a source, `made_of`. The others may still read it, so what burns the source has to find it
+/// (§8.5, §8.8). A text that only names its sources is not such a copy.
+pub(crate) fn copy_without_words(
+    ctx: &Ctx<'_>,
+    id: OutboxId,
+    copy: MessageRef,
+    made_of: BTreeSet<MessageRef>,
+) -> Result<()> {
+    let mut elsewhere = Vec::new();
+    for source in made_of {
+        if !ctx.tx.exists(SOURCE, &draft_key(id, source))? {
+            continue;
+        }
+        if source.space == copy.space {
+            record_copy(ctx, source, copy)?;
+        } else {
+            elsewhere.push(source);
+        }
+    }
+    attribute_sources(ctx, copy, &elsewhere).map(drop)
+}
+
+fn draft_key(id: OutboxId, source: MessageRef) -> Vec<u8> {
+    let mut key = seq_key(source.space, source.seq);
+    key.extend_from_slice(&id.0);
+    key
 }
 
 fn prepare(
@@ -1540,16 +1576,12 @@ pub(crate) fn projection(
 
 /// Hold a queued copy to the burns of its source until it leaves (§8.8).
 pub(crate) fn track_draft(ctx: &Ctx<'_>, id: OutboxId, source: MessageRef) -> Result<()> {
-    let mut key = seq_key(source.space, source.seq);
-    key.extend_from_slice(&id.0);
-    ctx.tx.put(SOURCE, &key, &id)
+    ctx.tx.put(SOURCE, &draft_key(id, source), &id)
 }
 
 /// Hold a waiting text to the burns of a message it was made of (§8.5).
 pub(crate) fn track_text(ctx: &Ctx<'_>, id: OutboxId, source: MessageRef) -> Result<()> {
-    let mut key = seq_key(source.space, source.seq);
-    key.extend_from_slice(&id.0);
-    ctx.tx.put(TEXT_SOURCE, &key, &id)
+    ctx.tx.put(TEXT_SOURCE, &draft_key(id, source), &id)
 }
 
 /// Whether the server announced that `message` burned, which counts for every member (§8.5).

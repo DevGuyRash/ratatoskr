@@ -811,6 +811,10 @@ pub(crate) fn check_wake_targets(
 /// The messages that a waiting one is made of itself ([`crate::lineage::direct`]), by its ID.
 const MADE_OF: &str = "outbox-made-of";
 
+pub(crate) fn made_of(tx: &Tx<'_>, id: OutboxId) -> Result<BTreeSet<MessageRef>> {
+    Ok(tx.get(MADE_OF, &id.0)?.unwrap_or_default())
+}
+
 /// The class that will be queued after applying the sender's choice and the
 /// restrictions inherited from managed quotes and other sources (§8.8).
 pub(crate) fn inherited_burn(
@@ -1859,7 +1863,7 @@ fn prepare_in_order(
         }
     }
     let mut burn_class = entry.meta.burn_class.clone();
-    let made_of = ctx.tx.get(MADE_OF, &entry.id.0)?.unwrap_or_default();
+    let made_of = made_of(ctx.tx, entry.id)?;
     let retention = retention_class(ctx.tx, record, (&entry, &body.payload))?;
     let made = (&body, &made_of);
     let renewed = crate::lineage::renew(ctx, record, made, retention, &mut burn_class);
@@ -2115,10 +2119,7 @@ fn excerpt_burned(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
 /// Whether a burn that arrived ahead of the log hides what `entry` is made of or quotes. It waits
 /// until the log shows whether that burn counts (§8.5, §8.6).
 fn source_hidden(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
-    let mut sources = ctx
-        .tx
-        .get::<BTreeSet<MessageRef>>(MADE_OF, &entry.id.0)?
-        .unwrap_or_default();
+    let mut sources = made_of(ctx.tx, entry.id)?;
     if let Some(bytes) = body(ctx.tx, entry)? {
         let body = crate::store::stored_body(&bytes)?;
         if body.quote.is_some() {
