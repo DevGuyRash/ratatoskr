@@ -943,7 +943,9 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
                 rtk_api::dto::SpaceConfirmation::Unchecked { source, since }
             }
         },
-        agents_held: info.agents_held.then(|| {
+        agents_held: info.agents_held.then(|| if info.only_inviter {
+            "This device never read something that was sent in this space, or was let in again and only one member told it how things stand. It may have been an emergency stop. So its agents start nothing here. You can read and write as before, but it lets no other device back in, and may be unable to change the members or the policy for up to a week. By itself it asks the other members for what it missed. If that can't be had any more, nobody can let this device in again, because only you may invite here, and its agents stay held. Then agree over another channel who goes on, and one of you runs `rtk space recover` with the step `propose` and names them in `members`. That starts a new space, where a stop has to be raised again. If you give a second member `invite` there beforehand, this can't happen to you again.".into()
+        } else {
             "This device never read something that was sent in this space, or was let in again and only one member told it how things stand. It may have been an emergency stop. So its agents start nothing here. You can read and write as before, but it lets no other device back in, and may be unable to change the members or the policy for up to a week. By itself it asks the other members for what it missed. If that can't be had any more, it asks a member who may invite to let it in again, and its agents go on once a second member confirms the state. If it knew of a stop that it is no longer told of, that also ends when somebody who may do so lifts the stop once more. If nobody can let it in, agree over another channel who goes on, then one of you runs `rtk space recover` with the step `propose` and names them in `members`. That starts a new space, where a stop has to be raised again.".into()
         }),
         verification: verification_view(info),

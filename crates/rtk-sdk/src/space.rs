@@ -1614,6 +1614,9 @@ pub struct SpaceInfo {
     pub confirmation: crate::StateConfirmation,
     /// Its agents start nothing here, because this device may have missed a stop or a changed right.
     pub agents_held: bool,
+    /// Only this device's principal may invite there, with no other device in the space. So nobody
+    /// can let this device in again (§4.6 step 4).
+    pub only_inviter: bool,
     /// Where the comparison with other members stands (§7.7).
     pub verification: rtk_kt::VerificationState,
     /// How recently this device must have verified the space to send content there, if at all, and
@@ -2984,6 +2987,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let content_held = crate::verification::hold(ctx, &record)?.is_some();
     let size_buckets = record.policy.padding().to_vec();
     let removal = crate::removal::of(ctx.tx, &record)?;
+    let only_inviter = only_inviter(ctx, &record.policy, &roster);
     Ok(SpaceInfo {
         member_classes: roster
             .iter()
@@ -3001,6 +3005,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         epoch,
         members: roster.iter().map(|m| m.principal).collect(),
         devices: roster.iter().map(|m| m.device).collect(),
+        only_inviter,
         policy_generation: record.policy.generation,
         required_capabilities: record.group.required.iter().cloned().collect(),
         main_thread: record.main_thread,
@@ -3021,6 +3026,15 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         closed: crate::space_close::view(ctx.tx, space)?,
         removal,
     })
+}
+
+/// Whether no other device in `roster` is one of a principal that holds `invite`, and this one is.
+fn only_inviter(ctx: &Ctx<'_>, policy: &SpacePolicy, roster: &[DeviceCertificate]) -> bool {
+    let mut inviters = roster
+        .iter()
+        .filter(|member| policy.holds_at(member.principal, "invite", ctx.now))
+        .map(|member| member.device);
+    inviters.next() == Some(ctx.inner.device) && inviters.next().is_none()
 }
 
 /// The label a space earns at this endpoint now (§3.4–§3.5), from `rtk-labels`'s evaluator
