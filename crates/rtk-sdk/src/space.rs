@@ -2827,6 +2827,9 @@ pub(crate) fn view(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
 
 fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo> {
     let record = load(ctx.tx, space)?;
+    if record.policy.kind == SpaceKind::Group {
+        rtk_env::failpoint!("endpoint.describe_group")?;
+    }
     let snapshot = if record.state == SpaceState::Rejoining {
         None
     } else {
