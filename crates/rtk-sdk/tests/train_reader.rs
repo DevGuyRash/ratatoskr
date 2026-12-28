@@ -264,6 +264,11 @@ async fn withdrawn_author_can_reopen_quoting_without_renewing_a_bridge() {
 
 /// The controllers of `author`, who said `deny`, let its words be quoted in `space`.
 async fn widens(author: &Member, space: SpaceId) -> rtk_sdk::OutboxId {
+    let signed = signs(author, space).await;
+    let queued = author.endpoint.widen_derivative_consent(signed).await;
+    queued.unwrap()
+}
+async fn signs(author: &Member, space: SpaceId) -> rtk_proto::SignedControllerStatement {
     let endpoint = &author.endpoint;
     let widening = endpoint.derivative_widening(space, DerivativeValue::WithinSpace);
     let statement = rtk_proto::ControllerStatement {
@@ -273,14 +278,61 @@ async fn widens(author: &Member, space: SpaceId) -> rtk_sdk::OutboxId {
     };
     let keys = common::controller_keys(author.principal);
     let keys: Vec<_> = keys.iter().collect();
-    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys).unwrap();
-    endpoint.widen_derivative_consent(signed).await.unwrap()
+    rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys).unwrap()
+}
+
+/// What travels when an author widens their decision, written down here on its own.
+#[derive(serde::Serialize)]
+struct Widening {
+    projection: rtk_policy::ConsentProjection,
+    decision: rtk_proto::SignedControllerStatement,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    drops_bridge: bool,
+}
+/// `author` puts together what [`widens`] sends, without the bridge and published at `at`. It is refused.
+/// Its header says that it takes something away only if `says` is set.
+async fn drops_by_hand(
+    (author, client): (&Member, &BrokerClient),
+    space: SpaceId,
+    at: rtk_types::Timestamp,
+    says: bool,
+) {
+    let endpoint = &author.endpoint;
+    let held = endpoint.consent_projections(space, [author.principal].into());
+    let held = held.await.unwrap();
+    let day = DurationMs::from_days(1);
+    let held = held.fresh(author.principal, space, endpoint.now(), day);
+    let widening = Widening {
+        projection: rtk_policy::ConsentProjection {
+            principal: author.principal,
+            space,
+            cg: held.unwrap().cg + 1,
+            value: DerivativeValue::WithinSpace,
+            bridge_attachments: Default::default(),
+            published_at: at,
+        },
+        decision: signs(author, space).await,
+        drops_bridge: says,
+    };
+    let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.derivative-widening".into(),
+        body: rtk_codec::to_vec(&widening).unwrap(),
+    });
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let compose = rtk_sdk::Compose::new(space, thread, control);
+    let sent = endpoint.send(compose).await.unwrap();
+    client.wait_accepted(sent, WAIT).await.unwrap_err();
 }
 
 /// Bob, who opted in to the bridge and then said `deny`, is in a space with the member whose device
 /// carries it.
 async fn mirrored(seed: u64) -> (common::Pki, common::SqliteBroker, Member, Member, SpaceId) {
-    let pki = system_pki();
+    mirrored_by(system_pki(), seed).await
+}
+async fn mirrored_by(
+    pki: common::Pki,
+    seed: u64,
+) -> (common::Pki, common::SqliteBroker, Member, Member, SpaceId) {
     let broker = pki.sqlite_broker();
     broker.serve_journal_pages(common::broker::JournalPage::Kept);
     let (bob, space) = opted_in(&pki, &broker, seed).await;
@@ -459,4 +511,71 @@ async fn a_stale_export_does_not_block_a_queued_refusal_after_withdrawal() {
     );
     a.close().await;
     b.close().await;
+}
+
+/// A widening leaves the bridge out, and its header doesn't say that it takes something away. Then it
+/// takes nothing away for anybody: whoever read it holds what somebody holds that has only its header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_widening_that_hides_that_it_takes_a_bridge_takes_it_from_nobody() {
+    for (seed, reads) in [(9785, true), (9789, false)] {
+        let (_pki, broker, bob, mirror, space) = mirrored(seed).await;
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        b.connected(WAIT).await.unwrap();
+        let from = mirror.endpoint.space_info(space).await.unwrap().cursor;
+        drops_by_hand((&bob, &b), space, bob.endpoint.now(), false).await;
+        for mut item in broker.log(space).await {
+            if item.annotation.statement.seq > from {
+                if !reads {
+                    item.mls.clear();
+                }
+                mirror.endpoint.process_delivery(item).await.unwrap();
+            }
+        }
+        assert!(crosses(&mirror, &bob, space).await, "read: {reads}");
+        assert!(crosses(&bob, &bob, space).await, "its author agrees");
+        b.close().await;
+    }
+}
+
+/// A widening that takes the bridge is dated so far ahead that nobody takes it. Later that time has come,
+/// and a member that lacked something before it judges it again. It still counts for nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_refused_for_its_date_does_not_count_once_that_time_has_come() {
+    let clock = common::OffClock::default();
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let (_pki, broker, bob, mirror, space) = mirrored_by(pki, 9793).await;
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let mut lacks = std::collections::BTreeSet::new();
+    for set in [true, false] {
+        let (scope, stop) = (
+            rtk_sdk::AndonScope::Space,
+            rtk_proto::AndonControl::StopExecution,
+        );
+        let id = bob.endpoint.andon(space, scope, stop, set).await.unwrap();
+        lacks.insert(b.wait_accepted(id, WAIT).await.unwrap());
+    }
+    let from = mirror.endpoint.space_info(space).await.unwrap().cursor;
+    let ahead = bob.endpoint.now().saturating_add(DurationMs::from_mins(10));
+    drops_by_hand((&bob, &b), space, ahead, true).await;
+    for mut item in broker.log(space).await {
+        let seq = item.annotation.statement.seq;
+        if lacks.contains(&seq) {
+            item.mls.clear();
+        }
+        if seq > from {
+            mirror.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    clock.advance(DurationMs::from_mins(20));
+    let m = BrokerClient::start(mirror.endpoint.clone(), broker.connector());
+    m.connected(WAIT).await.unwrap();
+    let lacking = async || mirror.endpoint.space_info(space).await.unwrap().agents_held;
+    assert!(lacking().await);
+    let asked = mirror.endpoint.request_state_confirmations().await.unwrap();
+    assert!(!asked.is_empty());
+    eventually(&mirror.endpoint, || async { !lacking().await }).await;
+    assert!(crosses(&mirror, &bob, space).await);
+    b.close().await;
+    m.close().await;
 }
