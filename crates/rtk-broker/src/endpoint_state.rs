@@ -4,7 +4,7 @@ use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Frame, Scope, Signed, Statement};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{Outcome, Seq, SpaceId};
+use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 

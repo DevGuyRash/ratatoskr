@@ -750,7 +750,13 @@ where
         std::num::NonZeroUsize::MIN,
         std::num::NonZeroUsize::MIN,
     )?);
-    let journals = crate::journal::Journals::new(primary, authority, evidence, compute);
+    let journals = crate::journal::Journals::new(
+        primary,
+        authority,
+        evidence,
+        compute,
+        tokio_util::task::TaskTracker::new(),
+    );
     journals
         .restore(false, false, None, SystemClock.now())
         .await?;
