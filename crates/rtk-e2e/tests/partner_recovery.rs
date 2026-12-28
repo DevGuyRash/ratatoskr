@@ -635,6 +635,14 @@ async fn later_heads_under_a_newer_log_name_and_relabelled_or_refenced_heads() {
             },
         )
         .await;
+    let mut member = config.clone();
+    member.lease = rtk_broker::config::LeaseConfig::Raft {
+        members: vec![],
+        path: "raft.db".into(),
+        ttl_ms: 10_000,
+    };
+    let error = recover(&member, Source::File(&file)).await.unwrap_err();
+    assert!(error.to_string().contains("[lease]"), "{error}");
     let error = recover(&config, Source::File(&file))
         .await
         .unwrap_err()

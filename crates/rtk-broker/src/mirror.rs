@@ -693,6 +693,12 @@ pub(crate) fn boundary(step: &str) -> BrokerResult<()> {
         .map_err(|_| BrokerError::Failed("interrupted partner restore"))
 }
 
+/// Uncertain requests enter the journal before the broker serves (§19 step 4). A cluster grants no
+/// lease for that until its members serve.
+pub(crate) fn needs_single_lease() -> BrokerError {
+    BrokerError::Config("a Raft cluster cannot finish a partner return. Stop the other members, take [lease] out of this broker's configuration, finish the return and start it once. Then stop it and put [lease] back".into())
+}
+
 /// Recover the two journals into the configured stores without starting the broker or
 /// claiming its state. The normal restore path still decides whether it can serve (§19).
 /// A partial or incorrect peer response never modifies either destination.
@@ -709,6 +715,9 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
         return Err(BrokerError::Config(
             "recover only into a stopped backup copy".into(),
         ));
+    }
+    if matches!(config.lease, crate::config::LeaseConfig::Raft { .. }) {
+        return Err(needs_single_lease());
     }
     let file = config.journal.witnessing.as_ref().ok_or_else(|| {
         BrokerError::Config(

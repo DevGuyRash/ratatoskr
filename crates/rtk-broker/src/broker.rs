@@ -630,7 +630,7 @@ where
             let begun = crate::tenure::begin(&shared, self.restored).await?;
             if partner_return && report.mode == ServingMode::Serving {
                 if !begun && !pending_gaps.is_empty() {
-                    return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+                    return Err(crate::mirror::needs_single_lease());
                 }
                 crate::mirror::boundary("reported")?;
                 for (space, requests) in pending_gaps {
