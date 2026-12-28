@@ -3262,6 +3262,17 @@ async fn interrupted_extension(
         principal: owner.principal,
         daemon,
     };
+    // Creation can finish before the receiver applies the founding policy.
+    // A live preflight waits for this group's cursor. Retry only the read,
+    // never the authority change or the outside action.
+    let preview = PreflightRequest {
+        action: PreflightAction::Request(send_request(space, e.thread, 10)),
+        cached_only: false,
+    };
+    succession::until("the creator has the current group policy", async || {
+        !completed(e.daemon.call::<ops::Preflight>(&preview).await).cached_only
+    })
+    .await;
     e.authorize(&[
         "test:run",
         "ext:install",

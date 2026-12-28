@@ -506,10 +506,13 @@ impl Daemon {
         (status, bytes)
     }
 }
-pub fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
+#[track_caller]
+pub fn completed<T>(response: Response<T>) -> T {
     match response.reply {
         Reply::Completed { result } => result,
-        reply => panic!("required completed operation, got {reply:?}"),
+        Reply::Reported { outcome, .. } => {
+            panic!("expected {} to complete, got {outcome}", response.operation)
+        }
     }
 }
 pub fn write_json(path: &Path, value: &impl serde::Serialize) {
