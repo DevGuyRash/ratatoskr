@@ -524,8 +524,9 @@ async fn register(
         .map_err(super::domain)
 }
 
-/// Confirm the initial signer independently of the journal (§4.6). A
-/// founder's broker without the enrollment service answers HTTP 404.
+/// Confirm the initial signer independently of the journal (§4.6). A founder's broker has no
+/// enrollment service and answers HTTP 404. Of an organization with an authority apart from its
+/// broker that answer confirms nothing: a restored or dishonest broker gives it too.
 pub(crate) async fn require_registration(runtime: &EndpointRuntime) -> DaemonResult<()> {
     let endpoint = runtime.endpoint();
     match endpoint
@@ -540,6 +541,10 @@ pub(crate) async fn require_registration(runtime: &EndpointRuntime) -> DaemonRes
     let Ok(provision) = runtime.enrollment() else {
         return Ok(());
     };
+    // Whose log this device pins tells which it is: a founder's broker keeps the log itself, and
+    // an authority apart from the broker keeps its own.
+    let broker_keeps_log = endpoint.kt_trust().log_key.name() == rtk_broker::KT_KEY_NAME;
+    let nobody_to_ask = |outcome: &Outcome| broker_keeps_log && *outcome == Outcome::NotFound;
     let principal = endpoint
         .identity()
         .await
@@ -561,7 +566,7 @@ pub(crate) async fn require_registration(runtime: &EndpointRuntime) -> DaemonRes
     if let Some(own) = owed.filter(|own| own.statement.key == key) {
         match register(runtime, own).await {
             Ok(()) => return Ok(()),
-            Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
+            Err(error) if nobody_to_ask(&error.outcome()) => return Ok(()),
             // If the authority refused, distinguish a different registered code.
             Err(error) if error.outcome() == Outcome::PolicyDenied => {}
             Err(error) => {
@@ -580,7 +585,7 @@ pub(crate) async fn require_registration(runtime: &EndpointRuntime) -> DaemonRes
             .recovery_binding_recorded(key)
             .await
             .map_err(super::domain),
-        Err(failure) if failure.outcome == Outcome::NotFound => Ok(()),
+        Err(failure) if nobody_to_ask(&failure.outcome) => Ok(()),
         Err(failure) if failure.outcome == Outcome::PolicyDenied => {
             Err(Error::denied(crate::recovery::DIFFERENT_CODE))
         }

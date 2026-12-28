@@ -710,7 +710,8 @@ fn shown(
     )
     .unwrap();
     let log_key =
-        TransparencySigningKey::from_seed("daemon-kt-log", NoteRole::Log, &[0x31; 32]).unwrap();
+        TransparencySigningKey::from_seed(rtk_broker::KT_KEY_NAME, NoteRole::Log, &[0x31; 32])
+            .unwrap();
     let mut checkpoint = CheckpointNote::sign(log.head(), &log_key).unwrap();
     for seed in [1, 2] {
         let signer = TransparencySigningKey::from_seed(

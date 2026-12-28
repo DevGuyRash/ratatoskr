@@ -1453,7 +1453,7 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         root_hash: log.head().root,
     };
     let log_key = rtk_kt::TransparencySigningKey::from_seed(
-        "daemon-kt-log",
+        rtk_broker::KT_KEY_NAME,
         rtk_kt::NoteRole::Log,
         &[0x31; 32],
     )

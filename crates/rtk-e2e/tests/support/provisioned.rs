@@ -107,7 +107,7 @@ fn directory(identities: &[rtk_sdk::Identity], now: Timestamp) -> Vec<PrincipalF
     let key = |name: String, role, seed: u8| {
         TransparencySigningKey::from_seed(name, role, &[seed; 32]).unwrap()
     };
-    let signer = key("daemon-kt-log".into(), NoteRole::Log, 0x31);
+    let signer = key(rtk_broker::KT_KEY_NAME.into(), NoteRole::Log, 0x31);
     let mut checkpoint = CheckpointNote::sign(log.head(), &signer).unwrap();
     for seed in [1, 2] {
         let witness = key(format!("daemon-witness-{seed}"), NoteRole::Witness, seed);
