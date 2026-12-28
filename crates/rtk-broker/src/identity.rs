@@ -838,6 +838,18 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    replay_devices(shared, principal, None).await
+}
+
+async fn replay_devices<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    session: Option<&rtk_proto::DeviceCertificate>,
+) -> BrokerResult<Recoveries>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryEventKind};
     let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
     let directory = shared.kt.entry(principal)?;
@@ -950,7 +962,7 @@ where
     // A current listing can include later rotations or a recovery being replayed.
     // Seed only devices whose first admission was outside the journal.
     let mut seen = std::collections::BTreeSet::new();
-    let base: Vec<_> = listed
+    let mut base: Vec<_> = listed
         .iter()
         .filter(|held| seen.insert(held.device))
         .filter(|held| {
@@ -961,6 +973,14 @@ where
         })
         .cloned()
         .collect();
+    // An org-enrolled device can open a session before its first KT
+    // publication. Its verified enrollment still anchors its rotations.
+    if let Some(cert) = session
+        && matches!(cert.admitted_by, rtk_proto::Admitter::OrgEnrollment(_))
+        && !seen.contains(&cert.device)
+    {
+        base.push(cert.clone());
+    }
     let binding = base
         .first()
         .and_then(|first| rtk_identity::history::first_binding(&entries, first));
@@ -2055,7 +2075,12 @@ where
     if request.statement.requester != caller.device {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    let known = recoveries(shared, caller.principal).await?;
+    let known = replay_devices(
+        shared,
+        caller.principal,
+        Some(&caller.certificate.statement),
+    )
+    .await?;
     let stale = || BrokerError::refused(Outcome::PolicyInputStale);
     if let Some((position, _)) = known
         .rotations
