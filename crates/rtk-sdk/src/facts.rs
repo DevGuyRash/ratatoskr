@@ -1951,8 +1951,6 @@ fn apply_heads(
                 &tombstone,
             )?;
             crate::receive::apply_burn_notice(ctx, &notice)?;
-            ctx.tx
-                .put(kind::BURN, &seq_key(notice.space, notice.seq), &notice)?;
         }
     }
     ctx.tx.put(
@@ -2624,8 +2622,6 @@ pub(crate) fn apply_burn_feed(
                     verified.record(),
                 )?;
                 crate::receive::apply_burn_notice(ctx, &notice)?;
-                ctx.tx
-                    .put(kind::BURN, &seq_key(target.space, target.seq), &notice)?;
             }
         } else if let rtk_proto::AuthorityEvent::Burn(notice) =
             rtk_codec::from_slice(item.entry.body())?
@@ -2707,10 +2703,8 @@ pub(crate) fn withdrawn(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<bool>
 /// Keep an authenticated notice without using it as deletion authority (PRD §8.5–§8.6).
 /// An endpoint that never held the target still removes excerpts and records its tombstone view.
 pub(crate) fn record_burn_notice_only(ctx: &mut Ctx<'_>, notice: &BurnNotice) -> Result<()> {
-    let key = seq_key(notice.space, notice.seq);
     if crate::receive::message(ctx.tx, notice.space, notice.seq)?.is_none() {
         crate::receive::apply_burn_notice(ctx, notice)?;
-        ctx.tx.put(kind::BURN, &key, notice)?;
     }
     Ok(())
 }

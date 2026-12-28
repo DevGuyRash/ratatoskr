@@ -237,6 +237,42 @@ async fn thread_titles_burn_on_postgresql() {
     thread_titles_burn_case(&pki, &broker).await;
 }
 
+/// The broker's feeds with the burn for everybody that `sender` asks for.
+async fn feeds_that_burn<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+    sender: &Member,
+    source: MessageRef,
+) -> rtk_proto::Signed<rtk_sdk::AuthorityFeeds>
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let space = source.space;
+    let header = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|d| d.annotation.statement.message_ref() == source)
+        .unwrap()
+        .header;
+    let tombstone = rtk_proto::Signed::sign(
+        rtk_proto::Tombstone {
+            seq: source.seq,
+            signed_header: header,
+            burn_authorization: rtk_proto::BurnAuthorization::Explicit(
+                sender.endpoint.request_burn(source).await.unwrap(),
+            ),
+            time: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    let mut feeds = pki.feeds(2).statement;
+    feeds.tombstones.push(tombstone);
+    rtk_proto::Signed::sign(feeds, &pki.broker).unwrap()
+}
+
 async fn pending_quotes<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
@@ -283,28 +319,7 @@ where
                 .await
                 .unwrap();
         }
-        let header = broker
-            .log(space)
-            .await
-            .into_iter()
-            .find(|d| d.annotation.statement.message_ref() == source)
-            .unwrap()
-            .header;
-        let tombstone = rtk_proto::Signed::sign(
-            rtk_proto::Tombstone {
-                seq: source.seq,
-                signed_header: header,
-                burn_authorization: rtk_proto::BurnAuthorization::Explicit(
-                    alice.endpoint.request_burn(source).await.unwrap(),
-                ),
-                time: pki.now(),
-            },
-            &pki.broker,
-        )
-        .unwrap();
-        let mut feeds = pki.feeds(2).statement;
-        feeds.tombstones.push(tombstone);
-        let feeds = rtk_proto::Signed::sign(feeds, &pki.broker).unwrap();
+        let feeds = feeds_that_burn(pki, broker, &alice, source).await;
         bob.endpoint.apply_feeds(feeds.clone()).await.unwrap();
         let damage = damage::DamagedBody::record_changed(
             &bob,
@@ -955,4 +970,58 @@ async fn an_elapsed_trigger_burns_the_copy_at_every_content_boundary() {
         .unwrap();
     assert_eq!(status(&p.bob, exported).await, HistoryStatus::Burned);
     p.close().await;
+}
+
+/// Bob makes a text of Alice's message, which waits or is sealed into a file that nobody was given yet.
+/// The first notice of a burn for everybody erases it, and it is not sent in any way (§8.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_for_everybody_erases_the_text_that_waits_with_its_words() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    for (seed, sealed) in [(4431, false), (4441, true)] {
+        let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+        introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let space = direct_space(&pki, &alice, &a, &bob).await;
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let said = alice.endpoint.send_text(space, thread, "said".into()).await;
+        let said = said.unwrap();
+        a.wait_accepted(said, WAIT).await.unwrap();
+        let source = alice.endpoint.sent_ref(said).await.unwrap();
+        held(&bob, source).await;
+        b.close().await;
+
+        let words = "what bob made of the message";
+        let on_disk = || {
+            let snapshot = bob.snapshot();
+            let mut places = snapshot.windows(words.len());
+            places.any(|bytes| bytes == words.as_bytes())
+        };
+        let endpoint = &bob.endpoint;
+        let made = endpoint.send_derived(space, thread, words.into(), vec![source]);
+        let made = made.await.unwrap();
+        let mut staged = None;
+        if sealed {
+            let (length, items) = (rtk_proto::MAX_BUNDLE_LEN, rtk_proto::MAX_BUNDLE_ITEMS);
+            let files = endpoint.stage_bundle_files(space, source.seq, length, items, true);
+            staged = Some(files.await.unwrap().1);
+        }
+        assert!(on_disk());
+        let feeds = feeds_that_burn(&pki, &broker, &alice, source).await;
+        endpoint.apply_feeds(feeds).await.unwrap();
+        assert!(!on_disk(), "sealed: {sealed}");
+        if let Some(receipt) = staged {
+            let given = endpoint.publish_bundles(vec![receipt]).await;
+            assert_eq!(given.unwrap_err().outcome(), Outcome::BundleStale);
+        }
+        let b = BrokerClient::start(endpoint.clone(), broker.connector());
+        let sent = b.wait_accepted(made, WAIT).await;
+        assert_eq!(sent.unwrap_err().outcome(), Outcome::TargetBurned);
+        a.close().await;
+        b.close().await;
+    }
 }

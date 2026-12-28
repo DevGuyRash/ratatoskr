@@ -152,8 +152,7 @@ fn commit(
     if let Some(annotation) = annotation {
         ctx.tx.put("burn-annotation", &key, annotation)?;
     }
-    crate::receive::apply_burn_notice(ctx, &notice)?;
-    ctx.tx.put(kind::BURN, &key, &notice)
+    crate::receive::apply_burn_notice(ctx, &notice)
 }
 
 fn unverified(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<(Vec<u8>, Entry)>> {

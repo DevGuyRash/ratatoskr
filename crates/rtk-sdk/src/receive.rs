@@ -3304,8 +3304,12 @@ pub enum Erasure {
 }
 
 /// A verified global burn of a message applies to every local copy, and to the excerpts that
-/// quoting replies held here carry of it, whether or not this endpoint held the target.
+/// quoting replies held here carry of it, whether or not this endpoint held the target. It is stored
+/// first, because what is erased with the message depends on whether it burned for everybody. Whoever
+/// has a proof of it stores that before.
 pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()> {
+    ctx.tx
+        .put(kind::BURN, &seq_key(notice.space, notice.seq), notice)?;
     crate::attachment::global_burn(ctx.tx, notice.space, notice.seq)?;
     let target = MessageRef {
         space: notice.space,
