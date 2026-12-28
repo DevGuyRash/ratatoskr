@@ -4247,6 +4247,83 @@ async fn whoever_may_have_acted_outside_does_not_give_the_request_back() {
     t.c.close().await;
 }
 
+/// Its calls end as listed, and it never reaches anything.
+struct Ends(
+    ExternalDeclaration,
+    std::sync::Mutex<Vec<rtk_sdk::CallResult>>,
+);
+impl rtk_sdk::ExternalSystem for Ends {
+    fn declaration(&self) -> ExternalDeclaration {
+        self.0
+    }
+    fn target(&self) -> &str {
+        "https://nowhere.example"
+    }
+    async fn call(&self, _: &rtk_sdk::EffectPermit, _: &str, _: &[u8]) -> rtk_sdk::CallResult {
+        self.1.lock().unwrap().remove(0)
+    }
+    async fn lookup(&self, _: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        rtk_sdk::LookupAnswer::Unknown
+    }
+}
+
+/// Two calls of Bob's provably never left his device, and the copies of both attempts came back to him.
+/// He gives the request back all the same. He does not where the first of two may have acted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_never_left_twice_is_given_back() {
+    use rtk_sdk::CallResult::{Ambiguous, NotSent};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4201, PrincipalKind::Agent).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    let tolerant = ExternalDeclaration {
+        durable_external_keys: false,
+        external_lookup: false,
+        external_retention: DurationMs::ZERO,
+        duplicate_tolerant: true,
+    };
+    let lost = ExternalResponse {
+        status: None,
+        body: Vec::new(),
+    };
+    for (tag, first, given) in [
+        (21, NotSent, Ok(())),
+        (
+            22,
+            Ambiguous(lost),
+            Err(Outcome::OutcomeUnknown { reason: None }),
+        ),
+    ] {
+        let request = effect_request(&t.alice, &[&t.bob], &t.a, t.space, PING_E3, tag).await;
+        let claimed = bob.claim(&t.b, t.space, request, Generation(1)).await;
+        claimed.unwrap();
+        let system = Ends(tolerant, std::sync::Mutex::new(vec![first, NotSent]));
+        while !system.1.lock().unwrap().is_empty() {
+            let ran = bob.run(&t.b, t.space, request, &system).await;
+            assert_eq!(ran.unwrap_err().outcome(), Outcome::TargetUnavailable);
+        }
+        eventually(&t.bob.endpoint, || async {
+            let known = bob.known_attempts(t.space, request).await.unwrap();
+            known.len() == 2
+        })
+        .await;
+        // The copies come back in the order they were sent, before the next thing Bob says.
+        let thread = t
+            .bob
+            .endpoint
+            .space_info(t.space)
+            .await
+            .unwrap()
+            .main_thread;
+        let said = t.bob.endpoint.send_text(t.space, thread, "tried".into());
+        t.b.wait_accepted(said.await.unwrap(), WAIT).await.unwrap();
+        let back = decline(&t, request, Generation(1), false).await;
+        assert_eq!(back.map(drop).map_err(|error| error.outcome()), given);
+    }
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
 /// The decline is on its way and the server has not taken it. The claim still stands on Bob's device, and
 /// nothing begins under it any more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

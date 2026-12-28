@@ -427,8 +427,11 @@ struct AttemptLog {
     attempts: Vec<AttemptId>,
     /// The attempt whose one external call was started (the permit is taken once).
     call_started: Option<AttemptId>,
-    /// The attempt whose call provably never left this executor.
+    /// The latest attempt whose call provably never left this executor, if no other followed it.
     not_sent: Option<AttemptId>,
+    /// The earlier ones of which that is proved.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unsent: BTreeSet<AttemptId>,
     /// The outcome record of the current attempt and whether its append was acknowledged.
     outcome: Option<Signed<OutcomeRecord>>,
     outcome_acked: bool,
@@ -446,6 +449,17 @@ struct AttemptLog {
     evidence_gap: bool,
     /// The reconciler's resolutions, in order.
     resolutions: Vec<Signed<ReconciliationRecord>>,
+}
+
+impl AttemptLog {
+    /// Whether the call of `attempt` provably never left this executor.
+    fn never_left(&self, attempt: AttemptId) -> bool {
+        self.not_sent == Some(attempt) || self.unsent.contains(&attempt)
+    }
+    /// Another attempt follows. What is proved of the last one stays proved.
+    fn goes_on(&mut self) {
+        self.unsent.extend(self.not_sent.take());
+    }
 }
 
 /// Runs E2/E3 effects journal-first (§10.3).
@@ -947,6 +961,7 @@ impl EffectRunner {
                         attempts: Vec::new(),
                         call_started: None,
                         not_sent: None,
+                        unsent: BTreeSet::new(),
                         outcome: None,
                         outcome_acked: false,
                         response: None,
@@ -1384,7 +1399,7 @@ impl EffectRunner {
                         log.outcome = None;
                         log.outcome_acked = false;
                         log.call_started = None;
-                        log.not_sent = None;
+                        log.goes_on();
                         log.evidence_gap = false;
                         self.save(&mut log).await?;
                         return run.attempt(log, machine).await;
@@ -2702,7 +2717,8 @@ fn journaled_elsewhere(
     log.record_acked = true;
     // Nothing here says that the call was not made.
     log.call_started = Some(attempt);
-    log.not_sent = None;
+    log.goes_on();
+    log.unsent.remove(&attempt);
     log.outcome = ctx
         .tx
         .get::<Signed<OutcomeRecord>>(
@@ -3021,7 +3037,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         log.approvals = approvals;
         log.record_acked = false;
         log.call_started = None;
-        log.not_sent = None;
+        log.goes_on();
         log.attempts.push(attempt_id);
         self.runner.save(&mut log).await?;
         rtk_env::failpoint!("executor.pb1")?;
@@ -4253,7 +4269,7 @@ fn may_have_acted(
             let own = log.record.as_ref();
             let own = own.is_some_and(|own| own.statement.attempt_id == *attempt);
             // A call waits until the broker took its attempt.
-            log.not_sent != Some(*attempt) && (log.record_acked || !own)
+            !log.never_left(*attempt) && (log.record_acked || !own)
         });
     }
     let mut decided = BTreeMap::new();
@@ -4405,7 +4421,7 @@ pub(crate) fn unresolved_attempts(
         }
         if local
             .as_ref()
-            .is_some_and(|log| log.not_sent == Some(attempt))
+            .is_some_and(|log| log.never_left(attempt))
         {
             continue;
         }
