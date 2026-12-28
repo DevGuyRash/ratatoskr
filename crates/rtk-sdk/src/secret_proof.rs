@@ -211,18 +211,23 @@ fn outward(ctx: &Ctx<'_>, space: SpaceId) -> Result<Outward> {
     }
     Ok(all)
 }
+/// What proves `row`, where it is a gift of this device's that can still be used outside its space.
+fn leaves(ctx: &Ctx<'_>, row: &GivenSecret) -> Result<Option<(Subject, [u8; 32])>> {
+    let gift = row.gift;
+    if !row.onward || gift.device != ctx.inner.device || gift.expires <= ctx.now {
+        return Ok(None);
+    }
+    subject(ctx, row.message)
+}
 fn outward_proof(
     ctx: &Ctx<'_>,
     row: &GivenSecret,
     generations: &[GivenSecret],
 ) -> Result<Option<Proof>> {
-    let gift = row.gift;
-    if !row.onward || gift.device != ctx.inner.device || gift.expires <= ctx.now {
-        return Ok(None);
-    }
-    let Some((subject, binding)) = subject(ctx, row.message)? else {
+    let Some((subject, binding)) = leaves(ctx, row)? else {
         return Ok(None);
     };
+    let gift = row.gift;
     // Derive the end from precisely the records that govern the maker's own copy.
     let mut end = secret_standing::end(ctx, &gift, generations)?;
     if end.is_none() && !secret_standing::stayed(ctx, gift.space, gift.device, gift.after)? {
@@ -354,15 +359,7 @@ fn end_for(
     Ok(sent)
 }
 
-/// Say again to each device that carries, and may, that what it carries stands.
-fn renew(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
-    let mut sent = Vec::new();
-    for (space, via, carrier) in carriers(ctx, None)? {
-        let words = apart(ctx, |ctx| renew_for(ctx, (space, via), carrier))?;
-        sent.extend(words.into_iter().flatten());
-    }
-    Ok(sent)
-}
+/// Say again to a device that carries, and may, that what it carries stands. Only [`speak`] asks.
 fn renew_for(
     ctx: &mut Ctx<'_>,
     (space, via): (SpaceId, DeviceId),
@@ -429,17 +426,22 @@ fn carrying(
     ctx: &Ctx<'_>,
     space: SpaceId,
     (principal, via): (PrincipalId, DeviceId),
-    mut subjects: BTreeSet<Subject>,
+    said: BTreeSet<Subject>,
 ) -> Result<()> {
-    let known = outward(ctx, space)?.gifts;
+    let mut subjects = BTreeSet::new();
+    for row in secret_standing::given_by(ctx, space, ctx.principal()?)?
+        .values()
+        .flatten()
+    {
+        let ours = leaves(ctx, row)?.map(|(subject, _)| subject);
+        subjects.extend(ours.filter(|one| said.contains(one)));
+    }
     let key = carrier_key(space, via);
     let old = ctx
         .tx
         .get::<(SpaceId, DeviceId, Carrier)>(CARRIER, &key)?
         .map(|(_, _, old)| old);
-    // One that cannot be judged now stays, so that its end goes out once it can.
     let had = |one: &Subject| old.as_ref().is_some_and(|old| old.subjects.contains(one));
-    subjects.retain(|one| known.contains_key(one) || had(one));
     let subjects: BTreeSet<_> = subjects.into_iter().take(MOST_CARRIED).collect();
     if subjects.is_empty() {
         return ctx.tx.delete(CARRIER, &key);
@@ -524,9 +526,25 @@ fn send(ctx: &mut Ctx<'_>, key: &[u8], mut route: Route) -> Result<Option<Outbox
     Ok(Some(id))
 }
 
-/// This device forwards `payload` into `space`. Its maker is told in the same transaction, and
-/// a recent word of the maker goes along after the message. Returns whether there was one. Refused
-/// where this device cannot keep up one more, and then the caller's message is not sent either.
+/// Whether this device may take `payload` out of its space, asked before anything of it is sent:
+/// not once its maker said that it is over, and not where it could not be kept up.
+pub(crate) fn may_carry(ctx: &Ctx<'_>, gift: SecretGift, payload: &SecretPayload) -> Result<()> {
+    let subject = Proof::subject(payload)?;
+    let last = ctx.tx.get::<Signed<Proof>>(LAST, &subject)?;
+    if last.is_some_and(|proof| proof.statement.end.is_some()) {
+        return Err(Outcome::SecretUseDenied { reason: None }.into());
+    }
+    let others = carried(ctx)?.remove(&(gift.space, gift.device));
+    let mut subjects = others.map(|load| load.subjects).unwrap_or_default();
+    subjects.insert(subject);
+    if subjects.len() > MOST_CARRIED {
+        return Err(SdkError::CarriesEnough);
+    }
+    Ok(())
+}
+
+/// This device forwarded `payload` into `space`. Its maker is told in the same transaction, and
+/// a recent word of the maker goes along after the message. Returns whether there was one.
 pub(crate) fn carry(
     ctx: &mut Ctx<'_>,
     gift: SecretGift,
@@ -545,14 +563,7 @@ pub(crate) fn carry(
         sent: None,
     };
     ctx.tx.put(ROUTE, &key, &route)?;
-    let all = carried(ctx)?;
-    if all[&(gift.space, gift.device)].subjects.len() > MOST_CARRIED {
-        return Err(SdkError::CarriesEnough);
-    }
-    tell_makers(ctx)?;
-    if gift.device == ctx.inner.device {
-        renew(ctx)?;
-    }
+    speak(ctx)?;
     let recent = ctx
         .tx
         .get::<Signed<Proof>>(LAST, &subject)?
@@ -667,12 +678,22 @@ pub(crate) fn ends(ctx: &mut Ctx<'_>, own: Option<SpaceId>) -> Result<Vec<Outbox
     Ok(sent)
 }
 
+/// Say what is over, then what this device carries, and only then what stands. This is the one
+/// way to a renewal, so none can go ahead of an end.
+fn speak(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
+    let mut sent = ends(ctx, None)?;
+    sent.extend(apart(ctx, tell_makers)?.unwrap_or_default());
+    for (space, via, carrier) in apart(ctx, |ctx| carriers(ctx, None))?.unwrap_or_default() {
+        let words = apart(ctx, |ctx| renew_for(ctx, (space, via), carrier))?;
+        sent.extend(words.unwrap_or_default());
+    }
+    Ok(sent)
+}
+
 /// Everything there is to say now about gifts outside their space: as their maker and as a
 /// carrier.
 pub(crate) fn keep(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
-    let mut sent = ends(ctx, None)?;
-    sent.extend(apart(ctx, tell_makers)?.unwrap_or_default());
-    sent.extend(apart(ctx, renew)?.unwrap_or_default());
+    let mut sent = speak(ctx)?;
     sent.extend(apart(ctx, |ctx| pass_on(ctx, false))?.unwrap_or_default());
     Ok(sent)
 }

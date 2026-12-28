@@ -73,6 +73,9 @@ impl Endpoint {
                 crate::secret_consent::require_recipient(ctx, member.principal)?;
                 recipients.insert(member.principal);
             }
+            if source.space != space {
+                crate::secret_proof::may_carry(ctx, gift, &payload)?;
+            }
             let mut compose = Compose::new(space, thread, Payload::Secret(payload.clone()));
             compose.burn = Some(burn);
             let sent = crate::outbox::queue(ctx, compose)?;

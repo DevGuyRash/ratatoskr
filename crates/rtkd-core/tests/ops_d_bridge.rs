@@ -2276,7 +2276,7 @@ async fn delayed_delivery() {
 
     base.world.held.send_replace(deployment::Held {
         spaces: vec![space],
-        from_commit: false,
+        ..Default::default()
     });
     base.a = base.world.client(&base.alice).await;
     base.pass_time(&clock, rtk_types::DurationMs::from_hours(25))

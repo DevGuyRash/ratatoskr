@@ -263,6 +263,14 @@ impl Parties {
             self.round(carrier).await;
         }
     }
+    /// How many `secret` messages reached the user.
+    async fn secrets_arrived(&self) -> usize {
+        let history = self.user.endpoint.history(self.delivery).await.unwrap();
+        history
+            .iter()
+            .filter(|entry| entry.kind == rtk_types::Kind::Secret)
+            .count()
+    }
     /// The date of the giver's last word that reached the user.
     async fn as_of(&self, gift: SecretGift) -> Timestamp {
         let proof = self.user.endpoint.carried_proof(gift).await.unwrap();
@@ -430,10 +438,12 @@ async fn proofs(
     word: rtk_sdk::OutboxId,
 ) -> Vec<(rtk_types::SecretHandleId, bool)> {
     by.1.wait_accepted(word, WAIT).await.unwrap();
-    let message = by.0.endpoint.sent_ref(word).await.unwrap();
-    let body = by.0.endpoint.body(message).await.unwrap().payload;
+    said(by.0, by.0.endpoint.sent_ref(word).await.unwrap()).await
+}
+async fn said(by: &Member, message: MessageRef) -> Vec<(rtk_types::SecretHandleId, bool)> {
+    let body = by.endpoint.body(message).await.unwrap().payload;
     let Payload::Control(ControlPayload::Domain { body, .. }) = body else {
-        panic!("a control")
+        return Vec::new();
     };
     let Ok(Word::Proofs(proofs)) = rtk_codec::from_slice(&body) else {
         return Vec::new();
@@ -466,6 +476,87 @@ async fn an_end_goes_before_a_due_renewal_and_apart_from_it() {
     let words = p.creator.endpoint.vouch_for_secrets().await.unwrap();
     assert_eq!(proofs(p.maker(), words[0]).await, [(first.handle, true)]);
     assert_eq!(proofs(p.maker(), words[1]).await, [(second.handle, false)]);
+}
+
+/// Forwarding a gift of one's own says what is due as well, in the same order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_goes_before_the_renewal_that_a_forward_of_the_giver_brings() {
+    let p = Parties::meet(1, 1, true).await;
+    let mut given = Vec::new();
+    for nonce in [83, 84] {
+        let root = p.give(nonce).await;
+        let (_, gift) = forward(p.carrier(0), root, p.delivery, &p.user).await;
+        p.confirmed(0, gift).await;
+        given.push((root, gift));
+    }
+    let third = p.give(85).await;
+    p.clock.advance(DurationMs::from_mins(3));
+    gifts::burn(p.maker(), given[0].0).await;
+    p.creators.refresh_use_authority().await.unwrap();
+    let before = p.creator.endpoint.space_info(p.source).await.unwrap();
+    forward(p.maker(), third, p.delivery, &p.user).await;
+    let words = || async {
+        let mut entries = p.creator.endpoint.history(p.source).await.unwrap();
+        entries.retain(|entry| {
+            entry.kind == rtk_types::Kind::Control
+                && entry.sender == p.creator.principal
+                && entry.message.seq > before.cursor
+        });
+        entries.sort_by_key(|entry| entry.message.seq);
+        let mut words = Vec::new();
+        for entry in entries {
+            words.push(said(&p.creator, entry.message).await);
+        }
+        words.retain(|word| !word.is_empty());
+        words
+    };
+    eventually(&p.creator.endpoint, || async { words().await.len() >= 2 }).await;
+    assert_eq!(
+        words().await,
+        [
+            vec![(given[0].1.handle, true)],
+            vec![(given[1].1.handle, false)]
+        ]
+    );
+}
+
+/// The maker's word that a gift is over reached the carrier before anything else that says so. It
+/// forwards the gift no more, whether or not it carries another one of that maker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gift_that_is_over_by_its_makers_word_is_not_forwarded() {
+    let (p, given) = two_due(86).await;
+    let (carrier, client) = p.carrier(0);
+    let thread = carrier.endpoint.space_info(p.delivery).await.unwrap();
+    for (root, gift) in given {
+        p.round(0).await;
+        let before = carrier.endpoint.space_info(p.source).await.unwrap().cursor;
+        p.world.held.send_replace(deployment::Held {
+            spaces: vec![p.source],
+            after_control: Some(p.creator.device),
+            ..Default::default()
+        });
+        p.creator
+            .endpoint
+            .withdraw_secret(p.source, gift.handle, None)
+            .await
+            .unwrap();
+        eventually(&carrier.endpoint, || async {
+            carrier.endpoint.space_info(p.source).await.unwrap().cursor > before
+        })
+        .await;
+        // By all that is said in the space itself, it still stands for the carrier.
+        assert!(stands(carrier, gift).await);
+        let refused = carrier
+            .endpoint
+            .forward_sealed_secret(root, p.delivery, thread.main_thread)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::SecretUseDenied { reason: None });
+        p.world.held.send_replace(deployment::Held::default());
+        gifts::vouched((carrier, client)).await;
+        gifts::read(p.user(), carrier, p.delivery).await;
+        assert_eq!(p.secrets_arrived().await, 2);
+    }
 }
 
 /// The carrier of one gift gives another one in the space it carried the first into, and has both
@@ -551,14 +642,15 @@ async fn a_carrier_without_a_place_refuses_until_one_comes_free() {
 
     let last = roots.pop().unwrap();
     let there = carrier.endpoint.space_info(p.delivery).await.unwrap();
+    let mut forwarded = Vec::new();
     for root in roots {
         let sent = carrier
             .endpoint
             .forward_sealed_secret(root, p.delivery, there.main_thread);
-        client
-            .wait_accepted(sent.await.unwrap().0, WAIT)
-            .await
-            .unwrap();
+        forwarded.push(sent.await.unwrap().0);
+    }
+    for sent in forwarded {
+        client.wait_accepted(sent, WAIT).await.unwrap();
     }
     let refused = carrier
         .endpoint
@@ -567,15 +659,13 @@ async fn a_carrier_without_a_place_refuses_until_one_comes_free() {
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::Overloaded);
     p.round(0).await;
-    let handle = handle(&p, last).await;
-    let received = p.user.endpoint.secret_given(handle).await.unwrap();
-    assert!(received.is_none(), "it was refused and still arrived");
+    assert_eq!(p.secrets_arrived().await, 256, "one was refused");
 
     p.clock.advance(DurationMs::from_mins(31));
     p.round(0).await;
     let (_, gift) = forward((carrier, client), last, p.delivery, &p.user).await;
     p.confirmed(0, gift).await;
-    assert!(p.user.endpoint.secret_given(handle).await.unwrap().is_some());
+    assert_eq!(p.secrets_arrived().await, 257);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -639,6 +729,9 @@ async fn renewals_grow_with_what_is_carried_and_not_with_who_could() {
     // Twenty gifts could be carried by nine members. Nobody does, so nothing is due.
     p.clock.advance(DurationMs::from_mins(3));
     assert_eq!(gifts::vouched(p.maker()).await, 0);
+    // All that took a while, and nobody acts on what they read too long ago.
+    gifts::read(p.carrier(0), &p.creator, p.source).await;
+    gifts::read(p.user(), &p.carriers[0].0, p.delivery).await;
     let mut carried = Vec::new();
     for root in roots {
         carried.push(forward(p.carrier(0), root, p.delivery, &p.user).await.1);
