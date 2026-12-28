@@ -95,6 +95,9 @@ impl Member {
     /// Stop the daemon and wait until it let go of its keys, which it does after it answered.
     fn stop(&self) {
         self.done(&["daemon", "stop", "--role", "endpoint"]);
+        self.wait_for_keys();
+    }
+    fn wait_for_keys(&self) {
         let directory = self.state.path().join("endpoint");
         let machine = rtk_crypto::MachineId::detect().unwrap();
         let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
@@ -715,6 +718,7 @@ async fn check_device_history(
     client.stop().await.unwrap();
     drop(client);
     drop(runtime);
+    member.wait_for_keys();
 
     // The earlier receipt arrives after a restart. Then the endpoint reads the
     // complete journal in sequence, including the entries it heard separately.
