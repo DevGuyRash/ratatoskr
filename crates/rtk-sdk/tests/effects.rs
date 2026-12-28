@@ -1181,7 +1181,10 @@ async fn miss_a_limit<P, J>(
     let dave = Member::enroll(pki, 58, PrincipalKind::Human).await;
     introduce(alice, &dave).await;
     introduce(device, &dave).await;
+    let d = BrokerClient::start(dave.endpoint.clone(), broker.connector());
+    d.connected(WAIT).await.unwrap();
     common::join(pki, alice, a, &dave, space).await;
+    d.close().await;
     let from = device.endpoint.space_info(space).await.unwrap().cursor;
     for mut item in broker.log(space).await {
         let seq = item.annotation.statement.seq;

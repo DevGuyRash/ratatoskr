@@ -5476,6 +5476,9 @@ async fn a_restart_after_a_return_does_not_bring_an_old_request_back() {
 /// The agent's disk goes back to a backup, and Alice lets it in with a fresh leaf (§4.6). What was
 /// sequenced meanwhile it cannot read.
 async fn restored(t: &Team, agent: &mut Member, backup: &[u8]) -> BrokerClient {
+    // It did something since that the server never heard of, such as count a view. By that its key store
+    // knows the older copy (§4.6).
+    rtk_crypto::KeyStore::advance_state_counter(&*agent.keystore).unwrap();
     agent.restore(&t.pki, backup).await;
     assert_eq!(t.state(agent).await, SpaceState::Rejoining);
     let c = t.connect(agent).await;
