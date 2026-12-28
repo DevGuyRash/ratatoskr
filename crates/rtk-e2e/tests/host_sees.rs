@@ -209,6 +209,7 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
         .unwrap();
     alice.endpoint.publish_space(&a, space).await.unwrap();
     a.flush();
+    b.flush();
     sdk::join(&pki, &alice, &a, &bob, space).await;
     sdk::confirm_growth(&alice, space).await;
     let main = alice.endpoint.space_info(space).await.unwrap().main_thread;
