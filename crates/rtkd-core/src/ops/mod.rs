@@ -88,17 +88,23 @@ pub struct DispatchContext {
 }
 
 impl DispatchContext {
+    /// A run borrows its principal's endpoint, never the authority to end its gifts.
+    async fn require_secret_owner(&self) -> Result<()> {
+        if let Some(caller) = self.caller
+            && (self.agents.run(caller.token).await.is_some()
+                || !self.tokens.is_active(caller.token))
+        {
+            return Err(Error::denied("a run cannot end the principal's secret"));
+        }
+        Ok(())
+    }
+
     /// The classes in force now. A system install verifies its custodian's construction afresh
     /// (§17.5), so damage, or a repair, shows at the next question.
     pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(CustodianPeer::Service(peer)) = &self.custodian {
-            let veiled = self
-                .classes
-                .unavailable
-                .iter()
-                .any(|capability| capability.to_string() == "secret.veiled");
-            match peer.classes(veiled).await {
+            match peer.classes(self.lifecycle.veiled_unavailable()).await {
                 Ok(classes) => return classes,
                 Err(error) => tracing::warn!(%error, "installed custodian classes"),
             }
@@ -108,6 +114,14 @@ impl DispatchContext {
             return remote.classes(self.classes.clone());
         }
         let mut classes = self.classes.clone();
+        if self.custodian.is_some()
+            && let Ok(veiled) = "secret.veiled".parse::<rtk_types::CapabilityId>()
+        {
+            classes.unavailable.retain(|id| id != &veiled);
+            if self.lifecycle.veiled_unavailable() {
+                classes.unavailable.push(veiled);
+            }
+        }
         if let Some(class) = self
             .custodian
             .as_ref()
@@ -117,6 +131,28 @@ impl DispatchContext {
         }
         classes
     }
+    /// Exercise authenticated dispatch as an activated run in an in-process
+    /// deployment, using the same binding and withdrawal as the agent worker.
+    #[cfg(feature = "test-support")]
+    pub async fn dispatch_as_run(self: &Arc<Self>, request: Request) -> Result<Value> {
+        let binding = crate::api::RunBinding {
+            endpoint: self.endpoint()?,
+            state_dir: self.state_dir.clone(),
+            class: rtk_adapters::activation::RunClass::UNCONFINED,
+        };
+        let token = self.agents.lend_run(&self.tokens, binding).await?;
+        let caller = ApiCaller {
+            uid: rtk_ipc::current_user_id(),
+            token: token.id(),
+            frontend: None,
+            administrator: false,
+        };
+        let result =
+            dispatch_with_caller(Some(caller), request.operation(), request, self.clone()).await;
+        self.agents.withdraw_run(&self.tokens, token.id()).await;
+        result
+    }
+
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
         for (_, driver) in drivers {
@@ -184,9 +220,12 @@ impl DispatchContext {
     }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         self.lifecycle.require_endpoint()?;
-        // The optional authority and enrollment broker do not gate local endpoint operations.
+        // Check optional peers only on the operations that need them.
         for (role, peer) in &self.peers {
-            if !matches!(role, ProcessRole::Authority | ProcessRole::Broker) {
+            if !matches!(
+                role,
+                ProcessRole::Authority | ProcessRole::Broker | ProcessRole::Custodian
+            ) {
                 peer.check()?;
             }
         }
@@ -425,7 +464,7 @@ async fn dispatch_scoped(
             };
             if let Some(proposal) = proposal {
                 if let Some(record) = secret::find_proposal(&scoped.state_dir, proposal)? {
-                    if record.creator.principal != scoped.endpoint()?.principal() {
+                    if record.principal != scoped.endpoint()?.principal() {
                         return Err(Error::refused(
                             Outcome::NotVisible,
                             "secret activation principal",

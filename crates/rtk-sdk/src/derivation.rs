@@ -1302,13 +1302,23 @@ pub(crate) fn disclose_locally<A: serde::Serialize, T: serde::Serialize>(
     args: &A,
     target: &T,
 ) -> Result<OutboxId> {
+    disclose_object_locally(ctx, disclosure, DisclosedObject::Space, args, target)
+}
+
+pub(crate) fn disclose_object_locally<A: serde::Serialize, T: serde::Serialize>(
+    ctx: &mut Ctx<'_>,
+    disclosure: LocalDisclosure,
+    object: DisclosedObject,
+    args: &A,
+    target: &T,
+) -> Result<OutboxId> {
     let space = disclosure.space;
     let intent = Signed::sign(
         rtk_proto::DisclosureIntent {
             ledger_id: rtk_proto::LedgerId::from_bytes(ctx.random()),
             attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
             space,
-            object: DisclosedObject::Space,
+            object,
             path: disclosure.path,
             recipient_class: disclosure.recipient_class,
             host_operated: disclosure.host_operated,

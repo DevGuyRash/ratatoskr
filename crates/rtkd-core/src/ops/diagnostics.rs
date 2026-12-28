@@ -468,8 +468,13 @@ async fn explain(
             }
             crate::api::completed(operation, result)?
         }
-        rtk_api::dto::ExplainTarget::Secret(id) => {
-            let panel = secret_panel(context, *id).await?;
+        rtk_api::dto::ExplainTarget::Secret(id)
+        | rtk_api::dto::ExplainTarget::SecretLedger { handle: id, .. } => {
+            let after = match &input.target {
+                rtk_api::dto::ExplainTarget::SecretLedger { after, .. } => *after,
+                _ => 0,
+            };
+            let panel = secret_page(context, *id, after).await?;
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
                 serde_json::to_value(&panel).map_err(|_| Error::malformed("secret metadata"))?,
@@ -479,7 +484,7 @@ async fn explain(
                     rtk_secrets::custody::CarryMode::S2Contained => rtk_api::dto::SecretMode::Contained, rtk_secrets::custody::CarryMode::S3 => rtk_api::dto::SecretMode::Readable },
                 budget_mode: match panel.policy.budget.mode { rtk_secrets::budget::BudgetMode::None => rtk_api::dto::SecretBudgetMode::None, rtk_secrets::budget::BudgetMode::Partitioned => rtk_api::dto::SecretBudgetMode::Partitioned,
                     rtk_secrets::budget::BudgetMode::Sequenced => rtk_api::dto::SecretBudgetMode::Sequenced },
-                spending: panel.ledger.iter().filter(|entry| matches!(entry.statement.event, rtk_custodian::LedgerEvent::Use) && entry.statement.outcome.is_none()).count() as u64,
+                spending: panel.performed,
                 policy: "owner-signed use policy; structured metadata and signed use ledger are in detail".into(), uses: panel.ledger.iter().filter_map(|entry| entry.statement.use_class.map(|use_class| rtk_api::dto::SecretUseTrace {
                     attempt: entry.statement.attempt, use_class, at: entry.statement.at, outcome: entry.statement.outcome.clone(),
                 })).collect(), relays: vec![], creation_path: panel.creation, echo_records: vec![] });
@@ -927,28 +932,43 @@ pub(super) async fn secret_panel(
     context: &DispatchContext,
     handle: rtk_types::SecretHandleId,
 ) -> Result<rtk_custodian::lifecycle::Explanation> {
+    secret_page(context, handle, 0).await
+}
+
+async fn secret_page(
+    context: &DispatchContext,
+    handle: rtk_types::SecretHandleId,
+    after: u64,
+) -> Result<rtk_custodian::lifecycle::Explanation> {
+    held_page(context, handle, after)
+        .await?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "secret metadata"))
+}
+
+async fn held_page(
+    context: &DispatchContext,
+    handle: rtk_types::SecretHandleId,
+    after: u64,
+) -> Result<Option<rtk_custodian::lifecycle::Explanation>> {
     let runtime = context.endpoint()?;
     let custodian = context
         .custodian
         .as_ref()
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
     match custodian
-        .gate(rtk_custodian::protocol::GateCall::Explain { handle })
+        .gate(rtk_custodian::protocol::GateCall::ExplainPage { handle, after })
         .await?
     {
         rtk_custodian::protocol::GateAnswer::Explained(panel)
             if panel.policy.creator == runtime.principal()
-                || panel
-                    .policy
-                    .recipients
-                    .iter()
-                    .any(|recipient| recipient.principal == runtime.principal()) =>
+                || panel.held_for == runtime.principal() =>
         {
-            Ok(panel)
+            Ok(Some(panel))
         }
         rtk_custodian::protocol::GateAnswer::Explained(_) => {
             Err(Error::refused(Outcome::NotFound, "secret metadata access"))
         }
+        rtk_custodian::protocol::GateAnswer::Refused(Outcome::NotFound) => Ok(None),
         rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
             Err(Error::refused(outcome, "secret metadata"))
         }
@@ -1964,6 +1984,7 @@ async fn preflight_other(
         .rights;
     let mut registration = None;
     let mut secrets = Vec::new();
+    let mut use_effect = None;
     let mut capability = None;
     let (op, args, kind) = match &input.action {
         PreflightAction::Link(link) => {
@@ -2226,36 +2247,32 @@ async fn preflight_other(
             )
         }
         PreflightAction::SecretUse(secret) => {
-            let panel = secret_panel(context, secret.handle).await?;
-            let clause = panel
-                .policy
+            // The creator can preview an upload before activation, or a
+            // confirmed use before the first delivery to custody. A denied
+            // panel never falls through to the local policy.
+            let (policy, ended) = match held_page(context, secret.handle, 0).await? {
+                Some(panel) => (panel.policy, panel.revoked || panel.burned),
+                None => {
+                    let record = crate::bound_use::usable(context, secret.handle).await?;
+                    if record.space != secret.space || record.policy.creator != me {
+                        return Err(Error::refused(Outcome::NotFound, "secret metadata"));
+                    }
+                    (record.policy, false)
+                }
+            };
+            let clause = policy
                 .uses
                 .iter()
                 .find(|clause| clause.name == secret.use_name)
                 .ok_or_else(|| Error::refused(Outcome::PolicyDenied, "secret use policy"))?;
-            // What the use signs beside its typed parameters: a document or a request by digest, and
-            // a provider call's reservation.
-            let mut parameters = match secret.args.get("parameters") {
-                None => Default::default(),
-                Some(given) => rtk_custodian::adapter::typed_parameters(
-                    serde_json::from_value(given.clone())
-                        .map_err(|_| Error::malformed("secret use parameters"))?,
-                )
-                .map_err(domain)?,
-            };
-            for (given, signed) in [
-                ("content_base64", "content_sha256"),
-                ("request", "content_sha256"),
-                ("budget", "reservation_sha256"),
-            ] {
-                if secret.args.get(given).is_some() {
-                    parameters.insert(
-                        signed.into(),
-                        rtk_secrets::policy::Parameter::Text("0".repeat(64)),
-                    );
-                }
-            }
-            clause.validate_parameters(&parameters).map_err(domain)?;
+            use_effect = Some(clause.effect);
+            #[cfg(feature = "notify")]
+            let outcome = crate::secret_use::preview(secret, context)
+                .await
+                .err()
+                .map(|error| error.outcome());
+            #[cfg(not(feature = "notify"))]
+            let outcome = Some(Outcome::CapabilityAbsent);
             secrets.push(SecretPrediction {
                 principal: me,
                 mode: if matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }) {
@@ -2266,12 +2283,7 @@ async fn preflight_other(
                 use_class: Some(clause.class),
                 reveal_equivalent: clause.class
                     == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4),
-                outcome: if panel.revoked || panel.burned || panel.handle.expiry() <= endpoint.now()
-                {
-                    Some(Outcome::PolicyDenied)
-                } else {
-                    None
-                },
+                outcome: outcome.or_else(|| ended.then_some(Outcome::PolicyDenied)),
             });
             (
                 "secret.use".into(),
@@ -2358,6 +2370,17 @@ async fn preflight_other(
         registration.forbidding_rule = link.forbidden_reason.map(|rule| format!("{rule:?}"));
     }
     result.registration = registration;
+    if let Some(effect) = use_effect {
+        result.effect = effect;
+        result.unknown.push("Existing request results, live authority, custodian limits and budget reservations are checked at execution".into());
+        if secrets
+            .iter()
+            .any(|prediction| prediction.outcome == Some(Outcome::CeremonyRequired))
+        {
+            result.approval_required = true;
+            result.ceremony_required = true;
+        }
+    }
     result.secrets = secrets;
     crate::api::completed(operation, result)
 }
@@ -2420,7 +2443,6 @@ fn secret_item(
     let mut facts = rtk_labels::guarantees::Observations::default();
     facts.record_v_quorum(panel.v_quorum);
     let guarantee = |id| facts.view(id, None).map_err(domain);
-    let mut spent = std::collections::BTreeMap::new();
     let mut uses = Vec::new();
     let mut echoes = Vec::new();
     for signed in &panel.ledger {
@@ -2446,16 +2468,6 @@ fn secret_item(
             },
             _ => UseCharge::Uncounted,
         };
-        if let Some(stamp) = entry.stamp {
-            spent.insert(
-                rtk_codec::to_vec(&stamp).map_err(|_| Error::malformed("secret spend stamp"))?,
-                match stamp {
-                    rtk_secrets::budget::SpendStamp::Sequenced { uses, .. } => uses,
-                    rtk_secrets::budget::SpendStamp::Partitioned { .. } => 1,
-                    _ => 0,
-                },
-            );
-        }
         uses.push(SecretUse {
             at: entry.at,
             class,
@@ -2495,7 +2507,7 @@ fn secret_item(
                 rtk_secrets::budget::BudgetMode::Sequenced => SecretBudgetMode::Sequenced,
             },
             count: policy.budget.count,
-            spent: spent.values().copied().sum(),
+            spent: panel.spent,
             remaining_as_of: now,
             rates: vec![],
             aggregate_rate: None,

@@ -676,6 +676,19 @@ pub(crate) fn dispatch_consent(
     let delegated = match crate::delegate::writer(ctx, header)? {
         None => false,
         Some(_) if header.sender_device != ctx.inner.device => true,
+        Some(delegate) if op == "secret.use" && header.capability_ref.as_ref().is_some() => {
+            let admitted = ctx
+                .tx
+                .get::<(PrincipalId, [u8; 32])>("gateway-use", &header.idempotency_key.0)?;
+            let own = admitted.is_some_and(|(who, digest)| {
+                who == delegate
+                    && header
+                        .capability_ref
+                        .as_ref()
+                        .is_some_and(|token| rtk_crypto::sha256(&token.0) == digest)
+            });
+            !own && !crate::local_delegate::may_use_secrets(ctx, delegate, op)?
+        }
         Some(delegate) => !crate::local_delegate::may_use_secrets(ctx, delegate, op)?,
     };
     let own = sender == ctx.principal()? && !delegated;
@@ -1217,6 +1230,24 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         // The broker sends what the space's authority decided ahead of the messages and only once,
         // however far ahead it is.
         Sequenced::BrokerNotice(notice) if notice.notice.is_authority() => {
+            // A committed end only takes authority away. Apply it even ahead
+            // of a log gap, without advancing the cursor or feed freshness.
+            // verify_item above checked this space's pinned sequencer.
+            if let rtk_broker::wire::Notice::SecretRevoked(end) = &notice.notice {
+                if end.space != statement.space
+                    || notice.notice.digest().map_err(|_| Outcome::Malformed)?
+                        != statement.header_digest
+                {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                crate::secret_standing::revoked(
+                    ctx,
+                    end.space,
+                    end.handle,
+                    end.issuer,
+                    end.through,
+                )?;
+            }
             if let rtk_broker::wire::Notice::Burn(burn) = &notice.notice
                 && burn.space == statement.space
                 && burn.seq > record.cursor

@@ -277,6 +277,8 @@ fn apply_notice_payload(
     }
     let annotation = &notice.annotation.statement;
     match &notice.notice {
+        // Applied on receipt even before this position drains (§18.6).
+        rtk_broker::wire::Notice::SecretRevoked(_) => {}
         rtk_broker::wire::Notice::RequestForceClosed { report, .. } => {
             crate::safety::apply_force_close(ctx, annotation.space, report)?;
         }

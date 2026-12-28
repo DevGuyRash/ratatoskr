@@ -1725,6 +1725,7 @@ impl ReportPause {
 struct Inflight {
     reader: Arc<()>,
     sends: BTreeMap<u64, Admission>,
+    sent_through: Option<SpaceId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
     // A cursor query receives a page of deliveries before its answer.
@@ -2381,10 +2382,10 @@ async fn flush<T: FrameTransport>(
 ) -> Result<Option<SessionEnd>> {
     let (retired, ready, unqueued) = match endpoint
         .prepare_sends(
-            SEND_WINDOW * 2,
             SEND_WINDOW,
             inflight.sends.values().copied().collect(),
             outbox::Reading {
+                after: inflight.sent_through,
                 applied: inflight
                     .subscribed
                     .iter()
@@ -2434,6 +2435,7 @@ async fn flush<T: FrameTransport>(
             }
         }
         inflight.sends.insert(corr, admission);
+        inflight.sent_through = Some(space);
         inflight.ids.insert(id);
     }
     session.send(frames).await?;

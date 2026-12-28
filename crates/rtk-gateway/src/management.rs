@@ -400,8 +400,9 @@ async fn create(
     else {
         return Err(Outcome::UnsupportedForReachClass.into());
     };
-    // This gateway's custodian and its remote tools stay below the floor for secret uses (§7.11).
-    if !input.secrets.is_empty() {
+    if !input.secrets.is_empty()
+        && gateway.custodian.class() == rtk_sdk::services::types::CustodianClass::Sc3
+    {
         return Err(Outcome::UnsupportedForReachClass.into());
     }
     let space = gateway.endpoint.space_info(input.space).await?;
@@ -429,7 +430,18 @@ async fn create(
     gateway.broker.flush();
     let token =
         policy::CapabilityToken::from_bytes(capability.0).map_err(|e| Error::from(e.outcome()))?;
+    let mut gifts = Vec::new();
+    for handle in input.secrets.into_iter().collect::<BTreeSet<_>>() {
+        gifts.push(
+            gateway
+                .endpoint
+                .gateway_secret(input.space, handle)
+                .await?
+                .gift,
+        );
+    }
     let registration = DelegateRegistration {
+        gifts,
         principal,
         holder: gateway.endpoint.device_key(),
         signature_key: None,
@@ -498,7 +510,7 @@ fn delegate_view(
         space: delegate.space,
         threads: delegate.threads.iter().copied().collect(),
         rights: delegate.rights.iter().cloned().collect(),
-        secrets: Vec::new(),
+        secrets: delegate.gifts.iter().map(|gift| gift.handle).collect(),
         expires: delegate.expires.unwrap_or(Timestamp::UNIX_EPOCH),
         state,
         credential_proposal,

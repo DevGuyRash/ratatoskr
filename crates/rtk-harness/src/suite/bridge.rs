@@ -133,6 +133,26 @@ pub(super) async fn run(
         now,
     )
     .await?;
+    let observations = Arc::new(rtk_env::MemorySink::new());
+    let observed = mirror.clone().with_trace(observations.clone());
+    let before = observed.is_live(now).await;
+    let at_expiry = observed.is_live(expires).await;
+    let mut records = observations.take();
+    let expected = ["runtime.bridge.live"; 2];
+    crate::trace::check_runtime_trace(&records, &expected)?;
+    records[1].decision = records[0].decision.clone();
+    results.entry("H-LNK-7").or_default().push(check(
+        "mirror admission expires at the deadline and replay rejects a stale permit",
+        before
+            && !at_expiry
+            && matches!(
+                crate::trace::check_runtime_trace(&records, &expected),
+                Err(Error::Trace {
+                    index: 1,
+                    kind: crate::TraceFailure::Decision
+                })
+            ),
+    ));
     let locator = Locator::parse(rtk_links::locator::native(&rtk_proto::Locator {
         key_id: rtk_proto::LocatorKeyId([1; 16]),
         sealed: vec![2; 48],

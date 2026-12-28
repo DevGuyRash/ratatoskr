@@ -136,7 +136,7 @@ pub(crate) const RESPONSE_LIMIT: DurationMs = DurationMs::from_secs(30);
 #[derive(Clone, Copy)]
 pub(crate) struct Admission {
     pub id: OutboxId,
-    space: SpaceId,
+    pub space: SpaceId,
     generation: u64,
     until: Timestamp,
 }

@@ -393,6 +393,13 @@ pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Res
     }
     Ok(())
 }
+pub(crate) fn cancelled(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<bool> {
+    Ok(node(tx, space, request)?.1.is_some())
+}
 pub(crate) fn boundary_for_result(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
@@ -755,10 +762,12 @@ impl Endpoint {
         request: RequestId,
     ) -> Result<Option<SafetyView>> {
         self.run(move |ctx| {
-            Ok(tree(ctx, space, request, false)?
-                .cancellation(request)
-                .cloned()
-                .map(SafetyView::Cancellation))
+            let tree = tree(ctx, space, request, false)?;
+            let Some(mut cancellation) = tree.cancellation(request).cloned() else {
+                return Ok(None);
+            };
+            cancellation.local_generation = crate::monetary::generation_stop(ctx, space, request)?;
+            Ok(Some(SafetyView::Cancellation(cancellation)))
         })
         .await
     }
