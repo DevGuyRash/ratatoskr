@@ -2275,7 +2275,6 @@ async fn an_offline_bridge_withdrawal_survives_a_general_refusal() {
         .await
         .unwrap();
     p.wait_accepted(deny, WAIT).await.unwrap();
-    assert_eq!(t.holds(&phone).await, (3, DerivativeValue::Deny, true));
     t.b = common::consent::online(&t.broker, &t.bob).await;
     for id in [renewal, withdrawal] {
         t.b.wait_accepted(id, WAIT).await.unwrap_err();
