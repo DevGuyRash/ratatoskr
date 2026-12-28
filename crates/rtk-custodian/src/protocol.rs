@@ -434,6 +434,10 @@ pub struct UseAnswer {
     /// failure after a call, says nothing about the destination.
     #[serde(default)]
     pub before_call: bool,
+    /// The journaled attempt is retryable under its original key after a
+    /// proved transport failure before the first request byte (§10.2).
+    #[serde(default)]
+    pub retry_ready: bool,
 }
 impl UseAnswer {
     /// Whether this answer leaves open whether the use's external effect happened (§10.2). The

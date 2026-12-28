@@ -216,8 +216,14 @@ fn refused(outcome: Outcome, ledger: Option<Signed<UseLedgerEntry>>) -> UseAnswe
         result: UseResult::Refused(outcome),
         ledger,
         reserve: None,
+        retry_ready: false,
         before_call: false,
     }
+}
+
+fn transport_failure(error: Error, ledger: Signed<UseLedgerEntry>, bound: Option<Bound>) -> UseAnswer {
+    let retry_ready = bound.is_some_and(|b| matches!(b.failed(&error), AttemptStage::RetryReady));
+    UseAnswer { retry_ready, ..refused(error.outcome, Some(ledger)) }
 }
 
 fn destination_label(destination: &Destination) -> String {
@@ -523,6 +529,7 @@ impl Custodian {
                 result: UseResult::Refused(Outcome::SecretBudgetUnreachable),
                 ledger: None,
                 reserve: Some(reserve),
+                retry_ready: false,
                 before_call: true,
             })),
             // An earlier call of this attempt may have reached the destination.
@@ -1166,6 +1173,7 @@ impl Custodian {
                         },
                         ledger: None,
                         reserve: None,
+                        retry_ready: false,
                         before_call: false,
                     }),
                     AttemptStage::FailedDefinite { outcome }
@@ -1388,6 +1396,7 @@ impl Custodian {
                     // nothing was sent for it.
                     Ok(Admitted::Answer(
                         Box::new(UseAnswer {
+                            retry_ready: false,
                             before_call: true,
                             ..refused(e.outcome, Some(signed))
                         }),
@@ -2007,9 +2016,10 @@ impl Custodian {
                 },
                 ledger: Some(signed),
                 reserve: None,
+                retry_ready: false,
                 before_call: false,
             },
-            Err(error) => refused(error.outcome, Some(signed)),
+            Err(error) => transport_failure(error, signed, attempt),
         })
     }
 
@@ -2030,7 +2040,7 @@ impl Custodian {
                 txn.finalize_debit(self, debit_key(request)?, Some(outcome.clone()), false)
             })
             .await?;
-        Ok(refused(outcome, Some(signed)))
+        Ok(transport_failure(error, signed, attempt))
     }
 
     /// Resume a bound use: E2 calls again with the same external key (the external system
@@ -2180,9 +2190,10 @@ impl Custodian {
                 },
                 ledger: Some(signed),
                 reserve: None,
+                retry_ready: false,
                 before_call: false,
             },
-            Err(error) => refused(error.outcome, Some(signed)),
+            Err(error) => transport_failure(error, signed, Some(bound)),
         })
     }
 

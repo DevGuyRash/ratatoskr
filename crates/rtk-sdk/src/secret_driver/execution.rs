@@ -228,7 +228,11 @@ impl Endpoint {
                     .and_then(|a| a.last().copied()),
             )
         } else {
-            (system.perform(UseEffect::Internal).await?, None)
+            let answer = system.perform(UseEffect::Internal).await?;
+            match answer.result {
+                UseResult::Done { output, .. } => (output.to_vec(), None),
+                UseResult::Refused(outcome) => return Err(outcome.into()),
+            }
         };
         if external {
             broker.refresh_authority().await.map_err(|_| unknown())?;
@@ -247,7 +251,7 @@ impl Endpoint {
 }
 
 impl<G: Gate + Send> Use<'_, G> {
-    async fn perform(&self, effect: UseEffect) -> Result<Vec<u8>> {
+    async fn perform(&self, effect: UseEffect) -> Result<UseAnswer> {
         super::carry_feed(self.gate, self.delivery.gift.handle, |query| {
             self.broker.custodian_feed(query)
         })
@@ -292,10 +296,7 @@ impl<G: Gate + Send> Use<'_, G> {
         if answer.in_doubt() {
             return Err(unknown());
         }
-        match answer.result {
-            UseResult::Done { output, .. } => Ok(output.to_vec()),
-            UseResult::Refused(outcome) => Err(outcome.into()),
-        }
+        Ok(answer)
     }
 
     async fn invoke(
@@ -397,8 +398,23 @@ impl<G: Gate + Send> ExternalSystem for Use<'_, G> {
         let response = |body| ExternalResponse { status: None, body };
         self.attempted
             .store(true, std::sync::atomic::Ordering::Release);
-        match self.perform(permit.custodian_effect()).await {
-            Ok(output) => CallResult::Done(response(output)),
+        let mut answer = self.perform(permit.custodian_effect()).await;
+        // Retry once under the very same permit. Each pass checks the deadline,
+        // credential and current authority again. Only the custodian knows
+        // whether any request byte could have left.
+        if answer.as_ref().is_ok_and(|a| a.retry_ready) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            answer = self.perform(permit.custodian_effect()).await;
+        }
+        match answer {
+            Ok(answer) if answer.retry_ready => {
+                self.attempted.store(false, std::sync::atomic::Ordering::Release);
+                CallResult::NotSent
+            }
+            Ok(answer) => match answer.result {
+                UseResult::Done { output, .. } => CallResult::Done(response(output.to_vec())),
+                UseResult::Refused(outcome) => CallResult::Refused(response(outcome.to_string().into_bytes())),
+            },
             Err(error) if matches!(error.outcome(), Outcome::OutcomeUnknown { .. }) => {
                 CallResult::Ambiguous(response(Vec::new()))
             }

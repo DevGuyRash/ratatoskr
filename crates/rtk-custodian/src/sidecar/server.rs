@@ -924,12 +924,14 @@ async fn request_use(
                     },
                     ledger: None,
                     reserve: None,
+                    retry_ready: false,
                     before_call: false,
                 },
                 Err(error) => UseAnswer {
                     result: UseResult::Refused(error.outcome),
                     ledger: None,
                     reserve: None,
+                    retry_ready: false,
                     before_call: false,
                 },
             }

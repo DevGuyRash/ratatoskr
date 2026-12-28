@@ -56,6 +56,7 @@ impl rtk_net::Dns for Local {
 pub struct Destination {
     address: secrets::policy::Destination,
     seen: Arc<Mutex<Vec<Canary>>>,
+    handshake_failures: Arc<std::sync::atomic::AtomicUsize>,
     arrived: Arc<Notify>,
     release: Arc<Notify>,
     stop: tokio::sync::oneshot::Sender<()>,
@@ -95,7 +96,9 @@ impl Destination {
         let arrived = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let handshake_failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let task = tokio::spawn({
+            let handshake_failures = handshake_failures.clone();
             let seen = seen.clone();
             let arrived = arrived.clone();
             let release = release.clone();
@@ -105,6 +108,11 @@ impl Destination {
                         _=&mut stopped=>break,
                         result=listener.accept()=>result.unwrap()
                     };
+                    use std::sync::atomic::Ordering;
+                    if handshake_failures.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                        drop(tcp);
+                        continue;
+                    }
                     let mut conn = tls.accept(tcp).await.unwrap();
                     let mut bytes = Zeroizing::new(Vec::new());
                     while !bytes.ends_with(b"\r\n\r\n") {
@@ -145,6 +153,7 @@ impl Destination {
         (
             Self {
                 address,
+                handshake_failures,
                 seen,
                 arrived,
                 release,
@@ -546,6 +555,15 @@ pub async fn journey(
         assert!(answer == absent);
         answers.extend([answer, absent]);
     }
+    // Two failed TLS handshakes exhaust the automatic retry. Neither
+    // reached HTTP. The same credential and request can still finish.
+    use std::sync::atomic::Ordering;
+    destination.handshake_failures.store(2, Ordering::SeqCst);
+    let unsent = curl(config, &one, space, first, 1).await;
+    assert_eq!(unsent["reply"]["outcome"], "target-unavailable");
+    assert_eq!(destination.handshake_failures.load(Ordering::SeqCst), 0);
+    assert!(destination.seen.lock().unwrap().is_empty());
+    answers.push(unsent);
     let success = curl(config, &one, space, first, 1).await;
     assert_eq!(
         success["reply"]["status"], "completed",
@@ -561,7 +579,12 @@ pub async fn journey(
         .iter()
         .filter(|entry| entry.statement.event == custodian::LedgerEvent::Use)
         .collect();
-    assert_eq!(uses.len(), 1);
+    assert_eq!(uses.len(), 3);
+    assert_eq!(uses[0].statement.attempt, uses[1].statement.attempt);
+    assert_ne!(uses[1].statement.attempt, uses[2].statement.attempt);
+    assert!(uses[0].statement.outcome.is_some() && uses[1].statement.outcome.is_some());
+    assert!(uses[2].statement.outcome.is_none());
+    assert_eq!(uses.iter().filter(|entry| entry.statement.stamp.is_some()).count(), 1);
     assert_eq!(
         uses[0].statement.readers,
         [sender.principal, member.principal].into_iter().collect()
@@ -569,7 +592,7 @@ pub async fn journey(
     assert_eq!(uses[0].statement.on_behalf_of, Some(a));
     assert!(uses[0].statement.attempt.is_some());
     assert_eq!(
-        json!(uses[0].statement.attempt),
+        json!(uses[2].statement.attempt),
         success["reply"]["result"]["attempt"]
     );
     answers.extend([success, again]);
