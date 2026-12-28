@@ -5137,20 +5137,22 @@ async fn what_an_ordinary_member_took_back_holds_what_it_gave_before() {
     t.close(vec![]).await;
 }
 
-/// An agent is away. Bob, who may stop nobody, asked it for something before that, and now forbids it.
+/// An agent is away. Bob, who may stop nobody, asked it for something before that. Now he forbids it, or
+/// Alice does, who may restrict what others asked for.
 struct Forbidden {
     t: Team,
     agent: Member,
-    /// What Bob forbade, and what he asked for after that.
+    /// What is forbidden now, and what Bob asked for after that.
     forbidden: MessageRef,
     later: MessageRef,
+    later_request: rtk_types::RequestId,
     request: rtk_types::RequestId,
     limit: rtk_policy::Constraint,
-    /// Where he said so.
+    /// Where that was said.
     missing: Seq,
 }
 impl Forbidden {
-    async fn start(seed: u64) -> Self {
+    async fn start(seed: u64, by_admin: bool) -> Self {
         let t = team(seed).await;
         let agent = Member::enroll(&t.pki, seed + 2, PrincipalKind::Agent).await;
         for member in [&t.alice, &t.bob] {
@@ -5169,16 +5171,20 @@ impl Forbidden {
         t.caught_up(&all).await;
         c.close().await;
         let limit = rtk_policy::Constraint::Named("not any more".into());
-        let bob = &t.bob.endpoint;
-        let less = bob.add_request_constraints(t.space, request, [limit.clone()].into());
-        let missing = b.wait_accepted(less.await.unwrap(), WAIT).await.unwrap();
-        let (later, _) = request_of(&t, &t.bob, b).await;
+        let (who, client) = if by_admin {
+            (&t.alice, &t.a)
+        } else {
+            (&t.bob, b)
+        };
+        let missing = forbid(&t, (who, client), request, &limit).await;
+        let (later, later_request) = request_of(&t, &t.bob, b).await;
         t.caught_up(&[&t.alice, &t.bob]).await;
         Self {
             t,
             agent,
             forbidden,
             later,
+            later_request,
             request,
             limit,
             missing,
@@ -5207,7 +5213,7 @@ impl Forbidden {
 /// that the agent lacks nothing of it. It waits until it has read what he said (§12.1, §14.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn that_members_hold_one_state_does_not_show_what_one_took_back() {
-    let w = Forbidden::start(10_841).await;
+    let w = Forbidden::start(10_841, false).await;
     let (t, agent) = (&w.t, &w.agent);
     deliver_altered(t, agent, &[w.missing], withhold).await;
     assert_eq!(w.starts(w.forbidden).await, Err(Outcome::NotVisible));
@@ -5223,6 +5229,134 @@ async fn that_members_hold_one_state_does_not_show_what_one_took_back() {
     t.ask(&[(agent, &c)]).await;
     eventually(&agent.endpoint, || w.knows_the_limit()).await;
     assert_eq!(w.starts(w.forbidden).await, Err(Outcome::PolicyDenied));
+    w.t.close(vec![c, carol]).await;
+}
+
+/// `by` puts `limit` on `request`; where that was sequenced.
+async fn forbid(
+    t: &Team,
+    (by, client): (&Member, &BrokerClient),
+    request: rtk_types::RequestId,
+    limit: &rtk_policy::Constraint,
+) -> Seq {
+    let limits = [limit.clone()].into();
+    let less = by
+        .endpoint
+        .add_request_constraints(t.space, request, limits);
+    client
+        .wait_accepted(less.await.unwrap(), WAIT)
+        .await
+        .unwrap()
+}
+
+/// The agent lacks a stop too, and is let in again for that. By then the stop is lifted, and Bob confirms
+/// the state that Alice handed over. It says nothing of what he took back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_does_not_give_back_what_somebody_took_back() {
+    return_after(10_851, false, Then::Stop).await;
+}
+
+/// The same where Alice restricted what Bob asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_does_not_give_back_what_an_administrator_forbade() {
+    return_after(10_861, true, Then::Stop).await;
+}
+
+/// The same where the second control that the agent lacks is no stop, but forbids what Bob asked for in
+/// between. The header does not tell the two apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_does_not_give_back_what_the_second_missing_control_forbade() {
+    return_after(10_871, true, Then::Forbids).await;
+}
+
+/// The same where the Welcome that Alice owes the agent is lost. Until Bob lets it in once more it reads
+/// nothing, and does not know that it lacks what he forbids meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_does_not_give_back_what_was_forbidden_while_a_welcome_was_lost() {
+    return_after(10_881, false, Then::StopAndLostWelcome).await;
+}
+
+/// What the agent lacks beside the first restriction.
+#[derive(PartialEq)]
+enum Then {
+    Stop,
+    Forbids,
+    StopAndLostWelcome,
+}
+
+/// Only what Bob asks for after everything that the agent lacks is sure to run.
+async fn return_after(seed: u64, by_admin: bool, then: Then) {
+    let w = Forbidden::start(seed, by_admin).await;
+    let (t, agent) = (&w.t, &w.agent);
+    let space = t.space;
+    let alice = (&t.alice, &t.a);
+    let bob = (&t.bob, t.b.as_ref().unwrap());
+    let second = if then == Then::Forbids {
+        forbid(t, alice, w.later_request, &w.limit).await
+    } else {
+        let stopped = stop(t, &t.alice, &t.a).await;
+        let (all, control) = (AndonScope::Space, AndonControl::StopExecution);
+        let lift = t.alice.endpoint.andon(space, all, control, false).await;
+        t.a.wait_accepted(lift.unwrap(), WAIT).await.unwrap();
+        stopped
+    };
+    // This takes nothing from anybody, and lets him restrict nobody.
+    let hire = write("hire", 0, &["invite"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, hire, &[&t.alice, &t.bob])
+        .await;
+    let (last, last_request) = request_of(t, bob.0, bob.1).await;
+    let carol = w.members_agree(seed + 3).await;
+    deliver_altered(t, agent, &[w.missing, second], withhold).await;
+    common::confirm_growth(agent, space).await;
+    assert!(w.starts(w.forbidden).await.is_err());
+
+    let c = t.connect(agent).await;
+    t.asks_to_return(agent, &t.alice).await;
+    let mut suspect = vec![w.forbidden];
+    let by = match then {
+        // Whether what he asked for before a stop waits as well is left open.
+        Then::Stop => alice,
+        Then::Forbids => {
+            suspect.push(w.later);
+            alice
+        }
+        Then::StopAndLostWelcome => {
+            let request = agent.endpoint.rejoin_request(space, t.alice.principal);
+            let lost = t.alice.endpoint.readmit(request.await.unwrap()).await;
+            let commit = lost.unwrap().commit;
+            t.a.wait_accepted(commit, WAIT).await.unwrap();
+            t.contradicted(agent).await;
+            t.caught_up(&[&t.bob]).await;
+            common::confirm_growth(&t.bob, space).await;
+            forbid(t, bob, last_request, &w.limit).await;
+            t.caught_up(&[&t.alice, &t.bob]).await;
+            suspect.push(last);
+            bob
+        }
+    };
+    let welcome = returning(t, agent, by).await;
+    agent.endpoint.accept_welcome(welcome).await.unwrap();
+    t.released(agent).await;
+    common::confirm_growth(agent, space).await;
+    t.caught_up(&[&t.bob]).await;
+    common::confirm_growth(&t.bob, space).await;
+    // What is a part of the first is restricted with it (§14.9).
+    let (part, _) = child_of(t, bob, Some(w.request)).await;
+    suspect.push(part);
+    let (new, _) = request_of(t, bob.0, bob.1).await;
+    t.caught_up(&[agent]).await;
+    w.starts(new).await.unwrap();
+    if then != Then::StopAndLostWelcome {
+        w.starts(last).await.unwrap();
+    }
+    let mut started = Vec::new();
+    for work in suspect {
+        started.push(w.starts(work).await.is_ok());
+    }
+    assert!(
+        !started.contains(&true),
+        "started what is forbidden: {started:?}"
+    );
     w.t.close(vec![c, carol]).await;
 }
 
@@ -6693,6 +6827,14 @@ async fn request_of(
     member: &Member,
     client: &BrokerClient,
 ) -> (MessageRef, rtk_types::RequestId) {
+    child_of(t, (member, client), None).await
+}
+/// The same, as a part of `parent`.
+async fn child_of(
+    t: &Team,
+    (member, client): (&Member, &BrokerClient),
+    parent: Option<rtk_types::RequestId>,
+) -> (MessageRef, rtk_types::RequestId) {
     let (space, endpoint) = (t.space, &member.endpoint);
     let op = "send".to_owned();
     let valid = DurationMs::from_mins(30);
@@ -6704,7 +6846,7 @@ async fn request_of(
         args: Vec::new(),
         capability: capability.await.unwrap(),
         deadline: endpoint.now().saturating_add(DurationMs::from_hours(1)),
-        parent: None,
+        parent,
         audience: rtk_proto::Audience::ThreadSubscribers,
         wake: rtk_types::WakeLevel::None,
         wake_targets: Default::default(),
