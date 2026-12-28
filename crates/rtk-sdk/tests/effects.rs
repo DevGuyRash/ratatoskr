@@ -844,7 +844,7 @@ enum Between {
     /// The answer to the first lookup is lost.
     LostLookup,
     /// Before anybody takes the request, the replacement misses a limit on another one for good, is let
-    /// into the space again and wants this one asked again.
+    /// into the space again and takes this one up no more.
     RefusedFirst,
     /// The replacement misses a limit on the request for good and is let into the space again.
     Return,
@@ -900,7 +900,7 @@ async fn takeover_at<P, J>(
     introduce(&alice, &bob).await;
     introduce(&alice, &carol).await;
     introduce(&bob, &carol).await;
-    let mut a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
     let b = BrokerClient::start(bob.endpoint.clone(), connector());
     let mut c = BrokerClient::start(carol.endpoint.clone(), connector());
     for client in [&a, &b, &c] {
@@ -925,8 +925,8 @@ async fn takeover_at<P, J>(
         .unwrap();
     let request = effect_request(&alice, &[&bob, &carol], &a, space, op, 7).await;
 
+    let mut others = Vec::new();
     if between == Between::RefusedFirst {
-        let mut others = Vec::new();
         for amount in 8..11 {
             others.push(effect_request(&alice, &[&bob, &carol], &a, space, op, amount).await);
         }
@@ -936,42 +936,22 @@ async fn takeover_at<P, J>(
         c.connected(WAIT).await.unwrap();
         let_in_again((&alice, &a), &carol, space).await;
         released(&carol, space).await;
-        // Carol speaks for herself. While somebody may still take a request, nobody can say that nothing
-        // of it began.
+        // Carol speaks for herself, and Alice reads that nobody knows what became of it.
         for refused in others.iter().copied().chain([request]) {
             eventually(&alice.endpoint, || async {
                 assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
                 carol.endpoint.drive_rejoin(&c).await.unwrap();
-                asked_again(&alice, space, refused).await == Some(true)
+                answer(&alice, space, refused).await.is_some()
             })
             .await;
+            assert_eq!(answer(&alice, space, refused).await, UNKNOWN);
             assert_eq!(outcome_of(&alice, space, refused).await, UNKNOWN);
         }
-        // Nobody takes the others any more once they are cancelled.
-        for other in others.iter().copied() {
-            let cancel = rtk_delivery::SafetyCommand::Cancel {
-                request: other,
-                cleanup: Vec::new(),
-                reason: "asked again".into(),
-            };
-            let cancel = alice.endpoint.safety_control(space, cancel).await.unwrap();
-            a.wait_accepted(cancel, WAIT).await.unwrap();
-            assert_eq!(outcome_of(&alice, space, other).await, UNKNOWN);
-        }
-        // Of the first the journal says that nobody had begun it. For the second the server marks that
-        // something is missing from the journal, and of the third a person says that it is done.
+        // Of the first the journal says nothing. For the second the server marks that something is missing
+        // from the journal, and of the third a person says that it is done.
         broker.mark_evidence_gap(others[1]);
         let done = Resolution::ConfirmedDone;
         reconcile(&alice, &a, space, others[2], done).await.unwrap();
-        clock.advance(DurationMs::from_secs(1));
-        alice.endpoint.drive_rejoin(&a).await.unwrap();
-        let gap = Outcome::OutcomeUnknown {
-            reason: Some(UnknownReason::EvidenceGap),
-        };
-        let expected = [Some(Outcome::EpochStale), Some(gap), UNKNOWN];
-        for (other, expected) in others.into_iter().zip(expected) {
-            assert_eq!(outcome_of(&alice, space, other).await, expected);
-        }
         let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
         eventually(&bob.endpoint, || async {
             bob.endpoint.space_info(space).await.unwrap().epoch == epoch
@@ -979,13 +959,6 @@ async fn takeover_at<P, J>(
         .await;
         let growth = bob.endpoint.acknowledge_membership(space, None);
         growth.await.unwrap();
-    }
-    if between == Between::RefusedFirst {
-        // Alice hears nothing of what Bob does.
-        a.close().await;
-        let nowhere = rtk_net::Destination::parse("wss://127.0.0.1:9/").unwrap();
-        let nowhere = rtk_sdk::WssConnector::new(network.clone(), nowhere, Limits::default());
-        a = BrokerClient::start(alice.endpoint.clone(), nowhere);
     }
 
     // Bob claims and runs; he dies after the call and before recording its outcome.
@@ -1047,20 +1020,33 @@ async fn takeover_at<P, J>(
     clock.advance(DurationMs::from_mins(11));
     carol.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
     if between == Between::RefusedFirst {
-        // Carol's refusal is older than Bob's claim and says nothing of it, and Alice has not heard of the
-        // claim. Nor is she told to ask again once she has, and has read what he began.
-        assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
-        a.close().await;
-        a = BrokerClient::start(alice.endpoint.clone(), connector());
-        a.connected(WAIT).await.unwrap();
+        // Bob's claim of the one he began lapsed. Whatever Alice reads of the journal, before the requests are
+        // over and after, she is not told to ask for one of them again.
         eventually(&alice.endpoint, || async {
             let seen = alice.endpoint.request_snapshot(space, request).await;
             seen.unwrap().unwrap().claim.is_some()
         })
         .await;
-        assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
-        broker.replay_evidence(&alice.endpoint, space).await;
-        assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
+        for cancelled in [false, true] {
+            for asked in others.iter().copied().filter(|_| cancelled) {
+                let cancel = rtk_delivery::SafetyCommand::Cancel {
+                    request: asked,
+                    cleanup: Vec::new(),
+                    reason: "nobody knows".into(),
+                };
+                let cancel = alice.endpoint.safety_control(space, cancel).await.unwrap();
+                a.wait_accepted(cancel, WAIT).await.unwrap();
+                assert_ne!(outcome_of(&alice, space, asked).await, STALE);
+            }
+            clock.advance(DurationMs::from_secs(1));
+            a.synchronize_evidence(space).await.unwrap();
+            alice.endpoint.drive_rejoin(&a).await.unwrap();
+            for asked in others.iter().copied() {
+                assert_ne!(outcome_of(&alice, space, asked).await, STALE);
+                assert_eq!(answer(&alice, space, asked).await, UNKNOWN);
+            }
+            assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
+        }
     }
     replacement
         .claim(&c, space, request, Generation(2))
@@ -1092,9 +1078,8 @@ async fn takeover_at<P, J>(
         "the effect is not duplicated"
     );
     if between.returns() {
-        // Whoever asked is not told to ask again while nobody knows what became of the first attempt.
         assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
-        assert_ne!(asked_again(&alice, space, request).await, Some(true));
+        assert_ne!(answer(&alice, space, request).await, STALE);
     }
     match op {
         _ if between == Between::ReturnUncalled => {
@@ -1106,20 +1091,14 @@ async fn takeover_at<P, J>(
             reconcile(&alice, &a, space, request, not_done)
                 .await
                 .unwrap();
-            // Now it is settled, and whoever asked hears that they have to ask again.
+            // Now Carol answers. Asked again, it would be another effect.
             eventually(&alice.endpoint, || async {
                 assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
-                asked_again(&alice, space, request).await == Some(true)
+                answer(&alice, space, request).await.is_some()
             })
             .await;
-            // The answer closed the request. What the journal says from then on is certain.
+            assert_eq!(answer(&alice, space, request).await, UNKNOWN);
             assert_eq!(outcome_of(&alice, space, request).await, UNKNOWN);
-            clock.advance(DurationMs::from_secs(1));
-            alice.endpoint.drive_rejoin(&a).await.unwrap();
-            assert_eq!(
-                outcome_of(&alice, space, request).await,
-                Some(Outcome::EpochStale)
-            );
             let refused = replacement.run(&c, space, request, &system).await;
             assert!(!matches!(refused, Ok(EffectOutcome::Done { .. })));
             assert_eq!(fake.counts().requests, 0);
@@ -1146,12 +1125,9 @@ async fn takeover_at<P, J>(
             // E3 `at-most-once`: Bob's journaled attempt has no outcome, and his sealed copy is
             // not the journal, so the step is `outcome-unknown: evidence-gap` for the
             // reconciler; Carol never calls again.
-            assert_eq!(
-                outcome,
-                EffectOutcome::OutcomeUnknown {
-                    reason: Some(rtk_types::UnknownReason::EvidenceGap)
-                }
-            );
+            // Where the server hands the journal out, it is the journal that says so.
+            let reason = (between == Between::Nothing).then_some(UnknownReason::EvidenceGap);
+            assert_eq!(outcome, EffectOutcome::OutcomeUnknown { reason });
             assert_eq!(fake.counts().requests, 1);
         }
     }
@@ -1160,24 +1136,22 @@ async fn takeover_at<P, J>(
 }
 
 const UNKNOWN: Option<Outcome> = Some(Outcome::OutcomeUnknown { reason: None });
+const STALE: Option<Outcome> = Some(Outcome::EpochStale);
 /// What `alice` reads of her `request`.
 async fn outcome_of(alice: &Member, space: SpaceId, request: RequestId) -> Option<Outcome> {
     let seen = alice.endpoint.request_snapshot(space, request).await;
     seen.unwrap().unwrap().outcome
 }
 
-/// Whether `alice` was told that `request` has to be asked again, or nothing where nobody answered it.
-async fn asked_again(alice: &Member, space: SpaceId, request: RequestId) -> Option<bool> {
+/// What became of `alice`'s `request` by the word of whoever answered it, or nothing.
+async fn answer(alice: &Member, space: SpaceId, request: RequestId) -> Option<Outcome> {
     let seen = alice.endpoint.request_snapshot(space, request).await;
     let work = seen.unwrap().unwrap().message;
-    let denied = alice.endpoint.denial(work).await.unwrap();
-    let result = alice.endpoint.request_result(space, request).await.unwrap();
-    let told = match result {
+    match alice.endpoint.request_result(space, request).await.unwrap() {
         Some(ResultStatus::Failed(outcome)) => Some(outcome),
-        Some(ResultStatus::Completed) => return Some(false),
-        None => denied,
-    };
-    told.map(|outcome| outcome == Outcome::EpochStale)
+        Some(ResultStatus::Completed) => None,
+        None => alice.endpoint.denial(work).await.unwrap(),
+    }
 }
 
 /// Alice limits `request`, and `device`, whose client is stopped, goes on without having read that. Then
@@ -1262,12 +1236,15 @@ async fn an_executor_that_returned_finds_an_e2_outcome_without_duplicating_it() 
     Box::pin(takeover(CHARGE_E2, e2_target, KEEPS_KEYS, between)).await;
 }
 
-/// The first refusal speaks for the device that sent it, and for nobody who took the request later.
+/// A device that was let in again takes up nothing old, and cannot say what others did. So nobody is told
+/// to ask for an effect outside again, whatever is known of it, and each happens once at most (§10.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_earlier_refusal_does_not_say_that_nobody_began() {
+async fn nobody_is_told_to_ask_for_an_effect_outside_again() {
     let _serial = FAILPOINTS.lock().await;
-    let between = Between::RefusedFirst;
-    Box::pin(takeover(CHARGE_E2, e2_target, KEEPS_KEYS, between)).await;
+    let first = Between::RefusedFirst;
+    Box::pin(takeover(CHARGE_E2, e2_target, KEEPS_KEYS, first)).await;
+    let forgets = ExternalMode::NonConforming;
+    Box::pin(takeover(NOTIFY_E3, e3_target, forgets, first)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
