@@ -753,7 +753,8 @@ pub(crate) fn check_mechanisms(
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload
         && (name == crate::consent::PUBLISHED_CONTROL
             || name == crate::availability::CONTROL
-            || crate::derivation::grants_consent(name, body)?)
+            || crate::derivation::grants_consent(name, body)?
+            || crate::secret_consent::grants_consent(ctx, name, body)?)
     {
         crate::withdrawal::require_named(tx, "consent.manifest")?;
     }

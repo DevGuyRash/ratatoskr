@@ -382,6 +382,19 @@ fn control<T: Serialize>(record: &SpaceRecord, name: &str, body: &T) -> Result<C
     ))
 }
 
+/// Whether a control accepts a secret from somebody else. A refusal, or this principal's answer
+/// to its own other device, rests on no consent.
+pub(crate) fn grants_consent(ctx: &Ctx<'_>, name: &str, bytes: &[u8]) -> Result<bool> {
+    if name != ANSWER_CONTROL {
+        return Ok(false);
+    }
+    let me = ctx.principal()?;
+    let answer: Answer = rtk_codec::from_slice(bytes)?;
+    Ok(answer
+        .acceptance
+        .is_some_and(|given| given.statement.sender != me || given.statement.creator != me))
+}
+
 fn standing(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -401,6 +414,9 @@ fn standing(
         let Some(signed) = &held.acceptance else {
             return Ok(None);
         };
+        if recipient != ctx.principal()? {
+            crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
+        }
         let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, recipient, device)?;
         let Ok(proof) = signed.verify(&key) else {
             return Ok(None);
