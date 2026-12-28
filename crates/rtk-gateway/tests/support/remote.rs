@@ -135,12 +135,13 @@ impl Remote {
             vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
             // The other machine is represented by independent marks, never by a class switch.
             move |name| {
+                let unmarked = missing.load(std::sync::atomic::Ordering::Acquire);
                 let next = held.lock().unwrap().take();
                 if let Some((entered, released)) = next {
                     let _ = entered.send(());
                     let _ = tokio::task::block_in_place(|| released.recv_timeout(super::WAIT));
                 }
-                if missing.load(std::sync::atomic::Ordering::Acquire) {
+                if unmarked {
                     HostMark::new(name, None, None)
                 } else {
                     HostMark::new(name, Some(b"second machine"), Some(b"second boot"))

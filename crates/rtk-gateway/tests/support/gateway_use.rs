@@ -821,6 +821,31 @@ pub async fn refresh(mut env: super::Env) {
     }
     custody.refresh(endpoint, &client).await.unwrap();
     assert_eq!(custody.class(), Sc1);
+
+    // A remote observation made before a change can arrive after a new one.
+    let (arrived, release) = remote.hold_next();
+    let (late, ()) = tokio::join!(custody.refresh(endpoint, &client), async {
+        arrived.await.unwrap();
+        unmark(true);
+        custody.conformance().await.unwrap();
+        assert_eq!(custody.class(), Sc3);
+        release.send(()).unwrap();
+    });
+    let _ = late;
+    assert_eq!(custody.class(), Sc3, "older evidence undid a newer withdrawal");
+    unmark(false);
+    custody.refresh(endpoint, &client).await.unwrap();
+    assert_eq!(custody.class(), Sc1);
+    unmark(true);
+    let (arrived, release) = remote.hold_next();
+    let (_old, ()) = tokio::join!(custody.conformance(), async {
+        arrived.await.unwrap();
+        unmark(false);
+        custody.refresh(endpoint, &client).await.unwrap();
+        assert_eq!(custody.class(), Sc1);
+        release.send(()).unwrap();
+    });
+    assert_eq!(custody.class(), Sc1, "a late withdrawal undid the repair");
     client.close().await;
     broker.stop().await;
     remote.close().await;

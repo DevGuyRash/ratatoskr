@@ -33,10 +33,32 @@ enum Transport {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Installed(PathBuf),
 }
+#[derive(Default)]
+struct Publication {
+    digest: Option<[u8; 32]>,
+    issued: u64,
+    applied: u64,
+}
+
+impl Publication {
+    fn begin(&mut self) -> (u64, Option<[u8; 32]>) {
+        self.issued += 1;
+        (self.issued, self.digest)
+    }
+
+    // An observation can arrive after a later withdrawal or a repair of the very same digest.
+    fn update(&mut self, observation: u64, digest: Option<[u8; 32]>) {
+        if observation >= self.applied {
+            self.applied = observation;
+            self.digest = digest;
+        }
+    }
+}
+
 struct Separate {
     client: Transport,
     identity: custodian::protocol::CustodianIdentity,
-    published: std::sync::Mutex<Option<[u8; 32]>>,
+    published: std::sync::Mutex<Publication>,
 }
 impl Separate {
     fn class(&self) -> CustodianClass {
@@ -72,7 +94,7 @@ impl Separate {
         }
     }
 
-    fn standing(&self) -> std::sync::MutexGuard<'_, Option<[u8; 32]>> {
+    fn standing(&self) -> std::sync::MutexGuard<'_, Publication> {
         self.published
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -126,7 +148,7 @@ impl CustodianClient {
 
     pub(crate) fn identity(&self) -> Option<custodian::protocol::CustodianIdentity> {
         match &self.0 {
-            Peer::Separate(remote) if remote.standing().is_some() => Some(remote.identity.clone()),
+            Peer::Separate(remote) if remote.standing().digest.is_some() => Some(remote.identity.clone()),
             _ => None,
         }
     }
@@ -134,7 +156,7 @@ impl CustodianClient {
     /// The class the member inventory may state. A configured machine alone earns nothing.
     pub fn class(&self) -> CustodianClass {
         match &self.0 {
-            Peer::Separate(remote) if remote.standing().is_some() => remote.class(),
+            Peer::Separate(remote) if remote.standing().digest.is_some() => remote.class(),
             _ => CustodianClass::Sc3,
         }
     }
@@ -149,13 +171,15 @@ impl CustodianClient {
         let Peer::Separate(remote) = &self.0 else {
             return Ok(());
         };
-        let checked = Self::publication(remote, endpoint, broker).await;
-        *remote.standing() = checked.as_ref().ok().copied().flatten();
+        let (observation, _) = remote.standing().begin();
+        let checked = Self::publication(remote, observation, endpoint, broker).await;
+        remote.standing().update(observation, checked.as_ref().ok().copied().flatten());
         checked.map(drop)
     }
 
     async fn publication(
         remote: &Separate,
+        observation: u64,
         endpoint: &rtk_sdk::Endpoint,
         broker: &rtk_sdk::BrokerClient,
     ) -> Result<Option<[u8; 32]>> {
@@ -165,8 +189,14 @@ impl CustodianClient {
             .await?;
         let digest = verified_digest(identity, answer, accepted)?;
         // Never carry a superseded statement through the publication wait.
-        if *remote.standing() != accepted {
-            *remote.standing() = None;
+        {
+            let mut standing = remote.standing();
+            if observation < standing.applied {
+                return Ok(None);
+            }
+            if standing.digest != accepted {
+                standing.update(observation, None);
+            }
         }
         let class = if accepted.is_some() {
             remote.class()
@@ -203,7 +233,7 @@ impl CustodianClient {
             .map_err(|_| Error::from(Outcome::TargetUnavailable))?
             .map_err(|e| Error::from(e.outcome())),
             Peer::Separate(remote) => {
-                let digest = *remote.standing();
+                let (observation, digest) = remote.standing().begin();
                 if call.needs_class() && digest.is_none() {
                     return Err(Outcome::UnsupportedForRecipient.into());
                 }
@@ -213,10 +243,7 @@ impl CustodianClient {
                 {
                     // It speaks for the evidence it was sent with, not for what a refresh
                     // established meanwhile.
-                    let mut standing = remote.standing();
-                    if *standing == digest {
-                        *standing = None;
-                    }
+                    remote.standing().update(observation, None);
                 }
                 response.map(|(answer, _)| answer)
             }
