@@ -252,11 +252,12 @@ pub(crate) fn apply(
             {
                 return Err(Outcome::OutcomeUnknown { reason: None }.into());
             }
-            let actual = match held.result {
+            let actual = match held.result.clone() {
                 Some((ResultStatus::Completed, _)) => None,
                 Some((ResultStatus::Failed(outcome), _)) => Some(outcome),
                 None => return Err(Outcome::DependencyMissing.into()),
             };
+            let outcome = outcome.map(|outcome| crate::request::became(ctx, &held, outcome));
             if actual != outcome {
                 return Err(Outcome::HeaderMismatch.into());
             }

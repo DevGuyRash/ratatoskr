@@ -1090,7 +1090,7 @@ pub(crate) fn apply_sequenced(
         }
         Payload::Result(result) if !history_only => {
             crate::request::close(
-                ctx.tx,
+                ctx,
                 &header.statement,
                 result,
                 message,
@@ -2179,7 +2179,7 @@ impl Endpoint {
                 if record.requester == ctx.principal()? {
                     // An exhaustion report can arrive ahead of the signed declines.
                     // Only the ordered history establishes closure and authorizes erasure.
-                    outcome = crate::client::denial(ctx.tx, record.message())?
+                    outcome = crate::client::denial(ctx, record.message())?
                         .filter(|o| *o != Outcome::NoWillingExecutor)
                         // Of those that came before somebody took it, only that of a device that was let
                         // in again still counts: it asks whoever asked to do something.

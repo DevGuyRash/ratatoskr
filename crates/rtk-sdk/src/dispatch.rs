@@ -658,12 +658,7 @@ fn ask_again(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Option<InboxState>
             return Ok(Some(InboxState::Pending));
         }
     }
-    // Asked again, an effect outside is another one with another key, and this device cannot say what others
-    // did. So nobody is told to ask for one again (§10.3).
-    let outcome = match crate::effect::acts_outside(ctx, &held) {
-        true => Outcome::OutcomeUnknown { reason: None },
-        false => Outcome::EpochStale,
-    };
+    // What that means for an effect outside, the device of whoever asked knows ([`crate::request::became`]).
     let own = held
         .claim
         .filter(|claim| claim.device == ctx.inner.device && claim.expires() > ctx.now);
@@ -671,7 +666,7 @@ fn ask_again(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Option<InboxState>
         Some(claim) => {
             let result = rtk_proto::ResultPayload {
                 request,
-                status: rtk_proto::ResultStatus::Failed(outcome.clone()),
+                status: rtk_proto::ResultStatus::Failed(Outcome::EpochStale),
                 output: Vec::new(),
                 possible_duplicates: 0,
             };
@@ -690,7 +685,7 @@ fn ask_again(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Option<InboxState>
         None => false,
     };
     if !ended {
-        receive::queue_denial(ctx.tx, message, outcome)?;
+        receive::queue_denial(ctx.tx, message, Outcome::EpochStale)?;
     }
     Ok(Some(InboxState::Held(Outcome::EpochStale)))
 }
@@ -2093,6 +2088,11 @@ pub(crate) fn sealed_view(
         }
         None => SealedBodyView::of(body, reply, reply_meta),
     };
+    if let Payload::Result(result) = &mut view.payload
+        && let Some(held) = crate::request::load(ctx.tx, message.space, result.request)?
+    {
+        result.status = crate::request::ended(ctx, &held, result.status.clone());
+    }
     if let Some(held) = receive::message(ctx.tx, message.space, message.seq)?
         && held.header.statement.burn_class.hide_until_floor
     {
