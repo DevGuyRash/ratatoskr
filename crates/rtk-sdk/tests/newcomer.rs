@@ -5151,25 +5151,37 @@ struct Forbidden {
     /// Where that was said.
     missing: Seq,
 }
+/// A team whose agent read all there is, up to what Bob asked it for last.
+async fn asked(
+    seed: u64,
+) -> (
+    Team,
+    Member,
+    BrokerClient,
+    (MessageRef, rtk_types::RequestId),
+) {
+    let t = team(seed).await;
+    let agent = Member::enroll(&t.pki, seed + 2, PrincipalKind::Agent).await;
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &agent).await;
+    }
+    let c = t.connect(&agent).await;
+    t.admit(&agent).await;
+    t.confirmed(&agent).await;
+    let all = [&t.alice, &t.bob, &agent];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let work = request_of(&t, &t.bob, t.b.as_ref().unwrap()).await;
+    t.caught_up(&all).await;
+    (t, agent, c, work)
+}
 impl Forbidden {
     async fn start(seed: u64, by_admin: bool) -> Self {
-        let t = team(seed).await;
-        let agent = Member::enroll(&t.pki, seed + 2, PrincipalKind::Agent).await;
-        for member in [&t.alice, &t.bob] {
-            introduce(member, &agent).await;
-        }
-        let c = t.connect(&agent).await;
-        t.admit(&agent).await;
-        t.confirmed(&agent).await;
-        let all = [&t.alice, &t.bob, &agent];
-        t.caught_up(&all).await;
-        for member in all {
-            common::confirm_growth(member, t.space).await;
-        }
-        let b = t.b.as_ref().unwrap();
-        let (forbidden, request) = request_of(&t, &t.bob, b).await;
-        t.caught_up(&all).await;
+        let (t, agent, c, (forbidden, request)) = asked(seed).await;
         c.close().await;
+        let b = t.b.as_ref().unwrap();
         let limit = rtk_policy::Constraint::Named("not any more".into());
         let (who, client) = if by_admin {
             (&t.alice, &t.a)
@@ -5202,11 +5214,41 @@ impl Forbidden {
         let started = self.agent.endpoint.dispatch(work).await;
         started.map(drop).map_err(|error| error.outcome())
     }
+    /// The agent goes on without what Alice forbade, and she lets it in again. It skips nothing.
+    async fn returns(&self, seed: u64) -> (BrokerClient, BrokerClient) {
+        let (t, agent) = (&self.t, &self.agent);
+        let carol = self.members_agree(seed).await;
+        deliver_altered(t, agent, &[self.missing], withhold).await;
+        common::confirm_growth(agent, t.space).await;
+        let c = t.connect(agent).await;
+        t.asks_to_return(agent, &t.alice).await;
+        let welcome = returning(t, agent, (&t.alice, &t.a)).await;
+        agent.endpoint.accept_welcome(welcome).await.unwrap();
+        t.released(agent).await;
+        common::confirm_growth(agent, t.space).await;
+        t.caught_up(&[&t.bob]).await;
+        common::confirm_growth(&t.bob, t.space).await;
+        (c, carol)
+    }
     async fn knows_the_limit(&self) -> bool {
         let agent = &self.agent.endpoint;
         let known = agent.inherited_constraints(self.t.space, self.request);
         known.await.unwrap().as_set().contains(&self.limit)
     }
+}
+
+/// `agent` does not begin `work`, and Bob, who asked for it, is told that he has to ask again.
+async fn has_to_be_asked_again(t: &Team, agent: &Member, work: MessageRef) {
+    let started = agent.endpoint.dispatch(work).await;
+    let refused = started.map(drop).map_err(|error| error.outcome());
+    assert_eq!(refused, Err(Outcome::EpochStale), "started what is old");
+    is_told_to_ask_again(t, work).await;
+}
+async fn is_told_to_ask_again(t: &Team, work: MessageRef) {
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.denial(work).await.unwrap() == Some(Outcome::EpochStale)
+    })
+    .await;
 }
 
 /// What Bob forbade is nothing of the space's state, so that the members hold the same one does not show
@@ -5284,7 +5326,8 @@ enum Then {
     StopAndLostWelcome,
 }
 
-/// Only what Bob asks for after everything that the agent lacks is sure to run.
+/// What Bob asked for before the last thing that the agent lacks has to be asked again, forbidden or not:
+/// the agent cannot tell which it is. What he asked for after that goes on where the agent skipped nothing.
 async fn return_after(seed: u64, by_admin: bool, then: Then) {
     let w = Forbidden::start(seed, by_admin).await;
     let (t, agent) = (&w.t, &w.agent);
@@ -5312,14 +5355,9 @@ async fn return_after(seed: u64, by_admin: bool, then: Then) {
 
     let c = t.connect(agent).await;
     t.asks_to_return(agent, &t.alice).await;
-    let mut suspect = vec![w.forbidden];
+    let mut old = vec![w.forbidden, w.later];
     let by = match then {
-        // Whether what he asked for before a stop waits as well is left open.
-        Then::Stop => alice,
-        Then::Forbids => {
-            suspect.push(w.later);
-            alice
-        }
+        Then::Stop | Then::Forbids => alice,
         Then::StopAndLostWelcome => {
             let request = agent.endpoint.rejoin_request(space, t.alice.principal);
             let lost = t.alice.endpoint.readmit(request.await.unwrap()).await;
@@ -5330,7 +5368,7 @@ async fn return_after(seed: u64, by_admin: bool, then: Then) {
             common::confirm_growth(&t.bob, space).await;
             forbid(t, bob, last_request, &w.limit).await;
             t.caught_up(&[&t.alice, &t.bob]).await;
-            suspect.push(last);
+            old.push(last);
             bob
         }
     };
@@ -5342,22 +5380,116 @@ async fn return_after(seed: u64, by_admin: bool, then: Then) {
     common::confirm_growth(&t.bob, space).await;
     // What is a part of the first is restricted with it (§14.9).
     let (part, _) = child_of(t, bob, Some(w.request)).await;
-    suspect.push(part);
+    old.push(part);
+    // He asks again for what nobody minds.
     let (new, _) = request_of(t, bob.0, bob.1).await;
     t.caught_up(&[agent]).await;
     w.starts(new).await.unwrap();
     if then != Then::StopAndLostWelcome {
         w.starts(last).await.unwrap();
     }
-    let mut started = Vec::new();
-    for work in suspect {
-        started.push(w.starts(work).await.is_ok());
+    for work in old {
+        has_to_be_asked_again(t, agent, work).await;
     }
-    assert!(
-        !started.contains(&true),
-        "started what is forbidden: {started:?}"
-    );
+    let seen = t.bob.endpoint.request_snapshot(space, w.request).await;
+    assert_eq!(seen.unwrap().unwrap().outcome, Some(Outcome::EpochStale));
     w.t.close(vec![c, carol]).await;
+}
+
+/// After a return Bob asks for a part of what he asked for before. The agent takes the part for as old as
+/// the whole (§14.9), and a part of what it knows all about for new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_part_of_an_old_request_has_to_be_asked_again() {
+    let w = Forbidden::start(10_891, true).await;
+    let clients = w.returns(10_894).await;
+    let (t, agent) = (&w.t, &w.agent);
+    let bob = (&t.bob, t.b.as_ref().unwrap());
+    let (part, of_part) = child_of(t, bob, Some(w.request)).await;
+    let (deeper, _) = child_of(t, bob, Some(of_part)).await;
+    let (other, _) = child_of(t, bob, Some(w.later_request)).await;
+    t.caught_up(&[agent]).await;
+    for work in [part, deeper] {
+        has_to_be_asked_again(t, agent, work).await;
+    }
+    w.starts(other).await.unwrap();
+    w.starts(w.later).await.unwrap();
+    w.t.close(vec![clients.0, clients.1]).await;
+}
+
+/// The daemon restarts between the return and the agent's next look at its inbox. Nobody reads the old
+/// request by its name, and Bob hears of it all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_after_a_return_does_not_bring_an_old_request_back() {
+    let mut w = Forbidden::start(10_901, true).await;
+    let (c, carol) = w.returns(10_904).await;
+    c.close().await;
+    w.agent.reopen(&w.t.pki).await;
+    let (t, agent) = (&w.t, &w.agent);
+    let c = t.connect(agent).await;
+    let bob = (&t.bob, t.b.as_ref().unwrap());
+    let (new, _) = request_of(t, bob.0, bob.1).await;
+    t.caught_up(&[agent]).await;
+    assert!(agent.endpoint.next_dispatch().await.unwrap().is_none());
+    is_told_to_ask_again(t, w.forbidden).await;
+    has_to_be_asked_again(t, agent, w.forbidden).await;
+    w.starts(new).await.unwrap();
+    w.t.close(vec![c, carol]).await;
+}
+
+/// The agent's disk goes back to a backup, and Alice lets it in with a fresh leaf (§4.6). What was
+/// sequenced meanwhile it cannot read.
+async fn restored(t: &Team, agent: &mut Member, backup: &[u8]) -> BrokerClient {
+    agent.restore(&t.pki, backup).await;
+    assert_eq!(t.state(agent).await, SpaceState::Rejoining);
+    let c = t.connect(agent).await;
+    t.caught_up(&[agent]).await;
+    let request = agent.endpoint.rejoin_request(t.space, t.alice.principal);
+    let pending = t.alice.endpoint.readmit(request.await.unwrap()).await;
+    let pending = pending.unwrap();
+    t.a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = t.alice.endpoint.welcome(pending).await.unwrap();
+    agent.endpoint.accept_welcome(welcome).await.unwrap();
+    t.broker.read_feeds(&c, &[t.space]).await;
+    t.heard_the_feeds(&[agent]).await;
+    t.released(agent).await;
+    common::confirm_growth(agent, t.space).await;
+    t.caught_up(&[&t.bob]).await;
+    common::confirm_growth(&t.bob, t.space).await;
+    c
+}
+
+/// Alice forbade what Bob had asked for after the backup was made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_does_not_give_back_what_was_forbidden_since_the_backup() {
+    let (t, mut agent, c, (forbidden, request)) = asked(10_911).await;
+    let backup = agent.snapshot();
+    c.close().await;
+    let limit = rtk_policy::Constraint::Named("not any more".into());
+    forbid(&t, (&t.alice, &t.a), request, &limit).await;
+    let c = restored(&t, &mut agent, &backup).await;
+    let bob = (&t.bob, t.b.as_ref().unwrap());
+    let (new, _) = request_of(&t, bob.0, bob.1).await;
+    t.caught_up(&[&agent]).await;
+    has_to_be_asked_again(&t, &agent, forbidden).await;
+    agent.endpoint.dispatch(new).await.unwrap();
+    t.close(vec![c]).await;
+}
+
+/// Nothing was sequenced since the backup, so the agent knows that it lacks nothing, and nobody has to ask
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_that_skipped_nothing_goes_on_with_what_was_asked() {
+    let (t, mut agent, c, (work, _)) = asked(10_921).await;
+    let backup = agent.snapshot();
+    c.close().await;
+    let c = restored(&t, &mut agent, &backup).await;
+    agent.endpoint.dispatch(work).await.unwrap();
+    let tool = agent
+        .endpoint
+        .authorize_tool(work, "send".into(), Vec::new());
+    tool.await.unwrap();
+    assert_eq!(t.bob.endpoint.denial(work).await.unwrap(), None);
+    t.close(vec![c]).await;
 }
 
 /// A device of an agent missed a stop for good, and Alice lets it in again without a word of the one
@@ -6620,7 +6752,21 @@ async fn stop_under_unread_key(seed: u64, joins: bool, missing_stop: bool, key_f
     d.wait_accepted(lift.await.unwrap(), WAIT).await.unwrap();
     t.caught_up(&[agent]).await;
     common::confirm_growth(agent, space).await;
-    w.next_tool().await.unwrap();
+    if joins {
+        // It came back without a word of what it had missed, and that may have concerned this request.
+        // Since that was decided, it goes on only with what is asked again.
+        assert_eq!(w.next_tool().await, Err(Outcome::EpochStale));
+        common::confirm_growth(&t.alice, space).await;
+        let again = running_request(t).await;
+        t.caught_up(&[agent]).await;
+        agent.endpoint.dispatch(again).await.unwrap();
+        let tool = agent
+            .endpoint
+            .authorize_tool(again, "send".into(), Vec::new());
+        tool.await.unwrap();
+    } else {
+        w.next_tool().await.unwrap();
+    }
     let Working { t, d, .. } = w;
     t.close([c, d].into_iter().chain(erin.map(|erin| erin.1)).collect())
         .await;

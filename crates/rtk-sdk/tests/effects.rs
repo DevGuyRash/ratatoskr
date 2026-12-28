@@ -837,14 +837,36 @@ async fn an_agent_executes_its_own_request_and_not_its_delegates_unlisted_one() 
 }
 
 /// A team space where Bob and Carol both hold Alice's requests; Carol is the replacement.
-async fn takeover(op: &str, target: impl Fn(&ExternalFake) -> EffectTarget, mode: ExternalMode) {
+/// What happens between the first executor's end and the work of its replacement.
+#[derive(Clone, Copy, PartialEq)]
+enum Between {
+    Nothing,
+    /// The answer to the first lookup is lost.
+    LostLookup,
+    /// The replacement misses a limit on the request for good and is let into the space again.
+    Return,
+    /// The same, and the first executor died before its call.
+    ReturnUncalled,
+}
+impl Between {
+    fn returns(self) -> bool {
+        matches!(self, Between::Return | Between::ReturnUncalled)
+    }
+}
+
+async fn takeover(
+    op: &str,
+    target: impl Fn(&ExternalFake) -> EffectTarget,
+    mode: ExternalMode,
+    between: Between,
+) {
     // The clock starts behind real time so leases can expire without running ahead of the
     // system clock OpenMLS checks lifetimes against.
     let start = SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis();
     let clock = ManualClock::new(Timestamp::from_millis(start));
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
-    takeover_at(&pki, &clock, &broker, op, target, mode, false).await;
+    takeover_at(&pki, &clock, &broker, op, target, mode, between).await;
 }
 
 async fn takeover_at<P, J>(
@@ -854,11 +876,12 @@ async fn takeover_at<P, J>(
     op: &str,
     target: impl Fn(&ExternalFake) -> EffectTarget,
     mode: ExternalMode,
-    transient_lookup: bool,
+    between: Between,
 ) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
+    let transient_lookup = between == Between::LostLookup;
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, mode).await;
     let port = broker.listen_wss(&ca).await;
@@ -919,12 +942,17 @@ async fn takeover_at<P, J>(
         .await;
         broker.replay_evidence(&carol.endpoint, space).await;
     } else {
-        failpoints::set("executor.pb3", Action::Error);
+        let end = match between {
+            Between::ReturnUncalled => "executor.pb2",
+            _ => "executor.pb3",
+        };
+        failpoints::set(end, Action::Error);
         assert!(runner.run(&b, space, request, &system).await.is_err());
-        failpoints::remove("executor.pb3");
+        failpoints::remove(end);
         b.close().await;
     }
-    assert_eq!(fake.counts().performed, 1);
+    let performed = u64::from(between != Between::ReturnUncalled);
+    assert_eq!(fake.counts().performed, performed);
     let mut replacement = EffectRunner::new(carol.endpoint.clone());
     // Carol has Bob's sealed attempt copy.
     eventually(&carol.endpoint, || async {
@@ -936,6 +964,14 @@ async fn takeover_at<P, J>(
             == 1
     })
     .await;
+
+    if between.returns() {
+        c.close().await;
+        miss_a_limit(pki, broker, (&alice, &a), &carol, (space, request)).await;
+        c = BrokerClient::start(carol.endpoint.clone(), connector());
+        c.connected(WAIT).await.unwrap();
+        let_in_again((&alice, &a), &carol, space).await;
+    }
 
     // Bob's lease runs out; Carol takes the claim at the next fencing generation.
     clock.advance(DurationMs::from_mins(11));
@@ -960,9 +996,40 @@ async fn takeover_at<P, J>(
         c.connected(WAIT).await.unwrap();
         replacement = EffectRunner::new(carol.endpoint.clone());
     }
+    if between == Between::ReturnUncalled {
+        broker.replay_evidence(&carol.endpoint, space).await;
+    }
     let outcome = replacement.run(&c, space, request, &system).await.unwrap();
-    assert_eq!(fake.counts().performed, 1, "the effect is not duplicated");
+    assert_eq!(
+        fake.counts().performed,
+        performed,
+        "the effect is not duplicated"
+    );
+    if between.returns() {
+        // Whoever asked is not told to ask again while nobody knows what became of the first attempt.
+        assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+        assert_ne!(asked_again(&alice, space, request).await, Some(true));
+    }
     match op {
+        _ if between == Between::ReturnUncalled => {
+            // The other system knows nothing of it. That is no leave to try again for a request that
+            // may have been withdrawn, and a reconciler says what holds.
+            assert_eq!(outcome, EffectOutcome::OutcomeUnknown { reason: None });
+            assert_eq!(fake.counts().lookups, 1);
+            let not_done = Resolution::ConfirmedNotDone;
+            reconcile(&alice, &a, space, request, not_done)
+                .await
+                .unwrap();
+            // Now it is settled, and whoever asked hears that they have to ask again.
+            eventually(&alice.endpoint, || async {
+                assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+                asked_again(&alice, space, request).await == Some(true)
+            })
+            .await;
+            let refused = replacement.run(&c, space, request, &system).await;
+            assert!(!matches!(refused, Ok(EffectOutcome::Done { .. })));
+            assert_eq!(fake.counts().requests, 0);
+        }
         CHARGE_E2 => {
             // E2: the same `ext_key` finds the outcome by lookup, and Carol completes it.
             assert!(matches!(outcome, EffectOutcome::Done { .. }));
@@ -998,6 +1065,105 @@ async fn takeover_at<P, J>(
     c.close().await;
 }
 
+/// Whether `alice` was told that `request` has to be asked again, or nothing where nobody answered it.
+async fn asked_again(alice: &Member, space: SpaceId, request: RequestId) -> Option<bool> {
+    let seen = alice.endpoint.request_snapshot(space, request).await;
+    let work = seen.unwrap().unwrap().message;
+    let denied = alice.endpoint.denial(work).await.unwrap();
+    let result = alice.endpoint.request_result(space, request).await.unwrap();
+    let told = match result {
+        Some(ResultStatus::Failed(outcome)) => Some(outcome),
+        Some(ResultStatus::Completed) => return Some(false),
+        None => denied,
+    };
+    told.map(|outcome| outcome == Outcome::EpochStale)
+}
+
+/// Alice limits `request`, and `device`, whose client is stopped, goes on without having read that. Then
+/// somebody joins, so no copy closes the gap any more.
+async fn miss_a_limit<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+    (alice, a): (&Member, &BrokerClient),
+    device: &Member,
+    (space, request): (SpaceId, RequestId),
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let limits = [rtk_policy::Constraint::Named("not any more".into())].into();
+    let less = alice
+        .endpoint
+        .add_request_constraints(space, request, limits);
+    let missing = a.wait_accepted(less.await.unwrap(), WAIT).await.unwrap();
+    let dave = Member::enroll(pki, 58, PrincipalKind::Human).await;
+    introduce(alice, &dave).await;
+    introduce(device, &dave).await;
+    common::join(pki, alice, a, &dave, space).await;
+    let from = device.endpoint.space_info(space).await.unwrap().cursor;
+    for mut item in broker.log(space).await {
+        let seq = item.annotation.statement.seq;
+        if seq > from {
+            if seq == missing {
+                item.mls.clear();
+            }
+            device.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    let growth = device.endpoint.acknowledge_membership(space, None);
+    growth.await.unwrap();
+}
+
+/// `device` is let in again after that.
+async fn let_in_again((alice, a): (&Member, &BrokerClient), device: &Member, space: SpaceId) {
+    eventually(&device.endpoint, || async {
+        let asked = device.endpoint.rejoin_request(space, alice.principal);
+        asked.await.is_ok()
+    })
+    .await;
+    let request = device.endpoint.rejoin_request(space, alice.principal);
+    let pending = alice.endpoint.readmit(request.await.unwrap()).await;
+    let pending = pending.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    eventually(&device.endpoint, || async {
+        let info = device.endpoint.space_info(space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Contradicted
+    })
+    .await;
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    device.endpoint.accept_welcome(welcome).await.unwrap();
+    let growth = device.endpoint.acknowledge_membership(space, None);
+    growth.await.unwrap();
+}
+
+const KEEPS_KEYS: ExternalMode = ExternalMode::Conforming {
+    retention: Duration::from_secs(30 * 24 * 3600),
+};
+
+/// Asked again, the charge would be another effect with another key, which the other system does not
+/// recognize. So the outcome of the first is looked up although the request is old (§10.3, §10.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_executor_that_returned_finds_an_e2_outcome_without_duplicating_it() {
+    let _serial = FAILPOINTS.lock().await;
+    let between = Between::Return;
+    Box::pin(takeover(CHARGE_E2, e2_target, KEEPS_KEYS, between)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_executor_that_returned_hands_an_unknown_e3_outcome_to_the_reconciler() {
+    let _serial = FAILPOINTS.lock().await;
+    let (mode, between) = (ExternalMode::NonConforming, Between::Return);
+    Box::pin(takeover(NOTIFY_E3, e3_target, mode, between)).await;
+}
+
+/// Looking an outcome up starts nothing, also where the other system says that it knows of none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_executor_that_returned_does_not_try_an_old_effect_again() {
+    let _serial = FAILPOINTS.lock().await;
+    let between = Between::ReturnUncalled;
+    Box::pin(takeover(CHARGE_E2, e2_target, KEEPS_KEYS, between)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_executor_finds_an_e2_outcome_by_lookup_without_duplicating_it() {
     let _serial = FAILPOINTS.lock().await;
@@ -1007,6 +1173,7 @@ async fn a_replacement_executor_finds_an_e2_outcome_by_lookup_without_duplicatin
         ExternalMode::Conforming {
             retention: Duration::from_secs(30 * 24 * 3600),
         },
+        Between::Nothing,
     )
     .await;
 }
@@ -1014,7 +1181,8 @@ async fn a_replacement_executor_finds_an_e2_outcome_by_lookup_without_duplicatin
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_executor_hands_an_unknown_e3_outcome_to_the_reconciler() {
     let _serial = FAILPOINTS.lock().await;
-    takeover(NOTIFY_E3, e3_target, ExternalMode::NonConforming).await;
+    let (mode, between) = (ExternalMode::NonConforming, Between::Nothing);
+    takeover(NOTIFY_E3, e3_target, mode, between).await;
 }
 
 // The HTTPS lookup reaches the provider, but its answer is lost at the adapter boundary.
@@ -1057,7 +1225,7 @@ async fn an_e2_replacement_resumes_after_a_lost_lookup_on_sqlite() {
         ExternalMode::Conforming {
             retention: Duration::from_secs(30 * 24 * 3600),
         },
-        true,
+        Between::LostLookup,
     ))
     .await;
 }
@@ -1081,7 +1249,7 @@ async fn an_e2_replacement_resumes_after_a_lost_lookup_on_postgresql() {
         ExternalMode::Conforming {
             retention: Duration::from_secs(30 * 24 * 3600),
         },
-        true,
+        Between::LostLookup,
     ))
     .await;
 }
