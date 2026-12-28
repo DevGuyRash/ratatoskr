@@ -7127,10 +7127,12 @@ async fn a_grant_under_a_key_that_only_the_handoff_called_missing() {
         item.annotation.statement.seq > admitted
             && item.header.statement.sender_device == t.bob.device
     };
-    let grant = t.broker.log(t.space).await.into_iter().find(from_bob);
-    let grant = grant.unwrap();
-    assert_eq!(grant.header.statement.op_class, rtk_types::OpClass::Control);
-    carol.endpoint.process_delivery(grant).await.unwrap();
+    // He may confirm his state before the grant.
+    let log = t.broker.log(t.space).await;
+    for item in log.into_iter().filter(from_bob) {
+        assert_eq!(item.header.statement.op_class, rtk_types::OpClass::Control);
+        carol.endpoint.process_delivery(item).await.unwrap();
+    }
     assert_eq!(t.state(&carol).await, SpaceState::Active);
     assert!(t.held(&carol).await);
 
