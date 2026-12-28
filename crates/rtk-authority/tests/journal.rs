@@ -581,6 +581,25 @@ async fn a_rotation_waits_for_the_key_that_signed_it() {
     assert_eq!(held.entry.devices[0].device_key, third.verifying_key());
     assert_eq!(a.active_device(first).await.unwrap(), third.verifying_key());
     assert_eq!(person.read_by(&a).await.entry, held.entry);
+
+    // The key in force certifies the device's custodian from then on, and no earlier one does.
+    let mut certified = |key: &SigningKey| {
+        let certificate = CustodianKeyCertificate {
+            device: first,
+            custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+            custodian_class: CustodianClass::Sc1,
+            issued_at: f.clock.now(),
+        };
+        Signed::sign(certificate, key).unwrap()
+    };
+    for earlier in [&person.key, &second] {
+        let refused = a.publish_custodian(certified(earlier)).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::SignatureInvalid);
+    }
+    let current = certified(&third);
+    a.publish_custodian(current.clone()).await.unwrap();
+    let entry = person.read_by(&a).await.entry;
+    assert_eq!(entry.custodian_keys, [current.statement]);
 }
 
 #[tokio::test]
