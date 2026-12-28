@@ -123,6 +123,12 @@ impl Member {
     fn up(&self, provision: &RemoteBrokerProvision) -> Value {
         self.run(&["up", "--broker", &provision.endpoint])
     }
+    fn enrollment_note(&self) -> String {
+        // Bare enroll begins a device-code exchange. Here the owner is already enrolled.
+        let request = serde_json::json!({"new_device": false, "display_name": "Owner"});
+        let result = self.done(&["enroll", "--args", &request.to_string()]);
+        result["note"].as_str().unwrap().to_owned()
+    }
     /// Enroll here as human `n`, through the org's authority.
     async fn enroll(&self, org: &mut Org, host: &Daemon, n: u8) -> support::Human {
         let until = org.human_plan(n).credential_expiry;
@@ -1510,6 +1516,8 @@ async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitatio
             )
             .await
             .unwrap();
+        // A submission receipt alone does not establish which code was first.
+        endpoint.sync_identity(&client).await.unwrap();
         let alert = endpoint.foreign_first_code().await.unwrap().unwrap();
         let proposal = endpoint
             .prepare_identity_decision(rtk_sdk::identity_ops::IdentityDecision::AcceptAlerts {
@@ -1557,17 +1565,20 @@ async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitatio
             .unwrap()
             .contains("different first code")
     );
-    let enrolled = home.done(&["enroll"]);
-    assert!(!enrolled["note"].as_str().unwrap().contains("check-code"));
+    let enrolled = home.enrollment_note();
+    assert!(enrolled.contains("different first code") && !enrolled.contains("check-code"));
+    home.stop();
     let replacement = Member::new(&provision, &kt);
     let (id, code) = offline.invite(&org, &replacement);
     assert_ne!(id, human.principal.to_string());
     assert_eq!(replacement.up(&provision)["result"]["principal"], id);
+    replacement.stop();
     let returning = Member::new(&provision, &kt);
     let request = returning.done(&["enroll", "--recover", id.as_str().unwrap()]);
     let (proof, _) = recovered_with(&code, &request);
     returning.done(&["enroll", "--recovery-proof", &proof]);
     assert_eq!(returning.up(&provision)["result"]["principal"], id);
+    returning.stop();
     running.stop().await;
 }
 
@@ -1580,6 +1591,7 @@ async fn separate_registration_is_confirmed_before_recommending_the_code() {
     let running = host(&org).await;
     let home = Member::new(&provision, &kt);
     let human = home.enroll(&mut org, &running, 2).await;
+    support::keep_controllers(home.state.path(), &human);
     {
         let runtime = rtkd_core::endpoint::EndpointRuntime::open(home.state.path())
             .await
@@ -1608,7 +1620,7 @@ async fn separate_registration_is_confirmed_before_recommending_the_code() {
     }
     home.done(&["daemon", "status"]);
     running.stop().await;
-    let note = home.done(&["enroll"])["note"].as_str().unwrap().to_owned();
+    let note = home.enrollment_note();
     assert!(
         note.contains("authority") && !note.contains("check-code"),
         "{note}"
@@ -1622,5 +1634,6 @@ async fn separate_registration_is_confirmed_before_recommending_the_code() {
             .contains("check-code"),
         "{ready}"
     );
+    home.stop();
     running.stop().await;
 }
