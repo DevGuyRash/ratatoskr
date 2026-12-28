@@ -1621,12 +1621,22 @@ pub(crate) fn continues(
         stands(grant)
             && grants.all(|grant| grant.authority_generation >= new.authority_generation())
     };
+    // What this device read of the new state counts in each candidate: a right that it read somebody lose
+    // entitles them to nothing, and one that it read somebody get may explain what it missed.
+    let (read_here, mut roles): (Vec<_>, Vec<_>) = new.roles.iter().partition(|(name, role)| {
+        [old, held]
+            .iter()
+            .any(|of| of.roles.get(*name) == Some(*role))
+    });
     let candidate = |of: &SpacePolicy| -> Result<SpaceRecord> {
         let mut record = space::load(ctx.tx, statement.statement.space)?;
         record.policy = of.clone();
         record.policy.authority = new.authority.clone();
         for principal in new.rights.keys() {
             arrived(&mut record.policy, *principal, None);
+        }
+        for (name, role) in &read_here {
+            record.policy.roles.insert((*name).clone(), (*role).clone());
         }
         record.policy.grants.retain(stands);
         let grants = new.grants.iter().filter(given);
@@ -1646,15 +1656,6 @@ pub(crate) fn continues(
         }
         Ok(false)
     };
-    // What this device read of the new state is known before anything rests on it.
-    let (read_here, mut roles): (Vec<_>, Vec<_>) = new.roles.iter().partition(|(name, role)| {
-        [old, held]
-            .iter()
-            .any(|of| of.roles.get(*name) == Some(*role))
-    });
-    let read_here = read_here.into_iter();
-    let read_here = read_here.map(|(name, role)| (name.clone(), role.clone()));
-    known.policy.roles.extend(read_here);
     while !roles.is_empty() {
         let mut left = Vec::new();
         for (name, role) in &roles {

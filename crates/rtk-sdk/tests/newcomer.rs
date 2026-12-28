@@ -7387,12 +7387,13 @@ async fn a_grant_in_the_handed_state_shows_who_was_entitled() {
     }
 }
 
-/// Whoever could create roles by a grant cannot hand Carol one that they gave themself after somebody took
-/// that back: Alice revoked the grant, or denied them the right, and Carol read it. That she missed
+/// Whoever could create roles cannot hand Carol one that they gave themself after somebody took
+/// that back: Alice took them out of the role that let them, denied them the right, or revoked the grant,
+/// and Carol read it. That she missed
 /// something before that is no matter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_taken_back_entitles_nobody() {
-    for (seed, revoked) in [(12_381, false), (12_371, true)] {
+    for (seed, how) in [(12_411, "role"), (12_381, "denied"), (12_371, "revoked")] {
         let t = team(seed).await;
         let all = [&t.alice, &t.bob];
         let hire = write("hire", 0, &["invite"], &[t.bob.principal]);
@@ -7402,15 +7403,27 @@ async fn what_was_taken_back_entitles_nobody() {
         t.confirmed(&carol).await;
         t.caught_up(&[&t.alice, &t.bob, &carol]).await;
         common::confirm_growth(&t.bob, t.space).await;
-        let grant = grants_roles(&t, &t.alice, &t.a, &t.bob).await;
+        let makers = |version, holders: &[_]| write("makers", version, &["role:create"], holders);
+        let mut grant = None;
+        if how == "role" {
+            let makers = makers(0, &[t.bob.principal]);
+            t.role(RoleMutation::Create, makers, &all).await;
+        } else {
+            grant = Some(grants_roles(&t, &t.alice, &t.a, &t.bob).await);
+        }
         t.caught_up(&[&t.bob, &carol]).await;
         c.close().await;
         let unheard = write("unheard", 0, &["send"], &[t.alice.principal]);
         t.role(RoleMutation::Create, unheard, &all).await;
         let missing = t.info_cursor(&t.alice).await;
-        if revoked {
+        if how == "role" {
+            t.role(RoleMutation::Edit, makers(1, &[]), &all).await;
+        } else if how == "revoked" {
             let endpoint = &t.alice.endpoint;
-            endpoint.revoke_grant(t.space, grant).await.unwrap();
+            endpoint
+                .revoke_grant(t.space, grant.unwrap())
+                .await
+                .unwrap();
         } else {
             let policy = t.alice.endpoint.managed_policy(t.space).await.unwrap();
             let deny = |rules: &mut rtk_sdk::AuthorityRules, _| {
@@ -7438,7 +7451,7 @@ async fn what_was_taken_back_entitles_nobody() {
         t.bob.endpoint.falsify_state(t.space, lie).await.unwrap();
         let welcome = returning(&t, &carol, (&t.bob, t.b.as_ref().unwrap())).await;
         let refused = carol.endpoint.accept_welcome(welcome).await.unwrap_err();
-        assert_eq!(refused.outcome(), Outcome::HeaderMismatch, "{revoked}");
+        assert_eq!(refused.outcome(), Outcome::HeaderMismatch, "{how}");
         t.close(vec![c, d]).await;
     }
 }
