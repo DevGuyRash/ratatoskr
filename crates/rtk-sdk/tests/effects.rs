@@ -1205,8 +1205,7 @@ async fn miss_a_limit<P, J>(
             device.endpoint.process_delivery(item).await.unwrap();
         }
     }
-    let growth = device.endpoint.acknowledge_membership(space, None);
-    growth.await.unwrap();
+    common::confirm_growth(device, space).await;
 }
 
 /// `device` is let in again after that.
@@ -1227,8 +1226,7 @@ async fn let_in_again((alice, a): (&Member, &BrokerClient), device: &Member, spa
     .await;
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
     device.endpoint.accept_welcome(welcome).await.unwrap();
-    let growth = device.endpoint.acknowledge_membership(space, None);
-    growth.await.unwrap();
+    common::confirm_growth(device, space).await;
 }
 
 /// Somebody who lacks nothing agreed with the state `device` was handed, and it works again.
@@ -2708,6 +2706,53 @@ async fn approval_revocation_stops_before_commit_and_reports_false_after_commit(
     t.a.close().await;
     t.b.close().await;
     t.c.close().await;
+}
+
+/// Carol approved, and her device was let into the space again. For Bob, who executes and was never away,
+/// her approval still counts, so she can still take it back (§6.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_returned_can_still_take_an_approval_back() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(364, PrincipalKind::Human).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, KEEPS_KEYS).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+    let holders = [&t.bob, &t.carol];
+    let other = effect_request(&t.alice, &holders, &t.a, t.space, CHARGE_E2, 5).await;
+    let request = effect_request(&t.alice, &holders, &t.a, t.space, DEPLOY_E2, 6).await;
+    let runner = EffectRunner::new(t.bob.endpoint.clone());
+    let claimed = runner.claim(&t.b, t.space, request, Generation(1)).await;
+    claimed.unwrap();
+    let carol = &t.carol.endpoint;
+    let ask = carol.approval_request(t.space, request).await.unwrap();
+    let until = t.pki.now().saturating_add(DurationMs::from_mins(20));
+    let approval = carol.approve(ask, ApprovalDecision::Approve, until);
+    let approval = approval.await.unwrap();
+    t.c.wait_accepted(approval, WAIT).await.unwrap();
+    let approval = carol.sent_ref(approval).await.unwrap();
+
+    t.c.close().await;
+    let alice = (&t.alice, &t.a);
+    miss_a_limit(&t.pki, &t.broker, alice, &t.carol, (t.space, other)).await;
+    let c = BrokerClient::start(carol.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    let_in_again(alice, &t.carol, t.space).await;
+    released(&t.carol, t.space).await;
+
+    assert!(carol.revoke_approval(approval, &c).await.unwrap());
+    let tip = carol.space_info(t.space).await.unwrap().cursor;
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= tip
+    })
+    .await;
+    common::confirm_growth(&t.bob, t.space).await;
+    let ran = runner.run(&t.b, t.space, request, &system).await;
+    assert_eq!(ran.unwrap_err().outcome(), Outcome::PolicyDenied);
+    assert_eq!(fake.counts().requests, 0);
+    t.a.close().await;
+    t.b.close().await;
+    c.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -756,7 +756,7 @@ pub(crate) fn accept(
             return Err(Outcome::HeaderMismatch.into());
         }
         stops = crate::andon::known(ctx.tx, space)?;
-        crate::approval::forget_unused(ctx.tx, space)?;
+        crate::approval::returned(ctx.tx, space, commit)?;
     }
 
     // Never let readmission roll an author back, or refresh an old
