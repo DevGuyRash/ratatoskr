@@ -446,8 +446,12 @@ struct AttemptLog {
     /// The outcome record of the current attempt and whether its append was acknowledged.
     outcome: Option<Signed<OutcomeRecord>>,
     outcome_acked: bool,
-    /// The observed external response.
+    /// The observed external response: what the effect returned only where [`Self::answer`] says so.
     response: Option<ExternalResponse>,
+    /// `response` was shown for this effect by the outside system or its details, after a call
+    /// that may have left another one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    answer_shown: bool,
     /// The original extension contract survives a catalog replacement. Never send a
     /// past attempt's key to a new lookup service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -463,6 +467,24 @@ struct AttemptLog {
     evidence_gap: bool,
     /// The reconciler's resolutions, in order.
     resolutions: Vec<Signed<ReconciliationRecord>>,
+}
+
+impl AttemptLog {
+    /// What the effect returned. The adapter decided that by the statuses its operation declares
+    /// as completion, when it called or looked up. What an uncertain or refused call left behind,
+    /// a 503 or an undeclared 202, is no answer, whatever a person decides afterwards.
+    fn answer(&self) -> Option<&ExternalResponse> {
+        let done = self
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.statement.status == OutcomeStatus::Done);
+        self.response.as_ref().filter(|_| self.answer_shown || done)
+    }
+
+    fn show_answer(&mut self, response: Option<ExternalResponse>) {
+        self.answer_shown = response.is_some();
+        self.response = response;
+    }
 }
 
 /// Runs E2/E3 effects journal-first (§10.3).
@@ -971,6 +993,7 @@ impl EffectRunner {
                         outcome: None,
                         outcome_acked: false,
                         response: None,
+                        answer_shown: false,
                         extension: None,
                         result: None,
                         key_started: None,
@@ -1496,12 +1519,6 @@ impl EffectRunner {
             if !marked && let Some(resolution) = deciding(&log).cloned() {
                 match resolution.statement.resolution {
                     Resolution::ConfirmedDone => {
-                        // What an uncertain call left behind, a timeout or a refusal, is not what
-                        // the effect returned.
-                        log.response = log.response.take().filter(|response| {
-                            *response != ExternalResponse::none()
-                                && response.status.is_none_or(|s| (200..300).contains(&s))
-                        });
                         return run.finish(log, ResultStatus::Completed).await;
                     }
                     Resolution::Abandoned => {
@@ -1718,6 +1735,7 @@ impl EffectRunner {
         log.outcome = Some(signed);
         log.outcome_acked = false;
         log.response = Some(response);
+        log.answer_shown = false;
         self.save(log).await?;
         let dedup = event.dedup_key()?;
         let (journaled, _) = self.append(client, log.space, event).await?;
@@ -3939,14 +3957,21 @@ impl<S: ExternalSystem> Run<'_, S> {
         // PB4 may have completed on another device, or a person confirmed it. A missing or private
         // answer is different from a real, empty response.
         let mut log = log;
-        if status == ResultStatus::Completed && log.response.is_none() && !self.artifact_response()
+        if status == ResultStatus::Completed && log.answer().is_none() && !self.artifact_response()
         {
-            log.response = self.answer_elsewhere(&log).await?;
+            let answer = self.answer_elsewhere(&log).await?;
+            log.show_answer(answer);
+        }
+        if self.acted_before(&log).await? {
+            log.duplicates = log.duplicates.max(1);
         }
         let status = match status {
             ResultStatus::Failed(_) => refusal(&log),
             completed => completed,
         };
+        if status == ResultStatus::Completed && log.answer().is_none() {
+            log.response = None;
+        }
         let missing = log.response.is_none();
         let earlier_open = log.duplicates > 0;
         let receipt = log.response.clone().unwrap_or_else(ExternalResponse::none);
@@ -3995,6 +4020,33 @@ impl<S: ExternalSystem> Run<'_, S> {
         }))
     }
 
+    /// Whether the journal shows that an attempt before the current one acted, though a person had
+    /// closed it as not done. A refusal of the current one is then no failure of the effect.
+    async fn acted_before(&self, log: &AttemptLog) -> Result<bool> {
+        let (space, effect) = (log.space, log.effect);
+        let current = log.record.as_ref().map(|r| r.statement.attempt_id);
+        self.endpoint()
+            .run(move |ctx| {
+                for (_, record) in ctx
+                    .tx
+                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
+                {
+                    let attempt = record.statement.attempt_id;
+                    let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
+                        crate::evidence::OUTCOME,
+                        &crate::evidence::outcome_key(space, attempt),
+                    )?;
+                    if current != Some(attempt)
+                        && outcome.is_some_and(|o| o.statement.status == OutcomeStatus::Done)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await
+    }
+
     /// What an effect that happened returned, where this log does not hold it: from the details
     /// sealed with its outcome, else from the outside system, asked once by the effect's own key.
     async fn answer_elsewhere(&self, log: &AttemptLog) -> Result<Option<ExternalResponse>> {
@@ -4005,7 +4057,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         let e2 = attempt.statement.effect_class == EffectClass::E2;
         let recorded = self
             .endpoint()
-            .run(move |ctx| settlement::recorded_response(ctx, space, &attempt.statement))
+            .run(move |ctx| settlement::recorded_answer(ctx, space, &attempt.statement))
             .await?;
         if recorded.is_some() || !e2 || !self.system.declaration().external_lookup {
             return Ok(recorded);
@@ -4383,7 +4435,16 @@ impl Endpoint {
                         continue;
                     };
                     let records = known.get(request).map_or(&[][..], Vec::as_slice);
-                    let attempt = latest_of(ctx, id, *request, records)?.map(|r| &r.statement);
+                    // The mark hides nothing this device was told, also about an attempt that
+                    // the restored journal has lost.
+                    let log = read_log(ctx, &log_key(id, *request))?;
+                    let own = log.as_ref().and_then(|log| log.record.as_ref());
+                    let latest = latest_of(ctx, id, *request, records.iter().chain(own))?;
+                    let held_answer = match &log {
+                        Some(log) if latest.is_some() && latest == own => held_answer(ctx, log)?,
+                        _ => None,
+                    };
+                    let attempt = latest.map(|r| &r.statement);
                     inbox.effects.push(rtk_labels::ux::UnknownEffect {
                         space: id,
                         request: *request,
@@ -4394,7 +4455,7 @@ impl Endpoint {
                         attempted_at: attempt.map(|r| r.time),
                         evidence_gap: true,
                         call_started: None,
-                        held_answer: None,
+                        held_answer,
                         may_reconcile,
                     });
                 }

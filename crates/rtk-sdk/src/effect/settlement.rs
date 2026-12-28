@@ -161,11 +161,11 @@ impl EffectRunner {
                 }
             }
             contract.shown = Some(shown.resolution);
-            log.response = shown.response;
+            log.show_answer(shown.response);
             self.save(&mut log).await?;
         } else if let Some(response) = shown.response {
             // First, so that whoever reads the effect as done finds what it returned.
-            log.response = Some(response);
+            log.show_answer(Some(response));
             self.save(&mut log).await?;
         }
         // The original decision stands. Recording a second resolution could
@@ -276,7 +276,7 @@ impl EffectRunner {
                 if standing(ctx, space, request)? != EffectStanding::Done {
                     return Ok(None);
                 }
-                Ok(read_log(ctx, &log_key(space, request))?.and_then(|log| log.response))
+                Ok(read_log(ctx, &log_key(space, request))?.and_then(|log| log.answer().cloned()))
             })
             .await
     }
@@ -393,13 +393,19 @@ impl EffectRunner {
             // decision also stands on its own, even if no body survives.
             let response = self
                 .endpoint
-                .run(move |ctx| recorded_response(ctx, space, &record.statement))
+                .run(move |ctx| {
+                    if decision == Resolution::ConfirmedDone {
+                        recorded_answer(ctx, space, &record.statement)
+                    } else {
+                        recorded_response(ctx, space, &record.statement)
+                    }
+                })
                 .await?;
             if response.is_some() || decision != Resolution::ConfirmedDone {
                 let mut log = log;
                 if let Some(contract) = &mut log.extension {
                     contract.shown = Some(decision);
-                    log.response = response;
+                    log.show_answer(response);
                     self.save(&mut log).await?;
                 }
                 return Ok(None);
@@ -828,7 +834,11 @@ impl EffectRunner {
         {
             self.ensure_outcome(client, &mut log, &outcome).await?;
         }
-        let output = log.response.as_ref().map(|response| response.body.clone());
+        let output = match status {
+            ResultStatus::Completed => log.answer(),
+            ResultStatus::Failed(_) => log.response.as_ref(),
+        }
+        .map(|response| response.body.clone());
         self.queue_completion(generation, log, status, output)
             .await?;
         Ok(())
@@ -953,7 +963,7 @@ fn confirmed_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
         && record.statement.effect_id == log.effect
         // Without a response only the one that was closed as lacking its answer is confirmed.
         && (saved != Resolution::ConfirmedDone
-            || log.response.is_some()
+            || log.answer().is_some()
             || contract.shown == Some(Resolution::ConfirmedDone))
         && holds_reconcile(ctx, log.space)?
         && ctx
@@ -1100,9 +1110,27 @@ fn recovered_decision(
     Ok(Some(decision))
 }
 
+/// What the details sealed with an outcome say the effect returned: nothing where it was refused, or
+/// where a private call posted none.
+pub(super) fn recorded_answer(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: &AttemptRecord,
+) -> Result<Option<ExternalResponse>> {
+    let key = crate::evidence::outcome_key(space, attempt.attempt_id);
+    let done = ctx
+        .tx
+        .get::<Signed<OutcomeRecord>>(crate::evidence::OUTCOME, &key)?
+        .is_some_and(|outcome| outcome.statement.status == OutcomeStatus::Done);
+    if !done {
+        return Ok(None);
+    }
+    Ok(recorded_response(ctx, space, attempt)?.filter(|r| *r != ExternalResponse::none()))
+}
+
 /// Read only the sealed details referenced by this attempt's signed terminal
 /// outcome. An unknown response (for example a 503) is never the result.
-pub(super) fn recorded_response(
+fn recorded_response(
     ctx: &Ctx<'_>,
     space: SpaceId,
     attempt: &AttemptRecord,

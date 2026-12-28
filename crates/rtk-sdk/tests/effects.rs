@@ -7082,7 +7082,11 @@ impl rtk_sdk::ExternalSystem for LosesTheJournal {
 async fn a_device_shows_the_answer_the_journal_did_not_take() {
     use rtk_labels::ux::HeldAnswer;
     let _serial = FAILPOINTS.lock().await;
-    for (seed, answer) in [(3321, HeldAnswer::Done), (3331, HeldAnswer::Refused)] {
+    for (seed, answer, marked) in [
+        (3321, HeldAnswer::Done, false),
+        (3331, HeldAnswer::Refused, false),
+        (3391, HeldAnswer::Done, true),
+    ] {
         let t = team(seed, PrincipalKind::Agent).await;
         t.broker.serve_evidence();
         let ca = TestCa::new();
@@ -7115,6 +7119,9 @@ async fn a_device_shows_the_answer_the_journal_did_not_take() {
             carol.run(&t.c, space, request, &http()).await.unwrap(),
             EffectOutcome::OutcomeUnknown { .. }
         ));
+        if marked {
+            t.broker.mark_evidence_gap(request);
+        }
         t.a.synchronize_evidence(space).await.unwrap();
         t.b.synchronize_evidence(space).await.unwrap();
         let held = async |member: &Member| {
@@ -7122,14 +7129,17 @@ async fn a_device_shows_the_answer_the_journal_did_not_take() {
             let shown: Vec<_> = inbox
                 .effects
                 .iter()
-                .map(|e| (e.request, e.executor, e.held_answer))
+                .map(|e| (e.request, e.executor, e.held_answer, e.evidence_gap))
                 .collect();
             shown
         };
         let device = Some(t.bob.device);
-        assert_eq!(held(&t.bob).await, [(request, device, Some(answer))]);
-        assert_eq!(held(&t.alice).await, [(request, device, None)]);
-        if answer == HeldAnswer::Done {
+        assert_eq!(
+            held(&t.bob).await,
+            [(request, device, Some(answer), marked)]
+        );
+        assert_eq!(held(&t.alice).await, [(request, device, None, marked)]);
+        if answer == HeldAnswer::Done && !marked {
             reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedDone)
                 .await
                 .unwrap();
@@ -7251,6 +7261,202 @@ async fn a_decision_about_the_first_attempt_stops_a_second_under_the_old_key() {
     assert_eq!(sent.len(), 2);
     assert_ne!(sent[0], sent[1], "the decision opened a new round");
     assert_eq!(fake.counts().performed, 1);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// It answers every call with a status its operation does not declare as completion, and later
+/// cannot say what became of it.
+struct Undeclared {
+    status: u16,
+    lookup: Option<String>,
+}
+impl rtk_sdk::ExternalSystem for Undeclared {
+    fn declaration(&self) -> ExternalDeclaration {
+        let keyed = self.lookup.is_some();
+        ExternalDeclaration {
+            durable_external_keys: keyed,
+            external_lookup: keyed,
+            external_retention: if keyed {
+                DurationMs::from_days(30)
+            } else {
+                DurationMs::ZERO
+            },
+            duplicate_tolerant: false,
+        }
+    }
+    fn target(&self) -> &str {
+        "https://sink.invalid/"
+    }
+    fn extension_lookup(&self) -> Option<&str> {
+        self.lookup.as_deref()
+    }
+    async fn call(&self, _: &rtk_sdk::EffectPermit, _: &str, _: &[u8]) -> rtk_sdk::CallResult {
+        rtk_sdk::CallResult::Ambiguous(rtk_sdk::ExternalResponse {
+            status: Some(self.status),
+            body: b"come back later".to_vec(),
+        })
+    }
+    async fn lookup(&self, _: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        rtk_sdk::LookupAnswer::Unknown
+    }
+}
+
+/// §10.2, §17.3. A person confirms that it was done. What the uncertain call was answered is still
+/// not what the effect returned, whether the runner closes the request or the pass that closes the
+/// open calls of extensions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncertain_answer_does_not_become_the_result() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3401, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let space = t.space;
+    let prefix = "https://outcomes.invalid/";
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    for (tag, status, op) in [
+        (1, 503, NOTIFY_E3),
+        (2, 202, NOTIFY_E3),
+        (3, 503, CHARGE_E2),
+        (4, 202, CHARGE_E2),
+    ] {
+        let extension = op == CHARGE_E2;
+        let system = Undeclared {
+            status,
+            lookup: extension.then(|| prefix.to_owned()),
+        };
+        let request = effect_request(&t.alice, &[&t.alice], &t.a, space, op, tag).await;
+        alice
+            .claim(&t.a, space, request, Generation(1))
+            .await
+            .unwrap();
+        let uncertain = alice.run(&t.a, space, request, &system).await.unwrap();
+        assert!(
+            matches!(uncertain, EffectOutcome::OutcomeUnknown { .. }),
+            "{uncertain:?}"
+        );
+        reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedDone)
+            .await
+            .unwrap();
+        assert_eq!(alice.done_response(space, request).await.unwrap(), None);
+        t.a.synchronize_evidence(space).await.unwrap();
+        if extension {
+            let permit = alice
+                .open_question(&t.a, space, request)
+                .await
+                .unwrap()
+                .expect("what it returned is still open");
+            assert!(alice.close_without_answer(&t.a, &permit).await.unwrap());
+            alice
+                .finish_extension_result(&t.a, space, request)
+                .await
+                .unwrap();
+        } else {
+            let outcome = alice.run(&t.a, space, request, &system).await.unwrap();
+            assert!(
+                matches!(outcome, EffectOutcome::DoneWithoutAnswer { .. }),
+                "{status}: {outcome:?}"
+            );
+        }
+        eventually(&t.alice.endpoint, || async {
+            t.alice
+                .endpoint
+                .request_result(space, request)
+                .await
+                .unwrap()
+                == Some(ResultStatus::Completed)
+        })
+        .await;
+        assert!(
+            t.alice
+                .endpoint
+                .result_without_answer(space, request)
+                .await
+                .unwrap()
+                .is_some(),
+            "{status} {op}: the uncertain answer was given out as the result"
+        );
+    }
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// §10.2. A person closed the first attempt as not done, and its executor's success came into the
+/// journal later. The refusal of the second is no failure of the effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_success_of_an_earlier_attempt_is_not_reported_as_a_failure() {
+    use rtk_crypto::KeyStore;
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(3411, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, space, NOTIFY_E3, 7).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    stopped_at("executor.pb3", &bob, &t.b, (space, request), &system).await;
+    let first = bob
+        .journaled_attempt(space, request)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    t.a.synchronize_evidence(space).await.unwrap();
+    reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedNotDone)
+        .await
+        .unwrap();
+    t.b.synchronize_evidence(space).await.unwrap();
+    fake.queue(Disposition::FailBefore(422));
+    stopped_at("executor.pb4", &bob, &t.b, (space, request), &system).await;
+    assert_eq!((fake.counts().requests, fake.counts().performed), (2, 1));
+    let key = t
+        .bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let outcome = rtk_proto::OutcomeRecord {
+        attempt_id: first.attempt_id,
+        effect_id: first.effect_id,
+        request_id: request,
+        claim_generation: first.claim_generation,
+        executor: first.executor,
+        time: t.clock.now(),
+        status: rtk_proto::OutcomeStatus::Done,
+        details_seq: None,
+        disclosure_state: None,
+    };
+    let outcome = rtk_proto::Signed::sign(outcome, &key).unwrap();
+    t.broker
+        .journal_evidence(space, rtk_proto::EvidenceEvent::Outcome(outcome))
+        .await;
+    claims_expire(&t, 2).await;
+    let carol = EffectRunner::new(t.carol.endpoint.clone());
+    carol
+        .claim(&t.c, space, request, Generation(2))
+        .await
+        .unwrap();
+    let outcome = carol.run(&t.c, space, request, &system).await.unwrap();
+    let EffectOutcome::FailedDefinite {
+        result,
+        earlier_open: true,
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}")
+    };
+    let told = delivered(&t.alice, space, request, result).await;
+    assert_eq!(
+        told.status,
+        ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None })
+    );
+    assert_eq!(fake.counts().requests, 2);
     t.a.close().await;
     t.b.close().await;
     t.c.close().await;
