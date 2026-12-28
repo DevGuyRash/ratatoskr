@@ -3094,6 +3094,14 @@ impl Endpoint {
     pub async fn denial(&self, message: rtk_types::MessageRef) -> Result<Option<Outcome>> {
         self.run(move |ctx| denial(ctx.tx, message)).await
     }
+
+    /// Test support: refuse `message` with `outcome`, whatever this device knows of it, as a careless
+    /// recipient would.
+    #[cfg(feature = "test-support")]
+    pub async fn refuse(&self, message: rtk_types::MessageRef, outcome: Outcome) -> Result<()> {
+        self.run_changed(move |ctx| crate::receive::queue_denial(ctx.tx, message, outcome))
+            .await
+    }
 }
 
 /// The typed denial a recipient returned for this endpoint's `message`.

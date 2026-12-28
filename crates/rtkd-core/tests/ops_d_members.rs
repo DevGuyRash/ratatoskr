@@ -2130,6 +2130,96 @@ async fn transparent_copy(moderator: bool) {
     close_broker_client(team.b).await;
 }
 
+/// A recipient says `epoch-stale` of whatever it is asked, by a refusal or by a failed result, and the
+/// server passes that on. Asked again, an effect outside would happen twice if somebody did it already.
+/// So whoever asked reads that nobody knows, and is told to ask again only where nothing outside is
+/// concerned (PRD §10.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_is_told_to_ask_for_an_effect_outside_again_whatever_a_recipient_says() {
+    let team = Team::native().await;
+    let (a, b) = team.sockets().await;
+    let (alice, bob) = (&team.alice.endpoint, &team.bob.endpoint);
+    let stale = rtk_proto::ResultStatus::Failed(Outcome::EpochStale);
+    for (op, outside) in [(common::CHARGE_E2, true), ("send", false)] {
+        for by_result in [false, true] {
+            let (id, request) = alice
+                .request(rtk_sdk::RequestSpec {
+                    space: team.space,
+                    thread: team.thread,
+                    op: op.into(),
+                    args: rtk_codec::to_vec(&17u32).unwrap(),
+                    capability: alice
+                        .grant_capability(
+                            team.space,
+                            alice.device_key(),
+                            [Right::new(op).unwrap()].into(),
+                            DurationMs::from_mins(30),
+                        )
+                        .await
+                        .unwrap(),
+                    deadline: team.pki.now().saturating_add(DurationMs::from_hours(1)),
+                    parent: None,
+                    audience: Audience::ThreadSubscribers,
+                    wake: WakeLevel::None,
+                    wake_targets: Default::default(),
+                })
+                .await
+                .unwrap();
+            team.a.wait_accepted(id, WAIT).await.unwrap();
+            team.settle().await;
+            let message = alice.sent_ref(id).await.unwrap();
+            if by_result {
+                let (space, thread) = (team.space, team.thread);
+                let claim = bob.claim(space, thread, request, Generation(1)).await;
+                team.b.wait_accepted(claim.unwrap(), WAIT).await.unwrap();
+                let result = bob.send_result(space, thread, request, stale.clone(), Vec::new());
+                let result = result.await.unwrap();
+                team.b.wait_accepted(result, WAIT).await.unwrap();
+            } else {
+                bob.refuse(message, Outcome::EpochStale).await.unwrap();
+            }
+            eventually(alice, || async {
+                let ended = alice.request_result(team.space, request).await.unwrap();
+                ended.is_some() || alice.denial(message).await.unwrap().is_some()
+            })
+            .await;
+
+            let space = team.space;
+            let seen = completed(
+                a.call::<ops::RequestGet>(&RequestRef { space, request })
+                    .await,
+            );
+            let explained = a.call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Request(request),
+                diagram: true,
+            });
+            let explained = completed(explained.await);
+            let read = match outside {
+                true => Outcome::OutcomeUnknown { reason: None },
+                false => Outcome::EpochStale,
+            };
+            assert_eq!(seen.status.outcome, Some(read), "{op}, {by_result}");
+            let words = [
+                serde_json::to_string(&seen).unwrap(),
+                serde_json::to_string(&explained).unwrap(),
+            ];
+            for words in &words {
+                assert!(!outside || !words.contains("epoch-stale"), "{words}");
+            }
+            // A failed result is shown without advice.
+            let advised = words[1].contains("and submit it again with a new key");
+            assert_eq!(advised, !outside && !by_result, "{}", words[1]);
+        }
+    }
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+    if let ServiceBroker::Native { broker, .. } = team._broker {
+        broker.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening_content() {
     use rtk_types::{EffectClass, HasOutcome};
