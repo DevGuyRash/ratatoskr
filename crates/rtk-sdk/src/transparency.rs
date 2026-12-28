@@ -351,6 +351,14 @@ const ASKED: &str = "lookup-asked";
 const ASK_AGAIN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(15);
 const ASK_AGAIN_FOR_OWN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(1);
 
+/// When the log was last asked for a member only because it had grown. Kept apart from [`ASKED`]: it
+/// holds up no question that somebody waits for.
+const ASKED_ANEW: &str = "lookup-asked-anew";
+/// When a broker last refused a lookup because it had answered this address too many.
+const LIMITED: &[u8] = b"lookup-limited";
+/// How long after that nothing is asked that can wait, so that what cannot is answered.
+const GIVE_WAY: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+
 /// Whether to ask the log for `principal` now, noting that it is.
 fn ask_again(ctx: &crate::endpoint::Ctx<'_>, principal: rtk_types::PrincipalId) -> Result<bool> {
     // This principal's own entry was published a moment ago, and everybody it writes to waits for it.
@@ -644,7 +652,14 @@ impl Endpoint {
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
         let source = self.log_source(source, principal).await?;
-        let proof = fetch_proof(&source.network, &source.broker, principal).await?;
+        let proof = match fetch_proof(&source.network, &source.broker, principal).await {
+            Err(limited @ SdkError::LookupLimited(_)) => {
+                self.run(|ctx| ctx.tx.put(kind::SINGLETON, LIMITED, &ctx.now))
+                    .await?;
+                return Err(limited);
+            }
+            answer => answer?,
+        };
         let mut facts = self
             .run(move |ctx| crate::facts::load(ctx.tx, principal))
             .await?
@@ -775,7 +790,9 @@ impl Endpoint {
 
     /// Keep what the log says of the members of `space` fresh, for somebody who names one of them
     /// ([`members_named`](Self::members_named)). A few lookups are read again at a time, those asked
-    /// longest ago first, so whoever repeats this spreads the questions about a large space.
+    /// longest ago first, so whoever repeats this spreads the questions about a large space. After
+    /// those that age come those made before the log grew to where this endpoint has seen it: a name
+    /// may have been given or taken away since. They give way to every other question to the log.
     pub async fn keep_member_lookups(
         &self,
         source: &KtSource,
@@ -784,35 +801,57 @@ impl Endpoint {
         const AT_A_TIME: usize = 8;
         /// How long a member whose lookup did not become fresh is left before it is asked again.
         const PAUSE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
-        let due = self
-            .run(move |ctx| {
-                let me = ctx.principal()?;
-                let members: std::collections::BTreeSet<_> = crate::space::roster(ctx, space)?
-                    .into_iter()
-                    .map(|member| member.principal)
-                    .filter(|member| *member != me)
-                    .collect();
-                let mut due = Vec::new();
-                for member in members {
-                    let asked: Option<Timestamp> = ctx.tx.get(ASKED, member.as_bytes())?;
-                    if asked.is_some_and(|at| ctx.now.saturating_since(at) < PAUSE) {
-                        continue;
+        /// How many members of all spaces together are asked about within [`PAUSE`] only because the
+        /// log grew: half of what a broker answers an address, which an endpoint on the same machine
+        /// may share.
+        const ASKED_ANEW_IN_ALL: usize = 30;
+        for grown in [false, true] {
+            let due = self
+                .run(move |ctx| {
+                    let now = ctx.now;
+                    let recent = |at: &Timestamp| now.saturating_since(*at) < PAUSE;
+                    let table = if grown { ASKED_ANEW } else { ASKED };
+                    let mut room = AT_A_TIME;
+                    if grown {
+                        let limited: Option<Timestamp> = ctx.tx.get(kind::SINGLETON, LIMITED)?;
+                        if limited.is_some_and(|at| ctx.now.saturating_since(at) < GIVE_WAY) {
+                            return Ok(Vec::new());
+                        }
+                        let asked = ctx.tx.scan::<Timestamp>(table, &[])?;
+                        let asked = asked.iter().filter(|(_, at)| recent(at)).count();
+                        room = room.min(ASKED_ANEW_IN_ALL.saturating_sub(asked));
                     }
-                    if let Some(facts) = crate::facts::load(ctx.tx, member)?
-                        && !facts.log_current(ctx.tx, ctx.now, &ctx.inner.trust)?
-                    {
-                        due.push((asked, member));
+                    let me = ctx.principal()?;
+                    let members: std::collections::BTreeSet<_> = crate::space::roster(ctx, space)?
+                        .into_iter()
+                        .map(|member| member.principal)
+                        .filter(|member| *member != me)
+                        .collect();
+                    let mut due = Vec::new();
+                    for member in members {
+                        let asked: Option<Timestamp> = ctx.tx.get(table, member.as_bytes())?;
+                        if asked.as_ref().is_some_and(recent) {
+                            continue;
+                        }
+                        let Some(facts) = crate::facts::load(ctx.tx, member)? else {
+                            continue;
+                        };
+                        let trust = &ctx.inner.trust;
+                        let current = facts.log_current(ctx.tx, ctx.now, trust)?;
+                        if current == grown && !(grown && facts.log_seen(ctx.tx, trust)?) {
+                            due.push((asked, member));
+                        }
                     }
-                }
-                due.sort_unstable();
-                due.truncate(AT_A_TIME);
-                for (_, member) in &due {
-                    ctx.tx.put(ASKED, member.as_bytes(), &ctx.now)?;
-                }
-                Ok(due.into_iter().map(|(_, member)| member).collect())
-            })
-            .await?;
-        self.refresh_all(source, due).await;
+                    due.sort_unstable();
+                    due.truncate(room);
+                    for (_, member) in &due {
+                        ctx.tx.put(table, member.as_bytes(), &ctx.now)?;
+                    }
+                    Ok(due.into_iter().map(|(_, member)| member).collect())
+                })
+                .await?;
+            self.refresh_all(source, due).await;
+        }
         Ok(())
     }
 

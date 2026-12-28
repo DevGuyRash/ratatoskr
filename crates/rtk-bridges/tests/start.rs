@@ -386,25 +386,20 @@ fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_noth
 }
 async fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing_world() {
     let _serial = SERIAL.lock().await;
-    let j = Journey::new().await;
-    // Pairing needs a key exchange this build does not have: its exact refusal.
-    let round = j.talks("U-dan", "orbit-piano-lantern").await;
-    let starts = round.attachments[0].starts.as_ref().unwrap();
-    assert_eq!(starts.refused, [Outcome::CapabilityAbsent]);
-    assert_eq!(j.told("U-dan"), [PAIRING_UNAVAILABLE]);
+    let s = Scenario::new().await;
     // Someone the bridge knows by handle who is not a member of this space can be reached
     // through it no more than a handle nobody holds: all three read the same to the user.
-    let dave =
-        j.s.world
-            .member(
-                9205,
-                rtk_proto::PrincipalKind::Human,
-                rtk_types::KeyCustody::PrincipalHeld,
-            )
-            .await;
+    let dave = s
+        .world
+        .member(
+            9205,
+            rtk_proto::PrincipalKind::Human,
+            rtk_types::KeyCustody::PrincipalHeld,
+        )
+        .await;
     let mut facts = dave.facts.clone();
     facts.kt.push(
-        j.s.world.pki.kt_handle(
+        s.world.pki.kt_handle(
             dave.endpoint
                 .identity()
                 .await
@@ -414,7 +409,13 @@ async fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_create
             "dave@test.example",
         ),
     );
-    j.s.member.endpoint.record_principal(facts).await.unwrap();
+    s.member.endpoint.record_principal(facts).await.unwrap();
+    let j = Journey::on(s).await;
+    // Pairing needs a key exchange this build does not have: its exact refusal.
+    let round = j.talks("U-dan", "orbit-piano-lantern").await;
+    let starts = round.attachments[0].starts.as_ref().unwrap();
+    assert_eq!(starts.refused, [Outcome::CapabilityAbsent]);
+    assert_eq!(j.told("U-dan"), [PAIRING_UNAVAILABLE]);
     for (index, handle) in [
         "nobody@test.example",
         "bob@elsewhere.example",
@@ -705,13 +706,150 @@ async fn whose_name_world() {
 
     // The bridge was away. What it says of somebody who exists and of nobody is the same.
     s.pass_time(&clock, DurationMs::from_hours(2)).await;
-    for handle in [CAROL_HANDLE, "nobody@test.example"] {
+    for handle in [CAROL_HANDLE, "nobody@test.example", "bob@elsewhere.example"] {
         assert_eq!(told(handle).await, NOT_KNOWN_YET);
     }
+    s.bridge_reads_the_log().await;
     // A name of another organization is nobody's here, whatever the log says.
     assert_eq!(told("bob@elsewhere.example").await, UNREACHABLE);
-    s.bridge_reads_the_log().await;
     assert_eq!(told("nobody@test.example").await, UNREACHABLE);
+}
+
+/// Somebody is found by the name they were just given, although the bridge had read the log's word of
+/// them only a moment before that.
+#[test]
+fn a_name_given_after_the_bridge_read_the_log_leads_to_whoever_has_it() {
+    world::on_large_stack(|| found_by_a_new_name(true));
+}
+#[test]
+fn a_name_given_before_the_bridge_read_the_log_leads_to_whoever_has_it() {
+    world::on_large_stack(|| found_by_a_new_name(false));
+}
+async fn found_by_a_new_name(read_before: bool) {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, Terms::default()).await;
+    let j = Journey::on(s).await;
+    let s = &j.s;
+    let carol = s.carol.endpoint.identity().await.unwrap();
+    let carol = carol.certificate.statement;
+    let named = || {
+        let active = rtk_kt::HandleStatus::Active;
+        s.world.pki.kt_named(carol, "new@test.example", active)
+    };
+    s.pass_time(&clock, DurationMs::from_mins(31)).await;
+    if read_before {
+        s.bridge_reads_the_log().await;
+        named();
+    } else {
+        named();
+        s.bridge_reads_the_log().await;
+    }
+    s.pass_time(&clock, DurationMs::from_mins(2)).await;
+    s.bridge_watches_the_log().await;
+    s.bridge_reads_the_log().await;
+    j.talks("U-dan", "new@test.example").await;
+    let told = j.told("U-dan");
+    assert!(told[0].contains(NOT_IN_YET), "{told:?}");
+}
+
+/// What the others pass on of a newcomer was read when they read it, however late it arrives.
+#[test]
+fn an_entry_passed_on_from_before_the_name_does_not_count_as_the_newest() {
+    world::on_large_stack(passed_on_world);
+}
+async fn passed_on_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let s = &j.s;
+    let late = s.enrolls_late(9206).await;
+    let own = late.endpoint.identity().await.unwrap();
+    let active = rtk_kt::HandleStatus::Active;
+    let own = own.certificate.statement;
+    s.world.pki.kt_named(own, "late@test.example", active);
+    s.bridge_watches_the_log().await;
+    // Only now does the bridge meet them, by an entry from before the name.
+    s.admits(&s.alice, s.space, &late, &[]).await;
+    world::acknowledge_pending(&s.alice, s.space).await;
+    sdk::eventually(&s.member.endpoint, || async {
+        let info = s.member.endpoint.space_info(s.space).await.unwrap();
+        info.members.len() == 5
+    })
+    .await;
+    j.talks("U-dan", "late@test.example").await;
+    assert_eq!(j.told("U-dan"), [NOT_KNOWN_YET]);
+    s.bridge_reads_the_log().await;
+    j.talks("U-dan", "late@test.example ").await;
+    let told = j.told("U-dan");
+    assert!(told[1].contains(NOT_IN_YET), "{told:?}");
+}
+
+/// When the log has grown, the bridge does not know whose a name is until it has read it again. It
+/// says so in the same words, and no sooner, to whoever asks for somebody it knows to be out of reach.
+#[test]
+fn a_grown_log_tells_nobody_which_names_exist() {
+    world::on_large_stack(grown_log_world);
+}
+async fn grown_log_world() {
+    use rtk_kt::HandleStatus::{Active, Retired};
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, Terms::default()).await;
+    let j = Journey::on(s).await;
+    let (s, pki) = (&j.s, &j.s.world.pki);
+    let certificate = async |who: &sdk::Member| {
+        let own = who.endpoint.identity().await.unwrap();
+        own.certificate.statement
+    };
+    let (alice, bob, carol) = (
+        certificate(&s.alice).await,
+        certificate(&s.bob).await,
+        certificate(&s.carol).await,
+    );
+    let deny = contact(ConsentSubject::ViaBridge, ConsentDecision::Deny, pki);
+    also(&s.bob, deny).await;
+    j.talks("U-eve", BOB_HANDLE).await;
+    until(&s.member.endpoint, || async {
+        j.counterpart(&s.bob).await;
+        j.service.round().await;
+        let told = j.told("U-eve");
+        (told.last().unwrap() == UNREACHABLE).then_some(())
+    })
+    .await;
+    // The same words of the same user would be the same event, which counts once.
+    let blanks = std::cell::Cell::new(0);
+    let told = async |handle: &str| {
+        blanks.set(blanks.get() + 1);
+        let asked = format!("{handle}{}", " ".repeat(blanks.get()));
+        let before = std::time::Instant::now();
+        j.talks("U-eve", &asked).await;
+        assert!(before.elapsed() >= std::time::Duration::from_millis(500));
+        j.told("U-eve").last().unwrap().clone()
+    };
+    // Alice and Carol have one name between them.
+    for one in [alice, carol.clone()] {
+        pki.kt_named(one, "twice@test.example", Active);
+    }
+    let out_of_reach = [BOB_HANDLE, "twice@test.example", "nobody@test.example"];
+    let reads = async || {
+        s.pass_time(&clock, DurationMs::from_mins(2)).await;
+        s.bridge_watches_the_log().await;
+        s.bridge_reads_the_log().await;
+    };
+    reads().await;
+    for handle in out_of_reach {
+        assert_eq!(told(handle).await, UNREACHABLE, "{handle}");
+    }
+    pki.kt_named(carol.clone(), "carol@test.example", Active);
+    s.bridge_watches_the_log().await;
+    for handle in out_of_reach {
+        assert_eq!(told(handle).await, NOT_KNOWN_YET, "{handle}");
+    }
+    // A name taken away stops counting as soon as one that is given begins to.
+    pki.kt_named(carol, "carol@test.example", Retired);
+    pki.kt_named(bob, BOB_HANDLE, Retired);
+    reads().await;
+    assert_eq!(told("carol@test.example").await, UNREACHABLE);
 }
 
 /// A large space is not asked about in one go.
@@ -762,6 +900,44 @@ async fn a_few_at_a_time_world() {
     for questions in [8, 3, 0] {
         assert_eq!(asked(&s.log, &source).await, questions);
     }
+    // Later they are read again only if the log has grown.
+    let grows = async || {
+        s.pass_time(&clock, DurationMs::from_mins(1)).await;
+        let bob = s.bob.endpoint.identity().await.unwrap();
+        let active = rtk_kt::HandleStatus::Active;
+        let bob = bob.certificate.statement;
+        s.world.pki.kt_named(bob, BOB_HANDLE, active);
+        s.bridge_watches_the_log().await;
+    };
+    s.pass_time(&clock, DurationMs::from_mins(1)).await;
+    s.bridge_watches_the_log().await;
+    assert_eq!(asked(&s.log, &source).await, 0);
+    grows().await;
+    for questions in [8, 3, 0] {
+        assert_eq!(asked(&s.log, &source).await, questions);
+    }
+    // A broker that has answered this address too often is left to those who cannot wait.
+    let refuses: platform::HttpsFake = platform::HttpsFake::with(
+        &s.log_ca,
+        Arc::new(|_, _| (429, rtk_net::fetch::KT_ADDRESS_LIMIT.to_vec())),
+    )
+    .await;
+    let limited = rtk_sdk::KtSource {
+        network: sdk::loopback_network(&s.log_ca, s.world.pki.clock.clone(), &[refuses.port]),
+        broker: refuses.origin(),
+    };
+    grows().await;
+    assert_eq!(asked(&refuses, &limited).await, 8);
+    grows().await;
+    assert_eq!(asked(&s.log, &source).await, 0);
+    s.pass_time(&clock, DurationMs::from_mins(5)).await;
+    for questions in [8, 3, 0] {
+        assert_eq!(asked(&s.log, &source).await, questions);
+    }
+    // What grows too old is asked for all the same.
+    s.pass_time(&clock, DurationMs::from_mins(31)).await;
+    assert_eq!(asked(&refuses, &limited).await, 8);
+    assert_eq!(asked(&s.log, &source).await, 3);
 }
 
 /// An invitation nobody took ends after two weeks. Whoever asks again is not left with an empty

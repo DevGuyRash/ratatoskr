@@ -508,6 +508,19 @@ impl PrincipalFacts {
             && self.in_log(tx, None, now, trust)?)
     }
 
+    /// Whether the newest lookup was made when the log had grown as far as this endpoint has seen it
+    /// grow. What changed in the log since an earlier one may be about this principal.
+    pub(crate) fn log_seen(&self, tx: &Tx<'_>, trust: &TrustAnchors) -> Result<bool> {
+        let log = crate::partner::log_of(tx, trust, self.credential.statement.org);
+        let Ok(log) = crate::receive::verdict(log)? else {
+            // Nothing is read there any more.
+            return Ok(true);
+        };
+        let seen = crate::verification::known_kt_head(tx, &log)?;
+        let held = self.newest_lookup().map(|proof| proof.lookup.head.size);
+        Ok(held >= seen.map(|note| note.head().size))
+    }
+
     /// What a card adds to what is held of its principal: of two histories, one of which extends
     /// the other, the longer one, with the credential issued last and the lookups of the card. Two
     /// histories that part are left for [`record`] to refuse.

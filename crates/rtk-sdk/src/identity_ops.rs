@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 pub struct NamedMembers {
     /// More than one is a fault of whoever keeps the names.
     pub holders: Vec<PrincipalId>,
-    /// Whether what is held of every member who could have the handle is fresh enough to tell.
+    /// Whether what is held of every member is fresh, and as new as the log is known to be. It does not
+    /// depend on the handle.
     pub complete: bool,
 }
 
@@ -622,14 +623,13 @@ impl Endpoint {
                 let Ok(log) = crate::receive::verdict(log)? else {
                     continue;
                 };
-                if crate::trust::root(ctx, org)?.namespace() != Some(handle.org.as_str())
-                    || facts.credential.statement.expiry <= ctx.now
-                {
+                if facts.credential.statement.expiry <= ctx.now {
                     continue;
                 }
                 let fresh = facts.log_recent(ctx.tx, ctx.now, trust)?;
+                // Until it is read again, a name counts as it was when the log was shorter.
+                named.complete &= fresh && facts.log_seen(ctx.tx, trust)?;
                 let Some(proof) = facts.newest_lookup().filter(|_| fresh) else {
-                    named.complete = false;
                     continue;
                 };
                 // An entry that cannot be read says nothing of this member, and nothing of the others.
@@ -637,7 +637,8 @@ impl Endpoint {
                     named.complete = false;
                     continue;
                 };
-                if entry.principal == member
+                if crate::trust::root(ctx, org)?.namespace() == Some(handle.org.as_str())
+                    && entry.principal == member
                     && crate::facts::handles_of(entry).any(|name| name == handle.as_str())
                 {
                     named.holders.push(member);
