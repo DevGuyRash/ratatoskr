@@ -3289,6 +3289,36 @@ async fn reconcile_evidence(env: Env) {
         submit(&mut owner, reversal).await.unwrap_err(),
         Outcome::PolicyDenied
     );
+
+    // §10.2. Whoever decides about the first of two attempts has not seen the second, which may
+    // have gone out under the same outside key.
+    let repeated = request_and_claim(&mut owner, space, EffectClass::E3).await;
+    let mut decisions = Vec::new();
+    for _ in 0..2 {
+        let append = attempt(&id, space, repeated, Generation(1), EffectClass::E3);
+        let EvidenceEvent::Attempt(a) = &append.event else {
+            unreachable!()
+        };
+        decisions.push(ReconciliationRecord {
+            attempt_id: a.record().statement.attempt_id,
+            request_id: repeated,
+            effect_id: a.record().statement.effect_id,
+            resolution: Resolution::ConfirmedNotDone,
+            reconciler: id.device,
+            time: now(),
+            next_attempt_epoch: Some(1),
+            ceremony: None,
+        });
+        open_or_refusal::<AttemptAck>(&owner.call(&append).await).unwrap();
+    }
+    let latest = decisions.pop().unwrap();
+    assert_eq!(
+        submit(&mut owner, decisions.pop().unwrap())
+            .await
+            .unwrap_err(),
+        Outcome::PolicyInputStale
+    );
+    submit(&mut owner, latest).await.unwrap();
     member.close().await;
     owner.close().await;
     broker.stop().await;

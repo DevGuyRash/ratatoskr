@@ -1061,7 +1061,7 @@ async fn every_budget_reaches_the_isolated_process_and_a_fault_stops_nothing_els
     }
     let installation = e.install_namespace("test.ok").await;
     let request = e.submit_to("test.ok.run", 200, serde_json::json!({})).await;
-    assert_eq!(e.ok(request, vec![]).await.value, 5);
+    assert_eq!(e.ok(request, vec![]).await.value, Some(5));
     completed(e.daemon.call::<ops::DaemonStatus>(&Empty {}).await);
     drop(installation);
 }
@@ -2282,7 +2282,7 @@ async fn the_error_watcher_reports_a_new_error_and_escalates_one_that_recurs() {
             )
             .await;
         match e.invoke(request, grants.clone()).await {
-            Reply::Completed { result } => result.value,
+            Reply::Completed { result } => result.value.expect("the guest ran"),
             Reply::Reported {
                 outcome, reason, ..
             } => panic!("{outcome}: {reason:?}"),
@@ -2535,7 +2535,7 @@ async fn an_invocation_that_succeeds_beside_a_running_one_still_returns_its_resu
         Reply::Completed { result } => result,
         other => panic!("the short invocation must complete beside a running one: {other:?}"),
     };
-    assert_eq!((first.value, second.value), (4, 3));
+    assert_eq!((first.value, second.value), (Some(4), Some(3)));
     assert!(first.completion.is_some() && second.completion.is_some());
 }
 
@@ -3037,6 +3037,7 @@ impl Keyed {
                         request: original,
                         status,
                         possible_duplicates,
+                        output_unavailable: false,
                         output: ValueView::Opaque { bytes },
                     }) = message.content
                     else {

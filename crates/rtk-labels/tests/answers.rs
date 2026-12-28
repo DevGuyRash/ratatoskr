@@ -107,6 +107,41 @@ fn an_answer_carries_what_its_driver_could_not_establish() {
 }
 
 #[test]
+fn an_unknown_effect_says_who_may_hold_its_answer() {
+    let executor = DeviceId::from_bytes([7; 16]);
+    let text = |call_started, held_answer| {
+        SecurityAnswer::outcome_unknown(UnknownAnswer {
+            effects: vec![UnknownEffect {
+                space: SpaceId::from_bytes([1; 16]),
+                request: rtk_types::RequestId::from_bytes([2; 16]),
+                operation: "egress:deliver".into(),
+                attempt: Some(rtk_types::AttemptId::from_bytes([3; 16])),
+                effect_class: None,
+                executor: Some(executor),
+                attempted_at: None,
+                evidence_gap: false,
+                call_started,
+                held_answer,
+                may_reconcile: true,
+            }],
+            in_progress: 0,
+            unplaced: 0,
+        })
+        .text()
+        .to_owned()
+    };
+    let elsewhere = text(None, None);
+    assert!(elsewhere.contains(&executor.to_string()), "{elsewhere}");
+    assert!(elsewhere.contains("before you decide"), "{elsewhere}");
+    let done = text(Some(true), Some(HeldAnswer::Done));
+    assert!(done.contains("told that it was done"), "{done}");
+    let refused = text(Some(true), Some(HeldAnswer::Refused));
+    assert!(refused.contains("told that it was refused"), "{refused}");
+    let own = text(Some(true), None);
+    assert!(!own.contains("before you decide"), "{own}");
+}
+
+#[test]
 fn a_growth_under_hold_says_what_changed_and_that_silence_is_no() {
     let answer = SecurityAnswer::pre_send(PreSendAnswer {
         space: SpaceId::from_bytes([1; 16]),

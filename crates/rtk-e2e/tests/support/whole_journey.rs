@@ -474,11 +474,16 @@ async fn journey(backend: Backend, pb: u8) {
             assert!(reconcile(&b, request, pb == 3, false).await.is_none());
         } else if pb == 5 {
             // Restoring the pre-call primary lost the sealed details. The
-            // journal below confirms Done, but no guest can read an answer.
-            assert_eq!(outcome_of(reply), Outcome::TargetUnavailable);
+            // journal below confirms Done, but nothing can say what the call returned.
+            let Reply::Completed { result } = reply else {
+                panic!("the call was made and is reported otherwise: {reply:?}")
+            };
+            assert!(result.answer_unavailable, "{result:?}");
+            assert_eq!(result.value, None);
+            check_result(&b, request, performed.saturating_sub(1), true).await;
         } else {
             completed_invocation(reply);
-            check_result(&b, request, performed.saturating_sub(1)).await;
+            check_result(&b, request, performed.saturating_sub(1), false).await;
         }
         let final_trace = explain(&b, ExplainTarget::Request(request)).await;
         check_attempts(&final_trace, request, Some(stance));
@@ -538,7 +543,7 @@ async fn journey(backend: Backend, pb: u8) {
     let after = explain(&b, ExplainTarget::Request(keyed_id)).await;
     assert_eq!(after.attempts, before.attempts);
     assert_eq!(after.outcomes, before.outcomes);
-    check_result(&b, keyed_id, counts.duplicates).await;
+    check_result(&b, keyed_id, counts.duplicates, false).await;
     assert_eq!(
         before.detail.unwrap()["request"]["possible_duplicates"],
         counts.duplicates
@@ -725,7 +730,7 @@ async fn crash(a: &mut Endpoint, request: RequestId, grants: Vec<RequestId>, pb:
     );
 }
 
-async fn check_result(b: &Endpoint, request: RequestId, duplicates: u64) {
+async fn check_result(b: &Endpoint, request: RequestId, duplicates: u64, unavailable: bool) {
     until("requester reads the completed result", || async {
         let detail = completed(
             b.daemon
@@ -743,6 +748,7 @@ async fn check_result(b: &Endpoint, request: RequestId, duplicates: u64) {
             request: of,
             status,
             possible_duplicates,
+            output_unavailable,
             ..
         }) = message.content
         else {
@@ -754,6 +760,7 @@ async fn check_result(b: &Endpoint, request: RequestId, duplicates: u64) {
             possible_duplicates == duplicates,
             "provider saw {duplicates} duplicates, result reported {possible_duplicates}"
         );
+        assert_eq!(output_unavailable, unavailable);
         true
     })
     .await;
@@ -1030,20 +1037,26 @@ async fn revoke(env: &Env, address: SocketAddr) -> common::Identity {
 // Each device counts the generations of its own installation. Equal counts are the control.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuation_generations_equal() {
-    Box::pin(continued_by_another_device(1, 1)).await;
+    Box::pin(continued_by_another_device(1, 1, false)).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuation_generations_first_ahead() {
-    Box::pin(continued_by_another_device(2, 1)).await;
+    Box::pin(continued_by_another_device(2, 1, false)).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuation_generations_replacement_ahead() {
-    Box::pin(continued_by_another_device(1, 2)).await;
+    Box::pin(continued_by_another_device(1, 2, false)).await;
 }
 
-/// §10.4, §16.4. A's only send did not act and A never returns. B holds the module, the saved call
+/// §16.5. Removing the extension on A ends what A may send, and nothing on B. A says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removal_names_the_open_call_that_another_device_then_finishes() {
+    Box::pin(continued_by_another_device(1, 1, true)).await;
+}
+
+/// §10.4, §16.4. A's only send did not act. A never returns, or only to remove the extension. B holds the module, the saved call
 /// and an unexpired grant, and nobody invokes anything on B.
-async fn continued_by_another_device(first: u32, replacement: u32) {
+async fn continued_by_another_device(first: u32, replacement: u32, removed: bool) {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let journals = storage::Journals::start(&env).await;
     let (mut agents, _broker, remote) =
@@ -1154,7 +1167,27 @@ async fn continued_by_another_device(first: u32, replacement: u32) {
         .await;
     let progress = u64::try_from(progress).unwrap();
     keyed.queue(rtk_testkit::Disposition::FailBefore(503));
+    keyed.set_lookup_outage(removed);
     crash(&mut a, request, grants, 3).await;
+    if removed {
+        a.daemon.restart().await;
+        attach(&a.daemon, &remote).await;
+        let args = serde_json::json!({"space": space, "namespace": "test.net"}).to_string();
+        let (status, answer) = a
+            .daemon
+            .cli(&["ext", "remove", "--args", &args], None)
+            .await;
+        assert!(status.success(), "{answer}");
+        let result = &answer["reply"]["result"];
+        assert_eq!(
+            result["open_effects"],
+            serde_json::json!([request]),
+            "{answer}"
+        );
+        let warning = result["warning"].as_str().expect("a warning");
+        assert!(warning.contains("Another device"), "{warning}");
+        keyed.set_lookup_outage(false);
+    }
     assert_eq!(
         (keyed.counts().requests, keyed.counts().performed),
         (1, 0),
@@ -1173,7 +1206,19 @@ async fn continued_by_another_device(first: u32, replacement: u32) {
         1,
         "B asked and did not send: {history:?}"
     );
-    check_result(&b, request, 1).await;
+    check_result(&b, request, 1, false).await;
+    let trace = explain(&b, ExplainTarget::Request(request)).await;
+    let mut executors: Vec<_> = trace
+        .attempts
+        .iter()
+        .map(|attempt| attempt.record.decode().unwrap())
+        .map(|attempt| (attempt.claim_generation, attempt.executor))
+        .collect();
+    executors.sort();
+    assert_eq!(
+        executors,
+        [(Generation(1), a_id.device), (Generation(2), b_id.device)]
+    );
     until(
         "the claim's progress message has a deletion receipt",
         || async { journals.deleted_sequences(space).contains(&progress) },
