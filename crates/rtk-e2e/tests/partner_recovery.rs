@@ -247,7 +247,7 @@ async fn members(
 
 /// The returned stores under three real members: the start of the first, a majority, new work and
 /// an ordinary restart of all. `alice_id` sent nothing that the backup lacks, so the space still
-/// takes her messages.
+/// takes new ones from there.
 async fn serve_as_cluster(
     env: &Env,
     paths: &[std::path::PathBuf],
