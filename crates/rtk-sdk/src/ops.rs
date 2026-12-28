@@ -600,6 +600,12 @@ pub(crate) fn apply_sequenced(
                 if let Err(error) = applied {
                     return Ok(Some(void(error)?));
                 }
+                if own
+                    && name == crate::derivation::WIDENING_CONTROL
+                    && crate::derivation::waits_for_confirmation(ctx, name, bytes)?
+                {
+                    return Ok(Some(Outcome::CasConflict));
+                }
             }
             crate::missed::QUESTION_CONTROL if !own && !history_only => {
                 let device = header.statement.sender_device;

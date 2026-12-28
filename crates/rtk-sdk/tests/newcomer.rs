@@ -1365,6 +1365,62 @@ async fn a_control_only_some_members_can_judge_applies_nowhere() {
     t.close(vec![c, d]).await;
 }
 
+/// Bob publishes his decision about derivatives again, under a header that does not say what it is. Every
+/// member refuses it unread, so it changes nothing for his own device either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_that_does_not_say_what_it_is_changes_nothing_for_its_sender() {
+    let t = team(10_131).await;
+    let (carol, c) = person(&t, 10_133, &[&t.alice, &t.bob]).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    common::confirm_growth(&t.bob, t.space).await;
+    let everyone = [&t.alice, &t.bob, &carol];
+    let endpoint = &t.bob.endpoint;
+    let value = rtk_proto::DerivativeValue::WithinSpace;
+    let said = endpoint.publish_derivative_consent(t.space, value);
+    let b = t.b.as_ref().unwrap();
+    b.wait_accepted(said.await.unwrap(), WAIT).await.unwrap();
+    t.agree(&everyone).await;
+    let held = async |member: &Member| {
+        let held = member
+            .endpoint
+            .consent_projections(t.space, [t.bob.principal].into());
+        let day = DurationMs::from_days(1);
+        let held = held.await.unwrap();
+        held.fresh(t.bob.principal, t.space, endpoint.now(), day)
+            .cloned()
+            .unwrap()
+    };
+    let before = held(&t.bob).await;
+    let mut again = before.clone();
+    again.cg += 1;
+    again.published_at = endpoint.now();
+    let refused = t
+        .bob_sends(
+            "rtk-sdk.derivative-consent",
+            rtk_codec::to_vec(&again).unwrap(),
+            |draft| {
+                draft.request = Some(rtk_sdk::RequestHeader {
+                    request_id: rtk_types::RequestId::from_bytes([8; 16]),
+                    parent: None,
+                    op_class: rtk_types::OpClass::Inform,
+                    effect_class: None,
+                    capability: None,
+                    effect_key: None,
+                });
+            },
+            |_| {},
+        )
+        .await;
+    assert_eq!(refused, Err(Outcome::HeaderMismatch));
+    t.agree(&everyone).await;
+    for member in everyone {
+        assert_eq!(held(member).await, before);
+    }
+    let (_dave, d) = t.digests_agree(10_134, &everyone).await;
+    t.close(vec![c, d]).await;
+}
+
 /// A document is its sender's own. Alice knows Bob's second device and Carol does not; one that it
 /// signed and Bob's first device sends counts for neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

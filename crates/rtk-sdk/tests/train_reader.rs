@@ -287,7 +287,7 @@ struct Widening {
     projection: rtk_policy::ConsentProjection,
     decision: rtk_proto::SignedControllerStatement,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    drops_bridge: bool,
+    takes_back: bool,
 }
 /// `author` puts together what [`widens`] sends, without the bridge and published at `at`. It is refused.
 /// Its header says that it takes something away only if `says` is set.
@@ -312,7 +312,7 @@ async fn drops_by_hand(
             published_at: at,
         },
         decision: signs(author, space).await,
-        drops_bridge: says,
+        takes_back: says,
     };
     let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
         name: "rtk-sdk.derivative-widening".into(),
@@ -757,4 +757,52 @@ async fn a_decision_that_is_refused_for_its_form_changes_nothing_for_its_author_
     for client in [b, m, c] {
         client.close().await;
     }
+}
+
+/// What a refused decision names is not renewed by it, and one that is refused for its form does not take the number either.
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_renewal_renews_nothing() {
+    let clock = common::OffClock::default();
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let (_pki, broker, bob, mirror, space) = mirrored_by(pki, 9831).await;
+    clock.advance(DurationMs::from_hours(2));
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let m = BrokerClient::start(mirror.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    m.connected(WAIT).await.unwrap();
+    let endpoint = &bob.endpoint;
+    let held = async |member: &Member| {
+        let held = member
+            .endpoint
+            .consent_projections(space, [bob.principal].into());
+        let day = DurationMs::from_days(1);
+        let held = held.await.unwrap();
+        held.fresh(bob.principal, space, endpoint.now(), day)
+            .cloned()
+            .unwrap()
+    };
+    let expected = held(&mirror).await;
+    let mut again = expected.clone();
+    again.cg += 1;
+    again.published_at = endpoint.now();
+    let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.derivative-consent".into(),
+        body: rtk_codec::to_vec(&again).unwrap(),
+    });
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let compose = rtk_sdk::Compose::new(space, thread, control);
+    let sent = endpoint.send_altered(compose, |body| body.reply_depth = 1);
+    let refused = b.wait_accepted(sent.await.unwrap(), WAIT).await;
+    assert_eq!(
+        refused.unwrap_err().outcome(),
+        rtk_types::Outcome::HeaderMismatch
+    );
+    m.read_through(space, WAIT).await.unwrap();
+    for member in [&mirror, &bob] {
+        assert_eq!(held(member).await, expected);
+        assert!(!crosses(member, &bob, space).await);
+    }
+    b.close().await;
+    m.close().await;
 }
