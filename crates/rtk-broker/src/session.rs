@@ -1196,15 +1196,15 @@ where
         }
         _ => false,
     };
-    let principal = certificate.statement.principal;
-    if principal != credential.principal_id {
-        return Err(BrokerError::refused(Outcome::NotAdmitted));
-    }
     let certificate = certificate.clone();
     let credential = credential.clone();
-    let result = run_compute(shared, move || {
+    run_compute(shared, move || {
         let refused = || BrokerError::refused(Outcome::NotAdmitted);
         let statement = &certificate.statement;
+        if statement.principal != credential.principal_id {
+            return Err(refused());
+        }
+        let principal = statement.principal;
         let entry = kt.entry(principal)?;
         if let Some(entry) = &entry
             && !entry.devices.iter().any(|listed| listed == statement)
@@ -1276,22 +1276,7 @@ where
             rtk_proto::Admitter::RecoverySigner(_) => Err(refused()),
         }
     })
-    .await;
-    // Expulsion clears every device from KT. Preserve the policy verdict
-    // for that principal. A missing device alone still fails admission.
-    if matches!(result, Err(BrokerError::Refused(Outcome::NotAdmitted)))
-        && shared
-            .journals
-            .authority_state(
-                rtk_proto::Scope::Principal(principal),
-                crate::journal::revoked_principal_key(),
-            )
-            .await?
-            .is_some()
-    {
-        return Err(BrokerError::refused(Outcome::PolicyDenied));
-    }
-    result
+    .await
 }
 
 impl Session {
