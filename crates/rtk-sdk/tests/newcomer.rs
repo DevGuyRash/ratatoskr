@@ -5372,9 +5372,16 @@ async fn a_member_that_refuses_who_asked_follows_who_took_a_step_over() {
     takes_a_step_over(10_901, Held::Refuses).await;
 }
 
-/// What holds back the agent's own work on the step.
+/// Alice, who has the claim, waits for something herself and burned it. She does not even begin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_waits_for_something_burned_does_not_begin_a_step() {
+    takes_a_step_over(10_911, Held::WaitsToBegin).await;
+}
+
+/// What holds back the agent's own work on the step, or Alice's.
 #[derive(Clone, Copy, PartialEq)]
 enum Held {
+    WaitsToBegin,
     LacksARestriction,
     Waits,
     Refuses,
@@ -5417,9 +5424,22 @@ async fn takes_a_step_over(seed: u64, by: Held) {
         resume,
     };
     claims(1).await;
+    if by == Held::WaitsToBegin {
+        let alice = &t.alice.endpoint;
+        let deadline = alice.now().saturating_add(DurationMs::from_hours(2));
+        let ready = alice.wait_for(work, vec![note], deadline).await;
+        assert!(ready.unwrap());
+        alice.burn_local(note).await.unwrap();
+        let begun = alice.coordinate(t.space, begins(1, false)).await;
+        let refused = begun.map(drop).map_err(|error| error.outcome());
+        assert_eq!(refused, Err(Outcome::DependencyBurned));
+        t.close(vec![c]).await;
+        return;
+    }
     coordinates(&t.alice, &t.a, begins(1, false)).await;
     t.caught_up(&[&t.alice, &t.bob, &agent]).await;
     match by {
+        Held::WaitsToBegin => unreachable!("Alice did not begin"),
         Held::LacksARestriction => {}
         Held::Waits => {
             let deadline = agent.endpoint.now();

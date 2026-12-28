@@ -393,6 +393,8 @@ impl Endpoint {
                     crate::dispatch::revalidate_execution(ctx, &record, held.message())?
                 } else if crate::safety::asked_before(ctx, held.message())? {
                     Err(Outcome::EpochStale)
+                } else if !wait_gate(ctx, held.message())? {
+                    Err(Outcome::DependencyMissing)
                 } else {
                     crate::dispatch::revalidated(ctx, &record, held.message())?
                 };
