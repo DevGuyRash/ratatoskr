@@ -1060,7 +1060,8 @@ async fn restore<J: rtk_store::JournalStore>(
         BrokerError::Config("the store has advanced. If an earlier resume was interrupted after filling the journals, retry plain resume without --from-peer or --from-mirror".into())
     };
     // The records of returns come first: whoever starts these stores without the note finds there
-    // that they may be filled in part. Older records precede the new one, as in the partner's copy.
+    // that they may be filled in part. Older records precede the new one, as in the partner's copy,
+    // and are copied under a name that shows them for what they are.
     let own = (true, Scope::Deployment);
     let returns = streams(heads)
         .find(|(kind, end)| (*kind, end.scope) == own)
@@ -1068,7 +1069,7 @@ async fn restore<J: rtk_store::JournalStore>(
     // An unfinished return leaves records that no partner has.
     let open = matches!(
         partner_return::last(evidence).await?,
-        Some((Step::Begun(_) | Step::Filled, _))
+        Some((Step::Copying | Step::Begun(_) | Step::Filled, _))
     );
     let entries = || streams(heads).filter(move |(kind, end)| (*kind, end.scope) != own);
     // Check every scope before the first write, so that a store of another history stays as it is.
@@ -1101,25 +1102,36 @@ async fn restore<J: rtk_store::JournalStore>(
         }
     }
     if evidence.head(Scope::Deployment).await?.position < returns.1.position {
-        fill(keys, &mut source, evidence, returns).await?;
+        fill(
+            &mut source,
+            evidence,
+            returns,
+            (keys, partner_return::COPYING),
+        )
+        .await?;
     }
     partner_return::record(evidence, holder, partner_return::begun(heads)?).await?;
     boundary("begun")?;
     for (kind, end) in entries() {
-        fill(keys, &mut source, &journals[usize::from(kind)], (kind, end)).await?;
+        fill(
+            &mut source,
+            &journals[usize::from(kind)],
+            (kind, end),
+            (keys, holder),
+        )
+        .await?;
     }
     partner_return::record(evidence, holder, Step::Filled).await
 }
 
-/// Extend one scope of `db` with the verified entries of `source` through `end`. The reader is
-/// borrowed mutably because its connection cannot be shared between threads.
+/// Extend one scope of `db` as `holder` with the verified entries of `source` through `end`. The
+/// reader is borrowed mutably because its connection cannot be shared between threads.
 async fn fill<J: rtk_store::JournalStore>(
-    keys: &BrokerKeys,
     source: &mut Reader,
     db: &J,
     (kind, end): (bool, JournalHead),
+    (keys, holder): (&BrokerKeys, rtk_proto::BrokerId),
 ) -> BrokerResult<()> {
-    let holder = keys.broker_id();
     let mut current = db.head(end.scope).await?;
     while current.position < end.position {
         let next = current.position + 1;

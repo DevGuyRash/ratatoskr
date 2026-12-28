@@ -861,9 +861,15 @@ async fn journey(case: Return) {
             rtk_broker::BrokerConfig::load(&path).unwrap()
         };
         other_directory();
-        for copied in 1..=RECORDS {
+        // After each of the three, and right before this return's own record.
+        for (stop, copied) in [
+            ("evidence", 1),
+            ("evidence", 2),
+            ("evidence", 3),
+            ("fenced", 3),
+        ] {
             let cut = tokio::process::Command::new(&standalone)
-                .env("RTK_FAILPOINTS", "mirror.evidence=error")
+                .env("RTK_FAILPOINTS", format!("mirror.{stop}=error"))
                 .args(["--recover-journals", &remote.name])
                 .arg(&path)
                 .output()
@@ -883,12 +889,12 @@ async fn journey(case: Return) {
                             .is_err();
                     served.shutdown().await;
                     panic!(
-                        "after {copied} earlier records it started as {mode:?}, device removed: {removed}"
+                        "{stop}: after {copied} earlier records it started as {mode:?}, device removed: {removed}"
                     );
                 }
                 Err(error) => assert!(
                     error.to_string().contains("began to fill these journals"),
-                    "{copied}: {error}"
+                    "{stop} {copied}: {error}"
                 ),
             }
         }

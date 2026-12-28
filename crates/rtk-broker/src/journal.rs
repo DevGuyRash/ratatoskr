@@ -1176,7 +1176,7 @@ where
         // The note names the positions that a partly filled journal has to reach. Without it only a
         // return that filled both journals can go on (§19 step 4).
         let step = partner_return::last(&self.evidence).await;
-        if let Ok(Some((begun @ Step::Begun(_), _))) = step {
+        if let Ok(Some((begun @ (Step::Copying | Step::Begun(_)), _))) = step {
             let known = match witnessed {
                 Some(heads) if noted => partner_return::begun(heads)? == begun,
                 _ => false,

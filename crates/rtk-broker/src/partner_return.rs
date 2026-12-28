@@ -16,6 +16,10 @@ use crate::{BrokerError, BrokerResult};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Step {
+    /// A return is about to begin, and the last record is still that of an earlier one. No record
+    /// says this: the journal's fence does, see [`COPYING`].
+    #[serde(skip)]
+    Copying,
     /// The journals may be filled in part, also where older heads find them whole. The digest is
     /// that of the heads they have to reach, so that no other note stands in for this one.
     Begun([u8; 32]),
@@ -25,6 +29,12 @@ pub(crate) enum Step {
     /// holds for primaries that applied this record. Another backup can know further requests.
     Closed,
 }
+
+/// Who holds the fence of the scope from before the first copied record of an earlier return until
+/// [`Step::Begun`] is there. The copied records have to stay as the partner has them, so nothing
+/// can be recorded before or between them. The steps after that carry the server's own name.
+pub(crate) const COPYING: rtk_proto::BrokerId =
+    rtk_proto::BrokerId::from_bytes(*b"copying records of older returns");
 
 /// What [`Step::Begun`] says of a return through `heads`.
 pub(crate) fn begun(heads: &crate::WitnessedHeads) -> BrokerResult<Step> {
@@ -52,18 +62,34 @@ pub(crate) fn step_of(entry: &JournalEntry) -> BrokerResult<Option<Step>> {
     Ok(Some(record.partner_return))
 }
 
-/// The last step that the evidence journal records, and its position.
+/// How far the last return came, and the position of the record that says so.
 pub(crate) async fn last<J: JournalStore>(evidence: &J) -> BrokerResult<Option<(Step, u64)>> {
     let head = evidence.head(Scope::Deployment).await?;
-    if head.position == 0 {
+    if head.generation.0 == 0 {
         return Ok(None);
+    }
+    // Taking the generation that is there changes nothing. Only its holder may.
+    let copying = match evidence
+        .advance_generation(Scope::Deployment, head.generation, COPYING)
+        .await
+    {
+        Ok(()) => true,
+        Err(StoreError::Fenced) => false,
+        Err(error) => return Err(error.into()),
+    };
+    if head.position == 0 {
+        return Ok(copying.then_some((Step::Copying, 0)));
     }
     let entries = evidence
         .read_from(Scope::Deployment, head.position, 1)
         .await?;
     match entries.first() {
         Some(entry) if entry.head().hash == head.hash => {
-            Ok(step_of(entry)?.map(|step| (step, head.position)))
+            Ok(step_of(entry)?.map(|step| {
+                // The digest of a `Begun` tells an earlier one from that of this return.
+                let earlier = copying && !matches!(step, Step::Begun(_));
+                (if earlier { Step::Copying } else { step }, head.position)
+            }))
         }
         _ => Err(BrokerError::refused(Outcome::JournalUnavailable)),
     }
@@ -77,6 +103,11 @@ pub(crate) async fn record<J: JournalStore>(
     step: Step,
 ) -> BrokerResult<()> {
     const ATTEMPTS: usize = 8;
+    // A stop between the fence and the record must not show the earlier record as the last word.
+    let holder = match step {
+        Step::Begun(_) => COPYING,
+        _ => holder,
+    };
     for _ in 0..ATTEMPTS {
         if last(evidence)
             .await?
@@ -102,6 +133,7 @@ async fn append<J: JournalStore>(
     evidence
         .advance_generation(Scope::Deployment, generation, holder)
         .await?;
+    crate::mirror::boundary("fenced")?;
     let body = encode(&Record {
         after: head.position,
         partner_return: step,
@@ -121,7 +153,7 @@ async fn append<J: JournalStore>(
 
 /// The journals were filled in part, and nothing here says up to where they have to reach.
 pub(crate) fn unfinished() -> BrokerError {
-    BrokerError::Config("a return from a partner began to fill these journals and did not finish, and this directory has no note of it, so entries may be missing and nothing is served. Repeat the return on the restored copy, from the same partner or file: `rtkd server resume --dir DIR --original-is-gone` with --from-peer or --from-mirror, or `rtk-broker --recover-journals` or `--import-journals`. Keep the journals as they are".into())
+    BrokerError::Config("a return from a partner began to fill these journals and did not finish, and this directory has no note that says how far they have to reach, so entries may be missing and nothing is served. Repeat the return on the restored copy, from the same partner or file: `rtkd server resume --dir DIR --original-is-gone` with --from-peer or --from-mirror, or `rtk-broker --recover-journals` or `--import-journals`. Keep the journals as they are".into())
 }
 
 /// Marks are evidence, and a cluster lets nobody write evidence without its majority (§18.3).
