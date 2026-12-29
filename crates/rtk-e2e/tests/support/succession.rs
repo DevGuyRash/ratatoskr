@@ -492,7 +492,11 @@ pub async fn separate_home(env: &Env, state: &std::path::Path) {
         )
         .unwrap();
     }
-    fs::rename(state.join("broker.seed"), dir.join("broker.seed")).unwrap();
+    // The home keeps its original signing identity and the generation it
+    // took on the directory journal. Neither belongs to the successor.
+    for file in ["broker.seed", "generation"] {
+        fs::rename(state.join(file), dir.join(file)).unwrap();
+    }
     let holder = rtk_broker::BrokerKeys::load_or_create(&dir, rtk_broker::KT_KEY_NAME)
         .unwrap()
         .broker_id();
