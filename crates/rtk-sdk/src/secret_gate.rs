@@ -812,7 +812,7 @@ fn apply_feed_snapshot(
             burn,
         )?;
     }
-    stored.retain(|cursor| !queried(cursor, &query.spaces));
+    stored.retain(|cursor| !queried(cursor, &query.spaces, only));
     stored.extend(snapshot.cursors.iter().copied());
     stored.sort_by_key(|cursor| cursor.scope);
     ctx.tx.put(FEED_CURSORS, &cursors_of(at), &stored)?;
