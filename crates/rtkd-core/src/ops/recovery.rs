@@ -71,6 +71,11 @@ async fn status(
     let archive = endpoint.fresh_archive(space).await.map_err(fresh_error)?;
     let original = archive.as_ref().map_or(space, |a| a.plan.statement.space);
     let trouble = endpoint.trouble(original).await.map_err(domain)?;
+    let only_inviter = endpoint
+        .space_info(original)
+        .await
+        .map_err(domain)?
+        .only_inviter;
     let prepared = archive.as_ref().filter(|a|!a.active).map(|a|rtk_api::dto::PreparedRecovery {
         name: a.name.clone(),
         members: a.plan.members.iter().copied().collect(),
@@ -120,7 +125,7 @@ async fn status(
             let behind = fork.kind == "missing-control";
             let (fault, mut guidance) = respond(fork.response);
             if behind && matches!(fault, ForkFault::Unattributed) {
-                guidance = BEHIND.into();
+                guidance = if only_inviter { BEHIND_ALONE } else { BEHIND }.into();
             }
             ContradictionView {
                 evidence: fork.kind,
@@ -167,6 +172,9 @@ async fn status(
 
 /// What a person reads where this device stopped because it is behind the members, or cannot tell.
 const BEHIND: &str = "PRD §4.6, §7.7: this device never read something that was sent in this space, for example a changed role or an emergency stop, or was told a state of the space that another member contradicts. It stopped here so that it does not act on rights that may be gone. No other space is touched, and everything it holds stays readable. By itself it asks a member who may invite to let it in again, but none that `disputed_with` names. That takes one of them online; if it takes long, ask over another channel whether you are still a member. What waited to be sent here is not sent then, and what others write between the stop and the return stays unreadable on this device. To give the space up instead, run `rtk space leave`; you can be invited again like anybody else. If nobody can let you in, agree over another channel who goes on, and one of you runs `rtk space recover` with the step `propose` and names them in `members`.";
+
+/// The same where only this person may invite, on this device alone (§4.6 step 4).
+const BEHIND_ALONE: &str = "PRD §4.6, §7.7: this device never read something that was sent in this space, for example a changed role or an emergency stop, or was told a state of the space that another member contradicts. It stopped here so that it does not act on rights that may be gone. No other space is touched, and everything it holds stays readable. Only you may invite here, so nobody can let this device in again. What waited to be sent here is not sent. To go on, agree over another channel who goes on, and one of you runs `rtk space recover` with the step `propose` and names them in `members`: that starts a new space. If you give a second member `invite` there beforehand, this can't happen to you again. To give the space up instead, run `rtk space leave`.";
 
 /// Absence of attribution is distinct from failure to read the proof.
 async fn response(

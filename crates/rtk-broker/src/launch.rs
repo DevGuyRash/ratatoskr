@@ -139,8 +139,17 @@ pub(crate) fn certificates(pem: &[u8], what: &str) -> BrokerResult<Vec<Certifica
     Ok(certificates)
 }
 
+pub(crate) fn peer_key(text: &str) -> BrokerResult<rtk_crypto::VerifyingKey> {
+    data_encoding::HEXLOWER_PERMISSIVE
+        .decode(text.as_bytes())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .and_then(|bytes| rtk_crypto::VerifyingKey::from_bytes(&bytes).ok())
+        .ok_or_else(|| BrokerError::Config("a peer key must be 64 hex digits".into()))
+}
+
 /// The federation settings from the configuration's `[federation]` section.
-fn federation(
+pub(crate) fn federation(
     config: &BrokerConfig,
 ) -> BrokerResult<Option<crate::federation::FederationSettings>> {
     let Some(federation) = &config.federation else {
@@ -153,12 +162,7 @@ fn federation(
     .map_err(|e| BrokerError::Config(format!("unusable federation certificate or key: {e}")))?;
     let mut peers = Vec::new();
     for peer in &federation.peers {
-        let key = data_encoding::HEXLOWER_PERMISSIVE
-            .decode(peer.key.as_bytes())
-            .ok()
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            .and_then(|bytes| rtk_crypto::VerifyingKey::from_bytes(&bytes).ok())
-            .ok_or_else(|| BrokerError::Config("a peer key must be 64 hex digits".into()))?;
+        let key = peer_key(&peer.key)?;
         let orgs = peer
             .orgs
             .iter()
@@ -190,7 +194,9 @@ fn federation(
 }
 
 /// The witnessing configuration, as the JSON an operator writes or as RCE.
-fn witnessing(path: &std::path::Path) -> BrokerResult<crate::witnessing::JournalWitnessing> {
+pub(crate) fn witnessing(
+    path: &std::path::Path,
+) -> BrokerResult<crate::witnessing::JournalWitnessing> {
     let bytes = read(path)?;
     if path
         .extension()
@@ -272,6 +278,11 @@ async fn launch_with(
         } else {
             claim(directory)?;
         }
+        let pending = directory.join(crate::mirror::PENDING);
+        if launched.report.kt_complete && pending.try_exists().map_err(unusable)? {
+            std::fs::rename(pending, directory.join("partner-verified.rce")).map_err(unusable)?;
+            rtk_crypto::private_fs::sync_directory(directory).map_err(unusable)?;
+        }
     }
     launched.copied = copied;
     launched.held = Some(held);
@@ -283,7 +294,7 @@ fn unusable(error: std::io::Error) -> BrokerError {
 }
 
 /// Run alone on a state directory. A broker that was just told to stop gets the time for it.
-async fn hold(directory: &std::path::Path) -> BrokerResult<place::Held> {
+pub(crate) async fn hold(directory: &std::path::Path) -> BrokerResult<place::Held> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if let Some(held) = place::hold(directory).map_err(unusable)? {
@@ -575,9 +586,10 @@ async fn launch_stores(config: &BrokerConfig, restored: bool, job: Job) -> Broke
             let primary = sqlite_primary(config, path, spaces).await?;
             match targets {
                 JournalTargets::ObjectStore(store) => {
-                    let [authority, evidence] = crate::object_store::journals(
+                    let [authority, evidence] = crate::object_store::serving_journals(
                         config,
                         store,
+                        primary.object_journal_index(),
                         restored,
                         Arc::new(SystemClock),
                     )
@@ -605,9 +617,14 @@ async fn launch_stores(config: &BrokerConfig, restored: bool, job: Job) -> Broke
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
             match targets {
                 JournalTargets::ObjectStore(store) => {
-                    let [authority, evidence] = crate::object_store::journals(
+                    let [authority, evidence] = crate::object_store::serving_journals(
                         config,
                         store,
+                        Arc::new(rtk_store_pg::PostgresObjectIndex(crate::pg::pool(
+                            conninfo,
+                            &config.state_path(ca),
+                            4,
+                        )?)),
                         restored,
                         Arc::new(SystemClock),
                     )
@@ -669,7 +686,7 @@ async fn sqlite_primary(
     Ok(SqliteShardRouter::new(vec![shared])?.with_placements(placements)?)
 }
 
-async fn sqlite_journals(
+pub(crate) async fn sqlite_journals(
     config: &BrokerConfig,
     authority: &std::path::Path,
     evidence: &std::path::Path,
@@ -725,7 +742,7 @@ async fn open_sqlite<T>(
 }
 
 #[cfg(feature = "postgres")]
-async fn pg_journals(
+pub(crate) async fn pg_journals(
     config: &BrokerConfig,
     targets: [&JournalTarget; 2],
     primary: &rtk_store_pg::PostgresPrimaryStore,

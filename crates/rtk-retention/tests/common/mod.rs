@@ -176,6 +176,7 @@ pub fn annotation(
 ) -> SignedAnnotation {
     Signed::sign(
         DeliveryAnnotation {
+            readmitted: None,
             space: h.statement.space,
             seq,
             generation: Generation(1),

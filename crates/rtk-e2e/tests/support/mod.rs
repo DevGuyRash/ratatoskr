@@ -527,10 +527,10 @@ impl Daemon {
                 .current_dir(state)
                 .env("RTK_API_TOKEN", self.authorization.as_str());
         }
-        command.args(args);
         if self.partner_cli.is_some() {
             command.env("RTK_E2E_PARTNERS", "1");
         }
+        command.args(args);
         let captures = tempfile::tempdir_in(self.state.path().join("captures")).unwrap();
         let mut process = Process::spawn(command, captures.path(), "cli");
         let mut stdin = process.child.stdin.take().unwrap();

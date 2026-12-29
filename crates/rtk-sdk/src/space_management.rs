@@ -24,6 +24,8 @@ const NATIVE_COMMIT: &str = "native-space-commit";
 const SETTLED: &str = "settled-space-policy";
 /// How long one round takes at most over the commits that were cut off.
 const FINISHING: std::time::Duration = std::time::Duration::from_secs(30);
+/// Pending commits the daemon retries concurrently per pass.
+pub(crate) const NATIVE_RETRIES: usize = 8;
 /// How long the removal of a device from its spaces keeps whoever decided it waiting, in all of them
 /// together. Whoever asked the daemon gives up after a minute, and the revocation came before this.
 const TAKING_OUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -551,8 +553,7 @@ impl Endpoint {
                 record.state = crate::SpaceState::Active;
                 space::store(ctx.tx, &record)?;
             }
-            ctx.tx
-                .put(crate::native_broker::PUBLISHED_SPACE, space.as_bytes(), &())
+            crate::native_broker::published(ctx.tx, space)
         })
         .await
     }
@@ -1774,6 +1775,17 @@ impl Endpoint {
     /// admission to the introduction that made it. What a call would have done after its commit is
     /// not done here. What is left after [`FINISHING`] waits for the next time.
     pub async fn finish_native_changes(&self, client: &crate::BrokerClient) -> Result<()> {
+        self.finish_pending(client, None).await
+    }
+
+    /// Limit the daemon's concurrent retries, rotating only among actual pending
+    /// commits. Each settlement lets departure processing recheck the space.
+    pub(crate) async fn finish_pending(
+        &self,
+        client: &crate::BrokerClient,
+        news: Option<&tokio::sync::mpsc::Sender<crate::departure::Affected>>,
+    ) -> Result<()> {
+        let limited = news.is_some();
         let only = client.successor_space;
         let left = self
             .run(move |ctx| {
@@ -1793,6 +1805,15 @@ impl Endpoint {
                             .is_empty()
                     {
                         left.push((record.space, None));
+                    }
+                }
+                if limited && left.len() > NATIVE_RETRIES {
+                    const LAST: &[u8] = b"native-retry-last";
+                    let after = ctx.tx.get::<SpaceId>(crate::store::kind::SINGLETON, LAST)?;
+                    left.sort_by_key(|(space, _)| (Some(*space) <= after, *space));
+                    left.truncate(NATIVE_RETRIES);
+                    if let Some((space, _)) = left.last() {
+                        ctx.tx.put(crate::store::kind::SINGLETON, LAST, space)?;
                     }
                 }
                 Ok(left)
@@ -1825,6 +1846,9 @@ impl Endpoint {
                 Err(error) => {
                     tracing::warn!(target: "rtk_service", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a change of a space that was cut off was refused or is not finished");
                 }
+            }
+            if let Some(news) = news {
+                let _ = news.send([space].into()).await;
             }
         });
         let _ = tokio::time::timeout(FINISHING, futures::future::join_all(finished)).await;

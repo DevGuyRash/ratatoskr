@@ -1141,6 +1141,11 @@ const BURNED_AHEAD: &str = "burned-ahead";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Sequenced {
     BrokerNotice(Box<rtk_broker::wire::NoticeDeliver>),
+    /// An opaque future notice, kept in order across gaps and restarts.
+    UnknownNotice {
+        annotation: SignedAnnotation,
+        frame: Box<rtk_proto::Frame>,
+    },
     /// A delivered item; a bundle import also says how fresh it is.
     Delivery {
         deliver: Box<Deliver>,
@@ -1163,7 +1168,8 @@ impl Sequenced {
         match self {
             Sequenced::BrokerNotice(notice) => &notice.annotation,
             Sequenced::Delivery { deliver, .. } => &deliver.annotation,
-            Sequenced::Accepted { annotation, .. } => annotation,
+            Sequenced::Accepted { annotation, .. }
+            | Sequenced::UnknownNotice { annotation, .. } => annotation,
         }
     }
 }
@@ -1853,6 +1859,26 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     let message = statement.message_ref();
     match item {
         Sequenced::BrokerNotice(notice) => crate::native_broker::apply_notice(ctx, *notice)?,
+        Sequenced::UnknownNotice { annotation, frame } => {
+            // This row may have waited behind a gap across a software update.
+            // Bind the decoded notice to the exact position we buffered.
+            if let Ok(notice) = frame.open::<rtk_broker::wire::NoticeDeliver>() {
+                if notice.annotation != annotation {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                crate::native_broker::apply_notice(ctx, notice)?;
+            } else {
+                if rtk_broker::wire::NoticeDeliver::unknown_position(&frame).as_ref()
+                    != Some(&annotation)
+                {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                crate::sequencer::verify_item(ctx, &annotation)?;
+                observe_generation(ctx.tx, statement.space, statement.generation)?;
+                tracing::warn!(target: "rtk_sdk", space = %statement.space, seq = statement.seq.0,
+                    "skipped an authenticated broker notice of an unknown kind");
+            }
+        }
         Sequenced::Delivery {
             deliver,
             freshness,

@@ -93,6 +93,7 @@ impl<T: FrameTransport> FrameTransport for InjectTransport<T> {
 fn notice(pki: &common::Pki, space: SpaceId, seq: u64, notice: Notice) -> Frame {
     let annotation = Signed::sign(
         DeliveryAnnotation {
+            readmitted: None,
             space,
             seq: Seq(seq),
             generation: Generation(1),
@@ -397,7 +398,38 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
             settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
         },
     );
-    let later = notice(&pki, space, 4, Notice::Policy(Box::new(policy)));
+    #[derive(serde::Serialize)]
+    enum FutureNotice {
+        NewKind(Vec<u8>),
+    }
+    #[derive(serde::Serialize)]
+    struct Envelope {
+        notice: FutureNotice,
+        annotation: rtk_proto::SignedAnnotation,
+        burn_proof: Option<()>,
+    }
+    let mut future = third.clone();
+    let payload = FutureNotice::NewKind(b"opaque payload".to_vec());
+    let mut statement = third.open::<NoticeDeliver>().unwrap().annotation.statement;
+    statement.seq = Seq(4);
+    statement.header_digest = rtk_types::HeaderDigest::from_bytes(
+        rtk_proto::tagged_digest("ratatoskr.broker.notice", &payload).unwrap(),
+    );
+    let mut envelope = Envelope {
+        notice: payload,
+        annotation: Signed::sign(statement, &pki.broker).unwrap(),
+        burn_proof: None,
+    };
+    future.body = rtk_codec::to_vec(&envelope).unwrap();
+    assert_eq!(
+        NoticeDeliver::unknown_position(&future),
+        Some(envelope.annotation.clone())
+    );
+    envelope.notice = FutureNotice::NewKind(vec![0]);
+    let mut damaged = future.clone();
+    damaged.body = rtk_codec::to_vec(&envelope).unwrap();
+    assert!(NoticeDeliver::unknown_position(&damaged).is_none());
+    let later = notice(&pki, space, 5, Notice::Policy(Box::new(policy)));
     // A notice past a gap cannot acknowledge missing deliveries.
     member
         .endpoint
@@ -409,10 +441,12 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
         Seq(1)
     );
     frames.send(later).await.unwrap();
+    frames.send(future.clone()).await.unwrap();
     frames.send(second).await.unwrap();
     frames.send(third).await.unwrap();
+    frames.send(future).await.unwrap();
     eventually(&member.endpoint, || async {
-        member.endpoint.space_info(space).await.unwrap().cursor == Seq(4)
+        member.endpoint.space_info(space).await.unwrap().cursor == Seq(5)
     })
     .await;
     assert!(
@@ -429,6 +463,68 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
         "notices keep the original session live"
     );
     client.close().await;
+}
+
+/// Position 3 waits behind a gap. `unknown`: the version before an update kept it, and did not know its kind.
+#[cfg(feature = "test-support")]
+async fn reader_kept_ahead(seed: u64, unknown: bool) {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, seed, rtk_proto::PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let settled = |seq| {
+        let settled = Notice::BudgetSettled {
+            request: RequestId::from_bytes([174; 16]),
+            ledger: "notice-test".into(),
+            settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
+        };
+        notice(&pki, space, seq, settled)
+    };
+    let apply = |frame: Frame| {
+        member
+            .endpoint
+            .apply_initial_broker_notice(frame.open().unwrap())
+    };
+    let cursor = || async { member.endpoint.space_info(space).await.unwrap().cursor };
+    let start = cursor().await.0;
+    // Dated in the order of their positions.
+    let second = settled(start + 1);
+    let third = settled(start + 2);
+    if unknown {
+        member
+            .endpoint
+            .keep_as_unknown_notice(third.clone())
+            .await
+            .unwrap();
+    } else {
+        apply(third.clone()).await.unwrap();
+    }
+    assert_eq!(cursor().await.0, start, "it waits behind the gap");
+    let filled = apply(second).await;
+    let again = apply(third).await;
+    assert_eq!(
+        cursor().await.0,
+        start + 2,
+        "the gap was filled ({filled:?}), and the notice came again ({again:?})"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn reader_a_notice_kept_before_an_update_applies_after_it() {
+    reader_kept_ahead(176, true).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn reader_a_known_notice_kept_ahead_applies() {
+    reader_kept_ahead(177, false).await;
 }
 
 /// From now on `member`'s card shows that the log does not list its device, so whoever does not know

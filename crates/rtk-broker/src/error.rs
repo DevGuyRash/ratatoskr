@@ -27,6 +27,16 @@ pub enum BrokerError {
     /// The broker could not complete the operation and nothing took effect.
     #[error("failed: {0}")]
     Failed(&'static str),
+    /// A returned partner copy stops before a promised journal position.
+    #[error(
+        "journal-unavailable: {kind} {scope:?} missing or invalid at position {position} (expected through {end})"
+    )]
+    MirrorGap {
+        kind: &'static str,
+        scope: rtk_proto::Scope,
+        position: u64,
+        end: u64,
+    },
     /// The configuration is unusable; the broker does not start.
     #[error("configuration: {0}")]
     Config(String),
@@ -59,6 +69,7 @@ impl HasOutcome for BrokerError {
     fn outcome(&self) -> Outcome {
         match self {
             BrokerError::SuccessionHistory(gap) => gap.outcome(),
+            BrokerError::MirrorGap { .. } => Outcome::JournalUnavailable,
             BrokerError::IncompatiblePrimary => Outcome::CapabilityAbsent,
             BrokerError::Refused(outcome) => outcome.clone(),
             BrokerError::Overloaded { .. } => Outcome::Overloaded,

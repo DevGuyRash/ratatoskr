@@ -309,9 +309,16 @@ impl Base {
     pub async fn bridge_reads_the_log(&self) {
         let bridge = &self.member.endpoint;
         bridge
-            .keep_member_lookups(&self.log(), self.space)
+            .keep_member_lookups(&self.log(), &[self.space])
             .await
             .unwrap();
+    }
+    /// The bridge learns how far the log has grown, as its daemon does every minute when it reads the
+    /// bridge's own entry.
+    #[allow(dead_code)]
+    pub async fn bridge_watches_the_log(&self) {
+        let (bridge, own) = (&self.member.endpoint, self.member.principal);
+        bridge.refresh_principal_kt(&self.log(), own).await.unwrap();
     }
     /// A human who joins `space` only now and can read nothing said there before. Alice confirms
     /// that the audience grew.
@@ -342,6 +349,13 @@ impl Base {
         seed: u64,
         others: &[&sdk::Member],
     ) -> (sdk::Member, Arc<BrokerClient>) {
+        let late = self.enrolls_late(seed).await;
+        let client = self.admits(host, space, &late, others).await;
+        (late, client)
+    }
+    /// A human of the org whom nobody here has met yet.
+    #[allow(dead_code)]
+    pub async fn enrolls_late(&self, seed: u64) -> sdk::Member {
         let late = enrollment::enroll_with(
             &self.world.pki,
             seed,
@@ -351,8 +365,7 @@ impl Base {
         )
         .await;
         self.world.register(&late).await;
-        let client = self.admits(host, space, &late, others).await;
-        (late, client)
+        late
     }
     /// An agent whom Alice admits. It may approve, as every member of this space may.
     #[allow(dead_code)]

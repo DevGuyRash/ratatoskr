@@ -195,6 +195,35 @@ impl StoreError {
 /// A shared result alias used by the storage interfaces.
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// Live recovery for an object journal (§19). The primary holds one pending
+/// position per journal and scope. This index is disposable on restore.
+pub trait ObjectJournalIndex: Send + Sync {
+    /// Commit the maximum requested position independently of the apply transaction.
+    fn record(&self, kind: JournalKind, scope: Scope, position: u64) -> ApplyFuture<'_>;
+    fn page(&self, kind: JournalKind, after: Option<Scope>, limit: usize) -> PendingPage<'_>;
+    /// Remove only positions covered by observed primary progress.
+    fn acknowledge<'a>(&'a self, kind: JournalKind, applied: &'a [(Scope, u64)])
+    -> ApplyFuture<'a>;
+}
+
+/// A page of pending positions in the index's own scope order.
+pub type PendingPage<'a> =
+    std::pin::Pin<Box<dyn Future<Output = StoreResult<Vec<(Scope, u64)>>> + Send + 'a>>;
+
+fn scope_page(
+    mut scopes: Vec<Scope>,
+    after: Option<Scope>,
+    limit: usize,
+) -> Vec<(Scope, Option<u64>)> {
+    scopes.sort_unstable();
+    scopes
+        .into_iter()
+        .filter(|s| after.is_none_or(|a| *s > a))
+        .take(limit)
+        .map(|scope| (scope, None))
+        .collect()
+}
+
 /// A storage implementation for an authority or execution-evidence journal.
 ///
 /// Implementations must make `append_cas` durable before returning `Committed`. The caller can
@@ -202,6 +231,25 @@ pub type StoreResult<T> = Result<T, StoreError>;
 pub trait JournalStore: Send + Sync {
     /// Enumerates every recorded scope, including those created after a primary backup.
     fn scopes(&self) -> impl Future<Output = StoreResult<Vec<Scope>>> + Send;
+    /// One page of scopes to compare with primary progress (§19). The cursor is
+    /// exclusive and local to this store. SQL journals coalesce hints on append.
+    /// A registry without hints returns `None` for each position. Read each such
+    /// head separately so an unavailable scope cannot hide the rest of a page.
+    fn pending_applications(
+        &self,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> impl Future<Output = StoreResult<Vec<(Scope, Option<u64>)>>> + Send {
+        async move { Ok(scope_page(self.scopes().await?, after, limit)) }
+    }
+    /// Retire only hints covered by observed primary progress. Startup recovery
+    /// always uses the journal itself, including after restoring an older primary.
+    fn acknowledge_applications(
+        &self,
+        _applied: &[(Scope, u64)],
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        std::future::ready(Ok(()))
+    }
     /// Reads the current head, including the fenced generation for an empty journal.
     fn head(&self, scope: Scope) -> impl Future<Output = StoreResult<JournalHead>> + Send;
     /// Reads entries at positions `position..position + max`, inclusive of `position`.

@@ -3,8 +3,9 @@
 //!
 //! * **Whose evidence conflicts.** [`fork`] names a party only on evidence that convicts it without
 //!   anybody else's word: two items the broker signed for one position, two checkpoints one device
-//!   signed that cannot both be true, or a commit that breaks the membership lock every member's
-//!   MLS state carries. That a committer had no right to its commit is no such evidence. A right is
+//!   signed in one admission that cannot both be true, or a commit that breaks the membership lock every member's
+//!   MLS state carries. Across a proven readmission the device may have lost its earlier history.
+//!   That a committer had no right to its commit is no such evidence. A right is
 //!   known from controls the broker delivers and dates, so it, or a member who helps it, could
 //!   make everybody miss the grant an honest administrator acts on. Such a commit is refused and
 //!   stops the space, and its committer is shown as disputed ([`concerns`]), which proves

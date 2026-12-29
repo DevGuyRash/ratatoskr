@@ -364,6 +364,7 @@ fn sender_chain_detects_dropped_middle_and_withheld_final_across_burns() {
     append_chain(&mut verifier, Seq(1), &headers[0], &f).unwrap();
     assert_contradicted(append_chain(&mut verifier, Seq(3), &headers[2], &f));
     let checkpoint = Checkpoint {
+        readmission: None,
         space: space(),
         position: Seq(4),
         chain_heads: vec![chain.head()],
@@ -426,6 +427,7 @@ fn checkpoints_require_all_members_and_compaction_resumes_chain() {
     let mut chain = SenderChain::new(space(), device(1));
     chain.append_tombstone(&t, &f.devices).unwrap();
     let checkpoint = Checkpoint {
+        readmission: None,
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],
@@ -749,6 +751,7 @@ fn compaction_does_not_admit_a_signed_header_from_a_different_chain_branch() {
     let mut chain = SenderChain::new(space(), device(1));
     append_chain(&mut chain, Seq(1), &f.header, &f).unwrap();
     let checkpoint = Checkpoint {
+        readmission: None,
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],
@@ -835,6 +838,7 @@ fn incomplete_verification_inputs_and_clock_skew_are_stale_not_contradicted() {
     assert!(!feed.catch_up_ready());
     let checkpoint = Signed::sign(
         Checkpoint {
+            readmission: None,
             space: space(),
             position: Seq(1),
             chain_heads: vec![],
@@ -859,6 +863,7 @@ fn checkpoint_comparison_uses_the_covered_prefix_of_a_live_chain() {
     let mut chain = SenderChain::new(space(), device(1));
     append_chain(&mut chain, Seq(1), &f.header, &f).unwrap();
     let checkpoint = Checkpoint {
+        readmission: None,
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],

@@ -409,14 +409,41 @@ where
             compute,
             tracker.clone(),
         );
+        let pending = self.state_dir.join(crate::mirror::PENDING);
+        let partner_return = pending
+            .try_exists()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        if partner_return {
+            let recovered = crate::mirror::read_heads(&pending)?;
+            let old = self
+                .witnessed
+                .as_ref()
+                .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
+            recovered.check_extension(Some(old), self.clock.now())?;
+            self.witnessed = Some(recovered);
+        }
         let mut report = journals
             .restore(
                 self.restored,
                 self.embedded,
+                partner_return,
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )
             .await?;
+        if partner_return {
+            let mut list = String::new();
+            for (space, gap) in &report.evidence_gaps {
+                list.push_str(&format!(
+                    "evidence-gap space={space} request={} outcome={}\n",
+                    gap.request_id, gap.outcome
+                ));
+            }
+            crate::witnessing::persist(
+                &self.state_dir.join(crate::mirror::GAP_REPORT),
+                list.as_bytes(),
+            )?;
+        }
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
@@ -516,6 +543,14 @@ where
         };
         let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
+        // Before any session can start its admission check, establish the
+        // boundary between standing at admission and subsequent applications.
+        let watch_from = journals
+            .primary
+            .revocations(None, 1)
+            .await?
+            .first()
+            .map_or(0, |row| row.0);
         let sessions = Arc::new(Sessions::new(self.limits.max_connections));
         let routes = self.router;
         #[cfg(feature = "gateway-links")]
@@ -714,6 +749,19 @@ where
             statement,
             inclusion,
         });
+        for kind in [
+            rtk_store::JournalKind::Authority,
+            rtk_store::JournalKind::Evidence,
+        ] {
+            shared
+                .tracker
+                .spawn(crate::journal::recover_pending(shared.clone(), kind));
+        }
+        shared.tracker.spawn(
+            sessions
+                .clone()
+                .watch_revocations(shared.clone(), watch_from),
+        );
         if shared.enrollment.is_some() {
             shared
                 .tracker
@@ -744,6 +792,10 @@ where
                 }
             });
         }
+        shared.tracker.spawn(crate::unproven::run_proven(
+            shared.clone(),
+            sessions.clone(),
+        ));
         shared.tracker.spawn(serve(server, listener));
         let federation_addr = match peer_listener {
             Some((peer_listener, addr)) => {
@@ -795,7 +847,7 @@ async fn push_worker<P, J>(
             () = shared.cancel.cancelled() => return,
         };
         if let Err(outcome) = sent {
-            tracing::debug!(device = %ping.device, %outcome, "push ping not sent");
+            tracing::debug!(device = ?ping.device, %outcome, "push ping not sent");
         }
     }
 }

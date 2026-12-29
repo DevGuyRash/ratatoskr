@@ -139,13 +139,15 @@ fn require_current(ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
 /// Read generation and epochs under the same endpoint transaction as their comparison
 /// (PRD §4.6). A concurrent normal write must not look like a database restore.
 ///
-/// Only the epochs of the spaces `at` sequences are in it: a broker knows no others (§18.1).
+/// Only the epochs of the spaces `at` sequences are in it, without those it was never told of: a
+/// broker knows no others (§18.1).
 fn local_state(ctx: &mut Ctx<'_>, at: Option<&Partner>) -> Result<DeviceState> {
     let mut epochs = Vec::new();
     for space in crate::space::all(ctx.tx)? {
         if space.state == crate::SpaceState::Active
             && crate::pair_service::space(ctx.tx)? != Some(space.space)
             && crate::sequencer::partner(ctx.tx, space.space)?.as_ref() == at
+            && !crate::native_broker::is_unpublished(ctx.tx, space.space)?
         {
             let epoch = with_mls_read(ctx, |p, v| {
                 Ok(Group::from_space(space.space).info(p, v)?.epoch)

@@ -91,13 +91,16 @@ impl BrokerClient {
                 .endpoint
                 .run(move |ctx| {
                     let (route, _) = crate::succession::Route::load(ctx, only)?;
-                    Ok(crate::space::all(ctx.tx)?
-                        .into_iter()
-                        .filter(|record| {
-                            record.state != crate::SpaceState::Removed && route.serves(record.space)
-                        })
-                        .map(|record| record.space)
-                        .collect::<Vec<_>>())
+                    let mut spaces = Vec::new();
+                    for record in crate::space::all(ctx.tx)? {
+                        if record.state != crate::SpaceState::Removed
+                            && route.serves(record.space)
+                            && !crate::native_broker::is_unpublished(ctx.tx, record.space)?
+                        {
+                            spaces.push(record.space);
+                        }
+                    }
+                    Ok(spaces)
                 })
                 .await?;
             let mut first_error = None;

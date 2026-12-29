@@ -492,7 +492,7 @@ impl BrokerClient {
         let flush = Arc::new(tokio::sync::Notify::new());
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
         let mut tasks = JoinSet::new();
-        tasks.spawn(drive(
+        let driver = drive(
             endpoint.clone(),
             connector,
             Commands {
@@ -500,10 +500,15 @@ impl BrokerClient {
                 stop: stop.clone(),
             },
             flush.clone(),
-            status_tx,
+            status_tx.clone(),
             sending,
             (native, space),
-        ));
+        );
+        tasks.spawn(async move {
+            driver.await;
+            // Whoever waits for the driver's end may open the endpoint anew: all of it is gone now.
+            drop(status_tx);
+        });
         BrokerClient {
             commands,
             stop,
@@ -2515,6 +2520,7 @@ async fn resume<T: FrameTransport>(
                     || !crate::sequencer::followed(ctx, record.space)?
                     || crate::secret_gate::feeds_first(ctx, record.space)?
                     || !crate::device_rotation::resumable(ctx, &record)?
+                    || crate::native_broker::is_unpublished(ctx.tx, record.space)?
                 {
                     continue;
                 }
@@ -2713,8 +2719,8 @@ async fn send_frame(
         crate::space_management::self_remove_frame(endpoint, id, &message, corr).await?
     {
         Ok(frame)
-    } else if native {
-        crate::native_broker::outbox_frame(endpoint, id, message, corr).await
+    } else if native || message.header.statement.op_class == rtk_types::OpClass::Membership {
+        crate::native_broker::outbox_frame(endpoint, id, message, corr, native).await
     } else {
         Ok(Frame::wrap(corr, &message)?)
     }
@@ -2910,18 +2916,37 @@ async fn handle_frame(
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
-        let notice: rtk_broker::wire::NoticeDeliver = frame.open()?;
-        inflight.route.check(notice.annotation.statement.space)?;
-        let at = (
-            notice.annotation.statement.space,
-            notice.annotation.statement.seq,
-        );
-        // The burn and sender's signed report commit together. Read it even if the
-        // sender stayed online through expiry, racing an earlier empty report page.
-        if matches!(notice.notice, rtk_broker::wire::Notice::Burn(_)) {
-            inflight.kept.entry(at.0).or_insert(0);
-        }
-        match endpoint.apply_initial_broker_notice(notice).await {
+        use rtk_broker::wire::{Notice, NoticeDeliver};
+        let (at, result) = match frame.open::<NoticeDeliver>() {
+            Ok(notice) => {
+                inflight.route.check(notice.annotation.statement.space)?;
+                let at = (
+                    notice.annotation.statement.space,
+                    notice.annotation.statement.seq,
+                );
+                // The burn and sender's signed report commit together. Read it even if the
+                // sender stayed online through expiry, racing an earlier empty report page.
+                if matches!(notice.notice, Notice::Burn(_)) {
+                    inflight.kept.entry(at.0).or_insert(0);
+                }
+                (at, endpoint.apply_initial_broker_notice(notice).await)
+            }
+            Err(error @ rtk_proto::ProtoError::Codec(rtk_codec::Error::UnknownVariant(_))) => {
+                let annotation = NoticeDeliver::unknown_position(&frame).ok_or(error)?;
+                inflight.route.check(annotation.statement.space)?;
+                let at = (annotation.statement.space, annotation.statement.seq);
+                let item = receive::Sequenced::UnknownNotice {
+                    annotation,
+                    frame: Box::new(frame),
+                };
+                let result = endpoint
+                    .run_changed(move |ctx| receive::take(ctx, item).map(drop))
+                    .await;
+                (at, result)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match result {
             Ok(()) => {
                 attempts.applied(at);
                 inflight.came(at);

@@ -316,10 +316,37 @@ impl Endpoint {
         .await
     }
 
+    /// A row that a version which does not know the kind of `frame`'s notice kept ahead of the cursor.
+    #[cfg(feature = "test-support")]
+    pub async fn keep_as_unknown_notice(&self, frame: rtk_proto::Frame) -> Result<()> {
+        let annotation = frame.open::<rtk_broker::wire::NoticeDeliver>()?.annotation;
+        self.run_changed(move |ctx| {
+            let item = crate::receive::Sequenced::UnknownNotice {
+                annotation,
+                frame: Box::new(frame),
+            };
+            crate::receive::take(ctx, item).map(drop)
+        })
+        .await
+    }
+
     /// Publish a new space to its authenticated sequencer. The broker's private-space
     /// constructor owns initial header authority (including creation's administrative right);
     /// the endpoint retains its stricter MLS policy and the authenticated membership lock.
+    ///
+    /// Where that fails, the space waits by itself: [`Endpoint::unpublished_spaces`] names it, and
+    /// the broker is asked nothing about it until a later call publishes it.
     pub async fn publish_space(&self, client: &BrokerClient, space: SpaceId) -> Result<()> {
+        let published = self.publish_to_broker(client, space).await;
+        if let Err(error) = &published {
+            let outcome = error.outcome();
+            self.run(move |ctx| crate::native_broker::not_published(ctx, space, &outcome))
+                .await?;
+        }
+        published
+    }
+
+    async fn publish_to_broker(&self, client: &BrokerClient, space: SpaceId) -> Result<()> {
         let elsewhere = self
             .run(move |ctx| Ok(crate::sequencer::partner(ctx.tx, space)?.is_some()))
             .await?;
@@ -345,6 +372,7 @@ impl Endpoint {
                 ))
             })
             .await?;
+        rtk_env::failpoint!(&format!("endpoint.publish.{space}"))?;
         let first = request.policy.generation;
         // A broker cluster electing a leader refuses with `fenced` before it writes anything
         // (§18.3). Creating the same space again is idempotent, so wait for the election.
