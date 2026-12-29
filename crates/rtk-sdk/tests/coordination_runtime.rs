@@ -2263,3 +2263,58 @@ async fn a_completed_result_cannot_finish_a_workflow_with_unresolved_e3_attempts
     assert_eq!(graph.state(next), Some(WorkflowStepState::Pending));
     client.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_cleanup_is_reported_at_its_deadline_even_after_restart() {
+    use rtk_delivery::{CancellationState, CleanupStep, SafetyCommand, SafetyView};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let mut member = Member::enroll(&pki, 896, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let request = submit(&member, &client, space, None).await;
+    let step = rtk_types::RequestId::from_bytes([57; 16]);
+    let delay = DurationMs::from_secs(30);
+    let id = member
+        .endpoint
+        .safety_control(
+            space,
+            SafetyCommand::Cancel {
+                request,
+                cleanup: vec![CleanupStep {
+                    request: step,
+                    deadline: pki.now().saturating_add(delay),
+                    completed_at: None,
+                }],
+                reason: "end work".into(),
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    client.close().await;
+    member.reopen(&pki).await;
+    let read = async || {
+        let Some(SafetyView::Cancellation(view)) =
+            member.endpoint.cancellation(space, request).await.unwrap()
+        else {
+            panic!("expected a cancellation")
+        };
+        assert_eq!(view.state(), CancellationState::Stopped);
+        serde_json::to_value(view).unwrap()
+    };
+    assert!(read().await.get("overdue_cleanup").is_none());
+    clock.advance(delay);
+    assert_eq!(read().await["overdue_cleanup"], serde_json::json!([step]));
+}
