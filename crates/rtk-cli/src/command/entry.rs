@@ -22,7 +22,11 @@ pub(super) async fn run(cli: &Cli, args: &SecretPutArgs, id: RequestId) -> Value
     }
 }
 
-async fn submit(state: &Path, args: &SecretPutArgs, id: RequestId) -> Result<Value, LocalRefusal> {
+async fn open_entry(
+    state: &Path,
+    id: RequestId,
+    source: ValueSource,
+) -> Result<(rtk_ipc::AuthenticatedStream, EntryPreview), LocalRefusal> {
     let unavailable = || {
         LocalRefusal(
             Outcome::TargetUnavailable,
@@ -31,17 +35,17 @@ async fn submit(state: &Path, args: &SecretPutArgs, id: RequestId) -> Result<Val
             ),
         )
     };
-    let source = if args.value_file.is_some() {
-        ValueSource::File
-    } else if io::stdin().is_terminal() {
-        ValueSource::Terminal
-    } else {
-        ValueSource::Stdin
-    };
     let (mut stream, frame) = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut stream = rtkd_core::custody::connect_entry(state)
-            .await
-            .map_err(|_| unavailable())?;
+        let mut stream =
+            rtkd_core::custody::connect_entry(state)
+                .await
+                .map_err(|error| match error {
+                    rtkd_core::Error::Refused {
+                        outcome: Outcome::Malformed,
+                        ..
+                    } => LocalRefusal::from(error),
+                    _ => unavailable(),
+                })?;
         let request = rtk_codec::to_vec(&(id, source)).map_err(|_| Outcome::Malformed)?;
         stream.send(&request).await.map_err(|_| unavailable())?;
         let frame = stream.recv().await.map_err(|_| unavailable())?;
@@ -58,6 +62,19 @@ async fn submit(state: &Path, args: &SecretPutArgs, id: RequestId) -> Result<Val
         ));
     }
     let preview: EntryPreview = rtk_codec::from_slice(&frame).map_err(|_| Outcome::Malformed)?;
+    Ok((stream, preview))
+}
+
+async fn submit(state: &Path, args: &SecretPutArgs, id: RequestId) -> Result<Value, LocalRefusal> {
+    let source = if args.value_file.is_some() {
+        ValueSource::File
+    } else if io::stdin().is_terminal() {
+        ValueSource::Terminal
+    } else {
+        ValueSource::Stdin
+    };
+    // Do not occupy a connection while the person checks the policy and types.
+    let (_, preview) = open_entry(state, id, source).await?;
     let proposal = rtk_custodian::ingest::proposal_id(&preview.policy).map_err(|e| e.outcome)?;
     let length = usize::try_from(preview.value_len).map_err(|_| Outcome::Malformed)?;
     if args.preview {
@@ -66,7 +83,8 @@ async fn submit(state: &Path, args: &SecretPutArgs, id: RequestId) -> Result<Val
     if source == ValueSource::Terminal {
         let policy = serde_json::to_string_pretty(&preview).map_err(|_| Outcome::Malformed)?;
         eprintln!(
-            "{policy}\nCheck proposal {proposal} and its uses. Enter {length} bytes with echo off, or cancel."
+            "{policy}\nCheck proposal {proposal} and its uses. Each connection lasts at most {} minutes. After you type, rtk reconnects and checks the plan again. Enter {length} bytes with echo off, or cancel.",
+            rtk_custodian::serve::ENTRY_CONNECTION_MINUTES
         );
     }
     let value = read_secret_value_with_capacity(args.value_file.as_deref(), Some(length))
@@ -75,6 +93,13 @@ async fn submit(state: &Path, args: &SecretPutArgs, id: RequestId) -> Result<Val
         return Err(LocalRefusal(
             Outcome::Malformed,
             Some("the value length differs from the plan"),
+        ));
+    }
+    let (mut stream, current) = open_entry(state, id, source).await?;
+    if current != preview {
+        return Err(LocalRefusal(
+            Outcome::PolicyDenied,
+            Some("the entry plan changed. No value was sent"),
         ));
     }
     let unknown = || {
@@ -96,7 +121,16 @@ async fn submit(state: &Path, args: &SecretPutArgs, id: RequestId) -> Result<Val
     match answer {
         IngestAnswer::PendingActivation { .. } => {
             apply_ingest_answer(op, &mut reply, answer).map_err(|_| unknown())?;
+            if let Some(reason) = reply["reply"]["reason"].as_str() {
+                reply["reply"]["reason"] =
+                    format!("{reason}\nExpires by {}", preview.expires.rfc3339()).into();
+            }
             reply["reply"]["proposal_id"] = serde_json::json!(proposal);
+        }
+        IngestAnswer::Refused(Outcome::BoundViolated {
+            parameter: rtk_types::Param::QL,
+        }) => {
+            apply_ingest_answer(op, &mut reply, answer).map_err(|_| unknown())?;
         }
         IngestAnswer::Refused(outcome) => {
             return Err(LocalRefusal(

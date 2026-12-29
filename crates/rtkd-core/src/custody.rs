@@ -1452,14 +1452,21 @@ impl CustodianPeer {
 pub use rtk_custodian::REMOTE;
 
 /// The separate creator channel, only on the machine running remote-custodian serve.
-fn entry_socket(state: &Path) -> PathBuf {
-    state.join("remote-custodian/entry.sock")
+fn entry_socket(state: &Path) -> Result<PathBuf> {
+    let socket = state.join("remote-custodian/entry.sock");
+    #[cfg(unix)]
+    std::os::unix::net::SocketAddr::from_pathname(&socket).map_err(|_| {
+        Error::malformed(
+            "the entry socket path is too long. Choose a shorter --state-dir for the custodian",
+        )
+    })?;
+    Ok(socket)
 }
 
 /// Open the local entry channel as the OS user running the remote custodian.
 /// Neither the credential nor the socket name comes from the daemon.
 pub async fn connect_entry(state: &Path) -> Result<rtk_ipc::AuthenticatedStream> {
-    let socket = entry_socket(state);
+    let socket = entry_socket(state)?;
     let seed = crate::user_service::read_token(&socket.with_extension("token"))?;
     let (_, token) = token_from_entropy(seed)?;
     Ok(rtk_ipc::connect_local(socket, &token).await?)

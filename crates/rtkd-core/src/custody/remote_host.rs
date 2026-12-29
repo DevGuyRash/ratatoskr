@@ -171,6 +171,7 @@ pub async fn init(
     release_trust: Option<&Path>,
     conformance: Option<&Path>,
 ) -> Result<()> {
+    super::entry_socket(state)?;
     let files = directory(state);
     if state.join("endpoint.db").try_exists()? {
         return Err(Error::denied(
@@ -637,6 +638,7 @@ async fn serve_on(
     stop: impl Future<Output = ()>,
     mark: impl Fn(rtk_types::PrincipalId) -> rtk_identity::HostMark + Clone + Send + Sync + 'static,
 ) -> Result<()> {
+    let socket = super::entry_socket(state)?;
     let files = directory(state);
     let host: Host = load(&files.join(HOST), "remote custodian")?;
     let client = match std::fs::read(files.join(CLIENT)) {
@@ -684,11 +686,11 @@ async fn serve_on(
         .map_err(|_| Error::refused(Outcome::Failed, "entry credential"))?;
     let (tokens, _) = super::token_from_entropy(seed.clone())?;
     let local = rtk_ipc::IpcListener::bind(
-        super::entry_socket(state),
+        &socket,
         rtk_ipc::PeerAuthorization::for_current_user(tokens),
     )
     .await?;
-    write(&super::entry_socket(state).with_extension("token"), &*seed)?;
+    write(&socket.with_extension("token"), &*seed)?;
     let ingest = rtk_custodian::remote::serve_entries(custodian.clone(), local);
     let monitor = custodian.run_authority_monitor(cancellation.cancelled());
     let served = rtk_custodian::remote::serve_managed(

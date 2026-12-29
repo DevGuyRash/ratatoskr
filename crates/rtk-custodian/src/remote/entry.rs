@@ -192,6 +192,9 @@ async fn enter(
         .ok_or(Outcome::NotFound)?;
     plan.creator.source = source;
     // The daemon's agent classifier describes another machine.
-    plan.creator.unconfined_same_user_agent = true;
-    Ok(custodian.put(&plan.creator, plan.request, value).await)
+    let mut exposure = crate::ingest::exposure(source, false);
+    exposure.push("an unconfined agent running as the custodian's OS user can see this import. Keep agents out of this account".into());
+    Ok(custodian
+        .put_with_exposure(&plan.creator, plan.request, value, exposure)
+        .await)
 }

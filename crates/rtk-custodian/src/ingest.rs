@@ -101,6 +101,17 @@ impl Custodian {
         value: Zeroizing<Vec<u8>>,
     ) -> IngestAnswer {
         let exposure = exposure(creator.source, creator.unconfined_same_user_agent);
+        self.put_with_exposure(creator, request, value, exposure)
+            .await
+    }
+
+    pub(crate) async fn put_with_exposure(
+        &self,
+        creator: &CreatorContext,
+        request: IngestRequest,
+        value: Zeroizing<Vec<u8>>,
+        exposure: Vec<String>,
+    ) -> IngestAnswer {
         if value.len() as u64 != request.value_len {
             return IngestAnswer::Refused(Outcome::Malformed);
         }
