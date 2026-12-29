@@ -4,12 +4,10 @@
 //! conformance statement and HPKE identity against the identity it was configured with before
 //! sending any call.
 //!
-//! SC-1 needs a different machine (§7.11). Both sides compare marks of the machines they run on at
-//! every exchange, made under a name the client draws at random, so that they tell nobody which
-//! machine it is. The custodian refuses a call that needs its class ([`GateCall::needs_class`])
-//! unless the marks prove two machines and the client has read this statement's digest in its
-//! principal's KT entry (§25 F2). It decides that for each call by itself, so that no other call
-//! changes the answer.
+//! Both peers compare machine marks for each exchange. Distinct marks alone do not establish
+//! independent custody. The shipped service checks a signed physical control declaration before
+//! claiming SC-1 and the client checks its pinned declaration against the live installation.
+//! Each class-dependent call also needs the exact statement published in KT (§25 F2).
 use crate::protocol::{CustodianIdentity, GateAnswer, GateCall, MAX_CALL_BYTES};
 use crate::{Custodian, Error, NetworkConfig, Result};
 use rtk_env::Clock;
@@ -17,7 +15,7 @@ use rtk_identity::HostMark;
 use rtk_net::tls::{ClientTls, SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
 use rtk_net::{Destination, Limits, Network, SendProgress};
 use rtk_proto::Signed;
-use rtk_types::{Outcome, PrincipalId, Timestamp, defaults};
+use rtk_types::{CustodianClass, Outcome, PrincipalId, Timestamp, defaults};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, sync::Arc};
 use tokio::task::JoinSet;
@@ -38,6 +36,9 @@ struct Hello {
 }
 #[derive(Serialize, Deserialize)]
 struct Greeting {
+    identity: CustodianIdentity,
+    placement: Option<crate::Placement>,
+    checks_keys: bool,
     statement: Signed<crate::ConformanceStatement>,
     host: HostMark,
     now: Timestamp,
@@ -52,6 +53,10 @@ struct Call {
 /// What an exchange showed about the custodian, whatever it answered.
 #[derive(Clone, Debug)]
 pub struct Seen {
+    pub identity: CustodianIdentity,
+    ownership_checked: bool,
+    /// Whether the service has independent pins to check a named recipient.
+    pub checks_keys: bool,
     pub statement: Signed<crate::ConformanceStatement>,
     /// Whether the custodian's machine is another one: marks that cannot be compared prove
     /// nothing.
@@ -59,6 +64,32 @@ pub struct Seen {
     /// Whether its clock and this machine's differ by more than what is dated by the one may be
     /// ahead of the other.
     pub clocks_apart: bool,
+}
+
+impl Seen {
+    /// Whether what an exchange showed earns SC-1 from here, once published.
+    pub fn accepted_digest(&self) -> std::result::Result<[u8; 32], &'static str> {
+        let statement = &self.statement.statement;
+        if !self.separate {
+            return Err(
+                "the custodian runs on this machine, or the two cannot be told apart: that separates nothing from an agent here",
+            );
+        }
+        if !self.ownership_checked {
+            return Err("no matching signed declaration of independent physical control");
+        }
+        if statement.claimed != CustodianClass::Sc1
+            || statement.earned_once_published != CustodianClass::Sc1
+            || statement.constructions != [crate::REMOTE]
+        {
+            return Err(
+                "the custodian does not state SC-1: it has no release-signed conformance record for its build",
+            );
+        }
+        statement
+            .digest()
+            .map_err(|_| "the custodian's conformance statement")
+    }
 }
 
 fn apart(one: Timestamp, other: Timestamp) -> bool {
@@ -71,7 +102,8 @@ fn apart(one: Timestamp, other: Timestamp) -> bool {
 pub struct RemoteClient {
     network: Network,
     endpoint: Destination,
-    expected: CustodianIdentity,
+    expected: Arc<std::sync::Mutex<CustodianIdentity>>,
+    pub(crate) ownership: Option<crate::Placement>,
     name: PrincipalId,
     host: HostMark,
     clock: Arc<dyn Clock>,
@@ -103,11 +135,22 @@ impl RemoteClient {
         Ok(Self {
             network: Network::new(network.policy, network.dns, tls),
             endpoint,
-            expected,
+            expected: Arc::new(std::sync::Mutex::new(expected)),
+            ownership: None,
             host: host(name),
             name,
             clock: network.clock,
         })
+    }
+    /// Pin a declaration verified under an independently selected infrastructure key.
+    pub fn pin_ownership(
+        &mut self,
+        proof: &crate::Ownership,
+        owner: &rtk_crypto::VerifyingKey,
+    ) -> Result<()> {
+        proof.check(owner, &proof.pair)?;
+        self.ownership = Some(proof.pair.clone());
+        Ok(())
     }
     /// One gate call. `published` is the digest of the custodian's statement in the principal's
     /// current KT entry, once it is there.
@@ -116,6 +159,7 @@ impl RemoteClient {
         call: GateCall,
         published: Option<[u8; 32]>,
     ) -> Result<(GateAnswer, Seen)> {
+        let call_needs_class = call.needs_class();
         let bytes = rtk_codec::to_vec(&Call { published, call })?;
         let hello = rtk_codec::to_vec(&Hello {
             name: self.name,
@@ -146,22 +190,41 @@ impl RemoteClient {
             rtk_ipc::write_frame(&mut connection, &hello, MAX_HELLO_BYTES).await?;
             let greeting = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES).await?;
             let Greeting {
+                identity,
+                placement,
+                checks_keys,
                 statement,
                 host,
                 now,
             } = rtk_codec::from_slice_with_limits(&greeting, FRAME_LIMITS)?;
-            if statement
-                .verify(&self.expected.statement_key)?
-                .custodian_key
-                != self.expected.custodian_key
             {
-                return Err(Outcome::SignatureInvalid.into());
+                let mut expected = self
+                    .expected
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if identity.statement_key != expected.statement_key
+                    || statement.verify(&expected.statement_key)?.custodian_key
+                        != identity.custodian_key
+                    || (identity.custodian_key != expected.custodian_key
+                        && !identity.earlier.contains(&expected.custodian_key))
+                {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                // mTLS authenticates the history. An older concurrent reply can no longer take us back.
+                *expected = identity.clone();
             }
             let seen = Seen {
+                identity,
+                ownership_checked: placement.is_some() && placement == self.ownership,
+                checks_keys,
                 statement,
                 separate: self.host.same_machine(&host) == Some(false),
                 clocks_apart: apart(now, self.clock.now()),
             };
+            if call_needs_class && (published.is_none() || seen.accepted_digest().ok() != published)
+            {
+                return Ok((GateAnswer::Refused(Outcome::UnsupportedForRecipient), seen));
+            }
             rtk_ipc::write_frame(&mut connection, &bytes, MAX_CALL_BYTES).await?;
             let answer = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES)
                 .await
@@ -189,12 +252,35 @@ pub async fn serve_remote(
     host: impl Fn(PrincipalId) -> HostMark + Clone + Send + Sync + 'static,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
+    serve_managed(
+        custodian,
+        listener,
+        identity,
+        (client_roots, client_pins),
+        host,
+        |_| Ok(()),
+        shutdown,
+    )
+    .await
+}
+
+/// Keep a console's public pairing record synchronized with committed rotations.
+/// The anchored custodian remains authoritative across any interruption of the cache write.
+pub async fn serve_managed(
+    custodian: Custodian,
+    listener: tokio::net::TcpListener,
+    identity: TlsIdentity,
+    (client_roots, client_pins): (TrustRoots, Vec<SpkiPin>),
+    host: impl Fn(PrincipalId) -> HostMark + Clone + Send + Sync + 'static,
+    changed: impl Fn(CustodianIdentity) -> Result<()> + Clone + Send + Sync + 'static,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    changed(custodian.identity())?;
     if client_pins.is_empty() || client_pins.len() > 256 {
         return Err(Error::malformed("remote custodian clients"));
     }
     custodian.stand_apart();
-    let statement = custodian.statement()?;
-    let digest = statement.statement.digest()?;
+    let changes = Arc::new(tokio::sync::RwLock::new(()));
     let config =
         rtk_net::tls::server_config(&identity, Some(client_roots), custodian.inner.clock.clone())?;
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
@@ -207,26 +293,40 @@ pub async fn serve_remote(
             accepted = crate::serve::accept_tcp(&listener), if tasks.len() < crate::serve::MAX_CONNECTIONS => {
                 let (stream, _) = accepted;
                 let (acceptor, custodian, pins) = (acceptor.clone(), custodian.clone(), client_pins.clone());
-                let (host, statement) = (host.clone(), statement.clone());
+                let changed=changed.clone();
+                let (host, changes) = (host.clone(), changes.clone());
                 tasks.spawn(async move {
                     let _ = tokio::time::timeout(DEADLINE, async {
                         let mut stream = acceptor.accept(stream).await.map_err(|_| Error::from(Outcome::PolicyDenied))?;
                         let cert = stream.get_ref().1.peer_certificates().and_then(|c| c.first()).ok_or_else(|| Error::from(Outcome::PolicyDenied))?;
-                        if !pins.contains(&SpkiPin::from_certificate(cert)?) { return Err(Error::from(Outcome::PolicyDenied)); }
+                        let gate = SpkiPin::from_certificate(cert)?;
+                        if !pins.contains(&gate) { return Err(Error::from(Outcome::PolicyDenied)); }
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_HELLO_BYTES).await?;
                         let hello: Hello = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
                         let own = host(hello.name);
+                        let placement = crate::Placement::at(gate.0, custodian.identity().statement_key, &host).ok();
+                        let checks_keys = custodian.can_check_named_keys().is_ok();
                         let separate = own.same_machine(&hello.host) == Some(false);
-                        let greeting = rtk_codec::to_vec(&Greeting { statement, host: own, now: custodian.now() })?;
+                        let statement = custodian.statement()?;
+                        let digest = statement.statement.digest()?;
+                        let identity=custodian.identity();
+                        let greeting = rtk_codec::to_vec(&Greeting { identity, placement, checks_keys, statement, host: own, now: custodian.now() })?;
                         rtk_ipc::write_frame(&mut stream, &greeting, MAX_CALL_BYTES).await?;
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_CALL_BYTES).await?;
                         let Call { published, call } = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
-                        let established = separate && published == Some(digest);
-                        if established { custodian.establish_conformance(true); }
-                        let answer = if established || !call.needs_class() {
-                            crate::serve::answer_gate(&custodian, call).await
+                        let answer = if call.needs_class() {
+                            let bound = separate && published == Some(digest);
+                            if matches!(call,GateCall::RotateCustodian{..}) {
+                                let _exclusive=changes.write().await;
+                                let answer=authorized(&custodian,call,bound,digest).await;
+                                if answer == GateAnswer::Done {changed(custodian.identity())?;}
+                                answer
+                            } else {
+                                let _shared=changes.read().await;
+                                authorized(&custodian,call,bound,digest).await
+                            }
                         } else {
-                            GateAnswer::Refused(Outcome::UnsupportedForRecipient)
+                            crate::serve::answer_gate(&custodian, call).await
                         };
                         rtk_ipc::write_frame(&mut stream, &rtk_codec::to_vec(&answer)?, MAX_CALL_BYTES).await?;
                         Ok::<_, Error>(())
@@ -237,4 +337,72 @@ pub async fn serve_remote(
     }
     tasks.shutdown().await;
     Ok(())
+}
+
+impl Custodian {
+    /// A console-only pin. The client cannot substitute a key or install one over TLS.
+    pub fn pin_remote_backup(&self, key: rtk_crypto::X25519Public) -> Result<()> {
+        self.inner
+            .remote_backup
+            .set(key)
+            .map_err(|_| Error::policy("recovery key already installed"))
+    }
+}
+
+async fn authorized(
+    custodian: &Custodian,
+    call: GateCall,
+    published: bool,
+    digest: [u8; 32],
+) -> GateAnswer {
+    let Ok(current) = custodian.statement() else {
+        return GateAnswer::Refused(Outcome::Failed);
+    };
+    if !published
+        || current.statement.earned_once_published != CustodianClass::Sc1
+        || current.statement.constructions != [crate::REMOTE]
+        || current.statement.digest().ok() != Some(digest)
+    {
+        return GateAnswer::Refused(Outcome::UnsupportedForRecipient);
+    }
+    custodian.establish_conformance(true);
+    if let GateCall::BackupCustody {
+        recovery,
+        declaration,
+        standing,
+    } = call
+    {
+        if custodian.inner.remote_backup.get() != Some(&recovery) {
+            return GateAnswer::Refused(Outcome::CapabilityAbsent);
+        }
+        return match custodian
+            .backup_custody(recovery, &declaration, &standing)
+            .await
+        {
+            Ok(backup) => GateAnswer::CustodyBackup(Box::new(backup)),
+            Err(error) => GateAnswer::Refused(error.outcome),
+        };
+    }
+    if let GateCall::RotateCustodian {
+        evidence,
+        rotations,
+        rotation,
+    } = call
+    {
+        if let Err(e) = custodian
+            .provision_named_device(&evidence, &rotations)
+            .await
+        {
+            return GateAnswer::Refused(e.outcome);
+        }
+        let result = match rotation {
+            None => custodian.next_key().await.map(GateAnswer::NextCustodianKey),
+            Some(change) => custodian.rotate_key(&change).await.map(|_| {
+                custodian.establish_conformance(false);
+                GateAnswer::Done
+            }),
+        };
+        return result.unwrap_or_else(|e| GateAnswer::Refused(e.outcome));
+    }
+    crate::serve::answer_gate(custodian, call).await
 }

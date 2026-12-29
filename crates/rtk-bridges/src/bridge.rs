@@ -119,7 +119,9 @@ impl<T> Bridge<T> {
         }
     }
     pub async fn registration(&self, id: RegistrationId) -> Result<Registration> {
-        Registration::open(self.store.clone(), id).await
+        Ok(Registration::open(self.store.clone(), id)
+            .await?
+            .for_endpoint(&self.endpoint))
     }
     pub(crate) async fn principal(&self) -> Result<PrincipalId> {
         Ok(self

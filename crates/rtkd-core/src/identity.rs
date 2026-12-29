@@ -154,23 +154,11 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         feature = "remote-custodian"
     ))]
     if let Some(custodian) = custodian {
-        let current: KtCurrent = client
-            .request(
-                &KtRead {
-                    principal: runtime.principal(),
-                },
-                REQUEST_TIMEOUT,
-            )
+        let carried = runtime
+            .endpoint()
+            .custodian_in_log(&client)
             .await
             .map_err(domain)?;
-        let carried = match current.entry {
-            Some(entry) => runtime
-                .endpoint()
-                .custodian_published(entry)
-                .await
-                .map_err(domain)?,
-            None => false,
-        };
         custodian.publication(carried);
         custodian_published = carried;
     }
@@ -189,6 +177,16 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
             crate::roles::enrollment::declaration(runtime, &client, custodian_published).await
     {
         tracing::warn!(target: "rtk_service", %error, "the organization did not declare this device");
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if custodian_published
+        && let Some(peer) = runtime.installed_custodian()
+        && peer.checks_keys()
+        && let Err(error) = crate::custody::CustodianPeer::Service(peer.clone())
+            .provision(runtime)
+            .await
+    {
+        tracing::debug!(%error, "custodian rotation awaits the certifying device's declaration");
     }
     if !own_authority {
         register_recovery(runtime).await;

@@ -15,11 +15,11 @@ use rtk_types::{DeviceId, LinkId, Outcome, PrincipalId, RequestId, SpaceId, Time
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-use crate::Result;
 use crate::endpoint::Ctx;
 use crate::outbox::OutboxId;
 use crate::receive::verdict;
 use crate::space::{self, CommitPurpose, Invitation, InvitationDigest, SpaceRecord};
+use crate::{Result, Withdrawn};
 
 /// By space, person and invitation.
 const PERMISSION: &str = "admission-permission";
@@ -319,8 +319,8 @@ impl Permission {
 }
 
 /// End what this device permitted. `cas-conflict` while it admits somebody by exactly that: once
-/// they are in, only removing them helps.
-pub(crate) fn end(ctx: &Ctx<'_>, space: SpaceId, which: Which<'_>) -> Result<()> {
+/// they are in, only removing them helps. Returns whether an ordinary invitation or request was open.
+pub(crate) fn end(ctx: &Ctx<'_>, space: SpaceId, which: Which<'_>) -> Result<bool> {
     let prefix = match which {
         Which::Exchange(_) => space.as_bytes().to_vec(),
         Which::Invitation(person, invitation) => key(space, person, invitation),
@@ -336,8 +336,13 @@ pub(crate) fn end(ctx: &Ctx<'_>, space: SpaceId, which: Which<'_>) -> Result<()>
         })
         .collect();
     if ended.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    // The link decision counts its invitation separately. Its permission can
+    // outlive the Add until the Welcome has been handed off.
+    let open = ended
+        .iter()
+        .any(|(_, held)| ctx.now < held.until && held.exchange.is_none_or(|of| of.link.is_none()));
     let under_way = under_way(ctx, space)?;
     for (key, held) in ended {
         if under_way == Some(named(&key)?.1) {
@@ -348,7 +353,7 @@ pub(crate) fn end(ctx: &Ctx<'_>, space: SpaceId, which: Which<'_>) -> Result<()>
             _ => withdraw(ctx, &key, held)?,
         }
     }
-    Ok(())
+    Ok(open)
 }
 
 /// A person or a rule took this yes back. Record the no before another collection or the
@@ -404,28 +409,55 @@ struct AdmissionsEnded {
     person: PrincipalId,
 }
 
-/// End every way into `space` that is open to `person`, whichever device opened it. A holder of
-/// `space:admin` ends everybody's, anybody else what this person's other devices permitted.
-/// `not-found` where no other device would heed it.
-pub(crate) fn end_elsewhere(ctx: &mut Ctx<'_>, space: SpaceId, person: PrincipalId) -> Result<()> {
-    let (me, record) = (ctx.principal()?, space::load(ctx.tx, space)?);
-    if record.policy.is_guest(person) {
+/// Return whether this device ended an invitation or approval, even for a guest.
+/// An empty local search is conclusive only if the caller found nothing and no other device can act.
+fn end_person(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    allow_empty_guest: bool,
+) -> Result<bool> {
+    let invited = crate::link_join::withdraw_invitations(ctx, space, person)?;
+    let open = end(ctx, space, Which::Person(person))?;
+    if !allow_empty_guest
+        && !invited
+        && !open
+        && space::find(ctx.tx, space)?.is_some_and(|record| record.policy.is_guest(person))
+    {
         return Err(Outcome::CasConflict.into());
     }
+    Ok(invited || open)
+}
+
+/// End every way into `space` that is open to `person`, whichever device opened it. A holder of
+/// `space:admin` ends everybody's, anybody else what this person's other devices permitted.
+/// `not-found` when nothing ended here and no other device would heed it.
+pub(crate) fn end_elsewhere(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    known_open: bool,
+) -> Result<Withdrawn> {
+    let (me, record) = (ctx.principal()?, space::load(ctx.tx, space)?);
     let everybodys = record.policy.holds_at(me, "space:admin", ctx.now);
     let heeded = space::roster(ctx, space)?
         .iter()
         .any(|member| member.device != ctx.inner.device && (everybodys || member.principal == me));
+    let ended = end_person(ctx, space, person, known_open || heeded)?;
     if !heeded {
-        return Err(Outcome::NotFound.into());
+        return if known_open || ended {
+            Ok(Withdrawn::Here)
+        } else {
+            Err(Outcome::NotFound.into())
+        };
     }
-    end(ctx, space, Which::Person(person))?;
     // What they asked and nobody decided is no permission: it stays for whoever may decide it.
     let payload = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
         name: ENDED_CONTROL.into(),
         body: rtk_codec::to_vec(&AdmissionsEnded { person })?,
     });
-    crate::outbox::queue(ctx, crate::Compose::new(space, record.main_thread, payload)).map(drop)
+    crate::outbox::queue(ctx, crate::Compose::new(space, record.main_thread, payload))?;
+    Ok(Withdrawn::OnItsWay)
 }
 /// Another member ended what lets a person in. It changes nothing members agree on: whether it is
 /// heeded is each device's own matter.
@@ -446,7 +478,7 @@ pub(crate) fn apply_ended(
     {
         crate::contact::note_ended(ctx, space, person, author.principal)?;
         withdraw_all(ctx, &of_person(space, person))?;
-        crate::link_join::withdraw_earlier(ctx, space, person)?;
+        crate::link_join::withdraw_earlier(ctx, space, person, ctx.now)?;
     }
     Ok(())
 }
@@ -470,6 +502,7 @@ pub(crate) fn follow_roster(
     own: Option<OutboxId>,
     roster: &[DeviceCertificate],
     removes: &[DeviceCertificate],
+    at: Timestamp,
 ) -> Result<()> {
     let gone: BTreeSet<_> = removes
         .iter()
@@ -488,12 +521,14 @@ pub(crate) fn follow_roster(
             .tx
             .scan::<Permission>(PERMISSION, &of_person(space, person))?;
         crate::join_flow::end_requests(ctx, space, Some(person))?;
+        // As with admissions-ended, the invitation may already have lapsed here.
+        crate::link_join::withdraw_earlier(ctx, space, person, at)?;
         for (key, held) in held {
             let ordered = match held.ordered() {
                 Some(Ordered::Commit(commit)) if own == Some(commit) => None,
                 Some(Ordered::Leave) if left => remaining.then_some(Ordered::Leave),
                 _ => {
-                    withdraw(ctx, &key, held)?;
+                    ctx.tx.delete(PERMISSION, &key)?;
                     continue;
                 }
             };
@@ -549,20 +584,15 @@ impl crate::Endpoint {
             {
                 return Err(Outcome::CasConflict.into());
             }
-            end(ctx, space, Which::Invitation(invitee, &digest))
+            end(ctx, space, Which::Invitation(invitee, &digest)).map(drop)
         })
         .await
     }
     /// End every invitation of this device that lets `person` into `space`, and every approval of
-    /// what they asked. `cas-conflict` while they are being admitted or once they are a guest.
+    /// what they asked. `cas-conflict` during an Add or for a guest with nothing open.
     pub async fn end_invitations(&self, space: SpaceId, person: PrincipalId) -> Result<()> {
-        self.run_changed(move |ctx| {
-            if space::find(ctx.tx, space)?.is_some_and(|record| record.policy.is_guest(person)) {
-                return Err(Outcome::CasConflict.into());
-            }
-            end(ctx, space, Which::Person(person))
-        })
-        .await
+        self.run_changed(move |ctx| end_person(ctx, space, person, false).map(drop))
+            .await
     }
 }
 
