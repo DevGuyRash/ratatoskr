@@ -227,6 +227,35 @@ async fn recover(
         )
     };
     match step {
+        SpaceRecoverRequest::RetireVote { space } => {
+            let request = endpoint.retire_vote(space).await.map_err(fresh_error)?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: handovers(vec![(runtime.principal(), request)])?,
+                },
+            )
+        }
+        SpaceRecoverRequest::RecordRetirement { receipt } => {
+            let receipt = parse(
+                &receipt,
+                "Give the retirement from the server named by your vote.",
+            )?;
+            let space = endpoint
+                .record_retirement(receipt)
+                .await
+                .map_err(fresh_error)?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: vec![],
+                },
+            )
+        }
         SpaceRecoverRequest::History { offer } => {
             runtime.require_succession_route()?;
             let offer: rtk_proto::Signed<rtk_broker::succession::Offer> =
@@ -838,7 +867,7 @@ fn fresh_error(error: rtk_sdk::SdkError) -> Error {
     }
     let reason = match error.outcome() {
         Outcome::CasConflict => {
-            "Use ordinary succession for an intact history. If you already voted, repeat the original decision with the same voters and files."
+            "To change your vote, use retire-vote and give the signed request to the server you named. Use record-retirement with its signed receipt before voting again. A membership agreement alone needs no retirement."
         }
         Outcome::PolicyDenied => {
             "Ask exactly the required voters for their own checked records and separate approvals. Use one from each person for the same inspection and settings."
@@ -876,7 +905,7 @@ fn why(error: Outcome) -> &'static str {
             "This device and the server do not hold the same complete history and generation. Ask the operator to restore every position. Discarding a tail is unavailable."
         }
         Outcome::CasConflict => {
-            "This device already voted for another server at this generation. Ask the operator for the original offer."
+            "This decision conflicts with a previous one. Only the server you named can retire your vote. Use retire-vote and record-retirement before voting again."
         }
         Outcome::SignatureInvalid => {
             "Ask the replacement operator for an offer signed by the named server."

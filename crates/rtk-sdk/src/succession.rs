@@ -3,6 +3,7 @@
 //! never switches routes. The successor must first acknowledge the joint decision.
 
 mod fresh;
+pub(crate) mod retirement;
 pub(crate) use fresh::{
     ARCHIVE, agreed_add, agreed_snapshot, consume, handover, invited, read_prefix, record_home,
 };
@@ -510,11 +511,7 @@ impl Endpoint {
             let pending = ceremony::pending(ctx.tx, id)?
                 .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
             ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;
-            let vote = SuccessionVote {
-                retirement: None,
-                device: ctx.inner.device,
-                statement: Signed::sign(statement, ctx.inner.keys().signing())?,
-            };
+            let vote = retirement::sign(ctx, statement)?;
             ctx.tx.put(VOTE, space.as_bytes(), &vote)?;
             ctx.tx.put(APPROVED, space.as_bytes(), &proposal)?;
             ctx.tx.delete(OFFER, id.as_bytes())?;
@@ -594,6 +591,7 @@ impl Endpoint {
             )?;
             receive::observe_generation(ctx.tx, space, statement.generation)?;
             ctx.tx.put(MOVES, space.as_bytes(), &moves)?;
+            ctx.tx.delete(fresh::FROZEN, space.as_bytes())?;
             // Reconnect under the new partition of spaces. A driver re-reads the
             // partition in a transaction, so even a failed commit just reconnects.
             ctx.inner.route_change.send_replace(());
@@ -756,11 +754,14 @@ fn route_key(tx: &Tx<'_>, proposal: &Proposal) -> Result<Option<VerifyingKey>> {
 }
 
 pub(crate) fn candidate(tx: &Tx<'_>, space: SpaceId) -> Result<VerifyingKey> {
-    if frozen(tx, space)? {
+    if retired(tx, space)? {
         return Err(Outcome::Fenced.into());
     }
     if let Some(p) = tx.get::<Proposal>(APPROVED, space.as_bytes())? {
         return route_key(tx, &p)?.ok_or(Outcome::Fenced.into());
+    }
+    if frozen(tx, space)? {
+        return Err(Outcome::Fenced.into());
     }
     current(tx, space)?.ok_or(Outcome::Fenced.into())
 }

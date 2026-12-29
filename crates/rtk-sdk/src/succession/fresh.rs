@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 const REVIEW: &str = "fresh-appointment-review";
-const SIGNED: &str = "fresh-appointment-vote";
-const CERTIFIED: &str = "fresh-appointment";
+pub(super) const SIGNED: &str = "fresh-appointment-vote";
+pub(super) const CERTIFIED: &str = "fresh-appointment";
 pub(super) const FROZEN: &str = "fresh-source-frozen";
 
 fn freeze(ctx: &Ctx<'_>, source: SpaceId) -> Result<()> {
@@ -393,11 +393,7 @@ impl Endpoint {
                 return Err(Outcome::HeaderMismatch.into());
             }
             ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;
-            let vote = SuccessionVote {
-                retirement: None,
-                device: ctx.inner.device,
-                statement: Signed::sign(plan.statement, ctx.inner.keys().signing())?,
-            };
+            let vote = super::retirement::sign(ctx, plan.statement)?;
             ctx.tx.put(
                 SIGNED,
                 source.as_bytes(),

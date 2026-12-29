@@ -131,6 +131,13 @@ pub struct RecoveredFromView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SpaceRecoverRequest {
+    /// Request permanent exclusion of this device's exact binding vote.
+    RetireVote {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+    },
+    /// Verify the appointed broker's receipt before voting again.
+    RecordRetirement { receipt: String },
     /// Sign the continuous history checked here for the chosen operator's inspection.
     History { offer: String },
     /// Without agreements, return a draft. With every agreement, review and vote.

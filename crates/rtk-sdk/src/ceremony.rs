@@ -374,6 +374,24 @@ fn render_disputed(members: &BTreeSet<PrincipalId>) -> String {
     text
 }
 
+fn binding_vote(statement: &rtk_delivery::SuccessionStatement) -> String {
+    let mut text = String::new();
+    if let Some(choice) = &statement.selection {
+        let voters = choice
+            .voters
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "Attempt {} needs the votes of {voters}. ",
+            choice.attempt
+        ));
+    }
+    text.push_str("Your vote binds you until the named server issues a signed receipt that this decision has never begun and never will. There is no timeout. If that server is lost, recover it or start a separate conversation without claiming to continue this one. Appoint it?\n");
+    text
+}
+
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
@@ -620,7 +638,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             if matches!(decision, TypedDecision::FreshMembership(_)) {
                 text.push_str("Join with exactly these people at this checkpoint? Your approval lasts one hour. Old links and drop boxes do not move. Each item in the archive keeps its original access rules and burn duties.\n");
             } else {
-                text.push_str("Your vote cannot be changed for this generation. It appoints the server only. Appoint it?\n");
+                text.push_str(&binding_vote(&plan.statement));
             }
         }
         TypedDecision::Succession {
@@ -634,9 +652,9 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 None => "This proposal covers the ordering checkpoint only. No signed inspection of the journals, audit records or attachments was supplied.".into(),
             };
             text.push_str(&format!(
-                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). No positions are being discarded. {inspected} {rule} Once installed, the old server can never take this space back. If you enabled push, this device will register its token with the replacement. This vote cannot be changed for this generation.\nAppoint it?\n",
+                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). No positions are being discarded. {inspected} {rule} Once installed, the old server can never take this space back. If you enabled push, this device will register its token with the replacement. {}",
                 hex(statement.new_broker.as_bytes()), statement.space, hex(previous.as_bytes()),
-                statement.generation.0, statement.anchor.seq.0, hex(&statement.anchor.hash),
+                statement.generation.0, statement.anchor.seq.0, hex(&statement.anchor.hash), binding_vote(statement),
             ));
         }
         TypedDecision::Reinitialize(recovery) => {
