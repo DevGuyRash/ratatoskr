@@ -133,6 +133,12 @@ fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<PrincipalId>> {
         .collect())
 }
 
+pub(crate) fn has_group(mentions: &[Mention]) -> bool {
+    mentions
+        .iter()
+        .any(|m| matches!(&m.target, MentionTarget::Role { role, .. } if role == ALL_MEMBERS_ROLE))
+}
+
 /// Check the mentions of a message before it is queued: each covers a part of its text, a role
 /// is one the space has and is addressed at the version in force, and a group mention needs
 /// `mention:all`. The endpoint records the epoch; a caller that names one it read earlier is
@@ -180,6 +186,12 @@ pub(crate) fn prepare(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
         *membership_epoch = current;
     }
     // What every recipient would hold back is refused here, where the sender learns of it.
+    if !compose.wake_targets.is_empty()
+        && has_group(&mentions)
+        && !record.policy.holds_at(me, "wake:multicast", ctx.now)
+    {
+        return Err(rtk_wake::WakeError::MulticastRightRequired.into());
+    }
     if compose.wake_targets.len() > 1
         && mentions
             .iter()

@@ -1341,7 +1341,12 @@ fn gate(
     {
         local_ceiling = local_ceiling.min(WakeLevel::Urgent);
     }
-    // A role or group mention wakes no more than one member without `wake:multicast` (§6.8). The
+    if crate::mention::has_group(&validated.body().mentions)
+        && (!rights.multicast || !record.policy.holds_at(entry.sender, "mention:all", ctx.now))
+    {
+        consent_ceiling = WakeLevel::None;
+    }
+    // A role mention wakes no more than one member without `wake:multicast` (§6.8). The
     // one a sender names is that member; of several, only the one that holds the claim is woken.
     if header.wake_targets.len() > 1
         && !record
@@ -1353,14 +1358,13 @@ fn gate(
             .iter()
             .any(|m| matches!(m.target, rtk_proto::MentionTarget::Role { .. }))
     {
-        let group = validated.body().mentions.iter().any(|m| matches!(&m.target, rtk_proto::MentionTarget::Role { role, .. } if role == crate::mention::ALL_MEMBERS_ROLE));
         let claim = crate::request::load(
             ctx.tx,
             record.space,
             header.parent_request.unwrap_or(header.request_id),
         )?
         .and_then(|request| request.claim);
-        if group || !claim.is_some_and(|claim| claim.principal == me && claim.expires() > ctx.now) {
+        if !claim.is_some_and(|claim| claim.principal == me && claim.expires() > ctx.now) {
             consent_ceiling = WakeLevel::None;
         }
     }
