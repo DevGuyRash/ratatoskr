@@ -573,7 +573,9 @@ Three things concern whoever runs the installation:
 - A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.
 - An identity authority that admits a device with `rtk enroll --admit-recovery` announces the recovery. It cannot see who holds the code. Where an objection is not settled, it identifies the person anew and establishes their controllers again with the `reestablish` step of `rtk enroll --args`.
 
-## Mention a group
+## Mention a role or group
+
+Use `rtk send --space SPACE --text "please check @reviewers" --mention-role reviewers --wake normal` to ask for one wake. Without `--wake`, a mention only flags the message. A new message selects the first eligible role holder in principal ID order within the audience, excluding the sender. Selection grants no claim. Add `--multicast` to wake every eligible holder with `wake:multicast` permission. In JSON set `multicast` on the role mention and leave `wake_targets` empty. Only the wake targets are public to the broker. A recipient's mention settings can lower or suppress the wake. Blocked mentions and unknown principals both return `mention-unresolved` to the sender.
 
 Use `rtk send --mention-all` with the `mention:all` right to flag a message for the group. Asking for a wake on the same message also requires `wake:multicast`, even for one target. The ordinary wake rights and each recipient's limits still apply.
 

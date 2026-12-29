@@ -207,6 +207,7 @@ fn mention(role: &str, text: &str) -> RoleMention {
     };
     let start = text.find(&name).unwrap();
     RoleMention {
+        multicast: false,
         role: role.into(),
         start: start as u32,
         end: (start + name.len()) as u32,
@@ -328,6 +329,24 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
     p.role(0, "announcer", &["mention:all"], vec![alice]).await;
     let group = p.send(&group).await;
     assert!(p.mentioned(group).await);
+    let mut all = p.message(p.main, "calling @reviewers");
+    all.role_mentions = vec![mention("reviewers", &all.text)];
+    all.role_mentions[0].multicast = true;
+    all.wake = WakeLevel::Normal;
+    assert_eq!(
+        outcome(p.alice.call::<ops::MessageSend>(&all).await),
+        Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::NoRight)
+        }
+    );
+    p.role(
+        1,
+        "announcer",
+        &["mention:all", "wake:multicast"],
+        vec![alice],
+    )
+    .await;
+    assert!(p.mentioned(p.send(&all).await).await);
 }
 
 /// §6.10, §14.7: a notice is cancelled by its author or by `space:admin`, and by nobody else.

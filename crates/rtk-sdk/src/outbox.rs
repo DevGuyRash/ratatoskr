@@ -157,6 +157,8 @@ pub struct Compose {
     pub automatic: Option<bool>,
     /// Mentions with their text ranges.
     pub mentions: Vec<Mention>,
+    /// Expand an explicit wake to all eligible members of the mentioned role.
+    pub multicast: bool,
     /// Locators carried as references.
     pub refs: Vec<Locator>,
     /// The author's derivative restriction.
@@ -195,6 +197,7 @@ impl Compose {
             quote: None,
             automatic: None,
             mentions: Vec::new(),
+            multicast: false,
             refs: Vec::new(),
             derivative_policy: DerivativePolicy::default(),
             audience: Audience::ThreadSubscribers,

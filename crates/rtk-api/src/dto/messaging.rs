@@ -472,6 +472,9 @@ pub struct MessageBurnChoice {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoleMention {
+    /// With a wake and no explicit targets, wake every eligible holder. Requires wake:multicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multicast: bool,
     pub role: String,
     /// First byte of the text it covers, and one past the last.
     pub start: u32,

@@ -439,6 +439,23 @@ fn mention_flag(
     if mine.is_empty() {
         return Ok((false, None));
     }
+    let claimant = if header.wake_targets.contains(&me)
+        && mine
+            .iter()
+            .any(|target| matches!(target, rtk_proto::MentionTarget::Role { .. }))
+    {
+        let candidates = crate::mention::eligible(
+            ctx,
+            record,
+            mentions,
+            &header.audience,
+            header.thread,
+            sender,
+        )?;
+        crate::mention::claimant(ctx, record.space, &candidates, header.parent_request)?
+    } else {
+        None
+    };
     let consent = notification_consent(
         ctx,
         record,
@@ -495,7 +512,7 @@ fn mention_flag(
                     mention_all_right: record.policy.holds_at(sender, "mention:all", ctx.now),
                     multicast_right: record.policy.holds_at(sender, "wake:multicast", ctx.now),
                     wake: &wake,
-                    claimant: (header.wake_targets.len() == 1).then_some(me),
+                    claimant,
                 },
                 &mut limiter.mentions,
                 1,
@@ -1371,30 +1388,34 @@ fn gate(
         };
         consent_ceiling = consent_ceiling.min(ceiling).min(current);
     }
-    if crate::mention::has_group(&validated.body().mentions)
-        && (!rights.multicast || !record.policy.holds_at(entry.sender, "mention:all", ctx.now))
-    {
-        consent_ceiling = WakeLevel::None;
-    }
-    // A role mention wakes no more than one member without `wake:multicast` (§6.8). The
-    // one a sender names is that member; of several, only the one that holds the claim is woken.
-    if header.wake_targets.len() > 1
-        && !record
-            .policy
-            .holds_at(entry.sender, "wake:multicast", ctx.now)
-        && validated
-            .body()
-            .mentions
+    let mentions = &validated.body().mentions;
+    if header.wake_targets.contains(&me)
+        && mentions
             .iter()
             .any(|m| matches!(m.target, rtk_proto::MentionTarget::Role { .. }))
     {
-        let claim = crate::request::load(
-            ctx.tx,
-            record.space,
-            header.parent_request.unwrap_or(header.request_id),
-        )?
-        .and_then(|request| request.claim);
-        if !claim.is_some_and(|claim| claim.principal == me && claim.expires() > ctx.now) {
+        let group = crate::mention::has_group(mentions);
+        let candidates = crate::mention::eligible(
+            ctx,
+            &record,
+            mentions,
+            &header.audience,
+            header.thread,
+            entry.sender,
+        )?;
+        if !candidates.contains(&me)
+            || (group
+                && (!rights.multicast
+                    || !record.policy.holds_at(entry.sender, "mention:all", ctx.now)))
+            || (!rights.multicast
+                && (header.wake_targets.len() != 1
+                    || crate::mention::claimant(
+                        ctx,
+                        record.space,
+                        &candidates,
+                        header.parent_request,
+                    )? != Some(me)))
+        {
             consent_ceiling = WakeLevel::None;
         }
     }

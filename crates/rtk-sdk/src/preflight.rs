@@ -162,7 +162,7 @@ impl Endpoint {
     pub async fn preflight_send(&self, input: SendPreviewInput) -> Result<SendPreview> {
         self.inspect(move |ctx| {
             let (compose, deadlines) = input.compose(ctx, String::new())?;
-            send_in(ctx, compose, deadlines).map(|(preview, _)| preview)
+            send_in(ctx, compose, deadlines).map(|(preview, _, _)| preview)
         })
         .await
     }
@@ -252,11 +252,10 @@ fn preview_in(
         return Err(Outcome::Malformed.into());
     };
     let space = compose.space;
-    let wake = rtk_wake::WakeRequest::new(compose.wake, compose.wake_targets.iter().copied())?;
     let mut operation = rtk_policy::OperationRequest::new("send", rtk_codec::to_vec(text)?);
     operation.thread = Some(compose.thread);
-    operation.wake_requested = wake.wake_requested();
-    let (mut preview, delivery) = send_in(ctx, compose, deadlines)?;
+    operation.wake_requested = compose.wake;
+    let (mut preview, delivery, wake) = send_in(ctx, compose, deadlines)?;
     let evaluated = evaluate_in(
         ctx,
         space,
@@ -273,7 +272,7 @@ fn send_in(
     ctx: &mut crate::endpoint::Ctx<'_>,
     mut compose: crate::Compose,
     attachment_deadlines: Vec<rtk_types::Timestamp>,
-) -> Result<(SendPreview, Delivery)> {
+) -> Result<(SendPreview, Delivery, rtk_wake::WakeRequest)> {
     let space = compose.space;
     let to = compose.thread;
     let record = crate::space::load(ctx.tx, space)?;
@@ -303,10 +302,10 @@ fn send_in(
         return Err(Outcome::NotFound.into());
     }
     crate::outbox::check_wake_targets(ctx, space, &compose.wake_targets)?;
-    rtk_wake::WakeRequest::new(compose.wake, compose.wake_targets.iter().copied())?;
     crate::ops::prepare_quote(ctx, &mut compose)?;
     crate::ops::prepare_reply(ctx, &compose)?;
     crate::mention::prepare(ctx, &mut compose)?;
+    let wake = rtk_wake::WakeRequest::new(compose.wake, compose.wake_targets.iter().copied())?;
     let (class, _) = crate::outbox::inherited_burn(ctx, &record, &compose)?;
     let envelope = crate::outbox::send_envelope(ctx.tx, &record, to, compose.retention)?;
     let delivery = Delivery {
@@ -361,6 +360,7 @@ fn send_in(
             ceremony_required,
         },
         delivery,
+        wake,
     ))
 }
 

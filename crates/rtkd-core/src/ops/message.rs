@@ -65,6 +65,15 @@ pub(super) async fn draft(
     if attachments.len() > MAX_ATTACHMENTS {
         return Err(Error::malformed("attachments"));
     }
+    compose.multicast = role_mentions.iter().any(|m| m.multicast);
+    if compose.multicast
+        && (role_mentions.len() != 1
+            || direct
+                .iter()
+                .any(|m| matches!(m.target, rtk_proto::MentionTarget::Role { .. })))
+    {
+        return Err(Error::malformed("multicast names one role"));
+    }
     compose.mentions = mentions(direct, role_mentions);
     compose.refs = refs
         .into_iter()
