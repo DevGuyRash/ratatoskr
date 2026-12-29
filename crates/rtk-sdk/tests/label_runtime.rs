@@ -1720,3 +1720,120 @@ async fn enabling_burns_uses_the_configured_ceiling() {
     }
     a.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn team_backup_growth_needs_a_new_confirmation_even_without_destination_ids() {
+    let _serial = SERIAL.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 10981, PrincipalKind::Human).await;
+    let peer = Member::enroll(&pki, 10982, PrincipalKind::Human).await;
+    introduce(&owner, &peer).await;
+    let space = owner
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(peer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    common::join(&pki, &owner, &a, &peer, space).await;
+    let thread = peer.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut first = None;
+    for keys in [false, true] {
+        let mut change = declaration(&owner, space, vec![]).await;
+        change.user_backup = true;
+        change.backup_includes_custodian_keys = keys;
+        let id = owner
+            .endpoint
+            .publish_egress_declaration(change, None)
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&peer.endpoint, || async {
+            peer.endpoint
+                .space_inventories(space)
+                .await
+                .unwrap()
+                .declarations
+                .iter()
+                .any(|(at, _)| *at == seq)
+        })
+        .await;
+        let error = peer
+            .endpoint
+            .send_text(space, thread, "private".into())
+            .await
+            .unwrap_err();
+        let rtk_sdk::SdkError::CeremonyRequired(proposal) = error else {
+            panic!("expected a backup review, got {error}")
+        };
+        let shown = peer.endpoint.proposal(proposal).await.unwrap();
+        assert!(shown.text.contains(&owner.device.to_string()));
+        assert!(
+            shown
+                .text
+                .contains(if keys { "custodian" } else { "backup" })
+        );
+        assert_ne!(first.replace(proposal), Some(proposal));
+    }
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_checks_a_peer_destination_against_current_operator_policy() {
+    let _serial = SERIAL.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 10983, PrincipalKind::Human).await;
+    let peer = Member::enroll(&pki, 10984, PrincipalKind::Agent).await;
+    introduce(&owner, &peer).await;
+    let space = owner
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(peer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    common::join(&pki, &owner, &a, &peer, space).await;
+    let thread = peer.endpoint.space_info(space).await.unwrap().main_thread;
+    let change = declaration(&owner, space, vec![destination("new provider")]).await;
+    let id = owner
+        .endpoint
+        .publish_egress_declaration(change, None)
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&peer.endpoint, || async {
+        !peer.endpoint.egress_growth(space).await.unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        peer.endpoint
+            .send_text(space, thread, "private".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let mut policy = peer
+        .endpoint
+        .agent_policy()
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    policy.approved_destinations.insert("new provider".into());
+    peer.endpoint.set_agent_policy(policy).await.unwrap();
+    let id = peer
+        .endpoint
+        .send_text(space, thread, "approved".into())
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    a.close().await;
+    b.close().await;
+}
