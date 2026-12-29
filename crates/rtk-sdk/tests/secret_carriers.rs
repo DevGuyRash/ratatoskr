@@ -482,6 +482,11 @@ async fn said(by: &Member, message: MessageRef) -> Vec<(rtk_types::SecretHandleI
 
 /// Two gifts are carried, and the giver's next word on both is due.
 async fn two_due(nonce: u16) -> (Parties, [(MessageRef, SecretGift); 2]) {
+    let (p, given) = two_carried(nonce).await;
+    p.clock.advance(DurationMs::from_mins(3));
+    (p, given)
+}
+async fn two_carried(nonce: u16) -> (Parties, [(MessageRef, SecretGift); 2]) {
     let p = Parties::meet(1, 1, false).await;
     let mut given = Vec::new();
     for nonce in [nonce, nonce + 1] {
@@ -490,7 +495,6 @@ async fn two_due(nonce: u16) -> (Parties, [(MessageRef, SecretGift); 2]) {
         p.confirmed(0, gift).await;
         given.push((root, gift));
     }
-    p.clock.advance(DurationMs::from_mins(3));
     (p, given.try_into().unwrap())
 }
 
@@ -737,7 +741,9 @@ async fn an_end_goes_out_while_a_renewal_waits_for_the_giver_to_read() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreadable_last_proof_does_not_hold_back_another_end() {
-    let (p, [(_, first), (_, second)]) = two_due(90).await;
+    let (p, [(_, first), (_, second)]) = two_carried(90).await;
+    let third = p.give(95).await;
+    p.clock.advance(DurationMs::from_mins(3));
     let carrier = p.carrier(0);
     let subject = p
         .user
@@ -753,6 +759,13 @@ async fn an_unreadable_last_proof_does_not_hold_back_another_end() {
         subject.to_vec(),
         |bytes| *bytes = vec![0xff, 0xff],
     );
+    // Nobody can say either whether a place is free, so no other gift goes out meanwhile.
+    let there = carrier.0.endpoint.space_info(p.delivery).await.unwrap();
+    let another = carrier
+        .0
+        .endpoint
+        .forward_sealed_secret(third, p.delivery, there.main_thread);
+    another.await.unwrap_err();
     p.creator
         .endpoint
         .withdraw_secret(p.source, second.handle, None)
@@ -766,6 +779,8 @@ async fn an_unreadable_last_proof_does_not_hold_back_another_end() {
     .await;
     damaged.lift();
     p.confirmed(0, first).await;
+    let (_, third) = forward(carrier, third, p.delivery, &p.user).await;
+    p.confirmed(0, third).await;
 }
 
 /// What the giver cannot read about one carrier keeps nothing from the others.
@@ -808,7 +823,7 @@ async fn an_unreadable_carrier_does_not_hold_back_the_word_to_another() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_an_end_passes_a_pending_membership_confirmation() {
-    let (p, [(_, first), (_, second)]) = two_due(92).await;
+    let (p, [(_, first), (_, second)]) = two_carried(92).await;
     let (carrier, client) = p.carrier(0);
     let before = p.as_of(second).await;
     p.world
@@ -824,6 +839,7 @@ async fn only_an_end_passes_a_pending_membership_confirmation() {
             .is_some()
     })
     .await;
+    p.clock.advance(DurationMs::from_mins(3));
 
     // Queue the renewals first, then end one of the two gifts.
     gifts::vouched(p.maker()).await;
