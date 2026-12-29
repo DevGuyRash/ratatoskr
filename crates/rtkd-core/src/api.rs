@@ -42,6 +42,13 @@ const MAX_CONNECTIONS: usize = 64;
 /// Connections one confined delegate holds open at a time.
 const MAX_DOOR_CONNECTIONS: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
+/// Leave time for authority, cell registration and ledger publication around
+/// a veiled use. The gate learns the use class only after loading the policy.
+pub fn secret_deadline(id: OperationId) -> Option<Duration> {
+    matches!(id, OperationId::SecretUse | OperationId::Run)
+        .then_some(rtk_custodian::cells::VEILED_USE_WAIT + Duration::from_secs(30))
+}
+
 /// A round trip to the organization's authority and time for the two clocks to agree.
 pub const ENROLL_DEADLINE: Duration = Duration::from_secs(180);
 /// A timeout leaves enrollment resumable even if the authority acted.
@@ -2312,7 +2319,7 @@ async fn execute<E: ApiExecutor>(
     let deadline = match id {
         rtk_api::OperationId::Up => crate::supervisor::START_PATIENCE,
         OperationId::Enroll => ENROLL_DEADLINE,
-        _ => REQUEST_DEADLINE,
+        _ => secret_deadline(id).unwrap_or(REQUEST_DEADLINE),
     };
     let result = tokio::time::timeout(deadline, answer).await;
     let value = match result {

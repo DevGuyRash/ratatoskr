@@ -5347,7 +5347,10 @@ where
         OperationId::Up => rtkd_core::supervisor::START_PATIENCE.as_secs(),
         _ => 1,
     };
-    let call_timeout = Duration::from_secs(cli.timeout_seconds.max(least));
+    let call_timeout = crate::call_deadline(
+        operation,
+        Duration::from_secs(cli.timeout_seconds.max(least)),
+    );
     if let Some(warning) = invocation
         .invited
         .as_ref()

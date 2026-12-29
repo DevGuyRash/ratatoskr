@@ -210,6 +210,8 @@ Allow up to 55 seconds for a veiled cell, plus the time to submit the request, r
 
 Once the guest is ready, the custodian schedules one charged symbol 15 seconds later. A program that fails or runs out of time gives the error symbol `1` at that same time. The next machine waits until then even if the program exits early. A tool launched with `rtk run --secret` on a veiled mount has a 60-second deadline for the whole tool run.
 
+For `secret use` and `run`, the daemon allows 90 seconds including authorization and recording the result. The command line and MCP wait at least 95 seconds for the reply.
+
 A system update that removes the running kernel’s image can leave veiled uses answering `capability-absent`. Restart the computer to run the newly installed kernel.
 
 ### Forward calls for others
