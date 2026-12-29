@@ -28,6 +28,7 @@ on_both! {
     listing_a_space_publishes_nothing_said_before => listing;
     search_answers_only_who_may_read => search_access;
     a_long_search_continues_where_it_stopped => paging;
+    reactions_have_a_default_limit_even_when_coalesced => reaction_limit;
     edits_and_reactions_follow_their_post => standing;
     a_burn_takes_a_post_out_of_everything => burns;
     the_operators_moderator_hides_a_post_from_the_public => moderation;
@@ -647,6 +648,44 @@ async fn paging(env: Env) {
     }
     assert_eq!(seen, expected, "every match once, newest first");
     assert_eq!(search.before, None, "and then it ends");
+    alice.close().await;
+    broker.stop().await;
+}
+
+async fn reaction_limit(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let [alice_id, bob_id] = std::array::from_fn(|_| env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let forum = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    let target = post(&mut alice, forum, text("count once")).await;
+    let update = || {
+        clear_message(
+            &bob_id,
+            forum,
+            1,
+            &Spec::text(),
+            reaction(target, ReactionToken::Thanks),
+        )
+    };
+    let first = update();
+    let accepted = reference(&open_or_refusal(&bob.call(&first).await).unwrap());
+    for _ in 1..30 {
+        post(&mut bob, forum, reaction(target, ReactionToken::Thanks)).await;
+    }
+    assert_eq!(refusal(&mut bob, &update()).await, Outcome::Overloaded);
+    assert_eq!(
+        reference(&open_or_refusal(&bob.call(&first).await).unwrap()),
+        accepted
+    );
+    post(&mut bob, forum, text("ordinary message")).await;
+    bob.close().await;
     alice.close().await;
     broker.stop().await;
 }
