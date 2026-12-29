@@ -165,7 +165,7 @@ pub(crate) fn is_read(cap: &str, op: &str) -> bool {
 /// again. [`is_read`] is about something else: what a fail-closed broker still answers.
 pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
     match cap {
-        rtk_types::capabilities::FILE_USE => matches!(op,"sequencer.key"|"file.read"),
+        rtk_types::capabilities::FILE_USE => matches!(op, "sequencer.key" | "file.read"),
         caps::SIGNATURE_BINDING => matches!(
             op,
             core_ops::CURSOR_READ
@@ -671,7 +671,13 @@ impl Sessions {
         };
         let selection = rtk_proto::negotiate(
             &shared.offer,
-            &CapabilityOffer::local(rtk_proto::mandatory().chain(rtk_types::capabilities::lookup(rtk_types::capabilities::FILE_USE)).map(|def| def.capability_id()))?,
+            &CapabilityOffer::local(
+                rtk_proto::mandatory()
+                    .chain(rtk_types::capabilities::lookup(
+                        rtk_types::capabilities::FILE_USE,
+                    ))
+                    .map(|def| def.capability_id()),
+            )?,
         )?;
         let (tx, rx) = mpsc::channel(shared.limits.subscription_buffer);
         let closer = Arc::new(Closer::default());
@@ -2689,14 +2695,40 @@ where
     }
     // Check here too, before forwarding to a proxy that did not see the
     // initiating device's negotiation. Relays cannot upgrade a sender.
-    if cap==caps::SIGNATURE_BINDING && !session.selection.ids.iter().any(|id|id.as_str()==rtk_types::capabilities::FILE_USE) {
-        let uses_files=match op.as_str(){
-            core_ops::SEND=>frame.open::<SendMessage>()?.header.statement.file_commitment.is_some(),
-            wire::ops::SEND_CHILD=>frame.open::<wire::ChildSend>()?.message.header.statement.file_commitment.is_some(),
-            wire::ops::SEND_RELAYED=>frame.open::<wire::RelayedSend>()?.message.statement.header.statement.file_commitment.is_some(),
-            _=>false,
+    if cap == caps::SIGNATURE_BINDING
+        && !session
+            .selection
+            .ids
+            .iter()
+            .any(|id| id.as_str() == rtk_types::capabilities::FILE_USE)
+    {
+        let uses_files = match op.as_str() {
+            core_ops::SEND => frame
+                .open::<SendMessage>()?
+                .header
+                .statement
+                .file_commitment
+                .is_some(),
+            wire::ops::SEND_CHILD => frame
+                .open::<wire::ChildSend>()?
+                .message
+                .header
+                .statement
+                .file_commitment
+                .is_some(),
+            wire::ops::SEND_RELAYED => frame
+                .open::<wire::RelayedSend>()?
+                .message
+                .statement
+                .header
+                .statement
+                .file_commitment
+                .is_some(),
+            _ => false,
         };
-        if uses_files {return Err(BrokerError::refused(Outcome::CapabilityAbsent));}
+        if uses_files {
+            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+        }
     }
     // A request for a space a peer sequences goes toward that peer (§18.1, §18.7); a proxied
     // session's requests are never forwarded again (forwarding brokers relay below sessions).

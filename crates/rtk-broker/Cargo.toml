@@ -110,6 +110,10 @@ name = "requests"
 required-features = ["postgres"]
 
 [[test]]
+name = "file_privacy"
+required-features = ["postgres"]
+
+[[test]]
 name = "federation"
 required-features = ["postgres"]
 
