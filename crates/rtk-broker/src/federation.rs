@@ -2115,29 +2115,39 @@ where
         "ratatoskr.federation.replay-checkpoint-v2",
         &[shared.broker_id().as_bytes(), peer.as_bytes(), &orgs],
     );
+    let checkpoint_key = move |scope: rtk_proto::Scope| -> BrokerResult<_> {
+        Ok(crate::wire::state_key(
+            "replay-position",
+            &crate::wire::encode(&(checkpoint_prefix, scope))?,
+        ))
+    };
     use crate::authority::timely;
     let loaded = async {
         let mut positions = BTreeMap::new();
-        // Each encoded scope/position/hash is smaller than 256 bytes. Bound the resume
-        // message even on huge deployments; omitted scopes safely replay from the start.
-        for scope in timely(shared.journals.authority.scopes()).await? {
-            let key = crate::wire::state_key(
-                "replay-position",
-                &crate::wire::encode(&(checkpoint_prefix, scope))?,
-            );
-            if let Some(bytes) = timely(shared.journals.primary.state(
+        let mut scopes = timely(shared.journals.authority.scopes()).await?;
+        scopes.retain(|scope| matches!(scope, rtk_proto::Scope::Principal(_)));
+        // Keep database round trips bounded while the peer waits for our resume.
+        for batch in scopes.chunks(1_000) {
+            let keys = batch
+                .iter()
+                .copied()
+                .map(checkpoint_key)
+                .collect::<BrokerResult<Vec<_>>>()?;
+            let values = timely(shared.journals.primary.states(
                 JournalKind::Authority,
                 rtk_proto::Scope::Deployment,
-                key,
+                &keys,
             ))
-            .await?
-            {
+            .await?;
+            for (&scope, value) in batch.iter().zip(values) {
+                let Some(bytes) = value else { continue };
                 positions.insert(
                     scope,
                     crate::wire::decode::<(u64, rtk_proto::EntryHash)>(&bytes)?,
                 );
+                // Each encoded tuple fits in 256 bytes. Omitted scopes replay from the start.
                 if positions.len() == MAX_MESSAGE / 256 {
-                    break;
+                    return Ok(positions);
                 }
             }
         }
@@ -2261,10 +2271,7 @@ where
                             .begin_apply(JournalKind::Authority, rtk_proto::Scope::Deployment, None)
                             .await?;
                         for (scope, position) in positions {
-                            let key = crate::wire::state_key(
-                                "replay-position",
-                                &crate::wire::encode(&(checkpoint_prefix, scope))?,
-                            );
+                            let key = checkpoint_key(scope)?;
                             tx.put(key, crate::wire::encode(&position)?).await?;
                         }
                         tx.commit().await?;
