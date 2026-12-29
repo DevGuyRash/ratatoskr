@@ -217,6 +217,7 @@ struct Inner<P, J> {
     ungranted_wakes: AtomicU64,
     joined_wakes: AtomicU64,
     offers_joins: AtomicBool,
+    async_only: AtomicBool,
     /// By operation.
     answers: StdMutex<BTreeMap<&'static str, Answer>>,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
@@ -355,6 +356,7 @@ where
                 ungranted_wakes: AtomicU64::new(0),
                 joined_wakes: AtomicU64::new(0),
                 offers_joins: AtomicBool::new(false),
+                async_only: AtomicBool::new(false),
                 answers: StdMutex::default(),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
@@ -847,6 +849,10 @@ where
         answers: impl IntoIterator<Item = Result<rtk_broker::quorum::QuorumDecision, Outcome>>,
     ) {
         *self.inner.quorum_answers.lock().unwrap() = answers.into_iter().collect();
+    }
+
+    pub fn async_only(&self) {
+        self.inner.async_only.store(true, Ordering::SeqCst);
     }
 
     pub fn offer_joins(&self) {
@@ -1611,6 +1617,7 @@ where
             rtk_proto::mandatory().map(|d| d.capability_id()).chain(
                 ["space.direct", "locator", "register", "store.e1"]
                     .into_iter()
+                    .filter(|id| *id != "store.e1" || !self.inner.async_only.load(Ordering::SeqCst))
                     .chain(
                         self.inner
                             .offers_joins

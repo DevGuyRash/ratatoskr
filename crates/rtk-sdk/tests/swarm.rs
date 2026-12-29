@@ -167,6 +167,24 @@ where
         bob.endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
+    let report = bob
+        .endpoint
+        .space_inventories(space)
+        .await
+        .unwrap()
+        .combinations;
+    assert!(
+        report
+            .reductions
+            .iter()
+            .any(|r| r.id.to_string() == "LR-13")
+    );
+    assert!(
+        !report
+            .prohibited
+            .iter()
+            .any(|r| r.id.to_string() == "PC-45")
+    );
     let id = alice
         .endpoint
         .send(Compose::new(space, thread, secret()))
