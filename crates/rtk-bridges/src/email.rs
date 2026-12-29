@@ -28,7 +28,6 @@ impl BoundEmailSigner {
         principal: rtk_types::PrincipalId,
         binding_expiry: rtk_types::Timestamp,
     ) -> Result<Self> {
-        use pgp::composed::Deserializable;
         let checked =
             rtk_crypto::OpenPgpCert::from_armored(armored).map_err(crate::error::mapped)?;
         let expiry = checked
@@ -46,8 +45,7 @@ impl BoundEmailSigner {
             }
             None => binding_expiry,
         };
-        let (certificate, _) =
-            pgp::composed::SignedPublicKey::from_string(armored).map_err(malformed)?;
+        let certificate = checked.into_public_key();
         Ok(Self {
             certificate,
             fingerprint,
@@ -63,17 +61,14 @@ impl BoundEmailSigner {
         signature: &str,
         now: rtk_types::Timestamp,
     ) -> Result<crate::ingest::Trust> {
-        use pgp::{
-            composed::{Deserializable, DetachedSignature},
-            types::KeyDetails,
-        };
+        use pgp::types::KeyDetails;
         if now >= self.expires {
             return Err(Outcome::PolicyInputStale.into());
         }
         if mime.len() > 256 * 1024 || signature.len() > 64 * 1024 {
             return Err(Outcome::Malformed.into());
         }
-        let (sig, _) = DetachedSignature::from_string(signature).map_err(malformed)?;
+        let sig = rtk_crypto::parse_openpgp_signature(signature).map_err(malformed)?;
         if !matches!(
             sig.signature.typ(),
             Some(pgp::packet::SignatureType::Binary | pgp::packet::SignatureType::Text)
@@ -182,8 +177,7 @@ fn addressed(
 /// what is signed.
 #[cfg(feature = "openpgp")]
 fn openpgp_signed_at(armored: &str) -> Option<rtk_types::Timestamp> {
-    use pgp::composed::{Deserializable, DetachedSignature};
-    let (signature, _) = DetachedSignature::from_string(armored).ok()?;
+    let signature = rtk_crypto::parse_openpgp_signature(armored).ok()?;
     let created = signature.signature.created()?;
     Some(rtk_types::Timestamp::from_millis(
         u64::from(created.as_secs()) * 1000,
@@ -292,15 +286,14 @@ fn openpgp_key(
     certificate: &str,
     now: rtk_types::Timestamp,
 ) -> Result<MailKey> {
-    use pgp::{
-        composed::{Deserializable, DetachedSignature, SignedPublicKey},
-        types::KeyDetails,
-    };
+    use pgp::types::KeyDetails;
     if armored.len() > 64 * 1024 || certificate.len() > MAX_CERTIFICATE {
         return Err(Outcome::Malformed.into());
     }
-    let (signature, _) = DetachedSignature::from_string(armored).map_err(malformed)?;
-    let (parsed, _) = SignedPublicKey::from_string(certificate).map_err(malformed)?;
+    let signature = rtk_crypto::parse_openpgp_signature(armored).map_err(malformed)?;
+    let parsed = rtk_crypto::OpenPgpCert::from_armored(certificate)
+        .map_err(malformed)?
+        .into_public_key();
     let primary = parsed.primary_key.fingerprint().as_bytes().to_vec();
     // The signature says which key made it; every key of the certificate is asked when it does not.
     let claimed: Vec<Vec<u8>> = signature
@@ -377,8 +370,8 @@ fn carried_certificates(mail: &mailparse::ParsedMail<'_>) -> Vec<String> {
         let data: String = data.chars().filter(|c| !c.is_whitespace()).collect();
         if let Ok(bytes) = data_encoding::BASE64.decode(data.as_bytes())
             && let Ok(certificate) = {
-                use pgp::composed::{Deserializable, SignedPublicKey};
-                SignedPublicKey::from_bytes(bytes.as_slice())
+                rtk_crypto::OpenPgpCert::from_binary(&bytes)
+                    .map(rtk_crypto::OpenPgpCert::into_public_key)
             }
             && let Ok(armored) = certificate.to_armored_string(Default::default())
         {
@@ -425,14 +418,13 @@ impl BoundEncryptionKey {
         principal: rtk_types::PrincipalId,
         valid_until: rtk_types::Timestamp,
     ) -> Result<Self> {
-        use pgp::{
-            composed::{Deserializable, SignedPublicKey},
-            types::KeyDetails,
-        };
+        use pgp::types::KeyDetails;
         if armored.len() > 1024 * 1024 {
             return Err(Outcome::Malformed.into());
         }
-        let (cert, _) = SignedPublicKey::from_string(armored).map_err(malformed)?;
+        let cert = rtk_crypto::OpenPgpCert::from_armored(armored)
+            .map_err(malformed)?
+            .into_public_key();
         cert.verify_bindings()
             .map_err(|_| Error(Outcome::SignatureInvalid))?;
         if !cert.details.revocation_signatures.is_empty() {
@@ -479,15 +471,14 @@ impl BoundEncryptionKey {
         binding: &rtk_sdk::MailEncryptionBinding,
         now: rtk_types::Timestamp,
     ) -> Result<Self> {
-        use pgp::{
-            composed::{Deserializable, SignedPublicKey},
-            types::KeyDetails,
-        };
+        use pgp::types::KeyDetails;
         if armored.len() > 1024 * 1024 {
             return Err(Outcome::Malformed.into());
         }
         let valid_until = binding.expires_at.ok_or(Error(Outcome::PolicyDenied))?;
-        let (cert, _) = SignedPublicKey::from_string(armored).map_err(malformed)?;
+        let cert = rtk_crypto::OpenPgpCert::from_armored(armored)
+            .map_err(malformed)?
+            .into_public_key();
         cert.verify_bindings()
             .map_err(|_| Error(Outcome::SignatureInvalid))?;
         let primary = cert.primary_key.fingerprint().as_bytes().to_vec();

@@ -26,7 +26,52 @@ pub(crate) struct Progress {
     complete: bool,
 }
 
+pub(crate) struct Partners {
+    pub home: rtk_types::OrgId,
+    pub listed: Vec<(VerifyingKey, crate::KeyPins)>,
+}
+
 impl Custodian {
+    /// Only the custodian host installs these, after checking its organization's
+    /// signed list. A change or withdrawal takes effect at the next start.
+    pub fn pin_partners(
+        &self,
+        home: rtk_types::OrgId,
+        listed: Vec<(VerifyingKey, crate::KeyPins)>,
+    ) -> Result<()> {
+        let own = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
+        for (i, (key, pins)) in listed.iter().enumerate() {
+            if *key == own
+                || pins.root.org() == home
+                || listed[..i]
+                    .iter()
+                    .any(|(k, p)| k == key || p.root.org() == pins.root.org())
+            {
+                return Err(Error::denied("ambiguous partner broker or organization"));
+            }
+        }
+        self.inner
+            .partners
+            .set(Partners { home, listed })
+            .map_err(|_| Error::denied("partner list already installed"))
+    }
+
+    // The delivery's asserted sequencer is only a selector. A partner cannot
+    // advance even the first cursor without the completed admission below.
+    fn reader_key(&self, record: &HandleRecord, home: VerifyingKey) -> Result<VerifyingKey> {
+        let key = record.sequencer.unwrap_or(home);
+        if key != home
+            && !self
+                .inner
+                .partners
+                .get()
+                .is_some_and(|p| p.listed.iter().any(|(k, _)| *k == key))
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        Ok(key)
+    }
+
     /// Pin at process setup only. There is no gate request for changing trust.
     pub fn pin_feed(&self, key: VerifyingKey) -> Result<()> {
         if self.inner.feed_key.get_or_init(|| key) != &key {
@@ -55,6 +100,7 @@ impl Custodian {
                 Err(Outcome::PolicyInputStale.into())
             };
         };
+        let key = self.reader_key(record, key)?;
         let at = record
             .feed
             .as_ref()
@@ -65,18 +111,43 @@ impl Custodian {
         Ok(())
     }
 
-    pub(crate) async fn feed_query(&self, handle: SecretHandleId) -> Result<GateAnswer> {
+    pub(crate) async fn feed_query(
+        &self,
+        handle: SecretHandleId,
+        scheduled: bool,
+    ) -> Result<GateAnswer> {
         let Some(key) = self.feed_key()? else {
             return Ok(GateAnswer::Done);
         };
         self.transact(|txn, _| {
             let record = txn.handle(&handle).ok_or(Outcome::NotFound)?;
+            if record
+                .bundle
+                .pair
+                .as_ref()
+                .is_some_and(|p| p.proof.statement.second == handle)
+            {
+                return Ok(GateAnswer::Done);
+            }
             let Some(envelope) = record.envelope.as_ref().filter(|_| !record.revoked) else {
                 return Ok(GateAnswer::Done);
             };
+            let key = self.reader_key(record, key)?;
             if let Some(progress) = &record.feed {
                 if progress.key != key {
                     return Err(Outcome::PolicyInputStale.into());
+                }
+                // Only a complete, verified pair of heads starts the clock.
+                // Foreground callers and partial pages never wait for a round.
+                let now = self.now();
+                if scheduled
+                    && progress.complete
+                    && let Some(at) = progress.read
+                    && !at.is_ahead_of(now)
+                    && now.saturating_since(at).as_millis()
+                        < record.bundle.policy.revocation_freshness.as_millis() / 2
+                {
+                    return Ok(GateAnswer::Done);
                 }
                 return Ok(GateAnswer::Feed(progress.next.clone()));
             }
@@ -106,22 +177,55 @@ impl Custodian {
         &self,
         handle: SecretHandleId,
         bytes: Vec<u8>,
+        admission: Option<Box<Signed<rtk_proto::admission::AdmissionReceipt>>>,
     ) -> Result<GateAnswer> {
-        let key = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
-        let query = self
+        let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
+        let (key, query, recipient) = self
             .read(|state, _| {
-                state
-                    .handles
-                    .get(&handle)
-                    .and_then(|record| record.feed.as_ref())
+                let record = state.handles.get(&handle).ok_or(Outcome::NotFound)?;
+                let key = self.reader_key(record, home)?;
+                let progress = record
+                    .feed
+                    .as_ref()
                     .filter(|p| p.key == key)
-                    .map(|p| p.next.clone())
-                    .ok_or_else(|| Outcome::PolicyInputStale.into())
+                    .ok_or(Outcome::PolicyInputStale)?;
+                let recipient = self
+                    .inner
+                    .keys
+                    .local_recipient(&record.bundle.policy)?
+                    .principal;
+                Ok((key, progress.next.clone(), recipient))
             })
             .await?;
+        let org = self.inner.partners.get().map(|p| p.home);
         let page = self
             .compute(move || -> Result<_> {
+                if key != home {
+                    let receipt = admission.as_ref().ok_or(Outcome::NotAdmitted)?;
+                    let [space] = query.spaces.as_slice() else {
+                        return Err(Outcome::NotAdmitted.into());
+                    };
+                    let permission =
+                        rtk_proto::admission::verified(receipt, &home, &key, recipient, *space)?
+                            .ok_or(Outcome::NotAdmitted)?;
+                    if Some(permission.org) != org || permission.device != query.device {
+                        return Err(Outcome::NotAdmitted.into());
+                    }
+                } else if admission.is_some() {
+                    return Err(Outcome::NotAdmitted.into());
+                }
                 let signed: Signed<FeedSnapshot> = rtk_codec::from_slice(&bytes)?;
+                // A competing reader may have advanced the challenge before
+                // we read it above. As in the commit check below, refuse the
+                // old page as stale so the carrier can ask once more. Only
+                // the pinned sequencer can give that answer for this reader.
+                if signed.statement.nonce != query.nonce
+                    && signed.statement.device == query.device
+                    && signed.statement.spaces == query.spaces
+                {
+                    signed.verify(&key).map_err(|_| Outcome::SignatureInvalid)?;
+                    return Err(Outcome::PolicyInputStale.into());
+                }
                 let page = verified(&signed, &query, &key)?;
                 // This reader needs both heads over the entire requested
                 // prefix. The SDK can also ingest a single head separately.
@@ -149,7 +253,7 @@ impl Custodian {
             .and_then(|s| s.statement.revocation_head.map(|(_, at)| at));
         let now = self.now();
         let (answer, ended) = self
-            .transact(|txn, _| {
+            .transact(|txn, durable| {
                 let record = txn.handle_mut(&handle).ok_or(Outcome::NotFound)?;
                 let policy = &record.bundle.policy;
                 let progress = record.feed.as_mut().ok_or(Outcome::PolicyInputStale)?;
@@ -173,7 +277,10 @@ impl Custodian {
                 progress.next.cursors.clone_from(&page.cursors);
                 let mut end = None;
                 for r in &page.revoked_secrets {
-                    if r.handle == handle && r.issuer == policy.creator && r.space == record.space {
+                    if (r.handle == handle || record.twin == Some(r.handle))
+                        && r.issuer == policy.creator
+                        && r.space == record.space
+                    {
                         match r.through {
                             None => {
                                 end = Some(LedgerEvent::Revocation);
@@ -185,8 +292,30 @@ impl Custodian {
                     }
                 }
                 if let Some(event) = end {
-                    self.end_held(txn, handle, event, now)?;
-                    return Ok((GateAnswer::Done, true));
+                    let through = if matches!(event, LedgerEvent::Rotation) {
+                        policy.generation
+                    } else {
+                        rtk_types::Generation(u64::MAX)
+                    };
+                    if txn
+                        .pending(&handle)
+                        .is_some_and(|p| p.bundle.policy.generation <= through)
+                    {
+                        txn.remove_pending(handle);
+                    }
+                    self.end_held(txn, &durable.state, handle, event, now)?;
+                    return Ok((GateAnswer::Done, Some(through)));
+                }
+                // Both envelopes have the same recipients, device, creator and space.
+                // This very journal prefix was checked for both handles above.
+                let progress = progress.clone();
+                if let Some(other) = record.twin {
+                    let pair = record.bundle.pair.clone();
+                    let companion = txn.handle_mut(&other).ok_or(Outcome::PolicyInputStale)?;
+                    if pair.is_none() || companion.bundle.pair != pair {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
+                    companion.feed = Some(progress.clone());
                 }
                 Ok((
                     if progress.complete {
@@ -194,13 +323,13 @@ impl Custodian {
                     } else {
                         GateAnswer::Feed(progress.next.clone())
                     },
-                    false,
+                    None,
                 ))
             })
             .await?;
         #[cfg(feature = "adapter-platform")]
-        if ended {
-            self.inner.platform_sessions.retire(handle).await?;
+        if let Some(through) = ended {
+            self.inner.platform_sessions.retire(handle, through).await?;
         }
         #[cfg(not(feature = "adapter-platform"))]
         let _ = ended;

@@ -11,7 +11,7 @@ use crate::{
     process::ProcessRole,
     supervisor::{ChildSpec, RestartPolicy, RoleHandle, RoleState, Supervisor, SupervisorPlan},
 };
-use rtk_labels::inventory::{Destination, DestinationKind, EgressDeclaration, Placement};
+use rtk_labels::inventory::{Destination, DestinationKind, Placement};
 use rtk_policy::Right;
 use rtk_proto::{OutcomeStatus, ResultStatus};
 use rtk_sdk::{BrokerClient, EffectRunner, Endpoint};
@@ -1642,49 +1642,13 @@ async fn declare(
     added: &[Destination],
     persists_plaintext_to_disk: bool,
 ) -> Result<()> {
-    let info = endpoint.space_info(space).await.map_err(domain)?;
-    let identity = endpoint.identity().await.map_err(domain)?;
-    let own = endpoint
-        .gateway_inventories(space)
-        .await
-        .map_err(domain)?
-        .into_iter()
-        .find(|inventory| inventory.declaration.statement.device == endpoint.device());
-    let now = endpoint.now();
-    let mut declaration = own.map_or_else(
-        || EgressDeclaration {
-            space,
-            member: identity.certificate.statement.principal,
-            device: endpoint.device(),
-            policy_generation: info.policy_generation,
-            issued_at: now,
-            refresh_interval: rtk_types::DurationMs::from_days(1),
-            destinations: Vec::new(),
-            persists_plaintext_to_disk: false,
-            user_backup: false,
-            backup_includes_custodian_keys: false,
-            unmediated_paths: Vec::new(),
-            unknown_paths: Vec::new(),
-        },
-        |inventory| inventory.declaration.statement,
-    );
-    declaration.policy_generation = info.policy_generation;
-    declaration.issued_at = now;
-    declaration.persists_plaintext_to_disk |= persists_plaintext_to_disk;
-    declaration
-        .destinations
-        .retain(|kept| !removed.iter().any(|old| old.id == kept.id));
-    for item in added {
-        if !declaration
-            .destinations
-            .iter()
-            .any(|kept| kept.id == item.id)
-        {
-            declaration.destinations.push(item.clone());
-        }
-    }
     let outbox = endpoint
-        .publish_egress_declaration(declaration, None)
+        .update_egress_destinations(
+            space,
+            removed.iter().map(|d| d.id).collect(),
+            added.to_vec(),
+            persists_plaintext_to_disk,
+        )
         .await
         .map_err(domain)?;
     client

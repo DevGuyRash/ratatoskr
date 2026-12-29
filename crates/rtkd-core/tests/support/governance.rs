@@ -220,17 +220,13 @@ impl Fixture {
         )
         .await
     }
-    /// W4 uses pairwise spaces. Each sender knows its own recipients and vice versa.
+    /// W4 uses pairwise spaces. Both the sender and the daemon owner know every agent in their group.
     pub async fn storm(groups: usize, width: usize) -> Self {
         Self::build(
             groups * width,
             &[],
             Arc::new(SystemClock),
-            |i, j| {
-                i == j
-                    || (i / width == j / width
-                        && (i.is_multiple_of(width) || j.is_multiple_of(width)))
-            },
+            |i, j| i == j || (i / width == j / width && (i % width <= 1 || j % width <= 1)),
             TEAM,
         )
         .await
@@ -703,7 +699,21 @@ fn shown(
 /// answer nobody, so each round in which the daemon asks them takes the freshness of the log away.
 /// It stops asking here, and reads what the broker says of the log once more.
 pub async fn connect(runtime: &EndpointRuntime, address: &str) {
-    runtime.start_remote_broker(address).await.unwrap();
+    // A bootstrap session can drop during initial space publication. Retry
+    // attachment only, before the fixture hands a connected endpoint to the test.
+    let started = std::time::Instant::now();
+    loop {
+        match runtime.start_remote_broker(address).await {
+            Ok(()) => break,
+            Err(error)
+                if error.outcome() == rtk_types::Outcome::TargetUnavailable
+                    && started.elapsed() < WAIT =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("connecting the fixture to its broker: {error}"),
+        }
+    }
     runtime.stop_monitoring().await;
     let _ = runtime.sequencer().await.unwrap().refresh_authority().await;
 }

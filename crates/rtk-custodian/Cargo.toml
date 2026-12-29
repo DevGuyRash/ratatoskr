@@ -57,6 +57,7 @@ test-support = []
 cell-hypervisor = ["dep:nix", "dep:tempfile"]
 
 [dependencies]
+futures = { workspace = true, features = ["std", "async-await"] }
 rtk-types.workspace = true
 rtk-identity.workspace = true
 rtk-codec.workspace = true
@@ -115,7 +116,6 @@ serde.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
-futures = { workspace = true, features = ["std", "async-await"] }
 tokio-tungstenite.workspace = true
 x509-parser.workspace = true
 rtk-testkit.workspace = true

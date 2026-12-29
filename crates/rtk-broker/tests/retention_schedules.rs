@@ -886,13 +886,29 @@ async fn policy_schedule_failure(read: bool) {
     }
     let response = set_ceiling(&mut owner, space, 100).await;
     rtk_env::failpoints::remove("sequenced.before_commit");
+    let ack = open_or_refusal::<rtk_broker::wire::AuthorityAck>(&response)
+        .expect("a scan failure cannot undo the policy commit");
+    assert!(!ack.deduplicated);
     assert_eq!(
-        refused(&response),
-        if read {
-            Outcome::JournalUnavailable
-        } else {
-            Outcome::Failed
-        }
+        ack.position,
+        env.journal_head(Db::Authority, Scope::Space(space))
+            .await
+            .position
+    );
+    // A successful scan would have replaced the immediate obligation with
+    // the 100-second deadline. Check that the injected failure actually hit.
+    let scheduled = clock.now().saturating_add(DurationMs::from_secs(100));
+    assert_eq!(
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM registers WHERE space_id=$1 AND value=$2",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Bytes(rtk_codec::to_vec(&Some(scheduled)).unwrap())
+            ],
+        )
+        .await,
+        0
     );
     rtk_testkit::with_paused_time(async {
         advance(&clock, &Https::new(broker.addr, &env.ca), 104).await;
@@ -1016,6 +1032,7 @@ async fn audit_cursor_failure_rolls_back_the_whole_page_before_retry() {
 }
 
 on_both! {
+    a_receipt_during_the_scan_preserves_the_publication_ack => acknowledgment_race;
     a_stale_view_claim_cannot_be_committed => view_race;
     a_stale_visibility_check_cannot_release_a_body => delivery_race;
     publication_between_last_page_and_schedule_survives_restart => publication_race;
@@ -1024,10 +1041,15 @@ on_both! {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Overlap {
+    Acknowledgment,
     Publication,
     Send,
     Delivery,
     View,
+}
+
+async fn acknowledgment_race(env: Env) {
+    overlap(env, Overlap::Acknowledgment).await;
 }
 
 async fn view_race(env: Env) {
@@ -1053,7 +1075,7 @@ async fn overlap(env: Env, case: Overlap) {
             let primary = SqlitePrimaryStore::open(env.path("primary.db")).unwrap();
             let authority = SqliteJournalStore::open(env.path("authority.db")).unwrap();
             let evidence = SqliteJournalStore::open(env.path("evidence.db")).unwrap();
-            race(&env, primary, authority, evidence, case).await;
+            Box::pin(race(&env, primary, authority, evidence, case)).await;
         }
         Backend::Postgres => {
             let pg = env.pg.as_ref().unwrap();
@@ -1068,7 +1090,7 @@ async fn overlap(env: Env, case: Overlap) {
                 rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
                     .await
                     .unwrap();
-            race(&env, primary, authority, evidence, case).await;
+            Box::pin(race(&env, primary, authority, evidence, case)).await;
         }
     }
 }
@@ -1100,12 +1122,40 @@ where
         clock: Some(clock.clone()),
         ..Start::default()
     };
-    let seed = env.start(options()).await;
+    // The scanner takes a later generation. The other holder and its restart
+    // must not inherit the setup broker's earlier tenure marker.
+    let setup = Stores {
+        state: "seed".into(),
+        ..Stores::main(env)
+    };
+    let seed = env.start_with(&setup, env.seed, options(), None).await;
     let id = env.org.identity();
     let mut owner = Client::connect(seed.addr, &env.ca, &id).await;
     let space = create_space(&mut owner).await;
+    let recipient = env.org.identity();
+    let needs_reader = matches!(
+        case,
+        Overlap::Acknowledgment | Overlap::Delivery | Overlap::View
+    );
+    let epoch = if needs_reader {
+        add_members(&mut owner, space, 0, &[&recipient]).await;
+        1
+    } else {
+        0
+    };
     let header = altered_header(&id, space, &Spec::text(), b"retained", |h| {
         h.retention_class = rtk_types::RetentionClass::new(DurationMs::ZERO, None).unwrap();
+        if case == Overlap::Acknowledgment {
+            // The acknowledging holder stays at start, so it cannot erase
+            // the row even if its own maintenance tick wins the race.
+            h.retention_class = rtk_types::RetentionClass::new(
+                DurationMs::from_secs(1),
+                Some(DurationMs::from_secs(900)),
+            )
+            .unwrap();
+            h.burn_class.hide_until_floor = true;
+            h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterAck]);
+        }
         if case == Overlap::View {
             h.retention_class =
                 rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(900)))
@@ -1115,25 +1165,33 @@ where
     });
     let original: SendAccepted = open_or_refusal(
         &owner
-            .call(&message_with(header, space, 0, b"retained"))
+            .call(&message_with(header, space, epoch, b"retained"))
             .await,
     )
     .unwrap();
     let target = original.annotation.statement.message_ref();
-    let first = send_at(
-        &mut owner,
-        space,
-        start.saturating_add(DurationMs::from_secs(if case == Overlap::Publication {
+    let last = if needs_reader {
+        target.seq
+    } else {
+        let seconds = if case == Overlap::Publication {
             10
         } else {
             900
-        })),
-    )
-    .await;
-    let last = first.annotation.statement.seq;
+        };
+        send_at(
+            &mut owner,
+            space,
+            start.saturating_add(DurationMs::from_secs(seconds)),
+        )
+        .await
+        .annotation
+        .statement
+        .seq
+    };
     owner.close().await;
     seed.stop().await;
 
+    common::carry_tenure(&env.path(&setup.state), &env.path("scanner"));
     let primary = Counting::new(primary);
     let scanner = env
         .run(
@@ -1148,6 +1206,7 @@ where
         )
         .await
         .unwrap();
+    common::carry_tenure(&env.path("scanner"), &env.path(&Stores::main(env).state));
     let other = env
         .start(Start {
             clock: Some(Arc::new(ManualClock::new(start))),
@@ -1167,11 +1226,61 @@ where
     .await
     .unwrap();
 
+    if case == Overlap::Acknowledgment {
+        use rtk_broker::wire::{Accepted, AuthorityAck};
+        use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts, Signed};
+        let mut publisher = Client::connect(scanner.addr, &env.ca, &id).await;
+        let mut member = Client::connect(other.addr, &env.ca, &recipient).await;
+        let read = rtk_proto::CursorRead {
+            space,
+            after: Seq(target.seq.0 - 1),
+            max: 1,
+        };
+        assert!(matches!(
+            Item::from_frame(&member.call(&read).await),
+            Some(Item::Message(_))
+        ));
+        let before = env.journal_head(Db::Authority, Scope::Space(space)).await;
+        // Pause after the publisher inspected the message, before it writes
+        // the next deadline. The receipt changes no log position.
+        let (seen, release) = primary.hold_page(space, Seq(last.0 + 1));
+        let acknowledge = async {
+            tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
+            let receipt = Receipt::new(
+                ReceiptKind::AcknowledgedByAgent,
+                ReceiptSubject::Message(target),
+                Issuer::Device(recipient.device),
+                start,
+            )
+            .unwrap();
+            let reply = member
+                .call(&Receipts {
+                    receipts: vec![Signed::sign(receipt, &recipient.key).unwrap()],
+                })
+                .await;
+            open_or_refusal::<Accepted>(&reply).unwrap();
+            member.close().await;
+            other.stop().await;
+            release.send(()).unwrap();
+        };
+        let (reply, ()) = tokio::join!(set_ceiling(&mut publisher, space, 100), acknowledge);
+        let ack = open_or_refusal::<AuthorityAck>(&reply).expect("the policy already committed");
+        assert_eq!(ack.position, before.position + 1);
+        assert!(!ack.deduplicated);
+        assert!(!erased(env, space, target.seq).await);
+        publisher.close().await;
+        // No new request and well before the ceiling. The retried scan
+        // must find the acknowledgment by itself.
+        clock.advance(DurationMs::from_secs(2));
+        assert_erased(env, space, target.seq).await;
+        scanner.stop().await;
+        return;
+    }
     let mut writer = Client::connect(other.addr, &env.ca, &id).await;
     if matches!(case, Overlap::Delivery | Overlap::View) {
         // The publishing broker sees a future ceiling. At the reader's clock
         // the same ceiling already withholds the body.
-        let mut reader = Client::connect(scanner.addr, &env.ca, &id).await;
+        let mut reader = Client::connect(scanner.addr, &env.ca, &recipient).await;
         let read = rtk_proto::CursorRead {
             space,
             after: Seq(target.seq.0 - 1),
@@ -1188,19 +1297,19 @@ where
             let receipt = Receipt::new(
                 ReceiptKind::DispatchAttempted,
                 ReceiptSubject::Message(target),
-                Issuer::Device(id.device),
+                Issuer::Device(recipient.device),
                 clock.now(),
             )
             .unwrap();
             let request = ReadClaimRequest {
-                principal: id.principal,
-                receipt: Signed::sign(receipt, &id.key).unwrap(),
+                principal: recipient.principal,
+                receipt: Signed::sign(receipt, &recipient.key).unwrap(),
             };
             let frame = reader.corr_frame(rtk_proto::Frame {
                 cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
                 op: READ_CLAIM.into(),
                 corr: 0,
-                body: rtk_codec::to_vec(&Signed::sign(request, &id.key).unwrap()).unwrap(),
+                body: rtk_codec::to_vec(&Signed::sign(request, &recipient.key).unwrap()).unwrap(),
             });
             let pause = primary.hold_next_authority_append(space);
             tokio::join!(
@@ -1262,4 +1371,149 @@ where
     // Only SQL observation. A connection or a cursor read could repair the schedule.
     assert_erased(env, space, due).await;
     restarted.stop().await;
+}
+
+/// §8.5 and §19. A failed log append after a successful burn must neither
+/// change the answer nor strand the notice in a space with no future burns.
+#[tokio::test]
+async fn a_committed_burn_keeps_its_ack_and_retries_its_notice() {
+    use rtk_broker::wire::{AuthorityAck, BurnSubmit, LogRecord, Notice};
+    use rtk_proto::{BurnRequest, Signed};
+    use rtk_store::PrimaryStore;
+    let _exclusive = STORE_FAULTS.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let sent = send_text(&mut owner, space, 0, b"explicit burn").await;
+    let target = sent.annotation.statement.message_ref();
+    let before = env.journal_head(Db::Authority, Scope::Space(space)).await;
+    let burn = BurnSubmit {
+        request: Signed::sign(
+            BurnRequest {
+                target,
+                requester: id.device,
+                requested_at: now(),
+            },
+            &id.key,
+        )
+        .unwrap(),
+    };
+    rtk_env::failpoints::set(
+        "sequenced.before_commit",
+        rtk_env::failpoints::Action::Error,
+    );
+    let reply = owner.call(&burn).await;
+    let missing = primary.read_space_from(space, target.seq, 2).await;
+    rtk_env::failpoints::remove("sequenced.before_commit");
+    let ack = open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    assert_eq!(ack.position, before.position + 1);
+    assert!(!ack.deduplicated);
+    assert!(missing.unwrap().is_empty());
+    assert!(erased(&env, space, target.seq).await);
+    owner.close().await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let rows = primary.read_space_from(space, target.seq, 2).await.unwrap();
+            if let Some(row) = rows.first() {
+                let LogRecord::Notice(record) = LogRecord::decode(&row.ciphertext).unwrap() else {
+                    panic!("expected the retried burn notice")
+                };
+                assert!(matches!(record.notice, Notice::Burn(n) if n.seq == target.seq && n.header_digest == target.header_digest));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.expect("no client traffic should be needed to publish a committed burn");
+    assert_eq!(
+        env.journal_head(Db::Authority, Scope::Space(space))
+            .await
+            .position,
+        ack.position
+    );
+    broker.stop().await;
+}
+
+on_both! {
+    a_lower_ceiling_caps_old_floors_without_blocking_delivery => lowered;
+    a_lower_ceiling_caps_old_floors_after_restart => lowered_after_restart;
+}
+
+async fn lowered(env: Env) {
+    lowered_ceiling(env, false).await;
+}
+
+async fn lowered_after_restart(env: Env) {
+    lowered_ceiling(env, true).await;
+}
+
+async fn lowered_ceiling(env: Env, restart: bool) {
+    use rtk_proto::{CursorRead, Frame, Signed};
+    use rtk_types::{Generation, RetentionClass};
+    let _exclusive = STORE_FAULTS.lock().await;
+    let clock = Arc::new(ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let mut broker = env.start(options()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let seconds = DurationMs::from_secs;
+    let header = altered_header(&id, space, &Spec::text(), b"first", |h| {
+        h.retention_class = RetentionClass::new(seconds(80), Some(seconds(120))).unwrap();
+    });
+    let first: SendAccepted =
+        open_or_refusal(&owner.call(&message_with(header, space, 0, b"first")).await).unwrap();
+    let start = first.annotation.statement.delivered_at;
+    let first = first.annotation.statement.seq;
+    clock.set(start.saturating_add(seconds(10)));
+    let second = send_text(&mut owner, space, 0, b"second")
+        .await
+        .annotation
+        .statement
+        .seq;
+    let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+    policy.generation = Generation(2);
+    let change = rtk_broker::retention_policy::Change {
+        through: None,
+        policy: rtk_broker::wire::PolicyChange { space, policy },
+        retention: RetentionClass::new(DurationMs::ZERO, Some(seconds(60))).unwrap(),
+    };
+    let frame = Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "retention.policy".into(),
+        corr: 901,
+        body: rtk_codec::to_vec(&Signed::sign(change, &id.key).unwrap()).unwrap(),
+    };
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(&owner.call_frame(frame).await).unwrap();
+    if restart {
+        owner.close().await;
+        broker.stop().await;
+        broker = env.start(options()).await;
+        owner = Client::connect(broker.addr, &env.ca, &id).await;
+    }
+    let read = async |owner: &mut Client, seq: Seq| {
+        let reply = owner
+            .call(&CursorRead {
+                space,
+                after: Seq(seq.0 - 1),
+                max: 1,
+            })
+            .await;
+        Item::from_frame(&reply).and_then(|item| item.body())
+    };
+    clock.set(start.saturating_add(seconds(59)));
+    assert_eq!(read(&mut owner, first).await, Some(b"first".to_vec()));
+    clock.set(start.saturating_add(seconds(60)));
+    assert_ne!(read(&mut owner, first).await, Some(b"first".to_vec()));
+    assert_eq!(read(&mut owner, second).await, Some(b"second".to_vec()));
+    assert_erased(&env, space, first).await;
+    clock.set(start.saturating_add(seconds(70)));
+    assert_eq!(read(&mut owner, second).await, None);
+    assert_erased(&env, space, second).await;
+    owner.close().await;
+    broker.stop().await;
 }

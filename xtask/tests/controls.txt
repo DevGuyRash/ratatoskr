@@ -28,11 +28,14 @@ rtk-sdk.call/1
 rtk-sdk.capability-issuer/1
 rtk-sdk.ceremony
 rtk-sdk.comparison/2
+rtk-sdk.consent-openings/1
 rtk-sdk.contact-consent
 rtk-sdk.coordination
 rtk-sdk.copy-provenance
+rtk-sdk.departure
 rtk-sdk.derivative-consent
 rtk-sdk.derivative-narrowing
+rtk-sdk.derivative-relax
 rtk-sdk.derivative-widening
 rtk-sdk.device-rotation
 rtk-sdk.device-set
@@ -49,6 +52,8 @@ rtk-sdk.join-link/1
 rtk-sdk.leave-request
 rtk-sdk.locator-key
 rtk-sdk.mention-result
+rtk-sdk.missed-controls/1
+rtk-sdk.missed-copy/1
 rtk-sdk.observation/1
 rtk-sdk.on-behalf-of
 rtk-sdk.org-root
@@ -73,6 +78,8 @@ rtk-sdk.summary
 rtk-sdk.thread
 rtk-sdk.thread-retention/1
 rtk-sdk.withdrawal
-rtk.secret.offer-answer/1
-rtk.secret.offer/1
+rtk.secret.delivery/1
+rtk.secret.offer-answer/2
+rtk.secret.offer/2
+rtk.secret.standing/1
 webhook-declared

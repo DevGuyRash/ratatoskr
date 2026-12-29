@@ -547,7 +547,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     "Messages sent before you join may be shown to you, and later members may be shown yours."
                 }
             ));
-            if !airlock.direct && airlock.policy.policy.floor.without_separation() {
+            if airlock.policy.kind == crate::SpaceKind::Group {
+                text.push_str(&crate::space::controller_label(&airlock.policy));
+                text.push('\n');
+            } else if !airlock.direct && airlock.policy.policy.floor.without_separation() {
                 text.push_str(crate::space::WITHOUT_SEPARATION);
                 text.push('\n');
             }
@@ -579,12 +582,12 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 (None, true) => "This device's own copy of the space was not stopped. Whether to go on with these members is your decision.\n".into(),
             });
             text.push_str(&render_disputed(&recovery.disputed));
-            if let Some(excluded) = plan.excluded {
+            for &excluded in &plan.excluded {
                 text.push_str(&format!(
                     "Principal {excluded} stays out and can't be invited to the new space.\n"
                 ));
                 if recovery.named != Some(excluded) {
-                    text.push_str(if recovery.proven {
+                    text.push_str(if recovery.proven.contains(&excluded) {
                         "The proposer sent two statements signed by them that can't both be true. This device checked that.\n"
                     } else {
                         "Only the proposer says that they conflicted. This device has no evidence of it.\n"
@@ -608,7 +611,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
             let policy = &plan.template.policy;
             text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its owner joins as an ordinary member.\nSettings do not carry over: the old space's retention limits, approval threshold, declared moderator and how recently members must have compared their views return to what the template says, and its owner sets them again.\n", plan.template.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
-            text.push_str("The old space stays stopped. No role, grant, approval, claim, effect key or message key carries over.\n");
+            text.push_str("The old space stays as it is. No role, grant, emergency stop, approval, claim, effect key or message key carries over: raise a stop again in the new space if it still has to hold.\n");
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
             text.push_str(&format!(

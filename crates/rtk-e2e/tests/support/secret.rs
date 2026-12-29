@@ -57,7 +57,8 @@ impl Fixture {
     #[allow(dead_code)] // Only the programs about a second computer need it.
     pub async fn of_person(backend: Backend, canary: &Canary) -> Self {
         let canaries = [std::slice::from_ref(canary)];
-        let mut fleet = Self::fleet_of(&EnrollAs::Person, backend, &canaries, None, &[]).await;
+        let mut fleet =
+            Self::fleet_of(&EnrollAs::Person, backend, &canaries, None, &[], None).await;
         fleet.pop().unwrap()
     }
     /// A fixture whose daemon runs with failpoints until its first restart.
@@ -101,7 +102,29 @@ impl Fixture {
         failpoints: Option<&str>,
         features: &[&'static str],
     ) -> Vec<Self> {
-        Self::fleet_of(&EnrollAs::Agent, backend, canaries, failpoints, features).await
+        Self::fleet_of(
+            &EnrollAs::Agent,
+            backend,
+            canaries,
+            failpoints,
+            features,
+            None,
+        )
+        .await
+    }
+    #[allow(dead_code)] // Only the V deployment journey provisions custody before enrollment.
+    pub async fn with_verifiers(state: tempfile::TempDir, canary: &Canary) -> Self {
+        Self::fleet_of(
+            &EnrollAs::Agent,
+            Backend::Sqlite,
+            &[std::slice::from_ref(canary)],
+            None,
+            &[],
+            Some(state),
+        )
+        .await
+        .pop()
+        .unwrap()
     }
     async fn fleet_of(
         who: &EnrollAs,
@@ -109,6 +132,7 @@ impl Fixture {
         canaries: &[&[Canary]],
         failpoints: Option<&str>,
         features: &[&'static str],
+        mut first: Option<tempfile::TempDir>,
     ) -> Vec<Self> {
         let env = Env::new(backend).await.expect("PostgreSQL is required");
         let broker_state = env.path("secret-broker");
@@ -121,8 +145,8 @@ impl Fixture {
         let mut enrollments = futures::stream::iter(0..canaries.len())
             .map(|index| {
                 let who = who.clone();
+                let state = first.take().unwrap_or_else(|| tempfile::tempdir().unwrap());
                 tokio::spawn(async move {
-                    let state = tempfile::tempdir().unwrap();
                     let bootstrap = enrolled(state.path(), &who).await;
                     let key = second_device::device_key(state.path());
                     (index, state, bootstrap, key)

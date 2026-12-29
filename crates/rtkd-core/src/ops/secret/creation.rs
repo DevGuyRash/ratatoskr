@@ -71,6 +71,9 @@ impl Creation {
                     "The custodian redeems the uploaded authorization code at {} for client {:?}, once; the issuer and the custodian alone see the credential.",
                     target.token_url, target.client_id
                 );
+                if let Some(other) = &target.companion {
+                    text.push_str(&format!(" The second authorization code issues a separate credential for twin {} generation {} with the same subject and scope. Both replies are compared on every guarded read.",other.handle,other.generation.0));
+                }
                 if let Some(url) = &target.settlement_url {
                     text.push_str(&format!(
                         " If nobody learns how that ended, {url} is asked to revoke what it issued for this exchange."
@@ -132,6 +135,7 @@ pub(super) fn exchange_target(input: &rtk_api::dto::SecretExchangeInput) -> Resu
         return Err(Error::malformed("secret exchange issuer"));
     }
     Ok(ExchangeTarget {
+        companion: None,
         token_url: input.token_url.clone(),
         client_id: input.client_id.clone(),
         redirect_uri: input.redirect_uri.clone(),
@@ -168,16 +172,31 @@ pub(super) async fn create(
         recipients: record.recipients.clone(),
         value_len: 0,
     };
+    let approval = if let Some(activation) = activation {
+        let device = activation.confirmation.statement.device;
+        Some(rtk_custodian::ingest::CreationApproval {
+            confirmation: activation.confirmation.clone(),
+            device_key: endpoint
+                .endpoint()
+                .secret_confirming_device(device)
+                .await
+                .map_err(domain)?,
+            grants: activation.signed.clone(),
+            delivery: recipients::activation_evidence(&endpoint, custodian, record, device).await?,
+        })
+    } else {
+        None
+    };
     match decision.creation {
         Creation::Generate(spec) => {
             custodian
-                .generate(record.creator.clone(), request, spec)
+                .generate(record.creator.clone(), request, spec, approval)
                 .await
         }
         Creation::Exchange(target) => {
             let activation = activation
                 .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "secret exchange"))?;
-            exchange(record, request, target, context, activation).await
+            exchange(record, request, target, context, activation, approval).await
         }
     }
 }
@@ -320,11 +339,17 @@ pub(crate) async fn finish_exchange(
             )
             .await?;
         }
-        _ if over
-            && secret_state::load_rotation(&context.state_dir, handle)?
-                .is_some_and(|rotation| rotation.proposal.id == record.proposal.id) =>
+        _ if secret_state::load_rotation(&context.state_dir, handle)?
+            .is_some_and(|rotation| rotation.proposal.id == record.proposal.id) =>
         {
-            secret_state::finish_rotation(&context.state_dir, handle)?;
+            if over {
+                secret_state::finish_rotation(&context.state_dir, handle)?;
+            } else {
+                // Clearing exchanging alone would make this spent code look
+                // like a rotation still waiting for its first confirmation.
+                record.spent_rotation = true;
+                secret_state::save_rotation(&context.state_dir, &record)?;
+            }
         }
         _ => secret_state::save_waiting(&context.state_dir, &record)?,
     }
@@ -533,6 +558,7 @@ async fn exchange(
     target: ExchangeTarget,
     context: &Arc<DispatchContext>,
     activation: &Activation,
+    approval: Option<rtk_custodian::ingest::CreationApproval>,
 ) -> Result<IngestAnswer> {
     let endpoint = context.endpoint()?;
     if let Some(earlier) = &record.exchanging {
@@ -571,6 +597,13 @@ async fn exchange(
         record.policy.generation,
         &target.token_url,
         &target.client_id,
+        record.policy.digest().map_err(domain)?,
+        target
+            .companion
+            .as_ref()
+            .map(|p| p.digest())
+            .transpose()
+            .map_err(domain)?,
     ))
     .map_err(domain)?;
     let id = rtk_types::RequestId::from_bytes(random());
@@ -614,7 +647,18 @@ async fn exchange(
         .claim(&client, record.space, id, Generation(1))
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret exchange claim"))?;
+    let companion = if let Some(other) = &target.companion {
+        let issuer = secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), record)?;
+        Some(Box::new(IngestRequest {
+            policy: secret_state::policy_bundle(other, &issuer, sdk.now())?,
+            ..request.clone()
+        }))
+    } else {
+        None
+    };
     let system = Issuer {
+        companion,
+        approval,
         sealed: std::sync::OnceLock::new(),
         peer: peer(context)?,
         creator: record.creator.clone(),
@@ -649,6 +693,8 @@ async fn exchange(
 
 /// The issuer an exchange reaches, through the custodian: its code and credential stay there.
 struct Issuer<'a> {
+    companion: Option<Box<IngestRequest>>,
+    approval: Option<rtk_custodian::ingest::CreationApproval>,
     // Only the custodian persists the sealed recovery result. The effect journal
     // and the completion message need the outcome alone.
     sealed: std::sync::OnceLock<IngestAnswer>,
@@ -680,7 +726,8 @@ impl ExternalSystem for Issuer<'_> {
             .peer
             .exchange(
                 self.creator.clone(),
-                self.request.clone(),
+                (self.request.clone(), self.companion.clone()),
+                self.approval.clone(),
                 self.target.clone(),
                 permit.attempt,
                 permit.ext_key,
@@ -695,9 +742,13 @@ impl ExternalSystem for Issuer<'_> {
                 })
             }
             // The custodian decides whether the code may have reached the issuer.
-            Ok(answer @ IngestAnswer::Refused(Outcome::OutcomeUnknown { .. })) => {
-                CallResult::Ambiguous(response(&answer))
-            }
+            Ok(
+                answer @ IngestAnswer::Refused(
+                    Outcome::OutcomeUnknown { .. }
+                    | Outcome::TwinNotIndependent
+                    | Outcome::TwinNotDistinct,
+                ),
+            ) => CallResult::Ambiguous(response(&answer)),
             Ok(answer @ IngestAnswer::Refused(_)) => CallResult::Refused(response(&answer)),
             // An answer this path never produces, or a lost one, leaves the effect unknown.
             Ok(answer) => CallResult::Ambiguous(response(&answer)),

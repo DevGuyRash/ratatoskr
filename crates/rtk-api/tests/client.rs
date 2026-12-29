@@ -546,6 +546,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                 message,
                                 author: PrincipalId::from_bytes([4; 16]),
                                 on_behalf_of: None,
+                                copy_attribution: None,
                                 thread,
                                 kind: rtk_types::Kind::Text,
                                 state: MessageStateView::Own,
@@ -570,7 +571,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                     outcome: Outcome::WakeDowngraded {
                                         reason: Some(rtk_types::WakeReason::RateLimit)
                                     },
-                                    result: Some(SendResult {
+                                    result: Some(MessageSendResult::Accepted(SendResult {
                                         idempotency_key: None,
                                         message,
                                         requested: args.wake,
@@ -578,7 +579,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                         wake_outcome: Some(Outcome::WakeDowngraded {
                                             reason: Some(rtk_types::WakeReason::RateLimit)
                                         })
-                                    }),
+                                    })),
                                     proposal_id: None,
                                     retry_after: None,
                                     reason: None

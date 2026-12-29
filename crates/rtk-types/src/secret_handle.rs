@@ -87,8 +87,16 @@ impl SecretHandle {
         &self.uses
     }
 
-    /// The budget remaining as the custodian last knew it; `None` when the budget mode has
-    /// no count.
+    /// A published count is not evidence of what this custodian can still use (§7.11).
+    pub fn without_budget_evidence(mut self) -> Self {
+        if self.budget_remaining.take().is_some() {
+            self.labels.push("remaining uses not known".to_owned());
+        }
+        self
+    }
+
+    /// The budget remaining as the custodian last knew it. Unknown counts carry a label
+    /// to distinguish them from policies with no count.
     pub fn budget_remaining(&self) -> Option<u64> {
         self.budget_remaining
     }

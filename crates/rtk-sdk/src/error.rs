@@ -12,6 +12,9 @@ pub enum SdkError {
         "This installation comes from an incompatible development build. Set it up anew in a new state directory."
     )]
     IncompatibleInstallation,
+    /// Public KT reports the quota scope without identifying the reader.
+    #[error("overloaded: {0}")]
+    LookupLimited(&'static str),
     /// Key-transparency verification failed.
     #[error("key transparency: {0}")]
     Kt(#[from] rtk_kt::KtError),
@@ -78,6 +81,10 @@ pub enum SdkError {
     /// `policy-denied`, so that the agent knows before it writes for everyone. The next one goes.
     #[error("policy-denied: the space is public now")]
     SpaceIsPublic,
+    /// A change of the members or the policy waits, because this device may have lost the right to it
+    /// without hearing of it (§4.3, §7.7): `policy-input-stale`.
+    #[error("policy-input-stale: {}", MAY_BE_BEHIND)]
+    MayBeBehind,
     /// No publisher-to-controller binding is available for §6.15.
     #[error("This build cannot check an organization's template yet.")]
     OrganizationTemplateUnavailable,
@@ -89,6 +96,9 @@ pub enum SdkError {
         "Work on this request has already begun. Use `rtk handling get` with the same space and request to see its state."
     )]
     HandlingBegun,
+    /// A statement about this principal's consent cannot be journaled from here (§12.9), and why.
+    #[error("{outcome}: {0}", outcome = .0.outcome())]
+    Consent(ConsentRefused),
     /// A server dated its own answer further from this device's clock than two clocks may differ:
     /// `policy-input-stale`, and why.
     #[error("policy-input-stale: {}", CLOCKS_APART)]
@@ -97,10 +107,15 @@ pub enum SdkError {
     /// minute: `policy-input-stale`, and why. Asked again then, it is granted.
     #[error("policy-input-stale: {}", DATED_AHEAD)]
     DatedAhead,
+    /// A link could not be fetched from its server, or its ticket not be redeemed or used there.
+    #[error("link: {0}")]
+    Link(Box<rtk_links::Error>),
     /// No notices of a space may go to a platform (§17.6): `policy-denied`, and which rule says so.
     #[error("policy-denied: {0}")]
     NotifyRefused(NotifyRefused),
 }
+
+const MAY_BE_BEHIND: &str = "This device missed something in the space that may have changed what it may do there. It asks the other members for a copy, or to let it in again. Try again when one who read it has been online. After a week it no longer waits for that.";
 
 /// Which rule keeps notices of a space from a platform (§12.9, §17.6), as the principal whose own
 /// notices they are reads it.
@@ -154,6 +169,49 @@ pub enum Withheld {
     Objected,
 }
 
+/// Why this device does not journal a signed statement about its principal's consent, as the person
+/// reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConsentRefused {
+    /// It was signed as it reads.
+    #[error(
+        "This statement says in the open whom you refuse, and everybody who shares a space with you could read it on the server. Sign it once more with this version of `rtkd device sign`, which seals it."
+    )]
+    Readable,
+    /// It is sealed, and nobody told this device what it says.
+    #[error(
+        "This statement is sealed, and what it says is missing. Take the text exactly as `rtkd device sign` printed it."
+    )]
+    Closed,
+    /// An earlier one that is in effect cannot be read on this device.
+    #[error(
+        "An earlier change of your consent is in effect, and this device does not know what it says. It asks your other devices for that; those that share a note-to-self with it answer once they are online. If you still have the signed text of that change, give it to this device as you gave it to the other one. If neither is possible any more, preview a new list with `rtk consent reset`. It prepares a `consent-reset` with `\"follows\":{}`. It replaces everything decided before.",
+        json(.follows)
+    )]
+    Unread {
+        /// What a statement that starts anew has to name.
+        follows: Option<[u8; 32]>,
+    },
+}
+
+impl ConsentRefused {
+    fn outcome(&self) -> Outcome {
+        match self {
+            Self::Readable => Outcome::PolicyDenied,
+            Self::Closed => Outcome::Malformed,
+            Self::Unread { .. } => Outcome::PolicyInputStale,
+        }
+    }
+}
+
+/// `digest` as it stands in the JSON of a statement.
+fn json(digest: &Option<[u8; 32]>) -> String {
+    digest.map_or_else(
+        || "null".to_owned(),
+        |digest| format!("{digest:?}").replace(' ', ""),
+    )
+}
+
 impl SdkError {
     /// A typed refusal.
     pub fn outcome_error(outcome: Outcome) -> Self {
@@ -164,6 +222,12 @@ impl SdkError {
 impl From<Outcome> for SdkError {
     fn from(outcome: Outcome) -> Self {
         SdkError::Outcome(outcome)
+    }
+}
+
+impl From<rtk_links::Error> for SdkError {
+    fn from(error: rtk_links::Error) -> Self {
+        SdkError::Link(Box::new(error))
     }
 }
 
@@ -216,7 +280,11 @@ impl HasOutcome for SdkError {
             }
             SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
+            SdkError::MayBeBehind => Outcome::PolicyInputStale,
+            SdkError::Consent(why) => why.outcome(),
+            SdkError::LookupLimited(_) => Outcome::Overloaded,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
+            SdkError::Link(error) => error.outcome(),
             SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
         }
     }
@@ -231,13 +299,24 @@ impl HasOutcome for SdkError {
     fn explanation(&self) -> Option<String> {
         match self {
             SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
-            SdkError::ReplyStopped(_) => Some("Check reply_review in rtk daemon status with your controller. Return a result without reply_to if only the work needs closing.".into()),
+            SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
             SdkError::Withheld(why) => Some(why.to_string()),
+            SdkError::MayBeBehind => Some(MAY_BE_BEHIND.to_owned()),
+            SdkError::Consent(why) => Some(why.to_string()),
             SdkError::Store(error) => error.explanation(),
             SdkError::Codec(error) => error.explanation(),
+            SdkError::Link(error) => error.explanation(),
+            SdkError::LookupLimited(reason) => Some((*reason).to_owned()),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             SdkError::DatedAhead => Some(DATED_AHEAD.to_owned()),
             SdkError::NotifyRefused(why) => Some(why.to_string()),
+            _ => None,
+        }
+    }
+
+    fn retry_after(&self) -> Option<rtk_types::DurationMs> {
+        match self {
+            SdkError::Link(error) => error.retry_after(),
             _ => None,
         }
     }

@@ -150,11 +150,11 @@ pub(crate) mod kind {
     pub const RECOVERY_HANDOFF: &str = "recovery-handoff";
     /// Confirmed identity decisions whose sequencer steps have not completed, by proposal.
     pub const IDENTITY_AUTHORIZED: &str = "identity-authorized";
-    /// Capability-token identifiers revoked in a space this endpoint is in, with the time from
-    /// which no token they name can be live.
+    /// Capability-token identifiers this endpoint revoked in a space, with the time from which no token
+    /// they name can be live, until the revocation is sequenced.
     pub const GRANT_REVOKED: &str = "grant-revoked-until";
-    /// Controller-approved derivative relaxations.
-    pub const DERIVATIVE_RELAX: &str = "derivative-relax";
+    /// The same for each revocation read in the log of a space, by space, position and identifier.
+    pub const GRANT_REVOKED_AT: &str = "grant-revoked-at";
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";
     pub const APPROVAL_CONSUMED: &str = "approval-consumed";
     pub const APPROVAL_REVOKED: &str = "approval-revoked";
@@ -380,6 +380,7 @@ impl Db {
             match apply(&Tx {
                 tx,
                 lookup: &lookup,
+                looking: preview,
             }) {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -405,6 +406,8 @@ impl Db {
 pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     lookup: &'a RecordLookup<'a>,
+    /// This one only looks (§21.5): nothing may be saved in it, a cache included.
+    pub(crate) looking: bool,
 }
 
 type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;

@@ -56,6 +56,8 @@ impl InboundSource for Connection {
 async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faults() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let trace = Arc::new(rtk_env::MemorySink::new());
+    assert!(s.member.endpoint.trace_decisions(trace.clone()));
     let platform = Arc::new(Platform_::default());
     let service = Service {
         bridge: s.bridge.clone(),
@@ -69,9 +71,18 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     assert_eq!(first.handoffs[0].1.as_ref().unwrap().answered, [s.id]);
     assert!(first.attachments.is_empty(), "nothing is adopted yet");
     // The attacher admits it; the next round joins the space.
+    let attacher = Arc::new(rtk_env::MemorySink::new());
+    assert!(s.alice.endpoint.trace_decisions(attacher.clone()));
     attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, s.space)
         .await
         .unwrap();
+    assert!(
+        attacher
+            .take()
+            .iter()
+            .any(|row| row.machine == "runtime.bridge.live"
+                && row.decision == rtk_codec::to_vec(&true).unwrap())
+    );
     assert!(service.round().await.handoffs[0].1.as_ref().unwrap().joined);
     for human in [&s.bob, &s.carol] {
         world::acknowledge_growth(human, s.space, s.member.principal).await;
@@ -99,6 +110,13 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     assert_eq!(attachment.mirror.as_ref().unwrap().posted, 1);
     assert_eq!(attachment.inbound.as_ref().unwrap().accepted, 1);
     assert_eq!(s.texts(), ["out to the platform"]);
+    assert!(
+        trace
+            .take()
+            .iter()
+            .any(|row| row.machine == "runtime.bridge.live"
+                && row.decision == rtk_codec::to_vec(&true).unwrap())
+    );
     // With the platform connection down, mirroring still runs.
     platform.down.store(true, Ordering::SeqCst);
     s.says(&s.bob, &s.b, "still going out").await;
@@ -829,4 +847,35 @@ async fn time_passes_beside_the_brokers_own_feeds() {
             member.endpoint.require_fresh_authority().await.unwrap();
         }
     }
+}
+
+/// The service can collect its Welcome and speak while the attacher is stopped.
+/// Retrying the handoff must not mistake that speech for a previous stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn activity_before_the_attacher_resumes_counts_as_joining() {
+    let _serial = SERIAL.lock().await;
+    let clock = world::OffsetClock::default();
+    let s = Scenario::invited(Arc::new(clock.clone())).await;
+    s.bridge.serve_handoffs(s.space).await.unwrap();
+    let stop = "bridge.attach.welcomed";
+    rtk_env::failpoints::set(stop, rtk_env::failpoints::Action::Error);
+    let stopped = drive(&s, &s.attacher).await;
+    rtk_env::failpoints::remove(stop);
+    assert!(stopped.is_err() && !s.attacher.admitted().await.unwrap());
+
+    assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
+    s.says(&s.member, &s.m, "here").await;
+    s.a.read_through(s.space, sdk::WAIT).await.unwrap();
+    let alice = &s.alice.endpoint;
+    assert!(
+        alice
+            .heard_bridge_this_stay(s.space, s.member.principal)
+            .await
+            .unwrap()
+    );
+    assert!(drive(&s, &s.attacher).await.unwrap());
+    s.settled().await;
+    assert!(attach::has_come(alice, &s.attacher).await.unwrap());
+    clock.advance(rtk_types::DurationMs::from_hours(25));
+    assert!(!attach::never_came(alice, &s.attacher).await.unwrap());
 }

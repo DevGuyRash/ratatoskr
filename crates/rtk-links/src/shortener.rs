@@ -64,7 +64,7 @@ pub trait ShlinkCustodian: Sync {
 pub struct EndpointShlink<C> {
     origin: Origin,
     key: SecretHandle,
-    pub owner: PrincipalId,
+    owner: PrincipalId,
     custodian: C,
     lookup: bool,
     retention: DurationMs,

@@ -428,6 +428,8 @@ impl Delivery {
         request: RequestId,
         now: Timestamp,
     ) -> Result<()> {
+        rtk_env::failpoint!("bridge.outbound.planned")
+            .map_err(|_| Error(Outcome::JournalUnavailable))?;
         endpoint
             .submit_outbound(
                 client,
@@ -439,7 +441,10 @@ impl Delivery {
                 now,
             )
             .await
-            .map_err(mapped)
+            .map_err(mapped)?;
+        rtk_env::failpoint!("bridge.outbound.submitted")
+            .map_err(|_| Error(Outcome::JournalUnavailable))?;
+        Ok(())
     }
     /// Whether this is the bridge's own statement to a platform user, not a mirrored message.
     pub fn is_statement(&self) -> bool {
@@ -496,7 +501,11 @@ impl Delivery {
             .settled_outbound(client, event, request)
             .await
             .map_err(mapped)?;
-        if settled.is_some() && matches!(config.mode, Mode::Notify { .. }) {
+        if matches!(
+            settled,
+            Some(rtk_sdk::EffectStanding::Done | rtk_sdk::EffectStanding::Ended)
+        ) && matches!(config.mode, Mode::Notify { .. })
+        {
             runner
                 .require_local_request(carrier, request, config.registrant, config.device)
                 .await

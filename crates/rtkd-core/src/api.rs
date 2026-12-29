@@ -487,8 +487,9 @@ impl AgentDirectory {
         }
     }
     pub(crate) async fn withdraw_run(&self, tokens: &TokenRegistry, token: TokenId) {
-        self.0.lock().await.runs.remove(&token);
+        // A request already dispatched must never see a live token without its run binding.
         revoke_agent_token(tokens, token);
+        self.0.lock().await.runs.remove(&token);
     }
     pub(crate) async fn run(&self, token: TokenId) -> Option<RunBinding> {
         self.0.lock().await.runs.get(&token).cloned()
@@ -502,6 +503,26 @@ impl AgentDirectory {
             .values()
             .map(|(_, endpoint, state_dir)| (endpoint.clone(), state_dir.clone()))
             .collect()
+    }
+    /// Rotation destroys the old key even for agents that failed to open.
+    pub(crate) async fn rotation_directories(
+        &self,
+    ) -> Result<Vec<(rtk_types::PrincipalId, PathBuf)>> {
+        let state = self.0.lock().await;
+        if let Some((_, directory, outcome)) = state.closed.first() {
+            return Err(Error::Explained {
+                outcome: outcome.clone(),
+                reason: format!(
+                    "Cannot rotate custody while agent {} is closed",
+                    directory.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            });
+        }
+        Ok(state
+            .agents
+            .iter()
+            .map(|(&principal, (_, _, path))| (principal, path.clone()))
+            .collect())
     }
     /// Re-open existing identities and their sealed credentials before accepting API calls.
     /// Directory names are validated IDs; no caller supplies a filesystem path.
@@ -536,6 +557,10 @@ impl AgentDirectory {
             rtk_env::failpoint!("agents.open")
                 .map_err(|_| Error::refused(Outcome::Failed, "agent identity directory"))?;
             state.reopen(tokens, &entry.path(), &installation).await;
+        }
+        crate::secret_state::clear_staging(state_dir);
+        for (_, _, path) in state.agents.values() {
+            crate::secret_state::clear_staging(path);
         }
         drop(state);
         Ok(directory)
@@ -580,6 +605,46 @@ impl AgentDirectory {
                 tracing::warn!(principal = %agent.principal(), outcome = %error.outcome(), "agent remains offline");
             }
         }
+    }
+    /// Give every agent without a broker session one as soon as the installation has its own, until
+    /// `stop`. An installation that starts while its broker cannot be reached gets its session
+    /// later, and nobody runs `rtk up` for its agents then.
+    pub async fn keep_attached(self, stop: CancellationToken) {
+        const SOON: std::time::Duration = std::time::Duration::from_secs(5);
+        let mut wait = SOON;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            // One that is refused, as a revoked one is, is not asked about every few seconds.
+            wait = match self.attach_waiting(&stop).await {
+                true => SOON,
+                false => (wait * 2).min(std::time::Duration::from_secs(60)),
+            };
+        }
+    }
+    /// One round of [`Self::keep_attached`]: `false` when an agent could not be attached.
+    async fn attach_waiting(&self, stop: &CancellationToken) -> bool {
+        let Some(owner) = self.0.lock().await.installation.clone() else {
+            return true;
+        };
+        if owner.sequencer().await.is_err() {
+            return true;
+        }
+        let mut attached = true;
+        for agent in self.endpoints().await {
+            if stop.is_cancelled() {
+                break;
+            }
+            if agent.sequencer().await.is_err()
+                && let Err(error) = agent.attach_with(&owner).await
+            {
+                tracing::debug!(principal = %agent.principal(), outcome = %error.outcome(), "agent remains offline");
+                attached = false;
+            }
+        }
+        attached
     }
     pub async fn shutdown(&self) {
         for agent in self.endpoints().await {
@@ -1232,7 +1297,7 @@ impl crate::ops::DispatchContext {
         }
     }
     /// Take a step of the installation's owner about the consent of its own principal or of one of
-    /// its agents (`rtk consent review`, `block`, `widen`, `allow-pull`). An agent's own token is refused: an
+    /// its agents (`rtk consent review`, `reset`, `block`, `widen`, `allow-pull`). An agent's own token is refused: an
     /// agent does not extend by itself what its person once allowed.
     pub async fn consent_step(
         &self,
@@ -1256,6 +1321,29 @@ impl crate::ops::DispatchContext {
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "agent name"))?,
         };
         match request.step {
+            Step::Reset { code } => {
+                let operation = rtk_api::OperationId::ConsentReplace;
+                match crate::consent::reset(&runtime, code.as_deref()).await? {
+                    crate::consent::Loosening::Shown(id, text) => {
+                        reported(operation, Outcome::CeremonyRequired, Some(id), Some(&text))
+                    }
+                    crate::consent::Loosening::Signed(signed) => {
+                        let input = rtk_api::dto::ControllerStatementRequest {
+                            statement: rtk_api::dto::Rce::new(&*signed)
+                                .map_err(crate::ops::domain)?,
+                        };
+                        let mut context = self.clone();
+                        context.endpoint = Some(runtime);
+                        crate::ops::dispatch_with_caller(
+                            Some(caller),
+                            operation,
+                            rtk_api::Request::ConsentReplace(input),
+                            Arc::new(context),
+                        )
+                        .await
+                    }
+                }
+            }
             Step::Review { code } => {
                 let operation = rtk_api::OperationId::ConsentReplace;
                 match crate::consent::review(&runtime, code.as_deref()).await? {
@@ -1273,10 +1361,11 @@ impl crate::ops::DispatchContext {
                     ),
                 }
             }
-            Step::Widen { space, value, code } => shell_consent(
-                crate::consent::widen(&runtime, space, value, code.as_deref()).await?,
-                crate::consent::WIDENED,
-            ),
+            Step::Widen { space, value, code } => {
+                let (shown, effect) =
+                    crate::consent::widen(&runtime, space, value, code.as_deref()).await?;
+                shell_consent(shown, effect)
+            }
             Step::AllowPull {
                 space,
                 sender,
@@ -1319,7 +1408,13 @@ impl crate::ops::DispatchContext {
             for principal in crate::ceremony::people(&decision) {
                 let is = runtime.endpoint().who(principal).await;
                 let is = is.map_err(crate::ops::domain)?;
-                who.push_str(&format!("Who this is about: {is}.\n"));
+                if who.is_empty() {
+                    who.push_str("Local hints only (not covered by the code). Verify the IDs independently.\n");
+                }
+                who.push_str(&format!("  {is}.\n"));
+            }
+            if !who.is_empty() {
+                who.push_str("\nDecision covered by the code:\n");
             }
             let text = format!("{who}{}Code: {code}", rendered.text);
             return reported(
@@ -1932,7 +2027,9 @@ async fn consent_step<E: ApiExecutor>(
         Err(status) => return status.into_response(),
     };
     let operation = match &request.step {
-        crate::consent::Step::Review { .. } => rtk_api::OperationId::ConsentReplace,
+        crate::consent::Step::Review { .. } | crate::consent::Step::Reset { .. } => {
+            rtk_api::OperationId::ConsentReplace
+        }
         crate::consent::Step::Block { .. } => rtk_api::OperationId::ConsentNarrow,
         crate::consent::Step::Widen { .. } => rtk_api::OperationId::DerivativeConsentPublish,
         crate::consent::Step::AllowPull { .. } => rtk_api::OperationId::ConsentLoosen,
@@ -2148,7 +2245,7 @@ pub(crate) fn reported_with_retry(
         "operation": operation, "schema": operation.spec().schema_id(),
         "reply": { "status": "reported", "outcome": outcome,
             "result": null, "proposal_id": proposal,
-            "retry_after": if outcome == Outcome::Overloaded { Some(retry.unwrap_or(rtk_types::DurationMs::from_millis(100))) } else { None },
+            "retry_after": retry.or_else(|| (outcome == Outcome::Overloaded).then(|| rtk_types::DurationMs::from_millis(100))),
             "reason": reason }
     });
     if let Err(error) = validate(operation, &value) {
@@ -2220,10 +2317,23 @@ async fn execute<E: ApiExecutor>(
     let result = tokio::time::timeout(deadline, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.reason())?,
+        Ok(Err(error)) => reported_with_retry(
+            id,
+            error.outcome(),
+            error.proposal(),
+            error.reason(),
+            error.retry_after(),
+        )?,
         Err(_) if id == OperationId::Enroll => {
             reported(id, Outcome::TimedOut, None, Some(ENROLL_TIMEOUT))?
         }
+        // Both paste waits together can reach the outer deadline.
+        Err(_) if id == OperationId::Paste => reported(
+            id,
+            Outcome::TimedOut,
+            None,
+            Some(crate::ops::link::PASTE_TIMEOUT),
+        )?,
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;

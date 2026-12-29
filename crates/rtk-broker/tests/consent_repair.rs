@@ -9,10 +9,10 @@ use rtk_broker::wire::ConsentFilterSubmit;
 use rtk_env::failpoints::{self, Action};
 use rtk_proto::{
     Audience, ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope,
-    ConsentSubject, Scope, SendAccepted,
+    ConsentSubject, CursorRead, Deliver, Frame, Scope, SendAccepted,
 };
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore};
-use rtk_types::{EffectClass, Outcome, WakeLevel};
+use rtk_types::{EffectClass, Outcome, Seq, WakeLevel};
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -74,8 +74,12 @@ async fn exercise<P: JournalApplier + Clone + 'static, J: JournalStore + Clone +
         let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
         let member_id = env.org.identity();
         let principal = member_id.principal;
-        let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
-        let (space, joined) = space_with(&mut owner, &mut [&mut member]).await;
+        // A live subscriber checks standing in the background and can repair
+        // its own interrupted write before the sender reaches the gate.
+        let mut member = Https::new(broker.addr, &env.ca);
+        member.establish(&member_id).await.unwrap();
+        let space = create_space(&mut owner).await;
+        let joined = add_members(&mut owner, space, 0, &[&member_id]).await;
         let wake = action == ConsentAction::Wake;
         let rule = ConsentRule::new(
             ConsentSubject::Principal(owner_id.principal),
@@ -113,9 +117,9 @@ async fn exercise<P: JournalApplier + Clone + 'static, J: JournalStore + Clone +
         };
         let send = message(&owner_id, space, 1, &spec, b"controlled by the recipient");
         failpoints::set("journal.after_domain_write", Action::Error);
-        let refused_change = member.call(&change).await;
+        let refused_change = member.frames(vec![Frame::wrap(1, &change).unwrap()]).await;
         failpoints::remove("journal.after_domain_write");
-        assert_eq!(refused(&refused_change), Outcome::JournalUnavailable);
+        assert_eq!(refused(&refused_change[0]), Outcome::JournalUnavailable);
         let scope = Scope::Principal(principal);
         let committed = authority.head(scope).await.unwrap();
         let before = primary
@@ -170,9 +174,19 @@ async fn exercise<P: JournalApplier + Clone + 'static, J: JournalStore + Clone +
         if wake {
             let accepted: SendAccepted = open_or_refusal(&response).unwrap();
             assert_eq!(accepted.annotation.statement.seq.0, joined + 1);
-            let got = items_through(&mut member, joined + 1, WAIT).await;
+            let read = CursorRead {
+                space,
+                after: Seq(joined),
+                max: 1,
+            };
+            let got = member.frames(vec![Frame::wrap(2, &read).unwrap()]).await;
+            let delivery: Deliver = open_or_refusal(&got[0]).unwrap();
             assert_eq!(
-                got.last().unwrap().annotation().statement.wake_granted,
+                delivery.annotation.statement.message_ref(),
+                accepted.annotation.statement.message_ref()
+            );
+            assert_eq!(
+                delivery.annotation.statement.wake_granted,
                 WakeLevel::Normal
             );
         } else {
@@ -180,7 +194,6 @@ async fn exercise<P: JournalApplier + Clone + 'static, J: JournalStore + Clone +
             let accepted = send_text(&mut owner, space, 1, b"still usable").await;
             assert_eq!(accepted.annotation.statement.seq.0, joined + 1);
         }
-        member.close().await;
         owner.close().await;
     }
     broker.stop().await;

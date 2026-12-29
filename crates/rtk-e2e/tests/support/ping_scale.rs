@@ -44,6 +44,7 @@ impl Pings {
                     space,
                     epoch: 0,
                     policy,
+                    retention: None,
                 })
                 .await,
         )

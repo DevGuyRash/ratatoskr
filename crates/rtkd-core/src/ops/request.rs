@@ -474,6 +474,15 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::RequestCancel, Request::RequestCancel(input)) => {
+            // Whoever redeemed a join link is no member yet, and its request is this device's alone.
+            if let Some(ended) = endpoint
+                .endpoint()
+                .cancel_redemption(input.space, input.request)
+                .await
+                .map_err(domain)?
+            {
+                return crate::api::completed(operation, super::governance::exchange_view(ended));
+            }
             let id = endpoint
                 .endpoint()
                 .safety_control(

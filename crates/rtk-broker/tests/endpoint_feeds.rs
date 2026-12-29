@@ -14,7 +14,51 @@ use rtk_proto::{
 use rtk_types::{Generation, MessageRef, Outcome, SecretHandleId, SpaceId};
 
 on_both! {
+    both_feeds_require_the_roster_identity_and_allow_rotation => roster_identity;
     burns_and_secret_revocations_are_read_incrementally_from_cursors => incremental;
+    a_member_gets_a_slow_answer_and_a_stranger_the_uniform_refusal => slow;
+}
+
+/// A store that answers late keeps no member from what it asked for. For everybody else a private
+/// space and one that does not exist stay alike, in what is said and in when (§13.9).
+/// Whoever pauses the broker at a named point does it alone: the first visit of anybody counts.
+static PAUSES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+async fn slow(env: Env) {
+    let _others = PAUSES.read().await;
+    // Only this backend lets a test hold up the one table the answer needs.
+    let Some(pg) = &env.pg else { return };
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut stranger = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    send_text(&mut alice, space, 0, b"members only").await;
+
+    let pool = pg.pool(&pg.authority, 1);
+    let mut db = pool.get().await.unwrap();
+    let lock = db.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE journal_heads IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let (key, spaces) = (broker.key, [space]);
+    let mut answer = Box::pin(feeds(&mut alice, &key, &spaces, &[]));
+    let refusals = async {
+        let mut said = Vec::new();
+        for asked in [space, SpaceId::from_bytes(random16())] {
+            let started = std::time::Instant::now();
+            said.push(feeds(&mut stranger, &key, &[asked], &[]).await.err());
+            assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+        }
+        assert!(said[0].is_some());
+        assert_eq!(said[0], said[1]);
+    };
+    tokio::select! {
+        early = &mut answer => panic!("nothing could be read yet: {:?}", early.err()),
+        () = refusals => {}
+    }
+    lock.rollback().await.unwrap();
+    assert_eq!(answer.await.unwrap().logs[0].0, space);
+    broker.stop().await;
 }
 
 fn burn(by: &Identity, space: SpaceId, accepted: &SendAccepted) -> BurnSubmit {
@@ -96,7 +140,84 @@ async fn burn_page(client: &mut Client, space: SpaceId) -> Frame {
     client.call_frame(frame).await
 }
 
+async fn read_both(
+    client: &mut Client,
+    key: &rtk_crypto::VerifyingKey,
+    space: SpaceId,
+) -> (Result<(), Outcome>, Result<(), Outcome>) {
+    let snapshot = feeds(client, key, &[space], &[]).await.map(|snapshot| {
+        assert_eq!(snapshot.logs[0].0, space);
+    });
+    let reply = burn_page(client, space).await;
+    let page = rtk_codec::from_slice::<Signed<rtk_broker::burn_feed::Page>>(&reply.body)
+        .map_err(|_| refused(&reply))
+        .map(|page| assert_eq!(page.verify(key).unwrap().query.space, space));
+    (snapshot, page)
+}
+
+async fn roster_identity(env: Env) {
+    let _others = PAUSES.read().await;
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut member = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut member).await;
+    assert_eq!(
+        read_both(&mut member, &broker.key, space).await,
+        (Ok(()), Ok(()))
+    );
+
+    let next = env.org.identity().key;
+    let mut change = commit(&id, space, 0, Generation(1), &[], &[]);
+    change.rotation = Some(Box::new(rtk_broker::wire::KeyRotation {
+        rotation: rtk_identity::DeviceKeyRotation::sign(
+            id.device,
+            &id.key,
+            next.verifying_key(),
+            now(),
+        )
+        .unwrap(),
+        certificate: Signed::sign(
+            rtk_proto::DeviceCertificate {
+                device_key: next.verifying_key(),
+                admitted_by: rtk_proto::Admitter::Device(id.device),
+                ..id.certificate.statement.clone()
+            },
+            &next,
+        )
+        .unwrap(),
+    }));
+    open_or_refusal::<SendAccepted>(&member.call(&change).await).unwrap();
+    assert_eq!(
+        read_both(&mut member, &broker.key, space).await,
+        (Ok(()), Ok(()))
+    );
+    member.close().await;
+
+    // Neither the previous key under another principal nor an unadmitted key suffices.
+    let mut other = env.org.identity();
+    other.key = id.key.clone();
+    for mut stranger in [other, env.org.device_of(id.principal)] {
+        stranger.device = id.device;
+        stranger.certificate = env.org.enrolled(
+            stranger.principal,
+            id.device,
+            &stranger.key,
+            rtk_types::ClientClass::Native,
+        );
+        let mut client = Client::connect(broker.addr, &env.ca, &stranger).await;
+        for asked in [SpaceId::from_bytes(random16()), space] {
+            assert_eq!(
+                read_both(&mut client, &broker.key, asked).await,
+                (Err(Outcome::NotFound), Err(Outcome::NotFound))
+            );
+        }
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
 async fn incremental(env: Env) {
+    let _others = PAUSES.read().await;
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let handle = SecretHandleId::from_bytes(random16());
@@ -260,6 +381,7 @@ async fn incremental(env: Env) {
 
 #[tokio::test]
 async fn feed_refresh_requires_a_roster_read_without_a_writer_session() {
+    let _others = PAUSES.read().await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (broker, primary, _) = counting::start(&env, Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
@@ -293,8 +415,9 @@ async fn feed_refresh_requires_a_roster_read_without_a_writer_session() {
 
 #[tokio::test]
 async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
+    let _alone = PAUSES.write().await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let (broker, _, journal) = counting::start(&env, Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
@@ -303,8 +426,19 @@ async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
         .await
         .unwrap();
     let removed = member.id.device;
-    let (seen, release) = primary.hold_next_register_read(space);
+    // The feed holds a head of the journal and has just found the device in the roster. A slow
+    // journal lets the session look the device up on its own before that, which is not the moment.
+    let (reading, read) = journal.hold_head(Scope::Space(space));
+    let (entered, seen) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    rtk_env::failpoints::pause_once("broker.member_head", async move {
+        let _ = entered.send(());
+        let _ = released.await;
+    });
     let change = async {
+        reading.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        read.send(()).unwrap();
         seen.await.unwrap();
         let removal = commit(
             &owner.id,

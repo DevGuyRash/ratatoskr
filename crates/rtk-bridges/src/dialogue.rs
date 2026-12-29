@@ -126,7 +126,20 @@ pub async fn send(
     space: rtk_types::SpaceId,
     dialogue: &Dialogue,
 ) -> Result<MessageRef> {
-    let outbox = queue(endpoint, space, dialogue, None).await?;
+    // Each durable reply describes one proposal, change of copy state or
+    // admission. A stop after acceptance must reuse the same outbox row.
+    let once = match dialogue {
+        Dialogue::LinkChallenge { .. }
+        | Dialogue::CopyBurned { .. }
+        | Dialogue::PairWelcome { .. } => {
+            let bytes = rtk_codec::to_vec(&("rtk-bridges.reply", dialogue)).map_err(malformed)?;
+            let mut key = [0; 16];
+            key.copy_from_slice(&rtk_crypto::sha256(&bytes)[..16]);
+            Some(rtk_types::RequestId::from_bytes(key))
+        }
+        _ => None,
+    };
+    let outbox = queue(endpoint, space, dialogue, once).await?;
     client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
     endpoint.sent_ref(outbox).await.map_err(mapped)
 }
@@ -498,7 +511,8 @@ impl<T: PlatformTransport> Bridge<T> {
                 if !self.is_good(via, pair, &offer).await? {
                     return Err(Outcome::NotAdmitted.into());
                 }
-                crate::attach::begin_admission(endpoint, client, self.kt.as_ref(), offer).await?
+                crate::attach::begin_admission(endpoint, client, self.kt.as_ref(), offer, None)
+                    .await?
             }
         };
         let welcome = match crate::attach::finish_admission(endpoint, client, admission).await {
@@ -524,6 +538,8 @@ impl<T: PlatformTransport> Bridge<T> {
             },
         )
         .await?;
+        rtk_env::failpoint!("bridge.pair.welcomed")
+            .map_err(|_| Error(Outcome::JournalUnavailable))?;
         self.store.put(key("pair-admitted", &pair)?, true).await?;
         done().await
     }
@@ -642,6 +658,8 @@ impl<T: PlatformTransport> Bridge<T> {
         if !info.members.contains(&record.sender) {
             return Err(Outcome::NotAdmitted.into());
         }
+        // Only the counterpart can say its device has consumed the Welcome.
+        self.store.put(key("pair-joined", &pair)?, true).await?;
         let config = held.config();
         let awaited = pair_awaited(config, &config.target, record.sender)?;
         let Some(asked) = self.store.get::<String>(awaited).await? else {
@@ -709,14 +727,13 @@ impl<T: PlatformTransport> Bridge<T> {
                  this, ignore it.",
                 code.as_str()
             ));
-            progress = Some(LinkProgress {
+            let begun = LinkProgress {
                 proposal,
                 delivered: false,
                 sent: false,
-            });
-            self.store
-                .put(progress_key.clone(), progress.clone())
-                .await?;
+            };
+            self.store.put(progress_key.clone(), begun.clone()).await?;
+            progress = Some(begun);
         }
         let Some(mut progress) = progress else {
             return Err(Outcome::Failed.into());
@@ -741,6 +758,8 @@ impl<T: PlatformTransport> Bridge<T> {
                 },
             )
             .await?;
+            rtk_env::failpoint!("bridge.link.prompted")
+                .map_err(|_| Error(Outcome::JournalUnavailable))?;
             progress.sent = true;
             self.store.put(progress_key, progress).await?;
         }
@@ -847,19 +866,16 @@ impl<T: PlatformTransport> Bridge<T> {
                         return self.store.put(done_key, true).await;
                     }
                     self.store.put(flight_key, None::<RequestId>).await?;
-                    return Err(Outcome::Failed.into());
-                }
-                match Delivery::restore_in(registration, &runner, self.carrier, request).await {
-                    Ok(delivery) => (delivery, request),
-                    // Planned but never stored: nothing was sent.
-                    Err(Error(Outcome::NotFound)) => {
-                        self.store
-                            .put(flight_key.clone(), None::<RequestId>)
-                            .await?;
+                    // Retry the original dialogue step so even a lapsed link
+                    // challenge is generated afresh before planning.
+                    if standing == rtk_sdk::EffectStanding::NotDone {
                         return Err(Outcome::JournalUnavailable.into());
                     }
-                    Err(error) => return Err(error),
+                    return Err(Outcome::Failed.into());
                 }
+                let delivery =
+                    Delivery::restore_in(registration, &runner, self.carrier, request).await?;
+                (delivery, request)
             }
             None => {
                 let text = text.ok_or(Error(Outcome::JournalUnavailable))?;
@@ -1099,10 +1115,10 @@ impl<T: PlatformTransport> Bridge<T> {
             } else {
                 Progress::Waits
             }
-        } else if self.is_inside(space).await {
+        } else if self.is("pair-joined", pair).await? && self.is_inside(space).await {
             Progress::In
         } else {
-            // That conversation is over, and a new one is made.
+            // The counterpart has yet to join, or the conversation is over.
             Progress::Waits
         })
     }

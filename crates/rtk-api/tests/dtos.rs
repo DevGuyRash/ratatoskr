@@ -103,6 +103,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
 #[test]
 fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() {
     let metadata = SecretMetadataInput {
+        recipient_devices: Default::default(),
         space: message_ref().space,
         display_name: "service credential".into(),
         kind: SecretKind::Token,
@@ -205,6 +206,7 @@ fn all_explain_targets_are_available_through_the_same_dto() {
 #[test]
 fn preflight_reports_unknown_consent_and_full_template_policy() {
     let result = PreflightResult {
+        conditions: Default::default(),
         unknown: vec![],
         snapshot: PolicySnapshotId([1; 32]),
         cached_only: true,

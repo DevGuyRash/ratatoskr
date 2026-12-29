@@ -1,6 +1,7 @@
 //! The shared mirror-bridge world: a real in-process broker, three humans, one bridge member and
 //! an HTTPS platform fake. Alice owns the space and attaches the bridge; Bob has opted in to it.
 #![allow(dead_code)]
+pub use super::deployment::OffsetClock;
 use super::{deployment, enrollment, platform, sdk};
 use platform::{FakeTransport, HttpsFake};
 use rtk_bridges::{
@@ -208,6 +209,7 @@ pub struct Base {
     pub carrier: SpaceId,
     pub platform: Platform,
     pub fake: HttpsFake,
+    transport_ca: TestCa,
     /// The org's log, as a broker serves it, and who certified that server.
     #[allow(dead_code)]
     pub log: HttpsFake,
@@ -245,6 +247,67 @@ impl Drop for Fresh {
     }
 }
 impl Base {
+    fn open_bridge(
+        platform: Platform,
+        member: &sdk::Member,
+        m: &Arc<BrokerClient>,
+        carrier: SpaceId,
+        store: &BridgeStore,
+        transport: FakeTransport,
+        clock: Arc<dyn rtk_env::Clock>,
+    ) -> Arc<Bridge<FakeTransport>> {
+        // The workspace or mailbox the credential serves, and the conversation it mirrors.
+        let (namespace, target) = match platform {
+            Platform::Email => ("bridge@example.test", "human@example.test"),
+            _ => ("team", "channel"),
+        };
+        Arc::new(Bridge::new(
+            member.endpoint.clone(),
+            m.clone(),
+            store.clone(),
+            carrier,
+            Provision {
+                platform,
+                local: Local {
+                    credential: SecretHandleId::from_bytes([8; 16]),
+                    namespace: namespace.into(),
+                    target: target.into(),
+                },
+                private_repository: false,
+            },
+            transport,
+            workers(),
+            clock,
+            Arc::new(rtk_crypto::SigningKey::generate(
+                &mut rtk_crypto::SeededRng::from_u64(77),
+                rtk_crypto::KeyClass::Device,
+            )),
+            milestones(),
+        ))
+    }
+
+    pub fn restart_bridge(&mut self) {
+        let pki = &self.world.pki;
+        self.store = BridgeStore::new(
+            rtk_store::EndpointStore::open(self._dir.path().join("bridge-role/bridge.db")).unwrap(),
+            pki.pool.clone(),
+        );
+        self.bridge = Self::open_bridge(
+            self.platform,
+            &self.member,
+            &self.m,
+            self.carrier,
+            &self.store,
+            FakeTransport::new(
+                &self.transport_ca,
+                &self.fake,
+                pki,
+                self.member.endpoint.clone(),
+            ),
+            pki.clock.clone(),
+        );
+    }
+
     /// Where the bridge reads the log.
     #[allow(dead_code)]
     pub fn log(&self) -> rtk_sdk::KtSource {
@@ -797,7 +860,12 @@ impl Base {
                 9201,
                 kind,
                 KeyCustody::PrincipalHeld,
-                vec![opt_in_for(platform)],
+                // Agent enrollment cannot stand in for a controller-signed bridge opt-in.
+                if kind == PrincipalKind::Agent {
+                    Vec::new()
+                } else {
+                    vec![opt_in_for(platform)]
+                },
             )
             .await;
             world.register(&member).await;
@@ -894,11 +962,6 @@ impl Base {
             Arc::new(move |seen, _| answers(&seen.path, &seen.body)),
         )
         .await;
-        // The workspace or mailbox the credential serves, and the conversation it mirrors.
-        let (namespace, target) = match platform {
-            Platform::Email => ("bridge@example.test", "human@example.test"),
-            _ => ("team", "channel"),
-        };
         let bridge_dir = tempfile::tempdir().unwrap();
         let role = bridge_dir.path().join("bridge-role");
         std::fs::create_dir(&role).unwrap();
@@ -911,29 +974,15 @@ impl Base {
             rtk_store::EndpointStore::open(role.join("bridge.db")).unwrap(),
             pki.pool.clone(),
         );
-        let bridge = Arc::new(Bridge::new(
-            member.endpoint.clone(),
-            m.clone(),
-            store.clone(),
+        let bridge = Self::open_bridge(
+            platform,
+            &member,
+            &m,
             carrier,
-            Provision {
-                platform,
-                local: Local {
-                    credential: SecretHandleId::from_bytes([8; 16]),
-                    namespace: namespace.into(),
-                    target: target.into(),
-                },
-                private_repository: false,
-            },
+            &store,
             FakeTransport::new(&transport_ca, &fake, pki, member.endpoint.clone()),
-            workers(),
             clock,
-            Arc::new(rtk_crypto::SigningKey::generate(
-                &mut rtk_crypto::SeededRng::from_u64(77),
-                rtk_crypto::KeyClass::Device,
-            )),
-            milestones(),
-        ));
+        );
         // Attaching is a floor right the template does not hand out; the policy issuer grants it.
         let mut rights = alice
             .endpoint
@@ -989,6 +1038,7 @@ impl Base {
             carrier,
             platform,
             fake,
+            transport_ca,
             log,
             log_ca,
             bridge,
@@ -1438,26 +1488,6 @@ where
     slot.into_inner().unwrap().unwrap()
 }
 
-/// The system clock plus an offset the test can move forward: time passes as it does for the
-/// other endpoints, and a test can add more.
-#[derive(Clone, Default)]
-pub struct OffsetClock(Arc<std::sync::atomic::AtomicU64>);
-impl OffsetClock {
-    pub fn advance(&self, by: DurationMs) {
-        self.0
-            .fetch_add(by.as_millis(), std::sync::atomic::Ordering::SeqCst);
-    }
-}
-impl rtk_env::Clock for OffsetClock {
-    fn now(&self) -> Timestamp {
-        rtk_env::SystemClock
-            .now()
-            .saturating_add(DurationMs::from_millis(
-                self.0.load(std::sync::atomic::Ordering::SeqCst),
-            ))
-    }
-}
-
 impl Base {
     /// A Slack button press (an interaction payload), signed as the platform signs it.
     pub async fn slack_button(
@@ -1656,4 +1686,24 @@ pub fn on_large_stack<F: std::future::Future<Output = ()> + 'static>(journey: fn
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// Count replies only after the reader has caught up through the retry.
+pub async fn bridge_replies(
+    s: &Scenario,
+    reader: &rtk_sdk::Endpoint,
+    after: MessageRef,
+) -> Vec<rtk_bridges::dialogue::Dialogue> {
+    let sent = s.member.endpoint.space_info(s.space).await.unwrap().cursor;
+    sdk::eventually(reader, || async {
+        reader.space_info(s.space).await.unwrap().cursor >= sent
+    })
+    .await;
+    rtk_bridges::dialogue::read_all(reader, s.space, after.seq)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(record, _)| record.sender == s.member.principal)
+        .filter_map(|(_, dialogue)| dialogue)
+        .collect()
 }
