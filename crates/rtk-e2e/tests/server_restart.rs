@@ -4,15 +4,32 @@
 
 use serde_json::{Value, json};
 use std::{
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
-struct Running(Child);
+struct Running(Child, std::fs::File);
 
 impl Running {
+    fn spawn(command: &mut Command) -> Self {
+        // A pipe could fill or stay open in a grandchild after a forced stop.
+        let log = tempfile::tempfile().unwrap();
+        let child = command.stderr(log.try_clone().unwrap()).spawn().unwrap();
+        Self(child, log)
+    }
+
+    fn stderr_tail(&mut self) -> String {
+        let len = self.1.metadata().unwrap().len();
+        self.1
+            .seek(SeekFrom::Start(len.saturating_sub(4096)))
+            .unwrap();
+        let mut tail = Vec::new();
+        (&mut self.1).take(4096).read_to_end(&mut tail).unwrap();
+        String::from_utf8_lossy(&tail).into_owned()
+    }
+
     fn kill(&mut self) {
         self.0.kill().unwrap();
         assert!(!self.0.wait().unwrap().success());
@@ -72,28 +89,38 @@ impl Machine<'_> {
         reply["result"].take()
     }
 
-    fn ready(&self, process: &mut Running) {
-        eventually("the daemon", || {
-            assert_eq!(process.0.try_wait().unwrap(), None, "ended before ready");
-            (self.ask(&["daemon", "status"])["reply"]["status"] == "completed").then_some(())
-        });
+    fn ready(&self, process: &mut Running, stage: &str) {
+        // bin_path builds the CLI on first use. Only time the actual probes.
+        rtk_testkit::bin_path("rtk-cli", "rtk");
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let answer = self.ask(&["daemon", "status"]);
+            let exit = process.0.try_wait().unwrap();
+            if exit.is_none() && answer["reply"]["status"] == "completed" {
+                return;
+            }
+            assert!(
+                exit.is_none() && Instant::now() < deadline,
+                "{stage}: exit {exit:?}, last rtk daemon status: {answer}, rtkd stderr: {}",
+                process.stderr_tail()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     fn daemon(&self, extra: &[&str]) -> Running {
-        let mut daemon = Running(
+        let mut daemon = Running::spawn(
             rtkd()
                 .args(["run", "--state-dir"])
                 .arg(self.0)
                 .args(["--token-stdin", "--share-token"])
                 .args(extra)
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap(),
+                .stdin(Stdio::piped()),
         );
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
         daemon.0.stdin.as_mut().unwrap().write_all(&*seed).unwrap();
-        self.ready(&mut daemon);
+        self.ready(&mut daemon, "direct daemon start");
         daemon
     }
 }
@@ -152,7 +179,7 @@ fn a_standalone_operator_is_neither_displaced_nor_reported_as_the_new_daemon() {
         "{said}"
     );
     assert!(!said.contains("are running"), "{said}");
-    operator.ready(&mut standalone);
+    operator.ready(&mut standalone, "standalone operator after refusal");
 }
 
 #[test]
@@ -163,12 +190,12 @@ fn a_forced_server_restart_delivers_the_waiting_message_once() {
     let said = initialize(dir, &addr);
     let state = dir.join("operator");
     let operator = Machine(&state);
-    let start = || {
-        let mut service = Running(server(dir, "run").spawn().unwrap());
-        operator.ready(&mut service);
+    let start = |stage| {
+        let mut service = Running::spawn(&mut server(dir, "run"));
+        operator.ready(&mut service, stage);
         service
     };
-    let mut service = start();
+    let mut service = start("initial server start");
     operator.done(&["up"]);
     let second = server(dir, "run").output().unwrap();
     assert!(!second.status.success());
@@ -249,7 +276,7 @@ fn a_forced_server_restart_delivers_the_waiting_message_once() {
             .contains("goes out by itself")
     );
 
-    let mut restarted = start();
+    let mut restarted = start("server restart after forced stop");
     let query = json!({"space": space, "query": "waiting", "page": {"limit": 10}}).to_string();
     let messages = || operator.done(&["message", "search", "--args", &query])["items"].take();
     // No up or resend on either side until the recipient actually has it.
