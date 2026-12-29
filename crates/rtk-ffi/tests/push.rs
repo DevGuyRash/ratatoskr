@@ -151,6 +151,7 @@ fn an_app_on_the_c_abi_is_pinged_while_it_sleeps_and_not_after_it_withdraws() {
         phone_client.close().await;
         (alice, phone, alice_client, space)
     });
+    let target = phone.principal;
     let wake = |text: &str| {
         let text = text.to_owned();
         runtime.block_on(async {
@@ -164,7 +165,7 @@ fn an_app_on_the_c_abi_is_pinged_while_it_sleeps_and_not_after_it_withdraws() {
                 }),
             );
             compose.wake = WakeLevel::Normal;
-            compose.wake_targets = [phone.principal].into();
+            compose.wake_targets = [target].into();
             let id = alice.endpoint.send(compose).await.unwrap();
             alice_client.wait_accepted(id, WAIT).await.unwrap();
         });
