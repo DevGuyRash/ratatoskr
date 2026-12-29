@@ -3189,3 +3189,337 @@ async fn a_restored_broker_serves_after_a_slow_object_journal_catch_up() {
     server.abort();
     let _ = server.await;
 }
+
+/// §5.1. Replace the files in place without using the broker's restore command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_personal_installation_notices_older_files_but_can_move() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let old = env.path("personal");
+    let new = env.path("moved");
+    let config = write_config(&env, &old.join("broker"), "");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("[state]", "[state]\nembedded = true")
+        .replace(
+            &format!("{}/", env.dir.path().to_string_lossy().replace('\\', "/")),
+            "",
+        );
+    // Use the ordinary relative database names and update the directory as the SDK does.
+    let prepare = |root: &std::path::Path| {
+        let dir = root.join("broker");
+        let config = dir.join("broker.toml");
+        let text = text.replace("personal/broker", &dir.to_string_lossy().replace('\\', "/"));
+        std::fs::write(&config, text).unwrap();
+        config
+    };
+    let config = prepare(&old);
+    let id = env.org.identity();
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    let mut alice = Client::connect(process.addr, &env.ca, &id).await;
+    let bob_id = env.org.identity();
+    let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    alice.close().await;
+    process.stop().await;
+    std::fs::rename(&old, &new).unwrap();
+    let config = prepare(&new);
+    // The broker shut down and closed its WALs. Keep the three databases and its
+    // generation from that same instant. Leave its identity and other files in place.
+    let yesterday = ["primary.db", "authority.db", "evidence.db", "generation"].map(|name| {
+        let path = new.join("broker").join(name);
+        let contents = std::fs::read(&path).unwrap();
+        (path, contents)
+    });
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    let mut alice = Client::connect(process.addr, &env.ca, &id).await;
+    send_text(&mut alice, space, 1, b"after the backup").await;
+    alice.close().await;
+    process.stop().await;
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    process.stop().await;
+    // Prevent new writes beside the installation on the first restart.
+    // Its readable observations must still expose the missing commit.
+    #[cfg(unix)]
+    let sibling = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::fs::read_dir(env.dir.path())
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".ratatoskr-progress-")
+            })
+            .unwrap()
+            .path();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        path
+    };
+    for (path, contents) in yesterday {
+        std::fs::write(path, contents).unwrap();
+    }
+    for _ in 0..2 {
+        let process = Process::spawn(&config, None, false).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                new.join(sibling.file_name().unwrap())
+                    .join("primary")
+                    .is_file()
+            );
+        }
+        assert_eq!(process.mode, "EvidenceGap");
+        let mut alice = Client::connect(process.addr, &env.ca, &id).await;
+        let revoke = RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Principal(id.principal),
+            compromised_since: None,
+            requested_at: now(),
+        };
+        assert_eq!(
+            refused(&alice.call(&revoke).await),
+            Outcome::OutcomeUnknown {
+                reason: Some(UnknownReason::EvidenceGap)
+            }
+        );
+        alice.close().await;
+        process.stop().await;
+    }
+}
+
+/// §5.1, §19. Measure the incremental cost on an ordinary send. Both brokers run in
+/// embedded mode, with the same clients and workload. Only observation differs.
+/// Report timings, never gate correctness on the speed of the test machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual latency measurement"]
+async fn measure_personal_broker_delivery_latency() {
+    use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
+    use std::time::Instant;
+
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let sender = env.org.identity();
+    let receiver = env.org.identity();
+    let mut samples = [Vec::<u128>::new(), Vec::new()];
+    for round in 0_usize..6 {
+        for index in [round % 2, 1 - round % 2] {
+            let label = format!("round-{round}-{index}");
+            let dir = env.path(&label);
+            broker_directory(&dir);
+            let primary = dir.join("primary.db");
+            let journal = |name: &str| {
+                let path = dir.join(name);
+                if index == 0 {
+                    SqliteJournalStore::open(path).unwrap()
+                } else {
+                    SqliteJournalStore::open_observed(&path, &path.with_extension("record"))
+                        .unwrap()
+                        .0
+                }
+            };
+            let primary = if index == 0 {
+                SqlitePrimaryStore::open(primary).unwrap()
+            } else {
+                SqlitePrimaryStore::open_observed(&primary, &dir.join("primary.record"))
+                    .unwrap()
+                    .0
+            };
+            let broker = env
+                .run(
+                    primary,
+                    journal("authority.db"),
+                    journal("evidence.db"),
+                    Start {
+                        embedded: true,
+                        ..Start::default()
+                    },
+                    false,
+                    env.seed,
+                    &label,
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut alice = Client::connect(broker.addr, &env.ca, &sender).await;
+            let mut bob = Client::connect(broker.addr, &env.ca, &receiver).await;
+            let (space, joined) = space_with(&mut alice, &mut [&mut bob]).await;
+            let mut batch = Vec::new();
+            for n in 1..=20 {
+                let body = format!("ordinary message {n}");
+                let start = Instant::now();
+                let accepted = send_text(&mut alice, space, 1, body.as_bytes()).await;
+                let elapsed = start.elapsed().as_micros();
+                assert_eq!(accepted.annotation.statement.seq, Seq(joined + n));
+                let got = items(&mut bob, 1, WAIT).await;
+                assert_seqs(&got, &broker.key, &[joined + n]);
+                assert_eq!(got[0].body(), Some(body.into_bytes()));
+                if n > 4 {
+                    batch.push(elapsed);
+                }
+            }
+            batch.sort_unstable();
+            eprintln!(
+                "ordinary send round={round} observed={} microseconds={batch:?}",
+                index == 1
+            );
+            samples[index].extend(batch);
+            alice.close().await;
+            bob.close().await;
+            broker.stop().await;
+        }
+    }
+    for (index, mut times) in samples.into_iter().enumerate() {
+        times.sort_unstable();
+        assert_eq!(times.len(), 96);
+        eprintln!(
+            "ordinary send observed={} n=96 median_us={} p95_us={}",
+            index == 1,
+            times[47].midpoint(times[48]),
+            times[91]
+        );
+    }
+}
+
+/// A personal installation as the daemon lays it out, with its databases inside `root`/broker.
+#[cfg(target_os = "linux")]
+fn personal(env: &Env, root: &std::path::Path) -> std::path::PathBuf {
+    let config = write_config(env, &root.join("broker"), "");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("[state]", "[state]\nembedded = true")
+        .replace(
+            &format!("path = \"{}/", env.dir.path().to_string_lossy()),
+            "path = \"",
+        );
+    std::fs::write(&config, text).unwrap();
+    config
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_personal_backup_cannot_displace_or_race_its_original() {
+    use rtk_broker::{BrokerConfig, launch};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let original = env.path("personal");
+    let copy = env.path("copy");
+    let config = personal(&env, &original);
+    Process::spawn(&config, None, false).await.stop().await;
+    assert!(
+        std::process::Command::new("cp")
+            .arg("-a")
+            .args([&original, &copy])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let other = copy.join("broker/broker.toml");
+    let text = std::fs::read_to_string(&other)
+        .unwrap()
+        .replace(&*original.to_string_lossy(), &copy.to_string_lossy());
+    std::fs::write(&other, text).unwrap();
+    let a = BrokerConfig::load(&config).unwrap();
+    let b = BrokerConfig::load(&other).unwrap();
+    let refusal = launch(&b, false).await.err().unwrap().to_string();
+    assert!(
+        refusal.contains("original still present") && refusal.contains("--restored"),
+        "{refusal}"
+    );
+    for _ in 0..2 {
+        let first = Process::spawn(&config, None, false).await;
+        assert_eq!(first.mode, "Serving");
+        let refusal = launch(&b, true).await.err().unwrap().to_string();
+        assert!(
+            refusal.contains("already runs") && refusal.contains("--restored"),
+            "{refusal}"
+        );
+        first.stop().await;
+    }
+    // Both launches request a replacement, so only the identity lock can exclude one.
+    let (one, two) = tokio::join!(launch(&a, true), launch(&b, true));
+    assert_ne!(one.is_ok(), two.is_ok());
+    one.or(two).unwrap().shutdown().await;
+    let replacement = Process::spawn(&other, None, true).await;
+    replacement.stop().await;
+    Process::spawn(&other, None, false).await.stop().await;
+    assert!(launch(&a, false).await.is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_personal_counter_can_survive_a_home_restore_and_warns_if_missing() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let home = env.path("home");
+    let config = personal(&env, &home.join("server"));
+    let counters = env.path("separate");
+    let text = std::fs::read_to_string(&config).unwrap().replace(
+        "[state]",
+        &format!("[state]\nprogress_dir = {:?}", counters),
+    );
+    std::fs::write(&config, text).unwrap();
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rtk-broker"))
+            .env("RUST_LOG", "warn")
+            .arg("--parent-stdin")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&counters, b"not a directory").unwrap();
+    let blocked = run();
+    let why = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success()
+            && why.contains(&*counters.to_string_lossy())
+            && why.contains("progress"),
+        "{why}"
+    );
+    std::fs::remove_file(&counters).unwrap();
+    std::fs::create_dir(&counters).unwrap();
+    let first = run();
+    assert!(first.status.success(), "{first:?}");
+    let record = std::fs::read_dir(&counters)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(record.join("primary").exists());
+    let backup = env.path("home-backup");
+    assert!(
+        std::process::Command::new("cp")
+            .arg("-a")
+            .args([&home, &backup])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let broker = Process::spawn(&config, None, false).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    space_with(&mut alice, &mut [&mut bob]).await;
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::rename(backup, &home).unwrap();
+    let broker = Process::spawn(&config, None, false).await;
+    assert_eq!(broker.mode, "EvidenceGap");
+    broker.stop().await;
+    std::fs::remove_dir_all(record).unwrap();
+    let again = run();
+    assert!(
+        again.status.success()
+            && String::from_utf8_lossy(&again.stderr).contains("Cannot check for rollback"),
+        "{again:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[path = "support/personal.rs"]
+mod personal_starts;

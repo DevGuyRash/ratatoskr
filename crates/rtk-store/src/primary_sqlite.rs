@@ -51,6 +51,18 @@ impl SqlitePrimaryStore {
     }
     fn new(path: Option<&Path>) -> StoreResult<Self> {
         let database = Database::open(path, migrate)?;
+        Self::from_database(path, database)
+    }
+
+    /// §5.1. Open under the embedded broker's exclusive lock. The flag means that the
+    /// separately retained record is newer. Declare a restore before using the store.
+    pub fn open_observed(path: &Path, record: &Path) -> StoreResult<(Self, bool)> {
+        Self::check_layout(path)?;
+        let (database, older) = Database::open_observed(path, migrate, record)?;
+        Ok((Self::from_database(Some(path), database)?, older))
+    }
+
+    fn from_database(path: Option<&Path>, database: Database) -> StoreResult<Self> {
         let path = path
             .map(std::fs::canonicalize)
             .transpose()

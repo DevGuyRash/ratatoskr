@@ -1101,3 +1101,56 @@ async fn a_single_broker_grows_into_a_cluster_with_its_journals() {
     assert!(!started && said.contains("broker.seed"), "{said}");
     assert!(!state.join("broker.seed").exists(), "no new seed is made");
 }
+
+/// §19. The daemon regenerates broker.toml each time it starts a personal broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_personal_broker_keeps_external_observations_through_sdk_preparation() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let state = env.path("home/broker");
+    let external = env.path("external");
+    broker_directory(&state);
+    broker_directory(&external);
+    let settings = format!(
+        "progress_dir = {}\nencryption_layer = \"volume\"\nat_rest_encryption = \"LUKS2\"\nbackup_retention_days = 9\n",
+        toml::Value::String(external.to_str().unwrap().into())
+    );
+    std::fs::write(state.join("storage.toml"), settings).unwrap();
+    let mut last = 0;
+    for _ in 0..2 {
+        rtk_sdk::local_broker::prepare(&state, env.org.anchor.clone(), rtk_testkit::free_port())
+            .unwrap();
+        let path = state.join("broker.toml");
+        let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+        assert!(
+            rtk_broker::operator_statement(&config.operator)
+                .storage()
+                .qualified()
+        );
+        assert_eq!(config.state.progress_dir.as_ref(), Some(&external));
+        let broker = rtk_broker::launch(&config, false).await.unwrap();
+        broker.shutdown().await;
+        std::fs::remove_file(path).unwrap();
+        let dir = std::fs::read_dir(&external)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let current = ["primary", "authority", "evidence"]
+            .into_iter()
+            .map(|name| {
+                rusqlite::Connection::open_with_flags(
+                    dir.join(name),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap()
+                .query_row("SELECT version FROM rtk_local_progress", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+            })
+            .sum::<i64>();
+        assert!(current > last);
+        last = current;
+    }
+}

@@ -83,6 +83,7 @@ pub fn operator(
         join_request_retention: "none".into(),
         call_metadata_retention: "none".into(),
         roles: [OperatorRole::Gateway].into_iter().collect(),
+        encryption_layer: None,
         at_rest_encryption: "test volume".into(),
         backup_retention_ms: None,
         legal_demand_policy: "published".into(),

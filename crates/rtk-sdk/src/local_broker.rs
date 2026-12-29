@@ -106,18 +106,26 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     #[derive(Default, serde::Deserialize, serde::Serialize)]
     #[serde(deny_unknown_fields)]
     struct Storage {
+        progress_dir: Option<String>,
+        encryption_layer: Option<rtk_kt::EncryptionLayer>,
         at_rest_encryption: Option<String>,
         backup_retention_days: Option<u64>,
     }
-    let storage: Storage = match std::fs::read_to_string(directory.join("storage.toml")) {
+    let mut storage: Storage = match std::fs::read_to_string(directory.join("storage.toml")) {
         Ok(text) => toml::from_str(&text).map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Storage::default(),
         Err(error) => return Err(io(error)),
     };
+    let progress = storage
+        .progress_dir
+        .take()
+        .map_or_else(String::new, |root| {
+            format!("progress_dir = {}\n", toml::Value::String(root))
+        });
     let storage = toml::to_string(&storage).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
-         [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n\
+         [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n{progress}\
          [store]\nbackend = \"sqlite\"\npath = \"primary.db\"\n\
          {journal}\n\
          [trust]\nanchors = [\"trust.rce\"]\n\

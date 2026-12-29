@@ -193,7 +193,10 @@ pub struct InitArgs {
     /// credential. This can't be changed later.
     #[arg(long, value_name = "FILE")]
     journals: Option<PathBuf>,
-    /// What encrypts stored metadata? Name the volume or storage encryption, or say "none".
+    /// Which layer encrypts stored metadata? Choose volume, storage-layer or none.
+    #[arg(long)]
+    encryption_layer: Option<rtk_kt::EncryptionLayer>,
+    /// Actual encryption method used by that layer.
     /// Leave out if unknown.
     #[arg(long, value_name = "METHOD")]
     at_rest_encryption: Option<String>,
@@ -273,6 +276,7 @@ impl InitArgs {
             addresses: self.member_addresses,
             certificate,
             journals: self.journals,
+            encryption_layer: self.encryption_layer,
             at_rest_encryption: self.at_rest_encryption,
             backup_retention_days: self.backup_retention_days,
             operator: self.operator,
@@ -383,7 +387,7 @@ async fn init(setup: Setup) -> Result<()> {
     println!(
         "The server for {domain} is set up in {dir}.\n\
          \n  Organization  {org}\n  Broker        {address}\n  Certificate   {certificate}\n  Journals      {journals}\n  Connection    {connection}\n  Fingerprint   {fingerprint}\n\
-         \nNot done: nothing runs yet, nobody is invited, and no independent witness watches the transparency log, so spaces here are sealed and never host-confidential. Check [operator] in {config}. What encrypts stored metadata (at_rest_encryption)? How many days can deleted messages stay in backups (backup_retention_days)? Members see unknown for anything you leave undeclared.\n\
+         \nNot done: nothing runs yet, nobody is invited, and no independent witness watches the transparency log, so spaces here are sealed and never host-confidential. Check [operator] in {config}. What encrypts stored metadata (at_rest_encryption)? How many days can deleted messages stay in backups (backup_retention_days)? Set encryption_layer (volume, storage-layer or none), the actual method and a day limit (0 to 36525), or members see §19 storage as unqualified.\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}\n\
          2. Give people {connection}. It is public. Tell them the fingerprint over another channel, such as a call: whoever replaces the file decides whom they trust.\n\

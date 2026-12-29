@@ -132,6 +132,7 @@ pub fn builder<P: PrimaryStore + JournalApplier + Clone + 'static>(
             link_webhook_log_retention: "test lifetime".into(),
             join_request_retention: "test lifetime".into(),
             call_metadata_retention: "test lifetime".into(),
+            encryption_layer: None,
             at_rest_encryption: "test fixture only".into(),
             backup_retention_days: None,
             legal_demand_policy: "test fixture only".into(),

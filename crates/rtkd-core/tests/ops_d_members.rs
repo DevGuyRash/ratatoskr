@@ -467,6 +467,7 @@ impl Team {
             link_webhook_log_retention: "test lifetime".into(),
             join_request_retention: "test lifetime".into(),
             call_metadata_retention: "test lifetime".into(),
+            encryption_layer: None,
             at_rest_encryption: "test fixture".into(),
             backup_retention_days: None,
             legal_demand_policy: "test fixture".into(),

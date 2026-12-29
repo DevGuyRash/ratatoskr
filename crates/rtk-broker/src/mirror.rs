@@ -856,7 +856,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             authority: JournalTarget::Sqlite { path: a },
             evidence: JournalTarget::Sqlite { path: e },
         } => {
-            let journals = crate::launch::sqlite_journals(config, a, e).await?;
+            let journals = crate::launch::sqlite_journals(config, a, e, None, &mut None).await?;
             restore(&keys, &heads, source, journals).await?;
         }
         #[cfg(feature = "postgres")]

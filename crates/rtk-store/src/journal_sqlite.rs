@@ -25,6 +25,12 @@ impl SqliteJournalStore {
             database: Database::open(Some(path.as_ref()), migrate)?,
         })
     }
+    /// §5.1. Like [`crate::SqlitePrimaryStore::open_observed`], for a local journal.
+    pub fn open_observed(path: &Path, record: &Path) -> StoreResult<(Self, bool)> {
+        let (database, older) = Database::open_observed(path, migrate, record)?;
+        Ok((Self { database }, older))
+    }
+
     pub fn in_memory() -> StoreResult<Self> {
         Ok(Self {
             database: Database::open(None, migrate)?,

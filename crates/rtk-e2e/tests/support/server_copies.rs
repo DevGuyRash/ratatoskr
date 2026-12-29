@@ -479,6 +479,49 @@ fn a_server_runs_once_and_is_not_moved_while_any_part_of_it_runs() {
     succeeds(machine, "backup", directory, &away);
 }
 
+/// §4.4, §5.1. A copy of an installation is not a second device. Even starting
+/// the embedded broker by hand must not create two independent sequencers.
+#[test]
+fn a_personal_copy_on_another_machine_explains_why_it_cannot_run() {
+    let original = Machine::with_id("a");
+    let daemon = original.daemon();
+    assert_eq!(original.done(&["up"])["embedded_broker"], true);
+    daemon.stop();
+
+    let copy = Machine::with_id("b");
+    cp(&original.state, &copy.state);
+    let daemon = original.daemon();
+    let said = refuses(
+        &copy,
+        rtk(),
+        &["--state-dir", text(&copy.state), "daemon", "run"],
+    );
+    assert!(
+        said.contains("another machine") && said.contains("separate device"),
+        "{said}"
+    );
+
+    // Redirect the copied config to the copied folder, as the daemon would.
+    let config = copy.state.join("broker/broker.toml");
+    let contents = std::fs::read_to_string(&config).unwrap();
+    let updated = contents.replace(text(&original.state), text(&copy.state));
+    assert_ne!(contents, updated);
+    std::fs::write(&config, updated).unwrap();
+    let said = refuses(&copy, rtkd(), &["broker", "--config", text(&config)]);
+    assert!(
+        said.contains("another machine") && said.contains("separate device"),
+        "{said}"
+    );
+    original.done(&[
+        "space",
+        "create",
+        "--name",
+        "still here",
+        "--without-separation",
+    ]);
+    daemon.stop();
+}
+
 /// Nothing moves a person's own installation as a whole, so its broker makes no claim (§5.1).
 #[test]
 fn a_person_may_move_their_own_installation() {

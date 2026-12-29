@@ -229,6 +229,7 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let TypedAnswer::Disclosure(ledger) = disclosed.answer() else {
         panic!("UX-6")
     };
+    assert!(disclosed.text().contains("§19 storage: unqualified"));
     assert_eq!(ledger.declared.len(), 1, "{ledger:?}");
     assert_eq!(ledger.declared[0].path, "link L1");
     assert_eq!(

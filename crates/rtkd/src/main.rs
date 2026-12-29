@@ -1685,7 +1685,11 @@ fn execute(cli: Cli) -> Result<()> {
                     ));
                 }
                 runtime()?.block_on(async move {
-                    let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
+                    let failed = |error: rtk_broker::BrokerError| {
+                        eprintln!("the broker does not start: {error}");
+                        service_error(error)
+                    };
+                    let config = rtk_broker::BrokerConfig::load(&config).map_err(failed)?;
                     if announce_lan && config.server.client_ca.is_none() {
                         // §5.1: a sequencer found on a local network is reached over mutual TLS.
                         return Err(Error::refused(
@@ -1697,10 +1701,7 @@ fn execute(cli: Cli) -> Result<()> {
                     let policy = live.as_ref().map(|policy| policy.extension());
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
-                        .map_err(|error| {
-                            eprintln!("the broker does not start: {error}");
-                            service_error(error)
-                        })?;
+                        .map_err(failed)?;
                     if let Some(why) = &broker.copied {
                         eprintln!("{}", server::restored(&broker.report, why));
                     }
@@ -2278,6 +2279,13 @@ async fn run(
     let state_dir = state_dir.canonicalize()?;
     // Before anything of it reaches the network.
     let _operator = rtkd_core::server::hold_operator(&state_dir)?;
+    #[cfg(feature = "broker")]
+    rtk_broker::place::check_embedded_machine(&state_dir.join("broker")).map_err(|error| {
+        Error::Explained {
+            outcome: error.outcome(),
+            reason: error.to_string(),
+        }
+    })?;
     rtkd_core::endpoint::EndpointRuntime::check_layout(&state_dir)?;
     if installed.is_some() {
         config.require_installed()?;
