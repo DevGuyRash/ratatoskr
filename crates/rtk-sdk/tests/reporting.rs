@@ -132,7 +132,7 @@ async fn reporting<P, J>(
             supersedes: None,
         }),
     );
-    if timed.is_some() {
+    if let Some((_, relative)) = timed {
         let file = bob
             .endpoint
             .prepare_attachment(
@@ -145,11 +145,13 @@ async fn reporting<P, J>(
             )
             .await
             .unwrap();
-        compose.attachments.push(
+        compose.attachments.push(if relative {
+            file.expire_after(DurationMs::from_secs(5)).unwrap()
+        } else {
             file.expire_at(pki.now().saturating_add(DurationMs::from_secs(5)), &b)
                 .await
-                .unwrap(),
-        );
+                .unwrap()
+        });
     }
     let id = bob.endpoint.send(compose).await.unwrap();
     let seq = b.wait_accepted(id, WAIT).await.unwrap();
@@ -441,6 +443,38 @@ async fn reporting<P, J>(
     if let Some((clock, false)) = timed {
         clock.advance(DurationMs::from_secs(5));
         assert!(alice.endpoint.body(source).await.unwrap().attachments[0].erased);
+    }
+    if timed.is_some() {
+        let draft = rtk_sdk::ReportDraft {
+            reason: "expired file".into(),
+            reported: vec![packet.clone()],
+            context: vec![],
+        };
+        let id = alice
+            .endpoint
+            .send_report_packets(
+                space,
+                bob.principal,
+                draft,
+                rtk_types::RequestId::from_bytes([81; 16]),
+                [82; 32],
+            )
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        let reference = alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let view = bob.endpoint.read_report(reference).await.unwrap();
+        let verified = view.items[0].verified.as_ref().unwrap();
+        let ended = &verified.body.as_ref().unwrap().attachments[0];
+        assert!(ended.erased);
+        assert_eq!(
+            ended.expires_at,
+            Some(verified.entry.at.saturating_add(DurationMs::from_secs(5)))
+        );
     }
     alice.endpoint.burn_local(source).await.unwrap();
     assert_eq!(

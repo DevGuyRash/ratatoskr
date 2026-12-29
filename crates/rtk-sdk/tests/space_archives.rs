@@ -905,9 +905,16 @@ async fn a_hold_between_two_file_deadlines_protects_only_the_live_file() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hold_between_two_file_deadlines_on_postgresql() {
-    let Some((primary, authority, evidence, _cluster)) = sdk::pg::broker_stores().await else {
-        return;
-    };
+    if let Some((world, _cluster)) = postgres_world().await {
+        hold_between_deadlines(world).await;
+    }
+}
+
+async fn postgres_world() -> Option<(
+    World<rtk_store_pg::PostgresPrimaryStore, rtk_store_pg::PostgresJournalStore>,
+    rtk_testkit::PgCluster,
+)> {
+    let (primary, authority, evidence, cluster) = sdk::pg::broker_stores().await?;
     let start = SystemClock.now().as_millis() - DurationMs::from_hours(12).as_millis();
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
     let deployment = Deployment::with_stores(
@@ -918,12 +925,14 @@ async fn a_hold_between_two_file_deadlines_on_postgresql() {
         tempfile::tempdir().unwrap(),
     )
     .await;
-    hold_between_deadlines(World {
-        deployment,
-        clock,
-        endpoints: Default::default(),
-    })
-    .await;
+    Some((
+        World {
+            deployment,
+            clock,
+            endpoints: Default::default(),
+        },
+        cluster,
+    ))
 }
 
 async fn hold_between_deadlines<P, J>(world: World<P, J>)
@@ -1273,4 +1282,196 @@ where
     close_broker_client(a).await;
     close_broker_client(b).await;
     close_broker_client(c).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_reader_keeps_the_quote_and_the_other_file() {
+    file_and_quote(World::start(DurationMs::from_hours(12)).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_reader_keeps_the_quote_and_the_other_file_on_postgresql() {
+    if let Some((world, _cluster)) = postgres_world().await {
+        file_and_quote(world).await;
+    }
+}
+
+// T-BRN-16c. Only the re-shared file inherits the relative end. The
+// original text, a sibling file and a text-only quote outlive it.
+async fn file_and_quote<P, J>(world: World<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    use rtk_sdk::{BlobTransport, ReplyState};
+    use rtk_types::{HasOutcome, Outcome};
+    let [alice, bob, late] = world.members(7430).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let c = world.deployment.client(&late).await;
+    let space = world
+        .with_history((&alice, &a), HistoryPolicy::ReShare)
+        .await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    world.join((&alice, &a), (&late, &c), space).await;
+    close_broker_client(c).await;
+    let half = DurationMs::from_secs(3);
+    let life = DurationMs::from_secs(6);
+    let deadline = world.clock.now().saturating_add(life);
+    let mut files = Vec::new();
+    for data in ["brief", "other"] {
+        let file = alice
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(data.as_bytes().to_vec()),
+                data.into(),
+                "text/plain".into(),
+                5,
+                a.as_ref(),
+            )
+            .await
+            .unwrap();
+        files.push(if data == "brief" {
+            file.expire_after(life).unwrap()
+        } else {
+            file
+        });
+    }
+    let first = files[0].info().ciphertext_hash;
+    let second = files[1].info().ciphertext_hash;
+    let seq = say((&alice, &a), space, "keep this text", |msg| {
+        msg.attachments = files
+    })
+    .await;
+    let source = alice
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.message.seq == seq)
+        .unwrap()
+        .message;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let reply = alice
+        .endpoint
+        .reply(
+            source,
+            thread,
+            "still here".into(),
+            Some("this text".into()),
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(reply, WAIT).await.unwrap();
+    let reply = alice.endpoint.sent_ref(reply).await.unwrap();
+    world.clock.advance(half);
+    let id = alice
+        .endpoint
+        .reshare(
+            vec![source],
+            [bob.principal].into(),
+            rtk_types::RequestId::from_bytes([28; 16]),
+            [29; 32],
+        )
+        .await
+        .unwrap()[0];
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    let copy = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .read_attachment(copy, 0, 5, b.as_ref())
+            .await
+            .unwrap()
+            .as_slice(),
+        b"brief"
+    );
+    assert_eq!(
+        bob.endpoint.body(copy).await.unwrap().attachments[0].expires_at,
+        Some(deadline)
+    );
+    world.clock.advance(half);
+    for message in [source, copy] {
+        assert_eq!(
+            b.get_for(message, first, 0).await.unwrap_err().outcome(),
+            Outcome::NotFound
+        );
+        assert_eq!(
+            bob.endpoint
+                .read_attachment(message, 0, 5, b.as_ref())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+    }
+    let c = world.deployment.client(&late).await;
+    c.flush();
+    eventually(&late.endpoint, || async {
+        late.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    for (member, client) in [(&late, c.as_ref()), (&bob, b.as_ref())] {
+        let body = member.endpoint.body(source).await.unwrap();
+        assert!(matches!(body.payload,Payload::Text(t) if t.text=="keep this text"));
+        assert!(body.attachments[0].erased);
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment(source, 1, 5, client)
+                .await
+                .unwrap()
+                .as_slice(),
+            b"other"
+        );
+        assert!(matches!(
+            member.endpoint.reply_state(reply).await.unwrap(),
+            ReplyState::Resolved(Some(_))
+        ));
+        assert!(
+            member
+                .endpoint
+                .message_tombstones(source)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .history_entry(source)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            rtk_sdk::HistoryStatus::Validated
+        );
+    }
+    a.burn(alice.endpoint.request_burn(source).await.unwrap())
+        .await
+        .unwrap();
+    eventually(&late.endpoint, || async {
+        late.endpoint.reply_state(reply).await.unwrap() == ReplyState::TargetBurned
+    })
+    .await;
+    assert_eq!(
+        late.endpoint
+            .message_tombstones(source)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        c.get_for(source, second, 0).await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
 }
