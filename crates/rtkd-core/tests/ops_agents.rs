@@ -765,6 +765,8 @@ async fn a_confined_agent_sees_nested_mounts() {
             fs::create_dir(path).unwrap();
         }
         if path == output {
+            // Like an automount after first use, a second mount covers this one.
+            mount(Some("tmpfs"), path, Some("tmpfs"), flags, Some("size=1m")).unwrap();
             fs::write(path.join("covered"), "hidden").unwrap();
         }
         mount(Some("tmpfs"), path, Some("tmpfs"), flags, Some("size=1m")).unwrap();
@@ -825,6 +827,7 @@ async fn a_confined_agent_sees_nested_mounts() {
         umount2(path, MntFlags::MNT_DETACH).unwrap();
     }
     assert_eq!(w.read("output/covered"), "hidden");
+    umount2(&output, MntFlags::MNT_DETACH).unwrap();
     assert!(!w.file("output/result").exists());
 
     // A bind of the daemon's state would bypass the check on the workspace's name.
@@ -841,7 +844,8 @@ async fn a_confined_agent_sees_nested_mounts() {
     let mut request = SandboxRequest::new("/usr/bin/true");
     request.workspace = Some(w.workspace.path().to_owned());
     let (_gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
-    let Err(error) = SandboxLauncher::new(daemon).launch(request, inside) else {
+    let launcher = SandboxLauncher::new(daemon);
+    let Err(error) = launcher.launch(request.clone(), inside) else {
         panic!("a second name for daemon state entered the workspace");
     };
     assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
@@ -850,6 +854,50 @@ async fn a_confined_agent_sees_nested_mounts() {
         Some("a mount under the runtime or workspace could not be isolated")
     );
     umount2(&input, MntFlags::MNT_DETACH).unwrap();
+
+    // Leave only selected roots mounted, as with separately mounted subvolumes.
+    let volume = scratch.join("volume");
+    let other = scratch.join("other");
+    for path in [&volume, &other] {
+        fs::create_dir(path).unwrap();
+    }
+    mount(
+        Some("tmpfs"),
+        &volume,
+        Some("tmpfs"),
+        flags,
+        Some("size=1m"),
+    )
+    .unwrap();
+    for (root, target) in [
+        ("data", &other),
+        ("data/local", &input),
+        ("data/local2", &output),
+    ] {
+        let source = volume.join(root);
+        fs::create_dir(&source).unwrap();
+        mount(
+            Some(&source),
+            target,
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+    }
+    umount2(&volume, MntFlags::MNT_DETACH).unwrap();
+    let (_gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+    let Err(error) = launcher.launch(request.clone(), inside) else {
+        panic!("accepted a second path through a mounted parent");
+    };
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    umount2(&other, MntFlags::MNT_DETACH).unwrap();
+    let (_gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut child = launcher.launch(request, inside).expect("disjoint roots");
+    assert!(child.wait().unwrap().success());
+    for path in [&input, &output] {
+        umount2(path, MntFlags::MNT_DETACH).unwrap();
+    }
     fs::write(scratch.join("passed"), "").unwrap();
 }
 
