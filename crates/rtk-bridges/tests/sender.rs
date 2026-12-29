@@ -647,3 +647,30 @@ async fn delayed_notice(boundary: &'static str) {
     );
     assert_eq!(s.fake.count(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_repeat_keeps_the_original_notice_in_flight() {
+    let _serial = SERIAL.lock().await;
+    let mut s = Scenario::new(immediate(), true).await;
+    s.fake = HttpsFake::with(
+        &s.transport_ca,
+        Arc::new(|_, n| (if n == 1 { 503 } else { 422 }, Vec::new())),
+    )
+    .await;
+    s.peer_says("the first post may have arrived").await;
+    let sender = s.sender(clock());
+    let report = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert_eq!(s.fake.count(), 2, "{report:?}");
+    assert_eq!(
+        report.deferred,
+        Some(rtk_types::Outcome::OutcomeUnknown { reason: None })
+    );
+    let flight = s.registration.flight().await.unwrap().unwrap();
+    let later = s.sender(Arc::new(rtk_env::ManualClock::new(
+        s.world.pki.now().saturating_add(DurationMs::from_mins(10)),
+    )));
+    let again = later.pass(&s.registration, &s.aliases).await.unwrap();
+    assert!(!again.delivered);
+    assert_eq!(s.registration.flight().await.unwrap(), Some(flight));
+    assert_eq!(s.fake.count(), 2);
+}

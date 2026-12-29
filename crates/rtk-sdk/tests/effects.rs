@@ -2534,6 +2534,48 @@ async fn repeated_e3_duplicates_survive_a_retry_process_crash_on_postgresql() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovered_refusal_follows_the_live_refusal_path() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut p = pair(NOTIFY_E3, 335).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let snapshot = p.bob.snapshot();
+    fake.queue(Disposition::FailBefore(422));
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    let live = runner.run(&p.b, p.space, p.request, &system).await.unwrap();
+    assert!(matches!(
+        live,
+        EffectOutcome::FailedDefinite {
+            earlier_open: false,
+            ..
+        }
+    ));
+    drop(runner);
+    p.b.close().await;
+    p.bob.restore(&p.pki, &snapshot).await;
+    p.bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
+    p.broker.replay_evidence(&p.bob.endpoint, p.space).await;
+    let b = BrokerClient::start(p.bob.endpoint.clone(), p.broker.connector());
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    let recovered = runner.run(&b, p.space, p.request, &system).await.unwrap();
+    assert_eq!(fake.counts().requests, 1);
+    assert!(
+        matches!(
+            recovered,
+            EffectOutcome::FailedDefinite {
+                earlier_open: false,
+                ..
+            }
+        ),
+        "{recovered:?}"
+    );
+    p.a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restored_executor_never_re_executes_an_effect_it_touched_before_the_restore() {
     let _serial = FAILPOINTS.lock().await;
     let mut p = pair(NOTIFY_E3, 331).await;
@@ -3778,10 +3820,149 @@ async fn a_second_interrupted_e2_call_cannot_renew_the_providers_window() {
     }
 }
 
+async fn retire_reconciler(alice: &Member, carol: &Member) {
+    use rtk_crypto::KeyStore;
+    let key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let removal = rtk_proto::Signed::sign(
+        rtk_identity::DeviceSetRemoval {
+            principal: alice.principal,
+            device: alice.device,
+            removed_at: alice.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    carol
+        .endpoint
+        .record_device_removal(removal, key.verifying_key())
+        .await
+        .unwrap();
+}
+
+// A decision can reach the journal without the sealed copy ever being sent.
+async fn journal_absence(
+    alice: &Member,
+    broker: &common::SqliteBroker,
+    space: SpaceId,
+    attempt: &rtk_proto::AttemptRecord,
+    epoch: u64,
+    time: rtk_types::Timestamp,
+) {
+    use rtk_crypto::KeyStore;
+    let key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let decision = rtk_proto::ReconciliationRecord {
+        attempt_id: attempt.attempt_id,
+        effect_id: attempt.effect_id,
+        request_id: attempt.request_id,
+        resolution: Resolution::ConfirmedNotDone,
+        reconciler: alice.device,
+        time,
+        next_attempt_epoch: Some(epoch),
+        ceremony: None,
+    };
+    broker
+        .journal_evidence(
+            space,
+            rtk_proto::EvidenceEvent::Reconciliation(
+                rtk_proto::Signed::sign(decision, &key).unwrap(),
+            ),
+        )
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_uses_the_round_of_a_former_reconciler() {
+    exercise_extension(End::Resume, false, Some(Retirement::Former)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_rounds_with_reversed_attempt_ids_and_decision_clocks() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{AttemptEvent, EvidenceEvent, Signed};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4119, PrincipalKind::Human).await;
+    let space = t.space;
+    let request = effect_request(&t.alice, &[&t.bob], &t.a, space, NOTIFY_E3, 7).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, space, request, Generation(1))
+        .await
+        .unwrap();
+    stopped_at("executor.pb2", &bob, &t.b, (space, request), &system).await;
+    let first = bob
+        .journaled_attempt(space, request)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    journal_absence(
+        &t.alice,
+        &t.broker,
+        space,
+        &first,
+        1,
+        t.pki.now().saturating_add(DurationMs::from_secs(5)),
+    )
+    .await;
+    // A second signed attempt also stops before calling out. Both ID and clock order
+    // put the second decision first.
+    let mut second = first.clone();
+    second.attempt_id = rtk_types::AttemptId::from_bytes(1u128.to_be_bytes());
+    assert!(second.attempt_id < first.attempt_id);
+    second.time = t.pki.now();
+    let key = t
+        .bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let record = Signed::sign(second.clone(), &key).unwrap();
+    t.broker
+        .journal_evidence(
+            space,
+            EvidenceEvent::Attempt(Box::new(
+                AttemptEvent::new(record, None, BTreeSet::new()).unwrap(),
+            )),
+        )
+        .await;
+    journal_absence(&t.alice, &t.broker, space, &second, 2, second.time).await;
+    t.broker.serve_evidence();
+    t.b.synchronize_evidence(space).await.unwrap();
+    fake.queue(Disposition::FailAfter(503));
+    let third = bob.run(&t.b, space, request, &system).await.unwrap();
+    assert!(
+        matches!(third, EffectOutcome::OutcomeUnknown { .. }),
+        "{third:?}"
+    );
+    t.a.synchronize_evidence(space).await.unwrap();
+    reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedDone)
+        .await
+        .unwrap();
+    t.b.synchronize_evidence(space).await.unwrap();
+    assert_eq!(
+        bob.standing(space, request).await.unwrap(),
+        rtk_sdk::EffectStanding::Done
+    );
+    assert_eq!(fake.counts().performed, 1);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
 // A retired reconciler's authentic records must not block replay, but forged ones must.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn evidence_replay_authenticates_reconciliations_after_authority_loss() {
-    use rtk_crypto::KeyStore;
     let _serial = FAILPOINTS.lock().await;
     for removed_device in [false, true] {
         let t = team(4101 + u64::from(removed_device) * 10, PrincipalKind::Human).await;
@@ -3802,26 +3983,7 @@ async fn evidence_replay_authenticates_reconciliations_after_authority_loss() {
         .unwrap();
         t.broker.replay_evidence(&t.carol.endpoint, t.space).await;
         if removed_device {
-            let key = t
-                .alice
-                .keystore
-                .signing_key(rtk_sdk::DEVICE_KEY)
-                .unwrap()
-                .unwrap();
-            let removal = rtk_proto::Signed::sign(
-                rtk_identity::DeviceSetRemoval {
-                    principal: t.alice.principal,
-                    device: t.alice.device,
-                    removed_at: t.pki.now(),
-                },
-                &key,
-            )
-            .unwrap();
-            t.carol
-                .endpoint
-                .record_device_removal(removal, key.verifying_key())
-                .await
-                .unwrap();
+            retire_reconciler(&t.alice, &t.carol).await;
         } else {
             let id = t
                 .alice
@@ -6041,6 +6203,7 @@ async fn extension_case(end: End, marked: bool) {
 
 #[derive(Clone, Copy)]
 enum Retirement {
+    Former,
     Settlement,
     Expiry,
     Erasure,
@@ -6237,7 +6400,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
     .await;
     let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
     let prefix = fake.outcome_url("");
-    let system = Extension(
+    let mut system = Extension(
         HttpSystem::new(network, Limits::default(), e2_target(&fake)),
         prefix.clone(),
         if matches!(retire, Some(Retirement::Exhausted)) {
@@ -6308,6 +6471,50 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         assert_eq!((replay_rows(&t.bob), replay_rows(&t.carol)), (1, 1));
         let epoch = t.bob.endpoint.space_info(space).await.unwrap().epoch;
         match reason {
+            Retirement::Former => {
+                use rtk_testkit::ExternalRequest::{Lookup, Send};
+                let first = bob
+                    .journaled_attempt(space, request)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                journal_absence(&t.alice, &t.broker, space, &first.statement, 1, t.pki.now()).await;
+                t.b.synchronize_evidence(space).await.unwrap();
+                stopped_at("executor.pb3", &bob, &t.b, (space, request), &system).await;
+                assert_eq!(fake.counts().performed, 1);
+                retire_reconciler(&t.alice, &t.carol).await;
+                t.clock.advance(DurationMs::from_mins(11));
+                t.carol.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+                let carol = EffectRunner::new(t.carol.endpoint.clone());
+                let permit = carol
+                    .open_extension_question(
+                        &t.c,
+                        space,
+                        request,
+                        &prefix,
+                        DurationMs::from_days(30),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let answer = system.lookup(&permit).await;
+                if matches!(answer, rtk_sdk::LookupAnswer::NotFound) {
+                    system.2 = End::Resume;
+                    carol
+                        .resume_extension(&t.c, &permit, &system)
+                        .await
+                        .unwrap();
+                }
+                let calls = fake.requests();
+                assert_eq!(fake.counts().performed, 1, "{calls:?}");
+                assert!(
+                    matches!(calls.as_slice(), [Send(Some(first)), Send(Some(second)), Lookup(asked)]
+                    if first != second && second == asked),
+                    "{calls:?}"
+                );
+                assert!(matches!(answer, rtk_sdk::LookupAnswer::Found(_)));
+                return;
+            }
             Retirement::NextRound => {
                 bob.reconcile(
                     &t.b,
@@ -6569,7 +6776,6 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
             .unwrap()
             .unwrap();
         assert_eq!(saved.2, 1);
-        let mut system = system;
         system.2 = End::Resume;
         if end != End::Resume {
             assert_eq!(replay_rows(&t.carol), 1);

@@ -3201,51 +3201,52 @@ async fn reconcile_evidence(env: Env) {
     );
     open_or_refusal::<AttemptAck>(&owner.call(&append).await).unwrap();
 
-    let confirm = |previous: Option<Resolution>, on: &Identity| {
-        let proposal = Proposal {
-            id: rtk_types::ProposalId::from_bytes(random16()),
-            class: CeremonyClass::AcknowledgeEvidenceGap,
-            principal: id.principal,
-            created_at: time,
-            expiry: time.saturating_add(DurationMs::from_hours(1)),
-            decision: Vec::new(),
-        };
-        let replaces = if previous.is_some() {
-            "This replaces the previous decision of abandoned.\n"
-        } else {
-            ""
-        };
-        let text = format!(
-            "Request {request} in space {space} is outcome-unknown: evidence-gap. The record of what was attempted for it is incomplete or was already decided about, so nobody can tell from it whether its effect happened.\nThe latest attempt on record here is {attempt_id}.\nRecord that it happened? It will not be run again.\n{replaces}Proposal {}; decide before {}.\n",
-            proposal.id,
-            proposal.expiry.rfc3339()
-        );
-        let confirmation = Signed::sign(
-            CeremonyConfirmation {
-                proposal: proposal.id,
-                class: proposal.class,
-                decision: CeremonyDecision::Confirm,
-                channel: CeremonyChannel::SeparateDevice,
-                device: on.device,
-                confirmed_at: time,
-                rendered: rtk_proto::rendered_digest(&proposal, &text).unwrap(),
-            },
-            &on.key,
-        )
-        .unwrap();
-        ReconciliationRecord {
-            resolution: Resolution::ConfirmedDone,
-            ceremony: Some(Box::new(ReconciliationCeremony {
-                // The declaration is opaque at this tier. SDK tests verify its signer.
-                posture: Some(vec![1].into()),
+    let confirm_record =
+        |record: &ReconciliationRecord, previous: Option<Resolution>, on: &Identity| {
+            let proposal = Proposal {
+                id: rtk_types::ProposalId::from_bytes(random16()),
+                class: CeremonyClass::AcknowledgeEvidenceGap,
+                principal: id.principal,
                 created_at: time,
-                expiry: proposal.expiry,
-                confirmation,
+                expiry: time.saturating_add(DurationMs::from_hours(1)),
+                decision: Vec::new(),
+            };
+            let text = rtk_proto::GapResolution {
+                space,
+                request: record.request_id,
+                attempt: (record.attempt_id != rtk_types::AttemptId::from_bytes([0; 16]))
+                    .then_some(record.attempt_id),
+                resolution: Resolution::ConfirmedDone,
                 previous,
-            })),
-            ..token.clone()
-        }
-    };
+            }
+            .render(proposal.id, proposal.expiry);
+            let confirmation = Signed::sign(
+                CeremonyConfirmation {
+                    proposal: proposal.id,
+                    class: proposal.class,
+                    decision: CeremonyDecision::Confirm,
+                    channel: CeremonyChannel::SeparateDevice,
+                    device: on.device,
+                    confirmed_at: time,
+                    rendered: rtk_proto::rendered_digest(&proposal, &text).unwrap(),
+                },
+                &on.key,
+            )
+            .unwrap();
+            ReconciliationRecord {
+                resolution: Resolution::ConfirmedDone,
+                ceremony: Some(Box::new(ReconciliationCeremony {
+                    // The declaration is opaque at this tier. SDK tests verify its signer.
+                    posture: Some(vec![1].into()),
+                    created_at: time,
+                    expiry: proposal.expiry,
+                    confirmation,
+                    previous,
+                })),
+                ..record.clone()
+            }
+        };
+    let confirm = |previous, on: &Identity| confirm_record(&token, previous, on);
     let concurrent = confirm(None, &id);
     let ack = submit(&mut owner, token.clone()).await.unwrap();
     assert!(ack.reconciliation.is_some());
@@ -3304,6 +3305,35 @@ async fn reconcile_evidence(env: Env) {
             .reconciliation
             .is_some()
     );
+    // A proposal about a missing attempt is current only until the first append.
+    for (attempt_first, missing_after_restore) in [(false, false), (true, true), (true, false)] {
+        let request = request_and_claim(&mut owner, space, EffectClass::E3).await;
+        let first = attempt(&id, space, request, Generation(1), EffectClass::E3);
+        let EvidenceEvent::Attempt(event) = &first.event else {
+            unreachable!()
+        };
+        let record = ReconciliationRecord {
+            attempt_id: rtk_types::AttemptId::from_bytes(if missing_after_restore {
+                random16()
+            } else {
+                [0; 16]
+            }),
+            request_id: request,
+            effect_id: event.record().statement.effect_id,
+            ..token.clone()
+        };
+        let decision = confirm_record(&record, None, &phone);
+        if attempt_first {
+            open_or_refusal::<AttemptAck>(&owner.call(&first).await).unwrap();
+        }
+        let answer = submit(&mut owner, decision).await;
+        if attempt_first && !missing_after_restore {
+            assert_eq!(answer.unwrap_err(), Outcome::PolicyInputStale);
+        } else {
+            assert!(answer.unwrap().reconciliation.is_some());
+        }
+    }
+
     let mut reversal = token;
     reversal.time = time.saturating_add(DurationMs::from_secs(1));
     assert_eq!(

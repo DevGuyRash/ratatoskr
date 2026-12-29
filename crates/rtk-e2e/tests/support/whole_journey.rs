@@ -1237,3 +1237,27 @@ async fn continued_by_another_device(first: u32, replacement: u32, removed: bool
         "only progress requires a deletion claim"
     );
 }
+
+/// §10.2. The daemon lost the answer before it could post any details. The
+/// reconciler confirms performance, then the provider cannot show the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_eighth_unanswered_lookup_closes_a_known_success() {
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.fake.set_lookup_outage(true);
+    let request = k.interrupt("executor.pb3=error").await;
+    assert_eq!(k.fake.counts().performed, 1);
+    k.wait_for_unavailable_lookup().await;
+    assert!(reconcile(&k.e, request, true, false).await.is_none());
+    drop(k.e.daemon.process.take());
+    let before = k.fake.counts().lookups;
+    k.e.daemon
+        .restart_with_failpoints("reconciler.wait=error")
+        .await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    check_result(&k.e, request, 0, true).await;
+    let counts = k.fake.counts();
+    assert_eq!(
+        (counts.requests, counts.performed, counts.lookups - before),
+        (1, 1, 8)
+    );
+}

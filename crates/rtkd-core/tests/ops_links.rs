@@ -918,6 +918,7 @@ mod shortening {
         now: rtk_types::Timestamp,
         /// The answer of every call that changes something is lost, after it took effect.
         loses_answers: bool,
+        refuses: bool,
     }
 
     impl ShlinkUse for FakeCustody {
@@ -934,6 +935,12 @@ mod shortening {
             parameters: BTreeMap<String, Parameter>,
             permit: &EffectPermit,
         ) -> rtkd_core::Result<ShlinkAnswer> {
+            if self.refuses {
+                return Ok(ShlinkAnswer {
+                    result: rtk_proto::UseResult::Refused(Outcome::PolicyDenied),
+                    before_call: true,
+                });
+            }
             if operation == "delete" {
                 assert_eq!(permit.class, rtk_proto::ExternalClass::E2);
             }
@@ -1022,7 +1029,7 @@ mod shortening {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_daemons_shortener_creates_and_removes_a_links_short_url() {
         // A daemon's own principal is an agent; its note-to-self space serves here.
-        let (_state, runtime, server, space, _info) = support::broker_runtime().await;
+        let (state, runtime, server, space, _info) = support::broker_runtime().await;
         let ca = TestCa::new();
         let now = runtime.endpoint().now();
         let fake = ShortenerFake::start(&ca, now).await;
@@ -1053,6 +1060,7 @@ mod shortening {
             caller: runtime.principal(),
             now,
             loses_answers: false,
+            refuses: false,
         };
         let client = runtime.sequencer().await.unwrap();
         let broker = format!("https://127.0.0.1:{}", server.local_addr().port());
@@ -1270,6 +1278,68 @@ mod shortening {
                 .unwrap()
                 .is_empty()
         );
+        // A person can confirm creation without the URL. The second scan has
+        // no more work, and the link view distinguishes this from a refusal.
+        let made = create().await;
+        client.shorten_link(made, &losing).await.unwrap_err();
+        let open = runtime.endpoint().open_shortenings().await.unwrap();
+        assert_eq!(open.len(), 1);
+        let call = &open[0];
+        runner
+            .reconcile(
+                &client,
+                space,
+                call.request,
+                rtk_proto::Resolution::ConfirmedDone,
+                String::new(),
+            )
+            .await
+            .unwrap();
+        let kept = runtime
+            .endpoint()
+            .keep_settled_shortening(call)
+            .await
+            .unwrap();
+        let after = runtime.endpoint().open_shortenings().await.unwrap();
+        assert!(kept && after.is_empty(), "{after:?}");
+        let refused = create().await;
+        let refusing = Shortener::new(
+            FakeCustody {
+                refuses: true,
+                ..custody()
+            },
+            origin.clone(),
+        );
+        client.shorten_link(refused, &refusing).await.unwrap_err();
+        for call in runtime.endpoint().open_shortenings().await.unwrap() {
+            assert!(
+                runtime
+                    .endpoint()
+                    .keep_settled_shortening(&call)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            runtime
+                .endpoint()
+                .open_shortenings()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let api = Api::start(state.path(), runtime.clone()).await;
+        for link in [made, refused] {
+            let view = completed(api.call::<ops::LinkGet>(&LinkRequest { link }).await);
+            assert!(view.short_url.is_none());
+            let json = serde_json::to_value(&view).unwrap();
+            assert_eq!(
+                json["shortened_without_url"] == true,
+                link == made,
+                "{view:?}"
+            );
+        }
+        api.close().await;
         server.shutdown().await;
     }
 }

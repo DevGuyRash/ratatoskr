@@ -95,10 +95,21 @@ impl Waits {
 pub(crate) async fn run(context: Arc<DispatchContext>) {
     let uses = BoundUses::default();
     let mut waits = Waits::default();
-    let mut tick = tokio::time::interval(TICK);
+    // Exercise a whole backoff sequence against a real provider in process tests.
+    let fast = rtk_env::failpoint!("reconciler.wait").is_err();
+    let mut tick = tokio::time::interval(if fast {
+        Duration::from_millis(250)
+    } else {
+        TICK
+    });
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
+        if fast {
+            for wait in waits.0.values_mut() {
+                wait.next = Instant::now();
+            }
+        }
         let Ok(endpoint) = context.endpoint() else {
             continue;
         };
