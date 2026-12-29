@@ -183,3 +183,25 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
     let seen = done(&bob, &["space", "get", "--args", &ask]).await;
     assert_ne!(seen["removed"], true, "{seen}");
 }
+
+/// §4.6. A local report suffices even while the authority still admits the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suspected_device_cannot_resume_with_its_certificate() {
+    use rtk_types::{HasOutcome, Outcome};
+    use rtkd_core::endpoint::EndpointRuntime;
+
+    let mut daemon = Daemon::start().await;
+    done(&daemon, &["up"]).await;
+    drop(daemon.process.take());
+    let state = daemon.state.path();
+    for _ in 0..2 {
+        let report = std::process::Command::new(daemon.executable())
+            .args(["device", "suspect", "--state-dir"])
+            .arg(state)
+            .output()
+            .unwrap();
+        assert!(report.status.success(), "{report:?}");
+        let error = EndpointRuntime::open(state).await.err().expect("must readmit");
+        assert_eq!(error.outcome(), Outcome::NotAdmitted);
+    }
+}
