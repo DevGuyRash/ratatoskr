@@ -627,6 +627,13 @@ fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
     );
     let _watching = [watched(&mut owner), watched(&mut holder)];
     let [running, holding] = peer_operators(&owner, &holder);
+    let (writer, writing, _) = owner.enroll_agent();
+    let (reader, reading, id) = owner.enroll_agent();
+    let space = open_direct(&writer, &id);
+    say(&writer, &space, "remove this after the snapshot");
+    hears_once(&reader, "remove this after the snapshot");
+    let message = &found(&reader, "remove this after the snapshot")[0]["message"];
+    reading.stop();
     let away = tempfile::tempdir().unwrap();
     let backup = away.path().join("backup");
     let heads = away.path().join("heads");
@@ -678,6 +685,12 @@ fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
         }
     };
     let before = wait_for_mirror(&owner, 0, "heads.rce");
+    // The burn notice has a position beyond an ordinary message the partner
+    // cannot return. Only this space should close when its journal is replayed.
+    acknowledged(&writer, &space, "absent from the backup and the journal");
+    let burn = json!({"message": message, "preserve_for_report": false});
+    writer.done(&["burn", "--args", &burn.to_string()]);
+    writing.stop();
     let (_member, daemon, _, _) = owner.enroll_person();
     daemon.stop();
     let after = wait_for_mirror(&owner, before, "heads.rce");
@@ -729,6 +742,10 @@ fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
     );
     assert!(said.contains("Enrolled after the backup: 1."), "{said}");
     assert!(said.contains("witnessed positions"), "{said}");
+    assert!(
+        said.contains(&format!("{space}: first missing or conflicting message at ")),
+        "{said}"
+    );
     assert!(!store.fake.objects.lock().unwrap().is_empty());
     let restored = Server {
         machine,
