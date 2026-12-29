@@ -475,17 +475,11 @@ impl EffectRunner {
     ) -> Result<Option<EffectPermit>> {
         let (space, request) = (log.space, log.request);
         let effect = log.effect;
-        let round = self
+        let epoch = self
             .endpoint
             .run(move |ctx| {
-                attempt_round(
-                    ctx,
-                    space,
-                    request,
-                    effect,
-                    classify_operation(None)?,
-                    Some(attempt),
-                )
+                let mut machine = EffectMachine::new(effect, request, classify_operation(None)?)?;
+                attempt_round(ctx, space, request, &mut machine, Some(attempt))
             })
             .await?;
         let key = match self.effect_key(space, request).await {
@@ -494,7 +488,7 @@ impl EffectRunner {
             Err(SdkError::Outcome(Outcome::TargetBurned)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let ext_key = round.external_key(&key);
+        let ext_key = ExtKey(rtk_crypto::ext_key(&key, &effect, epoch));
         permit_of(log, ext_key).map(Some)
     }
 }
@@ -1108,9 +1102,10 @@ fn recovered_decision(
     };
     if ctx
         .tx
-        .scan::<ReconciliationRecord>(FORMER_DECISION, &log_key(space, request))?
+        .scan::<Signed<ReconciliationRecord>>(FORMER_DECISION, &log_key(space, request))?
         .iter()
-        .any(|(_, r)| {
+        .any(|(_, record)| {
+            let r = &record.statement;
             r.attempt_id == attempt
                 || r.attempt_id == NO_ATTEMPT
                 || r.resolution != Resolution::ConfirmedNotDone

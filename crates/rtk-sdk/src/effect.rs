@@ -581,13 +581,19 @@ fn attempt_round(
     ctx: &Ctx<'_>,
     space: SpaceId,
     request: RequestId,
-    effect: EffectId,
-    classification: rtk_delivery::EffectClassification,
+    machine: &mut EffectMachine,
     for_attempt: Option<AttemptId>,
-) -> Result<EffectMachine> {
-    let records = ctx
+) -> Result<u64> {
+    // A decision can arrive both with its receipt and on a later replay,
+    // after the signer lost authority. It advanced the key exactly once.
+    let prefix = log_key(space, request);
+    let mut records = ctx
         .tx
-        .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &log_key(space, request))?;
+        .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &prefix)?;
+    records.extend(
+        ctx.tx
+            .scan::<Signed<ReconciliationRecord>>(FORMER_DECISION, &prefix)?,
+    );
     let mut epochs = Vec::new();
     for (_, record) in records {
         if record.statement.resolution != Resolution::ConfirmedNotDone {
@@ -602,16 +608,17 @@ fn attempt_round(
         });
     }
     epochs.sort_by_key(|entry| entry.record.statement.next_attempt_epoch);
+    epochs.dedup_by(|a, b| a.record == b.record);
+    // Validate the whole chain, even for a lookup of an older attempt.
+    machine.restore_epochs(&epochs)?;
     if let Some(attempt) = for_attempt
         && let Some(index) = epochs
             .iter()
             .position(|entry| entry.record.statement.attempt_id == attempt)
     {
-        epochs.truncate(index);
+        return Ok(index as u64);
     }
-    let mut machine = EffectMachine::new(effect, request, classification)?;
-    machine.restore_epochs(&epochs)?;
-    Ok(machine)
+    Ok(machine.attempt_epoch())
 }
 
 /// SDK-owned adapters verify the durable call state as well as the argument commitment;
@@ -658,15 +665,9 @@ pub(crate) fn verify_local_permit(
         return Err(Outcome::Fenced.into());
     }
     let secret = crate::request::effect_key(ctx.tx, permit.space, permit.request)?;
-    let round = attempt_round(
-        ctx,
-        permit.space,
-        permit.request,
-        permit.effect,
-        classify_operation(None)?,
-        None,
-    )?;
-    if round.external_key(&secret) != permit.ext_key
+    let mut machine = EffectMachine::new(permit.effect, permit.request, classify_operation(None)?)?;
+    attempt_round(ctx, permit.space, permit.request, &mut machine, None)?;
+    if machine.external_key(&secret) != permit.ext_key
         || rtk_crypto::args_commitment(&secret, op, args, target, &permit.effect)?
             != record.statement.args_commitment.0
     {
@@ -1286,7 +1287,11 @@ impl EffectRunner {
     ) -> Result<EffectMachine> {
         let (space, request, effect) = (log.space, log.request, log.effect);
         self.endpoint
-            .run(move |ctx| attempt_round(ctx, space, request, effect, classification, None))
+            .run(move |ctx| {
+                let mut machine = EffectMachine::new(effect, request, classification)?;
+                attempt_round(ctx, space, request, &mut machine, None)?;
+                Ok(machine)
+            })
             .await
     }
 
@@ -2467,11 +2472,14 @@ impl EffectRunner {
             redrive_horizon: settings.redrive_window,
             clock_skew: settings.signature_freshness,
         }))?;
-        let mut machine = self
+        let (mut machine, epoch) = self
             .endpoint
-            .run(move |ctx| attempt_round(ctx, space, request, effect, classification, None))
+            .run(move |ctx| {
+                let mut machine = EffectMachine::new(effect, request, classification)?;
+                let epoch = attempt_round(ctx, space, request, &mut machine, None)?;
+                Ok((machine, epoch))
+            })
             .await?;
-        let epoch = machine.attempt_epoch();
         let now = self.endpoint.now();
         let decided = ceremony
             .as_ref()
@@ -2730,9 +2738,9 @@ fn decisions(
     let mut decided = resolutions(ctx, space, request)?;
     decided.extend(
         ctx.tx
-            .scan::<ReconciliationRecord>(FORMER_DECISION, &log_key(space, request))?
+            .scan::<Signed<ReconciliationRecord>>(FORMER_DECISION, &log_key(space, request))?
             .into_iter()
-            .map(|(_, record)| record),
+            .map(|(_, record)| record.statement),
     );
     Ok(decided)
 }
@@ -2746,11 +2754,11 @@ pub(crate) fn record_former_decision(
     space: SpaceId,
     record: &Signed<ReconciliationRecord>,
 ) -> Result<()> {
-    let record = &record.statement;
-    let mut key = log_key(space, record.request_id);
-    key.extend_from_slice(record.attempt_id.as_bytes());
-    key.extend_from_slice(&record.time.as_millis().to_be_bytes());
-    replay::changed(ctx.tx, space, record.request_id);
+    let decision = &record.statement;
+    let mut key = log_key(space, decision.request_id);
+    key.extend_from_slice(decision.attempt_id.as_bytes());
+    key.extend_from_slice(&decision.time.as_millis().to_be_bytes());
+    replay::changed(ctx.tx, space, decision.request_id);
     ctx.tx.put(FORMER_DECISION, &key, record)
 }
 
@@ -3031,7 +3039,7 @@ fn attempt_position(ctx: &Ctx<'_>, space: SpaceId, attempt: AttemptId) -> Result
 
 fn last_closed_position(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<Seq>> {
     let mut last_closed = None;
-    for resolution in resolutions(ctx, space, request)? {
+    for resolution in decisions(ctx, space, request)? {
         if resolution.resolution == Resolution::ConfirmedNotDone {
             last_closed = last_closed.max(attempt_position(ctx, space, resolution.attempt_id)?);
         }
@@ -3599,8 +3607,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         rtk_env::failpoint!("executor.before_attempt_copy")?;
         self.emit_attempt_copy(&log, record).await?;
         rtk_env::failpoint!("executor.pb2")?;
-        let repeatable = machine.classification().stance() == E3Stance::AtLeastOnce;
-        self.require_undecided(&mut log, repeatable).await?;
+        self.require_undecided(&mut log, &machine).await?;
         Box::pin(self.call(log, machine)).await
     }
 
@@ -3610,14 +3617,24 @@ impl<S: ExternalSystem> Run<'_, S> {
     /// leaves before the journal, read again behind this attempt, shows none. The broker takes no
     /// later decision about an attempt this one replaced. A `repeatable` effect has no outside key
     /// and may be repeated without knowing, so there only a decision that is shown counts.
-    async fn require_undecided(&self, log: &mut AttemptLog, repeatable: bool) -> Result<()> {
+    async fn require_undecided(&self, log: &mut AttemptLog, machine: &EffectMachine) -> Result<()> {
         if log.claim_generation == Generation(1) && log.attempts.len() < 2 {
             return Ok(());
         }
         let known = log.resolutions.len();
         let whole = self.client.evidence_is_whole(log.space, log.request).await;
         self.runner.adopt_resolutions(log).await?;
-        if (whole || repeatable) && log.resolutions.len() == known {
+        let repeatable = machine.classification().stance() == E3Stance::AtLeastOnce;
+        // A former reconciler's decision advances the round without becoming
+        // a current resolution in this log.
+        let changed = log.resolutions.len() != known
+            || self
+                .runner
+                .machine(log, machine.classification())
+                .await?
+                .attempt_epoch()
+                != machine.attempt_epoch();
+        if (whole || repeatable) && !changed {
             return Ok(());
         }
         // An extension's open question ends by asking its service, which finds nothing.
@@ -3625,7 +3642,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             log.not_sent = log.record.as_ref().map(|r| r.statement.attempt_id);
         }
         self.runner.save(log).await?;
-        Err(if log.resolutions.len() != known {
+        Err(if changed {
             Outcome::PolicyInputStale
         } else {
             Outcome::JournalUnavailable
