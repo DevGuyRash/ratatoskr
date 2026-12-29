@@ -692,6 +692,22 @@ async fn conflict_at_vote(already_voted: bool) {
         e.fork_response(space).await.unwrap(),
         rtk_sdk::ForkResponse::BrokerSuccession { .. }
     ));
+    if already_voted {
+        // A binding vote prevents a second vote, not comparison of a
+        // fork or consent to a recovery other administrators can sign.
+        let inspected = rtk_proto::Signed::sign(
+            rtk_broker::succession::Offer {
+                checked_at: world.pki.now(),
+                epoch: e.space_info(space).await.unwrap().epoch,
+                generations: Default::default(),
+                proposal: proposal.clone(),
+            },
+            &signer(&SECOND),
+        )
+        .unwrap();
+        let history = e.succession_history(inspected).await.unwrap();
+        assert!(history.statement.conflict.is_some());
+    }
     let Some(vote) = prior else {
         // Before any vote this evidence belongs in the appointment.
         // The common checkpoint must end before the disputed position,

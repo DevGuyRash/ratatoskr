@@ -1720,8 +1720,8 @@ async fn fresh_journey(env: Env, loss: Loss) {
         let path = env.path("intact.json");
         fs::write(&path, serde_json::to_vec(&offer).unwrap()).unwrap();
         approve(&a, &ka, alice.device, name, path.to_str().unwrap(), &offer).await;
-        let blocked = recovery_step(&a, observe.clone()).await;
-        assert_eq!(blocked["outcome"], "cas-conflict", "{blocked}");
+        let comparison = recovery_step(&a, observe.clone()).await;
+        assert_eq!(comparison["status"], "completed", "{comparison}");
         let ask = json!({"step":"retire-vote","space":space});
         let refusal = recovery_step(&b, ask.clone()).await;
         assert_ne!(refusal["status"], "completed", "{refusal}");
