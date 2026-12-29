@@ -4204,6 +4204,7 @@ async fn provider_call() {
         endpoint.monetary_budget(command).await.unwrap();
     }
     let conversation = rtk_codec::to_vec(&Conversation {
+        stream: false,
         messages: vec![Message {
             role: Role::User,
             text: "say hello".into(),
