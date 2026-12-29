@@ -1046,10 +1046,18 @@ impl Delivery {
             clock,
             target: format!("{}#{}", transport.origin(), registration.config.target),
         };
-        runner
+        let outcome = runner
             .run(client, self.request_space(), request, &system)
             .await
-            .map_err(mapped)
+            .map_err(mapped)?;
+        // A refusal of a repeat says nothing about the first post. Keep the
+        // original request in flight across every bridge delivery path.
+        Ok(match outcome {
+            EffectOutcome::FailedDefinite {
+                earlier_open: true, ..
+            } => EffectOutcome::OutcomeUnknown { reason: None },
+            other => other,
+        })
     }
 }
 #[cfg(feature = "custodian-http")]
