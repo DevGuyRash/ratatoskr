@@ -4683,5 +4683,25 @@ async fn spending_on_own_request_requires_current_right_and_class_even_at_provid
         18
     );
     endpoint.begin_provider_usage(ledger, second).await.unwrap();
+    let third = team.submit().await;
+    endpoint.monetary_budget(reserve(third)).await.unwrap();
+    let narrowed = endpoint
+        .add_request_constraints(
+            space,
+            third,
+            [rtk_policy::Constraint::NoExternalEffects].into(),
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(narrowed, WAIT).await.unwrap())
+        .await;
+    assert_eq!(
+        endpoint
+            .begin_provider_usage(ledger, third)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     team.close().await;
 }
