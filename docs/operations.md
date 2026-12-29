@@ -227,7 +227,7 @@ If a quote says `quote-hidden: sync-required`, the endpoint schedules a burn fee
 
 Edits keep their original target in history. When two corrections name the same draft, the latest in sequence wins. Open a link to either earlier draft to find the latest available correction.
 
-With `rtk reaction send`, only your latest token counts. Reactions inherit the target’s burn rules and remaining retention time. Burning the latest reaction removes your token on that endpoint.
+With `rtk reaction send`, only your latest token counts. Reactions inherit the target’s burn rules and remaining retention time. Burning the latest reaction removes your token on that endpoint. The broker allows 30 reaction updates per principal per minute across spaces by default. Organization and probation limits also apply. New updates above the limit return `overloaded`.
 
 ### Somebody who lost their computer
 
