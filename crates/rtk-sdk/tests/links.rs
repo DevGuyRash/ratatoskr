@@ -508,8 +508,25 @@ async fn a_once_link_is_redeemed_by_exactly_one_post_and_never_by_a_get() {
     let content = world.open(&made, &boxed, None).await.unwrap();
     assert!(Snapshot::is_snapshot(&content));
     assert_eq!(world.state(&made).await, State::Consumed);
+    let observations = async || {
+        world
+            .alice
+            .endpoint
+            .message_disclosures(made.message)
+            .await
+            .unwrap()
+    };
+    let answer = observations().await;
+    assert_eq!(answer.observed_by_broker.len(), 1);
+    assert!(answer.summary().contains("broker saw a redemption request"));
+    assert!(answer.summary().contains(&made.prepared.link.to_string()));
     let second = world.fetch(&made.url, true).await.unwrap_err();
     assert_eq!(second.outcome(), Outcome::NotFound);
+    assert_eq!(world.state(&made).await, State::Consumed);
+    assert_eq!(
+        observations().await.observed_by_broker,
+        answer.observed_by_broker
+    );
     shutdown(world).await;
 }
 

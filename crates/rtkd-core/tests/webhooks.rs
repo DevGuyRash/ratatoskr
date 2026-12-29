@@ -993,6 +993,18 @@ async fn ping() {
         .verify(&r.base.world.pki.broker.verifying_key())
         .unwrap();
     assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::WebhookDelivered);
+    let inventory = completed(
+        r.bob
+            .call::<ops::SpaceInventory>(&rtk_api::dto::SpaceRequest {
+                space: r.base.space,
+            })
+            .await
+            .reply,
+    );
+    assert!(inventory.exported_objects.contains(&format!(
+        "broker saw a 2xx response for ping {}",
+        view.registration
+    )));
     let trace = r.explain(view.registration).await.registration.unwrap();
     assert_eq!(trace.notices.len(), 1);
     assert_eq!(trace.notices[0].at, receipt.observed_at());
